@@ -1,0 +1,27 @@
+# Bento classification settings. These are the shipped defaults, written out so a
+# change shows up in a diff rather than only in the package. A live deployment
+# overlays its own values from host config (constitution O1); nothing private
+# lives here.
+
+[consensus]
+# Decorrelated voters: the samples must actually differ (varied temperature or
+# mixed models), or counting them tells you nothing.
+samples = 3
+# A genuine split (any disagreement) escalates that one message to the stronger
+# model named below, which decides. Set to "" to disable and take the plurality.
+escalator = "gemini-pro"
+
+[consensus.voters]
+# model = temperature. Mixing cheap models and spreading temperature is what makes
+# the votes independent. Confirm exact model ids against the gateway at wiring time.
+"gemini-flash@0.2" = 1
+"gemini-flash@0.6" = 1
+"gemini-flash@1.0" = 1
+
+[apply]
+# @Action below this consensus confidence is lowered to @Read (the costly error is
+# a false @Action). Starts at 0 -- trust the consensus -- and is raised only from
+# the false-negative rate `bento measure` reports on real triaged mail (C2/G2).
+action_confidence_floor = 0.0
+# Cap on messages classified per run, so a backlog can never run unbounded.
+max_messages_per_run = 150
