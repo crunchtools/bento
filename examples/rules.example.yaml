@@ -36,11 +36,18 @@ rules:
       sender_glob: "*noreply*@example.com"
     then: "@FYI"
 
-  # Calendar response/cancellation noise (fresh "Invitation:" is intentionally
-  # NOT matched here, so it stays visible for an RSVP).
+  # Calendar response/cancellation noise, labelled @FYI (never auto-archived --
+  # Bento keeps the inbox-tagger's never-archive contract). These are the real
+  # Google Calendar subject prefixes. Fresh "Invitation:" and "Updated invitation"
+  # are intentionally NOT matched, so they stay in the inbox for an RSVP.
   - name: calendar-noise
     when:
-      subject_prefix: ["canceled:", "accepted:", "declined:", "tentative:", "updated invitation:"]
+      subject_prefix:
+        - "canceled event:"
+        - "accepted:"
+        - "declined:"
+        - "tentative:"
+        - "proposed new time:"
     then: "@FYI"
 
   # Bulk newsletters: a List-Unsubscribe header with no List-Id.
