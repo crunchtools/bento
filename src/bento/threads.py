@@ -54,9 +54,7 @@ class ThreadIndex:
         for msg in labeled_messages:
             for label in msg.labels & ACTION_LABELS:
                 index.thread_labels.setdefault(msg.thread_id, set()).add(label)
-                index.thread_msgs.setdefault(msg.thread_id, {}).setdefault(label, set()).add(
-                    msg.id
-                )
+                index.thread_msgs.setdefault(msg.thread_id, {}).setdefault(label, set()).add(msg.id)
         return index
 
     def current_label(self, thread_id: str) -> Label | None:

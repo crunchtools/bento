@@ -14,7 +14,7 @@ class SeqClassifier:
     def __init__(self, label: Label, confidence: float = 0.8) -> None:
         self.v = Verdict(label=label, confidence=confidence, reason="seq")
 
-    def classify(self, message):  # noqa: ARG002
+    def classify(self, _message):
         return self.v
 
 

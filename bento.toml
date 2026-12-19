@@ -1,7 +1,47 @@
-# Bento classification settings. These are the shipped defaults, written out so a
-# change shows up in a diff rather than only in the package. A live deployment
-# overlays its own values from host config (constitution O1); nothing private
-# lives here.
+# Bento settings. These are the shipped defaults, written out so a change shows up
+# in a diff rather than only in the package. A live deployment overlays its own
+# values from host config (constitution O1); nothing private lives here -- no
+# address, no token, no private rules path.
+
+# --- Phase 1: the pre-drafter (bento draft) ---
+
+[gmail]
+# The mailbox owner. Required at run time; blank here because it is per-deployment
+# and the public repo names nothing private (P2/P3).
+address = ""
+# Which mail to consider. The drafted-label exclusion is added automatically for
+# idempotency, so this is just "what is in scope".
+query = "in:inbox"
+drafted_label = "Bento/Drafted"
+max_threads_per_run = 20
+
+[rules]
+# Optional: deterministic rules that mark a thread as needing a reply. With none,
+# the recipient gate alone decides. Point this at private host rules; the repo
+# ships only examples/rules.example.yaml (P4).
+file = ""
+
+[mail]
+backend = "mcp"   # Phase 1 reaches Gmail through an MCP gateway (DESIGN.md §4.1)
+[mail.mcp]
+# The gateway URL and credential are never in this file. url_env names the env var
+# that carries the URL (the seat's own gateway in dev); the bearer credential comes
+# from credential_env or credential_file.
+url_env = "TRENTINA_MCP_URL"
+credential_env = "BENTO_MCP_TOKEN"
+credential_file = ""
+
+[model]
+# The drafter's Claude. 'vertex' uses the user's own project via ADC (no API key);
+# 'anthropic' is the API-key fallback. Which model ids a Vertex project exposes is
+# curated per deployment (DESIGN.md Risk 2), so the id is configured, not assumed.
+backend = "vertex"
+model = "claude-sonnet-4-6"
+vertex_region = "global"
+max_tokens = 1024
+voice = "concise, warm, direct, first person; no corporate throat-clearing"
+
+# --- Label triage (bento run) ---
 
 [consensus]
 # Decorrelated voters: the samples must actually differ (varied temperature or

@@ -15,10 +15,14 @@ ones in the file.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 from .labels import NAME_TO_LABEL, Label
 from .message import Message
@@ -130,3 +134,18 @@ class RuleEngine:
             if rule.matches(message):
                 return RuleOutcome(result=rule.result, rule_name=rule.name)
         return RuleOutcome(result=None, rule_name=None)
+
+
+def load_rules_file(path: str | os.PathLike[str]) -> RuleEngine:
+    """Load an ordered rule list from a YAML file with a top-level ``rules:`` key.
+
+    The public repo ships only the fictional ``examples/rules.example.yaml`` (P4);
+    a live mailbox points its config at its own private rules.
+    """
+    p = Path(os.path.expanduser(str(path)))
+    parsed = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    rules_section = parsed.get("rules", parsed) if isinstance(parsed, dict) else parsed
+    rule_list = rules_section if isinstance(rules_section, list) else None
+    if rule_list is None:
+        raise ValueError(f"{p}: expected a top-level 'rules:' list")
+    return RuleEngine.from_raw(rule_list)

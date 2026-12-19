@@ -46,7 +46,7 @@ class FixedClassifier:
     def __init__(self, label: Label, confidence: float = 0.9) -> None:
         self._v = Verdict(label=label, confidence=confidence, reason="fake")
 
-    def classify(self, message: Message) -> Verdict:  # noqa: ARG002
+    def classify(self, _message: Message) -> Verdict:
         return self._v
 
 

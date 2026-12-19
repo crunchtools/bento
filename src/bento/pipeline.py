@@ -103,9 +103,7 @@ class Pipeline:
         # and the gate/floor lower (never raise) the result.
         verdict = self._consensus.classify(msg)
         summary.model_calls += 1
-        return resolve_candidate(
-            verdict, msg, self._owner, action_confidence_floor=self._floor
-        )
+        return resolve_candidate(verdict, msg, self._owner, action_confidence_floor=self._floor)
 
     def _correct(
         self, index: ThreadIndex, by_id: dict[str, Message], summary: RunSummary

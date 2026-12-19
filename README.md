@@ -51,7 +51,47 @@ fetch headers ─▶ reconcile ─▶ correct ─▶ clear archived ─▶ class
 - **One summary line to stdout** (K3), consumed by the fleet scheduler and the
   Nagios check; diagnostics go to stderr.
 
-## Running it
+## Pre-drafting into Gmail (`bento draft`)
+
+The second thing Bento does is write reply **drafts**. For each inbox thread that
+is genuinely awaiting the owner's reply, a headless Claude agent summarises the
+thread and drafts a reply in the owner's voice, and the draft is placed in the
+right Gmail thread as a native Gmail draft — ready to edit and send (or bin) from
+the Gmail app. **Nothing is ever sent**; sending stays a human action.
+
+```
+search inbox ─▶ group into threads ─▶ needs a reply? ─▶ draft ─▶ write Gmail draft
+                                       (rules + gate)     (agent)   (+ Bento/Drafted)
+```
+
+- **Which threads get a draft is deterministic.** The same rules and recipient gate
+  that drive triage decide it: a reply is drafted only when the latest message is
+  not the owner's, no rule settles it below `@Action`, and the owner is a direct
+  recipient. The model is asked only to write, never to decide, and holds no
+  mailbox credential (constitution A2).
+- **Dry-run by default.** `bento draft` logs the drafts it *would* write and touches
+  nothing. `--write` turns on real writing. This is the safe proving ground before
+  the first write.
+- **Idempotent.** A drafted thread is labelled `Bento/Drafted` and excluded from the
+  next run, so re-runs converge and never write a second draft for the same message.
+  A new reply in the thread is a new message and gets a fresh draft.
+- **Model backend.** The owner's own Vertex project via Application Default
+  Credentials (no API key), or the Anthropic API with a key — interchangeable in
+  config. The Gmail connection is an MCP gateway that already holds the credentials.
+
+```bash
+# dry run: log what it would draft, write nothing
+bento draft --config /etc/bento/bento.toml
+
+# real run, on a timer (the headless Phase-1 loop)
+bento draft --config /etc/bento/bento.toml --write --loop --interval 900
+```
+
+The mailbox address, model id, gateway URL and token, and rules file all come from
+config and the environment, never the image (O1); the shipped `bento.toml` carries
+only safe defaults and names nothing private.
+
+## Running the triage pass (`bento run`)
 
 Bento runs as a container image (`quay.io/crunchtools/bento`) on a **fleet
 scheduler** with a Nagios health check — never a private per-host timer, which is
@@ -74,9 +114,11 @@ uv run ruff check .
 uv run mypy
 ```
 
-The deterministic core (`labels`, `message`, `rules`, `gate`, `threads`,
-`consensus`, `applier`, `pipeline`) has no external dependencies and is fully
-unit-tested against in-memory fakes.
+The deterministic triage layers (`labels`, `message`, `gate`, `threads`,
+`consensus`, `applier`, `pipeline`) are pure logic, fully unit-tested against
+in-memory fakes with no live calls. The pre-drafter reaches outside through three
+thin dependencies — `httpx` (the MCP gateway client), `pyyaml` (the rules loader),
+and `anthropic[vertex]` (the drafter) — and its tests fake every one of them.
 
 ## License
 

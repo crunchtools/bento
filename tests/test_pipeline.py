@@ -27,8 +27,14 @@ def test_full_pass_counts_and_writes():
         msg("a1", thread="t1", to=(OWNER,), labels=frozenset({Label.ACTION})),
         msg("a2", thread="t1", to=(OWNER,), labels=frozenset({Label.READ})),
         # t2: @Action but owner is only CC'd -> header-proven demotion to @Read.
-        msg("b1", thread="t2", to=("other@example.com",), cc=(OWNER,), sender="human@example.org",
-            labels=frozenset({Label.ACTION})),
+        msg(
+            "b1",
+            thread="t2",
+            to=("other@example.com",),
+            cc=(OWNER,),
+            sender="human@example.org",
+            labels=frozenset({Label.ACTION}),
+        ),
     ]
     archived = [msg("z1", in_inbox=False, labels=frozenset({Label.ACTION}))]
     untriaged = [

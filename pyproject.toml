@@ -15,15 +15,20 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
-# The offline-testable core is stdlib-only. The gateway-backed reader/writer and
-# the YAML rules loader add httpx and pyyaml when that module lands.
-dependencies = []
+# Runtime dependencies. httpx is the MCP gateway client, pyyaml the rules loader,
+# and anthropic[vertex] the drafter's Claude-on-Vertex and Anthropic-key backends.
+dependencies = [
+    "httpx>=0.27",
+    "pyyaml>=6.0",
+    "anthropic[vertex]>=0.40",
+]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
     "mypy>=1.13",
+    "types-PyYAML>=6.0",
 ]
 
 [project.scripts]
@@ -40,16 +45,15 @@ packages = ["src/bento"]
 #   container-image   (K6): published under quay.io/crunchtools, weekly rebuild
 #   autonomous-agent  (K8): code bounds what the model may call/write/spend/reach
 #   cli-tool          (K3): one purpose, documented exit codes, stdout/stderr split
-# NOTE: confirm the exact key names against the running sdlc schema when the repo
-# is converted (scripts/convert_repo.py); kept here so the intent shows in a diff.
+# The image build is planned from the detected `container` stack (the Containerfile);
+# no CI check needs naming here.
 [tool.sdlc]
-kinds = ["container-image", "autonomous-agent", "cli-tool"]
+repo-kinds = ["container-image", "autonomous-agent", "cli-tool"]
 
-[tool.sdlc.ci]
-checks = ["image"]
-
-[tool.sdlc.ci.image]
-kind = "image-build"
+[tool.sdlc.push]
+# No in-repo Semgrep rules: the check exits 2 when .semgrep is absent rather than
+# scanning nothing and calling it a pass. Same as the other fleet python repos.
+skip = ["semgrep"]
 
 [tool.ruff]
 line-length = 100
@@ -63,6 +67,14 @@ ignore = ["TRY003", "PLR2004"]
 # Tests may assert freely (S101), use literals (PLR2004), import inside tests
 # (PLC0415), build wide fixture helpers (PLR0913), and use compound asserts (PT018).
 "tests/*" = ["S101", "PLR2004", "PLC0415", "PLR0913", "PT018"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 5
+max-branches = 12
+max-statements = 50
 
 [tool.mypy]
 python_version = "3.11"

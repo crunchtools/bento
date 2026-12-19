@@ -9,11 +9,13 @@ model -- holds the only write pen (constitution A1/A2).
 
 from __future__ import annotations
 
+from .config import Config
 from .consensus import Classifier, ConsensusClassifier
 from .labels import LABEL_NAMES, Label
 from .message import Message
 from .metrics import RunSummary
 from .pipeline import MailReader, Pipeline, Plan
+from .predraft import DraftOptions, DraftRun, ReplyDecision, needs_reply
 from .rules import RuleEngine
 from .threads import LabelOp
 from .verdict import SEND_TO_JUDGMENT, Verdict
@@ -22,16 +24,21 @@ __all__ = [
     "LABEL_NAMES",
     "SEND_TO_JUDGMENT",
     "Classifier",
+    "Config",
     "ConsensusClassifier",
+    "DraftOptions",
+    "DraftRun",
     "Label",
     "LabelOp",
     "MailReader",
     "Message",
     "Pipeline",
     "Plan",
+    "ReplyDecision",
     "RuleEngine",
     "RunSummary",
     "Verdict",
+    "needs_reply",
 ]
 
 __version__ = "0.1.0"
