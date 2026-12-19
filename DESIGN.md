@@ -16,6 +16,11 @@ one thread at a time. Gmail stays the source of truth and the fallback.
 short config file plus one `podman` command. No shared service, no multi-tenant
 backend, no database to administer.
 
+**Non-goals.** Not a mail client — Gmail (web + app) stays the primary surface.
+Not multi-tenant or a SaaS — one user, one container, their own credentials. No
+autonomous sending in the early phases: a human approves every outbound mail
+until Scott explicitly turns that off.
+
 ---
 
 ## 1. Inbox Zero teardown
@@ -205,7 +210,7 @@ cooperating parts. One user, one process, one config file.
 | Component | Job |
 |---|---|
 | **Triage engine** | Pulls new/unread threads from Gmail, applies plain-English rules, decides each thread's lane: `handle` (needs a drafted reply), `label-only`, or `ignore`. Cheap and deterministic first; the model is only asked when a rule says "ask the model". |
-| **Agent runner** | For `handle` threads, runs the `/inbox` routine: summarise the thread → research (memory + any configured MCP servers) → draft a reply in the user's voice. Writes the result as a **real Gmail draft** on the thread. Runs headless; this is the part that calls Claude on Vertex. |
+| **Agent runner** | For `handle` threads, runs the `/inbox` routine: summarise the thread → research (memory + any configured MCP servers) → draft a reply in the user's voice. Writes the result as a **real Gmail draft** on the thread (`drafts.create` with the `threadId` and `In-Reply-To`/`References` headers). Idempotent: one Bento draft per thread, replaced on redo. Runs headless; this is the part that calls Claude on Vertex. |
 | **Review API + web UI** | A small HTTP server behind the agent. Serves the mobile-friendly card queue, exposes send/edit/redo/archive/snooze, and owns label search (§2). Talks to Gmail for the mutations. |
 | **Memory store** | A local, file-backed store of the user's corrections and preferences (§3.4). No external graph required. |
 
@@ -273,8 +278,9 @@ Scott's fleet uses an MCP memory graph on Trentina. **A friend will not have
 that**, so Bento ships its own local memory and treats MCP memory as an optional
 upgrade (§4, §4-backends).
 
-- **Default: a local file store.** A single SQLite file (or append-only JSONL +
-  an index) under the mounted data volume. Records are short, tagged notes:
+- **Default: a local file store.** SQLite for structured memory plus a local
+  embedded vector index (`sqlite-vec` or equivalent) for semantic recall, under
+  the mounted data volume. Records are short, tagged notes:
   voice/style corrections, per-sender preferences ("always formal with this
   customer"), standing facts ("I'm out until the 5th"), and
   redo-instructions that worked. Each correction the user makes in the review UI
@@ -299,8 +305,8 @@ least one alternative, selected in the config file. Three backend families:
 
 | Option | How | When |
 |---|---|---|
-| **Direct Gmail API** (default) | The user's own Google OAuth client; Bento stores the refresh token in the data volume. Uses `users.messages`, `users.drafts`, `users.labels`. | Any Gmail account the user can create an OAuth client for. See §5 Risk 1 for the redhat.com caveat. |
-| **MCP gateway** | Route Gmail through an MCP server that already holds the credentials (e.g. Scott's Trentina Gmail tools). Bento calls the MCP tools instead of the Gmail API directly. | Users who already run a gateway and would rather not mint their own OAuth client — and the fallback if a Workspace blocks self-serve OAuth (Risk 1). |
+| **Direct Gmail API** (default) | The user's own Google OAuth client; Bento stores the refresh token in the data volume. Scope `gmail.modify` (read + label + draft + send), or `gmail.readonly` + `gmail.compose` if the user wants to withhold send. Uses `users.messages`, `users.drafts`, `users.labels`. | Any Gmail account the user can create an OAuth client for. See §5 Risk 1 for the redhat.com caveat. |
+| **MCP gateway** | Route Gmail through an MCP server that already holds the credentials (e.g. Scott's Trentina Gmail tools: `list_gmail_labels`, `search_gmail_messages`, `get_gmail_thread_content`, `draft_gmail_message`, `modify_gmail_message_labels`, `send_gmail_message`). Bento calls the MCP tools instead of the Gmail API directly, moving the OAuth problem to the gateway (already solved there). | Users who already run a gateway and would rather not mint their own OAuth client — the right default for Scott himself, and the fallback if a Workspace blocks self-serve OAuth (Risk 1). |
 
 Both implement the same internal `Mail` interface (`list_threads`, `get_thread`,
 `create_draft`, `send_draft`, `modify_labels`, `list_labels`), so the triage
@@ -320,13 +326,23 @@ Default Credentials — no API key to paste, no secret in the config file.
   deployment has Opus and `claude-sonnet-4@20250514` but **not**
   `claude-sonnet-4-5`, concrete proof that Vertex Claude access is curated, not
   uniform).
-- **Two ways to drive it:**
+- **Two ways to drive it, both on ADC:**
   - *Anthropic Vertex client* directly (`AnthropicVertex(project_id, region)`) —
     simplest; Bento owns the agent loop (summarise → research → draft). Good for
-    Phase 1.
-  - *Claude Agent SDK* pointed at Vertex — batteries-included harness with MCP
-    support and subagents, for when we want the agent to pull context from the
-    user's MCP servers (§4.3) without us writing that plumbing.
+    Phase 1. On Vertex, current-generation models use the bare ID
+    (`claude-opus-5-5`); dated snapshots use an `@` separator
+    (`claude-sonnet-4@20250514`); `region` may be `global` (recommended), a
+    multi-region (`us`/`eu`), or a specific region.
+  - *Claude Agent SDK* pointed at Vertex — batteries-included harness (agent loop,
+    context management, web/read-write tools, MCP client, subagents), for when we
+    want the agent to pull context from the user's MCP servers (§4.3) without us
+    writing that plumbing. Point it at Vertex with env vars, no API key:
+    ```
+    CLAUDE_CODE_USE_VERTEX=1
+    ANTHROPIC_VERTEX_PROJECT_ID=<gcp-project>
+    CLOUD_ML_REGION=<region>          # e.g. global, us-east5
+    GOOGLE_APPLICATION_CREDENTIALS=/gcloud/application_default_credentials.json
+    ```
 - **Fallback: Anthropic API directly.** If the user has no Vertex entitlement
   (likely, per Risk 2), they set an `ANTHROPIC_API_KEY` instead and Bento uses
   the first-party client. Same agent, different transport.
