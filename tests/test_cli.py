@@ -12,6 +12,11 @@ def test_main_requires_a_subcommand():
         cli.main([])
 
 
+def test_non_positive_interval_is_rejected():
+    with pytest.raises(SystemExit):
+        cli.main(["draft", "--loop", "--interval", "-5"])
+
+
 def test_main_draft_dispatches_to_run_draft(monkeypatch):
     seen = {}
 

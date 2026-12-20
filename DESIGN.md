@@ -545,7 +545,7 @@ metadata:
 spec:
   containers:
     - name: bento
-      image: ghcr.io/crunchtools/bento:latest
+      image: quay.io/crunchtools/bento:latest
       ports:
         - containerPort: 8080
           hostPort: 8080

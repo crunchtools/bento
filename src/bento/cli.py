@@ -39,6 +39,15 @@ DEFAULT_INTERVAL_SECONDS = 900
 DEFAULT_SAMPLE_SIZE = 300
 
 
+def _positive_int(value: str) -> int:
+    """An argparse type that accepts only a positive integer (a zero or negative
+    --interval would make the loop's sleep raise)."""
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def _add_draft_parser(sub: Any) -> None:
     p = sub.add_parser("draft", help="pre-draft replies into Gmail drafts (dry-run by default)")
     p.add_argument("--config", help="path to bento.toml (default: $BENTO_CONFIG or ./bento.toml)")
@@ -52,9 +61,9 @@ def _add_draft_parser(sub: Any) -> None:
     p.add_argument("--loop", action="store_true", help="run on a timer instead of once")
     p.add_argument(
         "--interval",
-        type=int,
+        type=_positive_int,
         default=DEFAULT_INTERVAL_SECONDS,
-        help="seconds between passes with --loop",
+        help="seconds between passes with --loop (must be positive)",
     )
     p.add_argument("-v", "--verbose", action="store_true", help="debug logging to stderr")
 

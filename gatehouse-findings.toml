@@ -33,6 +33,14 @@ evidence = "RUN pip install --no-cache-dir uv==0.13.10"
 status = "not-a-bug"
 reason = "uv and pip are pinned to exact versions (==), the immutable identity S1 wants for build tools, and runtime dependencies install from the committed uv.lock via an exported --no-deps requirements file. The project wheel builds from committed source. A separate committed lockfile for the build backend (hatchling et al.) is a fleet-wide sdlc convention not yet established for a freshly created repo; introducing one here is out of this item's scope."
 
+[[findings]]
+agent = "constitution"
+category = "constitution"
+file = "pyproject.toml"
+evidence = "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\""
+status = "not-a-bug"
+reason = "Same build-backend-pinning point as the Containerfile finding: runtime dependencies are fully locked in uv.lock and the build tools (uv, pip) are pinned to exact versions in the Containerfile. Pinning the hatchling build backend in a committed build lockfile is a fleet-wide sdlc convention not yet established for a freshly created repo, and is out of this item's scope."
+
 # -- in_inbox is live state the triage pipeline reads, not dead --
 [[findings]]
 agent = "general"
