@@ -28,10 +28,6 @@ from .labels import NAME_TO_LABEL, Label
 from .message import Message
 from .verdict import SEND_TO_JUDGMENT
 
-# Confidence a deterministic rule reports. Rules are, by construction, certain:
-# the same message gets the same answer every time (constitution C2).
-RULE_CONFIDENCE = 1.0
-
 
 def _domain_of(address: str) -> str:
     _, _, domain = address.partition("@")

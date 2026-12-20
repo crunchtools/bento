@@ -152,7 +152,7 @@ def test_write_failure_counts_as_error_and_continues():
     # A MailError from create_draft is caught: the thread is counted as an error and
     # the pass carries on rather than aborting (and never tags an unwritten draft).
     threads = [_reply_thread("t1", offset=0), _reply_thread("t2", offset=1)]
-    mail = FakeMail(threads, fail_create=True)
+    mail = FakeMail(threads, fail_on="create")
     summary = predraft_run(_cfg(), mail, FakeDrafter(), None, DraftOptions(dry_run=False))
     assert summary.errors == 2
     assert summary.drafted == 0
@@ -169,6 +169,17 @@ def test_empty_model_reply_is_rejected_without_writing():
     assert summary.errors == 1
     assert summary.drafted == 0
     assert mail.create_draft_calls == []
+
+
+def test_tag_failure_after_create_counts_error_and_continues():
+    # create_draft succeeds but tagging fails: the draft exists, so the thread is not
+    # counted as drafted, the error is recorded, and the pass carries on.
+    threads = [_reply_thread("t1", offset=0), _reply_thread("t2", offset=1)]
+    mail = FakeMail(threads, fail_on="tag")
+    summary = predraft_run(_cfg(), mail, FakeDrafter(), None, DraftOptions(dry_run=False))
+    assert summary.errors == 2
+    assert summary.drafted == 0
+    assert len(mail.create_draft_calls) == 2
 
 
 def test_dry_run_logs_metadata_not_mailbox_content(caplog):

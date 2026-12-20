@@ -113,11 +113,11 @@ class FakeMail:
         threads: list[Thread],
         *,
         drafted_label_id: str = "Label_D",
-        fail_create: bool = False,
+        fail_on: str = "",
     ) -> None:
         self._threads = threads
         self._drafted_label_id = drafted_label_id
-        self._fail_create = fail_create
+        self._fail_on = fail_on  # "create" or "tag": which mailbox write raises
         self.search_queries: list[str] = []
         self.search_limits: list[int] = []
         self.fetched_hits: list[list[Hit]] = []
@@ -140,12 +140,14 @@ class FakeMail:
 
     def create_draft(self, spec: DraftSpec) -> str:
         self.create_draft_calls.append(spec)
-        if self._fail_create:
+        if self._fail_on == "create":
             raise MailError("gateway refused the draft")
         return "Draft created: r_fake"
 
     def tag(self, message_id: str, label_id: str) -> None:
         self.tag_calls.append((message_id, label_id))
+        if self._fail_on == "tag":
+            raise MailError("gateway refused the label")
 
 
 class FakeClient:

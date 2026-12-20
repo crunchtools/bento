@@ -11,3 +11,23 @@ file = "src/bento/predraft.py"
 evidence = "mail.create_draft(spec)\nif drafted_label_id:\n    mail.tag(thread.latest.id, drafted_label_id)"
 status = "not-a-bug"
 reason = "Fully preventing this needs an atomic create-plus-label or a draft-delete, and the MCP gateway exposes neither -- the same constraint that removed --redo in this PR. The window is narrow (a tag failure in the instant after a successful create), its worst case is one duplicate draft a human bins while reviewing drafts, and nothing is ever sent. Idempotency stays on the Bento/Drafted label; replacing an existing draft arrives with draft-delete in a later phase (DESIGN.md Phase 1)."
+
+# -- the sent-mail scan is a recent-window heuristic; Gmail has no thread: search
+#    operator and get_gmail_thread_content 404s on this profile, so a thread cannot
+#    be fetched whole, only assembled from a bounded search --
+[[findings]]
+agent = "bugs"
+category = "bug"
+file = "src/bento/mail.py"
+evidence = "scan = max(len(hits) * _SENT_SCAN_FACTOR, _SENT_SCAN_FLOOR)\nfor sent in self.search(\"in:sent\", scan):\n    if sent.thread_id in in_scope:\n        wanted.setdefault(sent.message_id, sent.thread_id)"
+status = "not-a-bug"
+reason = "A thread cannot be fetched whole on this profile: get_gmail_thread_content 404s and Gmail search has no thread: operator to scope by thread id, so the owner's replies are gathered from a bounded in:sent search. The window covers recent sent mail, which is the common case (a reply to a thread still live in the inbox is recent). The worst case if an old reply falls outside the window is one duplicate draft a human bins -- never a send. Paginating all sent mail every run is unbounded; a thread-scoped fetch waits on gateway support."
+
+# -- in_inbox is live state the triage pipeline reads, not dead --
+[[findings]]
+agent = "general"
+category = "quality"
+file = "src/bento/message.py"
+evidence = "in_inbox: bool = True"
+status = "not-a-bug"
+reason = "in_inbox drives archived-vs-inbox behaviour in the label-triage pipeline (test_threads and test_pipeline exercise in_inbox=False, where archived @Action messages are handled differently). FetchedMessage.projection() sets it True because the pre-drafter reads only inbox mail -- that is correct for that path, not dead state."

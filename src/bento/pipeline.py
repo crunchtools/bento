@@ -45,6 +45,13 @@ class Plan:
 
 
 class Pipeline:
+    """The label-triage pass: decide each inbox thread's label, model-free where the
+    rules settle it and by model consensus otherwise, and emit the label operations.
+
+    ``plan`` computes the operations without touching the mailbox; ``run`` applies
+    them through the writer and returns the summary.
+    """
+
     def __init__(
         self,
         rules: RuleEngine,
@@ -53,12 +60,20 @@ class Pipeline:
         *,
         action_confidence_floor: float = 0.0,
     ) -> None:
+        """Wire the deterministic rules, the model-consensus classifier and the mailbox
+        owner. ``action_confidence_floor`` lowers an ``@Action`` below that consensus
+        confidence to ``@Read`` (the costly error is a false ``@Action``); 0 trusts the
+        consensus outright.
+        """
         self._rules = rules
         self._consensus = consensus
         self._owner = owner_address.lower()
         self._floor = action_confidence_floor
 
     def plan(self, reader: MailReader) -> Plan:
+        """Compute the label operations for the inbox without applying them, returning a
+        ``Plan`` of the operations and a run summary. Read-only: the mailbox is untouched.
+        """
         summary = RunSummary()
         ops: list[LabelOp] = []
 
