@@ -210,6 +210,10 @@ def _parse_message_block(block: str, fallback_id: str = "") -> FetchedMessage:
             date = parsedate_to_datetime(headers["date"])
         except (TypeError, ValueError):
             date = None
+        # A Date header without a zone parses to a naive datetime; make it aware (UTC)
+        # so sorting never mixes naive and aware values and raises TypeError.
+        if date is not None and date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
     precedence = headers.get("precedence")
     return FetchedMessage(
         id=gmail_id,
@@ -297,6 +301,14 @@ class McpClient:
         allow_insecure_private: bool = False,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        """Configure the client; no connection is opened until ``connect()``.
+
+        ``url`` is the gateway's MCP endpoint and ``token`` the bearer credential sent
+        on every call. ``timeout`` is per-request seconds. ``allow_insecure_private``
+        permits plain HTTP to a loopback/RFC1918 host (off by default; see
+        ``ensure_transport_secure``). ``transport`` injects an httpx transport for
+        tests and is ``None`` in production (a real HTTP transport is used).
+        """
         self._url = url
         self._timeout = timeout
         self._allow_insecure_private = allow_insecure_private

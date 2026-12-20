@@ -92,6 +92,24 @@ all come from config and the environment, never the image (O1); the token itself
 read from that file, never from the TOML or an env value (P1). The shipped
 `bento.toml` carries only safe defaults and names nothing private.
 
+By default the pass logs only non-content metadata — thread id, the skip/draft
+reason, and counts (K8). The full would-draft preview (subject, sender, summary and
+the reply body) is mailbox content, so it is shown only with `-v`/`--verbose`, for an
+operator proving the tool against a real inbox.
+
+### Exit codes (K3)
+
+Every `bento` command uses the same exit codes, so a scheduler and the Nagios check
+can key on them:
+
+| Code | Meaning |
+|------|---------|
+| `0`  | success — the pass completed with no errors |
+| `1`  | the pass completed but one or more threads errored (e.g. a gateway write failed); drafting continued past them |
+| `2`  | the command could not run — a configuration or gateway-connection failure, or a not-yet-wired command |
+
+In `--loop` mode the process keeps running across passes and only a signal stops it.
+
 ## Running the triage pass (`bento run`)
 
 Bento runs as a container image (`quay.io/crunchtools/bento`) on a **fleet

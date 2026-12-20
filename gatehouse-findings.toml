@@ -1,0 +1,13 @@
+# Gatehouse findings judged by hand; each carries its reason. Genuine defects are
+# fixed in the code, not listed here -- these are by-design limitations and false
+# positives only.
+
+# -- draft-then-label is two writes; the gateway has no atomic create+label and no
+#    draft-delete, so the partial-failure window cannot be closed in Phase 1 --
+[[findings]]
+agent = "bugs"
+category = "bug"
+file = "src/bento/predraft.py"
+evidence = "mail.create_draft(spec)\nif drafted_label_id:\n    mail.tag(thread.latest.id, drafted_label_id)"
+status = "not-a-bug"
+reason = "Fully preventing this needs an atomic create-plus-label or a draft-delete, and the MCP gateway exposes neither -- the same constraint that removed --redo in this PR. The window is narrow (a tag failure in the instant after a successful create), its worst case is one duplicate draft a human bins while reviewing drafts, and nothing is ever sent. Idempotency stays on the Bento/Drafted label; replacing an existing draft arrives with draft-delete in a later phase (DESIGN.md Phase 1)."

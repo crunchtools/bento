@@ -67,9 +67,10 @@ def needs_reply(thread: Thread, owner_address: str, rules: RuleEngine | None) ->
     1. If the owner sent the latest message, the ball is in the other court -- skip.
     2. If a rule settles the latest message below ``@Action`` (newsletter, list,
        calendar noise, FYI), it does not want a reply -- skip.
-    3. Otherwise the recipient gate decides: a reply is needed only if the owner is a
-       direct ``To:`` recipient and it is not list mail -- the same bar ``@Action``
-       must clear.
+    3. A reply is drafted only when the recipient gate clears -- the owner is a direct
+       ``To:`` recipient and it is not list mail. A rule's ``@Action`` qualifies a
+       thread but still passes through that gate, so a reply is never drafted for list
+       or CC-only mail; with no matching rule the gate alone decides.
     """
     latest = thread.latest
     owner = owner_address.lower()
@@ -77,17 +78,22 @@ def needs_reply(thread: Thread, owner_address: str, rules: RuleEngine | None) ->
         return ReplyDecision(False, "awaiting-them: latest message is the owner's")
 
     projection = latest.projection()
+    gate_wants_reply = recipient_ceiling(projection, owner) is Label.ACTION
     if rules is not None:
         outcome = rules.classify(projection)
         if isinstance(outcome.result, Label):
             if outcome.result is Label.ACTION:
-                return ReplyDecision(True, f"rule:{outcome.rule_name}")
+                # A rule can qualify a thread, but the pre-drafter still only drafts
+                # when the owner is a direct recipient -- never list or CC-only mail.
+                if gate_wants_reply:
+                    return ReplyDecision(True, f"rule:{outcome.rule_name}")
+                return ReplyDecision(False, f"rule:{outcome.rule_name} but not a direct recipient")
             return ReplyDecision(False, f"rule:{outcome.rule_name}->{LABEL_NAMES[outcome.result]}")
         # SEND_TO_JUDGMENT or no match: fall through to the gate.
         if outcome.result == SEND_TO_JUDGMENT:
             log.debug("thread %s deferred by rule %s", thread.thread_id, outcome.rule_name)
 
-    if recipient_ceiling(projection, owner) is Label.ACTION:
+    if gate_wants_reply:
         return ReplyDecision(True, "direct-to-owner")
     return ReplyDecision(False, "not a direct recipient")
 
@@ -143,17 +149,16 @@ def run(
             break
         summary.considered += 1
         decision = needs_reply(thread, owner, rules)
-        subject = thread.subject[:70]
         if not decision.needed:
             summary.skipped += 1
-            log.info("skip  [%s] %s (%s)", thread.thread_id, subject, decision.reason)
+            log.info("skip  [%s] (%s)", thread.thread_id, decision.reason)
             continue
 
         try:
             result = drafter.draft(thread, config.voice, owner)
         except Exception:  # one bad thread must not abort the whole pass
             summary.errors += 1
-            log.exception("error [%s] %s: drafting failed", thread.thread_id, subject)
+            log.exception("error [%s]: drafting failed", thread.thread_id)
             continue
 
         spec = build_draft_spec(thread, result.reply)
@@ -167,26 +172,35 @@ def run(
             if drafted_label_id:
                 mail.tag(thread.latest.id, drafted_label_id)
             summary.drafted += 1
-            log.info("draft [%s] %s -> wrote reply to %s", thread.thread_id, subject, spec.to)
+            log.info("draft [%s] -> wrote reply", thread.thread_id)
         except MailError:
             summary.errors += 1
-            log.exception("error [%s] %s: write failed", thread.thread_id, subject)
+            log.exception("error [%s]: write failed", thread.thread_id)
 
     return summary
 
 
 def _log_dry_run(thread: Thread, decision: ReplyDecision, summary: str, body: str) -> None:
-    latest = thread.latest
-    preview = body.strip()
-    if len(preview) > _PREVIEW_CHARS:
-        preview = preview[:_PREVIEW_CHARS] + "\n[...truncated...]"
+    """Log what a thread would get, metadata-only by default (K8: no personal data in
+    logs). The full draft preview -- subject, sender, summary and body -- is mailbox
+    content, so it is emitted only at DEBUG (``bento draft -v``) for an operator
+    proving the tool against a real inbox."""
+    reply = body.strip()
     log.info(
-        "WOULD DRAFT [%s] %s\n  from: %s\n  reason: %s\n  summary: %s\n  --- reply ---\n%s\n  "
-        "--- end reply ---",
+        "would-draft [%s] (%s) -- reply %d chars, summary %d chars",
         thread.thread_id,
-        thread.subject[:70],
-        latest.sender,
         decision.reason,
-        summary or "(none)",
-        preview,
+        len(reply),
+        len(summary),
     )
+    if log.isEnabledFor(logging.DEBUG):
+        preview = reply if len(reply) <= _PREVIEW_CHARS else reply[:_PREVIEW_CHARS] + "\n[...]"
+        log.debug(
+            "WOULD DRAFT [%s]\n  from: %s\n  subject: %s\n  summary: %s\n"
+            "  --- reply ---\n%s\n  --- end reply ---",
+            thread.thread_id,
+            thread.latest.sender,
+            thread.subject[:70],
+            summary or "(none)",
+            preview,
+        )

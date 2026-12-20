@@ -167,6 +167,19 @@ def test_thread_ordering_and_latest():
     assert thread.subject == "Second"
 
 
+def test_date_without_timezone_parses_as_aware():
+    # A Date header with no zone must become tz-aware, or sorting it against the aware
+    # epoch/other messages would raise TypeError.
+    block = (
+        "Message ID: m1\nSubject: Hi\nFrom: a@x.com\n"
+        "Date: Fri, 18 Dec 2026 09:00:00\nTo: owner@example.com\n\n"
+        "--- BODY ---\nhello\n"
+    )
+    [msg] = parse_messages(block)
+    assert msg.date is not None
+    assert msg.date.tzinfo is not None
+
+
 def test_undated_messages_sort_first_so_a_dated_one_is_latest():
     # An undated message is treated as oldest and keeps its input order, so a dated
     # message is always preferred as ``latest`` rather than a date-less one.

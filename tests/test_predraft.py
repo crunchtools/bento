@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import logging
 from datetime import datetime, timedelta
 
 from bento.config import Config
@@ -50,6 +51,16 @@ def test_rule_action_needs_reply():
     decision = needs_reply(t, OWNER, rules)
     assert decision.needed is True
     assert "boss" in decision.reason
+
+
+def test_rule_action_still_requires_recipient_gate():
+    # A rule marks the thread @Action, but the owner is only CC'd -> the recipient
+    # gate still blocks the draft, so no reply for list/CC-only mail.
+    rules = RuleEngine.from_raw(
+        [{"name": "boss", "when": {"sender_equals": "boss@x.com"}, "then": "@Action"}]
+    )
+    t = thread_of(fetched("m1", sender="boss@x.com", to=("other@x.com",), cc=(OWNER,)))
+    assert needs_reply(t, OWNER, rules).needed is False
 
 
 def test_no_rule_direct_to_owner_needs_reply():
@@ -146,6 +157,17 @@ def test_write_failure_counts_as_error_and_continues():
     assert summary.errors == 2
     assert summary.drafted == 0
     assert mail.tag_calls == []
+
+
+def test_dry_run_logs_metadata_not_mailbox_content(caplog):
+    # K8: the default dry-run log carries counts and a reason, never the draft body.
+    body_text = "CONFIDENTIAL-REPLY-BODY-do-not-log"
+    mail = FakeMail([_reply_thread("t1")])
+    with caplog.at_level(logging.INFO, logger="bento.predraft"):
+        predraft_run(_cfg(), mail, FakeDrafter(reply=body_text), None, DraftOptions(dry_run=True))
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "would-draft" in logged
+    assert body_text not in logged
 
 
 def test_format_line_shapes():
