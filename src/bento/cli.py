@@ -107,6 +107,8 @@ def _run_draft(args: argparse.Namespace) -> int:
         log.warning("live mode: drafts WILL be written to Gmail")
 
     def one_pass() -> int:
+        """Run one pre-drafting pass over a fresh gateway connection, print the summary
+        line, and return 0, or 1 if any thread errored."""
         with McpClient(
             rt.url,
             rt.credential,
@@ -148,6 +150,9 @@ def _run_gateway_command(command: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point. Parses ``argv`` (defaulting to ``sys.argv``), dispatches the
+    subcommand, and returns the process exit code (0 ok, 1 pass with errors, 2 could
+    not run); see the README's exit-code table."""
     parser = argparse.ArgumentParser(prog="bento", description="Rules-first inbox triage.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("run", help="run one triage pass over the inbox")

@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timedelta
 
 from bento.config import Config
-from bento.predraft import DraftOptions, _search_query, needs_reply
+from bento.predraft import _MAX_REPLY_CHARS, DraftOptions, _search_query, needs_reply
 from bento.predraft import run as predraft_run
 from bento.rules import RuleEngine
 
@@ -133,6 +133,15 @@ def test_max_threads_cap_is_respected():
     assert summary.would_draft == 2
 
 
+def test_newest_threads_are_drafted_first_when_capped():
+    # Higher offset = newer; with a cap of 2 the two newest threads are the ones the
+    # drafter sees, confirming the newest-first sort actually drives selection.
+    threads = [_reply_thread(f"t{i}", offset=i) for i in range(4)]
+    drafter = FakeDrafter()
+    predraft_run(_cfg(max_threads=2), FakeMail(threads), drafter, None, DraftOptions(dry_run=True))
+    assert drafter.calls == ["t3", "t2"]
+
+
 def test_drafter_error_counts_and_continues():
     threads = [
         _reply_thread("good1", offset=0),
@@ -180,6 +189,16 @@ def test_tag_failure_after_create_counts_error_and_continues():
     assert summary.errors == 2
     assert summary.drafted == 0
     assert len(mail.create_draft_calls) == 2
+
+
+def test_oversized_model_reply_is_rejected_without_writing():
+    # A2: a reply past the size ceiling fails validation, so nothing is written.
+    mail = FakeMail([_reply_thread("t1")])
+    drafter = FakeDrafter(reply="x" * (_MAX_REPLY_CHARS + 1))
+    summary = predraft_run(_cfg(), mail, drafter, None, DraftOptions(dry_run=False))
+    assert summary.errors == 1
+    assert summary.drafted == 0
+    assert mail.create_draft_calls == []
 
 
 def test_dry_run_logs_metadata_not_mailbox_content(caplog):

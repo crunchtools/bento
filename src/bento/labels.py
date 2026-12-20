@@ -28,6 +28,7 @@ class Label(Enum):
 
     @property
     def rung(self) -> int:
+        """This label's rung on the precedence ladder; higher wins."""
         return self.value
 
     def __lt__(self, other: object) -> bool:

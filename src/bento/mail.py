@@ -118,10 +118,12 @@ class Thread:
 
     @property
     def latest(self) -> FetchedMessage:
+        """The most recent message in the thread (the one a reply answers)."""
         return self.sorted_messages[-1]
 
     @property
     def subject(self) -> str:
+        """The latest message's subject."""
         return self.latest.subject
 
 
@@ -330,6 +332,9 @@ class McpClient:
         self.close()
 
     def connect(self) -> None:
+        """Open the HTTP client and perform the MCP ``initialize`` handshake, capturing
+        the session id. Refuses an insecure URL before sending the token, and closes the
+        client if the handshake fails. Normally used via the context manager."""
         # Guard the transport before the token is ever put on the wire.
         ensure_transport_secure(self._url, allow_insecure_private=self._allow_insecure_private)
         self._client = httpx.Client(timeout=self._timeout, transport=self._transport)
@@ -351,6 +356,7 @@ class McpClient:
             raise
 
     def close(self) -> None:
+        """Close the HTTP client if one is open; safe to call more than once."""
         if self._client is not None:
             self._client.close()
             self._client = None
@@ -390,7 +396,8 @@ class McpClient:
         except httpx.HTTPError as exc:
             raise MailError(f"gateway request failed: {exc}") from exc
         if resp.status_code >= 400:
-            raise MailError(f"gateway returned HTTP {resp.status_code}: {resp.text[:200]}")
+            # The response body can echo mailbox content; log only the status (K8).
+            raise MailError(f"gateway returned HTTP {resp.status_code}")
         return resp
 
     @staticmethod
@@ -401,7 +408,10 @@ class McpClient:
         if payload is None:
             return {}
         if "error" in payload:
-            raise MailError(f"gateway JSON-RPC error: {payload['error']}")
+            # Report only the numeric code; the error message can carry mailbox data.
+            err = payload["error"]
+            code = err.get("code") if isinstance(err, dict) else None
+            raise MailError(f"gateway JSON-RPC error (code {code})")
         result = payload.get("result", {})
         return result if isinstance(result, dict) else {}
 
@@ -422,7 +432,7 @@ def _decode_rpc_body(resp: httpx.Response) -> dict[str, Any] | None:
     try:
         body = resp.json()
     except json.JSONDecodeError as exc:
-        raise MailError(f"gateway returned non-JSON body: {resp.text[:200]}") from exc
+        raise MailError("gateway returned a non-JSON body") from exc
     return body if isinstance(body, dict) else None
 
 
@@ -479,6 +489,8 @@ class McpMail:
         return self._label_ids
 
     def ensure_label(self, name: str) -> str:
+        """Return the id of label ``name``, creating it (and refreshing the cache) if it
+        does not exist; raises ``MailError`` if creation does not take."""
         labels = self._labels()
         if name in labels:
             return labels[name]
@@ -490,6 +502,7 @@ class McpMail:
         return labels[name]
 
     def search(self, query: str, limit: int) -> list[Hit]:
+        """Return up to ``limit`` message hits matching the Gmail ``query``."""
         text = self._client.call_tool("search_gmail_messages", {"query": query, "page_size": limit})
         return parse_search(text)
 
@@ -527,6 +540,8 @@ class McpMail:
         return [t for t in threads.values() if t.thread_id in in_scope]
 
     def create_draft(self, spec: DraftSpec) -> str:
+        """Write a reply draft on the thread and return the gateway's draft id. The
+        original is quoted and, when known, ``in_reply_to`` threads the reply."""
         args: dict[str, Any] = {
             "subject": spec.subject,
             "body": spec.body,
@@ -539,6 +554,7 @@ class McpMail:
         return self._client.call_tool("draft_gmail_message", args)
 
     def tag(self, message_id: str, label_id: str) -> None:
+        """Add label ``label_id`` to message ``message_id``."""
         self._client.call_tool(
             "modify_gmail_message_labels",
             {"message_id": message_id, "add_label_ids": [label_id]},

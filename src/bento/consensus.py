@@ -36,7 +36,9 @@ from .verdict import Verdict
 class Classifier(Protocol):
     """Anything that can propose a label for a message (a model vote, a fake)."""
 
-    def classify(self, message: Message) -> Verdict: ...
+    def classify(self, message: Message) -> Verdict:
+        """Return this voter's proposed label and confidence for ``message``."""
+        ...
 
 
 class ConsensusClassifier:
@@ -53,6 +55,8 @@ class ConsensusClassifier:
         self._escalator = escalator
 
     def classify(self, message: Message) -> Verdict:
+        """Tally the voters into one verdict: unanimous applies, a split escalates or
+        falls back to plurality (lower label on a tie)."""
         votes = [voter.classify(message) for voter in self._voters]
         counts = Counter(vote.label for vote in votes)
         top_label, top_count = counts.most_common(1)[0]

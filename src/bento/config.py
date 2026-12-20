@@ -45,6 +45,15 @@ def _read_secret_file(path_str: str, *, what: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
+def _require_value_or_env(explicit: str, env_var: str, *, missing: str) -> str:
+    """The explicit value if set, else ``$env_var``; raises ``ConfigError(missing)`` if
+    neither is set."""
+    value = explicit or os.environ.get(env_var, "")
+    if not value:
+        raise ConfigError(missing)
+    return value
+
+
 @dataclass(frozen=True)
 class MailConfig:
     """How Bento reaches Gmail. Phase 1 ships only the MCP-gateway backend."""
@@ -65,12 +74,13 @@ class MailConfig:
     allow_insecure_private: bool = False
 
     def resolve_url(self) -> str:
-        url = self.url or os.environ.get(self.url_env, "")
-        if not url:
-            raise ConfigError(
-                f"no MCP gateway URL: set [mail.mcp].url or the ${self.url_env} env var"
-            )
-        return url
+        """The gateway URL: the explicit ``url`` if set, else ``$url_env``. Raises
+        ``ConfigError`` if neither is set."""
+        return _require_value_or_env(
+            self.url,
+            self.url_env,
+            missing=f"no MCP gateway URL: set [mail.mcp].url or the ${self.url_env} env var",
+        )
 
     def resolve_credential(self) -> str:
         """Read the gateway bearer token from its file (P1: secrets as files).
@@ -79,11 +89,13 @@ class MailConfig:
         leading ``Bearer `` in the file is tolerated and stripped. Raises
         ``ConfigError`` if no path is configured or the file does not exist.
         """
-        path_str = self.credential_file or os.environ.get(self.credential_file_env, "")
-        if not path_str:
-            raise ConfigError(
+        path_str = _require_value_or_env(
+            self.credential_file,
+            self.credential_file_env,
+            missing=(
                 f"no MCP credential: set [mail.mcp].credential_file or ${self.credential_file_env}"
-            )
+            ),
+        )
         raw = _read_secret_file(path_str, what="credential file")
         # Accept either a bare credential or a full "Bearer <credential>" line.
         return raw.split(None, 1)[1].strip() if raw.lower().startswith("bearer ") else raw
@@ -108,14 +120,17 @@ class ModelConfig:
     max_tokens: int = DEFAULT_MAX_TOKENS
 
     def resolve_vertex_project(self) -> str:
-        project = self.vertex_project or os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID", "")
-        if not project:
-            raise ConfigError(
-                "no Vertex project: set [model].vertex_project or $ANTHROPIC_VERTEX_PROJECT_ID"
-            )
-        return project
+        """The Vertex project: the explicit ``vertex_project`` if set, else
+        ``$ANTHROPIC_VERTEX_PROJECT_ID``. Raises ``ConfigError`` if neither is set."""
+        return _require_value_or_env(
+            self.vertex_project,
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            missing="no Vertex project: set [model].vertex_project or $ANTHROPIC_VERTEX_PROJECT_ID",
+        )
 
     def resolve_anthropic_key(self) -> str:
+        """The Anthropic API key read from ``anthropic_api_key_file``. Raises
+        ``ConfigError`` if the file is not configured or does not exist."""
         if not self.anthropic_api_key_file:
             raise ConfigError("[model].anthropic_api_key_file is required for backend 'anthropic'")
         return _read_secret_file(self.anthropic_api_key_file, what="anthropic_api_key_file")
@@ -140,6 +155,7 @@ class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
 
     def require_owner(self) -> str:
+        """The mailbox owner address, lower-cased. Raises ``ConfigError`` if it is unset."""
         if not self.owner_address:
             raise ConfigError("[gmail].address (the mailbox owner) is required")
         return self.owner_address.lower()

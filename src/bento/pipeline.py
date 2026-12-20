@@ -33,13 +33,23 @@ from .verdict import SEND_TO_JUDGMENT
 class MailReader(Protocol):
     """Reads the three message sets a run needs. Headers only; never the body."""
 
-    def labeled_inbox(self) -> list[Message]: ...
-    def archived_labeled(self) -> list[Message]: ...
-    def untriaged_inbox(self) -> list[Message]: ...
+    def labeled_inbox(self) -> list[Message]:
+        """Inbox messages that already carry an action label."""
+        ...
+
+    def archived_labeled(self) -> list[Message]:
+        """Archived (out-of-inbox) messages that still carry an action label."""
+        ...
+
+    def untriaged_inbox(self) -> list[Message]:
+        """Inbox messages that carry no action label yet."""
+        ...
 
 
 @dataclass
 class Plan:
+    """A computed triage pass: the label operations to apply plus the run summary."""
+
     ops: list[LabelOp]
     summary: RunSummary
 
@@ -105,6 +115,7 @@ class Pipeline:
         return Plan(ops=ops, summary=summary)
 
     def run(self, reader: MailReader, applier: Applier) -> RunSummary:
+        """Compute the plan and apply it through ``applier``, returning the run summary."""
         plan = self.plan(reader)
         applier.apply(plan.ops)
         return plan.summary

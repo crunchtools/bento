@@ -35,6 +35,7 @@ class LabelOp:
     reason: str = ""
 
     def is_noop(self) -> bool:
+        """True when the op adds and removes nothing, so the applier can skip it."""
         return not self.add and not self.remove
 
 
@@ -58,6 +59,7 @@ class ThreadIndex:
         return index
 
     def current_label(self, thread_id: str) -> Label | None:
+        """The thread's highest current action label, or None if it carries none."""
         return highest(self.thread_labels.get(thread_id, set()))
 
     def reconcile(self) -> list[LabelOp]:

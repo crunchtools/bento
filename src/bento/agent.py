@@ -49,12 +49,18 @@ REPLY:
 
 @dataclass(frozen=True)
 class DraftResult:
+    """A drafted reply: the model's one-line summary and the reply body text."""
+
     summary: str
     reply: str
 
 
 class Drafter(Protocol):
-    def draft(self, thread: Thread, voice: str, owner: str) -> DraftResult: ...
+    """Anything that reads a thread and returns draft reply text (a real model, a fake)."""
+
+    def draft(self, thread: Thread, voice: str, owner: str) -> DraftResult:
+        """Summarise ``thread`` and return a reply drafted in ``voice`` for ``owner``."""
+        ...
 
 
 def render_thread(thread: Thread) -> str:
@@ -102,6 +108,7 @@ class ClaudeDrafter:
         self._max_tokens = max_tokens
 
     def draft(self, thread: Thread, voice: str, owner: str) -> DraftResult:
+        """Call the model on the rendered thread and parse out the summary and reply."""
         system = _SYSTEM.format(owner=owner, voice=voice)
         message = self._client.messages.create(
             model=self._model,

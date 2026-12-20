@@ -16,6 +16,8 @@ from .labels import LABEL_NAMES, Label
 
 @dataclass
 class RunSummary:
+    """Tallies for one triage pass: labels applied and the bookkeeping counts behind them."""
+
     tagged: Counter[Label] = field(default_factory=Counter)
     reconciled: int = 0
     corrected: int = 0
@@ -26,9 +28,11 @@ class RunSummary:
 
     @property
     def total_tagged(self) -> int:
+        """The total number of messages tagged across all labels this run."""
         return sum(self.tagged.values())
 
     def format_line(self) -> str:
+        """Render the single-line run summary the scheduler and Nagios key on."""
         parts = ", ".join(
             f"{count} {LABEL_NAMES[label]}"
             for label in sorted(self.tagged, reverse=True)

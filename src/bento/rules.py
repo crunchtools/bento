@@ -61,6 +61,7 @@ class Rule:
             raise ValueError(f"rule {self.name!r} has no predicates; it would match everything")
 
     def matches(self, message: Message) -> bool:
+        """True when every predicate in ``when`` holds for ``message`` (a conjunction)."""
         return all(_CHECKS[predicate](value, message) for predicate, value in self.when.items())
 
 
@@ -123,9 +124,11 @@ class RuleEngine:
 
     @classmethod
     def from_raw(cls, raw: list[dict[str, Any]]) -> RuleEngine:
+        """Build an engine from parsed YAML rows, validating each into a ``Rule``."""
         return cls(parse_rules(raw))
 
     def classify(self, message: Message) -> RuleOutcome:
+        """Return the first matching rule's outcome, or an empty outcome if none match."""
         for rule in self._rules:
             if rule.matches(message):
                 return RuleOutcome(result=rule.result, rule_name=rule.name)

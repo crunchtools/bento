@@ -28,7 +28,9 @@ class LabelWriter(Protocol):
     """Applies label operations to the mailbox. The implementation resolves the
     ``Label`` enum to the account's Gmail label IDs by name at runtime."""
 
-    def apply(self, ops: list[LabelOp]) -> int: ...
+    def apply(self, ops: list[LabelOp]) -> int:
+        """Execute the label operations against the mailbox and return the count applied."""
+        ...
 
 
 def resolve_candidate(
@@ -65,6 +67,7 @@ class Applier:
         self._writer = writer
 
     def apply(self, ops: list[LabelOp]) -> int:
+        """Drop no-op operations and write the rest, returning the number applied."""
         real = [op for op in ops if not op.is_noop()]
         if not real:
             return 0
