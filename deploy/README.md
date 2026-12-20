@@ -13,7 +13,7 @@ Files:
 | File | What it is | Where it goes |
 |------|------------|---------------|
 | `bento-draft.container` | Rootless Quadlet: one dry-run `bento draft` pass | `~/.config/containers/systemd/` on the service user |
-| `bento-draft.timer` | Fires the pass every 15 minutes | `~/.config/containers/systemd/` (or `~/.config/systemd/user/`) |
+| `bento-draft.timer` | Fires the pass every 15 minutes | `~/.config/systemd/user/` (NOT the Quadlet dir -- the generator ignores `.timer` files) |
 | `bento.toml.example` | Config overlay example (no private values) | copy to `~/.config/bento/bento.toml`, fill in the private values |
 | `../examples/rules.example.yaml` | The shipped example rules (carries the no-reply -> @FYI rule) | the private host rules go in `~/.config/bento/rules.yaml` |
 

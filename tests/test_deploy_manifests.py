@@ -52,6 +52,8 @@ def test_overlay_example_parses_and_is_dry_run():
     assert cfg.mail.allow_insecure_private is True
     assert cfg.model.model == "claude-sonnet-4-6"
     assert cfg.model.vertex_region == "global"
+    # The overlay must point at the dedicated bento gateway profile endpoint.
+    assert cfg.mail.resolve_url().endswith("/gateway/bento/mcp")
     # The public example must carry no mailbox owner or private rules path (P2/P3/P4).
     assert cfg.owner_address == ""
     assert cfg.rules_file == ""
