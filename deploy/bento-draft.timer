@@ -1,0 +1,29 @@
+# Run the Bento dry-run pre-drafter every 15 minutes.
+#
+# Pairs with bento-draft.container (the generated bento-draft.service). This is the
+# per-host timer the brief asks for during the DRY-RUN proving phase. The repo's
+# standing position (README, constitution O5) is that the live triage pass belongs on
+# the fleet scheduler with a Nagios check, never a silent per-host timer -- so Prime
+# adds that Nagios check before `--write` is ever enabled. Until then this timer only
+# drives dry runs, which write nothing.
+#
+# Install: copy to ~/.config/systemd/user/ (a plain systemd unit -- NOT the Quadlet
+# directory, which the generator would ignore), `systemctl --user daemon-reload`,
+# `systemctl --user enable --now bento-draft.timer`.
+
+[Unit]
+Description=Run the Bento dry-run pre-drafter every 15 minutes
+Documentation=https://github.com/crunchtools/bento
+
+[Timer]
+# First pass shortly after boot, then every 15 minutes measured from the last start.
+OnBootSec=2min
+OnUnitActiveSec=15min
+# A small jitter so a fleet of hosts never hits the gateway in lockstep.
+RandomizedDelaySec=30s
+# Catch up one missed run (e.g. the host was asleep) rather than skipping silently.
+Persistent=true
+Unit=bento-draft.service
+
+[Install]
+WantedBy=timers.target
