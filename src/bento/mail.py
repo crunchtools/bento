@@ -22,7 +22,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
@@ -519,7 +519,7 @@ class McpMail:
         threads: dict[str, Thread] = {}
         for msg in parse_messages(text):
             thread_id = wanted.get(msg.id, msg.thread_id or msg.id)
-            placed = FetchedMessage(**{**msg.__dict__, "thread_id": thread_id})
+            placed = replace(msg, thread_id=thread_id)
             threads.setdefault(thread_id, Thread(thread_id=thread_id)).messages.append(placed)
         # Only in-scope threads are returned (``wanted`` is seeded from the hits).
         return [t for t in threads.values() if t.thread_id in in_scope]

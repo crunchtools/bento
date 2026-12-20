@@ -159,6 +159,18 @@ def test_write_failure_counts_as_error_and_continues():
     assert mail.tag_calls == []
 
 
+def test_empty_model_reply_is_rejected_without_writing():
+    # A2: an empty (or whitespace-only) model reply fails validation, so nothing is
+    # written -- it is counted as an error and the pass continues.
+    mail = FakeMail([_reply_thread("t1")])
+    summary = predraft_run(
+        _cfg(), mail, FakeDrafter(reply="   "), None, DraftOptions(dry_run=False)
+    )
+    assert summary.errors == 1
+    assert summary.drafted == 0
+    assert mail.create_draft_calls == []
+
+
 def test_dry_run_logs_metadata_not_mailbox_content(caplog):
     # K8: the default dry-run log carries counts and a reason, never the draft body.
     body_text = "CONFIDENTIAL-REPLY-BODY-do-not-log"

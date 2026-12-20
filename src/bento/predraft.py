@@ -37,6 +37,9 @@ log = logging.getLogger("bento.predraft")
 _EPOCH = datetime.fromtimestamp(0, tz=UTC)
 # How much of a would-be draft to echo in a dry-run log line.
 _PREVIEW_CHARS = 1200
+# A sane ceiling on a drafted reply; a real reply is far smaller. Model output past
+# this, or empty, is refused before it can become a mailbox write (constitution A2).
+_MAX_REPLY_CHARS = 100_000
 
 
 @dataclass(frozen=True)
@@ -161,7 +164,19 @@ def run(
             log.exception("error [%s]: drafting failed", thread.thread_id)
             continue
 
-        spec = build_draft_spec(thread, result.reply)
+        # The write must be a deterministic step from validated output (A2): refuse an
+        # empty or implausibly large reply rather than writing the model's raw text.
+        reply = result.reply.strip()
+        if not reply or len(reply) > _MAX_REPLY_CHARS:
+            summary.errors += 1
+            log.error(
+                "error [%s]: model output failed validation (%d chars)",
+                thread.thread_id,
+                len(reply),
+            )
+            continue
+
+        spec = build_draft_spec(thread, reply)
         if options.dry_run:
             summary.would_draft += 1
             _log_dry_run(thread, decision, result.summary, spec.body)
