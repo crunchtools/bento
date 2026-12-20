@@ -55,6 +55,17 @@ repo-kinds = ["container-image", "autonomous-agent", "cli-tool"]
 # scanning nothing and calling it a pass. Same as the other fleet python repos.
 skip = ["semgrep"]
 
+[tool.sdlc.image]
+# Repo-specific image inputs, moved out of the retired container.yml into config
+# (the fleet ci.yml is one file, copied unchanged). Image under quay.io/crunchtools
+# (I3); the build is gated and promoted by the image/promote jobs at merge.
+image = "quay.io/crunchtools/bento"
+# Bento is a one-shot CLI (ENTRYPOINT ["bento"]); there is no server to boot, so the
+# boot gate runs the entrypoint and proves it and the packaged venv load. --help
+# parses and exits 0 without reaching the gateway or a model.
+boot = "command"
+boot-command = 'podman run --rm "$IMAGE" draft --help'
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
