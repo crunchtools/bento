@@ -23,6 +23,10 @@ from .mail import Thread
 
 # Keep the prompt bounded: a long quoted history adds cost without changing a reply.
 _MAX_BODY_CHARS = 6000
+# Cap how much earlier-message context the prompt carries, so a long thread cannot
+# produce an unbounded prompt: how many prior messages, and chars per snippet.
+_MAX_EARLIER_MESSAGES = 20
+_EARLIER_SNIPPET_CHARS = 300
 
 _SYSTEM = """You are Bento, an assistant that pre-writes email replies for {owner} to \
 review. You never send mail; a human reviews and sends every draft, so write a \
@@ -58,11 +62,14 @@ def render_thread(thread: Thread) -> str:
     msgs = thread.sorted_messages
     latest = msgs[-1]
     lines = [f"Subject: {latest.subject}", ""]
-    for m in msgs[:-1]:
+    # Oldest-first context, but only the most recent N earlier messages so a long
+    # thread cannot blow up the prompt.
+    earlier = msgs[:-1][-_MAX_EARLIER_MESSAGES:]
+    for m in earlier:
         who = m.sender_name or m.sender
         snippet = m.body.strip().replace("\n", " ")
-        lines.append(f"[earlier] {who}: {snippet[:300]}")
-    if len(msgs) > 1:
+        lines.append(f"[earlier] {who}: {snippet[:_EARLIER_SNIPPET_CHARS]}")
+    if earlier:
         lines.append("")
     who = latest.sender_name or latest.sender
     lines.append(f"Latest message from {who} <{latest.sender}>:")

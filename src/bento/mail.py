@@ -361,7 +361,9 @@ class McpClient:
         content = result.get("content") or []
         text = "".join(part.get("text", "") for part in content if isinstance(part, dict))
         if result.get("isError") or text.startswith("Error calling tool"):
-            raise MailError(f"gateway tool {name} failed: {text[:300]}")
+            # The error body can echo mailbox content (a query, an address); keep it
+            # out of the exception that callers log (K8) -- the tool name is enough.
+            raise MailError(f"gateway tool {name} returned an error")
         return text
 
     # -- internals --

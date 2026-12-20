@@ -44,6 +44,9 @@ _MAX_REPLY_CHARS = 100_000
 
 @dataclass(frozen=True)
 class ReplyDecision:
+    """The deterministic verdict on one thread: ``needed`` is whether to draft a reply,
+    ``reason`` records why (which rule, the gate, or why it was skipped)."""
+
     needed: bool
     reason: str
 
@@ -103,6 +106,10 @@ def needs_reply(thread: Thread, owner_address: str, rules: RuleEngine | None) ->
 
 @dataclass
 class DraftRun:
+    """Counters for one pass: threads ``considered``, drafts written (``drafted``) or
+    that would be written on a dry run (``would_draft``), threads ``skipped``, and
+    ``errors``. ``dry_run`` records which mode produced these counts."""
+
     considered: int = 0
     drafted: int = 0
     would_draft: int = 0
@@ -111,6 +118,7 @@ class DraftRun:
     dry_run: bool = True
 
     def format_line(self) -> str:
+        """The single machine-readable summary line printed to stdout (K3)."""
         wrote = self.would_draft if self.dry_run else self.drafted
         verb = "would-draft" if self.dry_run else "drafted"
         mode = " [dry-run]" if self.dry_run else ""
