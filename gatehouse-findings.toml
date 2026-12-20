@@ -58,3 +58,33 @@ file = "src/bento/agent.py"
 evidence = "client = Anthropic(api_key=config.resolve_anthropic_key())"
 status = "not-a-bug"
 reason = "Deliberate, documented design (DESIGN.md 4.2): the drafter reaches Claude via the user's OWN Vertex project through ADC, or the Anthropic API with the user's own key -- not an unaudited third-party egress. The content-bearing mailbox surface A3 most protects IS routed through the audited Trentina MCP gateway, and the model only returns draft text a human reviews before anything sends. Whether the model transport itself should also be gateway-mediated is an a2604 architecture question flagged to Prime, not an a2605 defect."
+
+# -- a2616: plain HTTP to the gateway is sanctioned for the private-network endpoint
+#    by bento's own transport guard; TLS termination is gateway infra Prime owns --
+[[findings]]
+agent = "security"
+category = "security"
+file = "deploy/bento.toml.example"
+evidence = "url = \"http://<gateway-host>:8019/gateway/bento/mcp\"\nallow_insecure_private = true\ncredential_file = \"/run/secrets/bento-mcp-token\""
+status = "not-a-bug"
+reason = "The bento endpoint speaks plain HTTP only on the gateway's private RFC1918 address -- exactly the case bento's own ensure_transport_secure (mail.py) sanctions behind the explicit allow_insecure_private opt-in, which is off by default. The bearer token never crosses a public network. The Dolza gateway is HTTP on the same private 10.x the seats already use (their own TRENTINA_MCP_URL), with no TLS terminator in front of it, and this is the brief-directed overlay. Fronting the gateway with HTTPS is gateway infrastructure Josui Prime owns, not this deployment overlay to invent."
+
+# -- a2616: the per-host timer is the brief's time-boxed DRY-RUN proving mechanism;
+#    O5 visibility/alerting is Prime's Nagios check, added before --write is ever on --
+[[findings]]
+agent = "constitution"
+category = "constitution"
+file = "deploy/bento-draft.timer"
+evidence = "OnBootSec=2min\nOnUnitActiveSec=15min"
+status = "not-a-bug"
+reason = "This is the brief-directed dry-run proving timer, not the live triage pass. It only ever runs `bento draft` WITHOUT --write, so it writes and sends nothing while the classifier is proven against the real inbox. O5's visibility and alerting are Prime's to add: the approved brief has Prime add the Nagios check and flip --write only on Scott's go, so the scheduled job becomes fleet-visible and alerted before it ever writes. The per-host timer is the time-boxed proving mechanism the approved plan specifies, and deploy/README.md states the live pass belongs on the fleet scheduler."
+
+# -- a2616: the deploy guide must state how Bento reaches the mailbox; it uses only a
+#    placeholder host and names no private host, IP, or address --
+[[findings]]
+agent = "constitution"
+category = "constitution"
+file = "deploy/README.md"
+evidence = "Bento reaches the work mailbox through a dedicated Trentina gateway profile, `bento`, on the deployment's gateway. Its endpoint is then `http://<gateway-host>:8019/gateway/bento/mcp`"
+status = "not-a-bug"
+reason = "A deploy guide must state how Bento reaches the mailbox -- the dedicated gateway profile and the endpoint shape -- or it cannot be followed. It names no private host, IP, or address: the host is the placeholder <gateway-host>, the real private host:port is host-only config kept out of this repo, and 'Trentina' plus the /gateway/<profile>/mcp path are the gateway's public API shape, not infrastructure identity. The committed deploy files are guarded by test_committed_deploy_files_name_nothing_private, which fails on any real address, private IP, or the host codename."

@@ -1,0 +1,47 @@
+# Bento config overlay -- DRY-RUN proving deployment.  EXAMPLE.
+#
+# This is the host overlay a live deployment mounts at /etc/bento/bento.toml. It
+# overrides only what the deployment needs; every other value falls back to the
+# shipped bento.toml default. The public repo names nothing private (constitution
+# P2/P3), so the real mailbox address and the private rules path are left blank here
+# and filled in only in the host copy -- which is never committed.
+#
+# The real host overlay sets:
+#   [gmail].address      = the owner's work mailbox            <- private, host-only
+#   [rules].file         = /etc/bento/rules.yaml (the private rules, mounted read-only)
+
+[gmail]
+# The mailbox owner. REQUIRED at run time; blank in this example (P2/P3). The host
+# copy sets the real work address.
+address = ""
+query = "in:inbox"
+drafted_label = "Bento/Drafted"
+max_threads_per_run = 20
+
+[rules]
+# The private deterministic rules, mounted into the container. The host copy points
+# this at /etc/bento/rules.yaml; the public repo ships only examples/rules.example.yaml
+# (which already carries the no-reply -> @FYI rule, `no-reply-notices`).
+file = ""
+
+[mail]
+backend = "mcp"
+[mail.mcp]
+# The gateway bento endpoint, on the dedicated `bento` profile (which Prime approves
+# and makes live). It is plain HTTP on the gateway's private (RFC1918) address, so the
+# insecure-private opt-in below is required. The real private host:port is host-only
+# config, filled in on deploy; this example shows the path shape only.
+url = "http://<gateway-host>:8019/gateway/bento/mcp"
+allow_insecure_private = true
+# The gateway bearer token is read from this FILE (P1), delivered by srv-secrets. Only
+# the location lives here, never the token.
+credential_file = "/run/secrets/bento-mcp-token"
+
+[model]
+# The drafter's Claude runs on the owner's own Vertex project via ADC (no API key).
+# The ADC is mounted read-only and GOOGLE_APPLICATION_CREDENTIALS points at it; the
+# project id comes from $ANTHROPIC_VERTEX_PROJECT_ID (set in the quadlet).
+backend = "vertex"
+model = "claude-sonnet-4-6"
+vertex_region = "global"
+max_tokens = 1024

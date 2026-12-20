@@ -1,0 +1,66 @@
+# Bento Phase-1 pre-drafter -- DRY-RUN proving deployment (Podman Quadlet).
+#
+# A rootless Quadlet that runs one `bento draft` pass (dry-run: logs the drafts it
+# WOULD write and touches nothing). It is driven by bento-draft.timer, not started at
+# boot -- there is no [Install] section here on purpose, so the timer is the only
+# thing that activates it. The generated unit is `bento-draft.service`.
+#
+# This is the safe proving ground before the first real write. `--write` is turned on
+# (and the Nagios health check added) only by Prime, on Scott's go -- never here.
+#
+# Everything private or per-host comes from mounted host config, never the image
+# (constitution O1): the mailbox address, gateway endpoint and rules live in the
+# config overlay; the bearer token is a mounted FILE (P1, never an env value); the
+# Vertex credentials are the ADC the container mounts read-only.
+#
+# Install: copy to ~/.config/containers/systemd/ on the service user,
+# `systemctl --user daemon-reload`, then enable the timer (see deploy/README.md).
+
+[Unit]
+Description=Bento Phase-1 pre-drafter -- one dry-run pass
+Documentation=https://github.com/crunchtools/bento
+# The mounted config and token must exist before a pass can run.
+After=network-online.target
+
+[Container]
+# Digest-pinned at deploy time: resolve the published 0.2.0 digest from quay (it is
+# authenticated; Prime has the pull secret) and pin it here as
+# quay.io/crunchtools/bento:0.2.0@sha256:<DIGEST>. The :0.2.0 tag alone is left here
+# only so this file is readable; a live deployment MUST pin the digest.
+Image=quay.io/crunchtools/bento:0.2.0
+# `bento draft` with no --write is a dry run: it logs the would-be drafts and writes
+# nothing. The owner, query, model and gateway all come from the mounted overlay.
+Exec=draft --config /etc/bento/bento.toml
+
+# Config overlay (host config: names the mailbox owner, the gateway bento endpoint,
+# and the token path). Never baked into the image.
+Volume=%h/.config/bento/bento.toml:/etc/bento/bento.toml:ro,Z
+# The private deterministic rules (real senders/domains). Host config, never in the
+# public image; the overlay points [rules].file at this path.
+Volume=%h/.config/bento/rules.yaml:/etc/bento/rules.yaml:ro,Z
+# The gateway bearer token, delivered as a FILE by srv-secrets (constitution P1:
+# secrets reach a service as files, never as env values). The overlay's
+# [mail.mcp].credential_file points at this in-container path.
+Volume=%t/secrets/bento-mcp-token:/run/secrets/bento-mcp-token:ro,Z
+# The owner's Vertex ADC, mounted read-only. The drafter uses it to reach Claude on
+# the owner's own project (no API key).
+Volume=/etc/gcloud/adc.json:/etc/gcloud/adc.json:ro,Z
+Environment=GOOGLE_APPLICATION_CREDENTIALS=/etc/gcloud/adc.json
+# The Vertex project the drafter's model runs in (config.py falls back to this env).
+# The real project id is host-only; set it to the owner's project on deploy.
+Environment=ANTHROPIC_VERTEX_PROJECT_ID=<vertex-project-id>
+
+# One machine-readable summary line to stdout, diagnostics to stderr -- both land in
+# the journal for the operator and (later) the Nagios check.
+LogDriver=journald
+
+[Service]
+# A dry-run pass is short-lived and exits; oneshot lets systemd and the timer treat a
+# clean exit as success rather than waiting for a readiness notification bento never
+# sends.
+Type=oneshot
+# Resource limits suited to the workload -- a small Python process that makes HTTPS
+# calls to the gateway and one model call per thread (constitution O3).
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=256
