@@ -35,7 +35,7 @@ ENV PATH="/app/venv/bin:$PATH"
 USER 1001
 
 LABEL name="bento" \
-      version="0.2.0" \
+      version="0.2.1" \
       summary="Rules-first, model-fallback inbox triage" \
       description="Labels a Gmail inbox for one-tap mobile triage: deterministic rules, a recipient gate, and decorrelated model consensus, with code holding the only write pen" \
       maintainer="crunchtools.com" \

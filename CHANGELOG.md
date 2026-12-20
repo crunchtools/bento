@@ -7,6 +7,19 @@ user's side (constitution R1).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-20
+
+### Added
+
+- Deployment manifests for running the Phase-1 pre-drafter against a live inbox in
+  dry-run: a rootless Podman Quadlet and a 15-minute systemd timer (`deploy/`), a config
+  overlay example, and a deploy guide covering the dedicated gateway profile (least
+  Gmail scope, no send, no delete) and how to prove one dry-run cycle writes nothing.
+
+### Fixed
+
+- CI now runs the sdlc 0.35.2 bootstrap image, which carries the fix for a lagging Hummingbird base image; the release build could not pass on the older pin.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
