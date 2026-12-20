@@ -1,0 +1,72 @@
+# Bento settings. These are the shipped defaults, written out so a change shows up
+# in a diff rather than only in the package. A live deployment overlays its own
+# values from host config (constitution O1); nothing private lives here -- no
+# address, no token, no private rules path.
+
+# --- Phase 1: the pre-drafter (bento draft) ---
+
+[gmail]
+# The mailbox owner. Required at run time; blank here because it is per-deployment
+# and the public repo names nothing private (P2/P3).
+address = ""
+# Which mail to consider. The drafted-label exclusion is added automatically for
+# idempotency, so this is just "what is in scope".
+query = "in:inbox"
+drafted_label = "Bento/Drafted"
+max_threads_per_run = 20
+
+[rules]
+# Optional: deterministic rules that mark a thread as needing a reply. With none,
+# the recipient gate alone decides. Point this at private host rules; the repo
+# ships only examples/rules.example.yaml (P4).
+file = ""
+
+[mail]
+backend = "mcp"   # Phase 1 reaches Gmail through an MCP gateway (DESIGN.md §4.1)
+[mail.mcp]
+# The gateway URL and credential are never in this file. url_env names the env var
+# that carries the URL (the seat's own gateway in dev). The bearer credential is read
+# from a FILE (constitution P1: secrets as files, never env values): credential_file
+# is its path, or set $BENTO_MCP_TOKEN_FILE. Only the location lives here, never the
+# token.
+url_env = "TRENTINA_MCP_URL"
+credential_file = ""
+# The bearer token must travel over HTTPS. Turn this on only for a dev gateway on
+# loopback or a private (RFC1918) address that speaks plain HTTP -- a deployment
+# overlay sets it; the shipped default is off.
+allow_insecure_private = false
+
+[model]
+# The drafter's Claude. 'vertex' uses the user's own project via ADC (no API key);
+# 'anthropic' is the API-key fallback. Which model ids a Vertex project exposes is
+# curated per deployment (DESIGN.md Risk 2), so the id is configured, not assumed.
+backend = "vertex"
+model = "claude-sonnet-4-6"
+vertex_region = "global"
+max_tokens = 1024
+voice = "concise, warm, direct, first person; no corporate throat-clearing"
+
+# --- Label triage (bento run) ---
+
+[consensus]
+# Decorrelated voters: the samples must actually differ (varied temperature or
+# mixed models), or counting them tells you nothing.
+samples = 3
+# A genuine split (any disagreement) escalates that one message to the stronger
+# model named below, which decides. Set to "" to disable and take the plurality.
+escalator = "gemini-pro"
+
+[consensus.voters]
+# model = temperature. Mixing cheap models and spreading temperature is what makes
+# the votes independent. Confirm exact model ids against the gateway at wiring time.
+"gemini-flash@0.2" = 1
+"gemini-flash@0.6" = 1
+"gemini-flash@1.0" = 1
+
+[apply]
+# @Action below this consensus confidence is lowered to @Read (the costly error is
+# a false @Action). Starts at 0 -- trust the consensus -- and is raised only from
+# the false-negative rate `bento measure` reports on real triaged mail (C2/G2).
+action_confidence_floor = 0.0
+# Cap on messages classified per run, so a backlog can never run unbounded.
+max_messages_per_run = 150

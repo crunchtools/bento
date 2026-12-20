@@ -1,0 +1,96 @@
+# Gourmand exceptions. Each entry is a finding reviewed by hand and kept on
+# purpose; the justification says why. Genuine code smells are fixed in the code,
+# not listed here -- these are by-design choices and false positives only.
+
+# -- ruff runs inside the sdlc-commit hook, not as a standalone pre-commit id --
+[[exceptions]]
+check = "linter_configuration"
+path = ".pre-commit-config.yaml"
+pattern = "ruff-check"
+justification = "ruff runs inside the sdlc-commit hook from crunchtools/python-sdlc (configured by [tool.ruff] in pyproject.toml); Gourmand looks for a literal ruff-check hook id, which this toolchain does not use."
+classification = "by_design"
+
+# -- the design document is a real design document, kept at the repo root --
+[[exceptions]]
+check = "CH008-summary_litter"
+path = "DESIGN.md"
+justification = "The committed Bento v2 design (Ashigaru a2604): architecture, backends, phased build plan and open risks. It is durable design documentation, not an agent status report, and is referenced throughout the code and README."
+classification = "by_design"
+
+# -- the one machine-readable summary line goes to stdout; diagnostics to stderr --
+[[exceptions]]
+check = "CH007-print_alongside_logger"
+path = "src/bento/cli.py"
+justification = "Constitution K3: the single machine-readable summary line is printed to stdout for the fleet scheduler and Nagios to key on, deliberately separate from the human diagnostics the logger sends to stderr. Routing the summary through the logger would corrupt the line with timestamps and levels."
+classification = "by_design"
+
+# -- documented configuration env vars, not hidden toggles --
+[[exceptions]]
+check = "EV013-hidden_env_config"
+path = "src/bento/config.py"
+justification = "ANTHROPIC_VERTEX_PROJECT_ID is the standard Vertex ADC project variable (DESIGN.md §4.2); BENTO_CONFIG is the documented config-path override. Both are documented in bento.toml and the README, and are the normal credential/config inputs for a container, not undocumented behavior switches."
+classification = "by_design"
+
+# -- an MCP protocol revision identifier, not a calendar year --
+[[exceptions]]
+check = "CQ013-hardcoded_years"
+path = "src/bento/mail.py"
+pattern = "2025"
+justification = "The 2025 is part of the MCP spec revision string (2025-06-18) this client negotiates in `initialize`. It is a protocol version identifier defined by the Model Context Protocol, not a date that goes stale."
+classification = "by_design"
+
+# -- the live mailbox writer, constructed by the forthcoming gateway module --
+[[exceptions]]
+check = "DC004-dead_structs"
+path = "src/bento/applier.py"
+pattern = "Applier"
+justification = "Applier is the only type that holds the Gmail write pen (constitution A2). The pipeline takes one and calls .apply; it is constructed by the gateway-backed wiring (bento.gateway, pending) and in tests. It is the production write interface, not dead code."
+classification = "by_design"
+
+# -- pytest package marker --
+[[exceptions]]
+check = "CQ002-dead_code_markers"
+path = "tests/__init__.py"
+justification = "An empty package marker so the tests import as a package (for `from ._fakes import ...`). Standard pytest layout; it is intentionally code-free."
+classification = "by_design"
+
+# -- interface-mandated parameter on a test double --
+[[exceptions]]
+check = "CQ002-dead_code_markers"
+path = "tests/_fakes.py"
+justification = "FixedClassifier.classify must accept the message parameter to satisfy the Classifier protocol (the production classifiers read it); the fixed test double deliberately returns a constant verdict regardless, so the parameter is unused here by design."
+classification = "by_design"
+
+# -- unrelated functions that happen to share an early-return shape --
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/agent.py"
+pattern = "parse_output"
+justification = "parse_output (splitting a model's SUMMARY/REPLY text) and needs_reply (classifying a thread) are unrelated functions; the detector matched a coincidental guard-then-return structure, not shared logic. Merging them would couple the model-output parser to the triage selector."
+classification = "by_design"
+
+# -- test fixtures: builders and in-memory doubles --
+[[exceptions]]
+check = "CH010-over_abstraction"
+path = "tests/_draft_fakes.py"
+justification = "Test data builders (fetched, thread_of) that assemble FetchedMessage/Thread fixtures with sensible defaults, so each test states only what it varies. This is the standard mocking-seam/builder pattern the check exempts."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH010-over_abstraction"
+path = "tests/_fakes.py"
+justification = "The msg() builder assembles Message fixtures with defaults so tests state only what they vary -- the standard test-builder pattern."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH006-primitive_obsession"
+path = "tests/_fakes.py"
+justification = "The msg() test builder takes boolean fixture toggles (list_unsub, in_inbox) to construct Message test data; boolean builder parameters are idiomatic in test fixtures, not production flag proliferation."
+classification = "by_design"
+
+# -- a2586's test-lint policy, inherited by this branch --
+[[exceptions]]
+check = "EV002-manifest_lint_suppression"
+path = "pyproject.toml"
+justification = "The ruff ignore (TRY003 long exception messages, PLR2004 magic values) and the tests/* per-file ignores are the core's established lint policy from the bento-core commit (a2586). They are style-only lints scoped to the test suite plus two project-wide style choices; they predate this item and are not a2605's to re-litigate."
+classification = "by_design"

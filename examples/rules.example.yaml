@@ -1,0 +1,75 @@
+# Bento deterministic rules -- EXAMPLE / FICTIONAL.
+#
+# This file ships in the public repo, so it names only fictional senders and
+# documentation domains (constitution P3/P4). The real rules for a live mailbox
+# -- real sender addresses, customer domains, internal lists -- are private host
+# config and never live here.
+#
+# Rows are evaluated top to bottom; the first whose `when` fully matches wins, so
+# specific rows precede general ones. `then` is one of @Action, @Waiting, @Read,
+# @FYI, or `send-to-judgment` (match, but hand to the model consensus).
+#
+# Predicates (all in a `when` must match):
+#   sender_equals, sender_domain, sender_glob,
+#   subject_prefix (list), subject_contains (list),
+#   is_list_mail (bool), has_list_unsubscribe_no_list_id (bool),
+#   precedence_in (list)
+
+rules:
+  # A trusted tracker's direct-notification types are template text, not sender
+  # free-text, so they only ever route to judgment -- never straight to @Action.
+  - name: tracker-direct-notification
+    when:
+      sender_equals: tracker@tracker.example.net
+      subject_prefix: ["mentioned you", "assigned"]
+    then: send-to-judgment
+
+  # Everything else from the tracker is informational.
+  - name: tracker-fyi
+    when:
+      sender_equals: tracker@tracker.example.net
+    then: "@FYI"
+
+  # No-reply automated notices.
+  - name: no-reply-notices
+    when:
+      sender_glob: "*noreply*@example.com"
+    then: "@FYI"
+
+  # Calendar response/cancellation noise, labelled @FYI (never auto-archived --
+  # Bento keeps the inbox-tagger's never-archive contract). These are the real
+  # Google Calendar subject prefixes. Fresh "Invitation:" and "Updated invitation"
+  # are intentionally NOT matched, so they stay in the inbox for an RSVP.
+  - name: calendar-noise
+    when:
+      subject_prefix:
+        - "canceled event:"
+        - "accepted:"
+        - "declined:"
+        - "tentative:"
+        - "proposed new time:"
+    then: "@FYI"
+
+  # Bulk newsletters: a List-Unsubscribe header with no List-Id.
+  - name: newsletters
+    when:
+      has_list_unsubscribe_no_list_id: true
+    then: "@FYI"
+
+  # List moderation: a held post awaiting the owner's approve/reject.
+  - name: list-moderation
+    when:
+      sender_glob: "*+msgappr@example.com"
+    then: "@Action"
+
+  # Ordinary mailing-list / bulk traffic: read, never act.
+  - name: list-traffic
+    when:
+      is_list_mail: true
+    then: "@Read"
+
+  # Personal vendors / benefits auto-mail.
+  - name: vendor-mail
+    when:
+      sender_domain: vendor.example.com
+    then: "@FYI"

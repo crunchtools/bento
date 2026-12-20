@@ -1,0 +1,14 @@
+.claude/
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.gourmand-cache/
+# Local, uncommitted dev overlay + gateway token for the pre-drafter dry run.
+bento.local.toml
+*.local.toml
+mcp-token
