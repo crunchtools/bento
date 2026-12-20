@@ -49,6 +49,10 @@ packages = ["src/bento"]
 # no CI check needs naming here.
 [tool.sdlc]
 repo-kinds = ["container-image", "autonomous-agent", "cli-tool"]
+# Every copy of the version the release must move with pyproject's. The
+# Containerfile's version LABEL and the package __version__ both carry it; list
+# them so the release commit never leaves one behind (constitution R2).
+version-files = ["Containerfile", "src/bento/__init__.py"]
 
 [tool.sdlc.push]
 # No in-repo Semgrep rules: the check exits 2 when .semgrep is absent rather than
