@@ -87,9 +87,10 @@ bento draft --config /etc/bento/bento.toml
 bento draft --config /etc/bento/bento.toml --write --loop --interval 900
 ```
 
-The mailbox address, model id, gateway URL and token, and rules file all come from
-config and the environment, never the image (O1); the shipped `bento.toml` carries
-only safe defaults and names nothing private.
+The mailbox address, model id, gateway URL, the gateway token *file*, and rules file
+all come from config and the environment, never the image (O1); the token itself is
+read from that file, never from the TOML or an env value (P1). The shipped
+`bento.toml` carries only safe defaults and names nothing private.
 
 ## Running the triage pass (`bento run`)
 

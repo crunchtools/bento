@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from bento.mail import Hit, MailError, McpClient, McpMail
+from bento.mail import Hit, MailError, McpClient, McpMail, ensure_transport_secure
 
 from ._draft_fakes import BATCH_RESPONSES, FakeClient
 
@@ -116,6 +116,106 @@ def test_fetch_threads_empty_hits_skips_call():
     fake = FakeClient()
     assert McpMail(fake).fetch_threads([]) == []
     assert fake.calls == []
+
+
+def test_fetch_threads_folds_in_owner_sent_reply():
+    # The inbox hit is an inbound message; a sent search surfaces the owner's own
+    # later reply in the same thread, so the thread's latest message is the owner's.
+    sent_search = "Found 1 messages:\n  1. Message ID: sent1\n     Thread ID: tKANE\n"
+    batch = (
+        "Retrieved 2 messages:\n\n"
+        "Message ID: in1\n"
+        "Subject: Question\n"
+        "From: Kane <kane@x.com>\n"
+        "Date: Fri, 18 Dec 2026 09:00:00 +0000\n"
+        "To: owner@example.com\n\n"
+        "--- BODY ---\n"
+        "Can you help?\n\n"
+        "---\n\n"
+        "Message ID: sent1\n"
+        "Subject: Re: Question\n"
+        "From: owner@example.com\n"
+        "Date: Fri, 18 Dec 2026 10:00:00 +0000\n"
+        "To: Kane <kane@x.com>\n\n"
+        "--- BODY ---\n"
+        "Sure, here you go.\n"
+    )
+    fake = FakeClient(
+        responses={
+            "search_gmail_messages": sent_search,
+            "get_gmail_messages_content_batch": batch,
+        }
+    )
+    threads = McpMail(fake).fetch_threads([Hit(message_id="in1", thread_id="tKANE")])
+    assert len(threads) == 1
+    assert threads[0].latest.sender == "owner@example.com"
+    # The sent search was issued, scoped to the owner's sent mail.
+    assert any(
+        name == "search_gmail_messages" and args["query"] == "in:sent" for name, args in fake.calls
+    )
+
+
+# --- transport security -----------------------------------------------------
+
+
+def test_ensure_transport_secure_allows_https():
+    # Returns None (does not raise) for an HTTPS URL.
+    result = ensure_transport_secure("https://gw.example.com/mcp", allow_insecure_private=False)
+    assert result is None
+
+
+def test_ensure_transport_secure_rejects_public_http():
+    with pytest.raises(MailError):
+        ensure_transport_secure("http://gw.example.com/mcp", allow_insecure_private=True)
+
+
+def test_ensure_transport_secure_rejects_private_http_without_optin():
+    with pytest.raises(MailError):
+        ensure_transport_secure("http://10.89.0.55:8019/mcp", allow_insecure_private=False)
+
+
+def test_ensure_transport_secure_allows_private_http_with_optin():
+    # A loopback or RFC1918 host over HTTP is allowed only with the explicit opt-in.
+    assert ensure_transport_secure("http://10.89.0.55/mcp", allow_insecure_private=True) is None
+    assert ensure_transport_secure("http://127.0.0.1/mcp", allow_insecure_private=True) is None
+
+
+def test_connect_refuses_insecure_before_any_request():
+    sent = []
+
+    def handler(request):  # pragma: no cover - must never be reached
+        sent.append(request)
+        return httpx.Response(200, json=_rpc_result("x"))
+
+    client = McpClient("http://gw.example.com/mcp", "tok", transport=httpx.MockTransport(handler))
+    with pytest.raises(MailError):
+        client.connect()
+    assert sent == []  # the token never went on the wire
+
+
+def test_connect_handshake_sets_session_id():
+    def handler(request):
+        body = json.loads(request.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, headers={"mcp-session-id": "sess-9"}, json=_rpc_result("{}"))
+        assert body["method"] == "notifications/initialized"
+        assert request.headers["Mcp-Session-Id"] == "sess-9"
+        return httpx.Response(202)
+
+    client = McpClient("https://gw/mcp", "tok", transport=httpx.MockTransport(handler))
+    client.connect()
+    assert client._session_id == "sess-9"
+    client.close()
+
+
+def test_connect_closes_client_on_handshake_failure():
+    def handler(_request):
+        raise httpx.ConnectError("down")
+
+    client = McpClient("https://gw/mcp", "tok", transport=httpx.MockTransport(handler))
+    with pytest.raises(MailError):
+        client.connect()
+    assert client._client is None  # the half-open client was closed, not leaked
 
 
 def test_ensure_label_existing():

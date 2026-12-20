@@ -47,11 +47,16 @@ class ReplyDecision:
 
 @dataclass(frozen=True)
 class DraftOptions:
-    """How a pass runs. ``dry_run`` logs the drafts it would write and makes no
-    change; ``redo`` re-drafts threads already carrying the drafted label."""
+    """How a pass runs. ``dry_run`` (the default) logs the drafts it would write and
+    makes no change; a live pass writes drafts and labels the threads.
+
+    Re-drafting an already-drafted thread is not in Phase 1: honestly replacing a
+    draft needs a draft-delete the gateway does not yet expose, so a redo would pile
+    up duplicate drafts. Redo arrives with draft delete in a later phase; until then
+    idempotency rests on the ``Bento/Drafted`` label, which excludes drafted threads.
+    """
 
     dry_run: bool = True
-    redo: bool = False
 
 
 def needs_reply(thread: Thread, owner_address: str, rules: RuleEngine | None) -> ReplyDecision:
@@ -106,10 +111,8 @@ class DraftRun:
         )
 
 
-def _search_query(config: Config, redo: bool) -> str:
-    """The configured query, excluding already-drafted mail unless redoing."""
-    if redo:
-        return config.query
+def _search_query(config: Config) -> str:
+    """The configured query, always excluding already-drafted mail for idempotency."""
     return f'{config.query} -label:"{config.drafted_label}"'
 
 
@@ -130,7 +133,7 @@ def run(
     if not options.dry_run:
         drafted_label_id = mail.ensure_label(config.drafted_label)
 
-    hits = mail.search(_search_query(config, options.redo), limit=config.max_threads * 3)
+    hits = mail.search(_search_query(config), limit=config.max_threads * 3)
     threads = mail.fetch_threads(hits)
     # Newest conversations first, capped so a backlog can never run unbounded.
     threads.sort(key=lambda t: t.latest.date or _EPOCH, reverse=True)

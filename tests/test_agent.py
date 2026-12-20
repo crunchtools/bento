@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from datetime import datetime
 
-from bento.agent import ClaudeDrafter, parse_output, render_thread
+import pytest
+
+from bento.agent import ClaudeDrafter, build_drafter, parse_output, render_thread
+from bento.config import ModelConfig
 
 from ._draft_fakes import fetched, thread_of
 
@@ -89,3 +92,41 @@ def test_claude_drafter_calls_model_and_parses():
     assert fake.messages.last_kwargs["max_tokens"] == 321
     assert "warm" in fake.messages.last_kwargs["system"]
     assert fake.messages.last_kwargs["messages"][0]["role"] == "user"
+
+
+# --- build_drafter backend selection ----------------------------------------
+
+
+def test_build_drafter_selects_vertex(monkeypatch):
+    created = {}
+
+    class _FakeVertex:
+        def __init__(self, project_id, region):
+            created["args"] = (project_id, region)
+
+    monkeypatch.setattr("bento.agent.AnthropicVertex", _FakeVertex)
+    drafter = build_drafter(
+        ModelConfig(backend="vertex", vertex_project="proj-1", vertex_region="us-east5", model="m")
+    )
+    assert isinstance(drafter, ClaudeDrafter)
+    assert created["args"] == ("proj-1", "us-east5")
+    assert drafter._model == "m"
+
+
+def test_build_drafter_selects_anthropic(monkeypatch, tmp_path):
+    key = tmp_path / "k"
+    key.write_text("sk-ant-xyz\n")
+    created = {}
+
+    class _FakeAnthropicClient:
+        def __init__(self, api_key):
+            created["api_key"] = api_key
+
+    monkeypatch.setattr("bento.agent.Anthropic", _FakeAnthropicClient)
+    build_drafter(ModelConfig(backend="anthropic", anthropic_api_key_file=str(key)))
+    assert created["api_key"] == "sk-ant-xyz"
+
+
+def test_build_drafter_unknown_backend_raises():
+    with pytest.raises(ValueError, match="unknown model backend"):
+        build_drafter(ModelConfig(backend="telepathy"))

@@ -7,7 +7,7 @@ import json
 from datetime import datetime
 
 from bento.agent import DraftResult
-from bento.mail import DraftSpec, FetchedMessage, Hit, Thread
+from bento.mail import DraftSpec, FetchedMessage, Hit, MailError, Thread
 
 OWNER = "owner@example.com"
 
@@ -108,9 +108,16 @@ class FakeDrafter:
 class FakeMail:
     """Records every mutation so a dry run can be proven to touch nothing."""
 
-    def __init__(self, threads: list[Thread], *, drafted_label_id: str = "Label_D") -> None:
+    def __init__(
+        self,
+        threads: list[Thread],
+        *,
+        drafted_label_id: str = "Label_D",
+        fail_create: bool = False,
+    ) -> None:
         self._threads = threads
         self._drafted_label_id = drafted_label_id
+        self._fail_create = fail_create
         self.search_queries: list[str] = []
         self.search_limits: list[int] = []
         self.fetched_hits: list[list[Hit]] = []
@@ -133,6 +140,8 @@ class FakeMail:
 
     def create_draft(self, spec: DraftSpec) -> str:
         self.create_draft_calls.append(spec)
+        if self._fail_create:
+            raise MailError("gateway refused the draft")
         return "Draft created: r_fake"
 
     def tag(self, message_id: str, label_id: str) -> None:

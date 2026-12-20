@@ -19,12 +19,14 @@ assembled from its individual messages, which always read.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -104,7 +106,13 @@ class Thread:
 
     @property
     def sorted_messages(self) -> list[FetchedMessage]:
-        """Oldest to newest; messages with no parseable date sort last-known-order."""
+        """Oldest to newest by Date.
+
+        A message with no parseable Date is treated as oldest (sorted first) and keeps
+        its original order relative to other undated messages. This is deliberate: a
+        dated message is always preferred as the thread's ``latest``, so the reply is
+        built against a message with real headers rather than a date-less one.
+        """
         epoch = datetime.fromtimestamp(0, tz=UTC)
         return sorted(self.messages, key=lambda m: m.date or epoch)
 
@@ -241,17 +249,58 @@ def parse_messages(text: str) -> list[FetchedMessage]:
 # --------------------------------------------------------------------------- #
 
 
+def _host_is_private(host: str) -> bool:
+    """True for a loopback or RFC1918 host (by IP, or the ``localhost`` names)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host in {"localhost", "localhost.localdomain"}
+    return ip.is_loopback or ip.is_private
+
+
+def ensure_transport_secure(url: str, *, allow_insecure_private: bool) -> None:
+    """Refuse to send the bearer token over plain HTTP.
+
+    HTTPS is always allowed. Plain HTTP is allowed only for a loopback or private
+    (RFC1918) host, and only when ``allow_insecure_private`` is set -- the escape
+    hatch a dev gateway on a private network needs, off by default. Anything else
+    raises ``MailError``.
+    """
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return
+    if parts.scheme == "http" and allow_insecure_private and _host_is_private(parts.hostname or ""):
+        return
+    raise MailError(
+        f"refusing to send the gateway token over an insecure URL ({url!r}): use https, "
+        "or set [mail.mcp].allow_insecure_private for a private-network dev gateway"
+    )
+
+
 class McpClient:
     """A minimal MCP streamable-HTTP JSON-RPC client -- just what Bento calls.
 
     One session per client: ``initialize`` once, then ``tools/call`` with the
     returned session id. Responses come back as JSON or as a single SSE ``message``
     event; both are handled. This is a client only; no server machinery is imported.
+
+    The bearer token is only ever sent over a URL that ``ensure_transport_secure``
+    accepts (HTTPS, or private-network HTTP behind an explicit opt-in).
     """
 
-    def __init__(self, url: str, token: str, *, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        url: str,
+        token: str,
+        *,
+        timeout: float = 120.0,
+        allow_insecure_private: bool = False,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self._url = url
         self._timeout = timeout
+        self._allow_insecure_private = allow_insecure_private
+        self._transport = transport
         self._headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -269,17 +318,25 @@ class McpClient:
         self.close()
 
     def connect(self) -> None:
-        self._client = httpx.Client(timeout=self._timeout)
-        resp, _ = self._request(
-            "initialize",
-            {
-                "protocolVersion": _MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "bento", "version": "0.1.0"},
-            },
-        )
-        self._session_id = resp.headers.get("mcp-session-id")
-        self._post("notifications/initialized", {}, with_id=False)
+        # Guard the transport before the token is ever put on the wire.
+        ensure_transport_secure(self._url, allow_insecure_private=self._allow_insecure_private)
+        self._client = httpx.Client(timeout=self._timeout, transport=self._transport)
+        try:
+            resp, _ = self._request(
+                "initialize",
+                {
+                    "protocolVersion": _MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "bento", "version": "0.1.0"},
+                },
+            )
+            self._session_id = resp.headers.get("mcp-session-id")
+            self._post("notifications/initialized", {}, with_id=False)
+        except BaseException:
+            # A failed handshake must not leak the just-opened HTTP client, since
+            # __exit__ never runs when __enter__/connect raises.
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._client is not None:
@@ -356,13 +413,39 @@ def _decode_rpc_body(resp: httpx.Response) -> dict[str, Any] | None:
 
 
 class Mail(Protocol):
-    """The mailbox operations the pre-drafter needs. One backend implements it."""
+    """The mailbox operations the pre-drafter needs. One backend implements it.
 
-    def ensure_label(self, name: str) -> str: ...
-    def search(self, query: str, limit: int) -> list[Hit]: ...
-    def fetch_threads(self, hits: list[Hit]) -> list[Thread]: ...
-    def create_draft(self, spec: DraftSpec) -> str: ...
-    def tag(self, message_id: str, label_id: str) -> None: ...
+    Every method may raise ``MailError`` when the underlying gateway call fails.
+    """
+
+    def ensure_label(self, name: str) -> str:
+        """Return the id of label ``name``, creating the label if it does not exist."""
+        ...
+
+    def search(self, query: str, limit: int) -> list[Hit]:
+        """Return up to ``limit`` hits (message id + thread id) matching the Gmail
+        ``query``, newest first."""
+        ...
+
+    def fetch_threads(self, hits: list[Hit]) -> list[Thread]:
+        """Read the messages for ``hits`` and group them into threads by thread id,
+        folding in the owner's own replies so each thread's ``latest`` is accurate."""
+        ...
+
+    def create_draft(self, spec: DraftSpec) -> str:
+        """Write a reply draft on ``spec.thread_id`` and return the new draft's id.
+        Mutates the mailbox."""
+        ...
+
+    def tag(self, message_id: str, label_id: str) -> None:
+        """Add label ``label_id`` to message ``message_id``. Mutates the mailbox."""
+        ...
+
+
+# When folding in the owner's own replies, how many recent sent messages to scan for
+# ones that belong to the in-scope threads (a floor so a tiny run still looks back).
+_SENT_SCAN_FACTOR = 3
+_SENT_SCAN_FLOOR = 50
 
 
 class McpMail:
@@ -397,20 +480,37 @@ class McpMail:
         return parse_search(text)
 
     def fetch_threads(self, hits: list[Hit]) -> list[Thread]:
-        """Read every hit's message and group them into threads by thread id."""
+        """Read each in-scope thread's messages and group them by thread id.
+
+        The in-scope search only returns messages matching its query (e.g.
+        ``in:inbox``), so a thread the owner has already answered from Sent would look
+        unanswered and be drafted a second time. To judge "awaiting the owner"
+        correctly, the owner's own replies in these same threads are folded in via a
+        sent-mail search and merged with the inbox hits before the thread is assembled.
+        (``get_gmail_thread_content`` 404s on some profiles, so a thread is built from
+        message reads, never the thread endpoint.)
+        """
         if not hits:
             return []
-        by_message = {h.message_id: h.thread_id for h in hits}
+        in_scope = {h.thread_id for h in hits}
+        # message id -> thread id, seeded with the inbox hits, then widened with the
+        # owner's recent sent replies that belong to one of these threads.
+        wanted: dict[str, str] = {h.message_id: h.thread_id for h in hits}
+        scan = max(len(hits) * _SENT_SCAN_FACTOR, _SENT_SCAN_FLOOR)
+        for sent in self.search("in:sent", scan):
+            if sent.thread_id in in_scope:
+                wanted.setdefault(sent.message_id, sent.thread_id)
         text = self._client.call_tool(
             "get_gmail_messages_content_batch",
-            {"message_ids": [h.message_id for h in hits], "format": "full"},
+            {"message_ids": list(wanted), "format": "full"},
         )
         threads: dict[str, Thread] = {}
         for msg in parse_messages(text):
-            thread_id = by_message.get(msg.id, msg.thread_id or msg.id)
+            thread_id = wanted.get(msg.id, msg.thread_id or msg.id)
             placed = FetchedMessage(**{**msg.__dict__, "thread_id": thread_id})
             threads.setdefault(thread_id, Thread(thread_id=thread_id)).messages.append(placed)
-        return list(threads.values())
+        # Only in-scope threads are returned (``wanted`` is seeded from the hits).
+        return [t for t in threads.values() if t.thread_id in in_scope]
 
     def create_draft(self, spec: DraftSpec) -> str:
         args: dict[str, Any] = {
@@ -461,6 +561,7 @@ __all__ = [
     "McpMail",
     "Thread",
     "build_draft_spec",
+    "ensure_transport_secure",
     "parse_messages",
     "parse_search",
     "reply_subject",

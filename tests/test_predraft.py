@@ -65,10 +65,8 @@ def test_no_rule_cc_only_is_skipped():
 # --- _search_query ----------------------------------------------------------
 
 
-def test_search_query_excludes_drafted_label_unless_redo():
-    cfg = _cfg()
-    assert _search_query(cfg, redo=False) == 'in:inbox -label:"Bento/Drafted"'
-    assert _search_query(cfg, redo=True) == "in:inbox"
+def test_search_query_always_excludes_drafted_label():
+    assert _search_query(_cfg()) == 'in:inbox -label:"Bento/Drafted"'
 
 
 # --- run() ------------------------------------------------------------------
@@ -91,12 +89,6 @@ def test_dry_run_writes_nothing():
     # A normal pass excludes already-drafted mail and reads a bounded window.
     assert mail.search_queries == ['in:inbox -label:"Bento/Drafted"']
     assert mail.search_limits == [_cfg().max_threads * 3]
-
-
-def test_redo_pass_does_not_exclude_drafted():
-    mail = FakeMail([_reply_thread("t1")])
-    predraft_run(_cfg(), mail, FakeDrafter(), None, DraftOptions(dry_run=True, redo=True))
-    assert mail.search_queries == ["in:inbox"]
 
 
 def test_write_mode_drafts_and_tags():
@@ -143,6 +135,17 @@ def test_drafter_error_counts_and_continues():
     assert summary.errors == 1
     assert summary.would_draft == 2
     assert summary.considered == 3
+
+
+def test_write_failure_counts_as_error_and_continues():
+    # A MailError from create_draft is caught: the thread is counted as an error and
+    # the pass carries on rather than aborting (and never tags an unwritten draft).
+    threads = [_reply_thread("t1", offset=0), _reply_thread("t2", offset=1)]
+    mail = FakeMail(threads, fail_create=True)
+    summary = predraft_run(_cfg(), mail, FakeDrafter(), None, DraftOptions(dry_run=False))
+    assert summary.errors == 2
+    assert summary.drafted == 0
+    assert mail.tag_calls == []
 
 
 def test_format_line_shapes():

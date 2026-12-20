@@ -18,8 +18,9 @@ def test_from_dict_maps_every_section():
                 "backend": "mcp",
                 "mcp": {
                     "url_env": "MY_URL",
-                    "credential_env": "MY_CRED",
                     "credential_file": "/cred",
+                    "credential_file_env": "MY_CRED_FILE",
+                    "allow_insecure_private": True,
                 },
             },
             "model": {
@@ -39,6 +40,8 @@ def test_from_dict_maps_every_section():
     assert cfg.rules_file == "/etc/bento/rules.yaml"
     assert cfg.mail.url_env == "MY_URL"
     assert cfg.mail.credential_file == "/cred"
+    assert cfg.mail.credential_file_env == "MY_CRED_FILE"
+    assert cfg.mail.allow_insecure_private is True
     assert cfg.model.backend == "anthropic"
     assert cfg.model.model == "claude-x"
     assert cfg.model.max_tokens == 2048
@@ -76,31 +79,38 @@ def test_resolve_url_raises_when_absent(monkeypatch):
         MailConfig().resolve_url()
 
 
-def test_resolve_credential_env_wins(monkeypatch):
-    monkeypatch.setenv("CRED", "the-value")
-    assert MailConfig(credential_env="CRED").resolve_credential() == "the-value"
-
-
 def test_resolve_credential_from_file_strips_bearer(monkeypatch, tmp_path):
-    monkeypatch.delenv("BENTO_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("BENTO_MCP_TOKEN_FILE", raising=False)
     f = tmp_path / "cred"
     f.write_text("Bearer trt_abc123\n")
-    cfg = MailConfig(credential_env="", credential_file=str(f))
-    assert cfg.resolve_credential() == "trt_abc123"
+    assert MailConfig(credential_file=str(f)).resolve_credential() == "trt_abc123"
 
 
 def test_resolve_credential_from_file_bare(monkeypatch, tmp_path):
-    monkeypatch.delenv("BENTO_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("BENTO_MCP_TOKEN_FILE", raising=False)
     f = tmp_path / "cred"
     f.write_text("  plain_value  ")
-    cfg = MailConfig(credential_env="", credential_file=str(f))
-    assert cfg.resolve_credential() == "plain_value"
+    assert MailConfig(credential_file=str(f)).resolve_credential() == "plain_value"
 
 
-def test_resolve_credential_raises_when_absent(monkeypatch):
-    monkeypatch.delenv("BENTO_MCP_TOKEN", raising=False)
+def test_resolve_credential_path_from_env_file(monkeypatch, tmp_path):
+    # With no explicit credential_file, the path is read from $BENTO_MCP_TOKEN_FILE.
+    f = tmp_path / "cred"
+    f.write_text("env_pathed_token\n")
+    monkeypatch.setenv("BENTO_MCP_TOKEN_FILE", str(f))
+    assert MailConfig().resolve_credential() == "env_pathed_token"
+
+
+def test_resolve_credential_raises_without_path(monkeypatch):
+    monkeypatch.delenv("BENTO_MCP_TOKEN_FILE", raising=False)
     with pytest.raises(ConfigError):
-        MailConfig(credential_env="", credential_file="").resolve_credential()
+        MailConfig(credential_file="").resolve_credential()
+
+
+def test_resolve_credential_raises_when_file_missing(monkeypatch, tmp_path):
+    monkeypatch.delenv("BENTO_MCP_TOKEN_FILE", raising=False)
+    with pytest.raises(ConfigError):
+        MailConfig(credential_file=str(tmp_path / "nope")).resolve_credential()
 
 
 def test_resolve_vertex_project_env_fallback(monkeypatch):

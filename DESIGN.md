@@ -449,6 +449,11 @@ Gmail app. No web UI yet.
 - `bento draft` one-shot: for each untriaged inbox thread that looks like it
   needs a reply, write a Gmail draft; tag drafted threads with a `Bento/Drafted`
   label. Run it on a timer (systemd/cron or a loop in the container). (1)
+  - Idempotency is the `Bento/Drafted` label alone: drafted threads are excluded
+    from the search, so a re-run never writes a second draft. Re-drafting a thread
+    (replacing its existing draft) needs a draft-delete the gateway does not yet
+    expose, so **redo arrives with draft delete in a later phase**; Phase 1 has no
+    redo flag.
 - **Exit check:** a week of real drafts in Scott's Gmail he can send or bin from
   his phone. Corrections are manual for now (just edit in Gmail).
 
@@ -522,7 +527,7 @@ podman run -d --name bento \
   -v bento-data:/var/lib/bento \
   -v "${HOME}/.config/gcloud/application_default_credentials.json":/etc/bento/adc.json:ro,Z \
   -e GOOGLE_APPLICATION_CREDENTIALS=/etc/bento/adc.json \
-  ghcr.io/crunchtools/bento:latest
+  quay.io/crunchtools/bento:latest
 ```
 
 Then open `http://localhost:8080`, complete the Gmail consent once, and the queue

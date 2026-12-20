@@ -25,11 +25,16 @@ file = ""
 backend = "mcp"   # Phase 1 reaches Gmail through an MCP gateway (DESIGN.md §4.1)
 [mail.mcp]
 # The gateway URL and credential are never in this file. url_env names the env var
-# that carries the URL (the seat's own gateway in dev); the bearer credential comes
-# from credential_env or credential_file.
+# that carries the URL (the seat's own gateway in dev). The bearer credential is read
+# from a FILE (constitution P1: secrets as files, never env values): credential_file
+# is its path, or set $BENTO_MCP_TOKEN_FILE. Only the location lives here, never the
+# token.
 url_env = "TRENTINA_MCP_URL"
-credential_env = "BENTO_MCP_TOKEN"
 credential_file = ""
+# The bearer token must travel over HTTPS. Turn this on only for a dev gateway on
+# loopback or a private (RFC1918) address that speaks plain HTTP -- a deployment
+# overlay sets it; the shipped default is off.
+allow_insecure_private = false
 
 [model]
 # The drafter's Claude. 'vertex' uses the user's own project via ADC (no API key);

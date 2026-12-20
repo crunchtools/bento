@@ -27,7 +27,7 @@ from typing import Any
 
 from .agent import Drafter, build_drafter
 from .config import Config, ConfigError
-from .mail import McpClient, McpMail
+from .mail import MailError, McpClient, McpMail
 from .predraft import DraftOptions
 from .predraft import run as predraft_run
 from .rules import RuleEngine, load_rules_file
@@ -47,7 +47,6 @@ def _add_draft_parser(sub: Any) -> None:
         action="store_true",
         help="actually write drafts; without this the pass is a dry run that only logs",
     )
-    p.add_argument("--redo", action="store_true", help="re-draft threads already drafted")
     p.add_argument("--query", help="override the Gmail search that selects mail to consider")
     p.add_argument("--limit", type=int, help="override the max threads drafted per pass")
     p.add_argument("--loop", action="store_true", help="run on a timer instead of once")
@@ -103,19 +102,29 @@ def _run_draft(args: argparse.Namespace) -> int:
         log.exception("configuration error")
         return 2
 
-    options = DraftOptions(dry_run=not args.write, redo=args.redo)
+    options = DraftOptions(dry_run=not args.write)
     if not options.dry_run:
         log.warning("live mode: drafts WILL be written to Gmail")
 
     def one_pass() -> int:
-        with McpClient(rt.url, rt.credential) as client:
+        with McpClient(
+            rt.url,
+            rt.credential,
+            allow_insecure_private=rt.config.mail.allow_insecure_private,
+        ) as client:
             summary = predraft_run(rt.config, McpMail(client), rt.drafter, rt.rules, options)
         # The one machine-readable line goes to stdout; diagnostics went to stderr (K3).
         print(summary.format_line())
         return 1 if summary.errors else 0
 
     if not args.loop:
-        return one_pass()
+        try:
+            return one_pass()
+        except (MailError, ConfigError, OSError, ValueError):
+            # One-shot mode: a gateway or config failure is a clean exit 2, not a
+            # traceback. The --loop path has its own per-pass guard below.
+            log.exception("draft pass failed")
+            return 2
 
     log.info("looping every %ss; Ctrl-C to stop", args.interval)
     while True:

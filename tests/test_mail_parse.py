@@ -167,6 +167,17 @@ def test_thread_ordering_and_latest():
     assert thread.subject == "Second"
 
 
+def test_undated_messages_sort_first_so_a_dated_one_is_latest():
+    # An undated message is treated as oldest and keeps its input order, so a dated
+    # message is always preferred as ``latest`` rather than a date-less one.
+    undated = _msg("u1", "a@x.com", None, subject="No date")
+    early = _msg("m1", "b@x.com", EARLIER, subject="First")
+    late = _msg("m2", "c@x.com", LATER, subject="Second")
+    thread = Thread(thread_id="t1", messages=[late, undated, early])
+    assert [m.id for m in thread.sorted_messages] == ["u1", "m1", "m2"]
+    assert thread.latest.id == "m2"
+
+
 def test_build_draft_spec_targets_latest_message():
     latest = _msg(
         "m2",
