@@ -70,6 +70,13 @@ image = "quay.io/crunchtools/bento"
 boot = "command"
 boot-command = 'podman run --rm "$IMAGE" draft --help'
 
+# The image's entrypoint is a CLI that needs a subcommand: run bare it prints usage
+# and exits 2, which container-smoke reports as a finding. --help exits 0 without the
+# gateway or a model, so the smoke run proves the venv and entrypoint load, and gates.
+[tool.sdlc.ci.container-smoke]
+args = ["--help"]
+gate = true
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
