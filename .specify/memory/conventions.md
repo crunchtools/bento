@@ -21,29 +21,13 @@ Read the Crunchtools constitution in full; a spec that contradicts it is wrong.
 The principles a Bento spec touches most often, cited by ID so a spec and its
 review can name them:
 
-- **A1–A4, K8 (autonomous agent).** Code — never a model — sets and enforces what
-  an agent may call, write, spend and reach; every write is a deterministic step
-  from validated output; model steps hold no write credential; the outside world
-  is reached only through an audited gateway; limits, a tested kill switch and a
-  human approval step for high-risk actions. Bento's "the model never sends" rule
-  is A2/A4 made concrete.
-- **P1–P5 (secrets, privacy, public repos).** Secrets reach a service as files,
-  decrypted only into memory; the repo holds the *shape* of config, never private
-  values; a public repo names only what is already public; examples use fictional
-  people and reserved documentation addresses.
-- **K3 (CLI tool) and K6 (container image).** One purpose, documented and tested
-  exit codes, stdout/stderr split; images rebuilt weekly, signed, with provenance
-  and an SBOM, published only by CI.
-- **K11 (Claude skill) / A3 (gateway).** A browser extension or an MCP tool that
-  acts in the user's name shows the user anything external before creating it,
-  carries no credential it does not need, and reaches out only through an audited
-  path.
-- **C1–C8 (change) and R1–R5 (releases).** Every change merges through the
-  required checks; tests run with no live calls; SemVer 2.0.0 read from the user's
-  side; a changelog fragment per change.
-- **D1–D3 (documentation).** The README says what it does and why first; docs
-  change in the same PR as the behaviour; the repo writes down only what makes it
-  different.
+- **A1–A4, K8.** Bento's "the model never sends" rule: a draft leaves only by
+  the user's button.
+- **P1–P5.** Mail and Slack stay on the user's machine; examples use fictional
+  people.
+- **K3, K6.** The `bento` CLI and the one container image.
+- **K11, A3.** The browser extensions and the MCP server that hands them out.
+- **C1–C8, R1–R5, D1–D3.** As for every repo.
 
 When a spec needs a rule not listed above, cite it from the Crunchtools
 constitution by ID rather than restating it here.
