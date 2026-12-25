@@ -124,6 +124,21 @@ sample of already-triaged mail and reports its false-negative rate on `@Action`
 — the only error that costs the user — so the decision to trust it is made from
 data (C2/G2), not assertion.
 
+## Specs (spec-driven development)
+
+Larger features are specified before they are built, with
+[Spec Kit](https://github.com/github/spec-kit). Each feature gets a directory under
+`specs/<NNN>-<slug>/`: `spec.md` (the what and why), then `plan.md` and `tasks.md`
+as it moves to the how. Templates live in `.specify/templates/`, and the Claude
+commands in `.specify/commands/` (`specify`, `plan`, `tasks`, `conventions`) drive
+the flow — copy or symlink them into `.claude/commands/` to use them as
+`/specify`, `/plan` and `/tasks`. Bento carries no
+constitution of its own — `.specify/memory/conventions.md` points at the
+[Crunchtools constitution](https://github.com/crunchtools/constitution) and records
+only Bento's spec-workflow conventions (it is not named `constitution.md`, which the
+fleet reserves). The first spec,
+`specs/001-unified-inbox/spec.md`, grows Bento into a unified Gmail + Slack inbox.
+
 ## Development
 
 ```bash
