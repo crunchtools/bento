@@ -16,6 +16,8 @@ Files:
 | `bento-draft.timer` | Fires the pass every 15 minutes | `~/.config/systemd/user/` (NOT the Quadlet dir -- the generator ignores `.timer` files) |
 | `bento.toml.example` | Config overlay example (no private values) | copy to `~/.config/bento/bento.toml`, fill in the private values |
 | `../examples/rules.example.yaml` | The shipped example rules (carries the no-reply -> @FYI rule) | the private host rules go in `~/.config/bento/rules.yaml` |
+| `bento-tls-pull` | Pulls the web UI's WireGuard certificate from its issuing host | `~/.local/bin/bento-tls-pull` |
+| `bento-tls-pull.service`, `.timer` | Runs the pull daily | `~/.config/systemd/user/` |
 
 ## 1. The gateway `bento` profile  (Prime approves and applies)
 
@@ -135,3 +137,56 @@ one thread on a private terminal, never as a journald default, since the journal
 persists and is readable beyond the owner.
 
 Once the cycle is clean, Prime adds the Nagios check and flips `--write` on Scott's go.
+
+## 5. HTTPS over WireGuard
+
+Chrome installs Bento as an app only from a secure context, so the web UI is served
+over HTTPS on port 8765 under a WireGuard-only name: a DNS-only Cloudflare A record
+to the host's WireGuard address, so it resolves anywhere but answers only on the VPN.
+The real name and hosts are host-only config, not committed here.
+
+- **Issue and renew (the issuing host):** `bento-wg-cert-renew.timer` runs certbot
+  DNS-01 against Cloudflare twice a week, the same pattern as the Desk's and
+  OpenBao's WireGuard names.
+- **Deliver (the Bento host):** `bento-tls-pull.timer` copies the pair over SSH daily
+  and refuses a pair that does not match or is within 14 days of expiry. The
+  certificate, which is public, goes to `~/.config/bento/tls/fullchain.pem`. The
+  private key never touches disk: the pull writes it to OpenBao at kv
+  `<prefix>/bento/tls-privkey.pem` with the `<prefix>-bento-tls-cert` AppRole (a
+  policy of create/update/read on that one path), then restarts `srv-secrets@bento`,
+  which delivers it to tmpfs at `%t/srv-secrets/bento/tls-privkey.pem`. It restarts
+  `bento.service` when the pair changed and the unit is running or failed
+  (`BENTO_TLS_UNIT` overrides the unit name), retrying a restart that failed.
+
+```bash
+# the host config repo tracks the installed copy; ~/.local/bin links to it
+cp deploy/bento-tls-pull ~/.srv/bento/ && ln -sfn ~/.srv/bento/bento-tls-pull ~/.local/bin/
+cp deploy/bento-tls-pull.service deploy/bento-tls-pull.timer ~/.config/systemd/user/
+printf 'BENTO_TLS_NAME=<name>\nBENTO_TLS_SOURCE=<ssh alias>\n' > ~/.config/bento/tls-pull.env
+systemctl --user daemon-reload
+systemctl --user enable --now bento-tls-pull.timer
+systemctl --user start bento-tls-pull.service   # first pull now
+```
+
+The web UI container mounts the directory and points the server at it (Prime applies
+this to the live quadlet):
+
+```ini
+[Unit]
+# srv-secrets@ removes and recreates its directory on restart, so the container
+# must restart with it or it keeps the old, deleted directory.
+Requires=srv-secrets@bento.service
+After=srv-secrets@bento.service
+
+[Container]
+Volume=%h/.config/bento/tls:/etc/bento/tls:ro,Z
+Volume=%t/srv-secrets/bento:/run/secrets/bento:ro,Z
+Environment=BENTO_TLS_CERT=/etc/bento/tls/fullchain.pem
+Environment=BENTO_TLS_KEY=/run/secrets/bento/tls-privkey.pem
+```
+
+Both are directory mounts, never file mounts: a file bind pins the old inode after
+a renewal replaces the file.
+
+Serve `fullchain.pem` whole: the leaf alone fails verification on clients that do
+not already hold the Let's Encrypt intermediate.

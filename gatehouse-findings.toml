@@ -88,3 +88,13 @@ file = "deploy/README.md"
 evidence = "Bento reaches the work mailbox through a dedicated Trentina gateway profile, `bento`, on the deployment's gateway. Its endpoint is then `http://<gateway-host>:8019/gateway/bento/mcp`"
 status = "not-a-bug"
 reason = "A deploy guide must state how Bento reaches the mailbox -- the dedicated gateway profile and the endpoint shape -- or it cannot be followed. It names no private host, IP, or address: the host is the placeholder <gateway-host>, the real private host:port is host-only config kept out of this repo, and 'Trentina' plus the /gateway/<profile>/mcp path are the gateway's public API shape, not infrastructure identity. The committed deploy files are guarded by test_committed_deploy_files_name_nothing_private, which fails on any real address, private IP, or the host codename."
+
+# -- a2729: the certificate pull copies the existing host-timer pattern the brief names
+#    (Gloval's *-cert-renew timers, Dolza's trentina-wg-cert-pull) --
+[[findings]]
+agent = "constitution"
+category = "constitution"
+file = "deploy/bento-tls-pull.timer"
+evidence = "[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true"
+status = "not-a-bug"
+reason = "The approved brief directs this exact pattern: copy the existing WireGuard certificate renewals, each a host systemd timer (the issuer's *-cert-renew timers and the Bento host's trentina-wg-cert-pull), and its done-when is that the renew timer runs. The pull fails its unit loudly when the certificate is within 14 days of expiry, so a stopped renewal surfaces weeks before the UI breaks. Moving the fleet's certificate timers onto a fleet scheduler is a separate change for every such timer at once, reported to Prime as a finding rather than invented here."

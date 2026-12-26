@@ -111,7 +111,18 @@ def test_container_wires_the_runtime_critical_mounts():
     assert "ANTHROPIC_VERTEX_PROJECT_ID" in env
 
 
-@pytest.mark.parametrize("path", [CONTAINER, TIMER, OVERLAY, DEPLOY / "README.md"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        CONTAINER,
+        TIMER,
+        OVERLAY,
+        DEPLOY / "README.md",
+        DEPLOY / "bento-tls-pull",
+        DEPLOY / "bento-tls-pull.service",
+        DEPLOY / "bento-tls-pull.timer",
+    ],
+)
 def test_committed_deploy_files_name_nothing_private(path: Path):
     text = path.read_text(encoding="utf-8")
     # A real work address, the gateway's real private IP, or the internal host name must
