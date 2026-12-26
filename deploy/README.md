@@ -149,13 +149,18 @@ The real name and hosts are host-only config, not committed here.
   DNS-01 against Cloudflare twice a week, the same pattern as the Desk's and
   OpenBao's WireGuard names.
 - **Deliver (the Bento host):** `bento-tls-pull.timer` copies the pair over SSH daily
-  into `~/.config/bento/tls/` (`fullchain.pem` 0644, `privkey.pem` 0600, directory
-  0700), refuses a pair that does not match or has expired, and restarts
-  `bento.service` only when the certificate changed and the unit is running
-  (`BENTO_TLS_UNIT` overrides the unit name). The key is never in a repo.
+  and refuses a pair that does not match or is within 14 days of expiry. The
+  certificate, which is public, goes to `~/.config/bento/tls/fullchain.pem`. The
+  private key never touches disk: the pull writes it to OpenBao at kv
+  `<prefix>/bento/tls-privkey.pem` with the `<prefix>-bento-tls-cert` AppRole (a
+  policy of create/update/read on that one path), then restarts `srv-secrets@bento`,
+  which delivers it to tmpfs at `%t/srv-secrets/bento/tls-privkey.pem`. It restarts
+  `bento.service` when the pair changed and the unit is running or failed
+  (`BENTO_TLS_UNIT` overrides the unit name), retrying a restart that failed.
 
 ```bash
-cp deploy/bento-tls-pull ~/.local/bin/
+# the host config repo tracks the installed copy; ~/.local/bin links to it
+cp deploy/bento-tls-pull ~/.srv/bento/ && ln -sfn ~/.srv/bento/bento-tls-pull ~/.local/bin/
 cp deploy/bento-tls-pull.service deploy/bento-tls-pull.timer ~/.config/systemd/user/
 printf 'BENTO_TLS_NAME=<name>\nBENTO_TLS_SOURCE=<ssh alias>\n' > ~/.config/bento/tls-pull.env
 systemctl --user daemon-reload
@@ -167,10 +172,21 @@ The web UI container mounts the directory and points the server at it (Prime app
 this to the live quadlet):
 
 ```ini
+[Unit]
+# srv-secrets@ removes and recreates its directory on restart, so the container
+# must restart with it or it keeps the old, deleted directory.
+Requires=srv-secrets@bento.service
+After=srv-secrets@bento.service
+
+[Container]
 Volume=%h/.config/bento/tls:/etc/bento/tls:ro,Z
+Volume=%t/srv-secrets/bento:/run/secrets/bento:ro,Z
 Environment=BENTO_TLS_CERT=/etc/bento/tls/fullchain.pem
-Environment=BENTO_TLS_KEY=/etc/bento/tls/privkey.pem
+Environment=BENTO_TLS_KEY=/run/secrets/bento/tls-privkey.pem
 ```
+
+Both are directory mounts, never file mounts: a file bind pins the old inode after
+a renewal replaces the file.
 
 Serve `fullchain.pem` whole: the leaf alone fails verification on clients that do
 not already hold the Let's Encrypt intermediate.
