@@ -34,7 +34,11 @@ force=0; [ "${1:-}" = --force ] && force=1
 # The key only ever lands on tmpfs, and the token beside it in a 0600 file.
 umask 077
 install -d -m 0700 "$dest_dir"
-tmp=$(mktemp -d "$OPENBAO_TMP/bento-tls-pull.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+# Fail closed unless the scratch directory is tmpfs: the key must never hit a disk.
+scratch=${OPENBAO_TMP:-${XDG_RUNTIME_DIR:?neither OPENBAO_TMP nor XDG_RUNTIME_DIR is set}}
+[ "$(stat -f -c %T "$scratch")" = tmpfs ] \
+  || { echo "bento-tls-pull: $scratch is not tmpfs; refusing to write the key there" >&2; exit 1; }
+tmp=$(mktemp -d "$scratch/bento-tls-pull.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 scp -q -o BatchMode=yes "$source_host:$LIVE/fullchain.pem" "$source_host:$LIVE/privkey.pem" "$tmp/"
 
 # Fail loudly well before expiry, even when nothing changed: certbot renews at 30
