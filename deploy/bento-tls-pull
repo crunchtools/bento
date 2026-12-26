@@ -16,27 +16,27 @@
 #
 # Installed as ~/.local/bin/bento-tls-pull, run daily by bento-tls-pull.timer.
 set -euo pipefail
-N=${BENTO_TLS_NAME:?set BENTO_TLS_NAME in ~/.config/bento/tls-pull.env}
-SRC=${BENTO_TLS_SOURCE:?set BENTO_TLS_SOURCE in ~/.config/bento/tls-pull.env}
+cert_name=${BENTO_TLS_NAME:?set BENTO_TLS_NAME in ~/.config/bento/tls-pull.env}
+source_host=${BENTO_TLS_SOURCE:?set BENTO_TLS_SOURCE in ~/.config/bento/tls-pull.env}
 # certbot's live directory for the name on the issuer (bento-wg-cert-renew's layout).
-LIVE=${BENTO_TLS_LIVE:-/var/lib/certbot-bento-wg/config/live/$N}
-D=${BENTO_TLS_DIR:-$HOME/.config/bento/tls}
+LIVE=${BENTO_TLS_LIVE:-/var/lib/certbot-bento-wg/config/live/$cert_name}
+dest_dir=${BENTO_TLS_DIR:-$HOME/.config/bento/tls}
 # The unit serving the web UI; restarted only if it is running (or failed).
 UNIT=${BENTO_TLS_UNIT:-bento.service}
 force=0; [ "${1:-}" = --force ] && force=1
 
 umask 077
-install -d -m 0700 "$D"
-tmp=$(mktemp -d "$D/.pull.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
-scp -q -o BatchMode=yes "$SRC:$LIVE/fullchain.pem" "$SRC:$LIVE/privkey.pem" "$tmp/"
+install -d -m 0700 "$dest_dir"
+tmp=$(mktemp -d "$dest_dir/.pull.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+scp -q -o BatchMode=yes "$source_host:$LIVE/fullchain.pem" "$source_host:$LIVE/privkey.pem" "$tmp/"
 
 # Fail loudly well before expiry, even when nothing changed: certbot renews at 30
 # days left, so 14 days left means renewal on the issuer has stopped.
 openssl x509 -in "$tmp/fullchain.pem" -noout -checkend 1209600 >/dev/null \
-  || { echo "bento-tls-pull: certificate from $SRC expires within 14 days; renewal on $SRC has stopped" >&2; exit 1; }
+  || { echo "bento-tls-pull: certificate from $source_host expires within 14 days; renewal on $source_host has stopped" >&2; exit 1; }
 # A restart that failed last time is retried even though the files now match.
-PENDING=$D/.restart-pending
-if [ "$force" = 0 ] && [ ! -e "$PENDING" ] && cmp -s "$tmp/fullchain.pem" "$D/fullchain.pem" && cmp -s "$tmp/privkey.pem" "$D/privkey.pem"; then
+PENDING=$dest_dir/.restart-pending
+if [ "$force" = 0 ] && [ ! -e "$PENDING" ] && cmp -s "$tmp/fullchain.pem" "$dest_dir/fullchain.pem" && cmp -s "$tmp/privkey.pem" "$dest_dir/privkey.pem"; then
   echo "bento-tls-pull: no change"; exit 0
 fi
 # Refuse a pair that does not match before anything is replaced.
@@ -47,8 +47,8 @@ fi
 # Key first, then the certificate, each by rename so a reader never sees half a file.
 : > "$PENDING"
 chmod 0600 "$tmp/privkey.pem"; chmod 0644 "$tmp/fullchain.pem"
-mv -f "$tmp/privkey.pem" "$D/privkey.pem"
-mv -f "$tmp/fullchain.pem" "$D/fullchain.pem"
+mv -f "$tmp/privkey.pem" "$dest_dir/privkey.pem"
+mv -f "$tmp/fullchain.pem" "$dest_dir/fullchain.pem"
 # A unit left failed by a bad restart is retried too, not just a running one.
 if systemctl --user --quiet is-active "$UNIT" || systemctl --user --quiet is-failed "$UNIT"; then
   systemctl --user restart "$UNIT"
