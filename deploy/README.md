@@ -16,6 +16,8 @@ Files:
 | `bento-draft.timer` | Fires the pass every 15 minutes | `~/.config/systemd/user/` (NOT the Quadlet dir -- the generator ignores `.timer` files) |
 | `bento.toml.example` | Config overlay example (no private values) | copy to `~/.config/bento/bento.toml`, fill in the private values |
 | `../examples/rules.example.yaml` | The shipped example rules (carries the no-reply -> @FYI rule) | the private host rules go in `~/.config/bento/rules.yaml` |
+| `bento-tls-pull` | Pulls the web UI's WireGuard certificate from Gloval | `~/.local/bin/bento-tls-pull` |
+| `bento-tls-pull.service`, `.timer` | Runs the pull daily | `~/.config/systemd/user/` |
 
 ## 1. The gateway `bento` profile  (Prime approves and applies)
 
@@ -135,3 +137,39 @@ one thread on a private terminal, never as a journald default, since the journal
 persists and is readable beyond the owner.
 
 Once the cycle is clean, Prime adds the Nagios check and flips `--write` on Scott's go.
+
+## 5. HTTPS over WireGuard  (`bento.dolza.crunchtools.com`)
+
+Chrome installs Bento as an app only from a secure context, so the web UI is served
+as `https://bento.dolza.crunchtools.com:8765/`. The name is a DNS-only Cloudflare A
+record to Dolza's WireGuard address, 10.44.0.20, so it resolves anywhere but answers
+only on the VPN.
+
+- **Issue and renew (Gloval):** `bento-wg-cert-renew.timer` runs certbot DNS-01
+  against Cloudflare twice a week, the same pattern as the Desk's and OpenBao's
+  WireGuard names. Config is in Gloval's `/srv/bento.crunchtools.com/config/`.
+- **Deliver (Dolza):** `bento-tls-pull.timer` copies the pair over SSH daily into
+  `~/.config/bento/tls/` (`fullchain.pem` 0644, `privkey.pem` 0600, directory 0700),
+  refuses a pair that does not match or has expired, and restarts `bento.service` only
+  when the certificate changed and the unit is running (`BENTO_TLS_UNIT` overrides the
+  unit name). The key is never in a repo.
+
+```bash
+cp deploy/bento-tls-pull ~/.local/bin/
+cp deploy/bento-tls-pull.service deploy/bento-tls-pull.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now bento-tls-pull.timer
+systemctl --user start bento-tls-pull.service   # first pull now
+```
+
+The web UI container mounts the directory and points the server at it (Prime applies
+this to the live quadlet):
+
+```ini
+Volume=%h/.config/bento/tls:/etc/bento/tls:ro,Z
+Environment=BENTO_TLS_CERT=/etc/bento/tls/fullchain.pem
+Environment=BENTO_TLS_KEY=/etc/bento/tls/privkey.pem
+```
+
+Serve `fullchain.pem` whole: the leaf alone fails verification on clients that do
+not already hold the Let's Encrypt intermediate.

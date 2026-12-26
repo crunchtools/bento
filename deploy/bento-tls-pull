@@ -1,0 +1,46 @@
+#!/bin/bash
+# Pull Bento's WireGuard UI certificate (bento.dolza.crunchtools.com) from Gloval,
+# which issues and renews it (bento-wg-cert-renew there, DNS-01 through
+# Cloudflare), and restart Bento only when it changed.
+#
+# The pair lands in ~/.config/bento/tls/ (fullchain.pem 0644, privkey.pem 0600,
+# directory 0700). The container mounts that directory and points BENTO_TLS_CERT
+# and BENTO_TLS_KEY at the two files. The key is never in a repo.
+#
+#   bento-tls-pull           # apply only if Gloval's copy changed
+#   bento-tls-pull --force   # write and restart anyway
+#
+# Installed as ~/.local/bin/bento-tls-pull, run daily by bento-tls-pull.timer.
+set -euo pipefail
+N=bento.dolza.crunchtools.com
+LIVE=/var/lib/certbot-bento-wg/config/live/$N
+D=${BENTO_TLS_DIR:-$HOME/.config/bento/tls}
+# The unit serving the web UI; restarted only if it is running.
+UNIT=${BENTO_TLS_UNIT:-bento.service}
+force=0; [ "${1:-}" = --force ] && force=1
+
+umask 077
+install -d -m 0700 "$D"
+tmp=$(mktemp -d "$D/.pull.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+scp -q -o BatchMode=yes "gloval:$LIVE/fullchain.pem" "gloval:$LIVE/privkey.pem" "$tmp/"
+
+if [ "$force" = 0 ] && cmp -s "$tmp/fullchain.pem" "$D/fullchain.pem" && cmp -s "$tmp/privkey.pem" "$D/privkey.pem"; then
+  echo "bento-tls-pull: no change"; exit 0
+fi
+# Refuse a pair that does not match before anything is replaced.
+[ "$(openssl x509 -in "$tmp/fullchain.pem" -noout -pubkey | sha256sum)" = \
+  "$(openssl pkey -in "$tmp/privkey.pem" -pubout | sha256sum)" ] \
+  || { echo "bento-tls-pull: key does not match certificate" >&2; exit 1; }
+openssl x509 -in "$tmp/fullchain.pem" -noout -checkend 0 >/dev/null \
+  || { echo "bento-tls-pull: certificate from Gloval has expired" >&2; exit 1; }
+
+# Key first, then the certificate, each by rename so a reader never sees half a file.
+chmod 0600 "$tmp/privkey.pem"; chmod 0644 "$tmp/fullchain.pem"
+mv -f "$tmp/privkey.pem" "$D/privkey.pem"
+mv -f "$tmp/fullchain.pem" "$D/fullchain.pem"
+if systemctl --user --quiet is-active "$UNIT"; then
+  systemctl --user restart "$UNIT"
+  echo "bento-tls-pull: certificate updated, $UNIT restarted"
+else
+  echo "bento-tls-pull: certificate updated ($UNIT not running)"
+fi
