@@ -1,5 +1,5 @@
 [Unit]
-Description=Pull Bento's WireGuard UI certificate from Gloval
+Description=Pull Bento's WireGuard UI certificate from its issuing host
 Documentation=https://github.com/crunchtools/bento
 Wants=network-online.target
 After=network-online.target
@@ -7,4 +7,5 @@ After=network-online.target
 [Service]
 Type=oneshot
 Environment=SSH_AUTH_SOCK=
+EnvironmentFile=%h/.config/bento/tls-pull.env
 ExecStart=%h/.local/bin/bento-tls-pull
