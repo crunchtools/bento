@@ -2006,11 +2006,11 @@
   // as `categories` tokens. Shown as tabs only in an inbox view, and only when the scrape has
   // actually seen categories; filtering is purely local, like paging.
   const CATEGORY_TABS = [
-    { token: "primary", label: "Primary" },
-    { token: "social", label: "Social" },
-    { token: "promotions", label: "Promotions" },
-    { token: "updates", label: "Updates" },
-    { token: "forums", label: "Forums" },
+    { token: "primary", label: "Primary" }, // gatehouse: allow-secret -- UI tab id, not a credential
+    { token: "social", label: "Social" }, // gatehouse: allow-secret -- UI tab id, not a credential
+    { token: "promotions", label: "Promotions" }, // gatehouse: allow-secret -- UI tab id, not a credential
+    { token: "updates", label: "Updates" }, // gatehouse: allow-secret -- UI tab id, not a credential
+    { token: "forums", label: "Forums" }, // gatehouse: allow-secret -- UI tab id, not a credential
   ];
   let categoryTab = "primary";
 

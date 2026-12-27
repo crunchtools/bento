@@ -938,7 +938,9 @@ def test_account_newsletter_fields(app: BentoApp) -> None:
     server = {"side": "personal", "url": "https://home.example/mcp"}
     r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"memory_server": server}).encode())
     assert "personal accounts" in json.loads(r.body)["memory_status"]
-    bad = json.dumps({"memory_server": {"token": "secret"}}).encode()
+    bad = json.dumps(
+        {"memory_server": {"token": "secret"}}  # gatehouse: allow-secret -- test fixture, not a real credential
+    ).encode()
     assert app.handle("PATCH", f"/api/accounts/{account_id}", None, bad).status == 400
 
 
