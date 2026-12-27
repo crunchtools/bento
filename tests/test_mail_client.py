@@ -150,9 +150,7 @@ def test_fetch_threads_folds_in_owner_sent_reply():
     assert len(threads) == 1
     assert threads[0].latest.sender == "owner@example.com"
     # The sent search was issued, scoped to the owner's sent mail.
-    assert any(
-        name == "search_gmail_messages" and args["query"] == "in:sent" for name, args in fake.calls
-    )
+    assert any(name == "search_gmail_messages" and args["query"] == "in:sent" for name, args in fake.calls)
 
 
 # --- transport security -----------------------------------------------------
@@ -235,9 +233,7 @@ def test_create_draft_passes_reply_fields():
     from bento.mail import DraftSpec
 
     fake = FakeClient(responses={"draft_gmail_message": "Draft created: r9"})
-    spec = DraftSpec(
-        thread_id="t1", to="x@y.com", subject="Re: Hi", body="hello", in_reply_to="<m@y.com>"
-    )
+    spec = DraftSpec(thread_id="t1", to="x@y.com", subject="Re: Hi", body="hello", in_reply_to="<m@y.com>")
     assert McpMail(fake).create_draft(spec) == "Draft created: r9"
     name, args = fake.calls[0]
     assert name == "draft_gmail_message"

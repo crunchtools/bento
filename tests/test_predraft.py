@@ -34,9 +34,7 @@ def test_owner_sent_latest_is_skipped():
 
 
 def test_rule_below_action_skips():
-    rules = RuleEngine.from_raw(
-        [{"name": "nl", "when": {"has_list_unsubscribe_no_list_id": True}, "then": "@FYI"}]
-    )
+    rules = RuleEngine.from_raw([{"name": "nl", "when": {"has_list_unsubscribe_no_list_id": True}, "then": "@FYI"}])
     t = thread_of(fetched("m1", sender="news@x.com", list_unsub=True))
     decision = needs_reply(t, OWNER, rules)
     assert decision.needed is False
@@ -44,9 +42,7 @@ def test_rule_below_action_skips():
 
 
 def test_rule_action_needs_reply():
-    rules = RuleEngine.from_raw(
-        [{"name": "boss", "when": {"sender_equals": "boss@x.com"}, "then": "@Action"}]
-    )
+    rules = RuleEngine.from_raw([{"name": "boss", "when": {"sender_equals": "boss@x.com"}, "then": "@Action"}])
     t = thread_of(fetched("m1", sender="boss@x.com", to=(OWNER,)))
     decision = needs_reply(t, OWNER, rules)
     assert decision.needed is True
@@ -56,9 +52,7 @@ def test_rule_action_needs_reply():
 def test_rule_action_still_requires_recipient_gate():
     # A rule marks the thread @Action, but the owner is only CC'd -> the recipient
     # gate still blocks the draft, so no reply for list/CC-only mail.
-    rules = RuleEngine.from_raw(
-        [{"name": "boss", "when": {"sender_equals": "boss@x.com"}, "then": "@Action"}]
-    )
+    rules = RuleEngine.from_raw([{"name": "boss", "when": {"sender_equals": "boss@x.com"}, "then": "@Action"}])
     t = thread_of(fetched("m1", sender="boss@x.com", to=("other@x.com",), cc=(OWNER,)))
     assert needs_reply(t, OWNER, rules).needed is False
 
@@ -126,9 +120,7 @@ def test_skips_thread_awaiting_them():
 def test_max_threads_cap_is_respected():
     threads = [_reply_thread(f"t{i}", offset=i) for i in range(5)]
     mail = FakeMail(threads)
-    summary = predraft_run(
-        _cfg(max_threads=2), mail, FakeDrafter(), None, DraftOptions(dry_run=True)
-    )
+    summary = predraft_run(_cfg(max_threads=2), mail, FakeDrafter(), None, DraftOptions(dry_run=True))
     assert summary.considered == 2
     assert summary.would_draft == 2
 
@@ -149,9 +141,7 @@ def test_drafter_error_counts_and_continues():
         _reply_thread("good2", offset=2),
     ]
     mail = FakeMail(threads)
-    summary = predraft_run(
-        _cfg(), mail, FakeDrafter(raise_on="bad"), None, DraftOptions(dry_run=True)
-    )
+    summary = predraft_run(_cfg(), mail, FakeDrafter(raise_on="bad"), None, DraftOptions(dry_run=True))
     assert summary.errors == 1
     assert summary.would_draft == 2
     assert summary.considered == 3
@@ -172,9 +162,7 @@ def test_empty_model_reply_is_rejected_without_writing():
     # A2: an empty (or whitespace-only) model reply fails validation, so nothing is
     # written -- it is counted as an error and the pass continues.
     mail = FakeMail([_reply_thread("t1")])
-    summary = predraft_run(
-        _cfg(), mail, FakeDrafter(reply="   "), None, DraftOptions(dry_run=False)
-    )
+    summary = predraft_run(_cfg(), mail, FakeDrafter(reply="   "), None, DraftOptions(dry_run=False))
     assert summary.errors == 1
     assert summary.drafted == 0
     assert mail.create_draft_calls == []

@@ -1,0 +1,2019 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The SQLite store: grouping, idempotency, ordering, FTS."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from bento.eml import IngestMessage
+from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, derive_message_id
+
+
+@pytest.fixture
+def store() -> Store:
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+def _msg(
+    subject: str = "Hi",
+    from_address: str = "a@example.com",
+    snippet: str = "",
+    date: str = "",
+    source_thread_id: str | None = None,
+) -> IngestMessage:
+    return IngestMessage(
+        subject=subject,
+        from_address=from_address,
+        snippet=snippet,
+        date=date,
+        source_thread_id=source_thread_id,
+    )
+
+
+def test_upsert_counts_and_threads(store: Store) -> None:
+    stored, threads, new_count = store.upsert_messages(
+        "you@example.com",
+        [
+            _msg(subject="Lunch?", source_thread_id="T1"),
+            _msg(subject="Re: Lunch?", source_thread_id="T1"),
+            _msg(subject="Invoice", from_address="b@example.com"),
+        ],
+    )
+    assert stored == 3
+    assert len(threads) == 2
+    assert new_count == 3  # all three rows are brand new
+    assert store.count_messages() == 3
+
+
+def test_messages_without_thread_id_are_their_own_thread(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [_msg(subject="A", snippet="one"), _msg(subject="B", snippet="two")],
+    )
+    assert len(store.list_threads()) == 2
+
+
+def test_reingest_is_idempotent(store: Store) -> None:
+    payload = [_msg(subject="Same", snippet="x", date="Dec 24")]
+    store.upsert_messages("", payload)
+    store.upsert_messages("", payload)
+    assert store.count_messages() == 1
+
+
+def test_list_threads_shows_latest_message_and_count(store: Store) -> None:
+    store.upsert_messages(
+        "you@example.com",
+        [
+            _msg(subject="Lunch?", source_thread_id="T1"),
+            _msg(subject="Re: Lunch?", source_thread_id="T1"),
+        ],
+    )
+    rows = store.list_threads()
+    assert len(rows) == 1
+    assert rows[0].message_count == 2
+    assert rows[0].subject == "Re: Lunch?"  # latest wins for the display row
+
+
+def test_get_thread_returns_messages_oldest_first(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            _msg(subject="first", snippet="1", source_thread_id="T1"),
+            _msg(subject="second", snippet="2", source_thread_id="T1"),
+        ],
+    )
+    tid = store.list_threads()[0].thread_id
+    detail = store.get_thread(tid)
+    assert detail is not None
+    assert [m.subject for m in detail.messages] == ["first", "second"]
+    assert detail.summary is None  # no summariser yet
+    assert detail.messages[0].eml.startswith("From:")
+
+
+def test_get_thread_unknown_is_none(store: Store) -> None:
+    assert store.get_thread("nope") is None
+
+
+def test_list_threads_limit_is_clamped(store: Store) -> None:
+    store.upsert_messages("", [_msg(subject=f"m{i}", snippet=str(i)) for i in range(5)])
+    assert len(store.list_threads(limit=0)) == 1  # clamped up to at least 1
+    assert len(store.list_threads(limit=10_000)) == 5  # clamp does not inflate results
+
+
+def test_fts_is_available_in_this_build(store: Store) -> None:
+    # The bundled CPython SQLite ships FTS5; assert we actually indexed, so a build
+    # that silently lost FTS5 is caught rather than degrading unnoticed.
+    assert store.has_fts is True
+
+
+def test_sources_do_not_collide_and_are_stored(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                subject="Lunch?",
+                from_address="a@example.com",
+                source="gmail",
+                source_thread_id="X1",
+            ),
+            IngestMessage(subject="#general", from_name="Dana", source="slack", source_thread_id="X1"),
+        ],
+    )
+    rows = {r.source: r for r in store.list_threads()}
+    assert set(rows) == {"gmail", "slack"}  # same thread id, different source -> two threads
+    assert rows["gmail"].thread_id == "gmail:X1"
+    assert rows["slack"].thread_id == "slack:X1"
+
+
+_RAW_EML = (
+    "From: Alice Example <alice@example.com>\r\n"
+    "To: you@example.com\r\n"
+    "Subject: The Real Subject\r\n"
+    "Date: Wed, 24 Dec 2025 10:00:00 +0000\r\n"
+    'Content-Type: text/plain; charset="utf-8"\r\n'
+    "\r\n"
+    "The real body from the full source.\r\n"
+)
+
+
+def test_full_eml_is_stored_verbatim_and_parsed(store: Store) -> None:
+    # Scraped fields left empty; everything must come from the full .eml source.
+    store.upsert_messages(
+        "",
+        [IngestMessage(source="gmail", source_message_id="g1", eml=_RAW_EML)],
+    )
+    detail = store.get_thread("gmail:g1")
+    assert detail is not None
+    message = detail.messages[0]
+    assert message.eml == _RAW_EML  # stored verbatim, not recomposed
+    assert "The real body from the full source." in message.body_text
+    assert message.from_address == "alice@example.com"  # header projection backfilled
+    assert detail.subject == "The Real Subject"
+
+
+def test_scraped_fields_win_over_eml_backfill(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="gmail",
+                source_message_id="g2",
+                subject="Scraped Subject",
+                eml=_RAW_EML,
+            )
+        ],
+    )
+    detail = store.get_thread("gmail:g2")
+    assert detail is not None
+    assert detail.subject == "Scraped Subject"  # present scraped field is not overwritten
+
+
+def test_absent_eml_still_composes(store: Store) -> None:
+    store.upsert_messages("", [_msg(subject="Composed")])
+    detail = store.get_thread(store.list_threads()[0].thread_id)
+    assert detail is not None
+    assert detail.messages[0].eml.startswith("From:")  # composed from fields
+
+
+def test_reingest_same_source_message_id_is_one_row(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [IngestMessage(source="gmail", source_message_id="g9", subject="First", snippet="a")],
+    )
+    store.upsert_messages(
+        "",
+        [IngestMessage(source="gmail", source_message_id="g9", subject="Updated", snippet="b")],
+    )
+    assert store.count_messages() == 1  # same id updates in place, not a second row
+    rows = store.list_threads()
+    assert len(rows) == 1  # and the inbox shows it once
+    assert rows[0].subject == "Updated"
+
+
+def test_thin_rescrape_does_not_wipe_stored_content(store: Store) -> None:
+    # First ingest carries the full source; a later re-scrape of the same message
+    # comes back empty (e.g. the "show original" fetch failed). The richer content
+    # must survive rather than be clobbered by the empty values.
+    store.upsert_messages(
+        "",
+        [IngestMessage(source="gmail", source_message_id="g1", eml=_RAW_EML)],
+    )
+    store.upsert_messages(
+        "",
+        [IngestMessage(source="gmail", source_message_id="g1", eml="")],
+    )
+    detail = store.get_thread("gmail:g1")
+    assert detail is not None
+    message = detail.messages[0]
+    assert message.eml == _RAW_EML  # the full source is preserved
+    assert "The real body from the full source." in message.body_text
+    assert detail.subject == "The Real Subject"
+
+
+def test_slack_row_reingest_takes_new_to_and_name(store: Store) -> None:
+    # A slack row carries a COMPOSED eml (no real source). Re-ingesting it with a new sender name and
+    # a new "to" line must apply: the old source-wins rule treated the composed eml as real source and
+    # pinned identity, so a slack update (the API backfill) could never change the sender or fill the
+    # to-line -- every slack row stayed at from_name='...'/to_line=''.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="C1",
+                from_name="rhenshal",
+                from_name_sourced=True,
+            )
+        ],
+    )
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="C1",
+                from_name="Rich Henshall",
+                from_name_sourced=True,
+                to="Mark Thacker, me",
+            )
+        ],
+    )
+    detail = store.get_thread("slack:C1")
+    assert detail is not None
+    assert detail.messages[0].from_name == "Rich Henshall"
+    assert detail.messages[0].to == "Mark Thacker, me"
+
+
+def test_slack_scrape_never_overwrites_api_resolved_name(store: Store) -> None:
+    # The API backfill resolves the real name (from_name_sourced) and fills the to-line; a later DOM
+    # scrape carries a rendered name and no to-line. It must not flip the sender back to a handle or
+    # blank who else is in the conversation -- the authoritative name wins, the to-line is preserved.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="C1",
+                from_name="Rich Henshall",
+                from_name_sourced=True,
+                to="Mark Thacker, me",
+            )
+        ],
+    )
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="C1",
+                from_name="rhenshal",  # a DOM scrape: not sourced, no to-line
+            )
+        ],
+    )
+    detail = store.get_thread("slack:C1")
+    assert detail is not None
+    assert detail.messages[0].from_name == "Rich Henshall"  # API name wins
+    assert detail.messages[0].to == "Mark Thacker, me"  # to-line preserved
+
+
+def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
+    # Grid refuses conversations.members, so a group-DM member known only by the handle in the
+    # conversation's "mpdm-" name arrives as "@handle". The server names it from mail it has seen
+    # from handle@…; a handle with no mail stays a bare handle.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source_message_id="g1",
+                from_name="Mark Thacker",
+                from_address="mthacker@example.com",
+                subject="Hello",
+            )
+        ],
+    )
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="C1",
+                from_name="Rich Henshall",
+                from_name_sourced=True,
+                to="@mthacker, @nobody, me",
+            )
+        ],
+    )
+    detail = store.get_thread("slack:C1")
+    assert detail is not None
+    assert detail.messages[0].to == "Mark Thacker, nobody, me"
+
+
+def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
+    # A snoozed thread leaves the inbox list and count and shows under Snoozed; a message newer than
+    # the snooze wakes it early, as in Gmail; unsnooze returns it at once.
+    old = IngestMessage(source_message_id="a1", source_thread_id="t1", subject="Hi", ts=1_700_000_000.0)
+    store.upsert_messages("", [old])
+    store._conn.execute("UPDATE messages SET in_inbox = 1")  # membership is owned by the inbox sweep
+    assert [r.thread_id for r in store.list_threads(inbox_only=True)] == ["gmail:t1"]
+    assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00-05:00")
+    assert store.snoozed_until("gmail:t1") == "2099-01-04T13:00:00+00:00"
+    assert store.list_threads(inbox_only=True) == []
+    assert store.count_threads(inbox_only=True) == 0
+    assert [r.thread_id for r in store.list_snoozed_threads([""])] == ["gmail:t1"]
+    store.upsert_messages("", [old])  # a re-sync of old mail doesn't wake it
+    assert store.snoozed_until("gmail:t1")
+    new = IngestMessage(
+        source_message_id="a2", source_thread_id="t1", subject="Re: Hi", ts=4_000_000_000.0, in_inbox=True
+    )
+    store.upsert_messages("", [new])
+    assert store.snoozed_until("gmail:t1") == ""
+    assert [r.thread_id for r in store.list_threads(inbox_only=True)] == ["gmail:t1"]
+    assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00+00:00")
+    assert store.unsnooze_thread("gmail:t1")
+    assert store.count_threads(inbox_only=True) == 1
+    assert not store.snooze_thread("gmail:nope", "2099-01-04T08:00:00+00:00")
+
+
+def test_count_threads_by_source(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source="gmail", source_thread_id="T1", subject="a"),
+            IngestMessage(source="gmail", source_thread_id="T2", subject="b"),
+            IngestMessage(source="slack", source_thread_id="C1", subject="c"),
+        ],
+    )
+    assert store.count_threads() == 3
+    assert store.count_threads("gmail") == 2
+    assert store.count_threads("slack") == 1
+
+
+def test_list_threads_filters_by_source(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source="gmail", source_thread_id="T1", subject="g"),
+            IngestMessage(source="slack", source_thread_id="C1", subject="s"),
+        ],
+    )
+    assert {r.source for r in store.list_threads(source="gmail")} == {"gmail"}
+    assert {r.source for r in store.list_threads(source="slack")} == {"slack"}
+    assert len(store.list_threads()) == 2  # no filter -> all
+
+
+def test_settings_defaults_when_empty(store: Store) -> None:
+    settings = store.get_settings()
+    assert settings == DEFAULT_SETTINGS
+    # A deep copy, so a caller mutating the result never corrupts the module default.
+    settings["sources"]["gmail"] = False
+    assert DEFAULT_SETTINGS["sources"]["gmail"] is True
+
+
+def test_update_settings_merges_and_persists(store: Store) -> None:
+    store.update_settings({"sources": {"gmail": False}})
+    store.update_settings({"model": {"project": "p1"}, "sync_interval_seconds": 60})
+    settings = store.get_settings()
+    assert settings["sources"] == {"gmail": False, "slack": True}  # sibling untouched
+    assert settings["model"]["project"] == "p1"
+    assert settings["model"]["backend"] == "vertex"  # default kept
+    assert settings["sync_interval_seconds"] == 60
+
+
+def _message_id(store: Store, subject: str = "Hi", source_message_id: str = "m1") -> str:
+    """Ingest one message and return its stored id, for the message_labels tests."""
+    msg = IngestMessage(source="gmail", source_message_id=source_message_id, subject=subject)
+    store.upsert_messages("", [msg])
+    return derive_message_id("", msg)
+
+
+# ---- labels ----------------------------------------------------------------
+
+
+def test_create_label_and_list_with_count(store: Store) -> None:
+    label = store.create_label("Customers", color="#f00")
+    assert label.path == "Customers"
+    assert label.parent_id is None
+    assert label.color == "#f00"
+    assert label.count == 0
+    labels = store.list_labels()
+    assert [(c.name, c.path) for c in labels] == [("Customers", "Customers")]
+
+
+def test_create_label_nests_under_parent(store: Store) -> None:
+    parent = store.create_label("Customers")
+    child = store.create_label("Acme", parent_id=parent.id)
+    assert child.path == "Customers/Acme"
+    assert child.parent_id == parent.id
+
+
+def test_create_label_rejects_blank_and_duplicate(store: Store) -> None:
+    with pytest.raises(ValueError, match="name is required"):
+        store.create_label("   ")
+    store.create_label("Dup")
+    with pytest.raises(ValueError, match="already exists"):
+        store.create_label("Dup")
+
+
+def test_update_label_rename_moves_descendants(store: Store) -> None:
+    parent = store.create_label("Customers")
+    child = store.create_label("Acme", parent_id=parent.id)
+    grand = store.create_label("Invoices", parent_id=child.id)
+    updated = store.update_label(parent.id, name="Clients")
+    assert updated is not None
+    assert updated.path == "Clients"
+    paths = {c.id: c.path for c in store.list_labels()}
+    assert paths[child.id] == "Clients/Acme"  # descendant path recomputed
+    assert paths[grand.id] == "Clients/Acme/Invoices"
+
+
+def test_update_label_move_reparents_and_recomputes(store: Store) -> None:
+    a = store.create_label("A")
+    b = store.create_label("B")
+    child = store.create_label("Leaf", parent_id=a.id)
+    moved = store.update_label(child.id, parent_id=b.id)
+    assert moved is not None
+    assert moved.path == "B/Leaf"
+
+
+def test_update_label_rejects_self_as_parent_and_cycle(store: Store) -> None:
+    parent = store.create_label("P")
+    child = store.create_label("C", parent_id=parent.id)
+    with pytest.raises(ValueError, match="own parent"):
+        store.update_label(parent.id, parent_id=parent.id)
+    with pytest.raises(ValueError, match="own descendant"):
+        store.update_label(parent.id, parent_id=child.id)
+
+
+def test_update_label_missing_is_none(store: Store) -> None:
+    assert store.update_label(999, name="x") is None
+
+
+def test_delete_label_cascades(store: Store) -> None:
+    parent = store.create_label("Customers")
+    child = store.create_label("Acme", parent_id=parent.id)
+    message_id = _message_id(store)
+    store.set_message_labels(message_id, [child.id], [])
+    store.find_or_create_source_label(
+        SourceLabel(source="gmail", source_label_id="L1", name="Acme", path="Customers/Acme")
+    )
+    assert store.delete_label(parent.id) is True
+    assert store.list_labels() == []  # parent and descendant both gone
+    assert store.labels_for_message(message_id) == []  # message_labels cleared
+    # The source mapping is gone too: a re-sync creates a fresh label rather than a dangle.
+    store.sync_message_source_labels(message_id, "gmail", ["L1"])
+    assert store.labels_for_message(message_id) == []
+
+
+def test_delete_label_missing_is_false(store: Store) -> None:
+    assert store.delete_label(999) is False
+
+
+def test_set_message_labels_add_remove_and_count(store: Store) -> None:
+    message_id = _message_id(store)
+    red = store.create_label("Red")
+    blue = store.create_label("Blue")
+    assert store.set_message_labels(message_id, [red.id, blue.id], []) == sorted([red.id, blue.id])
+    assert store.set_message_labels(message_id, [], [red.id]) == [blue.id]
+    counts = {c.id: c.count for c in store.list_labels()}
+    assert counts[blue.id] == 1
+    assert counts[red.id] == 0
+
+
+def test_set_message_labels_unknown_message_is_none(store: Store) -> None:
+    label = store.create_label("X")
+    assert store.set_message_labels("nope", [label.id], []) is None
+
+
+def test_find_or_create_source_label_creates_ancestors_and_maps(store: Store) -> None:
+    spec = SourceLabel(source="gmail", source_label_id="Label_7", name="Acme", path="Customers/Acme", color="#0f0")
+    label = store.find_or_create_source_label(spec)
+    assert label.path == "Customers/Acme"
+    assert label.color == "#0f0"
+    paths = {c.path for c in store.list_labels()}
+    assert paths == {"Customers", "Customers/Acme"}  # ancestor created, nesting preserved
+
+
+def test_find_or_create_source_label_reuses_mapping(store: Store) -> None:
+    spec = SourceLabel(source="gmail", source_label_id="Label_7", name="Acme", path="Customers/Acme")
+    first = store.find_or_create_source_label(spec)
+    # Same source id, a different path later -> still resolves to the first Bento label.
+    again = store.find_or_create_source_label(
+        SourceLabel(source="gmail", source_label_id="Label_7", name="Renamed", path="Renamed")
+    )
+    assert again.id == first.id
+    assert again.path == "Customers/Acme"  # the existing mapping wins; no new label
+
+
+def test_sync_message_source_labels_replaces_only_this_source(store: Store) -> None:
+    message_id = _message_id(store)
+    store.find_or_create_source_label(SourceLabel(source="gmail", source_label_id="G1", name="Work", path="Work"))
+    store.find_or_create_source_label(SourceLabel(source="gmail", source_label_id="G2", name="Later", path="Later"))
+    store.find_or_create_source_label(SourceLabel(source="slack", source_label_id="S1", name="Team", path="Team"))
+    manual = store.create_label("Pinned")
+    store.set_message_labels(message_id, [manual.id], [])
+    store.sync_message_source_labels(message_id, "slack", ["S1"])
+
+    store.sync_message_source_labels(message_id, "gmail", ["G1"])
+    paths = {c.path for c in store.labels_for_message(message_id)}
+    assert paths == {"Pinned", "Team", "Work"}  # manual + slack + gmail all present
+
+    # Re-sync gmail to a different label: the old gmail label drops, manual and slack survive.
+    store.sync_message_source_labels(message_id, "gmail", ["G2"])
+    paths = {c.path for c in store.labels_for_message(message_id)}
+    assert paths == {"Pinned", "Team", "Later"}
+
+
+def test_labels_for_thread_unions_messages(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source="gmail", source_message_id="a", subject="1", source_thread_id="T"),
+            IngestMessage(source="gmail", source_message_id="b", subject="2", source_thread_id="T"),
+        ],
+    )
+    red = store.create_label("Red")
+    blue = store.create_label("Blue")
+    store.set_message_labels("gmail:a", [red.id], [])
+    store.set_message_labels("gmail:b", [blue.id], [])
+    thread_labels = {c.name for c in store.labels_for_thread("gmail:T")}
+    assert thread_labels == {"Red", "Blue"}
+
+
+def test_label_tables_upgrade_an_existing_db(tmp_path: Path) -> None:
+    # A store opened on a path twice must not fail the idempotent CREATE TABLE IF NOT EXISTS.
+    path = tmp_path / "bento.db"
+    first = Store(path)
+    first.create_label("Keep")
+    first.close()
+    second = Store(path)
+    try:
+        assert [c.name for c in second.list_labels()] == ["Keep"]
+    finally:
+        second.close()
+
+
+# ---- timestamps and ordering -----------------------------------------------
+
+
+def test_ts_utc_from_slack_ts(store: Store) -> None:
+    store.upsert_messages("", [IngestMessage(source="slack", source_message_id="s1", subject="hi", ts=1_700_000_000)])
+    detail = store.get_thread("slack:s1")
+    assert detail is not None
+    # Unix epoch 1_700_000_000 is 2023-11-14T22:13:20 UTC.
+    assert detail.messages[0].timestamp == "2023-11-14T22:13:20+00:00"
+
+
+def test_ts_utc_from_eml_date(store: Store) -> None:
+    store.upsert_messages("", [IngestMessage(source="gmail", source_message_id="g1", eml=_RAW_EML)])
+    detail = store.get_thread("gmail:g1")
+    assert detail is not None
+    # _RAW_EML's Date header is Wed, 24 Dec 2025 10:00:00 +0000.
+    assert detail.messages[0].timestamp == "2025-12-24T10:00:00+00:00"
+
+
+def test_ts_utc_falls_back_to_received_at(store: Store) -> None:
+    # No ts, and a Gmail DOM date string that does not parse -> ts_utc is '' and the
+    # timestamp falls back to the ingest time (received_at).
+    store.upsert_messages("", [_msg(subject="x", date="3:14 PM", source_thread_id="T1")])
+    row = store.list_threads()[0]
+    assert row.timestamp == row.last_received  # fell back to ingest time
+    assert row.timestamp  # and it is a real ISO string, not blank
+
+
+def test_thin_rescrape_keeps_good_ts_utc(store: Store) -> None:
+    store.upsert_messages("", [IngestMessage(source="gmail", source_message_id="g1", eml=_RAW_EML)])
+    # A later thin re-scrape carries no ts and no date: the good ts_utc must survive.
+    store.upsert_messages("", [IngestMessage(source="gmail", source_message_id="g1")])
+    detail = store.get_thread("gmail:g1")
+    assert detail is not None
+    assert detail.messages[0].timestamp == "2025-12-24T10:00:00+00:00"
+
+
+def test_list_threads_orders_newest_by_latest_ts(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source="slack", source_thread_id="OLD", subject="old", ts=100),
+            IngestMessage(source="slack", source_thread_id="NEW", subject="new", ts=9_000),
+            IngestMessage(source="slack", source_thread_id="MID", subject="mid", ts=5_000),
+        ],
+    )
+    assert [r.subject for r in store.list_threads()] == ["new", "mid", "old"]
+
+
+def test_list_threads_latest_is_by_ts_not_ingest_order(store: Store) -> None:
+    # Two messages in one thread; the one with the later ts is ingested first, so an
+    # ingest-order "latest" would pick the wrong row. The ts-based latest must win.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_thread_id="T",
+                source_message_id="b",
+                subject="later",
+                ts=9_000,
+            ),
+            IngestMessage(
+                source="slack",
+                source_thread_id="T",
+                source_message_id="a",
+                subject="earlier",
+                ts=100,
+            ),
+        ],
+    )
+    rows = store.list_threads()
+    assert len(rows) == 1
+    assert rows[0].subject == "later"  # the latest message by ts, not by ingest order
+
+
+def test_get_thread_orders_oldest_first_by_ts(store: Store) -> None:
+    # Ingest newest-first; get_thread must still return oldest-first by ts.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="slack",
+                source_thread_id="T",
+                source_message_id="c",
+                subject="third",
+                ts=9_000,
+            ),
+            IngestMessage(source="slack", source_thread_id="T", source_message_id="a", subject="first", ts=100),
+            IngestMessage(
+                source="slack",
+                source_thread_id="T",
+                source_message_id="b",
+                subject="second",
+                ts=5_000,
+            ),
+        ],
+    )
+    detail = store.get_thread("slack:T")
+    assert detail is not None
+    assert [m.subject for m in detail.messages] == ["first", "second", "third"]
+
+
+def test_ts_utc_migration_adds_column_to_existing_db(tmp_path: Path) -> None:
+    # An old db whose messages table predates ts_utc: opening a Store must ALTER it in and
+    # the old row must fall back to its received_at for ordering.
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,"
+        " source TEXT NOT NULL DEFAULT 'gmail', account TEXT NOT NULL DEFAULT '',"
+        " from_name TEXT NOT NULL DEFAULT '', from_address TEXT NOT NULL DEFAULT '',"
+        " to_line TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',"
+        " date_raw TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',"
+        " body_text TEXT NOT NULL DEFAULT '', body_html TEXT NOT NULL DEFAULT '',"
+        " eml TEXT NOT NULL, summary TEXT, received_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO messages (message_id, thread_id, eml, received_at)"
+        " VALUES ('gmail:g1', 'gmail:T', 'x', '2020-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(path)
+    try:
+        columns = {r["name"] for r in store._conn.execute("PRAGMA table_info(messages)")}
+        assert "ts_utc" in columns  # migrated in
+        detail = store.get_thread("gmail:T")
+        assert detail is not None
+        assert detail.messages[0].timestamp == "2020-01-01T00:00:00+00:00"  # fell back
+    finally:
+        store.close()
+    # Idempotent: opening the same path again must not fail on the already-present column.
+    reopened = Store(path)
+    reopened.close()
+
+
+# ---- read-time body recovery from the stored .eml ---------------------------
+
+
+def test_get_thread_recovers_body_from_eml_at_read_time(store: Store) -> None:
+    # Simulate an old row: a good .eml but empty bodies (stored before body projection).
+    store.upsert_messages("", [IngestMessage(source="gmail", source_message_id="g1", eml=_RAW_EML)])
+    store._conn.execute("UPDATE messages SET body_text = '', body_html = '' WHERE message_id = 'gmail:g1'")
+    store._conn.commit()
+    detail = store.get_thread("gmail:g1")
+    assert detail is not None
+    # The returned object has the body recovered from the .eml, without a re-ingest.
+    assert "The real body from the full source." in detail.messages[0].body_text
+
+
+def test_get_thread_body_recovery_leaves_populated_rows_alone(store: Store) -> None:
+    store.upsert_messages(
+        "",
+        [IngestMessage(source="gmail", source_message_id="g1", subject="x", body_text="scraped")],
+    )
+    detail = store.get_thread("gmail:g1")
+    assert detail is not None
+    assert detail.messages[0].body_text == "scraped"  # not overwritten from a composed eml
+
+
+# ---- derived-id duplicate collapse -----------------------------------------
+
+
+def test_real_id_collapses_old_derived_duplicate(store: Store) -> None:
+    # First the message is stored under a derived id (no source id was available yet).
+    derived = IngestMessage(source="gmail", subject="Weekly report", from_address="boss@example.com", snippet="a")
+    store.upsert_messages("you@example.com", [derived])
+    derived_id = derive_message_id("you@example.com", derived)
+    assert derived_id.startswith("gmail:derived:")
+
+    # Then the same message arrives with its real source id, same account/from/subject.
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                source_message_id="real1",
+                subject="Weekly report",
+                from_address="boss@example.com",
+                snippet="b",
+            )
+        ],
+    )
+    ids = {m.message_id for d in [store.get_thread("gmail:real1")] if d for m in d.messages}
+    assert ids == {"gmail:real1"}
+    assert store.count_messages() == 1  # the derived twin is gone
+    assert store.get_thread(derived_id) is None
+
+
+def test_real_id_leaves_unrelated_derived_rows(store: Store) -> None:
+    unrelated = IngestMessage(source="gmail", subject="Different", from_address="other@example.com", snippet="x")
+    store.upsert_messages("you@example.com", [unrelated])
+    unrelated_id = derive_message_id("you@example.com", unrelated)
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                source_message_id="real1",
+                subject="Weekly report",
+                from_address="boss@example.com",
+            )
+        ],
+    )
+    assert store.get_thread(unrelated_id) is not None  # unrelated derived row survives
+    assert store.count_messages() == 2
+
+
+def test_derived_collapse_also_clears_labels_and_fts(store: Store) -> None:
+    derived = IngestMessage(source="gmail", subject="Weekly report", from_address="boss@example.com")
+    store.upsert_messages("you@example.com", [derived])
+    derived_id = derive_message_id("you@example.com", derived)
+    label = store.create_label("Keep")
+    store.set_message_labels(derived_id, [label.id], [])
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                source_message_id="real1",
+                subject="Weekly report",
+                from_address="boss@example.com",
+            )
+        ],
+    )
+    assert store.labels_for_message(derived_id) == []  # label rows for the twin are gone
+    assert {c.id: c.count for c in store.list_labels()}[label.id] == 0  # count reflects it
+
+
+def test_store_works_without_fts5(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Simulate a SQLite built without the FTS5 module: the virtual-table create raises
+    # OperationalError, and the store must keep working, just unindexed.
+    import bento.store as store_module
+
+    monkeypatch.setattr(store_module, "_FTS_SCHEMA", "CREATE VIRTUAL TABLE t USING no_such_mod(a);")
+    s = Store(":memory:")
+    try:
+        assert s.has_fts is False
+        s.upsert_messages("", [_msg(subject="still works", snippet="x")])
+        assert s.count_messages() == 1
+        assert s.list_threads()[0].subject == "still works"
+    finally:
+        s.close()
+
+
+def test_migrate_rehomes_split_grid_group_dm(tmp_path: Path) -> None:
+    """#27: an mpim whose messages an old extension split under their own ts (because the Grid
+    C-prefixed id was read as a channel) is re-homed to one conversation keyed on its cid."""
+    db = tmp_path / "bento.db"
+    s = Store(str(db))
+    try:
+        for ts in ("1797365940.996679", "1797365941.100000"):
+            s.upsert_messages(
+                "",
+                [
+                    IngestMessage(
+                        from_name="rhenshal",
+                        subject="hi",
+                        source="slack",
+                        source_message_id=ts,
+                        source_thread_id=ts,  # the bug: each message under its own ts
+                        chip="#mpdm-rhenshal--thacker--mccarty-1",
+                        permalink=f"https://x.slack.com/archives/C0CSXB2CMKL/p{ts.replace('.', '')}",
+                    )
+                ],
+            )
+        # Each landed in its own one-message thread.
+        assert len({t.thread_id for t in s.list_threads()}) == 2
+    finally:
+        s.close()
+    # Re-open: _migrate re-homes the split rows under the real conversation.
+    s2 = Store(str(db))
+    try:
+        rows = s2._conn.execute("SELECT thread_id, chip FROM messages WHERE source = 'slack'").fetchall()
+        assert {r["thread_id"] for r in rows} == {"slack:C0CSXB2CMKL"}
+        assert {r["chip"] for r in rows} == {"Group DM"}
+    finally:
+        s2.close()
+
+
+# --- Multi-message Gmail thread: each message stored with its OWN source --------------------
+#
+# The live case (crunchtools/bento#31): a 3-message conversation where each reply quotes the one
+# before it, the messages carry three different UTC offsets (+0000, -0500, +0800), and one of them
+# is the mailbox owner's own reply. Each must be stored as its own row with its own sender,
+# recipients, timestamp and body -- not the thread's first message copied onto every row.
+
+_THREAD_HEX = "1a284131cbe52824"
+
+_EML_MSG1 = (
+    "From: Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg>\r\n"
+    'To: "smccarty@redhat.com" <smccarty@redhat.com>\r\n'
+    'Cc: "hello.pairie@gmail.com" <hello.pairie@gmail.com>\r\n'
+    "Subject: Compiler-enforced security for applications on RHEL\r\n"
+    "Date: Thu, 17 Dec 2026 12:55:58 +0000\r\n"
+    "Message-ID: <msg1@ntu.edu.sg>\r\n"
+    'Content-Type: text/plain; charset="utf-8"\r\n'
+    "\r\n"
+    "Hi Scott,\r\n\r\nI'm Pairie Koh. Would you be available for a quick chat?\r\n\r\nBest,\r\nPairie\r\n"
+)
+
+_EML_MSG2 = (
+    "From: Scott McCarty <smccarty@redhat.com>\r\n"
+    "To: Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg>\r\n"
+    'Cc: "hello.pairie@gmail.com" <hello.pairie@gmail.com>\r\n'
+    "Subject: Re: Compiler-enforced security for applications on RHEL\r\n"
+    "Date: Sat, 19 Dec 2026 22:08:55 -0500\r\n"
+    "Message-ID: <msg2@mail.gmail.com>\r\n"
+    "In-Reply-To: <msg1@ntu.edu.sg>\r\n"
+    "References: <msg1@ntu.edu.sg>\r\n"
+    'Content-Type: text/plain; charset="utf-8"\r\n'
+    "\r\n"
+    "Pairie,\r\n    Do you have an open source repository?\r\n\r\nKind Regards\r\nScott M\r\n\r\n"
+    "On Thu, Dec 17, 2026 at 7:56 AM Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg> wrote:\r\n"
+    "> Hi Scott,\r\n> Would you be available for a quick chat?\r\n> Best,\r\n> Pairie\r\n"
+)
+
+_EML_MSG3 = (
+    'From: "Pairie.K" <hellopairie@gmail.com>\r\n'
+    "To: Scott McCarty <smccarty@redhat.com>\r\n"
+    "Cc: Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg>\r\n"
+    "Subject: Re: Compiler-enforced security for applications on RHEL\r\n"
+    "Date: Sun, 27 Dec 2026 10:21:31 +0800\r\n"
+    "Message-ID: <msg3@mail.gmail.com>\r\n"
+    "In-Reply-To: <msg2@mail.gmail.com>\r\n"
+    "References: <msg1@ntu.edu.sg> <msg2@mail.gmail.com>\r\n"
+    'Content-Type: text/plain; charset="utf-8"\r\n'
+    "\r\n"
+    "HI Scott,\r\nSorry for the late reply. We don't have an open-source repository yet.\r\n\r\nBest,\r\nPairie\r\n\r\n"
+    "On Sun, Dec 20, 2026 at 11:09 AM Scott McCarty <smccarty@redhat.com> wrote:\r\n"
+    "> Pairie,\r\n>     Do you have an open source repository?\r\n"
+)
+
+
+def _gmail_eml_msg(mid: str, eml: str) -> IngestMessage:
+    return IngestMessage(source="gmail", source_message_id=mid, source_thread_id=_THREAD_HEX, eml=eml)
+
+
+def test_multimessage_thread_stores_each_message_with_its_own_source(store: Store) -> None:
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            _gmail_eml_msg("m1", _EML_MSG1),
+            _gmail_eml_msg("m2", _EML_MSG2),
+            _gmail_eml_msg("m3", _EML_MSG3),
+        ],
+    )
+    detail = store.get_thread(f"gmail:{_THREAD_HEX}")
+    assert detail is not None
+    msgs = detail.messages
+    assert len(msgs) == 3  # one row per message, not collapsed to one
+
+    # Oldest-first, each with its OWN sender -- including the owner's own reply in the middle.
+    assert [m.from_address for m in msgs] == [
+        "pairie.kohyj@ntu.edu.sg",
+        "smccarty@redhat.com",
+        "hellopairie@gmail.com",
+    ]
+    # Each with its OWN recipients (the list scrape has none; these come from the per-message source).
+    assert "smccarty@redhat.com" in msgs[0].to
+    assert "pairie.kohyj@ntu.edu.sg" in msgs[1].to
+    assert "smccarty@redhat.com" in msgs[2].to
+
+    # Each with its OWN timestamp, honouring the three different offsets (+0000/-0500/+0800).
+    assert msgs[0].timestamp == "2026-12-17T12:55:58+00:00"
+    assert msgs[1].timestamp == "2026-12-20T03:08:55+00:00"
+    assert msgs[2].timestamp == "2026-12-27T02:21:31+00:00"
+
+    # Each with its OWN body -- distinct, and the reply quotes the message before it.
+    assert msgs[0].body_text != msgs[1].body_text != msgs[2].body_text
+    assert "Do you have an open source repository?" in msgs[1].body_text
+    assert "> Hi Scott," in msgs[1].body_text  # the reply quotes the original
+    assert "Sorry for the late reply" in msgs[2].body_text
+
+
+def test_set_message_body_derives_recipients_sender_and_time(store: Store) -> None:
+    # A row ingested from the list view: no recipients, no real time, no source yet.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [IngestMessage(source="gmail", source_message_id="b1", source_thread_id=_THREAD_HEX)],
+    )
+    assert store.set_message_body("gmail:b1", _EML_MSG1) is True
+    detail = store.get_thread(f"gmail:{_THREAD_HEX}")
+    assert detail is not None
+    msg = detail.messages[0]
+    assert msg.from_address == "pairie.kohyj@ntu.edu.sg"  # sender from the real source
+    assert "smccarty@redhat.com" in msg.to  # recipients the list view never had
+    assert msg.timestamp == "2026-12-17T12:55:58+00:00"  # the real Date header, not a locale string
+    assert "quick chat" in msg.body_text
+
+
+def test_repair_duplicated_gmail_bodies(store: Store) -> None:
+    # Simulate the bug: three rows of one thread all carry the SAME (first message's) source.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            _gmail_eml_msg("d1", _EML_MSG1),
+            _gmail_eml_msg("d2", _EML_MSG1),
+            _gmail_eml_msg("d3", _EML_MSG1),
+        ],
+    )
+    result = store.repair_duplicated_gmail_bodies()
+    assert result == {"multi_message_threads": 1, "repaired_rows": 3}
+    # Cleared rows re-enter the backfill worklist so the per-message fetch can refill each.
+    pending = {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+    assert {"gmail:d1", "gmail:d2", "gmail:d3"} <= pending
+    # Idempotent: nothing left to repair on a second pass.
+    assert store.repair_duplicated_gmail_bodies()["repaired_rows"] == 0
+
+
+def test_messages_needing_body_exposes_bare_message_hex(store: Store) -> None:
+    # The backfill must key the om permmsgid on the BARE legacy hex. The DB key is prefixed
+    # ("gmail:<hex>") and is NOT hex, so handing only that made the extension fall back to the
+    # thread id and fetch the thread's first message for every row (the live regression).
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [IngestMessage(source="gmail", source_message_id="1a2b54e5e967d76a", source_thread_id=_THREAD_HEX)],
+    )
+    pending = store.messages_needing_body("smccarty@redhat.com", limit=50)
+    assert len(pending) == 1
+    assert pending[0]["message_id"] == "gmail:1a2b54e5e967d76a"  # DB key, used to report the body back
+    assert pending[0]["message_hex"] == "1a2b54e5e967d76a"  # bare hex, used for the om permmsgid
+
+
+def test_set_message_body_heals_a_stale_sibling(store: Store) -> None:
+    # The live deadlock: the old thread-fallback fetch left two rows with each other's source, so
+    # each row's Message-ID sits on its sibling. A correct per-message fetch (keyed on the row's own
+    # id) is authoritative, so when its Message-ID collides with a sibling the SIBLING is the stale
+    # one: clear it for a correct refetch and accept this row, rather than refuse and loop forever.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            _gmail_eml_msg("r1", _EML_MSG3),  # r1 wrongly holds msg3's source
+            _gmail_eml_msg("r3", _EML_MSG1),  # r3 wrongly holds msg1's source (the swap)
+        ],
+    )
+    # r1's own correct source is msg1 -- its Message-ID is on sibling r3, so r3 is healed (cleared).
+    assert store.set_message_body("gmail:r1", _EML_MSG1) is True
+    pending = {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+    assert "gmail:r3" in pending  # the stale sibling is cleared and re-enters the worklist
+    assert "gmail:r1" not in pending  # r1 now holds its own correct source
+    # r3's correct source is msg3; it no longer collides with anyone, so it is accepted normally.
+    assert store.set_message_body("gmail:r3", _EML_MSG3) is True
+    detail = store.get_thread(f"gmail:{_THREAD_HEX}")
+    assert detail is not None
+    assert "quick chat" in detail.messages[0].body_text  # r1 = msg1
+    assert "Sorry for the late reply" in detail.messages[1].body_text  # r3 = msg3
+
+
+def test_colliding_duplicate_row_backs_off_the_worklist(store: Store) -> None:
+    # A true duplicate: the same message stored under two keys, so a fetch for one keeps resolving to
+    # the other's Message-ID no matter how often the sibling is refetched. After _BODY_COLLISION_LIMIT
+    # heals the row backs off instead of retrying every cycle.
+    from bento.store import _BODY_COLLISION_LIMIT
+
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            _gmail_eml_msg("dup_a", _EML_MSG1),
+            IngestMessage(source="gmail", source_message_id="dup_b", source_thread_id=_THREAD_HEX),
+        ],
+    )
+    outcomes = []
+    for _ in range(_BODY_COLLISION_LIMIT + 1):
+        # Re-seed the sibling so dup_a's fetch collides again (the extension re-supplies the source).
+        store._conn.execute("UPDATE messages SET eml = ? WHERE message_id = 'gmail:dup_a'", (_EML_MSG1,))
+        store._conn.commit()
+        outcomes.append(store.set_message_body("gmail:dup_b", _EML_MSG1))
+    assert outcomes[:_BODY_COLLISION_LIMIT] == [True] * _BODY_COLLISION_LIMIT  # each heal accepted
+    assert outcomes[-1] is False  # past the limit: backed off, loop stopped
+
+    # A bodyless row that has hit the limit is dropped from the worklist so it stops being handed out.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [IngestMessage(source="gmail", source_message_id="stuck", source_thread_id=_THREAD_HEX)],
+    )
+    store._conn.execute(
+        "UPDATE messages SET body_collisions = ? WHERE message_id = 'gmail:stuck'", (_BODY_COLLISION_LIMIT,)
+    )
+    store._conn.commit()
+    assert "gmail:stuck" not in {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+
+
+def test_resync_identity_from_eml_rederives_sender_and_thread_size(store: Store) -> None:
+    # A row backfilled by an earlier build: it holds real source (msg2, Scott's own reply) but kept the
+    # list scrape's conversation-level sender and expected_count 0. The startup resync re-derives both
+    # from the stored source -- the From wins (and renders "me"), and the reference chain is counted.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            IngestMessage(
+                source="gmail",
+                source_message_id="old",
+                source_thread_id=_THREAD_HEX,
+                from_name="Pairie",
+                from_address="pairie.kohyj@ntu.edu.sg",
+            )
+        ],
+    )
+    # Stamp the real source directly with the stale list identity and no thread-size estimate, the way
+    # the old backfill left the row (bypassing set_message_body, which would already re-derive it).
+    store._conn.execute(
+        "UPDATE messages SET eml = ?, from_name = 'Pairie', from_address = 'pairie.kohyj@ntu.edu.sg',"
+        " expected_count = 0 WHERE message_id = 'gmail:old'",
+        (_EML_MSG2,),
+    )
+    store._conn.commit()
+    result = store._resync_identity_from_eml()
+    assert result["updated_rows"] == 1
+    msg = store.get_thread(f"gmail:{_THREAD_HEX}").messages[0]
+    assert msg.from_address == "smccarty@redhat.com"  # the source's From won over the stale list value
+    assert msg.from_name == "me"  # the owner's own reply now renders as "me"
+    # expected_count is now msg2's chain (msg1 + itself) = 2 > 1 row, so the thread is enumerable.
+    assert store.threads_needing_enumeration("smccarty@redhat.com", limit=50) != []
+    # Idempotent: a second pass re-derives the same values, so nothing is rewritten.
+    assert store._resync_identity_from_eml()["updated_rows"] == 0
+
+
+def test_threads_needing_enumeration_detects_a_missing_reply(store: Store) -> None:
+    # The live gap: we hold message 1 and message 3, but message 3's References name messages 1 and 2,
+    # so its headers imply a 3-message thread -- message 2 (Scott's own reply) was never a list row.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)],
+    )
+    pending = store.threads_needing_enumeration("smccarty@redhat.com", limit=50)
+    assert [t["thread_hex"] for t in pending] == [_THREAD_HEX]  # one message short -> flagged
+
+    # The extension reads all three ids off the conversation and reports them; only the missing one
+    # becomes a new row.
+    added = store.add_enumerated_messages("smccarty@redhat.com", _THREAD_HEX, ["m1", "m2", "m3"])
+    assert added == 1  # m1 and m3 already exist; only m2 is new
+    assert "gmail:m2" in {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+
+    # With the row present, the thread is no longer short, so it stops being flagged (idempotent).
+    assert store.threads_needing_enumeration("smccarty@redhat.com", limit=50) == []
+
+
+def test_futile_enumeration_is_held_back(store: Store) -> None:
+    # A conversation the extension opened but read nothing new from must not be offered again at once:
+    # re-opening the same short threads every few seconds got the Gmail account locked.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)],
+    )
+    added = store.add_enumerated_messages("smccarty@redhat.com", _THREAD_HEX, ["m1", "m3"])
+    store.note_enumeration(_THREAD_HEX, added)
+    assert added == 0
+    assert store.threads_needing_enumeration("smccarty@redhat.com", limit=50) == []
+    assert store.accounts_needing_enumeration() == []
+
+    # A pass that does find something clears the hold.
+    store.note_enumeration(_THREAD_HEX, 1)
+    assert [t["thread_hex"] for t in store.threads_needing_enumeration("smccarty@redhat.com", limit=50)] == [
+        _THREAD_HEX
+    ]
+
+
+def test_pending_actions_carry_each_threads_gmail_message_ids(store: Store) -> None:
+    # Gmail applies a label change only to the messages it names, so a queued archive must hand the
+    # extension every message of the thread, not just the thread id.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)],
+    )
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")
+    actions = store.pending_actions("smccarty@redhat.com")
+    assert [a["gmail_thread_ids"] for a in actions] == [[_THREAD_HEX]]
+    assert actions[0]["gmail_messages"] == {_THREAD_HEX: ["m1", "m3"]}
+
+
+def test_failed_action_is_retried_then_rolled_back(store: Store) -> None:
+    # A Gmail write that fails (no session in the tab yet, a network error) goes back in the queue
+    # with the delete still applied in Bento; only the last attempt fails it and rolls Bento back.
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    store.upsert_messages("smccarty@redhat.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    states = []
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        [action] = store.pending_actions("smccarty@redhat.com")
+        summary = store.complete_action(action["id"], ok=False, error="Gmail session not ready")
+        assert summary is not None
+        states.append(summary["state"])
+    assert states == ["queued"] * (ACTION_MAX_ATTEMPTS - 1) + ["failed"]
+    assert store.pending_actions("smccarty@redhat.com") == []
+
+
+def test_inbox_read_lagging_a_trash_does_not_bring_the_thread_back(store: Store) -> None:
+    # Trashed in Bento while it knew only m1; the next read lists the thread (Gmail's search lags the
+    # trash) and brings m3, a row Bento has not seen. m3 must not put the thread back in the inbox.
+    store.upsert_messages("smccarty@redhat.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    store.upsert_messages("smccarty@redhat.com", [_gmail_eml_msg("m3", _EML_MSG3)])
+    added, _ = store.set_inbox_truth("smccarty@redhat.com", "gmail", {"m1", "m3"}, floor="2000-01-01", remove=False)
+    assert added == 0
+
+
+def test_archived_view_is_out_of_the_inbox_and_not_trash(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="a@example.com",
+                subject="Kept",
+                source_message_id="a1",
+                source_thread_id="ta",
+            ),
+            IngestMessage(
+                source="gmail",
+                from_address="b@example.com",
+                subject="Binned",
+                source_message_id="b1",
+                source_thread_id="tb",
+            ),
+        ],
+    )
+    [kept, binned] = [
+        r["thread_id"] for r in store._conn.execute("SELECT thread_id FROM messages ORDER BY subject DESC")
+    ]
+    store.perform_action("trash", binned)
+    titles = [t.subject for t in store.list_threads(view="archived", accounts=["you@example.com"])]
+    assert titles == ["Kept"]
+    assert kept
+
+
+def test_mail_the_account_sent_lands_in_its_sent_folder(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="You@Example.com",
+                subject="Mine",
+                source_message_id="s1",
+                source_thread_id="t1",
+            ),
+            IngestMessage(
+                source="gmail",
+                from_address="ann@example.com",
+                subject="Theirs",
+                source_message_id="s2",
+                source_thread_id="t1",
+            ),
+        ],
+    )
+    assert store.label_own_mail_sent("you@example.com") == 1
+    assert store.label_own_mail_sent("you@example.com") == 0  # already there
+    sent = store._conn.execute(
+        "SELECT m.subject FROM messages m JOIN message_labels ml ON ml.message_id = m.message_id"
+        " JOIN labels l ON l.id = ml.label_id WHERE l.path = 'Sent'"
+    ).fetchall()
+    assert [r["subject"] for r in sent] == ["Mine"]
+
+
+def test_a_trash_gmail_dropped_is_sent_again_then_given_back(store: Store) -> None:
+    # Gmail took the trash (200) but never applied it: complete inbox passes keep listing the thread.
+    # Bento sends it again until ACTION_MAX_ATTEMPTS tries since Scott's change, then lets Gmail win.
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    def age_everything() -> None:
+        store._conn.execute("UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00'")
+        store._conn.execute("UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00'")
+        store._conn.commit()
+
+    store.upsert_messages("smccarty@redhat.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    [mid] = [r["message_id"] for r in store._conn.execute("SELECT message_id FROM messages")]
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [first] = store.pending_actions("smccarty@redhat.com")
+    store.complete_action(first["id"], ok=True)
+    # Within ten minutes of his change, Gmail's lag is expected: nothing is re-sent.
+    assert store.repush_unapplied("smccarty@redhat.com", {mid}, "2000-01-01") == (0, 0)
+    for _ in range(ACTION_MAX_ATTEMPTS - 1):
+        age_everything()
+        assert store.repush_unapplied("smccarty@redhat.com", {mid}, "2000-01-01") == (1, 0)
+        [again] = store.pending_actions("smccarty@redhat.com")
+        assert again["action"] == "trash"
+        # Still open: the next pass does not queue a second copy.
+        assert store.repush_unapplied("smccarty@redhat.com", {mid}, "2000-01-01") == (0, 0)
+        store.complete_action(again["id"], ok=True)
+    age_everything()
+    assert store.repush_unapplied("smccarty@redhat.com", {mid}, "2000-01-01") == (0, 1)
+    [(in_inbox,)] = store._conn.execute("SELECT in_inbox FROM messages").fetchall()
+    assert in_inbox == 1
+    # A thread the pass no longer lists took in Gmail: nothing to do.
+    assert store.repush_unapplied("smccarty@redhat.com", set(), "2000-01-01") == (0, 0)
+
+
+def test_action_handed_out_with_no_report_is_queued_again(store: Store) -> None:
+    # The browser closed after taking the action and before reporting it: past the report timeout
+    # the action counts as a failed try and goes back in the queue.
+    from bento.store import ACTION_REPORT_TIMEOUT
+
+    store.upsert_messages("smccarty@redhat.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("smccarty@redhat.com")
+    assert store.accounts_with_pending_actions() == []
+    handed_out = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (handed_out, action["id"]))
+    assert store.accounts_with_pending_actions() == ["smccarty@redhat.com"]
+    assert [a["id"] for a in store.pending_actions("smccarty@redhat.com")] == [action["id"]]
+
+
+def test_complete_thread_is_not_flagged_for_enumeration(store: Store) -> None:
+    # All three messages present (each its own source) -> nothing to enumerate.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m2", _EML_MSG2), _gmail_eml_msg("m3", _EML_MSG3)],
+    )
+    assert store.threads_needing_enumeration("smccarty@redhat.com", limit=50) == []
+
+
+# A calendar-only invite: valid source the om view can fetch, but with no text/plain or text/html part,
+# so every fetch parses to an empty body -- the shape that drove the empty-body retry loop.
+_EML_NO_BODY = (
+    "From: Calendar Invite <cal@example.com>\r\n"
+    "To: smccarty@redhat.com\r\n"
+    "Subject: Invitation: sync\r\n"
+    "Message-ID: <nobody@example.com>\r\n"
+    "Content-Type: text/calendar; method=REQUEST\r\n"
+    "\r\n"
+)
+
+
+def test_empty_body_fetch_backs_off_the_worklist(store: Store) -> None:
+    # A message whose source yields no usable body every time: without a cap it is re-handed-out every
+    # cycle (the empty-body retry loop). After _BODY_MISS_LIMIT misses it backs off the worklist.
+    from bento.store import _BODY_MISS_LIMIT
+
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [IngestMessage(source="gmail", source_message_id="nobody", source_thread_id=_THREAD_HEX)],
+    )
+    assert "gmail:nobody" in {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+
+    for _ in range(_BODY_MISS_LIMIT):
+        assert store.set_message_body("gmail:nobody", _EML_NO_BODY) is False  # parses, but no body -> rejected
+
+    # Past the miss cap the row is dropped from the worklist, so it stops being re-requested forever.
+    assert "gmail:nobody" not in {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+
+
+def test_note_body_miss_backs_off_an_unfetchable_row(store: Store) -> None:
+    # Rows the extension attempted but could not fetch at all (no 2xx source) are counted via
+    # note_body_miss; once a row has missed _BODY_MISS_LIMIT times it leaves the worklist too.
+    from bento.store import _BODY_MISS_LIMIT
+
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [IngestMessage(source="gmail", source_message_id="gone", source_thread_id=_THREAD_HEX)],
+    )
+    for _ in range(_BODY_MISS_LIMIT):
+        store.note_body_miss("gmail:gone")
+    assert "gmail:gone" not in {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+
+
+def test_threads_needing_enumeration_reports_want_and_have(store: Store) -> None:
+    # The flagged thread carries its shortfall so the extension knows how many messages to wait for
+    # before reading, and the server log can show want vs have. We hold m1 and m3; m3's chain implies 3.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)],
+    )
+    pending = store.threads_needing_enumeration("smccarty@redhat.com", limit=50)
+    assert len(pending) == 1
+    assert pending[0]["thread_hex"] == _THREAD_HEX
+    assert pending[0]["want"] == 3
+    assert pending[0]["have"] == 2
+
+
+def test_body_backfill_stats_counts_needing_and_stuck(store: Store) -> None:
+    from bento.store import _BODY_MISS_LIMIT
+
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            _gmail_eml_msg("done", _EML_MSG1),  # has a real body
+            IngestMessage(source="gmail", source_message_id="pending", source_thread_id=_THREAD_HEX),  # needs one
+            IngestMessage(source="gmail", source_message_id="stuck", source_thread_id=_THREAD_HEX),  # backed off
+        ],
+    )
+    store._conn.execute("UPDATE messages SET body_misses = ? WHERE message_id = 'gmail:stuck'", (_BODY_MISS_LIMIT,))
+    store._conn.commit()
+    stats = store.body_backfill_stats()
+    assert stats["with_body"] >= 1
+    assert stats["needing"] == 1  # only 'pending' is still eligible
+    assert stats["stuck"] == 1  # 'stuck' has backed off the worklist
+
+
+def test_backfilled_sender_comes_from_source_and_owner_renders_me(store: Store) -> None:
+    # The list row for a reply carries the conversation's displayed sender, not the reply's author.
+    # Ingest Scott's own reply with a WRONG list sender, then backfill its real source: the eml's From
+    # must win, and because it is the mailbox's own address the detail view renders it as "me".
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            IngestMessage(
+                source="gmail",
+                source_message_id="s2",
+                source_thread_id=_THREAD_HEX,
+                from_name="Pairie",
+                from_address="pairie.kohyj@ntu.edu.sg",
+            )
+        ],
+    )
+    assert store.set_message_body("gmail:s2", _EML_MSG2) is True
+    msg = store.get_thread(f"gmail:{_THREAD_HEX}").messages[0]
+    assert msg.from_address == "smccarty@redhat.com"  # the source's From won over the list value
+    assert msg.from_name == "me"  # the owner's own message renders as "me"
+
+
+def test_real_source_timestamp_survives_a_thin_list_rescrape(store: Store) -> None:
+    # A real Date header gives msg 1 a precise UTC time. A later inbox list re-scrape of the same row
+    # carries no source and only a locale date string; it must NOT overwrite the header timestamp with
+    # the round-minute display parse (the live regression).
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m1", _EML_MSG1)],
+    )
+    before = store.get_thread(f"gmail:{_THREAD_HEX}").messages[0].timestamp
+    assert before == "2026-12-17T12:55:58+00:00"
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [
+            IngestMessage(
+                source="gmail", source_message_id="m1", source_thread_id=_THREAD_HEX, date="Dec 17, 2026, 7:55 AM"
+            )
+        ],
+    )
+    after = store.get_thread(f"gmail:{_THREAD_HEX}").messages[0].timestamp
+    assert after == before  # the header-derived timestamp is not clobbered by the display-date re-scrape
+
+
+def test_ensure_first_message_rows_adds_the_thread_hex(store: Store) -> None:
+    # A short thread we hold only the latest reply of: Gmail's thread hex IS the first message's id, so
+    # the server-side shortcut adds that row with no DOM read, and the backfill then fills it.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg("m3", _EML_MSG3)],  # latest reply; its References imply a 3-message thread
+    )
+    assert store.threads_needing_enumeration("smccarty@redhat.com", limit=50) != []  # short
+    assert store.ensure_first_message_rows() == 1  # the first message (== thread hex) was missing
+    # The thread-hex row now exists and is on the body worklist to be filled.
+    worklist = {b["message_id"] for b in store.messages_needing_body("smccarty@redhat.com", limit=50)}
+    assert f"gmail:{_THREAD_HEX}" in worklist
+    # Idempotent: a second pass adds nothing now the first message is held.
+    assert store.ensure_first_message_rows() == 0
+
+
+def test_ensure_first_message_rows_skips_threads_that_hold_their_first(store: Store) -> None:
+    # We already hold the first message (keyed on the thread hex) plus the latest; only a middle reply is
+    # missing. The shortcut adds nothing -- the first message is present -- leaving the middle to the
+    # print-view enumeration.
+    store.upsert_messages(
+        "smccarty@redhat.com",
+        [_gmail_eml_msg(_THREAD_HEX, _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)],
+    )
+    assert store.ensure_first_message_rows() == 0
+
+
+# ---- account approval and deletion ------------------------------------------
+
+
+def _approve(store: Store, address: str) -> int:
+    """Detect ``address`` and approve it the way the Settings button does."""
+    store.upsert_account("gmail", address)
+    account = store.get_account(address)
+    assert account is not None
+    store.update_account(account.id, status="approved", enabled=True)
+    return account.id
+
+
+def test_new_account_is_pending_disabled_and_hidden(store: Store) -> None:
+    store.upsert_account("slack", "T0STRAY", "Slack")
+    account = store.get_account("T0STRAY")
+    assert account is not None
+    assert account.status == "pending"
+    assert not account.enabled
+    assert not store.is_account_enabled("T0STRAY")
+    assert store.list_accounts() == []
+    assert [a.address for a in store.list_accounts(status="pending")] == ["T0STRAY"]
+    assert "T0STRAY" not in store.enabled_account_addresses()
+
+
+def test_unknown_account_is_not_enabled(store: Store) -> None:
+    assert not store.is_account_enabled("nobody@example.com")
+
+
+def test_approved_account_is_listed_and_enabled(store: Store) -> None:
+    _approve(store, "you@example.com")
+    assert [a.address for a in store.list_accounts()] == ["you@example.com"]
+    assert store.list_accounts(status="pending") == []
+    assert store.is_account_enabled("you@example.com")
+    assert store.enabled_account_addresses() == ["you@example.com"]
+
+
+def test_dismissed_account_stays_dismissed_on_redetect(store: Store) -> None:
+    store.upsert_account("gmail", "stray@example.com")
+    account = store.get_account("stray@example.com")
+    assert account is not None
+    store.update_account(account.id, status="dismissed", enabled=False)
+    store.upsert_account("gmail", "stray@example.com")
+    again = store.get_account("stray@example.com")
+    assert again is not None
+    assert again.status == "dismissed"
+    assert not store.is_account_enabled("stray@example.com")
+    assert store.list_accounts(status="pending") == []
+
+
+def test_existing_accounts_migrate_as_approved(tmp_path: Path) -> None:
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'gmail',"
+        " address TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',"
+        " color TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1)"
+    )
+    conn.execute("INSERT INTO accounts (address) VALUES ('you@example.com')")
+    conn.commit()
+    conn.close()
+    s = Store(str(db))
+    try:
+        assert [a.status for a in s.list_accounts()] == ["approved"]
+        assert s.is_account_enabled("you@example.com")
+    finally:
+        s.close()
+
+
+def _table_counts(store: Store, address: str) -> dict[str, int]:
+    """Rows each table holds for ``address`` -- directly, or through its messages and threads."""
+    queries = {
+        "messages": ("SELECT COUNT(*) FROM messages WHERE account = ?", (address,)),
+        "message_labels": (
+            "SELECT COUNT(*) FROM message_labels WHERE message_id IN"
+            " (SELECT message_id FROM messages WHERE account = ?)",
+            (address,),
+        ),
+        "messages_fts": (
+            "SELECT COUNT(*) FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE account = ?)",
+            (address,),
+        ),
+        "snoozes": (
+            "SELECT COUNT(*) FROM snoozes WHERE thread_id IN (SELECT thread_id FROM messages WHERE account = ?)",
+            (address,),
+        ),
+        "enum_attempts": (
+            "SELECT COUNT(*) FROM enum_attempts WHERE thread_id IN (SELECT thread_id FROM messages WHERE account = ?)",
+            (address,),
+        ),
+        "actions": ("SELECT COUNT(*) FROM actions WHERE account = ?", (address,)),
+        "drafts": ("SELECT COUNT(*) FROM drafts WHERE account = ?", (address,)),
+        "label_mirror_log": ("SELECT COUNT(*) FROM label_mirror_log WHERE account = ?", (address,)),
+        "label_sources": ("SELECT COUNT(*) FROM label_sources WHERE account = ?", (address,)),
+        "accounts": ("SELECT COUNT(*) FROM accounts WHERE address = ?", (address,)),
+    }
+    return {table: store._conn.execute(sql, params).fetchone()[0] for table, (sql, params) in queries.items()}
+
+
+def _fill_account(store: Store, address: str, thread: str, label_id: int) -> None:
+    """Give ``address`` one row in every table an account owns."""
+    _approve(store, address)
+    _, threads, _ = store.upsert_messages(address, [_msg(subject="Hello", source_thread_id=thread)])
+    (thread_id,) = threads
+    (message_id,) = [
+        r["message_id"] for r in store._conn.execute("SELECT message_id FROM messages WHERE account = ?", (address,))
+    ]
+    store.set_message_labels(message_id, [label_id], [])
+    store.snooze_thread(thread_id, (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"))
+    store.create_draft(address, "gmail", "reply", thread_id=thread_id, subject="Re: Hello")
+    now = datetime.now(UTC).isoformat()
+    store._conn.execute("INSERT INTO enum_attempts (thread_id, tried_at) VALUES (?, ?)", (thread_id, now))
+    # The snooze above queued this account's one action row (a Gmail snooze).
+    store._conn.execute(
+        "INSERT INTO label_mirror_log (account, thread_id, at) VALUES (?, ?, ?)", (address, thread_id, now)
+    )
+    store._conn.execute(
+        "INSERT INTO label_sources (label_id, source, account, source_label_id) VALUES (?, 'gmail', ?, ?)",
+        (label_id, address, f"src-{thread}"),
+    )
+    store._conn.commit()
+
+
+def test_delete_account_removes_its_rows_and_spares_others(store: Store) -> None:
+    label = store.create_label("Customers")
+    _fill_account(store, "gone@example.com", "TGONE", label.id)
+    _fill_account(store, "kept@example.com", "TKEPT", label.id)
+    assert set(_table_counts(store, "gone@example.com").values()) == {1}
+    kept_before = _table_counts(store, "kept@example.com")
+    assert set(kept_before.values()) == {1}
+
+    gone = store.get_account("gone@example.com")
+    assert gone is not None
+    removed = store.delete_account(gone.id)
+    assert removed is not None
+    assert removed["messages"] == 1
+    assert removed["accounts"] == 1
+
+    assert store.get_account("gone@example.com") is None
+    # Count what is left by message/thread id directly, now the account's messages are gone.
+    left = store._conn.execute(
+        "SELECT (SELECT COUNT(*) FROM message_labels), (SELECT COUNT(*) FROM messages_fts),"
+        " (SELECT COUNT(*) FROM snoozes), (SELECT COUNT(*) FROM enum_attempts)"
+    ).fetchone()
+    assert tuple(left) == (1, 1, 1, 1)
+    assert set(_table_counts(store, "gone@example.com").values()) == {0}
+    assert _table_counts(store, "kept@example.com") == kept_before
+    assert store.list_labels()  # Bento-owned labels survive
+
+
+def test_delete_unknown_account_is_none(store: Store) -> None:
+    assert store.delete_account(999) is None
+
+
+# ---- relabel: manual label changes mirrored to Gmail ------------------------
+
+_RH = "smccarty@redhat.com"
+
+
+def _relabel_setup(store: Store) -> dict[str, int]:
+    """Two Gmail messages in one thread and three labels: two Gmail labels of this account, one
+    Bento-only. Returns the label ids by path."""
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)])
+    ids = {}
+    for path in ("Customers/Acme", "Projects/RHEL"):
+        ids[path] = store.find_or_create_source_label(SourceLabel("gmail", path, path.rsplit("/", 1)[-1], path), _RH).id
+    ids["Bento only"] = store.create_label("Bento only").id
+    return ids
+
+
+def _relabels(store: Store) -> list[dict]:
+    rows = store._conn.execute("SELECT state, undo FROM actions WHERE action = 'relabel' ORDER BY id").fetchall()
+    return [{"state": r["state"], "undo": json.loads(r["undo"])} for r in rows]
+
+
+def test_relabel_queued_on_add_and_merged_per_thread(store: Store) -> None:
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])
+    store.set_message_labels("gmail:m3", [ids["Projects/RHEL"]], [])
+    [action] = _relabels(store)
+    assert action["state"] == "queued"
+    assert action["undo"] == {"added_labels": {"Projects/RHEL": ["gmail:m1", "gmail:m3"]}, "removed_labels": {}}
+
+
+def test_relabel_queued_on_remove(store: Store) -> None:
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])
+    [first] = store.pending_actions(_RH)  # handed out: the removal gets an action of its own
+    store.complete_action(first["id"], ok=True)
+    store.set_message_labels("gmail:m1", [], [ids["Projects/RHEL"]])
+    assert _relabels(store)[-1] == {
+        "state": "queued",
+        "undo": {"added_labels": {}, "removed_labels": {"Projects/RHEL": ["gmail:m1"]}},
+    }
+
+
+def test_relabel_add_then_remove_cancels_out(store: Store) -> None:
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])
+    store.set_message_labels("gmail:m1", [], [ids["Projects/RHEL"]])
+    [action] = _relabels(store)
+    assert action["state"] == "done"
+    assert store.pending_actions(_RH) == []
+
+
+def test_relabel_skips_bento_only_and_other_account_labels(store: Store) -> None:
+    ids = _relabel_setup(store)
+    other = store.find_or_create_source_label(
+        SourceLabel("gmail", "Personal", "Personal", "Personal"), "me@example.com"
+    )
+    store.set_message_labels("gmail:m1", [ids["Bento only"], other.id], [])
+    assert _relabels(store) == []
+    assert store.pending_actions(_RH) == []
+
+
+def test_relabel_pending_payload_and_label_id_cache(store: Store) -> None:
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])
+    store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])
+    [action] = store.pending_actions(_RH)
+    assert action["action"] == "relabel"
+    assert action["add_labels"] == ["Customers/Acme", "Projects/RHEL"]
+    assert action["remove_labels"] == []
+    assert action["remove_labels_dry_run"] is False
+    assert action["label_ids"] == {}
+    assert action["gmail_messages"] == {_THREAD_HEX: ["m1", "m3"]}
+
+    store.record_gmail_label_ids(action["id"], {"Projects/RHEL": "^x_10", "Customers/Acme": "not-an-id"})
+    store.complete_action(action["id"], ok=True)
+    store.set_message_labels("gmail:m1", [], [ids["Projects/RHEL"]])
+    [again] = store.pending_actions(_RH)
+    assert again["remove_labels"] == ["Projects/RHEL"]
+    assert again["label_ids"] == {"Projects/RHEL": "^x_10"}
+    # The id is cached per account: another account's row for the same path stays unknown.
+    store.find_or_create_source_label(SourceLabel("gmail", "Projects/RHEL", "RHEL", "Projects/RHEL"), "me@example.com")
+    unknown = store._conn.execute(
+        "SELECT gmail_label_id FROM label_sources WHERE account = 'me@example.com'"
+    ).fetchone()["gmail_label_id"]
+    assert unknown is None
+
+
+def test_failed_relabel_rolls_back_both_directions(store: Store) -> None:
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Customers/Acme"]], [])
+    first = store.pending_actions(_RH)[0]
+    store.complete_action(first["id"], ok=True)
+    # One change: add Projects/RHEL, drop Customers/Acme.
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [ids["Customers/Acme"]])
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        [action] = store.pending_actions(_RH)
+        store.complete_action(action["id"], ok=False, error="Gmail label id unknown for Projects/RHEL")
+    assert _relabels(store)[-1]["state"] == "failed"
+    assert {label.path for label in store.labels_for_message("gmail:m1")} == {"Customers/Acme"}
+
+
+# ---- snooze / unsnooze mirrored to Gmail ------------------------------------
+
+
+def _snooze_actions(store: Store) -> list[tuple[str, str]]:
+    rows = store._conn.execute(
+        "SELECT action, state FROM actions WHERE action IN ('snooze', 'unsnooze') ORDER BY id"
+    ).fetchall()
+    return [(str(r["action"]), str(r["state"])) for r in rows]
+
+
+def test_snooze_queued_with_wake_time_and_latest_message(store: Store) -> None:
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)])
+    assert store.snooze_thread(f"gmail:{_THREAD_HEX}", "2099-01-04T08:00:00-05:00")
+    [action] = store.pending_actions(_RH)
+    assert action["action"] == "snooze"
+    assert action["wake_at"] == "2099-01-04T13:00:00+00:00"
+    assert action["wake_ms"] == int(datetime(2099, 1, 4, 13, tzinfo=UTC).timestamp() * 1000)
+    assert action["gmail_thread_ids"] == [_THREAD_HEX]
+    newest = store._conn.execute(
+        "SELECT message_id FROM messages ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT 1"
+    ).fetchone()["message_id"]
+    assert action["gmail_latest_message"] == newest.removeprefix("gmail:")
+
+
+def test_unsnooze_queued_after_snooze_reached_gmail(store: Store) -> None:
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    tid = f"gmail:{_THREAD_HEX}"
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    [snooze] = store.pending_actions(_RH)
+    store.complete_action(snooze["id"], ok=True)
+    assert store.unsnooze_thread(tid)
+    [action] = store.pending_actions(_RH)
+    assert action["action"] == "unsnooze"
+    assert "wake_ms" not in action
+
+
+def test_queued_snooze_is_superseded_and_cancels_with_unsnooze(store: Store) -> None:
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    tid = f"gmail:{_THREAD_HEX}"
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    store.snooze_thread(tid, "2099-01-05T08:00:00+00:00")
+    assert _snooze_actions(store) == [("snooze", "done"), ("snooze", "queued")]
+    # Gmail never got either snooze, so unsnoozing now has nothing to send.
+    store.unsnooze_thread(tid)
+    assert store.pending_actions(_RH) == []
+
+
+def test_non_gmail_snooze_stays_local(store: Store) -> None:
+    store.upsert_messages("", [_msg(subject="A", source_thread_id="T1")])
+    store._conn.execute("UPDATE messages SET thread_id = 'slack:C1'")  # a Slack conversation
+    assert store.snooze_thread("slack:C1", "2099-01-04T08:00:00+00:00")
+    assert _snooze_actions(store) == []
+
+
+def test_failed_snooze_rolls_back_to_the_earlier_snooze(store: Store) -> None:
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    tid = f"gmail:{_THREAD_HEX}"
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    store.complete_action(store.pending_actions(_RH)[0]["id"], ok=True)
+    store.snooze_thread(tid, "2099-02-01T08:00:00+00:00")
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        [action] = store.pending_actions(_RH)
+        store.complete_action(action["id"], ok=False, error="Gmail answered 400")
+    assert store.snoozed_until(tid) == "2099-01-04T08:00:00+00:00"
+
+
+def test_failed_unsnooze_restores_the_snooze(store: Store) -> None:
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    tid = f"gmail:{_THREAD_HEX}"
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    store.complete_action(store.pending_actions(_RH)[0]["id"], ok=True)
+    store.unsnooze_thread(tid)
+    assert store.snoozed_until(tid) == ""
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        [action] = store.pending_actions(_RH)
+        store.complete_action(action["id"], ok=False, error="Gmail answered 400")
+    assert store.snoozed_until(tid) == "2099-01-04T08:00:00+00:00"
+
+
+def test_failed_first_snooze_unsnoozes(store: Store) -> None:
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    tid = f"gmail:{_THREAD_HEX}"
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        [action] = store.pending_actions(_RH)
+        store.complete_action(action["id"], ok=False, error="Gmail answered 400")
+    assert store.snoozed_until(tid) == ""
+
+
+# ---- sends: retry when the Gmail tab is busy, fail a send nobody reported --------------
+
+
+def _queued_draft(store: Store) -> int:
+    draft = store.create_draft(_RH, "gmail", "reply", thread_id=f"gmail:{_THREAD_HEX}", body="Thanks")
+    token = store.arm_draft(draft["id"])
+    assert token is not None
+    store.send_draft(draft["id"], token)
+    return int(draft["id"])
+
+
+def test_requeued_send_goes_back_in_the_queue_without_a_failure(store: Store) -> None:
+    draft_id = _queued_draft(store)
+    [send] = store.pending_sends(_RH)
+    assert send["id"] == draft_id
+    requeued = store.requeue_send(draft_id)
+    assert requeued is not None
+    assert (requeued["state"], requeued["result"]) == ("queued", "")
+    assert store.accounts_with_pending_sends() == [_RH]
+    assert store.failed_sends_since("") == []
+    assert [d["id"] for d in store.pending_sends(_RH)] == [draft_id]
+
+
+def test_requeue_leaves_a_finished_send_alone(store: Store) -> None:
+    draft_id = _queued_draft(store)
+    store.pending_sends(_RH)
+    store.complete_send(draft_id, ok=True)
+    again = store.requeue_send(draft_id)
+    assert again is not None
+    assert again["state"] == "sent"
+    assert store.requeue_send(999) is None
+
+
+def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
+    from bento.store import SEND_REPORT_TIMEOUT
+
+    draft_id = _queued_draft(store)
+    store.pending_sends(_RH)
+    handed_out = (datetime.now(UTC) - SEND_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (handed_out, draft_id))
+    assert store.accounts_with_pending_sends() == []
+    draft = store.get_draft(draft_id)
+    assert draft is not None
+    assert draft["state"] == "draft"
+    assert "check Gmail's Sent" in draft["result"]
+
+
+# ---- Gmail labels flowing back into Bento -------------------------------------------------
+
+
+def _paths_on(store: Store, message_id: str) -> set[str]:
+    return {label.path for label in store.labels_for_message(message_id)}
+
+
+def _label_truth_setup(store: Store) -> dict[str, int]:
+    """The relabel setup plus learned Gmail ids for Customers/Acme (^x_1) only; m1 starts with
+    Projects/RHEL (id unknown) and the Bento-only label, set directly so no relabel is queued."""
+    ids = _relabel_setup(store)
+    store.record_account_gmail_label_ids(_RH, {"Customers/Acme": "^x_1"})
+    store._conn.executemany(
+        "INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)",
+        [(ids["Projects/RHEL"],), (ids["Bento only"],)],
+    )
+    store._conn.commit()
+    return ids
+
+
+def test_gmail_labels_add_and_remove_mapped_labels(store: Store) -> None:
+    _label_truth_setup(store)
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_1", "^x_99"]}) == 1
+    assert _paths_on(store, "gmail:m1") == {"Customers/Acme", "Projects/RHEL", "Bento only"}
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m1": []}) == 1
+    assert _paths_on(store, "gmail:m1") == {"Projects/RHEL", "Bento only"}
+    # Gmail's truth flowing in never queues a change back to Gmail.
+    assert store.pending_actions(_RH) == []
+
+
+def test_gmail_labels_leave_unmapped_and_bento_only_labels_alone(store: Store) -> None:
+    _label_truth_setup(store)
+    # Projects/RHEL has no known Gmail id and "Bento only" is not in Gmail: neither is removed.
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_1"]}) == 1
+    assert _paths_on(store, "gmail:m1") == {"Customers/Acme", "Projects/RHEL", "Bento only"}
+    # Another account's ids, and unknown messages, change nothing.
+    assert store.apply_gmail_user_labels("me@example.com", {"gmail:m1": []}) == 0
+    assert store.apply_gmail_user_labels(_RH, {"gmail:nope": ["^x_1"]}) == 0
+
+
+def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> None:
+    ids = _label_truth_setup(store)
+    store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])  # queues a relabel
+    # Gmail's read predates the change: it must not undo Scott's add.
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0
+    assert "Customers/Acme" in _paths_on(store, "gmail:m3")
+    [action] = store.pending_actions(_RH)
+    store.complete_action(action["id"], ok=True)
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0  # done just now: still guarded
+    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 1
+    assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
+
+
+def test_gmail_labels_to_learn_caps_and_rotates(store: Store) -> None:
+    from bento.store import GMAIL_LABEL_LEARN_MAX
+
+    for n in range(7):
+        path = f"Team/L{n}"
+        store.find_or_create_source_label(SourceLabel("gmail", path, f"L{n}", path), _RH)
+    store.find_or_create_source_label(SourceLabel("gmail", "Starred", "Starred", "Starred"), _RH)
+    store.find_or_create_source_label(SourceLabel("gmail", "Team/L0", "L0", "Team/L0"), "me@example.com")
+    store.record_account_gmail_label_ids(_RH, {"Team/L6": "^x_6"})
+    first = store.gmail_labels_to_learn(_RH, limit=50)
+    assert first["paths"] == ["Team/L0", "Team/L1", "Team/L2", "Team/L3", "Team/L4"]
+    assert len(first["paths"]) == GMAIL_LABEL_LEARN_MAX
+    assert first["known"] == {"Team/L6": "^x_6"}
+    # The next read asks about the ones not yet tried first; Starred is never asked about.
+    second = store.gmail_labels_to_learn(_RH)
+    assert second["paths"][0] == "Team/L5"
+    assert "Starred" not in second["paths"] and "Team/L6" not in second["paths"]
+
+
+def test_gmail_labels_leave_triage_labels_alone_until_the_mirror_is_live(store: Store) -> None:
+    _relabel_setup(store)
+    action = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH)
+    store.record_account_gmail_label_ids(_RH, {"@Action": "^x_3"})
+    # Default: mirror enabled in dry run. Gmail still has @Action, Bento's filing rule stripped it.
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_3"]}) == 0
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m3', ?)", (action.id,))
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0
+    store.update_settings({"gmail_label_mirror": {"enabled": False, "dry_run": False}})
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_3"]}) == 0
+    store.update_settings({"gmail_label_mirror": {"enabled": True, "dry_run": False}})
+    assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_3"], "gmail:m3": []}) == 2
+    assert "@Action" in _paths_on(store, "gmail:m1")
+    assert "@Action" not in _paths_on(store, "gmail:m3")
+
+
+def _filed_under_customer(store: Store) -> None:
+    """m1 carries @Action; filing it under a customer label strips @Action in Bento and queues a
+    delabel. The customer label is mapped only for another account, so no relabel is queued."""
+    _relabel_setup(store)
+    action = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH)
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)", (action.id,))
+    path = "organizations/Customers/Acme"
+    customer = store.find_or_create_source_label(SourceLabel("gmail", path, "Acme", path), "me@example.com")
+    store.set_message_labels("gmail:m1", [customer.id], [])
+
+
+def test_live_delabel_carries_the_known_label_ids(store: Store) -> None:
+    store.update_settings({"gmail_label_mirror": {"enabled": True, "dry_run": False}})
+    _filed_under_customer(store)
+    store.record_account_gmail_label_ids(_RH, {"@Action": "^x_3"})
+    [action] = store.pending_actions(_RH)
+    assert action["action"] == "delabel"
+    assert action["remove_labels"] == ["@Action"]
+    assert action["remove_labels_dry_run"] is False
+    assert action["label_ids"] == {"@Action": "^x_3"}
+
+
+def test_dry_run_and_disabled_delabels_strip_nothing_in_gmail(store: Store) -> None:
+    _filed_under_customer(store)  # default: dry run
+    [action] = store.pending_actions(_RH)
+    assert (action["remove_labels"], action["remove_labels_dry_run"]) == (["@Action"], True)
+    store.complete_action(action["id"], ok=True)
+    store.update_settings({"gmail_label_mirror": {"enabled": False, "dry_run": False}})
+    store._conn.execute("UPDATE actions SET state = 'queued' WHERE id = ?", (action["id"],))
+    [again] = store.pending_actions(_RH)
+    assert again["remove_labels"] == []
+    assert again["label_ids"] == {}
+
+
+def test_live_archive_carries_the_stripped_triage_label_ids(store: Store) -> None:
+    store.update_settings({"gmail_label_mirror": {"enabled": True, "dry_run": False}})
+    _relabel_setup(store)
+    action = store.find_or_create_source_label(SourceLabel("gmail", "@Read", "@Read", "@Read"), _RH)
+    store.record_account_gmail_label_ids(_RH, {"@Read": "^x_4"})
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)", (action.id,))
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")
+    [archive] = store.pending_actions(_RH)
+    assert (archive["remove_labels"], archive["label_ids"]) == (["@Read"], {"@Read": "^x_4"})
+
+
+# ---- newsletter digests ---------------------------------------------------------------------
+
+_NEWSLETTER_EML = (
+    "From: News <news@letters.example.org>\r\nTo: smccarty@redhat.com\r\nSubject: Weekly\r\n"
+    "List-Unsubscribe: <mailto:u@letters.example.org>\r\n\r\nRHEL news\r\n"
+)
+
+
+def _real_source(store: Store, message_id: str, ts: str) -> None:
+    store._conn.execute(
+        "UPDATE messages SET eml = ?, body_text = 'RHEL news', ts_utc = ? WHERE message_id = ?",
+        (_NEWSLETTER_EML, ts, message_id),
+    )
+    store._conn.commit()
+
+
+def test_newsletter_candidates_only_after_the_account_turned_nuggets_on(store: Store) -> None:
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)])
+    _real_source(store, "gmail:m1", "2026-01-01T00:00:00+00:00")
+    _real_source(store, "gmail:m3", "2026-03-01T00:00:00+00:00")
+    store.upsert_account("gmail", _RH)
+    account = store.get_account(_RH)
+    assert store.newsletter_candidates() == []  # nuggets off
+    store.update_account(account.id, newsletter_enabled_at="2026-02-01T00:00:00+00:00")
+    assert [c["message_id"] for c in store.newsletter_candidates()] == ["gmail:m3"]
+    store.save_newsletter_digest("gmail:m3", _RH, {"status": "not_newsletter"})
+    assert store.newsletter_candidates() == []
+    # Forcing the sender on drops the "not a newsletter" mark so it is looked at again.
+    store.set_newsletter_sender_mode(_RH, "News@Letters.example.org", "on")
+    assert store.newsletter_sender_mode(_RH, "news@letters.example.org") == "on"
+
+
+def test_newsletter_digest_records_nuggets_and_undo(store: Store) -> None:
+    store.save_newsletter_digest(
+        "gmail:m1",
+        _RH,
+        {
+            "status": "done",
+            "summary": "S.",
+            "note": "",
+            "nuggets": [
+                {"text": "A.", "why": "w", "memory_ref": "r1", "saved_at": "2026-01-01", "error": ""},
+                {"text": "B.", "why": "w", "memory_ref": "", "saved_at": "", "error": "no server"},
+            ],
+        },
+    )
+    digest = store.newsletter_digest("gmail:m1")
+    assert digest is not None
+    first, second = digest["nuggets"]
+    assert (first["memory_ref"], second["error"]) == ("r1", "no server")
+    store.mark_nugget_undone(first["id"])
+    assert store.newsletter_nugget(first["id"])["undone_at"]
+    assert store.newsletter_nugget(999) is None

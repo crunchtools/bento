@@ -19,8 +19,10 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass, field
+from datetime import UTC, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class ConfigError(Exception):
@@ -31,6 +33,10 @@ class ConfigError(Exception):
 DEFAULT_MAX_THREADS = 20
 # Default per-draft budget for the model's reply.
 DEFAULT_MAX_TOKENS = 1024
+# Default port the inbox server listens on.
+DEFAULT_PORT = 8765
+# Where the container keeps its data; a volume is mounted here (see the Containerfile).
+DEFAULT_DB_PATH = "/data/bento.db"
 
 
 def _expand(path: str) -> Path:
@@ -92,9 +98,7 @@ class MailConfig:
         path_str = _require_value_or_env(
             self.credential_file,
             self.credential_file_env,
-            missing=(
-                f"no MCP credential: set [mail.mcp].credential_file or ${self.credential_file_env}"
-            ),
+            missing=(f"no MCP credential: set [mail.mcp].credential_file or ${self.credential_file_env}"),
         )
         raw = _read_secret_file(path_str, what="credential file")
         # Accept either a bare credential or a full "Bearer <credential>" line.
@@ -137,10 +141,49 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
+class ServerConfig:
+    """How the inbox server binds and where it keeps its data and assets.
+
+    Every field also reads an environment variable so a container can be configured
+    without a TOML file. A blank value means "fall back to the env var, then the
+    default"; an explicit CLI flag (see ``cli``) overrides both.
+    """
+
+    # Defaults to loopback so a direct `bento serve` is not exposed. The container image
+    # sets BENTO_HOST=0.0.0.0 to be reachable through its published port, and the README
+    # scopes that port to host loopback.
+    host: str = ""
+    port: int = 0
+    db_path: str = ""
+    web_dir: str = ""
+    extension_dir: str = ""
+
+    def resolve_host(self) -> str:
+        """The bind address: the configured ``host``, else ``$BENTO_HOST``, else
+        loopback. An empty value binds every interface (the container's case)."""
+        return self.host or os.environ.get("BENTO_HOST", "127.0.0.1")
+
+    def resolve_port(self) -> int:
+        """The listen port: the configured ``port`` (when non-zero), else ``$BENTO_PORT``,
+        else the default 8765."""
+        return self.port or int(os.environ.get("BENTO_PORT", str(DEFAULT_PORT)))
+
+    def resolve_db_path(self) -> str:
+        """The SQLite path: the configured ``db_path``, else ``$BENTO_DB``, else the
+        container's data volume at ``/data/bento.db``."""
+        return self.db_path or os.environ.get("BENTO_DB", DEFAULT_DB_PATH)
+
+
+@dataclass(frozen=True)
 class Config:
     """The whole pre-drafter configuration."""
 
     owner_address: str = ""
+    # The mailbox's own timezone (an IANA name, e.g. "America/New_York"). Gmail's scraped
+    # list dates are locale strings in the signed-in user's local time with no offset, so the
+    # ingest reads them in this zone before converting to UTC. Defaults to UTC, which is only
+    # right for a UTC mailbox; set it to the user's zone so pre-backfill rows sort correctly.
+    timezone: str = "UTC"
     # The Gmail search that selects mail to consider. The drafted-label exclusion is
     # added at run time for idempotency, so this is just "what mail is in scope".
     query: str = "in:inbox"
@@ -153,12 +196,23 @@ class Config:
     voice: str = "concise, warm, direct, first person; no corporate throat-clearing"
     mail: MailConfig = field(default_factory=MailConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
 
     def require_owner(self) -> str:
         """The mailbox owner address, lower-cased. Raises ``ConfigError`` if it is unset."""
         if not self.owner_address:
             raise ConfigError("[gmail].address (the mailbox owner) is required")
         return self.owner_address.lower()
+
+    def resolve_timezone(self) -> tzinfo:
+        """The configured ``[gmail].timezone`` as a ``tzinfo``, or UTC when unset or unknown.
+        An unrecognised zone name falls back to UTC rather than crashing the server -- a bad
+        config value should not take the inbox down."""
+        name = (self.timezone or "UTC").strip()
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return UTC
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> Config:
@@ -190,8 +244,10 @@ class Config:
         mail_raw = table.get("mail", {})
         mcp_raw = mail_raw.get("mcp", {})
         model_raw = table.get("model", {})
+        server_raw = table.get("server", {})
         return cls(
             owner_address=gmail.get("address", ""),
+            timezone=gmail.get("timezone", "UTC"),
             query=gmail.get("query", "in:inbox"),
             drafted_label=gmail.get("drafted_label", "Bento/Drafted"),
             max_threads=int(gmail.get("max_threads_per_run", DEFAULT_MAX_THREADS)),
@@ -212,5 +268,12 @@ class Config:
                 vertex_project=model_raw.get("vertex_project", ""),
                 anthropic_api_key_file=model_raw.get("anthropic_api_key_file", ""),
                 max_tokens=int(model_raw.get("max_tokens", DEFAULT_MAX_TOKENS)),
+            ),
+            server=ServerConfig(
+                host=server_raw.get("host", ""),
+                port=int(server_raw.get("port", 0)),
+                db_path=server_raw.get("db_path", ""),
+                web_dir=server_raw.get("web_dir", ""),
+                extension_dir=server_raw.get("extension_dir", ""),
             ),
         )

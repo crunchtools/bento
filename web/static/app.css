@@ -469,14 +469,16 @@ body { margin: 0; }
   /* Settings: centred modal over a backdrop. An account's page opens in the same box, over
      Settings, without a second backdrop. */
   #settings-view,
-  #account-detail-view {
+  #account-detail-view,
+  #drafts-view {
     background-color: var(--pf-t--global--background--color--backdrop--default, rgba(3, 3, 3, 0.62));
     align-items: center;
     justify-content: center;
   }
   #account-detail-view { background-color: transparent; }
   #settings-view .bento-panel,
-  #account-detail-view .bento-panel {
+  #account-detail-view .bento-panel,
+  #drafts-view .bento-panel {
     width: min(40rem, 92vw);
     height: auto;
     max-height: 90vh;
@@ -761,7 +763,7 @@ body { margin: 0; }
 }
 
 /* Greyed, inert folders (Starred/Sent/Drafts/Spam/Trash until backed). */
-.bento-folder--empty { opacity: 0.5; cursor: default; }
+.bento-folder--empty { opacity: 0.6; }
 
 /* --- Settings → Accounts rows (clickable row + enable switch). --- */
 .bento-accounts { display: flex; flex-direction: column; gap: 0.5rem; }
@@ -1607,3 +1609,13 @@ body { margin: 0; }
 }
 .bento-snooze__unsnooze { border-block-start: 1px solid var(--pf-t--global--border--color--default, #d2d2d2); }
 .bento-thread__date--snoozed { color: var(--pf-t--global--color--status--warning--default, #b26b00); }
+
+/* Drafts: what still needs Scott -- failed sends, sends waiting to go out, unsent text. */
+.bento-drafts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+.bento-draft { border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2); border-radius: 6px; padding: 0.6rem 0.75rem; }
+.bento-draft__open { all: unset; cursor: pointer; display: block; width: 100%; }
+.bento-draft__head { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bento-draft__meta { font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #6a6e73); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bento-draft__state { font-size: 0.85rem; margin-top: 0.25rem; }
+.bento-draft__state--failed { color: var(--pf-t--global--color--status--danger--default, #c9190b); }
+.bento-draft__actions { display: flex; gap: 0.75rem; margin-top: 0.35rem; }

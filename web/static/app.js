@@ -57,6 +57,11 @@
   const accountDetailView = document.getElementById("account-detail-view");
   const accountDetailPanel = accountDetailView.querySelector(".bento-panel");
   const accountDetailBack = document.getElementById("account-detail-back");
+  const draftsView = document.getElementById("drafts-view");
+  const draftsPanel = draftsView.querySelector(".bento-panel");
+  const draftsListEl = document.getElementById("drafts-list");
+  // Drafts that need Scott (failed sends, sends waiting to go out, unsent text), from /api/drafts.
+  let draftsNeeding = [];
   const accountDetailForm = document.getElementById("account-detail-form");
   const accountDetailTitle = document.getElementById("account-detail-title");
 
@@ -108,7 +113,6 @@
 
   let allThreads = []; // threads for the current selection, before client search
   let loadSeq = 0; // monotonic token: only the latest loadThreads() may touch allThreads/render
-  let threadLoadSeq = 0; // monotonic token: only the latest renderThread() may touch currentThread/detail UI
   // Server-side search (Enter in the box): searches ALL stored mail via /api/threads?q=, replacing
   // the list until cleared. Distinct from the live as-you-type filter of the current view.
   let searchMode = false;
@@ -344,6 +348,7 @@
     return set;
   }
 
+  let lastSettings = {}; // the settings object last rendered, for the per-account model-routing readout
 
   // Client-side paging and selection over the loaded threads. The list is fetched in one
   // go (up to the server limit) and paged locally; both are purely local per spec.
@@ -644,8 +649,8 @@
     const body = JSON.stringify({ action: p.verb, thread_ids: p.threadIds });
     if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
       try {
-        // sendBeacon returns false when it can't queue the request — fall through to keepalive fetch.
-        if (navigator.sendBeacon("/api/actions", new Blob([body], { type: "application/json" }))) return;
+        navigator.sendBeacon("/api/actions", new Blob([body], { type: "application/json" }));
+        return;
       } catch (e) { console.warn("Bento: sendBeacon failed, using keepalive fetch", e); }
     }
     fetch("/api/actions", {
@@ -783,7 +788,7 @@
     // A modal (settings, account detail, editor, label picker) owns the keyboard while open; the
     // thread detail is NOT a modal here — its own shortcuts (u/e/r/…) stay live.
     if (!settingsView.hidden || !accountDetailView.hidden || !editorView.hidden
-        || !labelPickerView.hidden) return;
+        || !labelPickerView.hidden || !draftsView.hidden) return;
     const t = e.target;
     // Never hijack typing (search box, editor, any input/contenteditable).
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"
@@ -1079,11 +1084,13 @@
   }
 
   // --- Per-account AI routing (mirrors the server; never sets it) -----------
-  // The client only reads the server's provider tag on each account object; it never classifies
-  // accounts itself. When that tag is absent we fail closed to Vertex rather than guessing a
-  // personal/OpenRouter route from the address.
-  function providerForAddress() {
-    return "vertex";
+  // The server classifies each account fail-closed: an explicit personal allowlist uses OpenRouter,
+  // every other account uses Vertex. The authoritative call is the server's per-account `provider`
+  // tag (see accountProvider); this map is only a fail-closed fallback for the brief window before
+  // that tag loads, so it ships EMPTY -- no personal address in this repo -- and defaults to Vertex.
+  const PERSONAL_ADDRESSES = {};
+  function providerForAddress(address) {
+    return PERSONAL_ADDRESSES[(address || "").trim().toLowerCase()] ? "openrouter" : "vertex";
   }
   // The provider actually in effect for an account: the server's tag when we have it, else the mirror.
   function accountProvider(address) {
@@ -1181,18 +1188,14 @@
   // One account's folder row. Only Inbox and All Mail are backed; the rest render greyed
   // and inert, like Gmail showing an empty Starred/Sent/Trash.
   function accountFolderItem(account, f) {
-    // Inbox and All Mail are always navigable; a system folder (Starred/Sent/…) is navigable
-    // once the sweep has backed it (count > 0) and greyed/inert until then.
-    const backed =
-      f.id === "inbox" || f.id === "allmail" || (Number(f.count) || 0) > 0;
+    // Every folder opens, empty or not (an empty Spam is just empty). An empty system folder is
+    // drawn muted so the full ones stand out.
+    const empty = f.id !== "inbox" && f.id !== "allmail" && !(Number(f.count) || 0);
     const item = el("li", "pf-v6-c-nav__item");
     item.setAttribute("role", "listitem");
     const link = el("button", "pf-v6-c-nav__link");
     link.type = "button";
-    if (!backed) {
-      link.classList.add("bento-folder--empty");
-      link.disabled = true;
-    }
+    if (empty) link.classList.add("bento-folder--empty");
     const isCurrent =
       !searchMode &&
       selection.kind === "folder" &&
@@ -1205,11 +1208,9 @@
     link.appendChild(el("span", "bento-folder__label", f.label || f.id));
     const fBadge = countBadge(f.count, "threads");
     if (fBadge) link.appendChild(fBadge);
-    if (backed) {
-      link.addEventListener("click", function () {
-        selectFolder(account.address, f.id);
-      });
-    }
+    link.addEventListener("click", function () {
+      selectFolder(account.address, f.id);
+    });
     item.appendChild(link);
     return item;
   }
@@ -1440,9 +1441,114 @@
     return frag;
   }
 
+  async function loadDrafts() {
+    try {
+      const res = await getJSON("/api/drafts");
+      draftsNeeding = (res && res.drafts) || [];
+    } catch (err) {
+      // Server unreachable: no Drafts row until the next refresh, like the folders on the same failure.
+      draftsNeeding = [];
+      console.warn("Bento: /api/drafts unavailable:", err);
+    }
+    renderSidebar();
+    if (!draftsView.hidden) renderDraftsList();
+  }
+
+  // Why a draft is listed, in Scott's words.
+  function draftStateText(d) {
+    if (d.state === "sending") return "Sending now…";
+    if (d.state === "queued") return "Waiting to send" + (d.result ? ": " + d.result : "");
+    if (d.result) return "Not sent: " + d.result;
+    return "Not sent yet";
+  }
+
+  function renderDraftsList() {
+    draftsListEl.textContent = "";
+    if (!draftsNeeding.length) {
+      draftsListEl.appendChild(el("li", "bento-field__hint", "No drafts need you."));
+      return;
+    }
+    draftsNeeding.forEach(function (d) {
+      const li = el("li", "bento-draft");
+      const open = el("button", "bento-draft__open");
+      open.type = "button";
+      const who = d.source === "slack" ? "Slack reply" : (d.to ? "To " + d.to : "No recipient");
+      open.appendChild(el("div", "bento-draft__head", d.subject || "(no subject)"));
+      open.appendChild(el("div", "bento-draft__meta", who + " · from " + d.account));
+      const failed = d.state === "draft" && !!d.result;
+      open.appendChild(el("div", "bento-draft__state" + (failed ? " bento-draft__state--failed" : ""),
+        draftStateText(d)));
+      open.disabled = d.state !== "draft";
+      open.addEventListener("click", function () {
+        closeOverlay(draftsView);
+        openDraftById(d.id);
+      });
+      li.appendChild(open);
+      const actions = el("div", "bento-draft__actions");
+      if (d.state === "queued") {
+        actions.appendChild(draftButton("Stop sending", function () {
+          return postJSON("/api/drafts/" + d.id + "/unqueue", {});
+        }));
+      } else if (d.state === "draft") {
+        actions.appendChild(draftButton("Discard", function () {
+          return fetch("/api/drafts/" + d.id, { method: "DELETE" });
+        }));
+      }
+      li.appendChild(actions);
+      draftsListEl.appendChild(li);
+    });
+  }
+
+  function draftButton(label, act) {
+    const btn = el("button", "pf-v6-c-button pf-m-link pf-m-inline", label);
+    btn.type = "button";
+    btn.addEventListener("click", function () {
+      btn.disabled = true;
+      Promise.resolve(act()).then(loadDrafts, function (err) {
+        console.warn("Bento: draft " + label + " failed", err);
+        btn.disabled = false;
+        showToast("Couldn't do that.", "danger");
+      });
+    });
+    return btn;
+  }
+
+  function openDraftsView() {
+    renderDraftsList();
+    openOverlay(draftsView, draftsPanel);
+    loadDrafts();
+  }
+
   function renderSidebar() {
     folderList.textContent = "";
     folderList.appendChild(allInboxesNavItem());
+    // Archived, Spam and Trash across every account and platform, right under All inboxes.
+    [["archived", "Archived"], ["spam", "Spam"], ["trash", "Trash"]].forEach(function (pair) {
+      const item = el("li", "pf-v6-c-nav__item");
+      item.setAttribute("role", "listitem");
+      const link = el("button", "pf-v6-c-nav__link");
+      link.type = "button";
+      if (!searchMode && selection.kind === "folder" && selection.account === "" && selection.folder === pair[0]) {
+        link.classList.add("pf-m-current");
+        link.setAttribute("aria-current", "page");
+      }
+      link.appendChild(el("span", "bento-folder__label", pair[1]));
+      link.addEventListener("click", function () { selectFolder("", pair[0]); });
+      item.appendChild(link);
+      folderList.appendChild(item);
+    });
+    // The Drafts row, only while a draft needs Scott; it opens the Drafts panel.
+    if (draftsNeeding.length) {
+      const item = el("li", "pf-v6-c-nav__item");
+      item.setAttribute("role", "listitem");
+      const link = el("button", "pf-v6-c-nav__link");
+      link.type = "button";
+      link.appendChild(el("span", "bento-folder__label", "Drafts"));
+      link.appendChild(countBadge(draftsNeeding.length, "drafts"));
+      link.addEventListener("click", openDraftsView);
+      item.appendChild(link);
+      folderList.appendChild(item);
+    }
     // Hide the unified LABELS section when collapsed -- unless a label filter is active, so filtering
     // still reveals matches.
     const unified = (allInboxesLabelsCollapsed() && !navLabelFilter)
@@ -1455,6 +1561,7 @@
   }
 
   async function loadFolders() {
+    loadDrafts(); // the Drafts row rides along with every sidebar refresh
     try {
       const payload = await getJSON("/api/folders");
       nav = {
@@ -1485,8 +1592,6 @@
         };
       });
     } catch (acctErr) {
-      // Best-effort enrichment: a missing /api/accounts just leaves the nav without per-account
-      // extras. Intentionally not logged -- gourmand EV004 forbids a log-only catch.
       void acctErr;
     }
     // Rebuild the id->label map from every account's labels, for titles.
@@ -1513,10 +1618,8 @@
       } else {
         (nav.accounts || []).forEach(function (a) {
           expandedAccounts.add(a.address);
-          // Build the set of parent ids once (O(n)) instead of re-scanning labels per label (O(n²)).
-          const parentIds = new Set((a.labels || []).map(function (l) { return l.parent_id; }).filter(Boolean));
           (a.labels || []).forEach(function (l) {
-            if (parentIds.has(l.id)) {
+            if ((a.labels || []).some(function (c) { return c.parent_id === l.id; })) {
               expandedLabels.add(l.id);
             }
           });
@@ -1527,13 +1630,10 @@
     }
     // Keep the selection valid: if its account vanished (disabled), fall back to All inboxes.
     if (selection.kind !== "allinboxes") {
-      const inAccount = (nav.accounts || []).some(function (a) {
+      const present = (nav.accounts || []).some(function (a) {
         return a.address === selection.account;
       });
-      // A unified label (selected across all inboxes) has no account; keep it while it still exists.
-      const unifiedLabel = selection.kind === "label" && !selection.account &&
-        (((nav.all_inboxes && nav.all_inboxes.labels) || []).some(function (l) { return l.id === selection.id; }));
-      if (!inAccount && !unifiedLabel) selection = { kind: "allinboxes" };
+      if (!present) selection = { kind: "allinboxes" };
     }
     renderSidebar();
   }
@@ -1906,11 +2006,11 @@
   // as `categories` tokens. Shown as tabs only in an inbox view, and only when the scrape has
   // actually seen categories; filtering is purely local, like paging.
   const CATEGORY_TABS = [
-    { token: "primary", label: "Primary" }, // gatehouse: allow-secret -- Gmail category token, not a credential
-    { token: "social", label: "Social" }, // gatehouse: allow-secret -- Gmail category token, not a credential
-    { token: "promotions", label: "Promotions" }, // gatehouse: allow-secret -- Gmail category token, not a credential
-    { token: "updates", label: "Updates" }, // gatehouse: allow-secret -- Gmail category token, not a credential
-    { token: "forums", label: "Forums" }, // gatehouse: allow-secret -- Gmail category token, not a credential
+    { token: "primary", label: "Primary" },
+    { token: "social", label: "Social" },
+    { token: "promotions", label: "Promotions" },
+    { token: "updates", label: "Updates" },
+    { token: "forums", label: "Forums" },
   ];
   let categoryTab = "primary";
 
@@ -2537,12 +2637,9 @@
     // script-free sandbox): remote images and trackers are refused unless Scott chose "Show images"
     // for this sender. Inline images (data:, cid:) always load; scripts are 'none' regardless.
     const imgSrc = allowImages ? "https: data: cid:" : "data: cid:";
-    // Remote fonts are a tracking-beacon vector too (an @font-face URL fires on load), so gate
-    // font-src on the same choice as images: allow https: only when remote images are allowed.
-    const fontSrc = allowImages ? "data: https:" : "data:";
     const csp =
       "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; " +
-      "img-src " + imgSrc + "; style-src 'unsafe-inline'; font-src " + fontSrc + "; " +
+      "img-src " + imgSrc + "; style-src 'unsafe-inline'; font-src data: https:; " +
       "media-src data:; script-src 'none'\">";
     return "<!doctype html><html><head><meta charset=\"utf-8\">" + csp +
       "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
@@ -2936,13 +3033,6 @@
     const btn = cardIcon(svgIcon("more"), "More actions");
     const menu = el("div", "bento-overflow__menu");
     menu.hidden = true;
-    // Close-on-outside-click is wired only while the menu is open and torn down when it closes, so
-    // no document listener accumulates per rendered toolbar.
-    function onDocClick() { closeMenu(); }
-    function closeMenu() {
-      menu.hidden = true;
-      document.removeEventListener("click", onDocClick);
-    }
     items.forEach(function (it) {
       const mi = el("button", "bento-overflow__item");
       mi.type = "button";
@@ -2950,20 +3040,16 @@
       mi.appendChild(el("span", "bento-overflow__label", it.label));
       mi.addEventListener("click", function (e) {
         e.stopPropagation();
-        closeMenu();
+        menu.hidden = true;
         if (it.fn) it.fn();
       });
       menu.appendChild(mi);
     });
     btn.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (menu.hidden) {
-        menu.hidden = false;
-        document.addEventListener("click", onDocClick);
-      } else {
-        closeMenu();
-      }
+      menu.hidden = !menu.hidden;
     });
+    document.addEventListener("click", function () { menu.hidden = true; });
     wrap.appendChild(btn);
     wrap.appendChild(menu);
     return wrap;
@@ -3157,7 +3243,7 @@
         host.appendChild(list);
       }
       if (digest.note) host.appendChild(el("div", "bento-message__attnote", digest.note));
-      if (senderToggle) host.appendChild(senderToggle);
+      host.appendChild(senderToggle);
       return;
     }
     const summary = (m.summary || "").trim();
@@ -3424,12 +3510,9 @@
 
   async function renderThread(threadId) {
     if (!threadId) return;
-    const seq = ++threadLoadSeq;
     markGmailThreadReadOnOpen(threadId);
     try {
       const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
-      // A slower earlier open must not clobber a thread the user has since switched to.
-      if (seq !== threadLoadSeq) return;
       currentThread = threadDetail;
 
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
@@ -3460,8 +3543,6 @@
       openOverlay(detailView, detailPanel);
       if (pageEl) pageEl.classList.add("is-detail-open");
     } catch (err) {
-      // Don't show a stale error over a thread the user has since switched to.
-      if (seq !== threadLoadSeq) return;
       showError("Couldn't open that thread.");
     }
   }
@@ -3599,8 +3680,7 @@
 
   async function aiDraft() {
     if (!currentDraft) return;
-    const saved = await saveEditor(); // persist any subject/recipients the model should see
-    if (saved === null) return; // save failed — don't draft from stale content or overwrite edits
+    await saveEditor(); // persist any subject/recipients the model should see
     editorStatus.textContent = "Drafting…";
     editorAi.disabled = true;
     try {
@@ -3630,8 +3710,7 @@
     }
     editorSend.disabled = true;
     try {
-      const saved = await saveEditor();
-      if (saved === null) return; // save failed — never arm/send stale content or recipients
+      await saveEditor();
       const armed = await postJSON("/api/drafts/" + currentDraft.id + "/arm", {});
       await postJSON("/api/drafts/" + currentDraft.id + "/send", { token: armed.token });
       showToast("Send queued — your browser will deliver it.", "success");
@@ -3654,6 +3733,7 @@
     if (editorSaveTimer) { clearTimeout(editorSaveTimer); editorSaveTimer = null; }
     currentDraft = null;
     closeOverlay(editorView);
+    loadDrafts();
   }
 
   // --- Label picker --------------------------------------------------------
@@ -3678,9 +3758,8 @@
       m.labels = ids
         .map(function (id) { return labelsById.get(id); })
         .filter(function (l) { return !!l; });
-      // Mark dirty per successful write, so a failure partway still refreshes the rows already changed.
-      pickerDirty = true;
     }
+    pickerDirty = true;
     // Track the session's net adds (for undo) and a name for the toast.
     if (add) {
       labelUndoAdded.add(labelId);
@@ -3837,9 +3916,11 @@
     pickerNewName.focus();
   }
 
-  // There is no dedicated label manager; that footer button opens the inline create row.
+  // There is no dedicated label manager; that footer button opens Settings (where labels live),
+  // falling back to the inline create row if Settings isn't wired here.
   function openManageLabels() {
-    showPickerCreate();
+    if (typeof openSettings === "function") { closeOverlay(labelPickerView); openSettings(); }
+    else showPickerCreate();
   }
 
   // Commit the deferred toggles: add labels turned on and remove labels turned off, across every
@@ -4312,6 +4393,7 @@
   function renderSettingsForm(settings) {
     settingsForm.textContent = "";
     const s = settings || {};
+    lastSettings = s;
     appSettings = s;  // keep the client-pref mirror (inbox brief, theme) fresh when settings open
 
     // Sources are per-account now (the Accounts sliders below); the old global Gmail/Slack
@@ -5412,6 +5494,10 @@
   });
   settingsBack.addEventListener("click", function () { closeOverlay(settingsView); });
   accountDetailBack.addEventListener("click", function () { closeOverlay(accountDetailView); });
+  document.getElementById("drafts-back").addEventListener("click", function () { closeOverlay(draftsView); });
+  draftsView.addEventListener("click", function (e) {
+    if (e.target === draftsView) closeOverlay(draftsView);
+  });
   // The back arrow is created inside the action toolbar (messageToolbar); it calls exitThread directly.
   pickerBack.addEventListener("click", function () { closeOverlay(labelPickerView); });
   // Click outside the dropdown panel cancels (discards the pending toggles), Gmail-style. The popover

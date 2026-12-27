@@ -1,0 +1,999 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The HTTP router -- exercised as a pure handle(...) with no socket."""
+
+from __future__ import annotations
+
+import copy
+import json
+import ssl
+from pathlib import Path
+
+import pytest
+
+from bento import webserver
+from bento.store import DEFAULT_SETTINGS, SourceLabel, Store
+from bento.webserver import BentoApp
+
+
+@pytest.fixture
+def app(tmp_path: Path) -> BentoApp:
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<html><body>Bento</body></html>", encoding="utf-8")
+    (web / "app.js").write_text("// bento", encoding="utf-8")
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+    store = Store(":memory:")
+    # A newly detected account stores nothing until approved; the tests ingest as this one.
+    store.upsert_account("gmail", "you@example.com")
+    store.update_account(store.get_account("you@example.com").id, status="approved", enabled=True)
+    return BentoApp(store, web_dir=web, extension_dir=ext, version="9.9.9")
+
+
+def _ingest(app: BentoApp, messages: list[dict], origin: str | None = None):
+    body = json.dumps({"account": "you@example.com", "messages": messages}).encode()
+    return app.handle("POST", "/api/ingest", origin, body)
+
+
+def _approve_account(app: BentoApp, kind: str, address: str) -> None:
+    """Register and approve an account so its ingested mail is stored and listed."""
+    store = app._store
+    store.upsert_account(kind, address)
+    store.update_account(store.get_account(address).id, status="approved", enabled=True)
+
+
+def test_ingest_then_list_and_detail(app: BentoApp) -> None:
+    r = _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": "Hi",
+                "source_thread_id": "T1",
+            },
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": "Re: Hi",
+                "body_text": "yo",
+                "source_thread_id": "T1",
+            },
+        ],
+    )
+    assert r.status == 200
+    # ``new`` counts genuine inserts (not re-scrape updates); both messages are new here.
+    assert json.loads(r.body) == {"stored": 2, "threads": 1, "new": 2}
+
+    # Ingest no longer sets inbox membership (that's owned by the inbox-truth sweep), so the
+    # just-ingested thread shows under All Mail, not the default All-inboxes view.
+    r = app.handle("GET", "/api/threads?folder=allmail", None, b"")
+    data = json.loads(r.body)
+    assert data["count"] == 1
+    tid = data["threads"][0]["thread_id"]
+
+    r = app.handle("GET", f"/api/threads/{tid}", None, b"")
+    detail = json.loads(r.body)
+    assert len(detail["messages"]) == 2
+    assert detail["summary"] is None
+    assert detail["messages"][0]["eml"].startswith("From:")
+
+
+def test_thread_not_found(app: BentoApp) -> None:
+    assert app.handle("GET", "/api/threads/nope", None, b"").status == 404
+
+
+def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
+    # The UI builder codes against a `timestamp` field (ISO-8601 UTC) on each thread row
+    # and each message in the detail. A Slack ts flows through to both.
+    _approve_account(app, "slack", "workspace")
+    # The ts below is years old; set the window to "all mail" (0) so the row isn't filtered out.
+    app._store.update_settings({"sync_window_days": 0})
+    body = json.dumps(
+        {
+            "account": "workspace",
+            "source": "slack",
+            "messages": [
+                {
+                    "source_message_id": "s1",
+                    "subject": "hi",
+                    "source_thread_id": "C1",
+                    "ts": 1_700_000_000,
+                },
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+    threads = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)["threads"]
+    assert threads[0]["timestamp"] == "2023-11-14T22:13:20+00:00"
+
+    detail = json.loads(app.handle("GET", "/api/threads/slack:C1", None, b"").body)
+    assert detail["messages"][0]["timestamp"] == "2023-11-14T22:13:20+00:00"
+
+
+def test_diag_logs_and_returns_ok(app: BentoApp, caplog: pytest.LogCaptureFixture) -> None:
+    report = {
+        "type": "scrape",
+        "account_n": 1,
+        "rows": 12,
+        "had_thread_id": True,
+        "ik_found": False,
+        "last_fetch_status": 200,
+        "note": "ok",
+    }
+    with caplog.at_level("INFO", logger="bento.server"):
+        r = app.handle("POST", "/api/diag", None, json.dumps(report).encode())
+    assert r.status == 200
+    assert json.loads(r.body) == {"ok": True}
+    logged = "\n".join(caplog.messages)
+    assert "diag report:" in logged
+    assert "rows=12" in logged  # a value made it into the one-line summary
+
+
+def test_diag_rejects_bad_body(app: BentoApp) -> None:
+    assert app.handle("POST", "/api/diag", None, b"{not json").status == 400
+    assert app.handle("POST", "/api/diag", None, b"[]").status == 400
+
+
+def test_diag_cors_for_extension_origin(app: BentoApp) -> None:
+    r = app.handle("POST", "/api/diag", "chrome-extension://abc", b"{}")
+    assert r.extra_headers["Access-Control-Allow-Origin"] == "chrome-extension://abc"
+
+
+def test_ingest_cors_only_for_extension_origin(app: BentoApp) -> None:
+    good = _ingest(app, [], "chrome-extension://abc")
+    assert good.extra_headers["Access-Control-Allow-Origin"] == "chrome-extension://abc"
+    evil = _ingest(app, [], "https://evil.example.com")
+    assert "Access-Control-Allow-Origin" not in evil.extra_headers
+
+
+def test_long_poll_answers_are_readable_from_the_mail_pages(app: BentoApp) -> None:
+    # The long-poll runs in the Gmail and Slack tabs, so a poke reaches the extension only if those
+    # pages may read the answer. Nothing else is opened to them, and no other page gets the grant.
+    app._drain_on_connect = True  # answer at once instead of parking the long-poll
+    gmail = app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"")
+    assert gmail.extra_headers["Access-Control-Allow-Origin"] == "https://mail.google.com"
+    handled = app.handle("POST", "/api/sync/handled", "https://app.slack.com", b"")
+    assert handled.extra_headers["Access-Control-Allow-Origin"] == "https://app.slack.com"
+    ingest = _ingest(app, [], "https://mail.google.com")
+    assert "Access-Control-Allow-Origin" not in ingest.extra_headers
+    app._drain_on_connect = True
+    evil = app.handle("GET", "/api/sync/wait", "https://evil.example.com", b"")
+    assert "Access-Control-Allow-Origin" not in evil.extra_headers
+
+
+def test_ingest_rejects_bad_json(app: BentoApp) -> None:
+    assert app.handle("POST", "/api/ingest", None, b"{not json").status == 400
+
+
+def test_ingest_rejects_non_object_body(app: BentoApp) -> None:
+    assert app.handle("POST", "/api/ingest", None, b"[]").status == 400
+
+
+def test_ingest_rejects_non_list_messages(app: BentoApp) -> None:
+    body = json.dumps({"messages": "nope"}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 400
+
+
+def test_health(app: BentoApp) -> None:
+    _ingest(app, [{"from_address": "a@example.com", "subject": "x"}])
+    data = json.loads(app.handle("GET", "/healthz", None, b"").body)
+    assert data == {"status": "ok", "items": 1}
+
+
+def test_index_and_static(app: BentoApp) -> None:
+    r = app.handle("GET", "/", None, b"")
+    assert r.status == 200
+    assert b"Bento" in r.body
+    r = app.handle("GET", "/static/app.js", None, b"")
+    assert r.status == 200
+    assert r.content_type.startswith("text/javascript")
+
+
+def test_static_traversal_is_blocked(app: BentoApp) -> None:
+    assert app.handle("GET", "/static/../../etc/passwd", None, b"").status in (403, 404)
+
+
+def test_extension_zip(app: BentoApp) -> None:
+    r = app.handle("GET", "/extension/bento-chrome.zip", None, b"")
+    assert r.status == 200
+    assert r.content_type == "application/zip"
+    assert r.body[:2] == b"PK"  # zip magic
+
+
+def test_extension_page(app: BentoApp) -> None:
+    r = app.handle("GET", "/extension/", None, b"")
+    assert r.status == 200
+    assert b"Load unpacked" in r.body
+
+
+def test_options_preflight(app: BentoApp) -> None:
+    r = app.handle("OPTIONS", "/api/ingest", "chrome-extension://abc", b"")
+    assert r.status == 204
+    assert r.extra_headers["Access-Control-Allow-Origin"] == "chrome-extension://abc"
+
+
+def test_unknown_path_404(app: BentoApp) -> None:
+    assert app.handle("GET", "/nope", None, b"").status == 404
+
+
+def test_unknown_method_405(app: BentoApp) -> None:
+    assert app.handle("PUT", "/api/threads", None, b"").status == 405
+
+
+def test_mcp_endpoint_initialize(app: BentoApp) -> None:
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode()
+    r = app.handle("POST", "/mcp", None, body)
+    assert r.status == 200
+    assert json.loads(r.body)["result"]["serverInfo"]["name"] == "bento"
+
+
+def test_mcp_endpoint_notification_is_202_empty(app: BentoApp) -> None:
+    body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode()
+    r = app.handle("POST", "/mcp", None, body)
+    assert r.status == 202
+    assert r.body == b""
+
+
+def test_mcp_endpoint_invalid_json(app: BentoApp) -> None:
+    assert app.handle("POST", "/mcp", None, b"{not json").status == 400
+
+
+def test_ingest_source_marks_threads(app: BentoApp) -> None:
+    _approve_account(app, "slack", "workspace")
+    body = json.dumps(
+        {
+            "account": "workspace",
+            "source": "slack",
+            "messages": [
+                {
+                    "from_name": "Dana",
+                    "subject": "#general",
+                    "body_text": "hi team",
+                    "source_thread_id": "C1",
+                },
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    data = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)
+    assert data["threads"][0]["source"] == "slack"
+
+
+def test_status_endpoint(app: BentoApp) -> None:
+    data = json.loads(app.handle("GET", "/api/status", None, b"").body)
+    assert data["connected"] is False
+    assert data["items"] == 0
+    assert data["last_sync"] is None
+
+
+def test_sync_reports_no_browser_connected(app: BentoApp) -> None:
+    data = json.loads(app.handle("POST", "/api/sync", None, b"").body)
+    assert data["connected"] is False
+    assert data["synced"] is False
+
+
+_RAW_EML = (
+    "From: Alice Example <alice@example.com>\r\n"
+    "Subject: The Real Subject\r\n"
+    'Content-Type: text/plain; charset="utf-8"\r\n'
+    "\r\n"
+    "The real body from the full source.\r\n"
+)
+
+
+def _ingest_mixed(app: BentoApp) -> None:
+    """Two gmail threads and one slack thread, for the folder/filter tests."""
+    _ingest(
+        app,
+        [
+            {"subject": "g1", "source_thread_id": "T1"},
+            {"subject": "g2", "source_thread_id": "T2"},
+        ],
+    )
+    _approve_account(app, "slack", "workspace")
+    slack = json.dumps(
+        {"account": "workspace", "source": "slack", "messages": [{"subject": "s1", "source_thread_id": "C1"}]}
+    ).encode()
+    app.handle("POST", "/api/ingest", None, slack)
+
+
+def test_ingest_full_eml_populates_detail(app: BentoApp) -> None:
+    _ingest(app, [{"source_message_id": "g1", "eml": _RAW_EML}])
+    data = json.loads(app.handle("GET", "/api/threads/gmail:g1", None, b"").body)
+    message = data["messages"][0]
+    assert message["eml"] == _RAW_EML  # stored verbatim
+    assert "The real body from the full source." in message["body_text"]
+    assert data["subject"] == "The Real Subject"  # backfilled from the source
+
+
+def test_folders_shape_and_counts(app: BentoApp) -> None:
+    _ingest_mixed(app)
+    data = json.loads(app.handle("GET", "/api/folders", None, b"").body)
+    # The nav is Gmail "All inboxes" style: a unified top entry, then one section per enabled
+    # account, each with its own Gmail-style folders. Sources are a tag on each row, not a folder.
+    assert data["all_inboxes"]["id"] == "allinboxes"
+    assert data["all_inboxes"]["label"] == "All inboxes"
+    by_addr = {a["address"]: a for a in data["accounts"]}
+
+    gmail = by_addr["you@example.com"]
+    assert gmail["kind"] == "gmail"
+    assert [f["id"] for f in gmail["folders"]] == [
+        "inbox",
+        "starred",
+        "snoozed",
+        "sent",
+        "drafts",
+        "allmail",
+        "spam",
+        "trash",
+    ]
+    gmail_folders = {f["id"]: f for f in gmail["folders"]}
+    assert gmail_folders["allmail"]["count"] == 2  # both gmail threads, inbox membership aside
+
+    slack = by_addr["workspace"]
+    assert slack["kind"] == "slack"
+    slack_folders = {f["id"]: f for f in slack["folders"]}
+    assert slack_folders["allmail"]["count"] == 1
+
+
+def test_threads_folder_filter(app: BentoApp) -> None:
+    _ingest_mixed(app)
+    # Source is a per-row tag; the list is scoped by account, not by a per-source folder.
+    allmail = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)
+    assert allmail["count"] == 3
+    gmail = json.loads(app.handle("GET", "/api/threads?folder=allmail&account=you@example.com", None, b"").body)
+    assert gmail["count"] == 2
+    assert all(t["source"] == "gmail" for t in gmail["threads"])
+    slack = json.loads(app.handle("GET", "/api/threads?folder=allmail&account=workspace", None, b"").body)
+    assert slack["count"] == 1
+    assert all(t["source"] == "slack" for t in slack["threads"])
+    # Nothing is in the inbox until an inbox-truth sweep sets membership; the default view is
+    # "All inboxes" (the inbox union), so it is empty too.
+    assert json.loads(app.handle("GET", "/api/threads?folder=inbox", None, b"").body)["count"] == 0
+    assert json.loads(app.handle("GET", "/api/threads", None, b"").body)["count"] == 0
+
+
+def test_settings_get_defaults(app: BentoApp) -> None:
+    data = json.loads(app.handle("GET", "/api/settings", None, b"").body)
+    # With nothing stored, GET returns the deployment defaults verbatim.
+    assert data == DEFAULT_SETTINGS
+
+
+def test_settings_post_merges_persists_and_returns_full(app: BentoApp) -> None:
+    body = json.dumps({"sources": {"gmail": False}, "model": {"project": "p1"}, "sync_interval_seconds": 60}).encode()
+    r = app.handle("POST", "/api/settings", None, body)
+    assert r.status == 200
+    data = json.loads(r.body)
+    # A partial POST deep-merges onto the defaults: only the given leaves change.
+    expected = copy.deepcopy(DEFAULT_SETTINGS)
+    expected["sources"]["gmail"] = False
+    expected["model"]["project"] = "p1"
+    expected["sync_interval_seconds"] = 60
+    assert data == expected
+    again = json.loads(app.handle("GET", "/api/settings", None, b"").body)
+    assert again == data  # persisted
+
+
+def test_settings_post_rejects_bad_types(app: BentoApp) -> None:
+    bad_bodies = [
+        json.dumps({"sync_interval_seconds": "soon"}).encode(),
+        json.dumps({"sync_interval_seconds": True}).encode(),  # a bool is not an int here
+        json.dumps({"sources": {"gmail": "yes"}}).encode(),
+        json.dumps({"sources": "nope"}).encode(),
+        json.dumps({"model": {"project": 1}}).encode(),
+        b"{not json",
+        b"[]",
+    ]
+    for body in bad_bodies:
+        assert app.handle("POST", "/api/settings", None, body).status == 400
+
+
+def test_settings_post_cors_for_extension_origin(app: BentoApp) -> None:
+    r = app.handle("POST", "/api/settings", "chrome-extension://abc", b"{}")
+    assert r.extra_headers["Access-Control-Allow-Origin"] == "chrome-extension://abc"
+
+
+# ---- labels ----------------------------------------------------------------
+
+
+def _create_label(app: BentoApp, name: str, parent_id: int | None = None, color: str = "") -> dict:
+    body = json.dumps({"name": name, "parent_id": parent_id, "color": color}).encode()
+    r = app.handle("POST", "/api/labels", None, body)
+    assert r.status == 200
+    return json.loads(r.body)
+
+
+def test_label_create_list_patch_delete(app: BentoApp) -> None:
+    parent = _create_label(app, "Customers", color="#f00")
+    assert parent == {
+        "id": parent["id"],
+        "name": "Customers",
+        "path": "Customers",
+        "parent_id": None,
+        "color": "#f00",
+        "count": 0,
+    }
+    child = _create_label(app, "Acme", parent_id=parent["id"])
+    assert child["path"] == "Customers/Acme"
+
+    listed = json.loads(app.handle("GET", "/api/labels", None, b"").body)
+    assert [c["path"] for c in listed["labels"]] == ["Customers", "Customers/Acme"]
+
+    r = app.handle("PATCH", f"/api/labels/{parent['id']}", None, json.dumps({"name": "Clients"}).encode())
+    assert r.status == 200
+    assert json.loads(r.body)["path"] == "Clients"
+    moved = {c["id"]: c["path"] for c in json.loads(app.handle("GET", "/api/labels", None, b"").body)["labels"]}
+    assert moved[child["id"]] == "Clients/Acme"  # descendant followed the rename
+
+    r = app.handle("DELETE", f"/api/labels/{parent['id']}", None, b"")
+    assert json.loads(r.body) == {"deleted": parent["id"]}
+    assert json.loads(app.handle("GET", "/api/labels", None, b"").body)["labels"] == []
+
+
+def test_label_create_blank_is_400_and_duplicate_is_409(app: BentoApp) -> None:
+    assert app.handle("POST", "/api/labels", None, json.dumps({"name": "  "}).encode()).status == 400
+    _create_label(app, "Dup")
+    r = app.handle("POST", "/api/labels", None, json.dumps({"name": "Dup"}).encode())
+    assert r.status == 409
+
+
+def test_label_patch_and_delete_missing_are_404(app: BentoApp) -> None:
+    assert app.handle("PATCH", "/api/labels/999", None, json.dumps({"name": "x"}).encode()).status == 404
+    assert app.handle("DELETE", "/api/labels/999", None, b"").status == 404
+
+
+def test_message_labels_apply_and_missing(app: BentoApp) -> None:
+    _ingest(app, [{"source_message_id": "g1", "subject": "Hi"}])
+    red = _create_label(app, "Red")
+    blue = _create_label(app, "Blue")
+    body = json.dumps({"add": [red["id"], blue["id"]], "remove": []}).encode()
+    r = app.handle("POST", "/api/messages/gmail:g1/labels", None, body)
+    assert r.status == 200
+    assert sorted(json.loads(r.body)["label_ids"]) == sorted([red["id"], blue["id"]])
+    body = json.dumps({"add": [], "remove": [red["id"]]}).encode()
+    r = app.handle("POST", "/api/messages/gmail:g1/labels", None, body)
+    assert json.loads(r.body)["label_ids"] == [blue["id"]]
+    missing = app.handle("POST", "/api/messages/nope/labels", None, json.dumps({"add": []}).encode())
+    assert missing.status == 404
+
+
+def test_threads_label_filter_and_row_chips(app: BentoApp) -> None:
+    _ingest(app, [{"source_message_id": "g1", "subject": "Hi", "source_thread_id": "T1"}])
+    _ingest(app, [{"source_message_id": "g2", "subject": "Yo", "source_thread_id": "T2"}])
+    tag = _create_label(app, "Tagged")
+    app.handle("POST", "/api/messages/gmail:g1/labels", None, json.dumps({"add": [tag["id"]]}).encode())
+    data = json.loads(app.handle("GET", f"/api/threads?label={tag['id']}", None, b"").body)
+    assert data["count"] == 1
+    assert data["threads"][0]["thread_id"] == "gmail:T1"
+    assert data["threads"][0]["labels"] == [{"id": tag["id"], "name": "Tagged", "path": "Tagged", "color": ""}]
+    # All Mail still lists both, and the untagged row carries an empty labels list.
+    inbox = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)
+    by_thread = {t["thread_id"]: t for t in inbox["threads"]}
+    assert by_thread["gmail:T2"]["labels"] == []
+
+
+def test_thread_detail_carries_message_and_thread_labels(app: BentoApp) -> None:
+    _ingest(app, [{"source_message_id": "g1", "subject": "Hi", "source_thread_id": "T1"}])
+    tag = _create_label(app, "Tagged")
+    app.handle("POST", "/api/messages/gmail:g1/labels", None, json.dumps({"add": [tag["id"]]}).encode())
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:T1", None, b"").body)
+    chip = {"id": tag["id"], "name": "Tagged", "path": "Tagged", "color": ""}
+    assert detail["labels"] == [chip]
+    assert detail["messages"][0]["labels"] == [chip]
+
+
+def test_ingest_label_catalog_and_source_label_sync(app: BentoApp) -> None:
+    payload = {
+        "source": "gmail",
+        "labels": [
+            {"source_label_id": "L1", "name": "Acme", "path": "Customers/Acme", "color": "#0f0"},
+            {"source_label_id": "bad"},  # malformed: no path -> skipped, ingest still succeeds
+        ],
+        "messages": [{"source_message_id": "g1", "subject": "Hi", "source_labels": ["L1"]}],
+    }
+    r = app.handle("POST", "/api/ingest", None, json.dumps(payload).encode())
+    assert r.status == 200
+    assert json.loads(r.body)["stored"] == 1  # the contract is intact
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:g1", None, b"").body)
+    assert detail["messages"][0]["labels"] == [
+        {
+            "id": detail["messages"][0]["labels"][0]["id"],
+            "name": "Acme",
+            "path": "Customers/Acme",
+            "color": "#0f0",
+        }
+    ]
+
+
+def test_manual_label_survives_source_label_resync(app: BentoApp) -> None:
+    app.handle(
+        "POST",
+        "/api/ingest",
+        None,
+        json.dumps(
+            {
+                "source": "gmail",
+                "labels": [{"source_label_id": "L1", "name": "Work", "path": "Work"}],
+                "messages": [{"source_message_id": "g1", "subject": "Hi", "source_labels": ["L1"]}],
+            }
+        ).encode(),
+    )
+    pinned = _create_label(app, "Pinned")
+    app.handle("POST", "/api/messages/gmail:g1/labels", None, json.dumps({"add": [pinned["id"]]}).encode())
+    # Re-ingest the same message with NO source labels: the gmail label drops, Pinned stays.
+    app.handle(
+        "POST",
+        "/api/ingest",
+        None,
+        json.dumps({"source": "gmail", "messages": [{"source_message_id": "g1", "source_labels": []}]}).encode(),
+    )
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:g1", None, b"").body)
+    assert [c["name"] for c in detail["messages"][0]["labels"]] == ["Pinned"]
+
+
+# ---- optional TLS ----------------------------------------------------------
+
+# A throwaway self-signed cert/key (CN=bento-test.local), generated once and embedded so
+# the test stays hermetic and stdlib-only. load_cert_chain does not check validity dates.
+_TLS_CERT = """-----BEGIN CERTIFICATE-----
+MIICxDCCAaygAwIBAgIUZ7SmnzMdW3Z7eMl3r1Sx7BdLLiEwDQYJKoZIhvcNAQEL
+BQAwGzEZMBcGA1UEAwwQYmVudG8tdGVzdC5sb2NhbDAgFw0yMDAxMDEwMDAwMDBa
+GA8yMTIwMDEwMTAwMDAwMFowGzEZMBcGA1UEAwwQYmVudG8tdGVzdC5sb2NhbDCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL+6vjx4DU8lXimSsAHaILcB
+gbonaYEoGdZ9gOY5Zj3LV88t3IquRc8CXleD/RZRiFE2HihxqmdqcvS/RygmcSbr
+H94Jsk3M5wxq8OP1YmvcR3JN80dzkBmb8NMKguxZ31ZbtfLEsAIo7Nv5Sox2e3rW
+WzbbP2YXUZeS9Zg8XRDjnicPdx31NIweX5bI+FxJTbqq/A3UciKC+5Mi15oQQxs+
+2yktHYY/8F3TyF+ev5qlRb7Ct5Jxh7BUunIE//qX/iIVuNwdfScSqY1+TgE1a7AU
+WTvEIBiJG6B7vOEdln1dXWSmG0POzUWoMUVng66Hx3g6GHgS5WBA/vCZxVIVQFMC
+AwEAATANBgkqhkiG9w0BAQsFAAOCAQEAkuKPXA7WUadMMb9NtZ75L0Am7FmyatAU
+Nn8NyGMB0WfHLJtAjuZC1xwmur6Ozkgw2ic1yDFcKaPwXJmJvX7Tp6pk8BPyb1tV
+ApoTFq72KEz1krjEUMvcG/xs4SlhptwAzocUK+tGa+NZzMDRl5JbYfXHj1/dNXy5
+QD69qefsl/2fZjx0TjbxmTmLn97U8XouXXODuFhjmQAknnitWb05zwhHl+PilIsK
+YBawVvfwNKciZh2wchQRIcqNnKUP/M/KxRHkE8SngP+oCZDgLpcb/y/oPA2GuuK3
++JDYdIaiZuKpOs+qDESrZ7mjNCx0XmKsfHHfEswew+tpuo1fR7bLCQ==
+-----END CERTIFICATE-----
+"""
+
+_TLS_KEY = """-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEAv7q+PHgNTyVeKZKwAdogtwGBuidpgSgZ1n2A5jlmPctXzy3c
+iq5FzwJeV4P9FlGIUTYeKHGqZ2py9L9HKCZxJusf3gmyTcznDGrw4/Via9xHck3z
+R3OQGZvw0wqC7FnfVlu18sSwAijs2/lKjHZ7etZbNts/ZhdRl5L1mDxdEOOeJw93
+HfU0jB5flsj4XElNuqr8DdRyIoL7kyLXmhBDGz7bKS0dhj/wXdPIX56/mqVFvsK3
+knGHsFS6cgT/+pf+IhW43B19JxKpjX5OATVrsBRZO8QgGIkboHu84R2WfV1dZKYb
+Q87NRagxRWeDrofHeDoYeBLlYED+8JnFUhVAUwIDAQABAoIBABmYZ38RE83GEk0A
+fSiyIv3rYJMmYcpRPSnKNWQGs6R6Oe25lKCa5UzeZxPN1gKdvdIBpIMHsZT+u/v6
+cRhmEWL9rpJovvnt6cZZnHECODJoBM24pEqcndcdX0f9Nj8xPER+F8siANE4/23a
+WN5pjtB2P1USbeNGJ6lRgCHjpRT04ugPQP0a/OU0kSj8WCOTsYhonxED19ncZI4H
+a3egzxO5btXCFO8BR+BghjtompDQzuzablIFmrdzmRPkXOeGr7dDKjrr+RoIlIEN
+MLcwHzJimspPYT3CNgduYFbojYxZllBTxLbYYBR1QZ6kolr4WjNQdMI6NAILOuJ1
+ogJa2AECgYEA3crZKmLoWCTq0h/M/BW54RgkSGKQ1Fva4HnJiwogCYIjAB+qFU4g
+Yvq2gmJqq/Rx/kSTnAsFlnde3qcJ0bEuApTi3YX4Kn+GCNa3XbNuj6NI3GlkBYAn
+qqsN5xF25sXMiOF1r9EXL3FlcRDF5qEhrAkHLPqcDlYpv1ahwQo3vAECgYEA3Uzn
+eHbuuP4GkYuKKJQMAyXXvU5sWdADTHL5dNpAfsEXzSIBW9Bb+onuaNccb15a2NLz
+LU5dq7oqXZt6f8fNUJ0AuBq2OFlf5uuwYrsCzZSZPgCDo6W1zjFuMWraFW3pwzjV
++W5p0KjUDl0A2z4RTicNdt33Z1hMENKwlAIzTFMCgYEAuBChe7jL5GL28l1r7AVH
+1xQHAH+0fFii5EqORbKoddunmnGs4LOO0zYIg1qT9pMOi5tz+Tt4brAwbo2n63uk
+mIXhZUDKfNKKdQlk8gF4jwJO9IUOejYqNUxyZEKtL8YWAb9CwR/AoyHzswrdgpJU
+9IYli2GMY6WETgPih+cn7AECgYB9cSNgUKJfMHdOtzdYaxsoCaJyB2s5ucS06BNp
+XnHip9ezCsyUW9ZXfSosOYs/wc9jSqhXjS1hs4RiTUix9/L0+Bo5QcL6zAalogH4
+5SLgn5QB5k64S61ztOdOkdAPB5/Tbns0CZdnlNunTKa4oEU09MQYFhgwd4eenZ9E
+Nr8XSwKBgQCb7yBdpvqgLvfx00q8AMbuaSgjlE5HbfGf2t1X621mOj3UWtGFyb/b
+LF7m3M/C7TGf6RxNH02/PB7U8+zZRI8d74R/V60Tk3bMdx8/pFhTFaMbHV1zNnIm
+JhgTQDV6dAabMChQyRn3gx40eCAb7Mu+qwB1CFFbdFPOyp2zqbwChw==
+-----END RSA PRIVATE KEY-----
+"""
+
+
+def _write_cert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text(_TLS_CERT, encoding="utf-8")
+    key.write_text(_TLS_KEY, encoding="utf-8")
+    monkeypatch.setenv("BENTO_TLS_CERT", str(cert))
+    monkeypatch.setenv("BENTO_TLS_KEY", str(key))
+
+
+def test_tls_context_none_without_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BENTO_TLS_CERT", raising=False)
+    monkeypatch.delenv("BENTO_TLS_KEY", raising=False)
+    assert webserver._tls_context() is None  # serve() then binds plain HTTP, as today
+
+
+def test_tls_context_built_when_cert_points_at_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _write_cert(tmp_path, monkeypatch)
+    context = webserver._tls_context()
+    assert isinstance(context, ssl.SSLContext)
+
+
+def test_tls_context_fails_loudly_on_unreadable_cert(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("BENTO_TLS_CERT", str(tmp_path / "missing-cert.pem"))
+    monkeypatch.setenv("BENTO_TLS_KEY", str(tmp_path / "missing-key.pem"))
+    with pytest.raises(FileNotFoundError):
+        webserver._tls_context()
+
+
+_EML_WITH_REFS = (
+    "From: b@example.com\r\n"
+    "To: a@example.com\r\n"
+    "Subject: Re: hi\r\n"
+    "Message-ID: <reply@example.com>\r\n"
+    "References: <orig@example.com> <reply@example.com>\r\n"
+    "\r\n"
+    "the reply body\r\n"
+)
+
+
+def test_enumerate_pending_and_report_roundtrip(app: BentoApp) -> None:
+    # Ingest only the reply, whose References imply a 2-message thread -> the thread is one short.
+    _ingest(
+        app,
+        [{"source_message_id": "reply", "source_thread_id": "TZ", "eml": _EML_WITH_REFS}],
+    )
+    pending = json.loads(app.handle("GET", "/api/enumerate/pending?account=you@example.com", None, b"").body)
+    assert [t["thread_hex"] for t in pending["threads"]] == ["TZ"]
+
+    # The extension reports both message ids it read off the conversation; only the missing one is added.
+    body = json.dumps({"account": "you@example.com", "thread_hex": "TZ", "message_hexes": ["reply", "orig"]}).encode()
+    r = app.handle("POST", "/api/enumerate/report", None, body)
+    assert r.status == 200
+    assert json.loads(r.body) == {"added": 1}
+
+    # With both rows present the thread is complete and no longer pending.
+    pending2 = json.loads(app.handle("GET", "/api/enumerate/pending?account=you@example.com", None, b"").body)
+    assert pending2["threads"] == []
+
+
+def test_enumerate_pending_carries_want_and_have(app: BentoApp) -> None:
+    # The pending payload tells the extension how many messages the thread should have (want) vs how many
+    # we hold (have), so it waits for that many to render before reading instead of scraping the first one.
+    _ingest(app, [{"source_message_id": "reply", "source_thread_id": "TZ", "eml": _EML_WITH_REFS}])
+    pending = json.loads(app.handle("GET", "/api/enumerate/pending?account=you@example.com", None, b"").body)
+    assert len(pending["threads"]) == 1
+    assert pending["threads"][0]["want"] == 2
+    assert pending["threads"][0]["have"] == 1
+
+
+def test_bodies_report_misses_back_off_the_worklist(app: BentoApp) -> None:
+    # A bodyless row the extension keeps failing to fetch: reported as a miss, it leaves the worklist after
+    # the cap instead of being re-handed-out every cycle (the empty-body retry loop).
+    from bento.store import _BODY_MISS_LIMIT
+
+    _ingest(app, [{"source_message_id": "m1", "source_thread_id": "TZ"}])
+    pending = json.loads(app.handle("GET", "/api/bodies/pending?account=you@example.com", None, b"").body)
+    assert "gmail:m1" in {b["message_id"] for b in pending["bodies"]}
+
+    for _ in range(_BODY_MISS_LIMIT):
+        body = json.dumps({"account": "you@example.com", "bodies": [], "misses": ["gmail:m1"]}).encode()
+        assert app.handle("POST", "/api/bodies/report", None, body).status == 200
+
+    pending2 = json.loads(app.handle("GET", "/api/bodies/pending?account=you@example.com", None, b"").body)
+    assert "gmail:m1" not in {b["message_id"] for b in pending2["bodies"]}
+
+
+# ---- account approval and deletion ------------------------------------------
+
+
+def _ingest_as(app: BentoApp, account: str) -> dict:
+    body = json.dumps({"account": account, "messages": [{"from_address": "a@example.com", "subject": "x"}]})
+    return json.loads(app.handle("POST", "/api/ingest", None, body.encode()).body)
+
+
+def _accounts(app: BentoApp) -> dict:
+    return json.loads(app.handle("GET", "/api/accounts", None, b"").body)
+
+
+def test_new_account_is_pending_and_its_ingest_stores_nothing(app: BentoApp) -> None:
+    reply = _ingest_as(app, "stray@example.com")
+    assert reply["stored"] == 0
+    listing = _accounts(app)
+    assert [a["address"] for a in listing["accounts"]] == ["you@example.com"]
+    assert [a["address"] for a in listing["pending"]] == ["stray@example.com"]
+    assert app._store.count_messages() == 0
+
+
+def test_approve_then_ingest_stores(app: BentoApp) -> None:
+    _ingest_as(app, "new@example.com")
+    pending = _accounts(app)["pending"][0]
+    r = app.handle("PATCH", f"/api/accounts/{pending['id']}", None, json.dumps({"status": "approved"}).encode())
+    assert r.status == 200
+    assert json.loads(r.body)["enabled"] is True
+    assert _ingest_as(app, "new@example.com")["stored"] == 1
+    listing = _accounts(app)
+    assert listing["pending"] == []
+    assert {a["address"] for a in listing["accounts"]} == {"you@example.com", "new@example.com"}
+
+
+def test_dismissed_account_is_not_reprompted(app: BentoApp) -> None:
+    _ingest_as(app, "stray@example.com")
+    pending = _accounts(app)["pending"][0]
+    r = app.handle("PATCH", f"/api/accounts/{pending['id']}", None, json.dumps({"status": "dismissed"}).encode())
+    assert r.status == 200
+    assert _ingest_as(app, "stray@example.com")["stored"] == 0
+    listing = _accounts(app)
+    assert listing["pending"] == []
+    assert [a["address"] for a in listing["accounts"]] == ["you@example.com"]
+
+
+def test_account_status_patch_rejects_pending(app: BentoApp) -> None:
+    account_id = _accounts(app)["accounts"][0]["id"]
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"status": "pending"}).encode())
+    assert r.status == 400
+
+
+def test_delete_account_route(app: BentoApp) -> None:
+    _ingest_as(app, "you@example.com")
+    account = _accounts(app)["accounts"][0]
+    assert account["message_count"] == 1
+    r = app.handle("DELETE", f"/api/accounts/{account['id']}", None, b"")
+    assert r.status == 200
+    reply = json.loads(r.body)
+    assert reply["removed"]["messages"] == 1
+    assert _accounts(app)["accounts"] == []
+    assert app._store.count_messages() == 0
+
+
+def test_delete_account_unknown_is_404(app: BentoApp) -> None:
+    assert app.handle("DELETE", "/api/accounts/999", None, b"").status == 404
+    assert app.handle("DELETE", "/api/accounts/nope", None, b"").status == 404
+
+
+def test_actions_report_stores_relabel_label_ids(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="x", source_message_id="m1", source_thread_id="t1")],
+    )
+    [message_id] = [r["message_id"] for r in store._conn.execute("SELECT message_id FROM messages")]
+    label = store.find_or_create_source_label(
+        SourceLabel("gmail", "Projects", "Projects", "Projects"), "you@example.com"
+    )
+    store.set_message_labels(message_id, [label.id], [])
+    [action] = store.pending_actions("you@example.com")
+    body = json.dumps({"results": [{"id": action["id"], "ok": True, "label_ids": {"Projects": "^x_7"}}]})
+    assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
+    cached = store._conn.execute("SELECT gmail_label_id FROM label_sources WHERE account = 'you@example.com'")
+    assert cached.fetchone()["gmail_label_id"] == "^x_7"
+
+
+def test_snooze_endpoint_queues_gmail_snooze(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="x", source_message_id="m1", source_thread_id="t1")],
+    )
+    [thread_id] = [r["thread_id"] for r in store._conn.execute("SELECT thread_id FROM messages")]
+    body = json.dumps({"thread_ids": [thread_id], "until": "2099-01-04T08:00:00+00:00"}).encode()
+    r = app.handle("POST", "/api/snooze", None, body)
+    assert json.loads(r.body)["applied"] == 1
+    [action] = store.pending_actions("you@example.com")
+    assert (action["action"], action["wake_at"]) == ("snooze", "2099-01-04T08:00:00+00:00")
+
+
+def _sending_draft(app: BentoApp) -> int:
+    store = app._store
+    draft = store.create_draft("you@example.com", "gmail", "compose", to_addr="a@example.com", body="Hi")
+    store.send_draft(draft["id"], store.arm_draft(draft["id"]))
+    store.pending_sends("you@example.com")
+    return int(draft["id"])
+
+
+def _report_send(app: BentoApp, result: dict) -> None:
+    r = app.handle("POST", "/api/sends/report", None, json.dumps({"results": [result]}).encode())
+    assert json.loads(r.body)["recorded"] == 1
+
+
+def test_sends_report_retry_requeues_without_failing(app: BentoApp) -> None:
+    draft_id = _sending_draft(app)
+    _report_send(app, {"id": draft_id, "ok": False, "retry": True, "error": "Gmail tab is in view"})
+    draft = app._store.get_draft(draft_id)
+    assert (draft["state"], draft["result"]) == ("queued", "Gmail tab is in view")
+
+
+def test_drafts_list_shows_what_needs_scott_and_a_waiting_send_can_be_stopped(app: BentoApp) -> None:
+    empty = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
+    draft_id = _sending_draft(app)
+    _report_send(app, {"id": draft_id, "ok": False, "retry": True, "error": "Gmail tab is in view"})
+    listed = json.loads(app.handle("GET", "/api/drafts", None, b"").body)["drafts"]
+    assert [d["id"] for d in listed] == [draft_id]
+    assert empty["id"] not in [d["id"] for d in listed]
+    assert listed[0]["result"] == "Gmail tab is in view"
+    stopped = json.loads(app.handle("POST", f"/api/drafts/{draft_id}/unqueue", None, b"").body)
+    assert (stopped["state"], stopped["result"]) == ("draft", "")
+    assert app.handle("POST", "/api/drafts/999/unqueue", None, b"").status == 404
+
+
+def test_sends_report_failure_returns_to_draft(app: BentoApp) -> None:
+    draft_id = _sending_draft(app)
+    _report_send(app, {"id": draft_id, "ok": False, "error": "body did not land in the compose"})
+    draft = app._store.get_draft(draft_id)
+    assert (draft["state"], draft["result"]) == ("draft", "body did not land in the compose")
+
+
+def test_full_read_gmail_labels_reach_bento_and_learned_ids_are_stored(app: BentoApp) -> None:
+    store = app._store
+    label = store.find_or_create_source_label(SourceLabel("gmail", "Orders", "Orders", "Orders"), "you@example.com")
+    assert json.loads(app.handle("GET", "/api/gmail-labels/to-learn?account=you%40example.com", None, b"").body)[
+        "paths"
+    ] == ["Orders"]
+    body = json.dumps({"account": "you@example.com", "label_ids": {"Orders": "^x_15"}}).encode()
+    assert app.handle("POST", "/api/gmail-labels/ids", None, body).status == 200
+
+    row = {"source": "gmail", "source_message_id": "m1", "source_thread_id": "t1", "subject": "x"}
+
+    def ingest(truth: bool, gmail_ids: list[str]) -> None:
+        payload = {
+            "account": "you@example.com",
+            "source": "gmail",
+            "gmail_label_truth": truth,
+            "messages": [{**row, "gmail_user_label_ids": gmail_ids}],
+        }
+        assert app.handle("POST", "/api/ingest", None, json.dumps(payload).encode()).status == 200
+
+    ingest(False, ["^x_15"])  # a quick read carries no label truth
+    [message_id] = [r["message_id"] for r in store._conn.execute("SELECT message_id FROM messages")]
+    assert store.labels_for_message(message_id) == []
+    ingest(True, ["^x_15"])
+    assert [lbl.id for lbl in store.labels_for_message(message_id)] == [label.id]
+    ingest(True, [])
+    assert store.labels_for_message(message_id) == []
+
+
+# ---- newsletter nuggets ---------------------------------------------------------------------
+
+
+class _FakeMemory:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def __enter__(self) -> _FakeMemory:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def list_tools(self) -> list[dict]:
+        return [
+            {"name": f"memory_{n}", "inputSchema": {"properties": {"query": {}, "content": {}, "id": {}}}}
+            for n in ("search", "store", "delete")
+        ]
+
+    def call_tool(self, name: str, arguments: dict) -> str:
+        self.calls.append((name, arguments))
+        return '{"id": "ref-1"}' if name == "memory_store" else "Scott leads RHEL"
+
+
+def _newsletter_thread(app: BentoApp, monkeypatch: pytest.MonkeyPatch) -> tuple[str, _FakeMemory]:
+    store = app._store
+    store.update_settings({"memory_server": {"side": "work", "url": "https://mem.example/mcp"}})
+    memory = _FakeMemory()
+    app._memory_connect = lambda _server: memory
+    # No test reaches a real model: the plain per-message summary is stubbed too.
+    monkeypatch.setattr(webserver, "summarize_message", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(
+        webserver,
+        "summarize_newsletter",
+        lambda *_args, **_kwargs: {"summary": "News.", "nuggets": [{"text": "A fact.", "why": "w", "tags": []}]},
+    )
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="Weekly", source_message_id="m1", source_thread_id="t1")],
+    )
+    eml = "From: n@letters.example.org\r\nList-Unsubscribe: <mailto:u@x.org>\r\n\r\nbody"
+    # As the body backfill leaves it: real source, its body, and the sender read from it.
+    store._conn.execute(
+        "UPDATE messages SET eml = ?, body_text = 'News body', from_address = 'n@letters.example.org'", (eml,)
+    )
+    store._conn.commit()
+    [thread_id] = [r["thread_id"] for r in store._conn.execute("SELECT thread_id FROM messages")]
+    return thread_id, memory
+
+
+def test_opening_a_newsletter_digests_it_and_save_and_unsave_toggle(
+    app: BentoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread_id, memory = _newsletter_thread(app, monkeypatch)
+    r = app.handle("POST", f"/api/threads/{thread_id}/summarize", None, b"{}")
+    [item] = json.loads(r.body)["newsletters"]
+    digest = item["newsletter"]["digest"]
+    assert digest["summary"] == "News."
+    [nugget] = digest["nuggets"]
+    # Manual by default: kept in Bento, nothing stored until Scott presses Save.
+    assert (nugget["saved_at"], nugget["memory_ref"]) == ("", "")
+    assert not any(name == "memory_store" for name, _ in memory.calls)
+    saved = json.loads(app.handle("POST", f"/api/nuggets/{nugget['id']}/save", None, b"").body)
+    assert saved["memory_ref"] == "ref-1"
+    # Cached: a second open neither regenerates nor re-saves.
+    app.handle("POST", f"/api/threads/{thread_id}/summarize", None, b"{}")
+    assert sum(1 for name, _ in memory.calls if name == "memory_store") == 1
+    assert app.handle("POST", f"/api/nuggets/{nugget['id']}/undo", None, b"").status == 200
+    assert memory.calls[-1] == ("memory_delete", {"id": "ref-1"})
+    # Save again after Unsave stores it again.
+    assert app.handle("POST", f"/api/nuggets/{nugget['id']}/save", None, b"").status == 200
+    assert sum(1 for name, _ in memory.calls if name == "memory_store") == 2
+    assert app.handle("POST", "/api/nuggets/999/undo", None, b"").status == 404
+    assert app.handle("POST", "/api/nuggets/999/save", None, b"").status == 404
+    bad = json.dumps({"newsletter_save": "sometimes"}).encode()
+    assert app.handle("POST", "/api/settings", None, bad).status == 400
+
+
+def test_sender_override_turns_detection_off(app: BentoApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    thread_id, _ = _newsletter_thread(app, monkeypatch)
+    body = json.dumps({"account": "you@example.com", "sender": "n@letters.example.org", "mode": "off"}).encode()
+    assert app.handle("POST", "/api/newsletter-senders", None, body).status == 200
+    detail = json.loads(app.handle("GET", f"/api/threads/{thread_id}", None, b"").body)
+    assert detail["messages"][0]["newsletter"]["detected"] is False
+    bad = json.dumps({"account": "you@example.com", "sender": "x", "mode": "sometimes"}).encode()
+    assert app.handle("POST", "/api/newsletter-senders", None, bad).status == 400
+
+
+def test_account_newsletter_fields(app: BentoApp) -> None:
+    account_id = app._store.get_account("you@example.com").id
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"newsletter_nuggets": True}).encode())
+    row = json.loads(r.body)
+    assert row["newsletter_nuggets"] is True and row["newsletter_enabled_at"]
+    assert row["memory_side"] == "work" and "no memory server" in row["memory_status"]
+    server = {"side": "personal", "url": "https://home.example/mcp"}
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"memory_server": server}).encode())
+    assert "personal accounts" in json.loads(r.body)["memory_status"]
+    bad = json.dumps({"memory_server": {"token": "secret"}}).encode()
+    assert app.handle("PATCH", f"/api/accounts/{account_id}", None, bad).status == 400
+
+
+# ---- conversation header --------------------------------------------------------------------
+
+
+def test_gmail_messages_carry_to_and_cc_from_their_headers(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="Plans", source_message_id="m1", source_thread_id="t1")],
+    )
+    eml = (
+        "From: Ann <ann@example.com>\r\nTo: you@example.com, Steffen Ott <steffen@example.com>\r\n"
+        'Cc: "Lee, Kim" <kim@example.com>\r\nSubject: Plans\r\n\r\nhi'
+    )
+    store._conn.execute("UPDATE messages SET eml = ?", (eml,))
+    [thread_id] = [r["thread_id"] for r in store._conn.execute("SELECT thread_id FROM messages")]
+    detail = json.loads(app.handle("GET", f"/api/threads/{thread_id}", None, b"").body)
+    assert detail["title"] == "Plans"
+    recipients = detail["messages"][0]["recipients"]
+    assert recipients["to"] == [
+        {"name": "", "address": "you@example.com"},
+        {"name": "Steffen Ott", "address": "steffen@example.com"},
+    ]
+    assert recipients["cc"] == [{"name": "Lee, Kim", "address": "kim@example.com"}]
+
+
+def test_slack_thread_title_names_the_conversation_and_lists_participants(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_messages(
+        "T1",
+        [
+            webserver.IngestMessage(
+                subject="Who owns the build?",
+                source="slack",
+                from_name="Quinn",
+                from_address="quinn",
+                source_message_id="1.0",
+                source_thread_id="C1",
+            ),
+            webserver.IngestMessage(
+                subject="I do",
+                source="slack",
+                from_name="Scott",
+                from_address="self",
+                source_message_id="2.0",
+                source_thread_id="C1",
+            ),
+        ],
+    )
+    store._conn.execute("UPDATE messages SET chip = 'DM', thread_id = 'slack:C1'")
+    detail = json.loads(app.handle("GET", "/api/threads/slack%3AC1", None, b"").body)
+    assert detail["title"] == "DM with Quinn — Who owns the build?"
+    assert detail["participants"] == ["Quinn", "me"]
+    store._conn.execute("UPDATE messages SET chip = '#forum-hummingbird'")
+    detail = json.loads(app.handle("GET", "/api/threads/slack%3AC1", None, b"").body)
+    assert detail["title"] == "#forum-hummingbird — Who owns the build?"

@@ -105,9 +105,7 @@ def test_build_drafter_selects_vertex(monkeypatch):
             created["args"] = (project_id, region)
 
     monkeypatch.setattr("bento.agent.AnthropicVertex", _FakeVertex)
-    drafter = build_drafter(
-        ModelConfig(backend="vertex", vertex_project="proj-1", vertex_region="us-east5", model="m")
-    )
+    drafter = build_drafter(ModelConfig(backend="vertex", vertex_project="proj-1", vertex_region="us-east5", model="m"))
     assert isinstance(drafter, ClaudeDrafter)
     assert created["args"] == ("proj-1", "us-east5")
     assert drafter._model == "m"

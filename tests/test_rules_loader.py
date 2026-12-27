@@ -11,13 +11,7 @@ from ._fakes import msg
 
 def test_load_rules_file_classifies(tmp_path):
     f = tmp_path / "rules.yaml"
-    f.write_text(
-        "rules:\n"
-        "  - name: vendor\n"
-        "    when:\n"
-        "      sender_domain: vendor.example.com\n"
-        '    then: "@FYI"\n'
-    )
+    f.write_text('rules:\n  - name: vendor\n    when:\n      sender_domain: vendor.example.com\n    then: "@FYI"\n')
     engine = load_rules_file(f)
     outcome = engine.classify(msg("m1", sender="billing@vendor.example.com"))
     assert outcome.result is Label.FYI

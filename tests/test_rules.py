@@ -90,9 +90,7 @@ def test_no_match_returns_none(engine):
 
 
 def test_domain_suffix_match():
-    eng = RuleEngine.from_raw(
-        [{"name": "vendor", "when": {"sender_domain": "fidelity.com"}, "then": "@FYI"}]
-    )
+    eng = RuleEngine.from_raw([{"name": "vendor", "when": {"sender_domain": "fidelity.com"}, "then": "@FYI"}])
     assert eng.classify(msg("a", sender="x@mail.fidelity.com")).result is Label.FYI
     assert eng.classify(msg("b", sender="x@notfidelity.com")).result is None
 

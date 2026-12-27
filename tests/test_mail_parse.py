@@ -33,7 +33,7 @@ Date: Sat, 19 Dec 2026 08:28:12 -0500
 Message-ID: <CAHG7gd_uJgh@mail.gmail.com>
 In-Reply-To: <CA+=sWc3je7@mail.gmail.com>
 References: <a@mail.gmail.com> <b@mail.gmail.com>
-To: Scott McCarty <scott.mccarty@gmail.com>
+To: Scott McCarty <scott@example.com>
 Web Link: https://mail.google.com/mail/u/0/#all/1a28e7d4510e4752
 
 --- BODY ---
@@ -50,7 +50,7 @@ Subject: Experience Gained Article
 From: "kane@appalachianadv.com" <kane@appalachianadv.com>
 Date: Fri, 18 Dec 2026 17:00:26 +0000
 Message-ID: <p9ud@kit-mail3.com>
-To: <scott.mccarty@gmail.com>
+To: <scott@example.com>
 List-Unsubscribe: <mailto:unsub@convertkit-mail.com>
 Precedence: bulk
 Web Link: https://mail.google.com/mail/u/0/#all/1a28a190a9816f5c
@@ -84,7 +84,7 @@ def test_parse_messages_headers_and_body():
     assert henry.id == "1a28e7d4510e4752"
     assert henry.sender == "henry.trowbridge2@gmail.com"
     assert henry.sender_name == "Henry Trowbridge"
-    assert "scott.mccarty@gmail.com" in henry.to
+    assert "scott@example.com" in henry.to
     assert henry.subject == "Re: Great Meeting You!"
     assert henry.rfc_message_id == "<CAHG7gd_uJgh@mail.gmail.com>"
     assert henry.has_list_unsubscribe is False

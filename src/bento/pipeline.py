@@ -131,20 +131,13 @@ class Pipeline:
         summary.model_calls += 1
         return resolve_candidate(verdict, msg, self._owner, action_confidence_floor=self._floor)
 
-    def _correct(
-        self, index: ThreadIndex, by_id: dict[str, Message], summary: RunSummary
-    ) -> list[LabelOp]:
+    def _correct(self, index: ThreadIndex, by_id: dict[str, Message], summary: RunSummary) -> list[LabelOp]:
         ops: list[LabelOp] = []
         for thread_id in list(index.thread_labels):
             current = index.current_label(thread_id)
             if current not in (Label.ACTION, Label.WAITING):
                 continue
-            msgs = [
-                by_id[mid]
-                for ids in index.thread_msgs[thread_id].values()
-                for mid in ids
-                if mid in by_id
-            ]
+            msgs = [by_id[mid] for ids in index.thread_msgs[thread_id].values() for mid in ids if mid in by_id]
             if not msgs:
                 continue
             proven = self._proven_ceiling(msgs)

@@ -21,16 +21,21 @@ import argparse
 import dataclasses
 import importlib.util
 import logging
+import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .agent import Drafter, build_drafter
 from .config import Config, ConfigError
 from .mail import MailError, McpClient, McpMail
 from .predraft import DraftOptions
 from .predraft import run as predraft_run
 from .rules import RuleEngine, load_rules_file
+from .store import Store
+from .webserver import BentoApp, serve
 
 log = logging.getLogger("bento")
 
@@ -48,9 +53,78 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _add_common_args(parser: Any) -> None:
+    """The --config and --verbose flags every config-reading subcommand shares."""
+    parser.add_argument("--config", help="path to bento.toml (default: $BENTO_CONFIG or ./bento.toml)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="debug logging to stderr")
+
+
+def _add_serve_parser(sub: Any) -> None:
+    p = sub.add_parser("serve", help="run the local inbox server (web UI + ingest + MCP) over one port")
+    p.add_argument("--host", help="bind address (default: $BENTO_HOST, else loopback 127.0.0.1)")
+    p.add_argument("--port", type=_positive_int, help="port (default: $BENTO_PORT or 8765)")
+    p.add_argument("--db", help="SQLite path (default: $BENTO_DB or /data/bento.db)")
+    p.add_argument("--web-dir", help="directory of the web UI assets")
+    p.add_argument("--extension-dir", help="directory of the Chrome extension to serve")
+    _add_common_args(p)
+
+
+def _resolve_asset_dir(explicit: str | None, env_var: str, container_default: str, repo_subpath: str) -> Path:
+    """Where an asset directory lives: an explicit flag, then its env var, then the
+    baked-in container path, then the repo checkout (for running from a source tree)."""
+    for candidate in (explicit, os.environ.get(env_var, "")):
+        if candidate:
+            return Path(candidate).expanduser()
+    container = Path(container_default)
+    if container.is_dir():
+        return container
+    return Path(__file__).resolve().parents[2] / repo_subpath
+
+
+def _run_serve(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+    try:
+        config = Config.load(args.config)
+    except (ConfigError, OSError, ValueError):
+        log.exception("configuration error")
+        return 2
+    server = config.server
+    host = args.host or server.resolve_host()
+    port = args.port or server.resolve_port()
+    db_path = args.db or server.resolve_db_path()
+    web_dir = _resolve_asset_dir(args.web_dir or server.web_dir, "BENTO_WEB_DIR", "/app/web", "web/static")
+    ext_dir = _resolve_asset_dir(
+        args.extension_dir or server.extension_dir,
+        "BENTO_EXTENSION_DIR",
+        "/app/extension/chrome",
+        "extension/chrome",
+    )
+    try:
+        store = Store(db_path, display_tz=config.resolve_timezone())
+    except OSError:
+        log.exception("could not open the store at %s", db_path)
+        return 2
+    log.info("store at %s (FTS5 %s)", db_path, "on" if store.has_fts else "off")
+    app = BentoApp(store, web_dir=web_dir, extension_dir=ext_dir, version=__version__)
+    try:
+        serve(app, host, port)
+    except KeyboardInterrupt:
+        log.info("shutting down")
+        return 0
+    except OSError:
+        log.exception("could not bind %s:%d", host, port)
+        return 2
+    finally:
+        store.close()
+    return 0
+
+
 def _add_draft_parser(sub: Any) -> None:
     p = sub.add_parser("draft", help="pre-draft replies into Gmail drafts (dry-run by default)")
-    p.add_argument("--config", help="path to bento.toml (default: $BENTO_CONFIG or ./bento.toml)")
     p.add_argument(
         "--write",
         action="store_true",
@@ -65,7 +139,7 @@ def _add_draft_parser(sub: Any) -> None:
         default=DEFAULT_INTERVAL_SECONDS,
         help="seconds between passes with --loop (must be positive)",
     )
-    p.add_argument("-v", "--verbose", action="store_true", help="debug logging to stderr")
+    _add_common_args(p)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -86,9 +160,7 @@ def _prepare(args: argparse.Namespace) -> _Runtime:
         config = dataclasses.replace(config, max_threads=args.limit)
     config.require_owner()
     if config.mail.backend != "mcp":
-        raise ConfigError(
-            f"Phase 1 supports only the 'mcp' mail backend, not {config.mail.backend!r}"
-        )
+        raise ConfigError(f"Phase 1 supports only the 'mcp' mail backend, not {config.mail.backend!r}")
     rules = load_rules_file(config.rules_file) if config.rules_file else None
     return _Runtime(
         config=config,
@@ -166,20 +238,18 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("run", help="run one triage pass over the inbox")
     measure = sub.add_parser("measure", help="score the classifier on already-triaged mail")
-    measure.add_argument(
-        "--sample", type=int, default=DEFAULT_SAMPLE_SIZE, help="messages to score"
-    )
+    measure.add_argument("--sample", type=int, default=DEFAULT_SAMPLE_SIZE, help="messages to score")
     _add_draft_parser(sub)
+    _add_serve_parser(sub)
 
     args = parser.parse_args(argv)
 
     if args.command == "draft":
         return _run_draft(args)
+    if args.command == "serve":
+        return _run_serve(args)
     if not _gateway_available():
-        log.error(
-            "the gateway-backed reader/writer is not configured in this build; "
-            "see README 'Running it'."
-        )
+        log.error("the gateway-backed reader/writer is not configured in this build; see README 'Running it'.")
         return 2
     return _run_gateway_command(args.command)
 
