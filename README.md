@@ -110,6 +110,63 @@ can key on them:
 
 In `--loop` mode the process keeps running across passes and only a signal stops it.
 
+## The unified inbox (`bento serve`)
+
+`bento serve` is the unified inbox (`specs/001-unified-inbox`): one container that holds
+the inbox web UI, the message store, the extension it hands out, and the MCP server an
+agent reads — all on one port over the standard library, so the distroless image carries
+no web framework.
+
+```bash
+# one command; the published port is scoped to host loopback, the store kept on a volume,
+# with a restart policy and a memory ceiling so it behaves as a managed service
+podman run -d --name bento --restart=unless-stopped --memory=512m \
+  -p 127.0.0.1:8765:8765 -v bento-data:/data \
+  quay.io/crunchtools/bento
+# then open http://127.0.0.1:8765/
+```
+
+- **A PatternFly inbox** at `/`, a phone-first From/Subject list over a local
+  **SQLite (+FTS5)** store, each row marked by its source (Gmail or Slack). Each message's
+  raw source is kept as its canonical **`.eml`** — the base unit the spec names — so a
+  re-read makes no model call.
+- **A browser extension collects Gmail and Slack in the browser**, automatically. Download
+  it from `/extension/`, load it unpacked, and open Gmail and/or Slack. It reads the tabs
+  you already have open using your browser's own session and posts only the message fields
+  to `127.0.0.1:8765`; **no session cookie or token is ever pulled into a file**
+  (constitution A3/P1, spec §6.1). The server composes the stored `.eml` from them.
+- **Sync is automatic and three-layered.** The extension sends new mail the moment it
+  appears on the page, re-checks every few minutes as a fallback, and — so a phone with no
+  extension can still pull — the web client's **Refresh** asks the container for a sync,
+  which wakes the extension over an open channel and waits briefly for the result. The UI
+  says "Updated just now" or "No browser connected — last synced HH:MM", so you always know
+  whether the latest actually arrived.
+- **An MCP server** at `POST /mcp` (Streamable-HTTP JSON-RPC). Its read-only
+  `list_threads` and `get_thread` tools let an agent read Bento instead of paging Gmail or
+  Slack; `get_thread` returns captured text by default and the raw `.eml` on `raw=true`.
+- **Configuration stays on the host** (O1): the store lives in the `/data` volume, and
+  `--host`/`--port`/`--db` (or `[server]` in `bento.toml`, or `$BENTO_*`) tune it. A
+  direct `bento serve` binds **loopback**; the image sets `BENTO_HOST=0.0.0.0` so the
+  container is reachable through its published port, which the example above scopes to
+  `127.0.0.1`. There is no authentication — keep the port local.
+
+**Persistence and backup.** The store is the single SQLite file under `/data`. The run
+line above mounts a named volume (`-v bento-data:/data`) so your inbox survives restarts;
+omit it (or use `--rm` with an anonymous volume) only for a throwaway run. Back up the
+store from the host — the image is distroless, so there is no in-container shell:
+
+```bash
+podman cp bento:/data/bento.db bento-backup.db   # or: podman volume export bento-data
+```
+
+Restore with `podman cp bento-backup.db bento:/data/bento.db` (or `podman volume import`)
+before the server opens the store. Everything in the store was collected from Gmail and
+Slack and can also simply be re-scraped.
+
+This slice collects Gmail and Slack, summarises threads, and drafts replies you
+review before anything is sent; Firefox support and RPM packaging are later phases
+of the spec.
+
 ## Running the triage pass (`bento run`)
 
 Bento runs as a container image (`quay.io/crunchtools/bento`) on a **fleet

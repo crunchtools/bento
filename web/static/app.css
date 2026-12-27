@@ -1,0 +1,1609 @@
+/*
+ * Bento — layout/overrides on top of PatternFly 6.4.0.
+ *
+ * We lean on PatternFly components for the pieces (masthead, page sidebar + nav,
+ * compact data-list, label, empty-state, switch, form) and PatternFly design
+ * tokens for spacing/type/colour. What lives here is only the Gmail-style
+ * STRUCTURE and responsive behaviour PatternFly does not give for free:
+ *  - a two-pane (folder pane + list) page that collapses the folder pane into a
+ *    slide-in drawer below a hamburger on narrow screens (breakpoint: 48rem).
+ *  - a full-screen thread detail / settings takeover on phone, a right-hand /
+ *    centred sheet on desktop.
+ * PatternFly's own page grid only docks its sidebar at a very wide breakpoint,
+ * so we drive the 48rem layout ourselves rather than fighting it.
+ */
+
+html, body { height: 100%; }
+body { margin: 0; }
+
+/* Unicode glyph wrapper (no icon font fetched over the network). */
+.bento-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+/* ---- Page grid (phone-first; two panes at >= 48rem) --------------------- */
+.bento-page {
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: max-content 1fr;
+  grid-template-areas: "header" "main";
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+/* Masthead already carries grid-area:header from PatternFly. */
+.bento-masthead__content {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.bento-search {
+  flex: 1 1 14rem;
+  min-width: 0;
+  max-width: 34rem;
+}
+/* Gmail-mobile search pill: hamburger inside left, input, faded Bento logo inside right. */
+.bento-searchbar {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  background: var(--pf-t--global--background--color--primary--default, #ffffff);
+  border: 1px solid var(--pf-t--global--border--color--default, rgba(0, 0, 0, 0.12));
+  border-radius: 1.5rem;
+  padding: 0.125rem 0.6rem 0.125rem 0.3rem;
+}
+.bento-searchbar__menu {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 0.35rem 0.45rem;
+  font-size: 1.15rem;
+  line-height: 1;
+  color: var(--pf-t--global--text--color--regular, #151515);
+  border-radius: 999px;
+}
+.bento-searchbar__menu:hover {
+  background: var(--pf-t--global--background--color--primary--default, rgba(0, 0, 0, 0.06));
+}
+.bento-searchbar__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0.5rem 0.3rem;
+  font-size: 0.95rem;
+  color: inherit;
+  outline: none;
+}
+.bento-searchbar__brand {
+  flex: 0 0 auto;
+  width: 1.4rem;
+  height: 1.4rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: currentColor;
+  opacity: 0.6;
+}
+.bento-searchbar__brand svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.bento-masthead-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+  flex: 0 0 auto;
+}
+
+/* Freshness line next to Refresh. Small, muted; its own line when space is tight. */
+.bento-sync-status {
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  text-align: end;
+}
+
+/* Keep Refresh a comfortable thumb target. */
+#refresh-btn {
+  min-height: 2.75rem; /* ~44px tap target */
+  display: inline-flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+}
+
+/* Small CSS spinner shown inside Refresh while a sync is in flight.
+ * Self-contained so it needs no PatternFly icon font. */
+.bento-spinner {
+  width: 1em;
+  height: 1em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  display: inline-block;
+  animation: bento-spin 0.7s linear infinite;
+}
+.bento-spinner[hidden] { display: none; }
+@keyframes bento-spin { to { transform: rotate(360deg); } }
+/* The list-toolbar ⟳ spins while a sync is in flight (Gmail's pattern). */
+.bento-listbar__refresh.is-spinning .bento-icon {
+  display: inline-block;
+  animation: bento-spin 0.7s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .bento-spinner { animation-duration: 2s; }
+  .bento-listbar__refresh.is-spinning .bento-icon { animation-duration: 2s; }
+}
+
+/* ---- Main / list pane ---------------------------------------------------- */
+.bento-main {
+  grid-area: main;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.bento-list-section {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  /* tighten PatternFly's section padding so the list reads dense, Gmail-like */
+  --pf-v6-c-page__main-section--PaddingBlockStart: 0;
+  --pf-v6-c-page__main-section--PaddingInlineStart: 0;
+  --pf-v6-c-page__main-section--PaddingInlineEnd: 0;
+  --pf-v6-c-page__main-section--PaddingBlockEnd: 0;
+}
+
+/* ---- Folder pane (PatternFly sidebar) ----------------------------------- */
+/* Phone-first: the sidebar is an off-canvas drawer, hidden to the inline-start
+ * and slid in when the hamburger opens it. (PatternFly hides its sidebar by
+ * opacity on narrow screens; we drive position/transform ourselves instead.) */
+.bento-sidebar {
+  position: fixed;
+  inset-block: 0;
+  inset-inline-start: 0;
+  z-index: var(--pf-t--global--z-index--2xl, 600);
+  width: 16rem;
+  max-width: 85vw;
+  opacity: 1;
+  transform: translateX(-100%);
+  transition: transform var(--pf-t--global--motion--duration--fade--default, 0.2s)
+              var(--pf-t--global--motion--timing-function--decelerate, ease);
+  overflow-y: auto;
+  background-color: var(--pf-t--global--background--color--secondary--default, #f2f2f2);
+  border-inline-end: var(--pf-t--global--border--width--regular, 1px) solid
+                     var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-sidebar.is-open {
+  transform: translateX(0);
+  box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.16));
+}
+[dir="rtl"] .bento-sidebar { transform: translateX(100%); }
+[dir="rtl"] .bento-sidebar.is-open { transform: translateX(0); }
+@media (prefers-reduced-motion: reduce) {
+  .bento-sidebar { transition: none; }
+}
+
+.bento-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: var(--pf-t--global--z-index--xl, 550);
+  background-color: var(--pf-t--global--background--color--backdrop--default, rgba(3, 3, 3, 0.62));
+}
+.bento-scrim[hidden] { display: none; }
+
+/* Folder nav rows: label on the left, count badge pushed to the right. */
+.bento-nav .pf-v6-c-nav__link {
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+}
+.bento-folder__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.bento-folder__count { flex: 0 0 auto; }
+/* PatternFly's nav lists are grids, and a grid item is never narrower than its content by default,
+ * so a long label or account name widened the whole tree past the pane and the scrollbar gutter
+ * cut off the count badges. Let every level shrink to the pane instead. */
+.bento-nav .pf-v6-c-nav__list,
+.bento-nav .pf-v6-c-nav__item,
+.bento-nav .pf-v6-c-nav__link,
+.bento-account__header,
+.bento-label-row { min-inline-size: 0; }
+
+/* ---- Thread list (compact data-list) ------------------------------------ */
+.bento-thread { cursor: pointer; }
+.bento-thread .pf-v6-c-data-list__item-content {
+  padding-block: var(--pf-t--global--spacer--sm, 0.5rem);
+}
+.bento-thread:hover {
+  background-color: var(--pf-t--global--background--color--secondary--hover, #f5f5f5);
+}
+.bento-thread:focus-visible {
+  outline: var(--pf-t--global--border--width--strong, 2px) solid
+           var(--pf-t--global--color--brand--default, #0066cc);
+  outline-offset: -2px;
+}
+
+.bento-row {
+  display: flex;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+  width: 100%;
+  align-items: baseline;
+}
+.bento-row__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+/* line 1: sender (truncated, bold-ish) */
+.bento-from {
+  font-weight: var(--pf-t--global--font--weight--body--bold, 700);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bento-from--address {
+  font-weight: var(--pf-t--global--font--weight--body--default, 400);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+/* line 2: subject then snippet, truncated to a single dense line */
+.bento-line2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+}
+.bento-subject { color: var(--pf-t--global--text--color--regular, #151515); }
+.bento-snippet { color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+
+/* meta column: source label, date, count badge — right-aligned, no wrap */
+.bento-row__meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+  white-space: nowrap;
+}
+.bento-date {
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: var(--pf-t--global--font--size--xs, 0.75rem);
+}
+.bento-meta-tags {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+}
+
+/* ---- Status / alert slots ----------------------------------------------- */
+.bento-status {
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  padding: var(--pf-t--global--spacer--md, 1rem);
+}
+.bento-alert-slot { padding: var(--pf-t--global--spacer--md, 1rem); }
+.bento-alert-slot[hidden] { display: none; }
+
+/* ---- Detail / settings overlay + panel ---------------------------------- */
+.bento-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--pf-t--global--z-index--3xl, 700);
+  display: flex;
+}
+.bento-overlay[hidden] { display: none; }
+
+.bento-panel {
+  background-color: var(--pf-t--global--background--color--primary--default, #fff);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.bento-panel__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+  padding: var(--pf-t--global--spacer--sm, 0.5rem) var(--pf-t--global--spacer--md, 1rem);
+  border-block-end: var(--pf-t--global--border--width--regular, 1px) solid
+                    var(--pf-t--global--border--color--default, #d2d2d2);
+  flex: 0 0 auto;
+}
+/* Gmail-style back: a bare arrow, no label or pill, a 48px round tap target with a
+ * round hover ripple, vertically centred in the toolbar row. */
+.bento-back-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  inline-size: 3rem;
+  block-size: 3rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color var(--pf-t--global--motion--duration--fade--default, 0.15s) ease;
+}
+.bento-back-btn:hover { background-color: var(--pf-t--global--color--nonstatus--gray--clicked, rgba(0, 0, 0, 0.08)); }
+.bento-back-btn:active { background-color: var(--pf-t--global--color--nonstatus--gray--clicked, rgba(0, 0, 0, 0.14)); }
+.bento-back-btn:focus-visible {
+  outline: var(--pf-t--global--border--width--strong, 2px) solid
+           var(--pf-t--global--color--brand--default, #0066cc);
+  outline-offset: -2px;
+}
+.bento-back-btn .bento-icon { font-size: 1.5rem; line-height: 1; }
+.bento-panel__titles { min-width: 0; flex: 1 1 auto; }
+.bento-panel__titles .pf-v6-c-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bento-panel__subtitle {
+  margin-block-start: var(--pf-t--global--spacer--xs, 0.25rem);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  word-break: break-word;
+}
+.bento-panel__toolbar {
+  padding: var(--pf-t--global--spacer--md, 1rem);
+  padding-block-end: 0;
+  flex: 0 0 auto;
+}
+.bento-panel__content {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: var(--pf-t--global--spacer--md, 1rem);
+}
+
+/* ---- Message bodies ------------------------------------------------------ */
+.bento-message {
+  border-block-end: var(--pf-t--global--border--width--regular, 1px) solid
+                    var(--pf-t--global--border--color--default, #d2d2d2);
+  padding-block: var(--pf-t--global--spacer--md, 1rem);
+}
+.bento-message:first-child { padding-block-start: 0; }
+.bento-message:last-child { border-block-end: none; }
+.bento-message__header {
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  margin-block-end: var(--pf-t--global--spacer--sm, 0.5rem);
+  word-break: break-word;
+}
+.bento-message__from { font-weight: var(--pf-t--global--font--weight--body--bold, 700); }
+/* Body rendered as text only (never innerHTML). A normal (proportional) element:
+ * pre-wrap preserves the message's own paragraph/list line breaks, overflow-wrap
+ * breaks only unbreakable runs (long URLs) so the pane never overflows. */
+.bento-message__body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--pf-t--global--font--family--body, inherit);
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  margin: 0;
+}
+.bento-note {
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-style: italic;
+}
+/* The Summary tab's one-line attachment note under a summarised message ("2 images, 1 PDF"). */
+.bento-message__attnote {
+  margin-top: 0.5rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: var(--pf-t--global--font--size--xs, 0.75rem);
+  font-style: italic;
+}
+
+/* ---- Settings form ------------------------------------------------------- */
+.bento-settings-form { max-width: 36rem; }
+.bento-settings__status {
+  margin-block-start: var(--pf-t--global--spacer--md, 1rem);
+}
+.bento-fieldset {
+  border: 0;
+  margin: 0 0 var(--pf-t--global--spacer--lg, 1.5rem);
+  padding: 0;
+}
+.bento-fieldset legend {
+  font-weight: var(--pf-t--global--font--weight--body--bold, 700);
+  margin-block-end: var(--pf-t--global--spacer--sm, 0.5rem);
+}
+.bento-field { margin-block-end: var(--pf-t--global--spacer--md, 1rem); }
+.bento-field label { display: block; margin-block-end: var(--pf-t--global--spacer--xs, 0.25rem); }
+
+/* ---- Wide screens (>= 48rem): dock the folder pane, sheet the overlays --- */
+@media (min-width: 48rem) {
+  .bento-page {
+    grid-template-columns: 17rem 1fr;
+    grid-template-areas:
+      "header header"
+      "sidebar main";
+  }
+  /* Folder pane becomes a static docked column. */
+  .bento-sidebar {
+    position: static;
+    grid-area: sidebar;
+    width: auto;
+    max-width: none;
+    transform: none;
+    box-shadow: none;
+    z-index: auto;
+  }
+  /* No hamburger, no drawer scrim on wide screens. */
+  .pf-v6-c-masthead__toggle,
+  .bento-menu-btn { display: none; }
+  .bento-scrim { display: none !important; }
+
+  /* Thread detail REPLACES the list pane, Gmail-style: it sits in the main grid cell,
+     right of the docked folder nav and below the search bar — both stay visible and
+     un-dimmed. No backdrop, no drawer, no overlay over the search. */
+  .bento-page.is-detail-open > .bento-main { display: none; }
+  #detail-view {
+    position: static;
+    grid-area: main;
+    z-index: auto;
+    min-width: 0;
+    background-color: var(--pf-t--global--background--color--primary--default, #fff);
+  }
+  #detail-view .bento-panel {
+    max-width: none;
+    box-shadow: none;
+  }
+  /* Settings: centred modal over a backdrop. An account's page opens in the same box, over
+     Settings, without a second backdrop. */
+  #settings-view,
+  #account-detail-view {
+    background-color: var(--pf-t--global--background--color--backdrop--default, rgba(3, 3, 3, 0.62));
+    align-items: center;
+    justify-content: center;
+  }
+  #account-detail-view { background-color: transparent; }
+  #settings-view .bento-panel,
+  #account-detail-view .bento-panel {
+    width: min(40rem, 92vw);
+    height: auto;
+    max-height: 90vh;
+    border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+    box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.16));
+  }
+}
+
+/* ---- Label tree (nested nav) -------------------------------------------- */
+/* Each label row is a chevron toggle (when it has children) plus the select
+ * link. Indentation is driven by an inline padding set from the integer depth
+ * in JS (never from any email/label-derived value). */
+.bento-label-row {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+}
+.bento-label-row .pf-v6-c-nav__link { flex: 1 1 auto; min-width: 0; }
+.bento-label-toggle,
+.bento-label-spacer {
+  flex: 0 0 auto;
+  width: 1.5rem;
+  height: 1.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.bento-label-spacer { cursor: default; }
+.bento-label-toggle__icon {
+  display: inline-block;
+  transition: transform var(--pf-t--global--motion--duration--fade--default, 0.2s) ease;
+  font-size: 0.75rem;
+  line-height: 1;
+}
+.bento-label-toggle[aria-expanded="true"] .bento-label-toggle__icon { transform: rotate(90deg); }
+.bento-label-toggle:focus-visible {
+  outline: var(--pf-t--global--border--width--strong, 2px) solid
+           var(--pf-t--global--color--brand--default, #0066cc);
+  outline-offset: -2px;
+  border-radius: var(--pf-t--global--border--radius--small, 0.25rem);
+}
+@media (prefers-reduced-motion: reduce) {
+  .bento-label-toggle__icon { transition: none; }
+}
+.bento-subnav[hidden] { display: none; }
+/* The small section heading that separates Inbox from the label tree. */
+.bento-nav__heading {
+  padding: var(--pf-t--global--spacer--sm, 0.5rem) var(--pf-t--global--spacer--md, 1rem)
+           var(--pf-t--global--spacer--xs, 0.25rem);
+  font-size: var(--pf-t--global--font--size--xs, 0.75rem);
+  font-weight: var(--pf-t--global--font--weight--body--bold, 700);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+
+/* ---- Label chips --------------------------------------------------------- */
+.bento-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+  align-items: center;
+}
+.bento-chips:empty { display: none; }
+/* Row chips sit on their own dense line under the subject/snippet. */
+.bento-row__main .bento-chips { margin-block-start: 0.125rem; }
+
+/* Small tag-style button to open the label picker from a row or the detail. */
+.bento-label-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+}
+
+/* ---- Thread-detail labels bar ------------------------------------------- */
+.bento-panel__labels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+  padding: var(--pf-t--global--spacer--md, 1rem);
+  padding-block-end: 0;
+  flex: 0 0 auto;
+}
+.bento-panel__labels:empty { display: none; }
+
+/* Gmail-style detail header: the action row holds the message toolbar full-width (back arrow +
+ * actions + "N of M"); the subject block sits below it, above the scrolling messages. */
+.bento-panel__bar > .bento-mtoolbar {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-block-end: 0;
+  margin-block-end: 0;
+  border-block-end: 0;
+}
+.bento-panel__subject {
+  flex: 0 0 auto;
+  padding: var(--pf-t--global--spacer--md, 1rem);
+  padding-block-start: var(--pf-t--global--spacer--sm, 0.5rem);
+  border-block-end: var(--pf-t--global--border--width--regular, 1px) solid
+                    var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-panel__subject .bento-panel__toolbar { padding-inline: 0; }
+.bento-panel__subject .bento-panel__labels { padding-inline: 0; padding-block-start: var(--pf-t--global--spacer--sm, 0.5rem); }
+
+/* ---- Label picker ------------------------------------------------------- */
+/* Label picker — Gmail "Label as:" dropdown: a plain-name checklist, no coloured chips. Each row is
+   a checkbox + name (or, in Move-to mode, a single-click button). */
+.bento-picker__list { overflow-y: auto; flex: 1 1 auto; }
+.bento-picker__row {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+  inline-size: 100%;
+  margin: 0;
+  padding: var(--pf-t--global--spacer--sm, 0.5rem);
+  border: 0;
+  border-radius: var(--pf-t--global--border--radius--small, 0.25rem);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.bento-picker__row:hover { background: var(--pf-t--global--background--color--secondary--default, #f5f5f5); }
+.bento-picker__row:focus-visible,
+.bento-picker__check:focus-visible {
+  outline: var(--pf-t--global--border--width--strong, 2px) solid
+           var(--pf-t--global--color--brand--default, #0066cc);
+  outline-offset: -2px;
+}
+.bento-picker__check { inline-size: 1rem; block-size: 1rem; margin: 0; flex: 0 0 auto; cursor: pointer; }
+.bento-picker__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.bento-picker__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--pf-t--global--spacer--sm, 0.5rem) var(--pf-t--global--spacer--md, 1rem) 0;
+}
+.bento-picker__title {
+  margin: 0;
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  font-weight: var(--pf-t--global--font--weight--body--bold, 700);
+}
+.bento-picker__close { display: none; } /* desktop closes on click-outside / Esc */
+.bento-picker__search { padding: var(--pf-t--global--spacer--sm, 0.5rem) var(--pf-t--global--spacer--md, 1rem); }
+.bento-picker__search .pf-v6-c-form-control { inline-size: 100%; }
+
+.bento-picker__create {
+  display: flex;
+  gap: var(--pf-t--global--spacer--sm, 0.5rem);
+  align-items: center;
+  padding: var(--pf-t--global--spacer--sm, 0.5rem) var(--pf-t--global--spacer--md, 1rem);
+  border-block-start: var(--pf-t--global--border--width--regular, 1px) solid
+                      var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-picker__create[hidden] { display: none; }
+.bento-picker__create .pf-v6-c-form-control { flex: 1 1 auto; }
+
+.bento-picker__footer {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--lg, 1.5rem);
+  padding: var(--pf-t--global--spacer--sm, 0.5rem) var(--pf-t--global--spacer--md, 1rem);
+  border-block-start: var(--pf-t--global--border--width--regular, 1px) solid
+                      var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-picker__apply .pf-v6-c-button__text { font-weight: var(--pf-t--global--font--weight--body--bold, 700); }
+
+/* Desktop: an anchored dropdown (JS sets top/left), not a centred modal; no backdrop dim. */
+@media (min-width: 48rem) {
+  #label-picker-view.bento-overlay--popover { background: transparent; }
+  #label-picker-view .bento-panel {
+    position: fixed;
+    inline-size: 20rem;
+    block-size: auto;
+    max-block-size: 28rem;
+    border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+    border: var(--pf-t--global--border--width--regular, 1px) solid
+            var(--pf-t--global--border--color--default, #d2d2d2);
+    box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.16));
+    padding-block-end: var(--pf-t--global--spacer--xs, 0.25rem);
+  }
+  #label-picker-view .bento-picker__list { padding-inline: var(--pf-t--global--spacer--sm, 0.5rem); }
+}
+/* Phone: a full-screen sheet with a visible close button in the head (no click-outside there). */
+@media (max-width: 47.99rem) {
+  #label-picker-view .bento-picker__close { display: inline-flex; }
+}
+
+/* On narrow screens drop the freshness line onto its own row so Refresh and the
+ * search field stay reachable. */
+@media (max-width: 47.99rem) {
+  .bento-sync-status { flex-basis: 100%; }
+}
+
+/* --- Brand header: space the name and subtitle (were running together). --- */
+.bento-brand {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+.bento-brand__subtitle {
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: 0.85rem;
+}
+
+/* --- Per-account round colour dot on each thread row (replaces source chip). --- */
+.bento-account-dot {
+  display: inline-block;
+  inline-size: 0.6rem;
+  block-size: 0.6rem;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+/* --- Label editing is a hover affordance now, icon-only, revealed on the row. --- */
+.bento-label-edit--hover {
+  opacity: 0;
+  transition: opacity 0.1s ease-in-out;
+}
+.bento-label-edit--hover .pf-v6-c-button__text { display: none; }
+.bento-thread:hover .bento-label-edit--hover,
+.bento-thread:focus-within .bento-label-edit--hover,
+.bento-label-edit--hover:focus-visible {
+  opacity: 1;
+}
+
+/* --- Nav: All inboxes + collapsible per-account sections. --- */
+.bento-allinboxes { font-weight: 600; }
+.bento-account__header {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  inline-size: 100%;
+  padding: 0.35rem 0.5rem;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  color: inherit;
+}
+.bento-account__header:hover { background: var(--pf-t--global--background--color--secondary--hover, #f0f0f0); }
+.bento-account__caret { inline-size: 0.8rem; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+.bento-account__dot {
+  inline-size: 0.6rem;
+  block-size: 0.6rem;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.bento-account__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; min-inline-size: 0; }
+.bento-account__count {
+  flex: 0 0 auto;
+  margin-inline-start: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-variant-numeric: tabular-nums;
+}
+.bento-account__body { margin-inline-start: 0.6rem; }
+.bento-nav__hint {
+  padding: 0.25rem 0.75rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: 0.8rem;
+  font-style: italic;
+}
+
+/* Type-ahead filters for the sidebar label trees and the label picker. */
+.bento-nav__filter {
+  padding: 0.5rem 0.75rem;
+}
+.bento-nav__filter .pf-v6-c-form-control {
+  width: 100%;
+}
+
+/* Greyed, inert folders (Starred/Sent/Drafts/Spam/Trash until backed). */
+.bento-folder--empty { opacity: 0.5; cursor: default; }
+
+/* --- Settings → Accounts rows (clickable row + enable switch). --- */
+.bento-accounts { display: flex; flex-direction: column; gap: 0.5rem; }
+.bento-account-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+/* The row's main body is a button that opens the per-account detail. */
+.bento-account-row__open {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  padding: 0.5rem 0.6rem;
+  background: none;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--small, 6px);
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+  color: inherit;
+}
+.bento-account-row__open:hover {
+  background: var(--pf-t--global--background--color--secondary--hover, #f0f0f0);
+}
+.bento-account-row__body { flex: 1 1 auto; min-inline-size: 0; }
+.bento-account-row__title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bento-account-row__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: baseline;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: 0.8rem;
+}
+.bento-account-row__dot-sep { color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+.bento-account-row__chevron {
+  flex: 0 0 auto;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: 1.1rem;
+}
+.bento-account-row__color {
+  inline-size: 1.75rem;
+  block-size: 1.75rem;
+  padding: 0;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+/* Detected accounts awaiting approval, above the account list: name and kind, then the two buttons. */
+.bento-accounts__pending {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-block-end: 0.5rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-accounts__pending-heading { font-weight: 600; margin: 0; }
+.bento-account-row--pending { flex-wrap: wrap; }
+.bento-account-row--pending .bento-account-row__body { padding-inline: 0.6rem; }
+/* Delete account's inline confirmation: the question, then Delete / Cancel. */
+.bento-account-delete__confirm { display: flex; flex-direction: column; gap: 0.5rem; margin-block-start: 0.5rem; }
+.bento-account-delete__buttons { display: flex; gap: 0.5rem; }
+.bento-account-delete__confirm[hidden],
+.bento-account-delete__trigger[hidden] { display: none; }
+
+/* Newsletter nuggets in the Summary tab: each a fact, why it matters, and its memory state. */
+.bento-nuggets { margin: 0.5rem 0 0; padding-inline-start: 1.1rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.bento-nugget__why { color: var(--pf-t--global--text--color--subtle, #6a6e73); font-size: 0.85rem; }
+.bento-nugget__state { font-size: 0.8rem; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+.bento-nugget--saved .bento-nugget__text { font-weight: 600; }
+.bento-nugget__link { color: inherit; text-decoration: underline; text-decoration-color: var(--pf-t--global--border--color--default, #c7c7c7); }
+.bento-nugget__link:hover { text-decoration-color: currentColor; }
+.bento-newsletter-sender { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.5rem; font-size: 0.8rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+
+/* --- Settings → Connectors (read-only dashboard). --- */
+.bento-connectors { display: flex; flex-direction: column; gap: 0.3rem; }
+.bento-connectors__heading {
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin-block: 0.5rem 0.1rem;
+}
+.bento-connectors__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+}
+.bento-connectors__name { font-weight: 600; }
+.bento-connectors__key {
+  flex: 0 0 6rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-connectors__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-block-start: 0.6rem;
+}
+
+/* Inert placeholder fieldset: fields with no backend yet, shown dimmed. */
+.bento-fieldset--inert { opacity: 0.6; }
+
+/* Item 6: the recent dry-run "would strip" list under the @-label-cleanup toggle. */
+.bento-label-mirror-log { margin-block-start: 0.5rem; }
+.bento-label-mirror-log__list {
+  margin: 0.25rem 0 0;
+  padding-inline-start: 1.1rem;
+  font-size: 0.8rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-label-mirror-log__list li { margin-block: 0.1rem; }
+
+/* Server-search results header (Enter in the search box), with a clear (×) button. */
+.bento-search-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.75rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  background: var(--pf-t--global--background--color--secondary--default, #f5f5f5);
+}
+.bento-search-header__text { font-weight: 600; font-size: 0.9rem; }
+.bento-search-header__clear {
+  margin-inline-start: auto;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  font-size: 1.25rem;
+  line-height: 1;
+  padding: 0 0.4rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-search-header__clear:hover { color: var(--pf-t--global--text--color--regular, #151515); }
+
+/* Keyboard cursor: the j/k-highlighted row. */
+.bento-thread.is-cursor {
+  box-shadow: inset 3px 0 0 0 var(--pf-t--global--color--brand--default, #0066cc);
+  background: var(--pf-t--global--background--color--secondary--default, #f5f5f5);
+}
+
+/* Phone swipe: the row follows the finger; a coloured edge hints the action. */
+.bento-thread.is-swiping { transition: none; position: relative; z-index: 1; }
+.bento-thread.swipe-right { background: rgba(62, 134, 53, 0.14); } /* leading edge = act */
+.bento-thread.swipe-left { background: rgba(62, 134, 53, 0.14); }
+
+/* Keyboard-shortcuts help overlay (?). */
+.bento-shortcut-help {
+  position: fixed;
+  inset: 0;
+  z-index: var(--pf-t--global--z-index--xl, 500);
+  background: var(--pf-t--global--background--color--backdrop--default, rgba(3, 3, 3, 0.62));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+.bento-shortcut-help__panel {
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  color: var(--pf-t--global--text--color--regular, #151515);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  padding: 1.25rem 1.5rem;
+  max-width: 28rem;
+  width: 100%;
+  max-height: 85vh;
+  overflow-y: auto;
+  box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.26));
+}
+.bento-shortcut-help__title { margin: 0 0 0.75rem; font-size: 1.25rem; }
+.bento-shortcut-help__list { margin: 0 0 1rem; }
+.bento-shortcut-help__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.25rem 0;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #ededed);
+}
+.bento-shortcut-help__row dt {
+  font-family: var(--pf-t--global--font--family--mono, monospace);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.bento-shortcut-help__row dd { margin: 0; text-align: end; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+
+/* ===== Gmail-style thread list ===================================================== */
+.bento-list { border-top: 1px solid var(--pf-t--global--border--color--default, #ededed); }
+
+/* Desktop: one dense line per thread — lead (checkbox/star/dot), From (fixed), body
+ * (chips + subject – snippet), end (date -> hover actions). */
+.bento-thread {
+  display: grid;
+  grid-template-columns: auto 12.5rem minmax(0, 1fr) auto;
+  grid-template-areas: "lead from body end";
+  align-items: center;
+  column-gap: 0.5rem;
+  min-block-size: 2.5rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-block-end: 1px solid var(--pf-t--global--border--color--200, #f0f0f0);
+  background: var(--pf-t--global--background--color--secondary--default, #f5f6f8);  /* read rows */
+  cursor: pointer;
+}
+/* Unread rows sit on the primary surface; both tokens flip under pf-v6-theme-dark, so the row
+   darkens with the theme and the inherited (now light) text stays legible. */
+.bento-thread.is-unread { background: var(--pf-t--global--background--color--primary--default, #ffffff); }
+.bento-thread:hover {
+  box-shadow: inset 1px 0 0 #dadce0, inset -1px 0 0 #dadce0, 0 1px 2px rgba(60, 64, 67, 0.3);
+  z-index: 1;
+}
+
+.bento-thread__lead { grid-area: lead; display: inline-flex; align-items: center; gap: 0.3rem; }
+.bento-thread__star { padding: 0.1rem; color: var(--pf-t--global--text--color--subtle, #b8bbbe); }
+.bento-thread__dot { inline-size: 0.6rem; block-size: 0.6rem; border-radius: 50%; flex: 0 0 auto; }
+.bento-avatar { display: none; }  /* desktop: no avatar */
+
+.bento-thread__from {
+  grid-area: from;
+  display: flex; align-items: baseline; gap: 0.35rem;
+  overflow: hidden;
+}
+.bento-thread__names { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.bento-thread__count { color: var(--pf-t--global--text--color--subtle, #5f6368); font-size: 0.8rem; flex: 0 0 auto; }
+
+.bento-thread__body {
+  grid-area: body;
+  display: flex; align-items: center; gap: 0.35rem;
+  min-inline-size: 0; overflow: hidden; white-space: nowrap;
+}
+.bento-thread__chips { display: inline-flex; gap: 0.25rem; flex: 0 0 auto; }
+.bento-thread__subject { color: var(--pf-t--global--text--color--regular, #202124); flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.bento-thread__sep { color: var(--pf-t--global--text--color--subtle, #5f6368); flex: 0 0 auto; }
+.bento-thread__snippet { color: var(--pf-t--global--text--color--subtle, #5f6368); flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
+
+.bento-thread__end {
+  grid-area: end;
+  display: flex; align-items: center; justify-content: flex-end;
+  min-inline-size: 5rem; gap: 0.1rem;
+}
+.bento-thread__date { color: var(--pf-t--global--text--color--subtle, #5f6368); font-size: 0.8rem; white-space: nowrap; }
+.bento-thread__actions { display: none; align-items: center; gap: 0.05rem; }
+.bento-rowaction { padding: 0.15rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
+.bento-thread:hover .bento-thread__date { display: none; }
+.bento-thread:hover .bento-thread__actions { display: flex; }
+
+/* Unread weight: From, subject and date bold and darker. */
+.bento-thread.is-unread .bento-thread__names,
+.bento-thread.is-unread .bento-thread__subject,
+.bento-thread.is-unread .bento-thread__date { font-weight: 700; color: var(--pf-t--global--text--color--regular, #202124); }
+
+/* List toolbar: select-all + refresh + ⋮ on the left, "1–N of N" + ‹ › on the right. */
+.bento-listbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 0.5rem; padding: 0.25rem 0.75rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #ededed);
+}
+.bento-listbar__left, .bento-listbar__right { display: flex; align-items: center; gap: 0.25rem; }
+.bento-listbar__select { display: inline-flex; align-items: center; gap: 0.1rem; }
+.bento-listbar__caret { color: var(--pf-t--global--text--color--subtle, #5f6368); font-size: 0.7rem; }
+.bento-listbar__range { color: var(--pf-t--global--text--color--subtle, #5f6368); font-size: 0.8rem; margin-inline-end: 0.25rem; }
+
+/* Narrow: Gmail's app style — avatar, From + date on the first line, then subject, snippet. */
+@media (max-width: 47.99rem) {
+  .bento-thread {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "lead from end" "lead body body";
+    align-items: start;
+    row-gap: 0.1rem;
+    padding: 0.55rem 0.75rem;
+    min-block-size: 3.75rem;
+  }
+  .bento-thread__cb, .bento-thread__star, .bento-thread__dot { display: none; }
+  .bento-avatar {
+    display: inline-flex; align-items: center; justify-content: center;
+    inline-size: 2.25rem; block-size: 2.25rem; border-radius: 50%;
+    color: #fff; font-weight: 600; font-size: 0.95rem;
+  }
+  .bento-thread__body { flex-direction: column; align-items: flex-start; white-space: normal; }
+  .bento-thread__sep { display: none; }
+  .bento-thread__subject, .bento-thread__snippet {
+    inline-size: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  /* No hover on touch: keep the date, drop the action strip. */
+  .bento-thread__actions { display: none !important; }
+  .bento-thread:hover .bento-thread__date { display: inline; }
+}
+
+/* ===== Selection, bulk actions, and toasts ========================================= */
+/* A ticked row gets Gmail's selected tint and overrides the read/unread background. */
+.bento-thread.is-selected { background: var(--pf-t--global--background--color--highlight--default, #c2dbff); }
+.bento-thread__star.is-on { color: #f4b400; }
+
+/* The bulk-action group in the toolbar: hidden until a row is ticked. */
+.bento-listbar__selactions { display: none; align-items: center; gap: 0.1rem; }
+.bento-listbar__selactions.is-shown { display: inline-flex; }
+
+/* Transient toast, bottom-centre, above everything. */
+.bento-toast {
+  position: fixed;
+  inset-block-end: 1rem;
+  inset-inline: 0;
+  display: flex;
+  justify-content: center;
+  padding-inline: 1rem;
+  z-index: 1000;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(0.5rem);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.bento-toast.is-shown { opacity: 1; transform: translateY(0); }
+.bento-toast .pf-v6-c-alert {
+  pointer-events: auto;
+  max-inline-size: 30rem;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+}
+
+/* ===== Inbox category tabs ========================================================== */
+.bento-cattabs {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #ededed);
+  overflow-x: auto;
+}
+.bento-cattab {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-block-end: 3px solid transparent;
+  padding: 0.65rem 1rem;
+  font: inherit;
+  color: var(--pf-t--global--text--color--subtle, #5f6368);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.bento-cattab:hover { background: rgba(0, 0, 0, 0.04); }
+.bento-cattab.is-active {
+  color: var(--pf-t--global--text--color--brand--default, #1a73e8);
+  border-block-end-color: var(--pf-t--global--text--color--brand--default, #1a73e8);
+  font-weight: 600;
+}
+
+/* ===== Summaries + Inbox brief ===================================================== */
+/* One-line model summary under the subject in the reading pane. */
+.bento-panel__summary {
+  margin-block: 0.25rem 0;
+  color: var(--pf-t--global--text--color--brand--default, #1a3d6b);
+  font-style: italic;
+  line-height: 1.35;
+}
+
+/* Inbox brief card at the top of All inboxes. */
+.bento-brief {
+  margin: 0.5rem 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #ededed);
+  border-radius: 0.5rem;
+  background: var(--pf-t--global--background--color--secondary--default, #f8f9fa);
+}
+.bento-brief__head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  margin-block-end: 0.25rem;
+}
+.bento-brief__title { font-weight: 700; color: var(--pf-t--global--text--color--regular, #202124); }
+.bento-brief__body { display: flex; flex-direction: column; gap: 0.1rem; }
+.bento-brief__line { color: var(--pf-t--global--text--color--regular, #3c4043); line-height: 1.45; }
+.bento-brief__line.is-gap { block-size: 0.4rem; }
+.bento-brief__section-label {
+  margin-block-start: 0.5rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--pf-t--global--text--color--subtle, #5f6368);
+}
+.bento-brief__section-label:first-child { margin-block-start: 0; }
+.bento-brief__meta { margin-block-start: 0.4rem; color: var(--pf-t--global--text--color--subtle, #5f6368); font-size: 0.8rem; }
+.bento-brief__empty { color: var(--pf-t--global--text--color--subtle, #5f6368); }
+
+/* ===== Compose / reply editor ====================================================== */
+.bento-reply-actions { display: inline-flex; gap: 0.25rem; margin-inline-start: auto; }
+
+.bento-editor { display: flex; flex-direction: column; gap: 0.6rem; }
+.bento-editor__row { display: flex; align-items: center; gap: 0.6rem; }
+.bento-editor__label {
+  flex: 0 0 4rem;
+  color: var(--pf-t--global--text--color--subtle, #5f6368);
+  font-size: 0.9rem;
+}
+.bento-editor__row .pf-v6-c-form-control { flex: 1 1 auto; }
+.bento-editor__bodywrap { display: block; }
+.bento-editor__bodywrap textarea { inline-size: 100%; min-block-size: 14rem; resize: vertical; }
+.bento-editor__actions {
+  display: flex; align-items: center; gap: 0.5rem;
+  margin-block-start: 0.25rem; flex-wrap: wrap;
+}
+.bento-editor__actions .pf-m-danger { margin-inline-start: auto; }
+
+/* Settings → Browser extension: the Reload control. */
+.bento-ext-reload { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin-block: 0.5rem; }
+
+/* ==== Gmail-like thread detail =========================================== */
+
+/* Subject in large type; the bottom pills replace the small toolbar reply links. */
+#detail-title {
+  font-size: 1.375rem;
+  line-height: 1.3;
+  word-break: break-word;
+  /* The whole subject, wrapped, like Gmail: a clamp left only its first words on a phone. */
+}
+/* A Slack thread's participants, under its title. */
+.bento-participants {
+  margin: 0 0 0.75rem;
+  font-size: 0.85rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-panel__toolbar .bento-reply-actions { display: none; }
+
+/* AI one-line summary: a slim tinted, collapsible strip under the subject. */
+.bento-summary-strip {
+  display: flex; align-items: flex-start; gap: 0.4rem;
+  margin-block-start: 0.4rem; padding: 0.35rem 0.6rem;
+  background: var(--pf-t--global--background--color--highlight--default, #e7f1fa);
+  border-inline-start: 3px solid var(--pf-t--global--color--brand--default, #0066cc);
+  border-radius: 4px;
+}
+.bento-summary-strip__toggle {
+  flex: 0 0 auto; border: none; background: transparent; cursor: pointer;
+  color: var(--pf-t--global--color--brand--default, #0066cc); padding: 0; line-height: 1;
+  font-size: 0.8rem;
+}
+.bento-summary-strip__toggle[aria-expanded="false"] { opacity: 0.6; }
+.bento-panel__summary {
+  margin: 0; font-size: 0.85rem; font-style: italic;
+  color: var(--pf-t--global--text--color--regular, #151515);
+}
+.bento-panel__summary[hidden] { display: none; }
+
+/* Gmail message toolbar (archive/delete/… + N of M + print). */
+.bento-mtoolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 0.5rem; flex-wrap: wrap;
+  padding-block-end: 0.5rem; margin-block-end: 0.5rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-mtoolbar__left, .bento-mtoolbar__right { display: flex; align-items: center; gap: 0.1rem; }
+.bento-mtoolbar__count {
+  font-size: 0.8rem; color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  margin-inline: 0.3rem;
+}
+.bento-msg__icon .bento-icon { font-size: 1rem; line-height: 1; }
+
+/* Message cards. */
+.bento-msg {
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  padding-block: 0.75rem;
+}
+.bento-msg:last-of-type { border-block-end: none; }
+.bento-msg__head { display: flex; align-items: flex-start; gap: 0.6rem; }
+.bento-msg__avatar {
+  display: inline-flex; align-items: center; justify-content: center;
+  inline-size: 2.1rem; block-size: 2.1rem; border-radius: 50%;
+  color: #fff; font-weight: 700; font-size: 0.9rem; flex: 0 0 auto;
+}
+/* Profile-photo overlay: the coloured initial stays underneath as the fallback, the photo covers it
+   when it loads (and is removed on error, revealing the initial again). Applies in list and detail. */
+.bento-avatar, .bento-msg__avatar { position: relative; overflow: hidden; }
+.bento-avatar__img {
+  position: absolute; inset: 0; inline-size: 100%; block-size: 100%;
+  object-fit: cover; border-radius: inherit;
+}
+.bento-msg__idblock { flex: 1 1 auto; min-inline-size: 0; }
+.bento-msg__namerow { display: flex; align-items: baseline; gap: 0.4rem; flex-wrap: wrap; }
+.bento-msg__name { font-weight: 700; }
+.bento-msg__addr { font-size: 0.8rem; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+.bento-msg__meta {
+  border: none; background: transparent; padding: 0; cursor: pointer;
+  font-size: 0.8rem; color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+/* The Slack "to …" line (a standalone div, not a toggle button): same subtle treatment as the
+   Gmail meta line above, wrapping when the member list is long. */
+.bento-msg__to {
+  font-size: 0.8rem; color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  word-break: break-word;
+}
+.bento-msg__metadetail {
+  margin: 0.4rem 0 0; display: grid; grid-template-columns: max-content 1fr;
+  gap: 0.1rem 0.6rem; font-size: 0.8rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-msg__metadetail[hidden] { display: none; }
+.bento-msg__dt { font-weight: 700; }
+.bento-msg__dd { margin: 0; word-break: break-word; }
+.bento-msg__right {
+  display: flex; align-items: center; gap: 0.1rem; flex: 0 0 auto; flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.bento-msg__time {
+  font-size: 0.78rem; color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  margin-inline-end: 0.3rem; white-space: nowrap;
+}
+.bento-msg__chips { margin-block: 0.4rem; }
+.bento-msg__bodywrap { margin-block-start: 0.6rem; }
+.bento-msg__preview {
+  font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  margin-block-start: 0.2rem; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* Collapsed earlier messages hide their full body; the newest (is-open) shows it. */
+.bento-msg.is-open .bento-msg__preview { display: none; }
+.bento-msg.is-collapsed .bento-msg__bodywrap { display: none; }
+
+/* The sandboxed iframe holding untrusted email HTML. Auto-sized by JS; capped reading column. */
+.bento-message__frame {
+  inline-size: 100%; max-inline-size: 1000px; border: none;
+  display: block; min-block-size: 2rem; background: #fff;
+}
+
+/* Bottom reply pills. */
+.bento-replypills { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-block-start: 1rem; }
+.bento-replypills__btn { border-radius: 999px; }
+
+@media (max-width: 768px) {
+  .bento-msg__head { flex-wrap: wrap; }
+  .bento-msg__right { inline-size: 100%; justify-content: flex-start; margin-block-start: 0.3rem; }
+  .bento-message__frame { max-inline-size: 100%; }
+}
+
+/* "Show images" bar above a message body when remote images are blocked (CSP). */
+.bento-images-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.35rem 0.6rem;
+  margin: 0 0 0.5rem 0;
+  background: var(--pf-t--global--background--color--secondary--default, #f2f2f2);
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+.bento-images-bar__text { color: var(--pf-t--global--text--color--subtle, #4d4d4d); }
+
+/* Emoji reaction pills under a message (Slack reactions, Gmail reaction parts). */
+.bento-msg__reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-block-start: 0.5rem;
+}
+.bento-reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: 999px;
+  background: var(--pf-t--global--background--color--secondary--default, #f2f2f2);
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+.bento-reaction__emoji { font-size: 0.95rem; }
+.bento-reaction__count { color: var(--pf-t--global--text--color--subtle, #6a6e73); font-size: 0.75rem; }
+
+/* ===================================================================
+   Phone-feedback batch: icons, Slack rows, mrkdwn, brief bar, settings,
+   dark mode, nav-jitter fix, phone header + FAB + pull-to-refresh.
+   Breakpoint for the new responsive rules: 37.5rem (~600px).
+   =================================================================== */
+
+/* ---- Inline SVG icons (replace emoji glyphs everywhere) ---- */
+.bento-svg {
+  width: 1.15em;
+  height: 1.15em;
+  display: inline-block;
+  vertical-align: -0.15em;
+  fill: currentColor;
+  flex: 0 0 auto;
+}
+.bento-msg__icon .bento-svg,
+.bento-rowaction .bento-svg,
+.bento-mtoolbar .bento-svg { width: 1.25rem; height: 1.25rem; }
+.bento-label-edit .bento-svg { width: 1rem; height: 1rem; }
+
+/* ---- Message toolbar: responsive overflow (⋮) menu ---- */
+.bento-overflow { position: relative; display: inline-flex; }
+.bento-mtoolbar__overflow { display: none; } /* wide: everything inline, no overflow needed */
+.bento-overflow__menu {
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  z-index: var(--pf-t--global--z-index--lg, 400);
+  min-width: 12rem;
+  padding-block: 0.25rem;
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.16));
+}
+.bento-overflow__menu[hidden] { display: none; }
+.bento-overflow__item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.5rem 0.9rem;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: start;
+  color: inherit;
+  font: inherit;
+}
+.bento-overflow__item:hover,
+.bento-overflow__item:focus-visible {
+  background: var(--pf-t--global--background--color--secondary--default, #f5f5f5);
+}
+.bento-overflow__item .bento-svg { width: 1.15rem; height: 1.15rem; color: var(--pf-t--global--icon--color--subtle, #6a6e73); }
+
+/* ---- Slack row chip (channel / DM / Group DM) ---- */
+.bento-thread__chip {
+  display: inline-block;
+  flex: 0 0 auto;
+  margin-inline-start: 0.4rem;
+  padding: 0 0.4rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  background: var(--pf-t--global--background--color--secondary--default, #f0f0f0);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  vertical-align: middle;
+}
+
+/* ---- Slack mrkdwn rendering ---- */
+.bento-message__body--mrkdwn { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bento-mrkdwn__link { color: var(--pf-t--global--text--color--link--default, #0066cc); text-decoration: underline; }
+.bento-mrkdwn__code {
+  font-family: var(--pf-t--global--font--family--mono, ui-monospace, monospace);
+  background: var(--pf-t--global--background--color--secondary--default, #f0f0f0);
+  padding: 0 0.25rem;
+  border-radius: 3px;
+  font-size: 0.9em;
+}
+.bento-mrkdwn__pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--pf-t--global--background--color--secondary--default, #f0f0f0);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  padding: 0.5rem 0.7rem;
+  margin-block: 0.4rem;
+}
+.bento-mrkdwn__pre code { font-family: var(--pf-t--global--font--family--mono, ui-monospace, monospace); font-size: 0.9em; }
+
+/* ---- Inbox brief: compact collapsible one-line bar ---- */
+.bento-briefbar {
+  margin-block-end: 0.6rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  overflow: hidden;
+}
+.bento-briefbar__bar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.45rem 0.7rem;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+}
+.bento-briefbar__label { font-weight: 700; flex: 0 0 auto; }
+.bento-briefbar__sep { color: var(--pf-t--global--text--color--subtle, #6a6e73); flex: 0 0 auto; }
+.bento-briefbar__teaser {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-briefbar__caret { width: 1.1rem; height: 1.1rem; flex: 0 0 auto; color: var(--pf-t--global--icon--color--subtle, #6a6e73); }
+.bento-briefbar__panel { padding: 0 0.7rem 0.6rem; }
+.bento-briefbar__refresh { margin-block-start: 0.3rem; }
+
+/* ---- Settings: checkbox/radio rows (brief + appearance) ---- */
+.bento-setting-row { display: flex; align-items: center; gap: 0.5rem; padding-block: 0.3rem; cursor: pointer; }
+.bento-setting-row__label { font-size: 0.95rem; }
+.bento-theme-choices { display: flex; flex-direction: column; gap: 0.1rem; }
+
+/* ---- Nav drawer: reserve scrollbar space so expand/collapse never shifts it sideways ---- */
+.bento-sidebar .pf-v6-c-page__sidebar-body {
+  scrollbar-gutter: stable;
+  overflow-x: hidden;
+}
+
+/* ---- Floating compose button + pull-to-refresh (narrow only) ---- */
+.bento-fab { display: none; }
+.bento-ptr { display: none; }
+
+@media (max-width: 37.5rem) {
+  /* Toolbar: primary actions stay inline, the rest collapse into the ⋮ overflow. */
+  .bento-mtoolbar__secondary { display: none !important; }
+  .bento-mtoolbar__overflow { display: inline-flex; }
+
+  /* Header on ONE line (Gmail-app style): hamburger + search (grows) + settings. Refresh is the ⟳ in
+     the list toolbar, Compose is the FAB, and last-synced moves to the ⟳ title — so none of them take
+     header space, and nothing wraps to a second/third row at 360–430px. */
+  #refresh-btn, #compose-btn, .bento-sync-status { display: none; }
+  .bento-brand { display: none; }
+  .bento-masthead__content { flex-wrap: nowrap; justify-content: flex-start; gap: 0.5rem; }
+  .bento-search { order: 1; flex: 1 1 auto; min-width: 0; max-width: none; }
+  .bento-masthead-actions { order: 2; flex: 0 0 auto; margin-inline-start: auto; }
+
+  /* Compose becomes a FAB bottom-right. */
+  .bento-fab {
+    position: fixed;
+    /* Lift off the home-indicator / browser chrome on phones with a bottom safe area. */
+    inset-block-end: calc(1.1rem + env(safe-area-inset-bottom, 0px));
+    inset-inline-end: 1.1rem;
+    width: 3.5rem;
+    height: 3.5rem;
+    border: 0;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--pf-t--global--color--brand--default, #0066cc);
+    color: #fff;
+    box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.26));
+    z-index: var(--pf-t--global--z-index--xl, 500);
+    cursor: pointer;
+  }
+  .bento-fab .bento-svg { width: 1.5rem; height: 1.5rem; }
+  /* Clear the Compose FAB (3.5rem tall, 1.1rem from the bottom) so it never covers the last
+     row's date: pad the scrolling list by the button's height plus its offset, plus the phone's
+     bottom safe area so the final row stays clear when scrolled all the way down. */
+  .bento-list-section { padding-block-end: calc(5rem + env(safe-area-inset-bottom, 0px)); }
+
+  /* Pull-to-refresh hint, slid in from above the list. */
+  .bento-ptr {
+    display: block;
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0;
+    text-align: center;
+    padding: 0.4rem;
+    font-size: 0.8rem;
+    color: var(--pf-t--global--text--color--subtle, #6a6e73);
+    background: var(--pf-t--global--background--color--primary--default, #fff);
+    transform: translateY(-120%);
+    transition: transform 0.15s ease;
+    pointer-events: none;
+    z-index: 5;
+  }
+  .bento-ptr.is-visible { transform: translateY(0); }
+  .bento-ptr.is-armed { color: var(--pf-t--global--color--brand--default, #0066cc); font-weight: 600; }
+}
+
+/* ---- Dark mode: custom surfaces that used hardcoded light colors. PatternFly tokens handle the
+   rest; these are the few bento-* bits that hardcoded #202124 / #3c4043 / #5f6368 / #fff. ---- */
+.pf-v6-theme-dark .bento-brief__title { color: var(--pf-t--global--text--color--regular, #e0e0e0); }
+.pf-v6-theme-dark .bento-brief__line { color: var(--pf-t--global--text--color--regular, #e0e0e0); }
+.pf-v6-theme-dark .bento-brief__meta,
+.pf-v6-theme-dark .bento-brief__section-label,
+.pf-v6-theme-dark .bento-brief__empty { color: var(--pf-t--global--text--color--subtle, #aaa); }
+
+/* ---- Snooze picker (Gmail-style "Snooze until…": presets + date & time) ---- */
+.bento-snooze {
+  position: fixed;
+  inset: 0;
+  z-index: 900; /* above the detail overlay (700), below the toast (1000) */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(3, 3, 3, 0.32);
+}
+.bento-snooze__panel {
+  width: min(22rem, 100%);
+  padding-block: 0.5rem;
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.16));
+}
+.bento-snooze__title { padding: 0.5rem 1rem 0.6rem; font-weight: 600; }
+.bento-snooze__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 1rem;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: start;
+  color: inherit;
+  font: inherit;
+}
+.bento-snooze__item:hover,
+.bento-snooze__item:focus-visible {
+  background: var(--pf-t--global--background--color--secondary--default, #f5f5f5);
+}
+.bento-snooze__when { color: var(--pf-t--global--text--color--subtle, #6a6e73); font-size: 0.85rem; }
+.bento-snooze__pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+  border-block-start: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+}
+.bento-snooze__pick .bento-snooze__label { flex: 1 0 100%; }
+.bento-snooze__input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: 0.4rem 0.5rem;
+  color: inherit;
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--small, 0.25rem);
+  font: inherit;
+}
+.bento-snooze__unsnooze { border-block-start: 1px solid var(--pf-t--global--border--color--default, #d2d2d2); }
+.bento-thread__date--snoozed { color: var(--pf-t--global--color--status--warning--default, #b26b00); }

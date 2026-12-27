@@ -1,0 +1,19 @@
+# Keep the build context small and free of local state and secrets. The Containerfile
+# copies only src/, web/static/, extension/chrome/ and the packaging files; everything
+# here is either never copied or must never reach the image.
+.git/
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.gourmand-cache/
+.claude/
+dist/
+build/
+*.egg-info/
+# Local dev overlay, gateway token and any local store -- P1: secrets never ship.
+*.local.toml
+mcp-token
+*.db
