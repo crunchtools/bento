@@ -1,0 +1,6 @@
+# Vendored third-party asset (PatternFly 6.4.0, MIT), minified and not reviewed as
+# our code; provenance is recorded in web/static/VENDOR.md. It blows past the
+# gatehouse diff limit and carries no logic to review.
+web/static/patternfly.min.css
+# Vendored binary font/icon assets (PatternFly 6.4.0); provenance in web/static/VENDOR.md.
+web/static/assets/
