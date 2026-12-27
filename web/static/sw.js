@@ -14,7 +14,7 @@
  */
 "use strict";
 
-const CACHE_VERSION = "bento-shell-v60";
+const CACHE_VERSION = "bento-shell-v61";
 
 // The app shell. Kept in sync by hand with index.html / app.css / the vendored
 // PatternFly fonts. /api/* is deliberately absent — it must stay network-only.
@@ -23,6 +23,8 @@ const SHELL_ASSETS = [
   "/static/index.html",
   "/static/app.css",
   "/static/keymap.js",
+  "/static/idb.js",
+  "/static/cache.js",
   "/static/app.js",
   "/static/patternfly.min.css",
   "/static/manifest.webmanifest",
