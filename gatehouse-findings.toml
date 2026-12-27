@@ -98,3 +98,100 @@ file = "deploy/bento-tls-pull.timer"
 evidence = "[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true"
 status = "not-a-bug"
 reason = "The approved brief directs this exact pattern: copy the existing WireGuard certificate renewals, each a host systemd timer (the issuer's *-cert-renew timers and the Bento host's trentina-wg-cert-pull), and its done-when is that the renew timer runs. The pull fails its unit loudly when the certificate is within 14 days of expiry, so a stopped renewal surfaces weeks before the UI breaks. Moving the fleet's certificate timers onto a fleet scheduler is a separate change for every such timer at once, reported to Prime as a finding rather than invented here."
+
+# -- a2741 web-UI landing: per-message label writes are a Phase-1 limit, not a defect --
+[[findings]]
+agent = "performance"
+category = "performance"
+file = "web/static/app.js"
+evidence = "for (let i = 0; i < pickerMessages.length; i++) {\n  const m = pickerMessages[i];\n  ...\n  const res = await postJSON(\n    \"/api/messages/\" + encodeURIComponent(m.message_id) + \"/labels\",\n    body\n  );"
+status = "not-a-bug"
+reason = "Labels are applied per message because the gateway exposes no batch label-write; this loop runs only over a single thread's messages or a small user multi-selection, a handful of requests the user triggered by clicking Apply -- not a render or background path. A batch label endpoint is a documented later phase, the same server-side-batching constraint already recorded for draft writes; fixing it belongs with that server work, not this web-UI landing."
+
+# -- a2741 web-UI landing: move-to thread-detail fetch is the same Phase-1 limit --
+[[findings]]
+agent = "performance"
+category = "performance"
+file = "web/static/app.js"
+evidence = "for (let i = 0; i < ids.length; i++) {\n  try {\n    const d = await getJSON(\"/api/threads/\" + encodeURIComponent(ids[i]));\n    messages = messages.concat(d.messages || []);"
+status = "not-a-bug"
+reason = "Move-to fetches each selected thread's detail to collect its message ids because there is no batch thread-details endpoint yet. It runs only over the threads a user explicitly multi-selected and then clicked Move -- a bounded, user-initiated action, never a per-render or background path. A batch thread-details endpoint is a later phase; the fix is server work, out of scope for this web-UI landing PR."
+
+# -- a2741 web-UI landing: no front-end test harness exists yet (advisory) --
+[[findings]]
+agent = "tests"
+category = "testing"
+file = "web/static/app.js"
+evidence = "async function applyPickerChanges() { ... for (let i = 0; i < changes.length; i++) { await applyLabelToTargets(changes[i].id, changes[i].add); } } catch (err) { showPickerStatus(\"danger\", \"Couldn't update those labels.\"); return; }"
+status = "not-a-bug"
+reason = "Advisory. The repository has no JavaScript test harness (plain browser JS, no build or test step), so there are no app.js tests to extend; the label-apply writes are exercised server-side through the covered /api/messages label endpoints in the Python suite. Front-end tests for the picker's tri-state and partial-failure flows are tracked for the UI test phase, not this web-UI landing."
+
+# -- a2741 web-UI landing: service-worker branches lack a test harness (advisory) --
+[[findings]]
+agent = "tests"
+category = "testing"
+file = "web/static/sw.js"
+evidence = "if (url.pathname === \"/api\" || url.pathname.indexOf(\"/api/\") === 0) { event.respondWith(fetch(request)); return; } ... if (request.mode === \"navigate\") { ... return cached || caches.match(\"/\") || caches.match(\"/static/index.html\"); }"
+status = "not-a-bug"
+reason = "Advisory. There is no service-worker test harness in the repo (no JS build/test step), so these branches cannot be unit-tested here; such tests are tracked for the UI test phase. The load-bearing guarantee -- API responses are never read from or written to cache -- is enforced by the explicit early return on /api paths, which was reviewed directly in this PR."
+
+# -- a2741 web-UI landing: the container binds 0.0.0.0 by design; exposure is scoped at publish --
+[[findings]]
+agent = "security"
+category = "security"
+file = "Containerfile"
+evidence = "ENV BENTO_HOST=\"0.0.0.0\""
+status = "not-a-bug"
+reason = "A container binds 0.0.0.0 inside its own namespace by design; exposure is controlled at publish time. The Containerfile comment and the README both scope the published port to host loopback (127.0.0.1:8765), and the fleet Quadlet does the same -- binding loopback inside the container would make the published port unreachable. Fronting the service with authentication is a gateway/deploy concern, not this image's default."
+
+# -- a2741 web-UI landing: eager per-message render is a Phase-1 choice for short threads --
+[[findings]]
+agent = "performance"
+category = "performance"
+file = "web/static/app.js"
+evidence = "if (summaryMode) renderSummaryBody(m, bodyWrap);\nelse renderMessageBody(m, bodyWrap);"
+status = "not-a-bug"
+reason = "Phase-1: a thread's messages all render when it opens. Threads are short in practice, and correctness (every message present, collapse/expand and back/forward stable) is favoured over lazy-iframe bookkeeping in this first UI landing. Deferring render for collapsed cards is a later optimisation, not a defect."
+
+# -- a2741 web-UI landing: no JavaScript test harness exists in the repo yet (advisory) --
+[[findings]]
+agent = "tests"
+category = "testing"
+file = "web/static/app.js"
+evidence = "async function applyPickerChanges() {\n  ...\n  try {\n    for (let i = 0; i < changes.length; i++) {\n      await applyLabelToTargets(changes[i].id, changes[i].add);\n    }\n  } catch (err) {\n    showPickerStatus(\"danger\", \"Couldn't update those labels.\");\n    return;\n  }\n}"
+status = "not-a-bug"
+reason = "Advisory. The repository has no JavaScript test harness (plain browser JS, no build or test step), so there is no app.js suite to extend; the picker's label writes go through the /api/messages label endpoints that the Python suite covers. Front-end tests for the tri-state and partial-failure flows are tracked for the UI test phase."
+
+[[findings]]
+agent = "tests"
+category = "testing"
+file = "web/static/sw.js"
+evidence = "if (request.method !== \"GET\") return;\n...\nif (url.pathname === \"/api\" || url.pathname.indexOf(\"/api/\") === 0) {\n  event.respondWith(fetch(request));\n  return;\n}\n...\nif (request.mode === \"navigate\") {\n  event.respondWith(fetch(request).catch(function (err) {\n    ...\n    return cached || caches.match(\"/\") || caches.match(\"/static/index.html\");\n  }));"
+status = "not-a-bug"
+reason = "Advisory. There is no service-worker test harness in the repo (no JS build/test step). The load-bearing guarantee -- API responses are never read from or written to cache -- is enforced by the explicit early return on /api paths, which was reviewed directly here; service-worker tests are tracked for the UI test phase."
+
+[[findings]]
+agent = "tests"
+category = "testing"
+file = "web/static/keymap.js"
+evidence = "function keyToAction(e, ctx) {\n  ...\n  if (ctx.pendingG) {\n    if (k === \"i\") return { type: \"goto\", where: \"inbox\" };\n    if (k === \"a\") return { type: \"goto\", where: \"allmail\" };\n    return { type: \"cancelG\" };\n  }\n  ...\n}\n...\nfunction swipeAction(direction, cfg) {\n  ...\n  return SWIPE_ACTIONS.indexOf(v) >= 0 ? v : \"archive\";\n}"
+status = "not-a-bug"
+reason = "Advisory. keymap.js is deliberately pure so it CAN be unit-tested, which is what its comment says; the repo simply has no JavaScript test runner yet to host those tests. Adding the JS test harness and the keymap/intent tests is tracked for the UI test phase, out of scope for this landing."
+
+# -- a2741 web-UI landing: leading-underscore marks file-private helpers (advisory style) --
+[[findings]]
+agent = "consistency"
+category = "style"
+file = "web/static/app.js"
+evidence = "function _hexRgb(h) { ... }\nfunction _colorClose(a, b) { ... }\nfunction _hashStr(s) { ... }"
+status = "not-a-bug"
+reason = "Intentional: the leading underscore marks these three as low-level file-private colour/hash primitives, distinct from the public camelCase UI helpers that call them. The convention is deliberate and renaming live code for a cosmetic preference is not worth the churn in this landing."
+
+# -- a2741 web-UI landing: saveEditor handles failure via visible status + null sentinel --
+[[findings]]
+agent = "general"
+category = "quality"
+file = "web/static/app.js"
+evidence = "} catch (err) {\n  editorStatus.textContent = \"Not saved\";\n  return null;\n}"
+status = "not-a-bug"
+reason = "Intentional handling, not a swallow: the failure sets the visible 'Not saved' status and returns the null sentinel that the send path now checks before arming (so stale content is never sent). Logging the error object here would be a log-only catch, which gourmand's EV004 rule explicitly forbids, so the user-facing status is the chosen handling."

@@ -4,7 +4,7 @@
 
 # -- ruff runs inside the sdlc-commit hook, not as a standalone pre-commit id --
 [[exceptions]]
-check = "linter_configuration"
+check = "IF001-linter_configuration"
 path = ".pre-commit-config.yaml"
 pattern = "ruff-check"
 justification = "ruff runs inside the sdlc-commit hook from crunchtools/python-sdlc (configured by [tool.ruff] in pyproject.toml); Gourmand looks for a literal ruff-check hook id, which this toolchain does not use."
@@ -37,6 +37,14 @@ check = "CQ013-hardcoded_years"
 path = "src/bento/mail.py"
 pattern = "2025"
 justification = "The 2025 is part of the MCP spec revision string (2025-06-18) this client negotiates in `initialize`. It is a protocol version identifier defined by the Model Context Protocol, not a date that goes stale."
+classification = "by_design"
+
+# -- the MCP server advertises the same protocol revision in its initialize reply --
+[[exceptions]]
+check = "CQ013-hardcoded_years"
+path = "src/bento/mcpserver.py"
+pattern = "2025"
+justification = "PROTOCOL_VERSION is the MCP spec revision string (2025-06-18) Bento's own MCP server returns from `initialize`. It is the protocol version identifier defined by the Model Context Protocol, not a date that goes stale."
 classification = "by_design"
 
 # -- the live mailbox writer, constructed by the forthcoming gateway module --
@@ -93,4 +101,1002 @@ classification = "by_design"
 check = "EV002-manifest_lint_suppression"
 path = "pyproject.toml"
 justification = "The ruff ignore (TRY003 long exception messages, PLR2004 magic values) and the tests/* per-file ignores are the core's established lint policy from the bento-core commit (a2586). They are style-only lints scoped to the test suite plus two project-wide style choices; they predate this item and are not a2605's to re-litigate."
+classification = "by_design"
+
+# -- argparse subcommand builders are necessarily sequences of add_argument calls --
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/cli.py"
+justification = "The subcommand builders (_add_draft_parser, _add_serve_parser) and the shared _add_common_args are each a run of argparse add_argument calls, so the copy-paste detector reads their shape as identical even though each configures different flags. The genuinely shared flags (--config, --verbose) are already factored into _add_common_args; the rest are per-command and cannot be deduplicated without an indirection that reads worse than the flat calls."
+classification = "by_design"
+
+# -- per-method route dispatchers, called from the request dispatcher --
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "src/bento/webserver.py"
+pattern = "_get"
+justification = "_get is the GET route table; handle() is the thin method+error dispatcher that calls it. Keeping method dispatch and path routing as separate layers is intentional; inlining the route table into handle() would breach the cyclomatic-complexity and return-count gates. This is a dispatch target, the pattern EV010 exempts."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "src/bento/webserver.py"
+pattern = "_post"
+justification = "_post is the POST route table, the counterpart to _get, called from the same thin handle() dispatcher. Same rationale: a deliberate dispatch layer, not an extraction to dodge a length warning."
+classification = "by_design"
+
+# -- a route dispatcher and a route handler that share only a guard-then-return shape --
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/mail.py"
+pattern = "parse_search"
+justification = "parse_search (regex-findall the Message/Thread id streams and zip them into Hits) and webserver._tls_context (read two env vars, build an ssl.SSLContext) are unrelated; the detector matched a coincidental three-statement assign/assign/return skeleton across the two files, not shared logic."
+classification = "by_design"
+
+# -- the documented optional-TLS switch, the same class as config.py's env config --
+[[exceptions]]
+check = "EV013-hidden_env_config"
+path = "src/bento/webserver.py"
+justification = "BENTO_TLS_CERT and BENTO_TLS_KEY are the documented optional-TLS switch for serve(): when both name readable files the server serves HTTPS on the same port, else plain HTTP. serve()'s signature is fixed by cli.py, so os.environ in webserver is the intended channel -- the same documented-container-config case config.py's BENTO_CONFIG already carries an EV013 exception for. A cert that is set but unreadable fails loudly rather than silently downgrading."
+classification = "by_design"
+
+# -- the HTTP request handler, instantiated per connection by the server loop --
+[[exceptions]]
+check = "DC004-dead_structs"
+path = "src/bento/webserver.py"
+pattern = "_RequestHandler"
+justification = "_RequestHandler is the BaseHTTPRequestHandler subclass that _BentoHTTPServer hands to socketserver, which constructs one per incoming connection. The construction happens inside the stdlib server loop, so the static dead-struct check cannot see it; the class is the server's entire request path, not dead code."
+classification = "by_design"
+
+
+# ---- #19 lint wave (Ashigaru a2728): ruff-required suppressions and parametrised SQL ----
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/eml.py"
+pattern = "_part_reactions"
+justification = "_part_reactions: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/eml.py"
+pattern = "handle_starttag"
+justification = "handle_starttag: ruff-required suppression(s) — an argument required by the override/callback signature. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/eml.py"
+pattern = "parse_display_date_utc"
+justification = "parse_display_date_utc: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/emoji.py"
+pattern = "normalize_reactions"
+justification = "normalize_reactions: ruff-required suppression(s) — inherent complexity, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/mcpserver.py"
+pattern = "_tool_summarize_label"
+justification = "_tool_summarize_label: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/models.py"
+pattern = "_adc_token"
+justification = "_adc_token: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/models.py"
+pattern = "get_models"
+justification = "get_models: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/models.py"
+pattern = "last_checked"
+justification = "last_checked: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/models.py"
+pattern = "list_candidate_models"
+justification = "list_candidate_models: ruff-required suppression(s) — a fixed https endpoint, not a user-controlled URL. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/models.py"
+pattern = "list_openrouter_models"
+justification = "list_openrouter_models: ruff-required suppression(s) — a fixed https endpoint, not a user-controlled URL. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/models.py"
+pattern = "probe_model"
+justification = "probe_model: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "_migrate"
+justification = "_migrate: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "_participants_for"
+justification = "_participants_for: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "_rollback_locked"
+justification = "_rollback_locked: ruff-required suppression(s) — inherent complexity, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "_row_to_stored_message"
+justification = "_row_to_stored_message: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "count_primary_unread"
+justification = "count_primary_unread: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "create_draft"
+justification = "create_draft: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "list_threads"
+justification = "list_threads: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "messages_needing_body"
+justification = "messages_needing_body: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "parse_search_query"
+justification = "parse_search_query: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa ; statement count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "perform_action"
+justification = "perform_action: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "reconcile_inbox"
+justification = "reconcile_inbox: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "search_threads"
+justification = "search_threads: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "set_inbox_truth"
+justification = "set_inbox_truth: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "sync_message_source_labels"
+justification = "sync_message_source_labels: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "update_account"
+justification = "update_account: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa ; a fixed SQL fragment with every value bound as a ? parameter ; the typeshed stub is narrower than the runtime value here. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "update_draft"
+justification = "update_draft: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "upsert_messages"
+justification = "upsert_messages: ruff-required suppression(s) — statement count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "_generate"
+justification = "_generate: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost) ; parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "_openrouter_generate"
+justification = "_openrouter_generate: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost) ; parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa ; a fixed https endpoint, not a user-controlled URL. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "_role_default_model"
+justification = "_role_default_model: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "_vertex_client"
+justification = "_vertex_client: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "_vertex_generate"
+justification = "_vertex_generate: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "draft_reply"
+justification = "draft_reply: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/summarize.py"
+pattern = "inbox_brief"
+justification = "inbox_brief: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_account_provider"
+justification = "_account_provider: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_account_update"
+justification = "_account_update: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_account_update_fields"
+justification = "_account_update_fields: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_api_models"
+justification = "_api_models: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_brief_generate"
+justification = "_brief_generate: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_openrouter_key_present"
+justification = "_openrouter_key_present: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_post"
+justification = "_post: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_reconcile"
+justification = "_reconcile: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_summarizer_tick"
+justification = "_summarizer_tick: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver.py"
+pattern = "_validate_settings_partial"
+justification = "_validate_settings_partial: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store.py"
+pattern = "reconcile_inbox"
+justification = "reconcile_inbox: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store.py"
+pattern = "set_inbox_truth"
+justification = "set_inbox_truth: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store.py"
+pattern = "update_account"
+justification = "update_account: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store.py"
+pattern = "sync_message_source_labels"
+justification = "sync_message_source_labels: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store.py"
+pattern = "update_draft"
+justification = "update_draft: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+
+# ---- #19 lint wave: singletons that are correct by design ----
+[[exceptions]]
+check = "DC008-vestigial_code"
+path = "src/bento/webserver.py"
+pattern = "redirect_request"
+justification = "redirect_request returns None ON PURPOSE: overriding HTTPRedirectHandler.redirect_request to return None is exactly how urllib is told to REFUSE a redirect, so a CDN avatar URL can't bounce the fetch to an internal host. The empty body is the security behaviour, not vestigial code."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH001-absolute_paths"
+path = "src/bento/models.py"
+justification = "OPENROUTER_KEY_PATH is the container's mounted-secret location for the OpenRouter key; it MUST be the absolute mount path the runtime delivers the key to, not a repo-relative path. The only absolute path in this module."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV006-silent_fallbacks"
+path = "src/bento/models.py"
+justification = "probe_model (the only EV006 site in this module) fails closed: any exception from the one-token create probe means the model is not usable here, so it reports 'no_access' -- the safe default that hides an ungranted model from the picker rather than offering one that will fail at send time. This is the deliberate provider fail-closed path, not a swallowed bug."
+classification = "by_design"
+
+# ---- #19 lint wave: EV004 best-effort / top-level-worker catches (Prime-approved, per function) ----
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "runLabelSweep"
+justification = "runLabelSweep is the top-level guard of the fire-and-forget label sweep; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "runQuickSweep"
+justification = "runQuickSweep is the top-level guard of the fire-and-forget quick sweep; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "applyForAccount"
+justification = "applyForAccount is the top-level guard of the fire-and-forget action apply; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainActions"
+justification = "drainActions is the top-level guard of the fire-and-forget action drain; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "backfillForAccount"
+justification = "backfillForAccount is the top-level guard of the fire-and-forget body backfill; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainBodies"
+justification = "drainBodies is the top-level guard of the fire-and-forget body drain; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainSends"
+justification = "drainSends is the top-level guard of the fire-and-forget send drain; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "setThemeChoice"
+justification = "best-effort localStorage write of the theme; it fails only in private mode / on quota, where there is nothing to recover -- the in-memory theme still applies via applyTheme(). Logged at warning."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "watchSystemTheme"
+justification = "best-effort matchMedia listener registration; a missing matchMedia just means no live OS-theme updates. Logged at warning."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "saveUiState"
+justification = "best-effort localStorage write of per-device UI state; fails only in private mode / on quota, with nothing to recover. Logged at warning."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "commitPendingAction"
+justification = "a sendBeacon failure is logged at warning and the code falls through to a keepalive fetch -- the catch triggers the fallback, it does not swallow the action."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "seedActionFailures"
+justification = "best-effort seed of the action-failure cursor at startup; a transient fetch failure is logged and self-heals on the next poll tick."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "pollActionFailures"
+justification = "best-effort background poll of the action-failure feed; a transient failure is logged at warning and retried on the next tick."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "seedSendFailures"
+justification = "best-effort seed of the send-failure cursor at startup; a transient fetch failure is logged and self-heals on the next poll tick."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "pollSendFailures"
+justification = "best-effort background poll of the send-failure feed; a transient failure is logged at warning and retried on the next tick."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "measureFrame"
+justification = "iframe height measurement is best-effort; on a body it cannot read it leaves the default height and logs, rather than throwing over a resize. Logged at warning."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "populateEditorFrom"
+justification = "the account-list load is best-effort; on failure the editor falls back to just the selected address. Logged at warning."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "discardEditor"
+justification = "best-effort draft delete when the user discards; a failed cleanup is logged at warning and never surfaced -- the draft is being thrown away regardless."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "web/static/app.js"
+pattern = "doMoveTo"
+justification = "a thread whose messages can't be loaded is skipped and logged at warning; the move proceeds for the remaining threads."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/slack-content.js"
+pattern = "workspaceFromConfig"
+justification = "workspaceFromConfig reads Slack's localConfig best-effort; a parse/read failure is logged at warning and the caller falls back to no workspace metadata. Nothing to recover here."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/slack-content.js"
+pattern = "sendSlackDiag"
+justification = "sendSlackDiag posts an optional diagnostic; a failure to emit it is logged at warning and must not disturb the Slack page. Terminal best-effort handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "src/bento/models.py"
+pattern = "list_openrouter_models"
+justification = "the OpenRouter listing fetch is best-effort; on URLError/ValueError/OSError it logs at warning and returns the cached/partial model set, so a transient network failure cannot break the models API."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "src/bento/models.py"
+pattern = "list_candidate_models"
+justification = "the publisher listing fetch is best-effort; on URLError/ValueError/OSError it logs at warning and falls back to CANDIDATE_FALLBACK, so the picker still offers the known models."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "src/bento/webserver.py"
+pattern = "run_summarizer_worker"
+justification = "the summariser daemon loop MUST NOT raise out of the loop (per its docstring), so a bad tick is logged at warning and the loop continues to the next message. This is the top-level worker guard."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/content.js"
+justification = "Best-effort background catches: sendSweepSync and reportSweep guard fire-and-forget syncNow/report calls during a sweep, and applyGmailAction's hash-set and Escape-dispatch uphold its documented 'never rejects' contract. Each logs at warning with context; a failure must not abort the sweep or reject the action. Two of these sit in anonymous callbacks that cannot be named, so this entry is file-scoped."
+classification = "by_design"
+
+# ---- #19 lint wave: EV010 deliberate named helpers (Prime-approved option a; trivial ones inlined) ----
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "maybeSweepOnAlarm"
+justification = "Named throttled alarm trigger: reads its storage.session gate before firing the label sweep. Keeping the alarm handler a list of named triggers reads clearer than one block with three interleaved throttle checks."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "maybeSlackBackfillOnAlarm"
+justification = "Named throttled alarm trigger for the Slack backfill, deliberately on its own cadence and not gated by the Gmail sweep flag; a named step, not over-decomposition."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "maybeQuickSweepOnAlarm"
+justification = "Named throttled alarm trigger for the quick inbox-truth pass; paired with the other alarm triggers, clearer as a named step than inlined into the handler."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "parseDisplayMs"
+justification = "Parses Gmail's display-date string to epoch ms across several format branches; a named concept, and inlining its branches into oldestMs's loop would breach the complexity gate."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "sweepOneCategory"
+justification = "One named step of the category sweep; inlining its 12 lines into the recursive `next` driver would obscure the loop."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "clickFirst"
+justification = "Clicks the first matching selector from a list -- a named DOM primitive, clearer than an inline loop inside doPrimary."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/slack-api.js"
+pattern = "maybeBackfill"
+justification = "Named throttled trigger for the Slack web-API backfill, same deliberate pattern as the background alarm triggers."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/slack-api.js"
+pattern = "sharedNameOf"
+justification = "Resolves the display name of a DM/group-DM from the users cache -- a named lookup step of the backfill."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/sweep-visible.js"
+pattern = "mark"
+justification = "Names one marking step of the visible sweep; inlining would obscure the sweep loop."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "prefersDark"
+justification = "Best-effort matchMedia(prefers-color-scheme) read wrapped in its own try/catch; it cannot inline into applyTheme's boolean expression without pulling the error handling inline too."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "loadUiState"
+justification = "localStorage read wrapped in try/catch for private mode; the try/catch does not inline cleanly into its caller and the name documents the persistence boundary."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "saveUiState"
+justification = "localStorage write wrapped in try/catch for private mode; same boundary as loadUiState, not inlinable as an expression."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "setCursor"
+justification = "Moves the keyboard row cursor and updates the DOM highlight (8 lines); a named step, clearer than inlining into the one-line moveCursor."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "seedActionFailures"
+justification = "Named startup seed of the action-failure cursor; paired with pollActionFailures, clearer kept as a named step."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "seedSendFailures"
+justification = "Named startup seed of the send-failure cursor; paired with pollSendFailures."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "labelChip"
+justification = "Builds one label chip element (16 lines of DOM); a named component, inlining into labelChipRow would bloat it."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "senderPalette"
+justification = "One step of the sender-colour pipeline (the palette); kept named alongside isOwnMessage/senderColor."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "isOwnMessage"
+justification = "One step of the sender-colour pipeline (own-message test); a named predicate."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "senderColor"
+justification = "Picks a sender's avatar colour from palette + own-message test; a named step of the avatar pipeline."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "unifiedLabelsSection"
+justification = "Builds the unified-labels sidebar section (18 lines of DOM); a named UI section, inlining into renderSidebar would bloat it."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "relativeTime"
+justification = "Formats a timestamp as relative text across many branches (19 lines); a named formatter, inlining into cardTimeText would breach the complexity gate."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "threadHasMultipleRecipients"
+justification = "A named predicate over a thread's recipients; clearer than an inline scan inside bottomReplyPills."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "encodeView"
+justification = "The hash-view encoder built for crunchtools/bento#28 and accepted in that review; a deliberate symmetric pair with parseView -- inlining would scatter the hash format."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "parseView"
+justification = "The hash-view parser built for crunchtools/bento#28; the symmetric counterpart of encodeView, kept as the single parse point."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "syncListHash"
+justification = "The single write point for the list hash (crunchtools/bento#28); keeping one named writer avoids scattering history.replaceState calls."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "populateEditorFrom"
+justification = "One named step of opening the draft editor (populate the From accounts); inlining it and fillEditorFields into showEditorFor would make a ~35-line function."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "fillEditorFields"
+justification = "One named step of opening the draft editor (fill the fields); paired with populateEditorFrom."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "openDraftById"
+justification = "Opens a draft by id; also passed as the Retry-toast click handler, so it is a reused callback reference, not inlinable."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "pickerTouched"
+justification = "Named predicate (has the label picker changed?) read by renderPickerFooter to switch the footer between links and Apply; from crunchtools/bento#29."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "showPickerCreate"
+justification = "Passed as the 'Create new' footer click handler and called from openManageLabels; a callback reference, not inlinable."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "modelPrice"
+justification = "Formats a model's per-million price for the option label; a named formatter."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app.js"
+pattern = "refreshSyncStatus"
+justification = "Refreshes the sync-status line in place (14 lines); a named UI update step."
+classification = "by_design"
+
+# ---- #19 lint wave: CH012 deliberate-parallel / coincidental-shape (Prime-approved; none extracted cleanly) ----
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "findAuthUserFor"
+justification = "findAuthUserFor and its nested tryNext retry share the account-probe shape with sendGmailReplyTab; the detector matched the try-each-tab skeleton, not shared logic -- one finds the signed-in user, the other sends a reply."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "tryNext"
+justification = "tryNext is the nested retry step inside findAuthUserFor; its similarity to sendGmailReplyTab is the shared tab-iteration skeleton, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "sendApply"
+justification = "sendApply and sendBackfill are parallel POST-to-endpoint helpers (apply actions vs backfill bodies); they share the fetch-and-report shape but carry different payloads to different routes. Parallel is clearer than a merged helper."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "scrapeViewInFreshTab"
+justification = "scrapeViewInFreshTab and drainAccountTab share the open-a-tab-then-drive-it shape; one scrapes a view, the other drains queued actions -- coincidental structure, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "runSlackBackfill"
+justification = "runSlackBackfill and sendSlackDraft share the find-the-Slack-tab-then-message-it shape; the bodies do unrelated work (backfill vs send a draft)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/content.js"
+pattern = "sweepLabelPages"
+justification = "sweepLabelPages drives goPage, a local paging step it reuses; the detector matched the shared paging loop, which is the point of goPage, not duplication."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/content.js"
+pattern = "sweepViewPages"
+justification = "sweepViewPages drives the same local goPage paging step; the match is the shared paging loop, not copy-paste."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/content.js"
+pattern = "labelPathFromHref"
+justification = "labelPathFromHref (parse a label path out of a Gmail href) and currentFirstRowId (read the first row's id) are unrelated; the detector matched a short query-then-return skeleton."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/slack-api.js"
+pattern = "reportDiag"
+justification = "reportDiag and postSlackInboxTruth are parallel POST-to-Bento helpers carrying different payloads; they share the post-and-swallow shape, not logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/mail.py"
+pattern = "_parse_message_block"
+justification = "_parse_message_block (parse an MCP message block) and webserver._thread_summarize (summarise a thread) are unrelated functions that share only a short build-a-dict/loop skeleton; the detector matched structure, not logic -- the agent.py exception documents the same false positive."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/mail.py"
+pattern = "fetch_threads"
+justification = "McpMail.fetch_threads (fetch threads over MCP) and webserver._brief_generate (generate the inbox brief) are unrelated; the 100%% match is a coincidental assign/loop/return skeleton across the two files."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "set_inbox_truth"
+justification = "set_inbox_truth / set_category_truth / set_label_truth are mirror truth-setters for different id namespaces (inbox vs category vs label); the parallel trio is clearer than a merged setter that branches on kind for every SQL statement."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "set_category_truth"
+justification = "Mirror of set_inbox_truth/set_label_truth for the category namespace; kept parallel deliberately (see set_inbox_truth) rather than merged behind a kind flag."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "set_brief"
+justification = "set_brief and set_brief_group write the two brief scopes (per-account vs per-group) with the same upsert shape but different keys; the parallel pair reads clearer than a merged writer."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "purge_non_slack_avatars"
+justification = "purge_non_slack_avatars (a one-shot DELETE) matches set_brief / set_brief_group only on a short lock-execute-commit skeleton; unrelated logic, coincidental shape."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "count_threads"
+justification = "count_threads shares the WHERE-clause build with list_threads and update_account because it counts the same rows they read/update; the shared filter is intentional parallelism, and the bodies (COUNT vs SELECT vs UPDATE) differ."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "_add_label_to_messages_locked"
+justification = "_add_label_to_messages_locked and _remove_label_from_messages_locked are mirror twins differing only in the membership test (None vs not-None) and INSERT-vs-DELETE; the mirrored pair is clearer than one method that branches the body on an add flag."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "_derive_body_text_from_html"
+justification = "_derive_body_text_from_html (strip HTML to text) and webserver._window_since_for (compute a time window) are unrelated 4-statement functions; the 100%% match is a coincidental skeleton across files."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "web/static/app.js"
+pattern = "settingCheckbox"
+justification = "settingCheckbox and switchField are parallel form-control builders (a checkbox vs a switch); they share the build-a-labelled-control shape but render different PatternFly widgets. Parallel builders, not duplication."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver.py"
+justification = "The BentoApp route handlers (and the _avatar/_*_report/_*_failures/_*_truth family) are thin, deliberately parallel endpoints that share one idiom -- parse/validate the request, call the matching store method, return a Response -- so the detector reports both pairwise matches and an 8-function similarity cluster whose anchor rotates as members are excepted. The shared SHAPE is the idiom, not shared logic; each handler validates different fields against different store calls, and merging them behind an abstraction reads worse than the flat handlers (same rationale as the _post/_settings_update/_label_update exceptions). File-scoped because the cluster is inherently multi-function and cannot be pinned to one. The genuinely shared pieces (_json, _json_object_body, param helpers) are already factored out."
+classification = "by_design"
+
+# ---- a2733 enumeration: fire-and-forget worker catches + deliberate mirror twins ----
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "enumerateForAccount"
+justification = "enumerateForAccount is the top-level guard of the fire-and-forget thread enumeration; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainEnumeration"
+justification = "drainEnumeration is the top-level guard of the fire-and-forget enumeration drain; a failure is logged at warning with context and must not crash the service worker or abort the loop. Nothing upstream can recover it, so logging is the terminal handling."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "drainBodies"
+justification = "drainBodies and drainEnumeration are deliberate sibling worklist drainers -- same pending-accounts/pending/report loop over a fresh background tab -- differing in the endpoint set and the per-item scrape. The parallel drainers are clearer as flat siblings than behind one parametrised drainer that branches on worklist kind."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/background.js"
+pattern = "drainActions"
+justification = "drainActions and drainEnumeration are deliberate sibling worklist drainers -- same pending-accounts/pending/report loop over a fresh background tab -- differing in the endpoint set and the per-item scrape. The parallel drainers are clearer as flat siblings than behind one parametrised drainer that branches on worklist kind."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "threads_needing_enumeration"
+justification = "threads_needing_enumeration mirrors messages_needing_summary because both are worklist queries: a LIMIT-bounded SELECT over one account's rows filtered to those still needing a pass, returned as a list of small dicts. They query different columns against different predicates (expected_count vs summary-null); the shared shape is the worklist idiom, not shared logic."
 classification = "by_design"

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bento — Unified inbox</title>
+  <!-- Bento-box favicon (SVG scales crisply from 16px up; a real lacquer box, not four squares). -->
+  <link rel="icon" type="image/svg+xml" href="/static/assets/bento-logo.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/assets/icons/icon-192.png">
+  <!-- Only local assets. No CDN, no fonts fetched over the network. -->
+  <link rel="stylesheet" href="/static/patternfly.min.css">
+  <link rel="stylesheet" href="/static/app.css">
+  <!-- Installable (PWA). Icons are provided by the integrator at the referenced
+       paths; the manifest and service worker only reference them. theme-color
+       matches the masthead (secondary background, #f2f2f2). -->
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <meta name="theme-color" content="#f2f2f2">
+  <link rel="apple-touch-icon" href="/static/assets/icons/icon-192.png">
+  <!-- Apply the saved theme BEFORE first paint (no white flash). localStorage is the source of truth;
+       "system" follows the OS. Mirrors app.js's applyTheme(); keep the class/colors in sync with it. -->
+  <script>
+    (function () {
+      try {
+        var choice = localStorage.getItem("bento-theme") || "system";
+        var dark = choice === "dark" ||
+          (choice === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (dark) document.documentElement.classList.add("pf-v6-theme-dark");
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", dark ? "#1b1d21" : "#f2f2f2");
+      } catch (e) { /* private mode / no matchMedia: default light */ }
+    })();
+  </script>
+</head>
+<body>
+  <div class="pf-v6-c-page bento-page" id="page">
+
+    <!-- Masthead: a Gmail-mobile search pill (hamburger inside left, faded Bento logo inside right)
+         plus freshness, refresh, settings. -->
+    <header class="pf-v6-c-masthead bento-masthead" id="masthead">
+      <div class="pf-v6-c-masthead__content bento-masthead__content">
+        <div class="bento-search bento-searchbar" role="search">
+          <!-- Folder-pane toggle, inside the pill on the left (Gmail style). Hidden on wide screens. -->
+          <button class="bento-menu-btn bento-searchbar__menu" type="button"
+                  id="menu-btn" aria-label="Show folders" aria-expanded="false" aria-controls="sidebar">
+            <span class="bento-icon" aria-hidden="true">&#9776;</span>
+          </button>
+          <input class="bento-searchbar__input" type="search"
+                 id="search-input" placeholder="Search Bento" aria-label="Search Bento">
+          <!-- Faded monochrome Bento logo at the right end of the pill (where Gmail puts the avatar);
+               currentColor + opacity so it adapts to light/dark. -->
+          <span class="bento-searchbar__brand" aria-hidden="true">
+            <svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round">
+              <rect x="5" y="5" width="54" height="54" rx="12"/>
+              <line x1="33" y1="7" x2="33" y2="57"/>
+              <line x1="33" y1="26" x2="57" y2="26"/>
+              <line x1="33" y1="42" x2="57" y2="42"/>
+              <circle cx="19" cy="40" r="4" fill="currentColor" stroke="none"/>
+            </svg>
+          </span>
+        </div>
+        <!-- Honest freshness indicator: set on load and after every pull. A direct child of the
+             masthead content so on narrow screens it drops to its own full-width row under search. -->
+        <span class="bento-sync-status" id="sync-status" aria-live="polite"></span>
+        <div class="bento-masthead-actions">
+          <button class="pf-v6-c-button pf-m-primary" type="button" id="refresh-btn">
+            <span class="bento-spinner" id="refresh-spinner" aria-hidden="true" hidden></span>
+            <span class="pf-v6-c-button__text" id="refresh-label">Refresh</span>
+          </button>
+          <button class="pf-v6-c-button pf-m-secondary" type="button" id="compose-btn">
+            <span class="pf-v6-c-button__text">Compose</span>
+          </button>
+          <button class="pf-v6-c-button pf-m-plain" type="button" id="settings-btn" aria-label="Settings">
+            <span class="bento-icon" aria-hidden="true">&#9881;</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Folder pane (PatternFly sidebar + nav). Docked column on wide screens;
+         a slide-in drawer behind the hamburger on narrow screens. -->
+    <div class="pf-v6-c-page__sidebar bento-sidebar" id="sidebar">
+      <div class="pf-v6-c-page__sidebar-body">
+        <nav class="pf-v6-c-nav bento-nav" aria-label="Mail folders">
+          <div class="bento-nav__filter">
+            <span class="pf-v6-c-form-control">
+              <input id="label-filter" type="search" placeholder="Filter labels…"
+                     autocomplete="off" aria-label="Filter labels">
+            </span>
+          </div>
+          <ul class="pf-v6-c-nav__list" id="folder-list" role="list"></ul>
+        </nav>
+      </div>
+    </div>
+
+    <!-- Thread list. Full width on narrow; right of the folder pane on wide. -->
+    <main class="pf-v6-c-page__main bento-main" tabindex="-1">
+      <section class="pf-v6-c-page__main-section bento-list-section">
+        <!-- Error alert slot (populated by JS on fetch failure) -->
+        <div class="bento-alert-slot" id="alert-section" hidden></div>
+        <div id="inbox-root" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <!-- Scrim behind the folder drawer on narrow screens. -->
+    <div class="bento-scrim" id="folder-scrim" hidden></div>
+
+    <!-- Thread detail. Full-screen takeover on phone; right-hand sheet on wide. -->
+    <section class="bento-overlay" id="detail-view" hidden>
+      <div class="bento-panel" role="dialog" aria-modal="true"
+           aria-labelledby="detail-title" tabindex="-1">
+        <!-- Gmail-style: the action toolbar is the top row — back arrow, then the actions, then
+             "N of M" with ‹ ›. Filled by JS (messageToolbar) so it reflects the open thread. -->
+        <header class="bento-panel__bar" id="detail-actionrow"></header>
+        <!-- Below the toolbar: the subject + sender/date, the Summary/Original toggle, and the
+             thread's label chips — then the messages scroll below. -->
+        <div class="bento-panel__subject">
+          <div class="bento-panel__titles">
+            <h2 class="pf-v6-c-title pf-m-lg" id="detail-title"></h2>
+            <p class="bento-panel__subtitle" id="detail-subtitle"></p>
+          </div>
+          <div class="bento-panel__toolbar">
+            <!-- Summary / Original toggle -->
+            <div class="pf-v6-c-toggle-group" role="group" aria-label="View mode">
+              <div class="pf-v6-c-toggle-group__item">
+                <button class="pf-v6-c-toggle-group__button pf-m-selected" type="button" id="toggle-summary" aria-pressed="true">
+                  <span class="pf-v6-c-toggle-group__text">Summary</span>
+                </button>
+              </div>
+              <div class="pf-v6-c-toggle-group__item">
+                <button class="pf-v6-c-toggle-group__button" type="button" id="toggle-original" aria-pressed="false">
+                  <span class="pf-v6-c-toggle-group__text">Original</span>
+                </button>
+              </div>
+            </div>
+            <div class="bento-reply-actions">
+              <button class="pf-v6-c-button pf-m-secondary pf-m-small" type="button" id="reply-btn">
+                <span class="pf-v6-c-button__text">Reply</span>
+              </button>
+              <button class="pf-v6-c-button pf-m-link pf-m-small" type="button" id="reply-all-btn">
+                <span class="pf-v6-c-button__text">Reply all</span>
+              </button>
+              <button class="pf-v6-c-button pf-m-link pf-m-small" type="button" id="forward-btn">
+                <span class="pf-v6-c-button__text">Forward</span>
+              </button>
+            </div>
+          </div>
+          <!-- Thread-level labels: chips (union across the thread's messages) plus
+               an edit button that opens the label picker. Populated by JS. -->
+          <div class="bento-panel__labels" id="detail-labels"></div>
+        </div>
+        <div class="bento-panel__content" id="detail-content"></div>
+      </div>
+    </section>
+
+    <!-- Settings. Full-screen on phone; centred panel on wide. -->
+    <section class="bento-overlay" id="settings-view" hidden>
+      <div class="bento-panel bento-panel--settings" role="dialog" aria-modal="true"
+           aria-labelledby="settings-title" tabindex="-1">
+        <header class="bento-panel__bar">
+          <button class="bento-back-btn" type="button"
+                  id="settings-back" aria-label="Back to list">
+            <span class="bento-icon" aria-hidden="true">&#8592;</span>
+          </button>
+          <div class="bento-panel__titles">
+            <h2 class="pf-v6-c-title pf-m-lg" id="settings-title">Settings</h2>
+          </div>
+        </header>
+        <div class="bento-panel__content">
+          <form class="pf-v6-c-form bento-settings-form" id="settings-form" novalidate></form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Per-account settings. Opens over the Settings overlay (nested): Settings → Accounts → name. -->
+    <section class="bento-overlay" id="account-detail-view" hidden>
+      <div class="bento-panel bento-panel--settings" role="dialog" aria-modal="true"
+           aria-labelledby="account-detail-title" tabindex="-1">
+        <header class="bento-panel__bar">
+          <button class="bento-back-btn" type="button"
+                  id="account-detail-back" aria-label="Back to accounts">
+            <span class="bento-icon" aria-hidden="true">&#8592;</span>
+          </button>
+          <div class="bento-panel__titles">
+            <h2 class="pf-v6-c-title pf-m-lg" id="account-detail-title">Account</h2>
+          </div>
+        </header>
+        <div class="bento-panel__content">
+          <form class="pf-v6-c-form bento-settings-form" id="account-detail-form" novalidate></form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Label picker. Opens over the list or over the thread detail (nested).
+         Full-screen on phone; centred modal on wide (shares overlay CSS). -->
+    <!-- Label picker — Gmail's "Label as:" dropdown, anchored under the label icon on desktop and a
+         full-screen sheet on phone. Nothing is written until Apply; Esc or a click outside cancels. -->
+    <section class="bento-overlay bento-overlay--popover" id="label-picker-view" hidden>
+      <div class="bento-panel bento-panel--picker" role="dialog" aria-modal="true"
+           aria-labelledby="picker-title" tabindex="-1">
+        <div class="bento-picker__head">
+          <h2 class="bento-picker__title" id="picker-title">Label as:</h2>
+          <button class="pf-v6-c-button pf-m-plain bento-picker__close" type="button"
+                  id="picker-back" aria-label="Close">
+            <span class="bento-icon" aria-hidden="true">&#215;</span>
+          </button>
+        </div>
+        <div class="bento-picker__search">
+          <span class="pf-v6-c-form-control">
+            <input id="picker-filter" type="search" placeholder="Search labels"
+                   autocomplete="off" aria-label="Search labels">
+          </span>
+        </div>
+        <div id="picker-list" class="bento-picker__list" role="group" aria-label="Apply labels"></div>
+        <div id="picker-status" class="bento-settings__status" aria-live="polite"></div>
+        <form class="bento-picker__create" id="picker-create" novalidate hidden>
+          <span class="pf-v6-c-form-control">
+            <input id="picker-new-name" type="text" placeholder="New label name" autocomplete="off">
+          </span>
+          <button class="pf-v6-c-button pf-m-secondary pf-m-small" type="submit">
+            <span class="pf-v6-c-button__text">Create</span>
+          </button>
+        </form>
+        <div class="bento-picker__footer" id="picker-footer"></div>
+      </div>
+    </section>
+
+    <!-- Compose / reply editor. Full-screen on phone; right-hand sheet on wide.
+         A draft only leaves by the Send button (one token-gated path). -->
+    <section class="bento-overlay" id="editor-view" hidden>
+      <div class="bento-panel bento-panel--editor" role="dialog" aria-modal="true"
+           aria-labelledby="editor-title" tabindex="-1">
+        <header class="bento-panel__bar">
+          <button class="bento-back-btn" type="button"
+                  id="editor-back" aria-label="Close editor">
+            <span class="bento-icon" aria-hidden="true">&#8592;</span>
+          </button>
+          <div class="bento-panel__titles">
+            <h2 class="pf-v6-c-title pf-m-lg" id="editor-title">New message</h2>
+            <p class="bento-panel__subtitle" id="editor-status" aria-live="polite"></p>
+          </div>
+        </header>
+        <div class="bento-panel__content bento-editor">
+          <label class="bento-editor__row">
+            <span class="bento-editor__label">From</span>
+            <span class="pf-v6-c-form-control">
+              <select id="editor-from" aria-label="From account"></select>
+            </span>
+          </label>
+          <label class="bento-editor__row">
+            <span class="bento-editor__label">To</span>
+            <span class="pf-v6-c-form-control">
+              <input id="editor-to" type="text" autocomplete="off" aria-label="To">
+            </span>
+          </label>
+          <label class="bento-editor__row">
+            <span class="bento-editor__label">Cc</span>
+            <span class="pf-v6-c-form-control">
+              <input id="editor-cc" type="text" autocomplete="off" aria-label="Cc">
+            </span>
+          </label>
+          <label class="bento-editor__row">
+            <span class="bento-editor__label">Subject</span>
+            <span class="pf-v6-c-form-control">
+              <input id="editor-subject" type="text" autocomplete="off" aria-label="Subject">
+            </span>
+          </label>
+          <span class="pf-v6-c-form-control pf-m-resize-vertical bento-editor__bodywrap">
+            <textarea id="editor-body" rows="12" aria-label="Message body"></textarea>
+          </span>
+          <div class="bento-editor__actions">
+            <button class="pf-v6-c-button pf-m-primary" type="button" id="editor-send">
+              <span class="pf-v6-c-button__text">Send</span>
+            </button>
+            <button class="pf-v6-c-button pf-m-secondary" type="button" id="editor-ai">
+              <span class="pf-v6-c-button__text">Draft with AI</span>
+            </button>
+            <button class="pf-v6-c-button pf-m-link pf-m-danger" type="button" id="editor-discard">
+              <span class="pf-v6-c-button__text">Discard</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script src="/static/keymap.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

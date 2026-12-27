@@ -12,3 +12,6 @@ build/
 bento.local.toml
 *.local.toml
 mcp-token
+
+# Local inbox store written by `bento serve`.
+*.db
