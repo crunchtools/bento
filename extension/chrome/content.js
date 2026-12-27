@@ -1,0 +1,1300 @@
+// content.js — Bento Gmail scraper (https://mail.google.com/*).
+//
+// Loads after common.js in the same world and registers a "gmail" source.
+// Reads the currently-rendered thread list from the DOM; sends nothing but
+// message fields, never cookies or tokens.
+
+(function () {
+  "use strict";
+
+  // Needs common.js; guard against double-start on re-injection.
+  if (!window.Bento || window.__bentoGmailStarted) return;
+  window.__bentoGmailStarted = true;
+
+  var Bento = window.Bento;
+  var q = Bento.q;
+  var attr = Bento.attr;
+  var text = Bento.text;
+
+  // How far up from a row to look for Gmail's id attributes.
+  var GMAIL_ID_HOPS = 5;
+
+  // Read a single attribute off a row, its descendants, or a near ancestor.
+  // Gmail hangs its ids on the row element, on a descendant span, or on a
+  // wrapping ancestor depending on the view, so look in all three: own first,
+  // then subtree, then walk up a few ancestors.
+  function rowAttr(row, name) {
+    var own = attr(row, name);
+    if (own) return own;
+    var desc = null;
+    try {
+      desc = row.querySelector("[" + name + "]");
+    } catch (e) {
+      console.warn("Bento: row attr query failed for", name, e);
+      desc = null;
+    }
+    var dv = desc ? attr(desc, name) : "";
+    if (dv) return dv;
+    var node = row;
+    var hops = 0;
+    while (node && hops <= GMAIL_ID_HOPS) {
+      var av = attr(node, name);
+      if (av) return av;
+      node = node.parentElement;
+      hops++;
+    }
+    return "";
+  }
+
+  // A Gmail legacy hex id (thread or message) is the same 64-bit id as its "f" decimal
+  // (thread-f:/msg-f:), just base 16 vs base 10. Convert with BigInt so the >2^53 ids stay
+  // exact. "" for anything that is not pure hex, so a bad id yields no permmsgid URL.
+  function hexToDecimal(hex) {
+    if (!/^[0-9a-f]+$/i.test(hex || "")) return "";
+    try {
+      return BigInt("0x" + hex).toString(10);
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // Build the om ("show original") URL pair for one message. Primary keys on the
+  // msg-f decimal the caller passes (permmsgid=msg-f:<decimal>) -- callers pass the
+  // message's OWN id first, so the permmsgid targets that message; the fallback keys
+  // on the legacy hex thread id (th=<hex>). Either piece may be missing -> that URL is "".
+  function buildOmUrls(authuser, ik, threadFDecimal, legacyThreadHex) {
+    var base =
+      "https://mail.google.com/mail/u/" +
+      encodeURIComponent(authuser || "0") +
+      "/?ik=" +
+      encodeURIComponent(ik) +
+      "&view=om";
+    return {
+      primary: threadFDecimal
+        ? base + "&permmsgid=" + encodeURIComponent("msg-f:" + threadFDecimal)
+        : "",
+      fallback: legacyThreadHex
+        ? base + "&th=" + encodeURIComponent(legacyThreadHex)
+        : ""
+    };
+  }
+
+  // Self-check (reference, not executed):
+  //   buildOmUrls("1","abc","42","19aef").primary  ends with
+  //     "/mail/u/1/?ik=abc&view=om&permmsgid=msg-f%3A42"
+  //   buildOmUrls("1","abc","","19aef").fallback   ends with
+  //     "/mail/u/1/?ik=abc&view=om&th=19aef"
+
+  // The om ("show original") endpoint returns an HTML *viewer page*, not raw source. That page
+  // carries a "Download Original" link (view=att...&disp=comp) to the real RFC 822 bytes. Pull
+  // that link out so we can fetch and store the actual message source -- with real headers and
+  // a timezone-correct Date -- rather than the HTML wrapper. "" when no such link is present.
+  function downloadOriginalUrl(omHtml) {
+    var m = (omHtml || "").match(/href="([^"]*view=att[^"]*disp=comp[^"]*)"/i);
+    if (!m) return "";
+    var href = m[1].replace(/&amp;/g, "&");
+    try {
+      return new URL(href, location.origin).href;
+    } catch (e) {
+      return location.origin + (href.charAt(0) === "/" ? href : "/" + href);
+    }
+  }
+
+  // A fetched body looks like real RFC 822 source when it does NOT start with an HTML document
+  // tag (the om viewer page and Gmail error pages are HTML). Cheap guard so a redirect/HTML
+  // body never gets stored as a message's eml.
+  function looksLikeRawSource(text) {
+    return !!text && !/^\s*<(?:!doctype|html)/i.test(text);
+  }
+
+  // Read the three id attributes off a list row and normalise them. Fails soft:
+  // any missing attribute comes back "". hasThreadId/hasLegacyThread/hasLegacyMsg
+  // feed the diagnostics counters.
+  function readGmailIds(row) {
+    var threadIdRaw = rowAttr(row, "data-thread-id");
+    var legacyThreadHex = rowAttr(row, "data-legacy-thread-id");
+    var legacyMsgHex = rowAttr(row, "data-legacy-last-message-id");
+    // data-thread-id reads "#thread-f:<decimal>" (sometimes without the "#"); the
+    // om permmsgid wants just that decimal.
+    var fMatch = /thread-f:(\d+)/.exec(threadIdRaw || "");
+    return {
+      threadIdRaw: threadIdRaw,
+      threadFDecimal: fMatch ? fMatch[1] : "",
+      legacyThreadHex: legacyThreadHex,
+      legacyMsgHex: legacyMsgHex,
+      hasThreadId: !!threadIdRaw,
+      hasLegacyThread: !!legacyThreadHex,
+      hasLegacyMsg: !!legacyMsgHex
+    };
+  }
+
+  // --- Full-source (RFC 822) fetch via Gmail's "Show original" endpoint. ------
+  //
+  // From the content script we are same-origin to mail.google.com, so a
+  // credentialed fetch of the om ("original message") view returns the raw
+  // RFC 822 source using the user's own session. We never read cookies or
+  // tokens; the browser attaches the session itself. Anything that fails here
+  // leaves `eml` empty and the server falls back to the projected fields.
+
+  // Small concurrency so a 200-row inbox never fires 200 fetches at once.
+  var OM_FETCH_CONCURRENCY = 3;
+  var OM_FETCH_TIMEOUT_MS = 15000;
+
+  // The real ik ("id key", a per-session value Gmail bakes into its own URLs)
+  // lives on window.GLOBALS[9] in the PAGE (MAIN) world, which this isolated
+  // content script cannot read. Ask the service worker to run a MAIN-world
+  // injection in our own tab and hand the value back. Memoised to one round-trip
+  // per page load; falls back to scanning a rendered ik=<hex> URL out of the
+  // inline HTML when the injection returns "" or the channel fails. Always
+  // resolves.
+  var ikPromise = null;
+  function resolveIk() {
+    if (ikPromise) return ikPromise;
+    ikPromise = new Promise(function (resolve) {
+      var settled = false;
+      function finish(val) {
+        if (settled) return;
+        settled = true;
+        if (val) {
+          resolve(val);
+          return;
+        }
+        // Recover ik from a rendered URL in the DOM; it appears as ik=<hex>,
+        // sometimes escaped (ik=<hex> / ik%3D<hex>).
+        var html = document.documentElement
+          ? document.documentElement.innerHTML
+          : "";
+        var m = html.match(/ik(?:=|\\u003d|%3D)([0-9a-f]{6,})/i);
+        resolve((m && m[1]) || "");
+      }
+      try {
+        chrome.runtime.sendMessage({ type: "BENTO_GET_IK" }, function (resp) {
+          if (chrome.runtime.lastError) {
+            finish("");
+            return;
+          }
+          finish(resp && resp.ik ? String(resp.ik) : "");
+        });
+      } catch (e) {
+        finish("");
+      }
+    });
+    return ikPromise;
+  }
+
+  // authuser index from this tab's own /mail/u/<N>/ path; "" when absent (URL
+  // builders default to "0", the diag reports it verbatim). Each signed-in
+  // account has its own tab, so every content script uses ITS OWN tab's N.
+  function gmailAuthUser() {
+    var m = location.pathname.match(/\/mail\/u\/(\d+)\//);
+    return m ? m[1] : "";
+  }
+
+  // Per-scrape id-recovery stats, filled by scrapeGmail and read by sendDiag.
+  // These describe the scrape (row counts + which ids were present); enrichGmail
+  // adds the fetch outcome at send time.
+  var lastScrape = {
+    account_n: "",
+    rows: 0,
+    had_thread_id: 0,
+    had_legacy_thread: 0,
+    had_legacy_msg: 0
+  };
+
+  // Emit ONE privacy-safe diagnostic per batch so a single scrape tells us why id
+  // recovery did or did not work. It carries NO message content — no subjects,
+  // bodies, snippets, addresses, or label names — only counts, booleans, a status
+  // code, and a short status note. Routed through the worker, which POSTs it to
+  // BENTO_URL + "/api/diag" the same way batches are POSTed. Never throws.
+  function sendDiag(stats) {
+    try {
+      var diag = {
+        type: "gmail-id-recovery",
+        account_n: lastScrape.account_n,
+        rows: lastScrape.rows,
+        had_thread_id: lastScrape.had_thread_id,
+        had_legacy_thread: lastScrape.had_legacy_thread,
+        had_legacy_msg: lastScrape.had_legacy_msg,
+        ik_found: !!stats.ik_found,
+        fetched_ok: stats.fetched_ok,
+        fetch_failed: stats.fetch_failed,
+        last_fetch_status: stats.last_fetch_status,
+        note: stats.note || ""
+      };
+      console.warn(
+        "Bento gmail id-recovery:",
+        "rows=" + diag.rows,
+        "legacyMsgIds=" + diag.had_legacy_msg,
+        "ik=" + diag.ik_found,
+        "om_ok=" + diag.fetched_ok,
+        "om_fail=" + diag.fetch_failed,
+        "status=" + diag.last_fetch_status
+      );
+      chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: diag }, function () {
+        void chrome.runtime.lastError;
+      });
+    } catch (e) {
+      console.warn("Bento: diagnostic emit failed", e);
+      return;
+    }
+  }
+
+  // Fetch one om URL. Never rejects: resolves {ok, status, text}, with text only
+  // on a 2xx so a 404/redirect body never masquerades as message source.
+  function fetchOm(url) {
+    var controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = controller
+      ? setTimeout(function () {
+          controller.abort();
+        }, OM_FETCH_TIMEOUT_MS)
+      : null;
+    var opts = { credentials: "include" };
+    if (controller) opts.signal = controller.signal;
+    function done(value) {
+      if (timer) clearTimeout(timer);
+      return value;
+    }
+    return fetch(url, opts)
+      .then(function (res) {
+        var status = res.status;
+        var ok = res.ok;
+        return res.text().then(
+          function (txt) {
+            return done({ ok: ok, status: status, text: ok ? txt || "" : "" });
+          },
+          function () {
+            return done({ ok: false, status: status, text: "" });
+          }
+        );
+      })
+      .catch(function (err) {
+        console.warn("Bento: om fetch failed", err);
+        return done({ ok: false, status: 0, text: "" });
+      });
+  }
+
+  // common.js calls this after de-dup with ONLY the rows about to be sent, so we
+  // fetch full source for new/changed messages only. Fills msg.eml in place and
+  // ALWAYS resolves (never rejects) so sending proceeds regardless. It also emits
+  // exactly one privacy-safe diagnostic per batch (see sendDiag). The ik is
+  // resolved once per page load via the MAIN-world injection before any URL is
+  // built.
+  function enrichGmail(messages) {
+    return resolveIk().then(function (ik) {
+      var stats = {
+        ik_found: !!ik,
+        fetched_ok: 0,
+        fetch_failed: 0,
+        last_fetch_status: 0,
+        note: ik ? "" : "ik unavailable"
+      };
+      var authuser = gmailAuthUser();
+
+      function finish() {
+        // _omDecimal is a transient carried from scrape; never ship it.
+        for (var j = 0; j < messages.length; j++) {
+          try {
+            delete messages[j]._omDecimal;
+          } catch (delErr) {
+            console.warn("Bento: could not delete transient _omDecimal", delErr);
+            // JSON.stringify omits undefined-valued keys, so this still keeps the
+            // transient out of the shipped payload.
+            messages[j]._omDecimal = undefined;
+          }
+        }
+        sendDiag(stats);
+      }
+
+      if (!ik || !messages.length) {
+        finish();
+        return;
+      }
+
+      // Fetch each row's OWN message. When we have this message's own legacy id, key the om
+      // permmsgid on it and fetch ONLY that -- the thread-f permmsgid and th= URLs return the
+      // thread's FIRST message, which is exactly the duplicated-body bug, so we never substitute a
+      // sibling's source: a miss leaves the row for the next backfill rather than storing the wrong
+      // body. Only a message with no own id falls back to the thread-f permmsgid then the th= URL.
+      // A message counts as fetched_ok if an attempt returns 2xx text, else fetch_failed.
+      function enrichOne(msg) {
+        var msgDecimal = hexToDecimal(msg.source_message_id || "");
+        var threadDecimal = msg._omDecimal || "";
+        var st = msg.source_thread_id || "";
+        var legacyThreadHex = /^[0-9a-f]+$/i.test(st) ? st : "";
+        var attempts = [];
+        if (msgDecimal) {
+          attempts.push(buildOmUrls(authuser, ik, msgDecimal, "").primary);
+        } else {
+          var threadPrimary = buildOmUrls(authuser, ik, threadDecimal, legacyThreadHex);
+          if (threadPrimary.primary) attempts.push(threadPrimary.primary);
+          if (threadPrimary.fallback) attempts.push(threadPrimary.fallback);
+        }
+        if (!attempts.length) return Promise.resolve();
+        var idx = 0;
+        function tryNext() {
+          if (idx >= attempts.length) {
+            stats.fetch_failed++;
+            return Promise.resolve();
+          }
+          return fetchOm(attempts[idx++]).then(function (r) {
+            if (r.status) stats.last_fetch_status = r.status;
+            if (r.ok && r.text) {
+              // The om page loaded; follow its "Download Original" link to the raw RFC 822
+              // source and store THAT (not the HTML wrapper). Leave eml empty on any miss so
+              // the server composes from the projected fields rather than storing HTML.
+              var dl = downloadOriginalUrl(r.text);
+              if (!dl) {
+                if (!stats.note) stats.note = "no download-original link";
+                stats.fetch_failed++;
+                return;
+              }
+              return fetchOm(dl).then(function (raw) {
+                if (raw.status) stats.last_fetch_status = raw.status;
+                if (raw.ok && looksLikeRawSource(raw.text)) {
+                  msg.eml = raw.text;
+                  stats.fetched_ok++;
+                  return;
+                }
+                if (!stats.note) stats.note = "raw source status " + (raw.status || 0);
+                stats.fetch_failed++;
+              });
+            }
+            if (!stats.note) stats.note = "om status " + (r.status || 0);
+            return tryNext();
+          });
+        }
+        return tryNext();
+      }
+
+      var next = 0;
+      function worker() {
+        if (next >= messages.length) return Promise.resolve();
+        var msg = messages[next++];
+        return enrichOne(msg).then(worker, worker);
+      }
+      var runners = [];
+      var lanes = Math.min(OM_FETCH_CONCURRENCY, messages.length);
+      for (var i = 0; i < lanes; i++) runners.push(worker());
+      return Promise.all(runners).then(finish, finish);
+    });
+  }
+
+  // Backfill real RFC 822 source for messages Bento already holds but only has a composed
+  // shell for (body_text == ''). The worker hands us a small batch of {message_id, thread_hex};
+  // we fetch each via the SAME om path on-open uses, keying the permmsgid on the row's OWN
+  // message id first (thread-f and th= as fallbacks), and resolve [{message_id, eml}] for the
+  // ones that came back as real source. A miss simply isn't included, so the server leaves that
+  // row for the next pass. Never rejects.
+  function backfillBodies(bodies) {
+    return resolveIk().then(function (ik) {
+      var out = [];
+      var misses = [];
+      var attempted = 0;
+      var rateLimited = false;
+      if (!ik || !bodies || !bodies.length) {
+        return { bodies: out, attempted: attempted, rateLimited: rateLimited, misses: misses };
+      }
+      var authuser = gmailAuthUser();
+
+      function fetchOne(item) {
+        var hex = item && item.thread_hex ? String(item.thread_hex) : "";
+        var legacyThreadHex = /^[0-9a-f]+$/i.test(hex) ? hex : "";
+        // Fetch each row's OWN message. The server hands us message_hex -- the BARE legacy hex of
+        // this row's own message (message_id is the prefixed DB key "gmail:<hex>", which is NOT hex
+        // and must never be fed to hexToDecimal: that was the bug -- it returned "", we fell back to
+        // the thread id, and every row got the thread's first message). Key the permmsgid on the
+        // bare id and fetch ONLY that: the thread-f decimal and th= URLs return the first message,
+        // so we never substitute a sibling's source -- a miss leaves the row for the next backfill.
+        // Only a row with no own id falls back to the thread-f decimal then the th= URL.
+        var msgHex =
+          item.message_hex ||
+          (item.message_id ? String(item.message_id).split(":").pop() : "");
+        var msgDecimal = hexToDecimal(msgHex);
+        var threadDecimal = hexToDecimal(legacyThreadHex);
+        var attempts = [];
+        var sentId;
+        if (msgDecimal) {
+          attempts.push(buildOmUrls(authuser, ik, msgDecimal, "").primary);
+          sentId = "msg-f:" + msgDecimal;
+        } else {
+          var threadUrls = buildOmUrls(authuser, ik, threadDecimal, legacyThreadHex);
+          if (threadUrls.primary) attempts.push(threadUrls.primary);
+          if (threadUrls.fallback) attempts.push(threadUrls.fallback);
+          sentId = threadDecimal ? "thread msg-f:" + threadDecimal : "th:" + legacyThreadHex;
+        }
+        if (!attempts.length) return Promise.resolve();
+        attempted++;
+        var idx = 0;
+        function tryNext() {
+          if (idx >= attempts.length) {
+            // Attempted every URL and nothing usable came back: record a miss so the server backs the
+            // row off after a few tries instead of re-handing it out every cycle (the empty-body loop).
+            // A rate-limited run is dropped wholesale in result(), so a 429 never counts as a miss.
+            misses.push(item.message_id);
+            return Promise.resolve();
+          }
+          return fetchOm(attempts[idx++]).then(function (r) {
+            if (r.status === 429) rateLimited = true;
+            if (!r.ok || !r.text) return tryNext();
+            var dl = downloadOriginalUrl(r.text);
+            if (!dl) return tryNext();
+            return fetchOm(dl).then(function (raw) {
+              if (raw.status === 429) rateLimited = true;
+              if (raw.ok && looksLikeRawSource(raw.text)) {
+                // Report the id we keyed the fetch on alongside the source, so the server logs it
+                // next to the Message-ID it parses back -- the proof that each row fetched its own.
+                out.push({ message_id: item.message_id, sent_id: sentId, eml: raw.text });
+                return;
+              }
+              return tryNext();
+            });
+          });
+        }
+        return tryNext();
+      }
+
+      var next = 0;
+      function worker() {
+        if (next >= bodies.length) return Promise.resolve();
+        var item = bodies[next++];
+        return fetchOne(item).then(worker, worker);
+      }
+      var runners = [];
+      var lanes = Math.min(OM_FETCH_CONCURRENCY, bodies.length);
+      for (var i = 0; i < lanes; i++) runners.push(worker());
+      function result() {
+        // A rate-limited run is Gmail pushing back, not a message that can't be read: drop the misses so
+        // a 429 never burns a row's miss budget. The rows simply wait for the next, unthrottled pass.
+        if (rateLimited) misses = [];
+        return { bodies: out, attempted: attempted, rateLimited: rateLimited, misses: misses };
+      }
+      return Promise.all(runners).then(result, result);
+    });
+  }
+
+  // --- Gmail labels -----------------------------------------------------------
+  //
+  // Two outputs, both read purely from rendered DOM (no cookies/tokens):
+  //   1. A catalog of the user's labels from the left nav (name/path/colour).
+  //   2. Per-row label chips resolved to their label path.
+  // Gmail identifies a label by its PATH (nested with "/"), so the path is used
+  // as source_label_id in both. Every helper here fails soft to an empty result
+  // so a missing or restyled nav never breaks the row scrape or the om fetch.
+
+  // Gmail's built-in labels, keyed by lowercased leaf/path, skipped so only the
+  // user's own labels are mirrored. Category children live under #category/ and
+  // are already excluded by the #label/ href filter, but are listed here too so
+  // a row chip titled "Promotions" is skipped as well.
+  var GMAIL_SYSTEM_LABELS = Object.create(null);
+  (
+    "inbox sent drafts draft spam trash starred important snoozed scheduled " +
+    "chats outbox unread all all mail categories category social promotions " +
+    "updates forums everything else"
+  )
+    .split(" ")
+    .forEach(function (n) {
+      GMAIL_SYSTEM_LABELS[n] = true;
+    });
+  // "all mail" / "everything else" contain spaces; add them explicitly.
+  GMAIL_SYSTEM_LABELS["all mail"] = true;
+  GMAIL_SYSTEM_LABELS["everything else"] = true;
+
+  function isSystemLabelPath(path) {
+    if (!path) return true;
+    var leaf = path.split("/").pop();
+    return (
+      !!GMAIL_SYSTEM_LABELS[path.toLowerCase()] ||
+      !!GMAIL_SYSTEM_LABELS[leaf.toLowerCase()]
+    );
+  }
+
+  // Normalise a CSS colour (rgb()/rgba()/#rgb/#rrggbb) to "#rrggbb"; "" for
+  // anything unparseable or fully transparent.
+  function rgbToHex(c) {
+    if (!c) return "";
+    c = c.trim().toLowerCase();
+    if (c === "transparent") return "";
+    if (c.charAt(0) === "#") {
+      if (/^#[0-9a-f]{3}$/.test(c)) {
+        return "#" + c[1] + c[1] + c[2] + c[2] + c[3] + c[3];
+      }
+      return /^#[0-9a-f]{6}$/.test(c) ? c : "";
+    }
+    var m = c.match(
+      /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([0-9.]+)\s*)?\)/
+    );
+    if (!m) return "";
+    if (m[4] !== undefined && parseFloat(m[4]) === 0) return "";
+    function h(n) {
+      var s = (+n).toString(16);
+      return s.length === 1 ? "0" + s : s;
+    }
+    return "#" + h(m[1]) + h(m[2]) + h(m[3]);
+  }
+
+  // First inline background-color found within `scopeEl` as a hex string. The
+  // nav colour swatch carries its colour inline; the nav's own containers colour
+  // via CSS classes, so an inline style is a good signal for the dot. Optional —
+  // returns "" rather than guess.
+  function readSwatchColor(scopeEl) {
+    if (!scopeEl) return "";
+    try {
+      var els = scopeEl.querySelectorAll('[style*="background-color"]');
+      for (var i = 0; i < els.length; i++) {
+        var style = els[i].getAttribute("style") || "";
+        var m = style.match(/background-color:\s*([^;]+)/i);
+        if (!m) continue;
+        var hex = rgbToHex(m[1]);
+        if (hex) return hex;
+      }
+    } catch (e) {
+      console.warn("Bento: swatch colour read failed", e);
+      return "";
+    }
+    return "";
+  }
+
+  // Decode the label path out of a nav href "...#label/<encoded path>". Gmail
+  // url-encodes it (%2F = "/", "+" = space), and the visible nav text may show
+  // only the leaf, so the href is the source of truth for the full nested path.
+  function labelPathFromHref(href) {
+    var m = (href || "").match(/#label\/([^?&]+)/);
+    if (!m) return "";
+    var raw = m[1].replace(/\+/g, " ");
+    try {
+      return decodeURIComponent(raw);
+    } catch (e) {
+      return raw.replace(/%2F/gi, "/");
+    }
+  }
+
+  // Build the user-label catalog from the left nav.
+  function scrapeLabelCatalog() {
+    var catalog = [];
+    try {
+      var anchors = document.querySelectorAll('a[href*="#label/"]');
+      var seen = Object.create(null);
+      for (var i = 0; i < anchors.length; i++) {
+        var a = anchors[i];
+        var path = labelPathFromHref(a.getAttribute("href"));
+        if (!path || isSystemLabelPath(path) || seen[path]) continue;
+        seen[path] = true;
+        // Colour: the swatch is usually a sibling of the link, so widen the
+        // search from the anchor up a couple of ancestors.
+        var color = readSwatchColor(a);
+        var scope = a;
+        var hops = 0;
+        while (!color && scope && hops < 2) {
+          scope = scope.parentElement;
+          color = readSwatchColor(scope);
+          hops++;
+        }
+        // The exact "#label/..." hash Gmail uses in its own nav, so the sweep navigates
+        // with Gmail's own encoding rather than re-encoding the decoded path.
+        var hrefVal = a.getAttribute("href") || "";
+        var hashIdx = hrefVal.indexOf("#label/");
+        catalog.push({
+          source_label_id: path,
+          name: path.split("/").pop(),
+          path: path,
+          color: color || "",
+          hash: hashIdx >= 0 ? hrefVal.slice(hashIdx) : "#label/" + encodeURIComponent(path)
+        });
+      }
+    } catch (e) {
+      console.warn("Bento: label catalog scrape failed", e);
+      return [];
+    }
+    return catalog;
+  }
+
+  // Scrape the FULL user-label list from the #settings/labels table, which lists EVERY label
+  // regardless of the left nav's collapse state (a nav scrape missed deeply-nested Team labels). We
+  // must NOT expand the nav: Gmail persists expand/collapse per account server-side, so clicking
+  // carets would permanently alter Scott's real Gmail. Each row's name cell (div.alC) is the clean
+  // LEAF only (count is a separate span.rb) and carries no path; nesting is encoded purely as
+  // div.Zsjd8d's margin-left indent (0, 12, 24, ... one step per level), children following their
+  // parent in document order. We rebuild the full path with an indent stack: pop entries at >= this
+  // row's margin, join the rest plus this leaf. (System-label rows use div.al6, so they're skipped.)
+
+  // Read a row's visible label chips and return their label paths (ids). Gmail
+  // stores the full nested path in each chip's title attribute, which matches the
+  // catalog's source_label_id. Empty array when a row carries no user labels.
+  function readRowLabels(row) {
+    var out = [];
+    try {
+      var chips = row.querySelectorAll("div.ar div.at[title]");
+      if (!chips.length) chips = row.querySelectorAll("div.at[title]");
+      var seen = Object.create(null);
+      for (var i = 0; i < chips.length; i++) {
+        var title = (chips[i].getAttribute("title") || "").trim();
+        if (!title || isSystemLabelPath(title) || seen[title]) continue;
+        // Skip Gmail's label-overflow affordance ("+2", "2 more") so it never becomes a bogus label.
+        // Scott's mail carries at most 2 labels per message, so Gmail never actually truncates here;
+        // this is a guard for the day a message gains enough labels to overflow. True recovery of the
+        // hidden labels (a per-label search for just those rows) is deferred until that case exists.
+        if (/^\+\d+$/.test(title) || /^\d+\s+more$/i.test(title)) continue;
+        seen[title] = true;
+        out.push(title);
+      }
+    } catch (e) {
+      console.warn("Bento: row label read failed", e);
+      return [];
+    }
+    return out;
+  }
+
+  // When the scrape is of a label view (#label/<path>), every row in it belongs to that
+  // label whether or not Gmail draws the chip (it hides the chip for the label you are
+  // viewing). So resolve the current view's label path and fold it into each row's labels.
+  function currentViewLabelPath() {
+    // The hash can carry a page suffix on a swept label ("#label/Events/p2"); strip it before
+    // decoding so the label path is "Events", not "Events/p2".
+    var m = (location.hash || "").match(/#label\/([^?&]+)/);
+    if (!m) return "";
+    var seg = m[1].replace(/\/p\d+$/, "").replace(/\+/g, " ");
+    var path;
+    try {
+      path = decodeURIComponent(seg);
+    } catch (e) {
+      path = seg.replace(/%2F/gi, "/");
+    }
+    return path && !isSystemLabelPath(path) ? path : "";
+  }
+
+  // Gmail's system-folder views mapped to the reserved Bento label the server backs each folder
+  // with. When the sweep scrapes #starred/#sent/#drafts/#spam/#trash, every row belongs to that
+  // folder, so the reserved label is folded into each row (the server stores it in_inbox=0 for
+  // a non-inbox view). "" for any other view (including #inbox and #label/...).
+  var SYSTEM_FOLDER_LABELS = {
+    "#starred": "Starred",
+    "#sent": "Sent",
+    "#drafts": "Drafts",
+    "#spam": "Spam",
+    "#trash": "Trash"
+  };
+
+  function currentSystemFolderLabel() {
+    var h = (location.hash || "").replace(/\/p\d+$/, "");
+    return SYSTEM_FOLDER_LABELS[h] || "";
+  }
+
+  // Gmail's inbox categories, keyed by the #category/<token> hash. These are inbox mail (tabs),
+  // not separate folders; the server stores a category-view row in_inbox=1 and surfaces the
+  // category as a tab. Folded into each row like a system folder's label.
+  var CATEGORY_LABELS = {
+    primary: "Category/Primary",
+    social: "Category/Social",
+    promotions: "Category/Promotions",
+    updates: "Category/Updates",
+    forums: "Category/Forums"
+  };
+
+  function currentCategoryLabel() {
+    var h = (location.hash || "").replace(/\/p\d+$/, "");
+    var m = h.match(/^#category\/([a-z]+)/i);
+    return m ? CATEGORY_LABELS[m[1].toLowerCase()] || "" : "";
+  }
+
+  // The address this signed-in Gmail tab is logged in as (the first address in the account
+  // switcher's label), or "" when it can't be read. Used by the scrape and by WHOAMI so the
+  // worker can match an account's queued actions to the right background tab.
+  function currentAccountAddress() {
+    var acctEl =
+      q(document, 'a[aria-label*="Google Account"]') ||
+      q(document, '[aria-label*="Google Account"]') ||
+      q(document, 'a[href*="SignOutOptions"]');
+    if (!acctEl) return "";
+    var hay =
+      attr(acctEl, "aria-label") + " " + text(acctEl) + " " + attr(acctEl, "title");
+    // Match the address body only, so wrapping punctuation like the "(" in
+    // "Scott (scott@gmail.com)" never leaks into the stored account.
+    var addr = hay.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    return addr ? addr[0] : "";
+  }
+
+  function scrapeGmail() {
+    // The label to fold into every row: a user label's path when viewing one, else the reserved
+    // label of a system folder (#starred/#sent/...) when sweeping one. "" for the inbox.
+    var viewLabelPath =
+      currentViewLabelPath() || currentSystemFolderLabel() || currentCategoryLabel();
+    // Account: the first address in the account switcher's label.
+    var account = currentAccountAddress();
+
+    var rows = document.querySelectorAll("tr.zA");
+    var messages = [];
+    var hadThreadId = 0;
+    var hadLegacyThread = 0;
+    var hadLegacyMsg = 0;
+    for (var i = 0; i < rows.length && messages.length < Bento.MAX_ROWS; i++) {
+      var row = rows[i];
+      try {
+        var subject = text(q(row, ".y6 span.bog")) || text(q(row, ".y6"));
+        var nameSpan = q(row, ".yW span[name]");
+        var fromName =
+          attr(nameSpan, "name") ||
+          text(nameSpan) ||
+          text(q(row, ".yW span[email]")) ||
+          text(q(row, ".zF"));
+        var fromAddress = attr(
+          q(row, ".yW span[email]") || q(row, "span[email]"),
+          "email"
+        );
+        // Only skip a row that has neither a sender nor a subject.
+        if (!subject && !fromName && !fromAddress) continue;
+        // Ids FIRST, straight off the row (no computed/hash fallback). Emitting
+        // the real legacy message id as source_message_id is what stops the
+        // derived-id fallback and fixes de-dup, even if the om fetch later fails.
+        var ids = readGmailIds(row);
+        if (ids.hasThreadId) hadThreadId++;
+        if (ids.hasLegacyThread) hadLegacyThread++;
+        if (ids.hasLegacyMsg) hadLegacyMsg++;
+        var dateEl = q(row, ".xW span[title]") || q(row, ".xW span");
+        messages.push({
+          // ONLY the label chips Gmail actually drew on this row. We no longer fold the current
+          // view's label in: the URL hash moves before the list re-renders, so a stale render would
+          // stamp the view's label onto rows that aren't in it. Label membership is rebuilt from the
+          // confirmed #search/label:X path instead. readRowLabels fails soft to [].
+          source_labels: readRowLabels(row),
+          source: "gmail",
+          // Per-MESSAGE id (stable across scrapes), so the server de-dups one
+          // email to one row; the thread id stays separate for grouping.
+          source_message_id: ids.legacyMsgHex,
+          // Prefer the legacy hex thread id; keep today's raw data-thread-id
+          // fallback so a row missing the legacy attr still groups.
+          source_thread_id: ids.legacyThreadHex || ids.threadIdRaw,
+          from_name: fromName,
+          from_address: fromAddress,
+          subject: subject,
+          // Unread drives the bold list treatment. Gmail marks UNREAD rows with the "zE" class
+          // (bold) and READ rows with "yO"; a row is unread exactly when it carries zE. A render
+          // with neither class falls through to read, which is the safe default (never flag read
+          // mail as unread). The server refreshes this on every in:inbox sweep, both directions.
+          unread: row.classList.contains("zE"),
+          date: attr(dateEl, "title") || text(dateEl),
+          snippet: text(q(row, ".y2")).replace(/^\s*-\s*/, ""),
+          body_text: "",
+          body_html: "",
+          // Full RFC 822 source, filled by enrichGmail after de-dup; "" when the
+          // om fetch is unavailable and the server uses the projected fields.
+          eml: "",
+          // Transient: the thread-f decimal for the om permmsgid. enrichGmail
+          // reads and then deletes it, so it never ships to the server.
+          _omDecimal: ids.threadFDecimal
+        });
+      } catch (rowErr) {
+        // Skip this single malformed row and keep scraping the rest. This is a
+        // per-row guard, not a catch-all that would flatten the whole scrape
+        // into an empty result.
+        continue;
+      }
+    }
+    // Record this scrape's id-recovery stats for the diagnostic sent at send time.
+    lastScrape = {
+      account_n: gmailAuthUser(),
+      rows: messages.length,
+      had_thread_id: hadThreadId,
+      had_legacy_thread: hadLegacyThread,
+      had_legacy_msg: hadLegacyMsg
+    };
+    // Label catalog rides alongside the rows as a top-level batch field.
+    return {
+      account: account,
+      messages: messages,
+      labels: scrapeLabelCatalog(),
+      // The view this scrape came from (e.g. "#inbox", "#label/Events"), read from the page's
+      // OWN hash at the moment of scraping -- never from what a sweep intended. A bare or empty
+      // hash means Gmail hasn't routed the view yet (the sweep tab loads before the SPA settles):
+      // report it as unknown ("") so the server leaves existing rows alone and defaults new ones
+      // OUT of the inbox, instead of lumping an unresolved All-Mail render into the inbox.
+      view: /^#\w/.test(location.hash || "") ? location.hash : ""
+    };
+  }
+
+  // --- Gmail through its own sync service ---------------------------------------------------
+  //
+  // Bento changes and reads Gmail with the requests Gmail's web client sends, from THIS tab, through
+  // gmail-sync.js in the page (MAIN) world, which holds the session. Nothing opens a tab, loads a page
+  // or clicks a control: hidden sweep and drain tabs got the account locked for unusual activity.
+
+  var GM_TIMEOUT_MS = 30000;
+  // One list request covers the inbox window; a result this full may have more, so it is incomplete.
+  var INBOX_LIST_MAX = 1000;
+  var gmSeq = 0;
+
+  // Ask gmail-sync.js for one thing; resolves its reply, or {status: 0, error} on timeout.
+  function gm(kind, extra) {
+    return new Promise(function (resolve) {
+      gmSeq += 1;
+      var id = "bento-" + Date.now() + "-" + gmSeq;
+      var timer = setTimeout(function () {
+        window.removeEventListener("message", onReply);
+        resolve({ status: 0, error: kind + " timed out" });
+      }, GM_TIMEOUT_MS);
+      function onReply(event) {
+        var answer = event.data;
+        if (event.source !== window || !answer || answer.bento !== "gm-resp" || answer.id !== id) return;
+        clearTimeout(timer);
+        window.removeEventListener("message", onReply);
+        resolve(answer);
+      }
+      window.addEventListener("message", onReply);
+      window.postMessage(Object.assign({ bento: "gm-req", id: id, kind: kind }, extra || {}), location.origin);
+    });
+  }
+
+  function decimalToHex(dec) {
+    if (!/^[0-9]+$/.test(dec || "")) return "";
+    return BigInt(dec).toString(16);
+  }
+
+  // One diag line per mirrored action step (counts/flags only, never content), so a stalled or
+  // failing Gmail mirror can be read from the server log.
+  function actionDiag(fields) {
+    try {
+      fields.type = "gmail-action";
+      chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: fields }, function () { void chrome.runtime.lastError; });
+    } catch (e) { console.warn("Bento: action diag failed", e); }
+  }
+
+  // Poll until test() is truthy or the timeout elapses; resolve the matched node or null.
+  function waitFor(test, timeoutMs) {
+    return new Promise(function (resolve) {
+      var deadline = Date.now() + (timeoutMs || 6000);
+      (function tick() {
+        var hit = null;
+        try { hit = test(); } catch (e) { console.warn("Bento: waitFor predicate threw", e); hit = null; }
+        if (hit) { resolve(hit); return; }
+        if (Date.now() > deadline) { resolve(null); return; }
+        setTimeout(tick, 200);
+      })();
+    });
+  }
+
+  // Each Bento action as the Gmail labels it adds and removes on every message of the thread.
+  // Gmail's system labels: ^i inbox, ^k trash, ^u unread, ^t starred, ^t_z snoozed.
+  var ACTION_LABELS = {
+    archive: { add: [], remove: ["^i"] },
+    trash: { add: ["^k"], remove: ["^i", "^t_z"] },
+    read: { add: [], remove: ["^u"] },
+    unread: { add: ["^u"], remove: [] },
+    star: { add: ["^t"], remove: [] },
+    unstar: { add: [], remove: ["^t"] },
+    unsnooze: { add: ["^i"], remove: ["^t_z"] }
+  };
+
+  // Gmail's internal id ('^x_N') for each of ``paths``, starting from ``known`` (the ids the server
+  // already holds for this account). An unknown path is found by searching for it (one request each,
+  // one at a time) and taking the user label every returned thread carries; if more than one does,
+  // the ids already known for other paths are set aside. Shared by relabel and the label learning on
+  // a full inbox read. Resolves {ids, error}: error names the first path left unresolved.
+  function resolveLabelIds(paths, known) {
+    var ids = Object.assign({}, known || {});
+    var chain = Promise.resolve("");
+    paths.forEach(function (path) {
+      chain = chain.then(function (error) {
+        if (ids[path]) return error;
+        var query = 'label:"' + String(path).replace(/"/g, "") + '"';
+        return gm("list", { query: query, count: 10 }).then(function (resp) {
+          if (resp.status !== 200 || !Array.isArray(resp.threads) || !resp.threads.length) {
+            return error || "Gmail label id unknown for " + path;
+          }
+          // A thread matches when any of its messages carries the label, so intersect per thread.
+          var common = null;
+          resp.threads.forEach(function (t) {
+            var carried = {};
+            (t.messages || []).forEach(function (m) {
+              (m.labels || []).forEach(function (l) { if (/^\^x_/.test(l)) carried[l] = true; });
+            });
+            common = common === null ? Object.keys(carried)
+              : common.filter(function (l) { return carried[l]; });
+          });
+          var taken = Object.keys(ids).filter(function (p) { return p !== path; }).map(function (p) { return ids[p]; });
+          if (common.length !== 1) common = common.filter(function (l) { return taken.indexOf(l) < 0; });
+          if (common.length !== 1) return error || "Gmail label id unknown for " + path;
+          ids[path] = common[0];
+          return error;
+        });
+      });
+    });
+    return chain.then(function (error) { return { ids: ids, error: error }; });
+  }
+
+  // Apply one action as one label change on each of its Gmail threads. The server sends each
+  // thread's message ids (Gmail ignores a change that names none); a thread it has none for falls
+  // back to the thread id, which is also its first message's id. Label paths to add ('relabel') or
+  // remove (relabel, and the @-labels a delabel or archive stripped, once the mirror is live) are
+  // resolved to Gmail ids, folded into the same change, and reported back as label_ids. In dry run
+  // the @-labels are only reported as dry_run_labels. Resolves {id, ok, error}.
+  function applyAction(a) {
+    if (a.action === "snooze") return snoozeThread(a);
+    var labelOnly = a.action === "relabel" || a.action === "delabel";
+    var base = ACTION_LABELS[a.action] || (labelOnly ? { add: [], remove: [] } : null);
+    if (!base) return Promise.resolve({ id: a.id, ok: false, error: "unsupported action: " + a.action });
+    var removeLabels = Array.isArray(a.remove_labels) ? a.remove_labels : [];
+    var live = a.remove_labels_dry_run === false;
+    var dryRunLabels = !live && removeLabels.length ? removeLabels : null;
+    var addPaths = a.action === "relabel" && Array.isArray(a.add_labels) ? a.add_labels : [];
+    var removePaths = live ? removeLabels : [];
+    if (!addPaths.length && !removePaths.length) {
+      // Nothing for Gmail: a dry-run (or mirror-off) delabel only reports what it would strip.
+      if (labelOnly) return Promise.resolve({ id: a.id, ok: true, error: "", dry_run_labels: dryRunLabels });
+      return mutateThreads(a, base, dryRunLabels);
+    }
+    return resolveLabelIds(addPaths.concat(removePaths), a.label_ids).then(function (resolved) {
+      // A label-only action fails on a label it can't name; an archive or trash still goes ahead
+      // without the @-labels it couldn't resolve, so a label id never rolls back an archive.
+      if (resolved.error && labelOnly) return { id: a.id, ok: false, error: resolved.error, label_ids: resolved.ids };
+      function idsOf(paths) {
+        return paths.map(function (p) { return resolved.ids[p]; }).filter(Boolean);
+      }
+      var change = { add: base.add.concat(idsOf(addPaths)), remove: base.remove.concat(idsOf(removePaths)) };
+      return mutateThreads(a, change, null).then(function (r) {
+        r.label_ids = resolved.ids;
+        return r;
+      });
+    });
+  }
+
+  // Snooze the action's Gmail thread until a.wake_ms (Gmail wakes it itself then). Gmail's snooze
+  // names the thread's latest message as well as all of them.
+  function snoozeThread(a) {
+    var hex = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : [])[0];
+    var messages = ((a.gmail_messages || {})[hex] || [hex]).map(hexToDecimal).filter(Boolean);
+    var latest = hexToDecimal(a.gmail_latest_message || hex);
+    if (!hex || !latest || !messages.length || !a.wake_ms) {
+      return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread or wake time to snooze" });
+    }
+    var request = { thread: hexToDecimal(hex), messages: messages, latest: latest, wakeMs: a.wake_ms };
+    return sendToGmail(a, "snooze", request, 1, {});
+  }
+
+  // Send one gmail-sync.js request for action ``a`` over ``threads`` threads and turn Gmail's answer
+  // into the action's result, with ``extra`` fields added on success.
+  function sendToGmail(a, kind, request, threads, extra) {
+    return gm(kind, request).then(function (resp) {
+      actionDiag({ step: kind, action: a.action, threads: threads, status: resp.status });
+      if (resp.status !== 200) {
+        return { id: a.id, ok: false, error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
+      }
+      return Object.assign({ id: a.id, ok: true, error: "" }, extra);
+    });
+  }
+
+  // One mutate adding labels.add and removing labels.remove on every message of the action's threads.
+  function mutateThreads(a, labels, dryRunLabels) {
+    var byThread = a.gmail_messages || {};
+    var changes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).map(function (hex) {
+      var messages = Array.isArray(byThread[hex]) && byThread[hex].length ? byThread[hex] : [hex];
+      return {
+        thread: hexToDecimal(hex),
+        messages: messages.map(hexToDecimal).filter(Boolean),
+        add: labels.add,
+        remove: labels.remove
+      };
+    }).filter(function (change) { return change.thread && change.messages.length; });
+    if (!changes.length) return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread to change" });
+    return sendToGmail(a, "mutate", { changes: changes }, changes.length, { dry_run_labels: dryRunLabels });
+  }
+
+  // One Gmail search (in:inbox, in:sent) since cutoffMs, in one list request: every message of every
+  // matching thread. Returns {ok, error, rows, ids, complete}: rows for /api/ingest, ids (legacy
+  // hex) for the inbox truth.
+  function readGmailList(folderQuery, cutoffMs) {
+    var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
+    var query = folderQuery + (afterSec ? " after:" + afterSec : "");
+    return gm("list", { query: query, count: INBOX_LIST_MAX }).then(function (resp) {
+      if (resp.status !== 200 || !Array.isArray(resp.threads)) {
+        return { ok: false, error: resp.error || "Gmail answered " + resp.status };
+      }
+      var rows = [];
+      var ids = [];
+      resp.threads.forEach(function (t) {
+        var threadHex = decimalToHex(t.thread);
+        t.messages.forEach(function (m) {
+          var hex = decimalToHex(m.id);
+          if (!hex || !threadHex) return;
+          ids.push(hex);
+          rows.push({
+            source: "gmail",
+            source_message_id: hex,
+            source_thread_id: threadHex,
+            from_name: m.name,
+            from_address: m.email,
+            subject: t.subject,
+            unread: m.labels.indexOf("^u") >= 0,
+            // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
+            gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
+            ts: m.ts ? m.ts / 1000 : null,
+            snippet: m.snippet,
+            body_text: "",
+            body_html: "",
+            eml: ""
+          });
+        });
+      });
+      return { ok: true, error: "", rows: rows, ids: ids, complete: resp.threads.length < INBOX_LIST_MAX };
+    });
+  }
+
+  // --- Sending a Gmail draft through Gmail's own compose, in this already-open tab -------------
+  //
+  // A Gmail web send can't be replayed (its commit carries a token Gmail's own script mints), so Bento
+  // drives Gmail's compose in the account's open tab; never a new tab or window. Gmail's own Reply /
+  // Reply all / Forward sets In-Reply-To / References. Success needs the compose to close or Gmail's
+  // "Message sent"; after the Send click nothing is answered retry, since the mail may have gone out.
+
+  // The inline Reply / Reply-all / Forward controls at the foot of a conversation. The .ams.bk*
+  // classes are Gmail's long-stable markup; aria-label is the fallback.
+  var REPLY_CONTROLS = {
+    reply: ["span.ams.bkH", '[role="button"][aria-label^="Reply"]'],
+    reply_all: ["span.ams.bkG", '[role="button"][aria-label*="all"]'],
+    forward: ["span.ams.bkI", '[role="button"][aria-label^="Forward"]']
+  };
+  var COMPOSE_BODY = 'div[aria-label="Message Body"],div[g_editable="true"]';
+  var SEND_BUTTON = '[role="button"][data-tooltip^="Send"],[role="button"][aria-label^="Send"]';
+  var SEND_CONFIRM_MS = 15000;
+
+  // Gmail's controls answer the full mouse sequence, not a bare click().
+  function press(el) {
+    ["mousedown", "mouseup", "click"].forEach(function (type) {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
+    });
+  }
+
+  function setInputValue(el, value) {
+    var proto = el.tagName === "TEXTAREA"
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  // Put text at the START of Gmail's contenteditable body, firing the events Gmail listens for. Never
+  // select-all: a forward's body holds the forwarded message, and a compose may hold a signature.
+  function setEditableText(el, text) {
+    el.focus();
+    var range = document.createRange();
+    range.setStart(el, 0);
+    range.collapse(true);
+    var selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (!document.execCommand("insertText", false, text)) {
+      el.insertBefore(document.createTextNode(text), el.firstChild);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    }
+  }
+
+  // The compose a body belongs to: its nearest ancestor holding a Send button, or null once the
+  // search climbs past this compose (an ancestor holding another compose body is not ours).
+  function composeOf(bodyEl) {
+    var node = bodyEl && bodyEl.parentElement;
+    while (node && node.querySelectorAll(COMPOSE_BODY).length === 1 && !node.querySelector(SEND_BUTTON)) {
+      node = node.parentElement;
+    }
+    return node && node.querySelectorAll(COMPOSE_BODY).length === 1 ? node : null;
+  }
+
+  // The reply/forward controls Gmail is showing (their labels and classes, never message text), so a
+  // compose that won't open says what Bento had to choose from.
+  function replyControlsSeen() {
+    var seen = Array.prototype.map.call(
+      document.querySelectorAll('span.ams,[role="button"][aria-label*="eply" i],[role="button"][aria-label*="orward" i]'),
+      function (n) { return n.getAttribute("aria-label") || n.className; }
+    );
+    return seen.slice(-8).join("|") || "none";
+  }
+
+  // Open the compose the draft needs: resolves {body} with its body element, or {why} it couldn't.
+  // A new message uses Gmail's Compose button; a reply opens the thread in place (#all/<hex>, no
+  // reload) and presses Reply / Reply all / Forward on its latest message.
+  function openCompose(draft) {
+    if (draft.kind === "compose") {
+      var button = q(document, '[gh="cm"]');
+      if (button) press(button);
+      else location.hash = location.hash.split("?")[0] + "?compose=new";
+      return waitFor(function () { return q(document, COMPOSE_BODY); }, 9000).then(function (body) {
+        return body ? { body: body } : { why: "Gmail's compose window did not open" };
+      });
+    }
+    var hex = draft.gmail_thread_id || String(draft.thread_id || "").replace(/^gmail:/, "");
+    if (!/^[0-9a-f]+$/i.test(hex)) return Promise.resolve({ why: "no Gmail thread for this draft" });
+    location.hash = "#all/" + hex;
+    var sels = (REPLY_CONTROLS[draft.kind] || REPLY_CONTROLS.reply).join(",");
+    return waitFor(function () { return q(document, 'h2[data-legacy-thread-id="' + hex + '"]'); }, 10000)
+      .then(function (opened) {
+        if (!opened) return { why: "the conversation did not open in the Gmail tab" };
+        return waitFor(function () { return q(document, sels); }, 4000).then(function (ctrl) {
+          if (!ctrl) return { why: "no " + draft.kind + " button found (controls: " + replyControlsSeen() + ")" };
+          var all = document.querySelectorAll(sels);
+          press(all[all.length - 1] || ctrl);
+          return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
+            return body ? { body: body }
+              : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
+          });
+        });
+      });
+  }
+
+  // The whole compose a body sits in, recipients and subject included: a new message's dialog, else
+  // the widest ancestor still holding just this one compose body and no page chrome. The recipient
+  // rows sit above the body, outside the part composeOf() finds around the body and Send button.
+  function composeWindow(bodyEl, compose) {
+    var dialog = bodyEl.closest('[role="dialog"]');
+    if (dialog) return dialog;
+    var node = compose;
+    while (node.parentElement && node.parentElement.querySelectorAll(COMPOSE_BODY).length === 1 &&
+           !node.parentElement.querySelector('[role="main"],[role="navigation"],[role="search"]')) {
+      node = node.parentElement;
+    }
+    return node;
+  }
+
+  // The labels of a compose's input fields (Gmail's UI words, never what is typed in them), so a
+  // field Bento can't find says what Gmail calls its fields now.
+  function fieldLabels(compose) {
+    return Array.prototype.map.call(compose.querySelectorAll("input,textarea"), function (f) {
+      return f.getAttribute("aria-label") || f.getAttribute("name") || f.type;
+    }).filter(Boolean).slice(0, 8).join("|");
+  }
+
+  // Type a recipient list into the compose's To or Cc field (revealing Cc first). Resolves false
+  // when the field never appears; an empty value needs no field.
+  function fillRecipients(compose, name, value) {
+    if (!value) return Promise.resolve(true);
+    var sel = 'input[aria-label^="' + name + '" i],textarea[name="' + name + '"],input[name="' + name + '"],' +
+      '[name="' + name + '"] input';
+    var reveal = name === "cc" && !q(compose, sel) && q(compose, '[aria-label^="Add Cc" i],[data-tooltip^="Add Cc" i]');
+    if (reveal) press(reveal);
+    return waitFor(function () { return q(compose, sel); }, 3000).then(function (field) {
+      if (!field) return false;
+      field.focus();
+      setInputValue(field, value);
+      field.blur(); // Gmail turns the typed addresses into recipients when the field loses focus
+      return true;
+    });
+  }
+
+  // Fill the opened compose: recipients and subject for a new message (To for a forward), then
+  // the body, checked to have landed. Resolves "" when ready to send, else what went wrong.
+  function fillCompose(draft, compose, bodyEl) {
+    var isNew = draft.kind === "compose";
+    var to = isNew || draft.kind === "forward" ? draft.to : "";
+    return fillRecipients(compose, "to", to).then(function (toOk) {
+      if (!toOk) return "To field not found (fields: " + fieldLabels(compose) + ")";
+      return fillRecipients(compose, "cc", isNew ? draft.cc : "").then(function (ccOk) {
+        if (!ccOk) return "Cc field not found (fields: " + fieldLabels(compose) + ")";
+        var subject = q(compose, 'input[name="subjectbox"]');
+        if (isNew && draft.subject && !subject) return "Subject field not found";
+        if (isNew && draft.subject) setInputValue(subject, draft.subject);
+        var body = draft.body || "";
+        setEditableText(bodyEl, body);
+        return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(function () {
+          var got = bodyEl.innerText || bodyEl.textContent || "";
+          return body.trim() && got.indexOf(body.trim().slice(0, 24)) < 0 ? "body did not land in the compose" : "";
+        });
+      });
+    });
+  }
+
+  // Send one Gmail draft from this tab. Resolves {ok, error} or, when now is not the moment,
+  // {ok: false, retry: true, error}. Puts back the view it found and marks the tab to reload when
+  // Scott next looks at it.
+  function sendGmailDraft(draft) {
+    if (!document.hidden) return Promise.resolve({ ok: false, retry: true, error: "Gmail tab is in view" });
+    if (document.querySelector('[g_editable="true"]')) {
+      return Promise.resolve({ ok: false, retry: true, error: "a compose is open in the Gmail tab" });
+    }
+    var savedHash = location.hash;
+    function finish(result) {
+      if (location.hash !== savedHash) location.hash = savedHash;
+      return gm("refresh").then(function () { return result; });
+    }
+    return openCompose(draft).then(function (opened) {
+      if (!opened.body) return { ok: false, error: opened.why };
+      var bodyEl = opened.body;
+      var inner = composeOf(bodyEl);
+      if (!inner) return { ok: false, error: "Gmail compose opened but Bento couldn't find its Send button" };
+      var compose = composeWindow(bodyEl, inner);
+      return fillCompose(draft, compose, bodyEl).then(function (problem) {
+        if (problem) {
+          // Close a new-message overlay (Gmail keeps it as a draft) so it can't block the next send.
+          var close = q(compose, '[aria-label^="Save & close" i]');
+          if (close) press(close);
+          return { ok: false, error: problem };
+        }
+        press(q(compose, SEND_BUTTON));
+        return waitFor(function () {
+          return !document.contains(bodyEl) || Array.prototype.some.call(
+            document.querySelectorAll('[role="alert"]'),
+            function (n) { return /message sent/i.test(n.textContent || ""); }
+          );
+        }, SEND_CONFIRM_MS).then(function (sent) {
+          return sent ? { ok: true, error: "" } : { ok: false, error: "Gmail did not confirm the send; check Sent before retrying" };
+        });
+      });
+    }).then(finish, function (err) {
+      return finish({ ok: false, error: "send failed: " + String(err) + "; check Sent before retrying" });
+    });
+  }
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message) return;
+    if (message.type === "BENTO_WHOAMI") {
+      sendResponse({ account: currentAccountAddress() });
+      return false;
+    }
+    if (message.type === "BENTO_APPLY_ACTIONS") {
+      // Apply the batch in order, then press Gmail's Refresh once so this tab shows the result.
+      var actions = Array.isArray(message.actions) ? message.actions : [];
+      var results = [];
+      actionDiag({ step: "batch", count: actions.length });
+      gm("ready").then(function (state) {
+        if (!state.ready) {
+          return actions.map(function (a) { return { id: a.id, ok: false, error: "Gmail session not ready" }; });
+        }
+        var chain = Promise.resolve();
+        actions.forEach(function (a) {
+          chain = chain.then(function () { return applyAction(a); }).then(function (r) { results.push(r); });
+        });
+        return chain.then(function () { return gm("refresh"); }).then(function () { return results; });
+      }).then(function (done) {
+        actionDiag({ step: "batch-done", count: done.length });
+        sendResponse({ results: done });
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_READ_INBOX" || message.type === "BENTO_READ_SENT") {
+      var folderQuery = message.type === "BENTO_READ_SENT" ? "in:sent" : "in:inbox";
+      readGmailList(folderQuery, typeof message.cutoffMs === "number" ? message.cutoffMs : 0).then(function (r) {
+        r.account = currentAccountAddress();
+        sendResponse(r);
+      }, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_RESOLVE_LABELS") {
+      // Learn Gmail ids for the few labels the server asked about (at most five per full read).
+      var learnPaths = Array.isArray(message.paths) ? message.paths.slice(0, 5) : [];
+      resolveLabelIds(learnPaths, message.known || {}).then(function (r) { sendResponse({ ids: r.ids }); });
+      return true; // async response
+    }
+    if (message.type === "BENTO_SEND_GMAIL") {
+      sendGmailDraft(message.draft || {}).then(function (r) { sendResponse(r); });
+      return true; // async response
+    }
+    if (message.type === "BENTO_BACKFILL_BODIES") {
+      var bodies = Array.isArray(message.bodies) ? message.bodies : [];
+      backfillBodies(bodies).then(function (r) {
+        sendResponse({ bodies: r.bodies, attempted: r.attempted, rateLimited: r.rateLimited, misses: r.misses });
+      });
+      return true; // async response
+    }
+  });
+
+  Bento.start("gmail", scrapeGmail, enrichGmail);
+})();
