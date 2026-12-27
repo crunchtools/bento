@@ -1,0 +1,300 @@
+// common.js — shared runtime for the Bento content scripts.
+//
+// Listed FIRST in each content_scripts entry (Gmail and Slack), so it runs in
+// the same isolated world as the source-specific scraper that follows and hands
+// it a small toolkit on window.Bento. It wires up the page-side sync triggers (a
+// MutationObserver on the message list, a "scrape now" message from the service
+// worker, and the phone-refresh long-poll it holds itself) and forwards only
+// new/changed rows to the worker, which does the actual ingest POST so
+// host_permissions bypass page CORS.
+//
+// The long-poll to GET /api/sync/wait is held HERE, in the content script,
+// rather than in the service worker: a persistent open Gmail/Slack tab stays
+// alive, whereas Chrome suspends the MV3 worker, which left the container
+// believing no browser was connected. host_permissions includes
+// http://127.0.0.1:8765/* so this cross-origin GET is allowed from the content
+// script.
+//
+// It reads your own data with your own logged-in session, read-only, and your credentials never
+// leave the page. Mostly that means scraping what the page already rendered. Where a backfill needs
+// more than the DOM shows (Gmail's "view=om" raw source; Slack's web API for older DMs/threads), it
+// makes SAME-ORIGIN fetches from the logged-in tab, so the session cookie rides along as it does for
+// the page's own requests. Any token read for this (Slack's xoxc) stays in content-script memory --
+// never sent to Bento, stored, or logged -- and only read-only API methods are ever called; nothing
+// is ever posted or modified. Sending mail/messages stays on the explicit composer path.
+
+(function () {
+  "use strict";
+
+  // Re-injection guard: the service worker may inject these files into a tab
+  // that already loaded them from the manifest. Run once per world.
+  if (window.Bento) return;
+
+  var MAX_ROWS = 200;
+  var OBSERVER_DEBOUNCE_MS = 600;
+
+  // Phone-refresh long-poll held by the content script (see file header). The extension's
+  // version rides along as ?v=, so the container knows which build is installed and when it
+  // last checked in (Settings flags a stale extension).
+  var EXT_VERSION =
+    (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "";
+  var SYNC_WAIT_URL =
+    "http://127.0.0.1:8765/api/sync/wait?v=" + encodeURIComponent(EXT_VERSION);
+  var SYNC_HANDLED_URL =
+    "http://127.0.0.1:8765/api/sync/handled?v=" + encodeURIComponent(EXT_VERSION);
+  var SYNC_ERROR_BACKOFF_MS = 3000;
+
+  function text(el) {
+    if (!el) return "";
+    var t = el.textContent;
+    return t ? t.trim() : "";
+  }
+
+  function attr(el, name) {
+    if (!el) return "";
+    var v = el.getAttribute(name);
+    return v ? v.trim() : "";
+  }
+
+  // First match within a root, null-safe on the root. Selectors are static
+  // literals, so querySelector cannot throw.
+  function q(root, sel) {
+    return root ? root.querySelector(sel) : null;
+  }
+
+  // Content-based fingerprint so we only forward new or changed rows.
+  function rowSignature(source, msg) {
+    return [
+      source,
+      msg.source_message_id || "",
+      msg.subject || "",
+      msg.snippet || "",
+      msg.date || ""
+    ].join("|");
+  }
+
+  // Wire the page-side triggers for one source. `scrapeAll` returns
+  // {account, messages:[...]} for every rendered row; de-dup happens here.
+  // `enrich` is optional: an async hook given ONLY the post-de-dup rows about to
+  // be sent, so a source can fetch extra per-row data (Gmail's full source) for
+  // new/changed messages only. It mutates the rows in place and must resolve.
+  function start(source, scrapeAll, enrich) {
+    var seen = Object.create(null);
+    var debounceTimer = null;
+    var observer = null;
+    var stopped = false;
+
+    // An orphaned content script -- one left in a Gmail/Slack tab that was open across an extension
+    // update -- loses its connection to the (now replaced) service worker. chrome.runtime.id throws
+    // or is undefined once that happens. Such a script must shut down completely rather than keep
+    // long-polling Bento forever: before this guard, orphans were the "extra copies" hammering the
+    // 426 gate. Checked before every poll/fetch; also tripped by a 426 (that copy is stale).
+    function isContextGone() {
+      try {
+        return !chrome.runtime || !chrome.runtime.id;
+      } catch (e) {
+        return true;
+      }
+    }
+
+    function shutdown() {
+      if (stopped) return;
+      stopped = true;
+      try {
+        if (observer) observer.disconnect();
+      } catch (e) {
+        void e;
+      }
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+    }
+
+    // `forceAll` sends every scraped row regardless of the de-dup cache, and skips the
+    // per-row enrichment. The label sweep uses it: a row already stored from the inbox view
+    // must still be re-sent when seen in a label view so the server records that label and
+    // its (non-inbox) membership -- the content fingerprint does not include the view, so
+    // de-dup would otherwise drop it. Re-fetching its full source is pointless (the server
+    // keeps the stored eml), so enrichment is skipped to keep the sweep fast and light.
+    function syncNow(manual, forceAll, reconcile) {
+      // An orphaned script (extension updated out from under this tab) must not scrape or send.
+      if (stopped || isContextGone()) { shutdown(); return; }
+      // Default reconcile to true for ordinary scrapes; the sweep passes false on inbox pages.
+      if (reconcile === undefined) reconcile = true;
+      // scrapeAll guards each row itself and never returns a silent default, so
+      // a catastrophic failure here propagates rather than masquerading as an
+      // empty inbox.
+      var scraped = scrapeAll();
+      var fresh = [];
+      for (var i = 0; i < scraped.messages.length; i++) {
+        var sig = rowSignature(source, scraped.messages[i]);
+        if (!forceAll && seen[sig]) continue;
+        seen[sig] = true;
+        fresh.push(scraped.messages[i]);
+      }
+      // A manual "sync now" still reports back (so the worker can confirm it);
+      // automatic ticks with nothing new stay silent.
+      if (!fresh.length && !manual && !forceAll) return;
+
+      function send() {
+        chrome.runtime.sendMessage(
+          {
+            type: "BENTO_BATCH",
+            source: source,
+            account: scraped.account || "",
+            account_name: scraped.account_name || "",
+            messages: fresh,
+            labels: scraped.labels || [],
+            view: scraped.view || "",
+            // reconcile:false on a paged inbox page -- the sweep reconciles once at the end
+            // over the complete set, so no single page archives the rest.
+            reconcile: reconcile,
+            manual: !!manual
+          },
+          function () {
+            // Reading lastError clears the "no response" warning; the worker
+            // handles the result and needs no reply here.
+            void chrome.runtime.lastError;
+          }
+        );
+      }
+
+      // Enrich the fresh rows (if the source asked for it) before sending; send
+      // regardless of enrich success so a failed enrichment never drops a batch.
+      // A forceAll (sweep) send skips enrichment -- see syncNow's note.
+      if (enrich && fresh.length && !forceAll) {
+        enrich(fresh).then(send, send);
+      } else {
+        send();
+      }
+    }
+
+    // Let the source-specific script drive a scrape+send of the current view (the sweep uses
+    // this after navigating to each inbox page / label). opts.forceAll bypasses de-dup and
+    // enrichment; opts.manual reports back even when nothing is new; opts.reconcile:false marks
+    // a paged inbox page so the server does not reconcile off it.
+    window.Bento.syncNow = function (opts) {
+      opts = opts || {};
+      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false);
+    };
+
+    function schedule() {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(function () {
+        debounceTimer = null;
+        syncNow(false);
+      }, OBSERVER_DEBOUNCE_MS);
+    }
+
+    // Trigger 1: the list mutates (new mail, navigation) -> debounced sync.
+    observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true
+    });
+
+    // Trigger 2: the service worker pokes us (periodic alarm, manual toolbar
+    // click) -> immediate sync.
+    chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+      if (!message || message.type !== "BENTO_SCRAPE_NOW") return;
+      syncNow(!!message.manual);
+      sendResponse({ ok: true });
+    });
+
+    // Trigger 3: hold a long-poll to the container, HERE in the persistent tab so
+    // it survives (unlike the suspended MV3 worker). It resolves {sync:true} when
+    // the web client's Refresh is hit -> scrape and send now; {sync:false} after
+    // the server's timeout -> just re-open. Either way re-open immediately; on a
+    // network error back off then re-open so the channel self-heals when Bento
+    // returns. Multiple open tabs each hold one wait; the server wakes all and
+    // ingest is idempotent, so that is fine.
+    function longPoll() {
+      // Stop entirely if this script was orphaned by an extension update: no context, no polling.
+      if (stopped) return;
+      if (isContextGone()) { shutdown(); return; }
+      fetch(SYNC_WAIT_URL)
+        .then(function (res) {
+          // 426 = this copy is older than the served build. STOP everything -- disconnect the
+          // observer and timers too, not just the poll -- and flag it (the worker shows a badge);
+          // the stale copy must not keep driving the tab with old logic. The legitimate copy
+          // upgrades itself via the worker's /api/version check.
+          if (res.status === 426) {
+            try {
+              chrome.runtime.sendMessage({ type: "BENTO_OUTDATED" }, function () {
+                void chrome.runtime.lastError;
+              });
+            } catch (e) { void e; }
+            shutdown();
+            return null; // stop: do not re-poll
+          }
+          if (!res.ok) throw new Error("sync/wait HTTP " + res.status);
+          return res.json();
+        })
+        .then(function (data) {
+          if (data === null) return; // outdated (426): stopped, do not re-poll
+          if (data && data.sync) {
+            syncNow(false);
+            // A Bento Refresh also kicks the worker to run a quick add-only inbox-truth pass, so new
+            // inbox mail (and fresh membership) shows at once -- the foreground scrape alone can't set
+            // inbox membership. Best-effort; the worker debounces.
+            try {
+              chrome.runtime.sendMessage({ type: "BENTO_REFRESH" }, function () {
+                void chrome.runtime.lastError;
+              });
+            } catch (refreshErr) {
+              void refreshErr;
+            }
+            // Ack the refresh so the phone's Refresh reads "up to date" even when the scrape
+            // had nothing new (otherwise the server waits, then reports "didn't respond").
+            try {
+              fetch(SYNC_HANDLED_URL, { method: "POST" }).catch(function (err) { console.warn("Bento: sync-ack failed", err);});
+            } catch (ackErr) {
+              void ackErr;
+            }
+          }
+          // Server-queued sweep (web "Resync now" / Connectors / a dev-seat curl): relay it to the
+          // worker, which runs the full or quick sweep. Best-effort; the worker guards against overlap.
+          if (data && data.sweep) {
+            try {
+              chrome.runtime.sendMessage(
+                { type: "BENTO_TRIGGER_SWEEP", full: data.sweep.full !== false,
+                  account: data.sweep.account || "" },
+                function () { void chrome.runtime.lastError; }
+              );
+            } catch (sweepErr) {
+              void sweepErr;
+            }
+          }
+          // Self-update: the server says a newer build is served (or Scott asked). Tell the
+          // worker to reload the extension; it reloads the open mail/Slack tabs on restart.
+          if (data && data.reload) {
+            try {
+              chrome.runtime.sendMessage({ type: "BENTO_RELOAD_EXTENSION" }, function () {
+                void chrome.runtime.lastError;
+              });
+            } catch (reloadErr) {
+              void reloadErr;
+            }
+          }
+          longPoll();
+        })
+        .catch(function (err) {
+          console.warn("Bento: sync/wait poll failed", err);
+          setTimeout(longPoll, SYNC_ERROR_BACKOFF_MS);
+        });
+    }
+    longPoll();
+
+    // Initial pass once the list has had a moment to render.
+    schedule();
+  }
+
+  window.Bento = {
+    MAX_ROWS: MAX_ROWS,
+    text: text,
+    attr: attr,
+    q: q,
+    start: start
+  };
+})();
