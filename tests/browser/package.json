@@ -1,0 +1,13 @@
+{
+  "name": "bento-browser-tests",
+  "private": true,
+  "description": "Playwright harness driving the Bento web UI through Scott's everyday flows.",
+  "scripts": {
+    "bootstrap": "node bootstrap.cjs",
+    "test": "playwright test"
+  },
+  "dependencies": {
+    "@playwright/test": "^1.49.0",
+    "@sparticuz/chromium": "^158.0.0"
+  }
+}

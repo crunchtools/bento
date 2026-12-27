@@ -100,8 +100,9 @@ ignore = ["TRY003", "PLR2004"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests may assert freely (S101), use literals (PLR2004), import inside tests
-# (PLC0415), build wide fixture helpers (PLR0913), and use compound asserts (PT018).
-"tests/*" = ["S101", "PLR2004", "PLC0415", "PLR0913", "PT018"]
+# (PLC0415), build wide fixture helpers (PLR0913), use compound asserts (PT018),
+# and spawn subprocesses to drive the app (S603 trusted args, S607 tool on PATH).
+"tests/*" = ["S101", "PLR2004", "PLC0415", "PLR0913", "PT018", "S603", "S607"]
 # The emoji map is DATA: its keys/values are the literal glyphs (ℹ, ➕, ➖, …), so the
 # "ambiguous unicode" check (RUF001) fires on every entry by design. Suppress it file-wide.
 "src/bento/emoji.py" = ["RUF001"]
