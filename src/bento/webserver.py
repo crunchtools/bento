@@ -697,7 +697,7 @@ class BentoApp:
                         "from_address": m.from_address,
                         "to": m.to,
                         # Gmail: To and Cc as [{name, address}] from the message's own headers, for the
-                        # header's "to me, Steffen, +3" line and its expanded list.
+                        # header's "to me, Jo, +3" line and its expanded list.
                         "recipients": _recipients_json(m.eml, m.to) if m.source == "gmail" else {"to": [], "cc": []},
                         "subject": m.subject,
                         "date": m.date,

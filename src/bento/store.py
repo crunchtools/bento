@@ -1432,7 +1432,7 @@ class Store:
         # the one exception: the Slack API backfill resolves the REAL name from users.info and marks it
         # ``from_name_sourced`` -- that is authoritative and always wins; a DOM scrape (which reads
         # whatever Slack rendered, a handle or a real name) only FILLS an empty name. So the two passes
-        # can never flip a sender between "Rich Henshall" and "rhenshal" on successive runs.
+        # can never flip a sender between "Lee Sample" and "lsample" on successive runs.
         if message.from_name_sourced and projected.from_name:
             from_name = projected.from_name
         elif message.source != "gmail" and existing is not None and str(existing["from_name"]):
@@ -4709,6 +4709,7 @@ class Store:
         return result
 
     def get_draft(self, draft_id: int) -> dict[str, Any] | None:
+        """The draft as a dict (see ``_draft_dict`` for its shape), or None when ``draft_id`` is unknown."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
         return self._draft_dict(row) if row is not None else None
@@ -4767,6 +4768,7 @@ class Store:
         return self.get_draft(draft_id)
 
     def delete_draft(self, draft_id: int) -> bool:
+        """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
             self._conn.commit()

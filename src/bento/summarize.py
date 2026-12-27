@@ -62,6 +62,7 @@ _BRIEF_SYSTEM = (
 
 
 def is_redhat(account: str) -> bool:
+    """True when ``account`` is a Red Hat address -- its (lowercased) form ends with @redhat.com."""
     return (account or "").lower().endswith(REDHAT_SUFFIX)
 
 

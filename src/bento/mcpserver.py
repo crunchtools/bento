@@ -74,7 +74,7 @@ _TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "The full label path, e.g. 'organizations/Customers/Deutsche Bank'.",
+                    "description": "The full label path, e.g. 'organizations/Customers/Example Corp'.",
                 },
                 "limit": {
                     "type": "integer",

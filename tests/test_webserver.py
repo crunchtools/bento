@@ -954,7 +954,7 @@ def test_gmail_messages_carry_to_and_cc_from_their_headers(app: BentoApp) -> Non
         [webserver.IngestMessage(subject="Plans", source_message_id="m1", source_thread_id="t1")],
     )
     eml = (
-        "From: Ann <ann@example.com>\r\nTo: you@example.com, Steffen Ott <steffen@example.com>\r\n"
+        "From: Ann <ann@example.com>\r\nTo: you@example.com, Jo Example <jo@example.com>\r\n"
         'Cc: "Lee, Kim" <kim@example.com>\r\nSubject: Plans\r\n\r\nhi'
     )
     store._conn.execute("UPDATE messages SET eml = ?", (eml,))
@@ -964,7 +964,7 @@ def test_gmail_messages_carry_to_and_cc_from_their_headers(app: BentoApp) -> Non
     recipients = detail["messages"][0]["recipients"]
     assert recipients["to"] == [
         {"name": "", "address": "you@example.com"},
-        {"name": "Steffen Ott", "address": "steffen@example.com"},
+        {"name": "Jo Example", "address": "jo@example.com"},
     ]
     assert recipients["cc"] == [{"name": "Lee, Kim", "address": "kim@example.com"}]
 

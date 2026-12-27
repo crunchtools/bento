@@ -229,7 +229,7 @@ def test_slack_row_reingest_takes_new_to_and_name(store: Store) -> None:
                 source="slack",
                 source_message_id="s1",
                 source_thread_id="C1",
-                from_name="rhenshal",
+                from_name="lsample",
                 from_name_sourced=True,
             )
         ],
@@ -241,16 +241,16 @@ def test_slack_row_reingest_takes_new_to_and_name(store: Store) -> None:
                 source="slack",
                 source_message_id="s1",
                 source_thread_id="C1",
-                from_name="Rich Henshall",
+                from_name="Lee Sample",
                 from_name_sourced=True,
-                to="Mark Thacker, me",
+                to="Max Placeholder, me",
             )
         ],
     )
     detail = store.get_thread("slack:C1")
     assert detail is not None
-    assert detail.messages[0].from_name == "Rich Henshall"
-    assert detail.messages[0].to == "Mark Thacker, me"
+    assert detail.messages[0].from_name == "Lee Sample"
+    assert detail.messages[0].to == "Max Placeholder, me"
 
 
 def test_slack_scrape_never_overwrites_api_resolved_name(store: Store) -> None:
@@ -264,9 +264,9 @@ def test_slack_scrape_never_overwrites_api_resolved_name(store: Store) -> None:
                 source="slack",
                 source_message_id="s1",
                 source_thread_id="C1",
-                from_name="Rich Henshall",
+                from_name="Lee Sample",
                 from_name_sourced=True,
-                to="Mark Thacker, me",
+                to="Max Placeholder, me",
             )
         ],
     )
@@ -277,14 +277,14 @@ def test_slack_scrape_never_overwrites_api_resolved_name(store: Store) -> None:
                 source="slack",
                 source_message_id="s1",
                 source_thread_id="C1",
-                from_name="rhenshal",  # a DOM scrape: not sourced, no to-line
+                from_name="lsample",  # a DOM scrape: not sourced, no to-line
             )
         ],
     )
     detail = store.get_thread("slack:C1")
     assert detail is not None
-    assert detail.messages[0].from_name == "Rich Henshall"  # API name wins
-    assert detail.messages[0].to == "Mark Thacker, me"  # to-line preserved
+    assert detail.messages[0].from_name == "Lee Sample"  # API name wins
+    assert detail.messages[0].to == "Max Placeholder, me"  # to-line preserved
 
 
 def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
@@ -296,8 +296,8 @@ def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
         [
             IngestMessage(
                 source_message_id="g1",
-                from_name="Mark Thacker",
-                from_address="mthacker@example.com",
+                from_name="Max Placeholder",
+                from_address="mplaceholder@example.com",
                 subject="Hello",
             )
         ],
@@ -309,15 +309,15 @@ def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
                 source="slack",
                 source_message_id="s1",
                 source_thread_id="C1",
-                from_name="Rich Henshall",
+                from_name="Lee Sample",
                 from_name_sourced=True,
-                to="@mthacker, @nobody, me",
+                to="@mplaceholder, @nobody, me",
             )
         ],
     )
     detail = store.get_thread("slack:C1")
     assert detail is not None
-    assert detail.messages[0].to == "Mark Thacker, nobody, me"
+    assert detail.messages[0].to == "Max Placeholder, nobody, me"
 
 
 def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
@@ -822,12 +822,12 @@ def test_migrate_rehomes_split_grid_group_dm(tmp_path: Path) -> None:
                 "",
                 [
                     IngestMessage(
-                        from_name="rhenshal",
+                        from_name="lsample",
                         subject="hi",
                         source="slack",
                         source_message_id=ts,
                         source_thread_id=ts,  # the bug: each message under its own ts
-                        chip="#mpdm-rhenshal--thacker--mccarty-1",
+                        chip="#mpdm-lsample--mplaceholder--mccarty-1",
                         permalink=f"https://x.slack.com/archives/C0CSXB2CMKL/p{ts.replace('.', '')}",
                     )
                 ],
@@ -856,47 +856,47 @@ def test_migrate_rehomes_split_grid_group_dm(tmp_path: Path) -> None:
 _THREAD_HEX = "1a284131cbe52824"
 
 _EML_MSG1 = (
-    "From: Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg>\r\n"
+    "From: Rae Placeholder <rae@example.net>\r\n"
     'To: "smccarty@redhat.com" <smccarty@redhat.com>\r\n'
-    'Cc: "hello.pairie@gmail.com" <hello.pairie@gmail.com>\r\n'
+    'Cc: "hello.rae@example.com" <hello.rae@example.com>\r\n'
     "Subject: Compiler-enforced security for applications on RHEL\r\n"
     "Date: Thu, 17 Dec 2026 12:55:58 +0000\r\n"
-    "Message-ID: <msg1@ntu.edu.sg>\r\n"
+    "Message-ID: <msg1@example.net>\r\n"
     'Content-Type: text/plain; charset="utf-8"\r\n'
     "\r\n"
-    "Hi Scott,\r\n\r\nI'm Pairie Koh. Would you be available for a quick chat?\r\n\r\nBest,\r\nPairie\r\n"
+    "Hi Scott,\r\n\r\nI'm Rae Placeholder. Would you be available for a quick chat?\r\n\r\nBest,\r\nRae\r\n"
 )
 
 _EML_MSG2 = (
     "From: Scott McCarty <smccarty@redhat.com>\r\n"
-    "To: Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg>\r\n"
-    'Cc: "hello.pairie@gmail.com" <hello.pairie@gmail.com>\r\n'
+    "To: Rae Placeholder <rae@example.net>\r\n"
+    'Cc: "hello.rae@example.com" <hello.rae@example.com>\r\n'
     "Subject: Re: Compiler-enforced security for applications on RHEL\r\n"
     "Date: Sat, 19 Dec 2026 22:08:55 -0500\r\n"
-    "Message-ID: <msg2@mail.gmail.com>\r\n"
-    "In-Reply-To: <msg1@ntu.edu.sg>\r\n"
-    "References: <msg1@ntu.edu.sg>\r\n"
+    "Message-ID: <msg2@example.com>\r\n"
+    "In-Reply-To: <msg1@example.net>\r\n"
+    "References: <msg1@example.net>\r\n"
     'Content-Type: text/plain; charset="utf-8"\r\n'
     "\r\n"
-    "Pairie,\r\n    Do you have an open source repository?\r\n\r\nKind Regards\r\nScott M\r\n\r\n"
-    "On Thu, Dec 17, 2026 at 7:56 AM Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg> wrote:\r\n"
-    "> Hi Scott,\r\n> Would you be available for a quick chat?\r\n> Best,\r\n> Pairie\r\n"
+    "Rae,\r\n    Do you have an open source repository?\r\n\r\nKind Regards\r\nScott M\r\n\r\n"
+    "On Thu, Dec 17, 2026 at 7:56 AM Rae Placeholder <rae@example.net> wrote:\r\n"
+    "> Hi Scott,\r\n> Would you be available for a quick chat?\r\n> Best,\r\n> Rae\r\n"
 )
 
 _EML_MSG3 = (
-    'From: "Pairie.K" <hellopairie@gmail.com>\r\n'
+    'From: "Rae.P" <rae.p@example.com>\r\n'
     "To: Scott McCarty <smccarty@redhat.com>\r\n"
-    "Cc: Pairie Koh Yujie <pairie.kohyj@ntu.edu.sg>\r\n"
+    "Cc: Rae Placeholder <rae@example.net>\r\n"
     "Subject: Re: Compiler-enforced security for applications on RHEL\r\n"
     "Date: Sun, 27 Dec 2026 10:21:31 +0800\r\n"
-    "Message-ID: <msg3@mail.gmail.com>\r\n"
-    "In-Reply-To: <msg2@mail.gmail.com>\r\n"
-    "References: <msg1@ntu.edu.sg> <msg2@mail.gmail.com>\r\n"
+    "Message-ID: <msg3@example.com>\r\n"
+    "In-Reply-To: <msg2@example.com>\r\n"
+    "References: <msg1@example.net> <msg2@example.com>\r\n"
     'Content-Type: text/plain; charset="utf-8"\r\n'
     "\r\n"
-    "HI Scott,\r\nSorry for the late reply. We don't have an open-source repository yet.\r\n\r\nBest,\r\nPairie\r\n\r\n"
+    "HI Scott,\r\nSorry for the late reply. We don't have an open-source repository yet.\r\n\r\nBest,\r\nRae\r\n\r\n"
     "On Sun, Dec 20, 2026 at 11:09 AM Scott McCarty <smccarty@redhat.com> wrote:\r\n"
-    "> Pairie,\r\n>     Do you have an open source repository?\r\n"
+    "> Rae,\r\n>     Do you have an open source repository?\r\n"
 )
 
 
@@ -920,13 +920,13 @@ def test_multimessage_thread_stores_each_message_with_its_own_source(store: Stor
 
     # Oldest-first, each with its OWN sender -- including the owner's own reply in the middle.
     assert [m.from_address for m in msgs] == [
-        "pairie.kohyj@ntu.edu.sg",
+        "rae@example.net",
         "smccarty@redhat.com",
-        "hellopairie@gmail.com",
+        "rae.p@example.com",
     ]
     # Each with its OWN recipients (the list scrape has none; these come from the per-message source).
     assert "smccarty@redhat.com" in msgs[0].to
-    assert "pairie.kohyj@ntu.edu.sg" in msgs[1].to
+    assert "rae@example.net" in msgs[1].to
     assert "smccarty@redhat.com" in msgs[2].to
 
     # Each with its OWN timestamp, honouring the three different offsets (+0000/-0500/+0800).
@@ -951,7 +951,7 @@ def test_set_message_body_derives_recipients_sender_and_time(store: Store) -> No
     detail = store.get_thread(f"gmail:{_THREAD_HEX}")
     assert detail is not None
     msg = detail.messages[0]
-    assert msg.from_address == "pairie.kohyj@ntu.edu.sg"  # sender from the real source
+    assert msg.from_address == "rae@example.net"  # sender from the real source
     assert "smccarty@redhat.com" in msg.to  # recipients the list view never had
     assert msg.timestamp == "2026-12-17T12:55:58+00:00"  # the real Date header, not a locale string
     assert "quick chat" in msg.body_text
@@ -1060,15 +1060,15 @@ def test_resync_identity_from_eml_rederives_sender_and_thread_size(store: Store)
                 source="gmail",
                 source_message_id="old",
                 source_thread_id=_THREAD_HEX,
-                from_name="Pairie",
-                from_address="pairie.kohyj@ntu.edu.sg",
+                from_name="Rae",
+                from_address="rae@example.net",
             )
         ],
     )
     # Stamp the real source directly with the stale list identity and no thread-size estimate, the way
     # the old backfill left the row (bypassing set_message_body, which would already re-derive it).
     store._conn.execute(
-        "UPDATE messages SET eml = ?, from_name = 'Pairie', from_address = 'pairie.kohyj@ntu.edu.sg',"
+        "UPDATE messages SET eml = ?, from_name = 'Rae', from_address = 'rae@example.net',"
         " expected_count = 0 WHERE message_id = 'gmail:old'",
         (_EML_MSG2,),
     )
@@ -1371,8 +1371,8 @@ def test_backfilled_sender_comes_from_source_and_owner_renders_me(store: Store) 
                 source="gmail",
                 source_message_id="s2",
                 source_thread_id=_THREAD_HEX,
-                from_name="Pairie",
-                from_address="pairie.kohyj@ntu.edu.sg",
+                from_name="Rae",
+                from_address="rae@example.net",
             )
         ],
     )
