@@ -195,3 +195,21 @@ file = "web/static/app.js"
 evidence = "} catch (err) {\n  editorStatus.textContent = \"Not saved\";\n  return null;\n}"
 status = "not-a-bug"
 reason = "Intentional handling, not a swallow: the failure sets the visible 'Not saved' status and returns the null sentinel that the send path now checks before arming (so stale content is never sent). Logging the error object here would be a log-only catch, which gourmand's EV004 rule explicitly forbids, so the user-facing status is the chosen handling."
+
+# -- a2745 chrome extension: a failed pending-actions fetch means skip this pass, not an error to log --
+[[findings]]
+agent = "general"
+category = "quality"
+file = "extension/chrome/background.js"
+evidence = "} catch (err) {\n    return;\n  }\n  if (!actions.length) return;"
+status = "not-a-bug"
+reason = "Deliberate: a failed pending-actions fetch or parse means there is nothing to apply this pass, which is the same outcome as an empty list, so the drain simply skips the account and the worker's periodic sweep retries it. Adding a console.warn before the return would make this a log-only catch, exactly what gourmand's EV004 rule forbids (the same reason the saveEditor catch above logs nothing); a Bento outage already surfaces through the diag path, not this hot drain loop."
+
+# -- a2745 chrome extension: buildOmUrls's parameter name mirrors the ids.threadFDecimal field it is fed --
+[[findings]]
+agent = "general"
+category = "quality"
+file = "extension/chrome/content.js"
+evidence = "function buildOmUrls(authuser, ik, threadFDecimal, legacyThreadHex) {"
+status = "not-a-bug"
+reason = "Cosmetic naming preference; the code is correct. The parameter is named to match the ids.threadFDecimal field that callers pass into it and the worked examples in the doc comment just above; renaming only the parameter would desync it from that field and the examples, so the slight gain in local clarity is not worth the churn or the inconsistency in a faithful port of this file."

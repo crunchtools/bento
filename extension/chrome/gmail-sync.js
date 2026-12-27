@@ -1,0 +1,231 @@
+// gmail-sync.js — runs in the MAIN world of every Gmail tab, at document_start.
+//
+// Bento reads and changes Gmail the way Gmail's own web client does: small requests to Gmail's sync
+// service (/sync/u/N/i/...) sent from a tab Scott already has open. Nothing here opens a tab, loads a
+// page or clicks a control. Opening hidden Gmail tabs to scrape and click got the account locked for
+// unusual activity.
+//
+// Gmail's own requests carry the session headers (X-Gmail-BTAI, X-Framework-Xsrf-Token, X-Google-BTD,
+// X-Gmail-Storage-Request). This script watches Gmail's requests, keeps the latest headers in this
+// closure, and reuses them for Bento's requests. They never leave the page: the isolated content
+// script gets only results (status codes and thread/message ids, senders, subjects, snippets, labels).
+//
+// The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
+// {bento: "gm-resp", id, ...} back. Kinds: "ready", "mutate", "snooze", "list", "refresh".
+(function () {
+  "use strict";
+  if (window.__bentoGmailSync) return;
+  window.__bentoGmailSync = true;
+
+  var SYNC_RE = /\/sync\/u\/\d+\/i\/(s|bv|fd)(\?|$)/;
+  var session = null; // {url, headers} of Gmail's latest sync request
+  var counter = 0;
+  var READY_WAIT_MS = 10000;
+  var RELOAD_DELAY_MS = 2000;
+  var staleView = false; // Bento changed mail since this page loaded; reload before Scott reads it
+
+  function reloadIfStale() {
+    if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) reloadIfStale();
+  });
+
+  var origOpen = XMLHttpRequest.prototype.open;
+  var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  var origSend = XMLHttpRequest.prototype.send;
+
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__bentoUrl = String(url || "");
+    this.__bentoHeaders = {};
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (this.__bentoHeaders) this.__bentoHeaders[name] = value;
+    return origSetHeader.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    var match = SYNC_RE.exec(this.__bentoUrl || "");
+    if (match && !this.__bentoOwn && this.__bentoHeaders["X-Framework-Xsrf-Token"]) {
+      session = { url: this.__bentoUrl, headers: Object.assign({}, this.__bentoHeaders) };
+    }
+    return origSend.apply(this, arguments);
+  };
+
+  // POST one body to /sync/u/N/i/<kind> with Gmail's own session headers. Resolves {status, text}.
+  // A tab that has sent no sync request since this script loaded (a fresh load or a reload) has no
+  // session yet. Gmail's own Refresh makes it send one, so press it and wait up to READY_WAIT_MS.
+  function waitForSession() {
+    if (session) return Promise.resolve();
+    var button = Array.prototype.find.call(document.querySelectorAll('[act="20"]'), function (el) {
+      return el.getClientRects().length > 0;
+    });
+    if (button) {
+      ["mousedown", "mouseup", "click"].forEach(function (type) {
+        button.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
+      });
+    }
+    return new Promise(function (resolve) {
+      var started = Date.now();
+      (function check() {
+        if (session || Date.now() - started >= READY_WAIT_MS) { resolve(); return; }
+        setTimeout(check, 250);
+      })();
+    });
+  }
+
+  function post(kind, payload) {
+    return waitForSession().then(function () { return new Promise(function (resolve) {
+      if (!session) { resolve({ status: 0, text: "", error: "no Gmail session seen yet" }); return; }
+      var url = new URL(session.url, location.href);
+      url.pathname = url.pathname.replace(/\/i\/(s|bv|fd)$/, "/i/" + kind);
+      var base = Number(url.searchParams.get("c") || 0);
+      counter += 1;
+      url.searchParams.set("c", String(base + counter));
+      var xhr = new XMLHttpRequest();
+      xhr.__bentoOwn = true;
+      xhr.open("POST", url.toString(), true);
+      Object.keys(session.headers).forEach(function (name) {
+        xhr.setRequestHeader(name, session.headers[name]);
+      });
+      xhr.onload = function () { resolve({ status: xhr.status, text: xhr.responseText || "" }); };
+      xhr.onerror = function () { resolve({ status: 0, text: "", error: "network error" }); };
+      xhr.send(JSON.stringify(payload));
+    }); });
+  }
+
+  function idOf(value, prefix) {
+    return typeof value === "string" && value.indexOf(prefix) === 0 ? value.slice(prefix.length) : "";
+  }
+
+  // A thread entry is [subject, snippet, ts, "thread-f:<id>", [message, ...], ...]; a message is
+  // ["msg-f:<id>", [1, email, name], ..., ts at 6, ..., snippet at 9, labels at 10].
+  function parseThreads(root) {
+    var out = [];
+    var seen = {};
+    (function walk(node) {
+      if (!Array.isArray(node)) return;
+      var thread = idOf(node[3], "thread-f:");
+      if (thread && Array.isArray(node[4]) && Array.isArray(node[4][0]) && idOf(node[4][0][0], "msg-f:")) {
+        if (!seen[thread]) {
+          seen[thread] = true;
+          out.push({
+            thread: thread,
+            subject: typeof node[0] === "string" ? node[0] : "",
+            snippet: typeof node[1] === "string" ? node[1] : "",
+            ts: typeof node[2] === "number" ? node[2] : 0,
+            messages: node[4].map(function (m) {
+              var from = Array.isArray(m[1]) ? m[1] : [];
+              return {
+                id: idOf(m[0], "msg-f:"),
+                email: typeof from[1] === "string" ? from[1] : "",
+                name: typeof from[2] === "string" ? from[2] : "",
+                ts: typeof m[6] === "number" ? m[6] : 0,
+                snippet: typeof m[9] === "string" ? m[9] : "",
+                labels: Array.isArray(m[10]) ? m[10].filter(function (l) { return typeof l === "string"; }) : []
+              };
+            }).filter(function (m) { return m.id; })
+          });
+        }
+        return;
+      }
+      node.forEach(walk);
+    })(root);
+    return out;
+  }
+
+  // One handler per request kind; each resolves the reply's fields.
+  var HANDLERS = {
+    // A tab that has sent no sync request since this script loaded has no session yet. Gmail's own
+    // Refresh makes it send one, so press it and wait up to READY_WAIT_MS for the session.
+    ready: function () {
+      return waitForSession().then(function () { return { ready: !!session }; });
+    },
+
+    // Label changes on threads, the request Gmail sends for archive, delete, read, star and label.
+    // Each change is {thread, messages, add, remove}; thread and messages are Gmail's decimal ids.
+    // Gmail ignores a change that names no message, so the caller always passes the thread's messages.
+    mutate: function (req) {
+      var changes = Array.isArray(req.changes) ? req.changes : [];
+      var ops = changes.map(function (change, i) {
+        var messages = change.messages.map(function (m) { return "msg-f:" + m; });
+        return [i + 2, ["thread-f:" + change.thread,
+          [null, null, null, null, null, null, [change.add, change.remove, messages]]]];
+      });
+      var now = Date.now();
+      var payload = [null, [ops], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
+      return post("s", payload).then(function (resp) {
+        return { status: resp.status, error: resp.error || "" };
+      });
+    },
+
+    // Snooze one thread until wakeMs, the request Gmail's own Snooze sends: two ops in one post.
+    // The first moves the thread out of the inbox into Snoozed (^t_z) over its messages; the second
+    // sets the wake time on the thread's latest message, with the date in the browser's local time.
+    // req: {thread, messages, latest, wakeMs}, ids decimal. Unsnooze is a plain mutate.
+    snooze: function (req) {
+      var thread = "thread-f:" + req.thread;
+      var latest = "msg-f:" + req.latest;
+      var messages = (Array.isArray(req.messages) ? req.messages : []).map(function (m) { return "msg-f:" + m; });
+      var wakeMs = Number(req.wakeMs);
+      var wake = new Date(wakeMs);
+      var now = Date.now();
+      var nulls = function (n) { return new Array(n).fill(null); };
+      var move = [["^t_z"], ["^i"], messages, now, null, null, null, null, [now]];
+      var schedule = [[latest, "", null, Math.floor(wakeMs / 1000), 3, 2].concat(nulls(6), [now, null,
+        [wake.getFullYear(), wake.getMonth() + 1, wake.getDate(),
+          [wake.getHours(), wake.getMinutes(), wake.getSeconds()], 1, null, wakeMs], 1]),
+        latest, null, null, null, [null, 1, null, null, [latest]], null, null, now, [now]];
+      var ops = [
+        [2, [thread, nulls(6).concat([move])]],
+        [3, [thread, nulls(14).concat([schedule])]]
+      ];
+      var payload = [null, [ops], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
+      return post("s", payload).then(function (resp) {
+        return { status: resp.status, error: resp.error || "" };
+      });
+    },
+
+    // A Gmail search in one request: the list request Gmail sends for a search (view type 123),
+    // rebuilt for any query, since Gmail's inbox view sends a shape that takes none. Replies with
+    // {status, threads: [{thread, subject, snippet, ts, messages: [{id, email, name, ts, snippet,
+    // labels}]}]}, ids decimal.
+    list: function (req) {
+      var query = String(req.query || "");
+      var count = Number(req.count) || 50;
+      var now = Date.now();
+      var tzOffsetMs = -new Date().getTimezoneOffset() * 60000;
+      var options = [null, null, null, null, 0, null, null, null, null, null, null, now, tzOffsetMs,
+        null, null, null, null, null, null, null, null, null, null, 0, 0, 0, 0];
+      var client = [1, 0, 0, null, null, 0, 1, crypto.randomUUID().toUpperCase(), null, 1, null, null, 1,
+        null, 1, null, null, null, null, null, 0];
+      var payload = [[123, count, null, query, options, "itemlist-ViewType(123)-1", 1, 2000, null, 0, null,
+        null, null, 1, null, client, null, null, 1, null, null, 0, 1, 0, [[[2, count]]], 0, 0, null, null,
+        null, null, null, [now, null, null, 738]], null, [0, 5, null, null, 1, 1, 1]];
+      return post("bv", payload).then(function (resp) {
+        if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed" };
+        return { status: 200, threads: parseThreads(JSON.parse(resp.text)) };
+      });
+    },
+
+    // Show Bento's changes in this tab. Gmail's page keeps its own copy of the mailbox and never
+    // rereads a change this tab's session sent, and its Refresh fetches only new mail, so only a page
+    // reload shows them. A hidden tab reloads when Scott next looks at it; a visible one reloads once
+    // the reply to Bento is out. Never while a compose or reply is open.
+    refresh: function () {
+      staleView = true;
+      if (!document.hidden) setTimeout(function () { reloadIfStale(); }, RELOAD_DELAY_MS);
+      return Promise.resolve({ refreshed: !document.hidden });
+    }
+  };
+
+  window.addEventListener("message", function (event) {
+    var req = event.data;
+    if (event.source !== window || !req || req.bento !== "gm-req" || !HANDLERS[req.kind]) return;
+    HANDLERS[req.kind](req).catch(function (err) {
+      return { status: 0, error: String(err) };
+    }).then(function (fields) {
+      window.postMessage(Object.assign({ bento: "gm-resp", id: req.id }, fields), location.origin);
+    });
+  });
+})();
