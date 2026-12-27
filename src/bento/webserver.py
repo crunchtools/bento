@@ -53,7 +53,7 @@ from email.utils import getaddresses
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
-from typing import cast
+from typing import TypedDict, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .eml import DEFAULT_SOURCE, IngestMessage, parse_eml
@@ -80,6 +80,7 @@ from .store import (
     SourceLabel,
     Store,
     ThreadDetail,
+    ThreadRow,
     derive_message_id,
 )
 from .summarize import draft_reply, inbox_brief, summarize_message, summarize_newsletter
@@ -636,7 +637,7 @@ class BentoApp:
             {"threads": [self._thread_row_json(row) for row in rows], "count": len(rows)},
         )
 
-    def _thread_row_json(self, row: object) -> dict[str, object]:
+    def _thread_row_json(self, row: ThreadRow) -> dict[str, object]:
         """One inbox-list row as JSON. The row's reserved labels (system folders and inbox
         categories) are kept out of the visible chips; the category ones are surfaced separately
         as ``categories`` tokens to drive the inbox category tabs."""
@@ -1139,8 +1140,10 @@ class BentoApp:
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
-        kind = parsed.get("kind") if isinstance(parsed.get("kind"), str) else "compose"
-        thread_id = parsed.get("thread_id") if isinstance(parsed.get("thread_id"), str) else ""
+        raw_kind = parsed.get("kind")
+        kind = raw_kind if isinstance(raw_kind, str) else "compose"
+        raw_thread_id = parsed.get("thread_id")
+        thread_id = raw_thread_id if isinstance(raw_thread_id, str) else ""
         pre = self._draft_prefill(kind, thread_id) if thread_id else {}
 
         def pick(key: str, fallback: str = "") -> str:
@@ -1198,7 +1201,9 @@ class BentoApp:
         """Fill the draft body from its thread, via the model. Writes ONLY into the draft; it can
         never send. Degrades to the unchanged draft + ``unavailable`` when the model's down."""
         draft_id = self._as_int(raw_id)
-        draft = self._store.get_draft(draft_id) if draft_id is not None else None
+        if draft_id is None:
+            return _json(404, {"error": "no such draft"}, origin)
+        draft = self._store.get_draft(draft_id)
         if draft is None:
             return _json(404, {"error": "no such draft"}, origin)
         subject = draft["subject"]
@@ -1234,7 +1239,8 @@ class BentoApp:
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
-        token = parsed.get("token") if isinstance(parsed.get("token"), str) else ""
+        raw_token = parsed.get("token")
+        token = raw_token if isinstance(raw_token, str) else ""
         result = self._store.send_draft(draft_id, token)
         if result is None:
             return _json(404, {"error": "no such draft"}, origin)
@@ -2488,7 +2494,23 @@ def _account_json(account: Account, settings: dict[str, object]) -> dict[str, ob
     }
 
 
-def _account_update_fields(parsed: dict[str, object]) -> tuple[dict[str, object], str | None]:  # noqa: C901, PLR0912, PLR0911 -- _account_update_fields validates each account PATCH key independently
+class _AccountUpdateFields(TypedDict, total=False):
+    """The validated keyword args for ``Store.update_account``: each key's type matches the
+    matching ``update_account`` parameter so the ``**fields`` call type-checks."""
+
+    enabled: bool
+    display_name: str
+    color: str
+    lookback_days: int | None
+    default_tab: str
+    summarizer_model: str
+    drafter_model: str
+    status: str
+    memory_server: object
+    newsletter_enabled_at: str
+
+
+def _account_update_fields(parsed: dict[str, object]) -> tuple[_AccountUpdateFields, str | None]:  # noqa: C901, PLR0912, PLR0911 -- _account_update_fields validates each account PATCH key independently
     """Validate a PATCH /api/accounts body into keyword args for ``Store.update_account``, or
     return an error. Only the keys present are checked and passed through. An unknown key is a 400
     rather than silently ignored, so a client never reads a dropped field as accepted -- in
@@ -2510,7 +2532,7 @@ def _account_update_fields(parsed: dict[str, object]) -> tuple[dict[str, object]
         if "provider" in unknown:
             return {}, "provider is derived from the account and cannot be set"
         return {}, f"unknown field(s): {', '.join(sorted(unknown))}"
-    fields: dict[str, object] = {}
+    fields: _AccountUpdateFields = {}
     if "enabled" in parsed:
         value = parsed["enabled"]
         if not isinstance(value, bool):

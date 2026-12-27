@@ -22,7 +22,20 @@ import time
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typing import Protocol
+
+    from anthropic.types import MessageParam
+
+    class _AdcCredentials(Protocol):
+        # What _adc_token uses off google-auth's Credentials; google-auth ships no annotation for
+        # refresh, so this names the capability instead of calling an unannotated method under --strict.
+        token: str | None
+
+        def refresh(self, request: object) -> None: ...
+
 
 log = logging.getLogger("bento.models")
 
@@ -108,7 +121,8 @@ def read_openrouter_key(path: str = OPENROUTER_KEY_PATH) -> str:
         return ""
     with _lock:
         if _key_cache["mtime"] == mtime:
-            return _key_cache["key"]
+            cached_key: str = _key_cache["key"]
+            return cached_key
     try:
         with open(path, encoding="utf-8") as fh:
             key = fh.read().strip()
@@ -144,7 +158,7 @@ def list_openrouter_models(recheck: bool = False) -> list[dict[str, Any]]:
     ``status`` is 'available' only when the Bento key is present (so a keyless deployment shows the
     models but marks them unusable). Cached 24h; ``recheck`` forces a refresh. Never raises."""
     with _lock:
-        hit = _or_cache.get("models")
+        hit: list[dict[str, Any]] | None = _or_cache.get("models")
         if hit is not None and not recheck and (time.monotonic() - _or_cache["mono"]) < _CACHE_TTL_SECONDS:
             return hit
     key_present = bool(read_openrouter_key())
@@ -159,11 +173,13 @@ def list_openrouter_models(recheck: bool = False) -> list[dict[str, Any]]:
             mid = str(entry.get("id", ""))
             if not mid.startswith(("anthropic/", "google/gemini-")):
                 continue
-            arch = entry.get("architecture") if isinstance(entry.get("architecture"), dict) else {}
+            arch_raw = entry.get("architecture")
+            arch = arch_raw if isinstance(arch_raw, dict) else {}
             out_mods = arch.get("output_modalities")
             if isinstance(out_mods, list) and "text" not in out_mods:
                 continue  # keep text-output models only (skip image-only generators)
-            pricing = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
+            pricing_raw = entry.get("pricing")
+            pricing = pricing_raw if isinstance(pricing_raw, dict) else {}
             prompt_price = _per_million(pricing.get("prompt"))
             completion_price = _per_million(pricing.get("completion"))
             models.append(
@@ -235,7 +251,8 @@ def _adc_token() -> str:
         import google.auth  # noqa: PLC0415 -- lazy; ships with anthropic[vertex]
         from google.auth.transport.requests import Request  # noqa: PLC0415
 
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        raw_creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds: _AdcCredentials = raw_creds
         creds.refresh(Request())
     except Exception as exc:
         log.info("models: ADC token unavailable (%s); using candidate fallback", exc)
@@ -290,7 +307,7 @@ def probe_model(project: str, region: str, model_id: str) -> str:
     except Exception as exc:
         log.info("models: vertex client build failed (%s)", exc)
         return "no_access"
-    probe_msg = [{"role": "user", "content": "hi"}]
+    probe_msg: list[MessageParam] = [{"role": "user", "content": "hi"}]
     # Prefer count_tokens (no generation). If the SDK/endpoint doesn't support it, that raises for a
     # reason unrelated to access, so fall back to a definitive 1-token create before giving up.
     try:
@@ -325,7 +342,8 @@ def get_models(settings: dict[str, Any], account: str | None = None, recheck: bo
     shown OpenRouter models and a non-personal one only Vertex models."""
     if account is not None and is_personal(account, settings):
         return list_openrouter_models(recheck=recheck)
-    base = settings.get("model") if isinstance(settings.get("model"), dict) else {}
+    base_raw = settings.get("model")
+    base = base_raw if isinstance(base_raw, dict) else {}
     from .summarize import DEFAULT_PROJECT, DEFAULT_REGION  # noqa: PLC0415 -- avoid import cycle
 
     project = (base.get("project") or "").strip() or DEFAULT_PROJECT
@@ -334,7 +352,8 @@ def get_models(settings: dict[str, Any], account: str | None = None, recheck: bo
     with _lock:
         hit = _cache.get(key)
         if hit and not recheck and (time.monotonic() - hit["mono"]) < _CACHE_TTL_SECONDS:
-            return hit["models"]
+            cached_models: list[dict[str, Any]] = hit["models"]
+            return cached_models
     models: list[dict[str, Any]] = []
     for mid in list_candidate_models(project, region):
         models.append(
@@ -360,7 +379,8 @@ def last_checked(settings: dict[str, Any], account: str | None = None) -> str:
     if account is not None and is_personal(account, settings):
         with _lock:
             return str(_or_cache.get("at", ""))
-    base = settings.get("model") if isinstance(settings.get("model"), dict) else {}
+    base_raw = settings.get("model")
+    base = base_raw if isinstance(base_raw, dict) else {}
     from .summarize import DEFAULT_PROJECT, DEFAULT_REGION  # noqa: PLC0415
 
     project = (base.get("project") or "").strip() or DEFAULT_PROJECT
@@ -373,7 +393,7 @@ def last_checked(settings: dict[str, Any], account: str | None = None) -> str:
 def newest_available(models: list[dict[str, Any]], family: str) -> str | None:
     """The newest ``available`` model id of a family ("haiku"/"sonnet"/"opus"), or None."""
     fam = (family or "").lower()
-    candidates = [m["id"] for m in models if m.get("status") == "available" and _family(m.get("id", "")) == fam]
+    candidates = [str(m["id"]) for m in models if m.get("status") == "available" and _family(m.get("id", "")) == fam]
     if not candidates:
         return None
     candidates.sort(key=_version_key, reverse=True)

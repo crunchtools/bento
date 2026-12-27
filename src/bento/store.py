@@ -550,13 +550,13 @@ def _slack_cid_from_permalink(permalink: str) -> str:
     return m.group(1) if m else ""
 
 
-def parse_search_query(q: str) -> dict:  # noqa: C901, PLR0912, PLR0915 -- search-query parser: one branch per supported operator
+def parse_search_query(q: str) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 -- search-query parser: one branch per supported operator
     """Parse a Gmail-style query into an FTS match string plus structured filters. Operators:
     from:/to:/subject: (text, FTS column-scoped), label: (path substring), is:unread|read|starred,
     in:inbox|anywhere, has:attachment, before:/after: (YYYY/MM/DD), account:redhat|personal|slack,
     and "quoted phrases". An unknown operator is treated as plain text (Gmail's behaviour)."""
     fts_parts: list[str] = []
-    out = {
+    out: dict[str, Any] = {
         "is_unread": None,
         "is_starred": None,
         "inbox": None,
@@ -1397,7 +1397,7 @@ class Store:
         return _SLACK_TO_HANDLE_RE.sub(name_for, to_line)
 
     def _resolve_identity(
-        self, message: IngestMessage, projected: _Projected, existing: object
+        self, message: IngestMessage, projected: _Projected, existing: sqlite3.Row | None
     ) -> tuple[str, str, str, str, str]:
         """Resolve a row's per-message identity -- (from_name, from_address, to_line, date_raw,
         ts_utc) -- under the source-wins rule. Per-message identity is owned by the real source,
@@ -1408,11 +1408,6 @@ class Store:
         locale-date timestamp, and a round-minute ts clobbering the Date header); only an unsourced
         row merges on empty."""
         sourced_now = bool(message.eml) and projected.eml == message.eml
-        # The source-wins rule protects real, header-derived identity, and only gmail carries a real
-        # source ``.eml``. A slack row's stored eml is COMPOSED from the scrape (``compose_eml``), so
-        # keying "already sourced" off its presence pinned every slack row's sender and to-line forever
-        # (the composed eml made ``bool(existing["eml"])`` always true). Gate it on gmail; slack merges.
-        sourced_before = message.source == "gmail" and existing is not None and bool(str(existing["eml"]).strip())
         if sourced_now:
             return (
                 projected.from_name,
@@ -1421,7 +1416,11 @@ class Store:
                 projected.date,
                 _ts_utc(message, self._display_tz),
             )
-        if sourced_before:
+        # The source-wins rule protects real, header-derived identity, and only gmail carries a real
+        # source ``.eml``. A slack row's stored eml is COMPOSED from the scrape (``compose_eml``), so
+        # keying "already sourced" off its presence pinned every slack row's sender and to-line forever
+        # (the composed eml made ``bool(existing["eml"])`` always true). Gate it on gmail; slack merges.
+        if message.source == "gmail" and existing is not None and bool(str(existing["eml"]).strip()):
             return (
                 str(existing["from_name"]),
                 str(existing["from_address"]),
@@ -3965,7 +3964,7 @@ class Store:
             return rest or None
         return None
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict | None:  # noqa: C901 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
+    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
@@ -4043,7 +4042,9 @@ class Store:
                     now,
                 ),
             )
-            action_id = int(cur.lastrowid)
+            action_id = cur.lastrowid
+            if action_id is None:  # INSERT always sets lastrowid
+                raise RuntimeError("inserting the action did not set a rowid")
             self._conn.commit()
         return {
             "id": action_id,
@@ -4226,7 +4227,7 @@ class Store:
                 )
         return removed
 
-    def pending_actions(self, account: str) -> list[dict]:
+    def pending_actions(self, account: str) -> list[dict[str, Any]]:
         """Queued actions for one account, marked 'sent' as they are handed out so the same
         action is not applied twice. Each carries the Gmail thread ids to action, and -- for item 6
         -- the @-triage labels to strip in Gmail (``remove_labels``) with the mirror's enabled/
@@ -4251,7 +4252,7 @@ class Store:
             )
             self._conn.commit()
             known_ids = self._known_gmail_label_ids_locked(account)
-        out: list[dict] = []
+        out: list[dict[str, Any]] = []
         for r in rows:
             undo = json.loads(r["undo"] or "{}")
             gmail_thread_ids = json.loads(r["gmail_thread_ids"] or "[]")
@@ -4474,7 +4475,7 @@ class Store:
             )
             self._conn.commit()
 
-    def recent_label_mirror(self, account: str, limit: int = 8) -> list[dict]:
+    def recent_label_mirror(self, account: str, limit: int = 8) -> list[dict[str, Any]]:
         """The most recent dry-run @-label strip observations for ``account``, newest first, each
         with the thread's subject (for a readable "would strip @Read from <subject>" line)."""
         with self._lock:
@@ -4495,7 +4496,7 @@ class Store:
             for r in rows
         ]
 
-    def complete_action(self, action_id: int, ok: bool, error: str = "") -> dict | None:
+    def complete_action(self, action_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Mark a queued action done. When it did not reach Gmail, put it back in the queue, up to
         ACTION_MAX_ATTEMPTS tries; after the last one roll Bento back from its undo snapshot and
         mark it failed, so Gmail's state wins. Returns a small summary, or None for an unknown id."""
@@ -4521,7 +4522,7 @@ class Store:
             self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
-    def _rollback_locked(self, undo: dict) -> None:  # noqa: C901 -- _rollback_locked inverts each action verb
+    def _rollback_locked(self, undo: dict[str, Any]) -> None:  # noqa: C901 -- _rollback_locked inverts each action verb
         """Reverse a locally-applied action from its undo snapshot. The caller holds the lock."""
         now = datetime.now(UTC).isoformat()
         # A refused snooze/unsnooze: put the thread's snooze back exactly as it was before.
@@ -4577,7 +4578,7 @@ class Store:
                 if lid is not None:
                     self._conn.executemany(sql, [(mid, lid) for mid in mids])
 
-    def failed_actions_since(self, after_id: int = 0) -> list[dict]:
+    def failed_actions_since(self, after_id: int = 0) -> list[dict[str, Any]]:
         """Actions that were rolled back after a Gmail refusal, with id greater than
         ``after_id`` (so the UI polls for new failures to toast without re-reporting old ones)."""
         with self._lock:
@@ -4672,7 +4673,7 @@ class Store:
         cc_addr: str = "",
         subject: str = "",
         body: str = "",
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to
         gmail unless 'slack'."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
@@ -4698,19 +4699,21 @@ class Store:
                     now,
                 ),
             )
-            draft_id = int(cur.lastrowid)
+            draft_id = cur.lastrowid
+            if draft_id is None:  # INSERT always sets lastrowid
+                raise RuntimeError("inserting the draft did not set a rowid")
             self._conn.commit()
         result = self.get_draft(draft_id)
         if result is None:  # unreachable: just inserted
             raise RuntimeError("draft vanished after insert")
         return result
 
-    def get_draft(self, draft_id: int) -> dict | None:
+    def get_draft(self, draft_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
         return self._draft_dict(row) if row is not None else None
 
-    def update_draft(self, draft_id: int, **fields: object) -> dict | None:
+    def update_draft(self, draft_id: int, **fields: object) -> dict[str, Any] | None:
         """Autosave editable fields (account/to/cc/subject/body/slack_channel). Never touches
         state or the send token, so a save can never send. Returns the updated draft, or None."""
         sets = {k: v for k, v in fields.items() if k in self._DRAFT_FIELDS and v is not None}
@@ -4728,7 +4731,7 @@ class Store:
                 self._conn.commit()
         return self.get_draft(draft_id)
 
-    def failed_sends_since(self, since: str) -> list[dict]:
+    def failed_sends_since(self, since: str) -> list[dict[str, Any]]:
         """Drafts whose send failed (back to 'draft' with a reason) and were touched after
         ``since`` -- so the UI polls for new send failures to toast, without re-reporting old ones
         or ones Scott has since edited (editing clears the reason)."""
@@ -4740,7 +4743,7 @@ class Store:
             ).fetchall()
         return [self._draft_dict(r) for r in rows]
 
-    def list_drafts(self) -> list[dict]:
+    def list_drafts(self) -> list[dict[str, Any]]:
         """Drafts that need Scott, newest first: a send waiting to go out or being sent, one that
         failed back to a draft, or an unsent draft with text in it. A reply opened and closed without
         a word typed is left out, as are sent ones."""
@@ -4752,7 +4755,7 @@ class Store:
             ).fetchall()
         return [self._draft_dict(r) for r in rows]
 
-    def unqueue_draft(self, draft_id: int) -> dict | None:
+    def unqueue_draft(self, draft_id: int) -> dict[str, Any] | None:
         """Stop a send that is still waiting to go out: it goes back to an editable draft. A send the
         extension has already taken ('sending') can't be stopped. Returns the draft, or None."""
         with self._lock:
@@ -4783,7 +4786,7 @@ class Store:
             self._conn.commit()
         return token if cur.rowcount > 0 else None
 
-    def send_draft(self, draft_id: int, token: str) -> dict | None:
+    def send_draft(self, draft_id: int, token: str) -> dict[str, Any] | None:
         """THE SINGLE SEND PATH. Queue a draft for the extension to send, but ONLY when ``token``
         matches the one armed by the user's Send click (and is non-empty, and the draft is still a
         draft). Consumes the token so it can't be replayed. Returns the queued draft, None if the
@@ -4805,7 +4808,7 @@ class Store:
             self._conn.commit()
         return self.get_draft(draft_id)
 
-    def pending_sends(self, account: str) -> list[dict]:
+    def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
         draft isn't sent twice."""
         now = datetime.now(UTC).isoformat()
@@ -4822,7 +4825,7 @@ class Store:
             self._conn.commit()
         return [self._draft_dict(r) for r in rows]
 
-    def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict | None:
+    def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure
         so Scott can retry. Returns the draft, or None for an unknown id."""
         now = datetime.now(UTC).isoformat()
@@ -4843,7 +4846,7 @@ class Store:
             self._conn.commit()
         return self.get_draft(draft_id)
 
-    def requeue_send(self, draft_id: int, waiting_on: str = "") -> dict | None:
+    def requeue_send(self, draft_id: int, waiting_on: str = "") -> dict[str, Any] | None:
         """Put a draft the extension took but did not try to send back in the queue, with no failure
         recorded: the Gmail tab was in Scott's view or had his own compose open, so it waits for a
         better moment, kept in ``result`` so Scott can see what it waits on. Only a draft still
@@ -4878,7 +4881,7 @@ class Store:
         return [str(r["account"]) for r in rows]
 
     @staticmethod
-    def _draft_dict(row: sqlite3.Row) -> dict:
+    def _draft_dict(row: sqlite3.Row) -> dict[str, Any]:
         """A draft row as an API dict. The send token is NEVER included in output."""
         return {
             "id": int(row["id"]),

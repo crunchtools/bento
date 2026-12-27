@@ -80,7 +80,8 @@ def _resolve_model(settings: dict[str, Any], provider: str, role: str, explicit:
 def _vertex_client(settings: dict[str, Any]) -> Any | None:
     """An AnthropicVertex client from the stored base settings, or None when the SDK/auth isn't
     usable. The project is always passed explicitly (ADC carries no quota project)."""
-    base = settings.get("model") if isinstance(settings.get("model"), dict) else {}
+    base_raw = settings.get("model")
+    base = base_raw if isinstance(base_raw, dict) else {}
     project = (base.get("project") or "").strip() or DEFAULT_PROJECT
     region = (base.get("region") or "").strip() or DEFAULT_REGION
     try:
@@ -158,7 +159,8 @@ def _openrouter_generate(  # noqa: PLR0913, PLR0917 -- provider-call shape: sett
         return ""
     choices = payload.get("choices") if isinstance(payload, dict) else None
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        message = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        message_raw = choices[0].get("message")
+        message = message_raw if isinstance(message_raw, dict) else {}
         return str(message.get("content") or "").strip()
     return ""
 
