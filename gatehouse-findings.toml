@@ -213,3 +213,4 @@ file = "extension/chrome/content.js"
 evidence = "function buildOmUrls(authuser, ik, threadFDecimal, legacyThreadHex) {"
 status = "not-a-bug"
 reason = "Cosmetic naming preference; the code is correct. The parameter is named to match the ids.threadFDecimal field that callers pass into it and the worked examples in the doc comment just above; renaming only the parameter would desync it from that field and the examples, so the slight gain in local clarity is not worth the churn or the inconsistency in a faithful port of this file."
+

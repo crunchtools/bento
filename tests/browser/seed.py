@@ -1,0 +1,180 @@
+"""Real-shape fixtures for the browser flow suite.
+
+Seeds a throwaway Bento DB with data shaped like a real inbox so the seven flows
+have something honest to drive: 52 Gmail threads (two pages at PAGE_SIZE 50, so
+paging and back-from-page-2 are exercised), one @Action thread, an Acme customer
+label for the label/move pickers, and a two-message Slack DM (so Move-to and the
+detail view work for Slack too). Throwaway data only -- no real mail.
+
+Usage: python seed.py <db_path>
+Requires bento on the path (installed, or PYTHONPATH=.../src).
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import Any
+
+from bento.store import Store
+
+GMAIL_THREADS = 52  # two pages at PAGE_SIZE 50
+DAY_SPREAD = 27  # day-of-month cycle for seeded timestamps
+HOUR_SPREAD = 24  # hour-of-day cycle for seeded timestamps
+
+_INSERT_MESSAGE = (
+    "INSERT INTO messages ("
+    "message_id, thread_id, source, account, in_inbox, unread, "
+    "from_name, from_address, to_line, subject, date_raw, snippet, body_text, body_html, "
+    "eml, received_at, ts_utc, inbox_reason, inbox_changed_at, reactions, chip, permalink, summary"
+    ") VALUES (?, ?, ?, ?, 1, ?,  ?, ?, ?, ?, ?, ?, ?, ?,  ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_INSERT_FTS = (
+    "INSERT INTO messages_fts "
+    "(message_id, subject, from_name, from_address, to_line, body_text, snippet) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _insert_message(st: Store, row: dict[str, Any]) -> None:
+    c = st._conn
+    subject = row["subject"]
+    snippet = f"{subject} …"
+    body_text = f"{subject} body text for search"
+    # A real inbox's messages mostly already carry a per-message summary; seed one so the
+    # server's background summariser worker has nothing to do (an empty summary would put every
+    # seeded message on its worklist, and its first tick -- firing 20s in, mid-suite -- would
+    # block the HTTP handlers on provider calls the test seat cannot make).
+    summary = f"{subject} summary."
+    to_line = "test@example.com"
+    ts = row["ts"]
+    c.execute(
+        _INSERT_MESSAGE,
+        (
+            row["message_id"],
+            row["thread_id"],
+            row["source"],
+            row["account"],
+            row["unread"],
+            row["from_name"],
+            row["from_address"],
+            to_line,
+            subject,
+            ts,
+            snippet,
+            body_text,
+            "",
+            "",
+            ts,
+            ts,
+            "seed",
+            "",
+            "",
+            row["chip"],
+            row["permalink"],
+            summary,
+        ),
+    )
+    for lid in row["label_ids"]:
+        c.execute(
+            "INSERT INTO message_labels (message_id, label_id) VALUES (?, ?)",
+            (row["message_id"], lid),
+        )
+    if st._fts:
+        c.execute(
+            _INSERT_FTS,
+            (
+                row["message_id"],
+                subject,
+                row["from_name"],
+                row["from_address"],
+                to_line,
+                body_text,
+                snippet,
+            ),
+        )
+
+
+def seed(db_path: str) -> None:
+    st = Store(db_path)
+    c = st._conn
+
+    # Clear any prior rows. messages and message_labels always exist; the others are
+    # optional across schema versions, so delete them only when present (an explicit
+    # check, not a swallowed error) -- the throwaway fixture DB is usually empty anyway.
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    c.execute("DELETE FROM message_labels")
+    c.execute("DELETE FROM messages")
+    if "pending_actions" in tables:
+        c.execute("DELETE FROM pending_actions")
+    if "label_mirror_log" in tables:
+        c.execute("DELETE FROM label_mirror_log")
+    if st._fts:
+        c.execute("DELETE FROM messages_fts")
+
+    c.execute(
+        "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
+        "VALUES (1, 'gmail', 'test@example.com', 'Test', ' ', 1)"
+    )
+    c.execute(
+        "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
+        "VALUES (2, 'slack', 'slack', 'Slack', ' ', 1)"
+    )
+
+    arow = c.execute("SELECT id FROM labels WHERE path = '@Action'").fetchone()
+    act_id = arow[0] if arow else st.create_label("@Action").id
+    c.execute(
+        "INSERT OR IGNORE INTO labels (name, path, parent_id, color) VALUES (?, ?, ?, ?)",
+        ("Acme", "organizations/Customers/Acme", None, ""),
+    )
+    acme = c.execute("SELECT id FROM labels WHERE path = 'organizations/Customers/Acme'").fetchone()[0]
+
+    # 52 Gmail threads -> two pages. The first carries @Action.
+    for i in range(GMAIL_THREADS):
+        ts = f"2026-12-{1 + i % DAY_SPREAD:02d}T{i % HOUR_SPREAD:02d}:00:00+00:00"
+        _insert_message(
+            st,
+            {
+                "message_id": f"gmail:m{i}",
+                "thread_id": f"gmail:t{i}",
+                "source": "gmail",
+                "account": "test@example.com",
+                "unread": 1 if i % 3 == 0 else 0,
+                "from_name": f"Sender {i}",
+                "from_address": f"s{i}@example.com",
+                "subject": f"Subject number {i}",
+                "chip": "",
+                "permalink": "",
+                "label_ids": [act_id] if i == 0 else [],
+                "ts": ts,
+            },
+        )
+
+    # A 2-message Slack DM so Move-to on Slack and the detail view can be exercised.
+    for j, (who, body) in enumerate([("Rhenshal", "ping on the thing"), ("Test", "on it, sending")]):
+        _insert_message(
+            st,
+            {
+                "message_id": f"slack:d{j}",
+                "thread_id": "slack:D07UWBY80QH",
+                "source": "slack",
+                "account": "slack",
+                "unread": 1 if j == 0 else 0,
+                "from_name": who,
+                "from_address": "",
+                "subject": body,
+                "chip": "DM",
+                "permalink": f"https://slack.example.com/archives/D07UWBY80QH/p179700000000000{j}",
+                "label_ids": [],
+                "ts": f"2026-12-20T1{j}:00:00+00:00",
+            },
+        )
+
+    c.commit()
+    print(f"seeded 52 gmail + 1 slack DM (2 msgs); @Action id {act_id} Acme id {acme}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("usage: python seed.py <db_path>", file=sys.stderr)
+        raise SystemExit(2)
+    seed(sys.argv[1])
