@@ -1,0 +1,805 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Threads, messages, drafts, newsletters/nuggets, folders, labels, and snooze."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+from urllib.parse import quote, unquote
+
+# The package namespace is the monkeypatch seam for summarize_message (tests patch
+# bento.webserver.summarize_message); resolve it off the package at call time.
+from bento import webserver
+from bento.newsletter import (
+    NewsletterDigester,
+    NewsletterMessage,
+    article_links,
+    is_newsletter,
+    open_memory_client,
+    resolve_article_url,
+)
+from bento.store import (
+    CATEGORY_PATH_TOKENS,
+    FOLDER_LABEL_PATHS,
+    RESERVED_LABEL_PATHS,
+    LabelRow,
+    ThreadDetail,
+    ThreadRow,
+)
+from bento.summarize import draft_reply
+
+from ._constants import (
+    _NEWSLETTER_BATCH,
+    _SUMMARIZE_ON_OPEN_CAP,
+    _SUMMARY_COOLDOWN_SECONDS,
+    _THREAD_PAGE_DEFAULT,
+    _THREAD_PAGE_MAX,
+    _THREAD_PAGE_MIN,
+    log,
+)
+from ._helpers import (
+    Response,
+    _account_json,
+    _chip_json,
+    _int_list,
+    _int_param,
+    _json,
+    _json_object_body,
+    _label_json,
+    _label_update_fields,
+    _recipients_json,
+    _str_param,
+)
+
+if TYPE_CHECKING:
+    from ._protocol import AppProtocol
+
+    _Base = AppProtocol
+else:
+    _Base = object
+
+
+class ThreadsMixin(_Base):
+    """Threads, messages, drafts, newsletters/nuggets, folders, labels, and snooze."""
+
+    #: Opens an MCP client for a memory server config; tests swap in a fake.
+    _memory_connect = staticmethod(open_memory_client)
+
+    #: Follows a newsletter link to its real article; tests swap in a fake.
+    _resolve_url = staticmethod(resolve_article_url)
+
+    def _api_threads(self, query: dict[str, list[str]]) -> Response:
+        limit = _int_param(query, "limit", 200)
+        since = self._window_since()
+        # account scopes a view to one account; absent means every enabled account (All inboxes).
+        account = _str_param(query, "account", "")
+        accounts = [account] if account else self._store.enabled_account_addresses()
+        # Full-text search across ALL stored mail (not just the loaded view): q with operators.
+        # Searches every enabled account unless account= scopes it; paged by limit/offset.
+        q = _str_param(query, "q", "").strip()
+        if q:
+            offset = _int_param(query, "offset", 0)
+            rows = self._store.search_threads(q, accounts=accounts, limit=limit, offset=offset)
+            return _json(
+                200,
+                {
+                    "threads": self._thread_rows_json(rows),
+                    "count": len(rows),
+                    "search": True,
+                },
+            )
+        if query.get("label"):
+            rows = self._store.list_threads(
+                limit, label_id=_int_param(query, "label", 0), since=since, accounts=accounts
+            )
+        else:
+            folder = _str_param(query, "folder", "allinboxes")
+            if folder in FOLDER_LABEL_PATHS:
+                # A system folder (Starred/Sent/...): list via its reserved label, or empty
+                # until the sweep has backed it.
+                label_id = self._store.label_id_by_path(FOLDER_LABEL_PATHS[folder])
+                if label_id is None:
+                    return _json(200, {"threads": [], "count": 0})
+                rows = self._store.list_threads(limit, label_id=label_id, since=since, accounts=accounts)
+            else:
+                # "allinboxes" and a per-account "inbox" both show inbox membership; "allmail"
+                # shows everything for the scoped account(s). Slack rows are always in the union.
+                # "snoozed" lists the threads snoozed and not yet due, whatever their age.
+                inbox_only = folder in ("allinboxes", "inbox")
+                if folder == "snoozed":
+                    rows = self._store.list_snoozed_threads(
+                        accounts if accounts is not None else self._store.enabled_account_addresses(), limit
+                    )
+                elif folder == "archived":
+                    rows = self._store.list_threads(limit, since=since, accounts=accounts, view="archived")
+                else:
+                    rows = self._store.list_threads(limit, inbox_only=inbox_only, since=since, accounts=accounts)
+        return _json(
+            200,
+            {"threads": self._thread_rows_json(rows), "count": len(rows)},
+        )
+
+    def _thread_row_json(
+        self,
+        row: ThreadRow,
+        *,
+        labels: list[LabelRow] | None = None,
+        snoozed_until: str | None = None,
+    ) -> dict[str, object]:
+        """One inbox-list row as JSON. The row's reserved labels (system folders and inbox
+        categories) are kept out of the visible chips; the category ones are surfaced separately
+        as ``categories`` tokens to drive the inbox category tabs.
+
+        ``labels`` / ``snoozed_until`` let a list caller pass in data it prefetched for the whole
+        page in one query each (see ``_thread_rows_json``), avoiding a per-row N+1 fan-out. When
+        omitted they are fetched per-thread, so single-row callers are unchanged."""
+        thread_labels = self._store.labels_for_thread(row.thread_id) if labels is None else labels
+        snoozed = self._store.snoozed_until(row.thread_id) if snoozed_until is None else snoozed_until
+        return {
+            "thread_id": row.thread_id,
+            "source": row.source,
+            "account": row.account,
+            "from_name": row.from_name,
+            "from_address": row.from_address,
+            "subject": row.subject,
+            # Row display title = the thread's root (earliest) message text; snippet stays the latest.
+            "title": row.title,
+            # Conversation chip ('#channel' / 'DM' / 'Group DM' for Slack, '' for Gmail).
+            "chip": row.chip,
+            "date": row.date,
+            "snippet": row.snippet,
+            "message_count": row.message_count,
+            "last_received": row.last_received,
+            "timestamp": row.timestamp,
+            # When a pending snooze is due (UTC ISO), "" when the thread isn't snoozed.
+            "snoozed_until": snoozed,
+            "unread": row.unread,
+            "starred": row.starred,
+            "participants": list(row.participants),
+            "reactions": list(row.reactions),
+            # Representative sender's avatar URL ('' = coloured initial). The UI loads it via
+            # /api/avatar (Bento-cached bytes), never Slack's CDN directly.
+            "avatar_url": row.avatar_url,
+            "labels": [_chip_json(label) for label in thread_labels if label.path not in RESERVED_LABEL_PATHS],
+            "categories": [
+                CATEGORY_PATH_TOKENS[label.path] for label in thread_labels if label.path in CATEGORY_PATH_TOKENS
+            ],
+        }
+
+    def _thread_rows_json(self, rows: Sequence[ThreadRow]) -> list[dict[str, object]]:
+        """A whole list page as JSON, prefetching the labels and snooze state for every row in
+        one query each (instead of two per row), then handing each row its own slice. Output is
+        row-for-row identical to mapping ``_thread_row_json`` over ``rows``."""
+        thread_ids = [row.thread_id for row in rows]
+        labels_by_thread = self._store.labels_for_threads(thread_ids)
+        snoozed_by_thread = self._store.snoozed_until_many(thread_ids)
+        return [
+            self._thread_row_json(
+                row,
+                labels=labels_by_thread.get(row.thread_id, []),
+                snoozed_until=snoozed_by_thread.get(row.thread_id, ""),
+            )
+            for row in rows
+        ]
+
+    def _thread_page_size(self) -> int:
+        """The thread view's page size: the ``thread_page_size`` setting, clamped to the safe bounds.
+        A missing or non-numeric value falls back to the default."""
+        try:
+            raw = int(self._store.get_settings().get("thread_page_size", _THREAD_PAGE_DEFAULT))
+        except (TypeError, ValueError):
+            return _THREAD_PAGE_DEFAULT
+        return max(_THREAD_PAGE_MIN, min(raw, _THREAD_PAGE_MAX))
+
+    def _api_thread(self, thread_id: str, query: dict[str, list[str]]) -> Response:
+        # The thread view loads the newest page and pages older messages in with "Load older": ``before``
+        # is the cursor from the previous page, ``limit`` (clamped) overrides the setting's page size.
+        before = _str_param(query, "before", "")
+        limit = max(_THREAD_PAGE_MIN, min(_int_param(query, "limit", self._thread_page_size()), _THREAD_PAGE_MAX))
+        detail = self._store.get_thread(unquote(thread_id), limit=limit, before=before or None)
+        if detail is None:
+            return _json(404, {"error": "no such thread"})
+        return _json(200, self._thread_detail_json(detail))
+
+    def _thread_detail_json(self, detail: ThreadDetail) -> dict[str, object]:
+        """One thread's full detail as JSON -- the /api/threads/<id> shape. Shared by that endpoint
+        and the GET /api/sync change feed, so the cache stores exactly what an open thread fetches."""
+        return {
+            "thread_id": detail.thread_id,
+            "source": detail.source,
+            "subject": detail.subject,
+            "title": detail.title,
+            "account": detail.account,
+            "summary": detail.summary,
+            "labels": [_chip_json(label) for label in self._store.labels_for_thread(detail.thread_id)],
+            # Slack: everyone who posted, for the header's participants line.
+            "participants": list(detail.participants),
+            # Thread paging: the total message count and the "Load older" cursor. ``older_cursor`` is ""
+            # when this detail already reaches the start of the thread; otherwise the client sends it
+            # back as ``before=`` to load the next older page.
+            "message_count": detail.message_count,
+            "older_cursor": detail.older_cursor,
+            "messages": [
+                {
+                    "message_id": m.message_id,
+                    "source": m.source,
+                    "from_name": m.from_name,
+                    "from_address": m.from_address,
+                    "to": m.to,
+                    # Gmail: To and Cc as [{name, address}] from the message's own headers, for the
+                    # header's "to me, Jo, +3" line and its expanded list.
+                    "recipients": _recipients_json(m.eml, m.to) if m.source == "gmail" else {"to": [], "cc": []},
+                    "subject": m.subject,
+                    "date": m.date,
+                    "timestamp": m.timestamp,
+                    "body_text": m.body_text,
+                    "body_html": m.body_html,
+                    "eml": m.eml,
+                    "reactions": list(m.reactions),
+                    "permalink": m.permalink,
+                    "avatar_url": m.avatar_url,
+                    # Per-message summary for the Summary tab (summary of THIS message, "" until the
+                    # worker fills it), and a one-line note of this message's attachments.
+                    "summary": m.summary,
+                    "attachments": m.attachments,
+                    # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
+                    # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
+                    "photos": [
+                        {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
+                        for p in m.photos
+                    ],
+                    "newsletter": self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml),
+                    "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
+                }
+                for m in detail.messages
+            ],
+        }
+
+    def _thread_summarize(self, path: str, origin: str | None) -> Response:
+        """Generate (or return the cached) per-message summaries for an OPEN thread -- the Summary
+        tab shows a summary of each message, so this fills in whatever is missing right away rather
+        than waiting for the background worker. Returns ``{"messages": [{message_id, summary}, ...]}``
+        with every message that now has one. Degrades to ``unavailable`` when the account's model is
+        not configured/reachable -- never a 5xx, never crosses providers (summarize_message enforces)."""
+        thread_id = unquote(path[len("/api/threads/") : -len("/summarize")])
+        detail = self._store.get_thread(thread_id)
+        if detail is None:
+            return _json(404, {"error": "no such thread"}, origin)
+        settings = self._store.get_settings()
+        account_row = self._store.get_account(detail.account)
+        model = account_row.summarizer_model if account_row else ""
+        # Every already-cached per-message summary is returned; missing ones are generated
+        # newest-first (the daemon backfills beyond the cap) so a long thread stays responsive.
+        results: list[dict[str, str]] = [
+            {"message_id": m.message_id, "summary": m.summary} for m in detail.messages if m.summary
+        ]
+        generated = 0
+        any_body = False
+        unavailable = False
+        for m in reversed(detail.messages):
+            if m.summary:
+                continue
+            body = (m.body_text or "").strip()
+            if not body:
+                continue  # a shell with no body yet: wait for the backfill
+            any_body = True
+            if generated >= _SUMMARIZE_ON_OPEN_CAP:
+                continue  # the rest are left to the background daemon
+            generated += 1
+            subject = m.subject or detail.subject
+            summary = webserver.summarize_message(settings, detail.account, subject, body, model)
+            if summary:
+                self._store.set_message_summary(m.message_id, summary)
+                results.append({"message_id": m.message_id, "summary": summary})
+            else:
+                unavailable = True
+        payload: dict[str, object] = {"messages": results, "newsletters": self._digest_open_newsletters(detail)}
+        # Flag unavailability only when there was something to summarise and nothing came back,
+        # so the client can show "Add an OpenRouter key…" rather than silently blank tabs.
+        if unavailable and any_body and not results:
+            payload["unavailable"] = True
+        return _json(200, payload, origin)
+
+    def _newsletter_state(self, account: str, message_id: str, source: str, sender: str, eml: str) -> dict[str, object]:
+        """Whether a message is a newsletter (None while its raw source hasn't arrived), Scott's
+        per-sender override, and its cached digest, for the thread view."""
+        sender = (sender or "").strip().lower()
+        if source != "gmail":
+            return {"detected": False, "mode": "", "sender": sender, "digest": None}
+        mode = self._store.newsletter_sender_mode(account, sender)
+        digest = self._store.newsletter_digest(message_id)
+        return {
+            "detected": is_newsletter(eml, account, mode),
+            "mode": mode,
+            "sender": sender,
+            "digest": digest if digest and digest["status"] == "done" else None,
+        }
+
+    def _digest_open_newsletters(self, detail: ThreadDetail) -> list[dict[str, object]]:
+        """Digest the open thread's newsletters that have none yet (newest first, a couple per open),
+        and return every newsletter message's state so the Summary tab can show the nuggets."""
+        settings = self._store.get_settings()
+        out: list[dict[str, object]] = []
+        made = 0
+        for m in reversed(detail.messages):
+            state = self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml)
+            if (
+                state["detected"]
+                and state["digest"] is None
+                and (m.body_text or "").strip()
+                and made < _NEWSLETTER_BATCH
+            ):
+                made += 1
+                message = NewsletterMessage(
+                    m.message_id,
+                    detail.account,
+                    m.from_address,
+                    m.subject or detail.subject,
+                    m.date,
+                    m.body_text,
+                    article_links(m.body_html),
+                )
+                if self._digest_message(settings, message):
+                    state = self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml)
+            if state["detected"]:
+                out.append({"message_id": m.message_id, "newsletter": state})
+        return out
+
+    def _newsletter_tick(self, settings: dict[str, object], cooldown: dict[str, float], now: float) -> None:
+        """Digest a couple of new newsletters in the background. A checked message that isn't one is
+        marked so it isn't looked at again; one the model can't do now is parked in ``cooldown``."""
+        for row in self._store.newsletter_candidates(_NEWSLETTER_BATCH * 4):
+            if row["message_id"] in cooldown:
+                continue
+            mode = self._store.newsletter_sender_mode(row["account"], row["from_address"])
+            if not is_newsletter(row["eml"], row["account"], mode):
+                self._store.save_newsletter_digest(row["message_id"], row["account"], {"status": "not_newsletter"})
+                continue
+            message = NewsletterMessage(
+                row["message_id"],
+                row["account"],
+                row["from_address"],
+                row["subject"],
+                row["date_raw"],
+                row["body_text"],
+                article_links(row["body_html"]),
+            )
+            if not self._digest_message(settings, message):
+                cooldown[row["message_id"]] = now + _SUMMARY_COOLDOWN_SECONDS
+            return  # one digest per tick: each is a model call and several memory-server calls
+
+    def _digest_message(self, settings: dict[str, object], message: NewsletterMessage) -> bool:
+        """Digest one newsletter and cache it. False when the account's model gave nothing (no AI
+        right now), so nothing is cached and it can be tried again."""
+        account_row = self._store.get_account(message.account)
+        digester = NewsletterDigester(
+            settings, webserver.summarize_newsletter, webserver.summarize_message, self._memory_connect
+        )
+        digest = digester.digest(
+            message,
+            account_row.memory_server if account_row else None,
+            account_row.summarizer_model if account_row else "",
+        )
+        if not digest.summary:
+            return False
+        self._store.save_newsletter_digest(
+            message.message_id,
+            message.account,
+            {"status": "done", "summary": digest.summary, "note": digest.note, "nuggets": digest.nuggets},
+        )
+        saved = sum(1 for n in digest.nuggets if n.get("saved_at"))
+        log.info("newsletter digest: %d nugget(s), %d saved, on %s", len(digest.nuggets), saved, message.account)
+        return True
+
+    def _nugget_undo(self, raw_id: str, origin: str | None) -> Response:
+        """Delete one saved nugget from its account's memory server (Undo)."""
+        nugget_id = self._as_int(raw_id)
+        nugget = self._store.newsletter_nugget(nugget_id) if nugget_id is not None else None
+        if nugget_id is None or nugget is None:
+            return _json(404, {"error": "no such nugget"}, origin)
+        if not nugget["saved_at"] or nugget["undone_at"]:
+            return _json(200, {"undone": True}, origin)
+        if not nugget["memory_ref"]:
+            return _json(409, {"error": "the memory server gave no id for this nugget, so it can't be undone"}, origin)
+        account_row = self._store.get_account(nugget["account"])
+        digester = NewsletterDigester(
+            self._store.get_settings(),
+            webserver.summarize_newsletter,
+            webserver.summarize_message,
+            self._memory_connect,
+        )
+        error = digester.undo(
+            nugget["account"], account_row.memory_server if account_row else None, nugget["memory_ref"]
+        )
+        if error:
+            return _json(502, {"error": error}, origin)
+        self._store.mark_nugget_undone(nugget_id)
+        return _json(200, {"undone": True}, origin)
+
+    def _nugget_action(self, rest: str, origin: str | None) -> Response:
+        """POST /api/nuggets/<id>/save or /undo: Scott's Save and Unsave on one nugget."""
+        nugget_id, _, action = rest.partition("/")
+        if action == "save":
+            return self._nugget_save(nugget_id, origin)
+        if action == "undo":
+            return self._nugget_undo(nugget_id, origin)
+        return _json(404, {"error": "not found"}, origin)
+
+    def _nugget_save(self, raw_id: str, origin: str | None) -> Response:
+        """Save one nugget to its account's memory server (Scott's Save, or Save again after Unsave)."""
+        nugget_id = self._as_int(raw_id)
+        nugget = self._store.newsletter_nugget(nugget_id) if nugget_id is not None else None
+        if nugget_id is None or nugget is None:
+            return _json(404, {"error": "no such nugget"}, origin)
+        if nugget["saved_at"] and not nugget["undone_at"]:
+            return _json(200, {"saved_at": nugget["saved_at"], "memory_ref": nugget["memory_ref"]}, origin)
+        # Memory gets the real article, not the newsletter's click-tracking redirect.
+        article = self._resolve_url(nugget["url"]) if nugget["url"] else ""
+        if article and article != nugget["url"]:
+            nugget = {**nugget, "url": article, "memory_text": nugget["memory_text"].replace(nugget["url"], article)}
+        account_row = self._store.get_account(nugget["account"])
+        digester = NewsletterDigester(
+            self._store.get_settings(),
+            webserver.summarize_newsletter,
+            webserver.summarize_message,
+            self._memory_connect,
+        )
+        saved = digester.save(nugget["account"], account_row.memory_server if account_row else None, nugget)
+        if not saved.get("saved_at"):
+            return _json(502, {"error": saved.get("error") or "the memory server didn't save it"}, origin)
+        self._store.mark_nugget_saved(nugget_id, saved)
+        return _json(200, {k: saved[k] for k in ("saved_at", "memory_ref", "url")}, origin)
+
+    def _newsletter_sender(self, origin: str | None, body: bytes) -> Response:
+        """Scott's per-sender override: {account, sender, mode: 'on' | 'off' | 'auto'}."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account, sender, mode = parsed.get("account"), parsed.get("sender"), parsed.get("mode")
+        if not isinstance(account, str) or not isinstance(sender, str) or not sender.strip():
+            return _json(400, {"error": "account and sender are required"}, origin)
+        if mode not in ("on", "off", "auto"):
+            return _json(400, {"error": "mode must be 'on', 'off' or 'auto'"}, origin)
+        self._store.set_newsletter_sender_mode(account, sender, "" if mode == "auto" else str(mode))
+        return _json(200, {"mode": mode}, origin)
+
+    @staticmethod
+    def _as_int(raw: str) -> int | None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
+        """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.
+        Empty dict for a blank compose or an unknown thread."""
+        detail = self._store.get_thread(thread_id)
+        if detail is None:
+            return {}
+        messages = detail.messages or []
+        last = messages[-1] if messages else None
+        base_subject = detail.subject or (last.subject if last else "")
+        account = detail.account
+        gmail_tid = ""
+        prefix = "gmail:"
+        if thread_id.startswith(prefix) and not thread_id.startswith(prefix + "derived:"):
+            gmail_tid = thread_id[len(prefix) :]
+        fields: dict[str, str] = {
+            "account": account,
+            "gmail_thread_id": gmail_tid,
+            "source": detail.source,
+        }
+        if kind in ("reply", "reply_all"):
+            fields["to"] = last.from_address if last else ""
+            fields["subject"] = base_subject if base_subject.lower().startswith("re:") else f"Re: {base_subject}"
+            if kind == "reply_all" and last is not None:
+                # Everyone on the last message's To, minus our own account.
+                others = [a.strip() for a in (last.to or "").split(",") if a.strip()]
+                fields["cc"] = ", ".join(a for a in others if account.lower() not in a.lower())
+        elif kind == "forward":
+            fields["subject"] = base_subject if base_subject.lower().startswith("fwd:") else f"Fwd: {base_subject}"
+        return fields
+
+    def _draft_create(self, origin: str | None, body: bytes) -> Response:
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_kind = parsed.get("kind")
+        kind = raw_kind if isinstance(raw_kind, str) else "compose"
+        raw_thread_id = parsed.get("thread_id")
+        thread_id = raw_thread_id if isinstance(raw_thread_id, str) else ""
+        pre = self._draft_prefill(kind, thread_id) if thread_id else {}
+
+        def pick(key: str, fallback: str = "") -> str:
+            val = parsed.get(key)
+            if isinstance(val, str) and val:
+                return val
+            return pre.get(key, fallback)
+
+        source = pick("source", "gmail")
+        account = pick("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
+        draft = self._store.create_draft(
+            account=account,
+            source=source,
+            kind=kind,
+            thread_id=thread_id,
+            gmail_thread_id=pre.get("gmail_thread_id", ""),
+            slack_channel=pick("slack_channel"),
+            to_addr=pick("to"),
+            cc_addr=pick("cc"),
+            subject=pick("subject"),
+            body=pick("body"),
+        )
+        return _json(200, draft, origin)
+
+    def _draft_get(self, raw_id: str) -> Response:
+        draft_id = self._as_int(raw_id)
+        draft = self._store.get_draft(draft_id) if draft_id is not None else None
+        return _json(200, draft) if draft else _json(404, {"error": "no such draft"})
+
+    def _draft_update(self, raw_id: str, origin: str | None, body: bytes) -> Response:
+        draft_id = self._as_int(raw_id)
+        if draft_id is None:
+            return _json(404, {"error": "no such draft"}, origin)
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        fields = {
+            "account": parsed.get("account"),
+            "to_addr": parsed.get("to"),
+            "cc_addr": parsed.get("cc"),
+            "subject": parsed.get("subject"),
+            "body": parsed.get("body"),
+            "slack_channel": parsed.get("slack_channel"),
+        }
+        fields = {k: v for k, v in fields.items() if isinstance(v, str)}
+        draft = self._store.update_draft(draft_id, **fields)
+        return _json(200, draft, origin) if draft else _json(404, {"error": "no such draft"}, origin)
+
+    def _draft_delete(self, raw_id: str, origin: str | None) -> Response:
+        draft_id = self._as_int(raw_id)
+        ok = self._store.delete_draft(draft_id) if draft_id is not None else False
+        return _json(200, {"deleted": ok}, origin) if ok else _json(404, {"error": "no such draft"}, origin)
+
+    def _draft_ai(self, raw_id: str, origin: str | None) -> Response:
+        """Fill the draft body from its thread, via the model. Writes ONLY into the draft; it can
+        never send. Degrades to the unchanged draft + ``unavailable`` when the model's down."""
+        draft_id = self._as_int(raw_id)
+        if draft_id is None:
+            return _json(404, {"error": "no such draft"}, origin)
+        draft = self._store.get_draft(draft_id)
+        if draft is None:
+            return _json(404, {"error": "no such draft"}, origin)
+        subject = draft["subject"]
+        thread_body = ""
+        if draft["thread_id"]:
+            detail = self._store.get_thread(draft["thread_id"])
+            if detail is not None:
+                subject = subject or detail.subject
+                thread_body = "\n\n".join(m.body_text or "" for m in detail.messages).strip()
+        account_row = self._store.get_account(draft["account"])
+        model = account_row.drafter_model if account_row else ""
+        text = draft_reply(self._store.get_settings(), draft["account"], draft["kind"], subject, thread_body, model)
+        if not text:
+            return _json(200, {**draft, "unavailable": True}, origin)
+        updated = self._store.update_draft(draft_id, body=text)
+        return _json(200, updated or draft, origin)
+
+    def _draft_arm(self, raw_id: str, origin: str | None) -> Response:
+        """Issue the one-time send token for Scott's Send click. The only producer of a token the
+        send path will accept."""
+        draft_id = self._as_int(raw_id)
+        token = self._store.arm_draft(draft_id) if draft_id is not None else None
+        if token is None:
+            return _json(409, {"error": "draft not armable (missing or already sent)"}, origin)
+        return _json(200, {"token": token}, origin)
+
+    def _draft_send(self, raw_id: str, origin: str | None, body: bytes) -> Response:
+        """THE single send entry point. Requires the armed token; queues the draft for the
+        extension and nudges it. No other route can set a draft to 'queued'."""
+        draft_id = self._as_int(raw_id)
+        if draft_id is None:
+            return _json(404, {"error": "no such draft"}, origin)
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_token = parsed.get("token")
+        token = raw_token if isinstance(raw_token, str) else ""
+        result = self._store.send_draft(draft_id, token)
+        if result is None:
+            return _json(404, {"error": "no such draft"}, origin)
+        if "refused" in result:
+            return _json(403, {"error": result["refused"]}, origin)
+        self._sync.poke()  # wake the extension to drain the send
+        log.info("draft %d queued for send to %s", draft_id, result.get("account"))
+        return _json(200, result, origin)
+
+    # The per-account folder list, Gmail-style, top to bottom. Inbox and All Mail are backed
+    # directly; the system folders (Starred/Sent/Drafts/Spam/Trash) are backed by their reserved
+    # label once the sweep has visited them, and read 0 (greyed) until then.
+    _ACCOUNT_FOLDERS = (
+        ("Inbox", "inbox"),
+        ("Starred", "starred"),
+        ("Snoozed", "snoozed"),
+        ("Sent", "sent"),
+        ("Drafts", "drafts"),
+        ("All Mail", "allmail"),
+        ("Spam", "spam"),
+        ("Trash", "trash"),
+    )
+
+    # Slack has no Sent/Drafts/Spam/Trash; archive is Bento-local. The nav shows just Inbox, Starred
+    # and Archived (the same membership query as Gmail's "All Mail", relabelled so Scott can find
+    # where an archived Slack conversation went).
+    _SLACK_FOLDERS = (
+        ("Inbox", "inbox"),
+        ("Starred", "starred"),
+        ("Snoozed", "snoozed"),
+        ("Archived", "allmail"),
+    )
+
+    def _folder_count(self, folder_id: str, address: str, since: str | None, kind: str = "gmail") -> int:
+        """The count badge for one per-account folder. Gmail Inbox mirrors Gmail's nav number --
+        unread conversations in Primary. Slack has no read state, so its Inbox badge is the count of
+        conversations IN the inbox (the number that means something without unread). All Mail /
+        Archived queries membership; a system folder queries its reserved label (0 until the sweep
+        has backed it). Counts honour the ACCOUNT's own lookback window."""
+        since = self._window_since_for(address)
+        if folder_id == "inbox":
+            if kind in ("slack", "messages"):
+                return self._store.count_threads(inbox_only=True, since=since, accounts=[address])
+            return self._store.count_primary_unread(address, "gmail", since=since)
+        if folder_id == "allmail":
+            return self._store.count_threads(since=since, accounts=[address])
+        if folder_id == "snoozed":
+            return self._store.count_snoozed_threads(address)
+        label_path = FOLDER_LABEL_PATHS.get(folder_id)
+        label_id = self._store.label_id_by_path(label_path) if label_path else None
+        if label_id is None:
+            return 0
+        return self._store.count_threads(since=since, accounts=[address], label_id=label_id)
+
+    def _api_folders(self) -> Response:
+        """The nav, Gmail "All inboxes" style: the All-inboxes view (the union of every enabled
+        account's inbox) on top, then one section per enabled account with its Gmail-style
+        folders and its own label tree. Counts honour the sync window."""
+        since = self._window_since()
+        enabled = self._store.enabled_account_addresses()
+        settings = self._store.get_settings()
+        accounts_out: list[dict[str, object]] = []
+        for account in self._store.list_accounts():
+            if not account.enabled:
+                continue
+            addr = account.address
+            folder_defs = self._SLACK_FOLDERS if account.kind in ("slack", "messages") else self._ACCOUNT_FOLDERS
+            folders = [
+                {
+                    "id": fid,
+                    "label": flabel,
+                    "count": self._folder_count(fid, addr, since, account.kind),
+                }
+                for (flabel, fid) in folder_defs
+            ]
+            accounts_out.append(
+                {
+                    **_account_json(account, settings),
+                    "folders": folders,
+                    # Every label used by at least one of this account's conversations, Gmail or
+                    # Slack (a Slack conversation can carry a customer label just like mail).
+                    "labels": [_label_json(label) for label in self._store.labels_for_account(addr)],
+                }
+            )
+        return _json(
+            200,
+            {
+                "all_inboxes": {
+                    "id": "allinboxes",
+                    "label": "All inboxes",
+                    "count": self._store.count_threads(inbox_only=True, since=since, accounts=enabled),
+                    # Unified LABELS section: every label in use by any account, merged by path.
+                    # Opening one lists that label's conversations across all accounts together.
+                    "labels": [_label_json(label) for label in self._store.labels_in_use()],
+                },
+                "accounts": accounts_out,
+            },
+        )
+
+    def _api_labels(self) -> Response:
+        return _json(200, {"labels": [_label_json(label) for label in self._store.list_labels()]})
+
+    def _label_conversations(self, path: str, origin: str | None = None) -> Response:
+        """GET /api/labels/<path>/conversations — the cross-source label history: every Gmail and Slack
+        conversation carrying this exact label path, across accounts, newest first, each with source,
+        account, participants and a snippet. Backs the merged view a unified label opens."""
+        label_path = unquote(path[len("/api/labels/") : -len("/conversations")])
+        rows = self._store.threads_for_label_path(label_path)
+        conversations = self._thread_rows_json(rows)
+        for row, conv in zip(rows, conversations, strict=True):
+            # Normalise the date to ISO 8601 for both sources: row.date is a Gmail display string or a
+            # Slack epoch string, but row.timestamp is COALESCE(ts_utc, received_at) -- ISO for both.
+            conv["date"] = row.timestamp or conv.get("date", "")
+        return _json(
+            200,
+            {"label": label_path, "conversations": conversations, "count": len(conversations)},
+            origin,
+        )
+
+    def _snooze(self, origin: str | None, body: bytes) -> Response:
+        """Snooze threads until ``until`` (ISO timestamp), or cancel their snooze when ``until`` is
+        empty. The thread leaves every inbox view until it is due; a Gmail thread's snooze or
+        unsnooze is queued for the extension to mirror in Gmail."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_ids = parsed.get("thread_ids")
+        until = parsed.get("until") or ""
+        if not isinstance(raw_ids, list) or not isinstance(until, str):
+            return _json(400, {"error": "thread_ids and until are required"}, origin)
+        thread_ids = [t for t in raw_ids if isinstance(t, str)]
+        if until:
+            done = sum(1 for tid in thread_ids if self._store.snooze_thread(tid, until))
+        else:
+            done = sum(1 for tid in thread_ids if self._store.unsnooze_thread(tid))
+        log.info("snooze until=%r applied to %d thread(s)", until, done)
+        if done:
+            self._sync.poke()  # wake the parked extension long-poll to mirror it in Gmail promptly
+        return _json(200, {"applied": done}, origin)
+
+    def _label_create(self, origin: str | None, body: bytes) -> Response:
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        name = parsed.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return _json(400, {"error": "name is required"}, origin)
+        raw_parent = parsed.get("parent_id")
+        if raw_parent is not None and (isinstance(raw_parent, bool) or not isinstance(raw_parent, int)):
+            return _json(400, {"error": "parent_id must be an integer"}, origin)
+        raw_color = parsed.get("color", "")
+        color = raw_color if isinstance(raw_color, str) else ""
+        try:
+            label = self._store.create_label(name, raw_parent, color)
+        except ValueError:
+            return _json(409, {"error": "label already exists"}, origin)
+        return _json(200, _label_json(label), origin)
+
+    def _label_update(self, raw_id: str, origin: str | None, body: bytes) -> Response:
+        try:
+            label_id = int(raw_id)
+        except ValueError:
+            return _json(404, {"error": "no such label"}, origin)
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        fields, error = _label_update_fields(parsed)
+        if error is not None:
+            return _json(400, {"error": error}, origin)
+        try:
+            label = self._store.update_label(label_id, **fields)
+        except ValueError as exc:
+            return _json(400, {"error": str(exc)}, origin)
+        if label is None:
+            return _json(404, {"error": "no such label"}, origin)
+        return _json(200, _label_json(label), origin)
+
+    def _label_delete(self, raw_id: str, origin: str | None) -> Response:
+        try:
+            label_id = int(raw_id)
+        except ValueError:
+            return _json(404, {"error": "no such label"}, origin)
+        if not self._store.delete_label(label_id):
+            return _json(404, {"error": "no such label"}, origin)
+        return _json(200, {"deleted": label_id}, origin)
+
+    def _message_labels(self, path: str, origin: str | None, body: bytes) -> Response:
+        message_id = unquote(path[len("/api/messages/") : -len("/labels")])
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        ids = self._store.set_message_labels(message_id, _int_list(parsed.get("add")), _int_list(parsed.get("remove")))
+        if ids is None:
+            return _json(404, {"error": "no such message"}, origin)
+        # Filing under a customer label may have queued a Gmail delabel (item 6); wake the extension
+        # to drain it. Cheap no-op when nothing was queued.
+        self._sync.poke()
+        return _json(200, {"label_ids": ids}, origin)

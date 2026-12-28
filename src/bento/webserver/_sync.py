@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Sync delta, long-poll, ingest, and the reconcile/truth endpoints."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from bento.eml import DEFAULT_SOURCE, IngestMessage
+from bento.store import (
+    CATEGORY_LABEL_PATHS,
+    SourceLabel,
+    derive_message_id,
+)
+
+from ._constants import (
+    log,
+)
+from ._helpers import (
+    Response,
+    _batch_view,
+    _diag_shape,
+    _folded_view_label,
+    _inbox_membership,
+    _json,
+    _json_object_body,
+    _raw_source_labels,
+    _resolve_messages_floor,
+    _str_param,
+)
+
+if TYPE_CHECKING:
+    from ._protocol import AppProtocol
+
+    _Base = AppProtocol
+else:
+    _Base = object
+
+
+class SyncMixin(_Base):
+    """Sync delta, long-poll, ingest, and the reconcile/truth endpoints."""
+
+    def _last_sync(self, snapshot_last_sync: str | None) -> str | None:
+        """The last-sync time to report: the coordinator's in-memory clock, or (when it has
+        none, e.g. right after a restart) the newest stored ingest time, so the freshness line
+        never reads "never" while mail is plainly in the store."""
+        return snapshot_last_sync or self._store.latest_ingest_time()
+
+    def _sync_wait(self, query: dict[str, list[str]]) -> Response:
+        """The extension's long-poll: blocks until a Refresh asks for a sync. The extension
+        tags the URL with its version (?v=), so this doubles as its check-in heartbeat."""
+        version = _str_param(query, "v", "")
+        if version:
+            self._ext_version = version
+        self._ext_checkin = datetime.now(UTC).isoformat()
+        if self._drain_on_connect:
+            self._drain_on_connect = False
+            requested = True
+        else:
+            requested = self._sync.wait_for_request()
+        # Self-update: tell the extension to reload when the served manifest version differs from
+        # the one it reported, or when Scott clicked "Reload extension" (one-shot). The content
+        # script relays this to the worker, which calls chrome.runtime.reload().
+        served = self._served_ext_version()
+        reload_needed = self._ext_reload_requested or (bool(version) and bool(served) and version != served)
+        if self._ext_reload_requested:
+            self._ext_reload_requested = False
+        # Hand off a queued sweep command (one-shot): the content script relays it to the worker.
+        sweep = self._sweep_requested
+        self._sweep_requested = None
+        return _json(200, {"sync": requested, "reload": reload_needed, "sweep": sweep})
+
+    def _window_since(self) -> str | None:
+        """The global sync-window cutoff as an ISO timestamp, or None for "all mail". Reads
+        ``sync_window_days`` from settings; 0 (or a bad value) means no window."""
+        days = self._store.get_settings().get("sync_window_days", 0)
+        if not isinstance(days, int) or days <= 0:
+            return None
+        return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+    def _window_since_for(self, account: str) -> str | None:
+        """The window cutoff for ONE account: its lookback_days override when set, else the global
+        default. 0 (override or global) means all mail -> None. Used by the per-account truth floors
+        and folder counts so each account honours its own lookback."""
+        default_days = self._store.get_settings().get("sync_window_days", 0)
+        if not isinstance(default_days, int):
+            default_days = 0
+        days = self._store.effective_lookback_days(account, default_days)
+        if not isinstance(days, int) or days <= 0:
+            return None
+        return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+    def _api_sync_delta(self, query: dict[str, list[str]]) -> Response:
+        """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.
+
+        Returns ``{cursor, reset, threads, details, tombstones}``:
+          * ``cursor``   -- the cursor to send back as ``?since=`` next time. It only advances as far
+                            as this response delivered, so nothing is skipped; the cache keeps polling
+                            until the cursor stops moving.
+          * ``reset``    -- true when the caller sent no cursor (a cold cache): the cache replaces its
+                            contents, then keeps polling -- the inbox is paged in, oldest first.
+          * ``threads``  -- inbox rows (the /api/threads item shape) new or changed since the cursor,
+                            for the cache to upsert (at most one page per response).
+          * ``details``  -- each of those threads' full detail (the /api/threads/<id> shape), so an
+                            offline open is instant without a second round trip.
+          * ``tombstones.threads`` -- thread ids that left the inbox since the cursor (archive, trash,
+                            spam, snooze, or aged out of the window) for the cache to drop. Empty on a
+                            reset (a cold cache has nothing to drop).
+
+        This GET coexists with POST /api/sync (the phone-Refresh trigger): different method, same path.
+        Scoped to the enabled accounts and floored to the sync window, exactly like the inbox views."""
+        accounts = self._store.enabled_account_addresses()
+        window = self._window_since()
+        # The cursor is an ISO timestamp carrying a ``+00:00`` offset. A client that drops it into the
+        # query string without percent-encoding the ``+`` has it decoded back as a space (form rules),
+        # which would read as an EARLIER instant and re-send everything every poll. Our cursor never
+        # holds a real space, so restoring ``+`` is safe and also leaves a properly-encoded one intact.
+        since = _str_param(query, "since", "").replace(" ", "+")
+        reset = not since
+        # A reset pages the whole inbox in (upserts only; the empty cache needs no tombstones); an
+        # incremental poll returns both the upserts and the tombstones since its cursor. Either way
+        # the store returns one page and the cursor that only covers what this response delivered.
+        threads, tombstones, cursor = self._store.sync_delta(since, accounts, window, upserts_only=reset)
+        # Cache the newest page per thread, not the whole history: an offline open paints that page and
+        # "Load older" fetches the rest live, so a 2,000-message DM never lands in the cache whole.
+        page_size = self._thread_page_size()
+        details = [
+            self._thread_detail_json(d)
+            for d in (self._store.get_thread(t.thread_id, limit=page_size) for t in threads)
+            if d
+        ]
+        return _json(
+            200,
+            {
+                "cursor": cursor,
+                "reset": reset,
+                "threads": self._thread_rows_json(threads),
+                "details": details,
+                "tombstones": {"threads": tombstones},
+            },
+        )
+
+    def _ingest(self, origin: str | None, body: bytes) -> Response:
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        payload = parsed
+        raw_account = payload.get("account", "")
+        account = raw_account if isinstance(raw_account, str) else ""
+        raw_source = payload.get("source", DEFAULT_SOURCE)
+        default_source = raw_source if isinstance(raw_source, str) else DEFAULT_SOURCE
+        raw_messages = payload.get("messages", [])
+        if not isinstance(raw_messages, list):
+            return _json(400, {"error": "messages must be a list"}, origin)
+        try:
+            messages = [IngestMessage.from_json(item, default_source) for item in raw_messages]
+        except (TypeError, ValueError) as exc:
+            return _json(400, {"error": str(exc)}, origin)
+        # The Gmail view this scrape came from (hash minus the '#': "inbox", "label/Events",
+        # "search/...", "sent", "all"). It decides inbox membership: a message seen in the
+        # inbox view (or carrying the INBOX label) is in the inbox; one seen only in a label
+        # or search view is not. An absent view leaves membership unchanged.
+        view = _batch_view(payload)
+        messages = [
+            replace(msg, in_inbox=_inbox_membership(msg.source, view, _raw_source_labels(raw)))
+            for raw, msg in zip(raw_messages, messages, strict=False)
+        ]
+        # Record the account the moment it's seen, so Settings can offer it for approval. A new
+        # account lands pending and stores nothing until Scott approves it. Idempotent. A source may
+        # carry a friendlier display name (Slack's workspace name) used only when first created.
+        raw_account_name = payload.get("account_name")
+        account_name = raw_account_name if isinstance(raw_account_name, str) else ""
+        if account:
+            self._store.upsert_account(default_source, account, account_name)
+            # A disabled, pending or dismissed account stores nothing: detect it (so it shows in
+            # Settings to be approved or re-enabled) but drop its batch. Existing mail stays.
+            if not self._store.is_account_enabled(account):
+                return _json(200, {"stored": 0, "threads": 0, "skipped": "account disabled"}, origin)
+        # DIAGNOSTIC: log sampled settings-table row HTML to learn where the full label path lives.
+        label_diag = payload.get("label_diag")
+        if isinstance(label_diag, list) and label_diag:
+            log.info(
+                "label diag: account=%s row_count=%s rows=%s",
+                account,
+                payload.get("label_row_count"),
+                label_diag,
+            )
+        self._ingest_label_catalog(
+            default_source,
+            payload.get("labels"),
+            account,
+            complete=payload.get("labels_complete") is True,
+        )
+        # A reason for the inbox-membership audit. Note upsert no longer SETS membership from the
+        # view (it only keeps existing rows and zeroes new ones); this reason just annotates a row.
+        reason = "inbox-scrape" if (view == "inbox" or view.startswith("category/")) else "label-ingest"
+        stored, threads, new_rows = self._store.upsert_messages(account, messages, reason=reason)
+        # Drop the folded view label: an older extension appends the current view's label to every
+        # row, which a stale render makes wrong. Keep only the per-row chips Gmail actually drew.
+        self._ingest_source_labels(account, raw_messages, messages, exclude_label=_folded_view_label(view))
+        if payload.get("gmail_label_truth") is True and default_source == "gmail":
+            self._ingest_gmail_user_labels(account, raw_messages, messages)
+        # A drafts batch (the in:draft sweep) is the account's own mail but NOT sent mail, so it must
+        # not be swept into Sent here; the Drafts label is owned by the drafts-truth pass instead.
+        if stored and default_source == "gmail" and payload.get("drafts") is not True:
+            self._store.label_own_mail_sent(account)
+        # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the
+        # rendered list, so any view-based inference is unsafe. Membership (in and out) is owned only
+        # by set_inbox_truth(), fed by the confirmed #search/in:inbox page-through (/api/inbox-truth).
+        if stored:
+            self._sync.note_ingest()
+        log.info("ingested %d message(s) across %d thread(s)", stored, len(threads))
+        # ``new`` is the count of genuinely NEW messages (inserts, not re-scrape updates). The
+        # extension triggers its quick freshness sweep only when new > 0, so a foreground tab
+        # re-sending rows whose snippet/relative-date mutated no longer fires a sweep every few
+        # seconds (the quick-sweep "burst").
+        return _json(200, {"stored": stored, "threads": len(threads), "new": new_rows}, origin)
+
+    def _reconcile(self, origin: str | None, body: bytes) -> Response:  # noqa: ARG002 — (origin, body) is the fixed handler signature
+        """Reconcile one account's inbox from a COMPLETE paged scrape: the background sweep
+        pages the whole inbox back to the window, then posts every source_message_id it saw.
+        Anything in that account's inbox, within the sync window, not in the set has been
+        archived in Gmail -> dropped. Uses the window cutoff as the floor."""
+        # DISABLED pending the #search/in:inbox truth path. The old reconcile inferred the inbox
+        # from a view-based sweep whose rendered list lagged the URL hash, so it wrongly archived
+        # (and, via the old upsert, re-added) hundreds of rows. Membership is now owned solely by
+        # set_inbox_truth() fed by a confirmed in:inbox search page-through. Until that is wired and
+        # verified against Gmail's own count, reconcile does nothing rather than risk the truth DB.
+        log.info("reconcile refused: disabled pending the in:inbox search-truth path")
+        return _json(200, {"archived": 0, "skipped": "reconcile disabled pending search-truth path"}, origin)
+
+    def _inbox_truth(self, origin: str | None, body: bytes) -> Response:
+        """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
+        confirms the rendered search really is in:inbox, pages to the window edge, and posts every
+        source_message_id it saw -- that set IS the inbox across every category. The server sets
+        exactly those rows (within the window) to in_inbox=1 and every other in-window row to 0.
+        ``complete`` must be true: a truncated or unconfirmed sweep is rejected, never half-applied,
+        so the truth DB is only ever rewritten from a clean full read."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_account = parsed.get("account")
+        account = raw_account if isinstance(raw_account, str) else ""
+        # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
+        # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
+        raw_source = parsed.get("source")
+        source = raw_source if raw_source in ("gmail", "slack", "messages") else "gmail"
+        raw_ids = parsed.get("ids")
+        ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
+        complete = parsed.get("complete") is True
+        # removals:false marks the QUICK, add-only first-page pass for freshness between full passes.
+        # It only adds new inbox rows (never archives), so it needs neither a complete page-through nor
+        # the empty-set guard -- an empty quick pass is simply "no new mail".
+        removals = parsed.get("removals") is not False
+        if not account:
+            return _json(400, {"error": "account is required"}, origin)
+        if removals:
+            if not complete:
+                log.info("inbox-truth rejected for %s: sweep not complete", account)
+                return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+            if not ids:
+                # A confirmed, complete in:inbox sweep that saw nothing means an empty inbox is
+                # possible, but an empty id list is indistinguishable from a failed scrape -- refuse
+                # rather than risk emptying the inbox. Prime re-pulls truth if it is really empty.
+                log.info("inbox-truth rejected for %s: empty id set", account)
+                return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
+        if not ids:
+            return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
+        seen = {f"{source}:{i}" for i in ids}
+        # Messages has no server-side in:inbox search: the extension proves membership only for the
+        # recency-ordered, fully-drawn TOP of the conversation list and sends a removal floor, so only
+        # conversations newer than it are swept and older, possibly virtualised ones are left alone.
+        removals, floor = _resolve_messages_floor(parsed, source, removals, self._window_since_for(account))
+        added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
+        if removals and source == "gmail" and floor:
+            # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
+            repushed, restored = self._store.repush_unapplied(account, seen, floor)
+            if repushed or restored:
+                log.info("inbox drift %s: %d re-queued, %d given back to the inbox", account, repushed, restored)
+            if repushed:
+                self._sync.poke()
+        log.info(
+            "inbox-truth %s (%s): +%d into inbox, -%d out, from a %d-id %s sweep",
+            account,
+            source,
+            added,
+            removed,
+            len(ids),
+            "full" if removals else "quick",
+        )
+        return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _category_truth(self, origin: str | None, body: bytes) -> Response:
+        """Authoritative membership of ONE inbox category from a COMPLETE #search/category:X in:inbox
+        page-through, confirmed by the search box. The seen ids ARE that category's inbox mail: link
+        exactly those inbox rows (in window) to the category label and unlink the rest. An EMPTY set
+        is legitimate here (an empty category) as long as complete is true, so it is applied; an
+        incomplete sweep is rejected rather than half-applied. Primary is never stored -- it is the
+        inbox remainder, derived in the nav/UI."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_account = parsed.get("account")
+        account = raw_account if isinstance(raw_account, str) else ""
+        raw_category = parsed.get("category")
+        category = raw_category if isinstance(raw_category, str) else ""
+        raw_ids = parsed.get("ids")
+        ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
+        complete = parsed.get("complete") is True
+        label_path = CATEGORY_LABEL_PATHS.get(category.lower())
+        if not account or not label_path:
+            return _json(400, {"error": "account and a known category are required"}, origin)
+        if category.lower() == "primary":
+            return _json(200, {"applied": False, "skipped": "primary is derived"}, origin)
+        if not complete:
+            reason = parsed.get("reason")
+            log.info(
+                "category-truth rejected for %s/%s: sweep not complete (%d ids, reason=%s)",
+                account,
+                category,
+                len(ids),
+                reason if isinstance(reason, str) and reason else "?",
+            )
+            return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+        seen = {f"gmail:{i}" for i in ids}
+        added, removed = self._store.set_category_truth(
+            account, "gmail", label_path, seen, floor=self._window_since_for(account)
+        )
+        log.info(
+            "category-truth %s/%s: +%d, -%d, from a %d-id sweep",
+            account,
+            category,
+            added,
+            removed,
+            len(ids),
+        )
+        return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _label_truth(self, origin: str | None, body: bytes) -> Response:
+        """Authoritative membership of ONE user label from a COMPLETE #search/label:"X" page-through,
+        the search box confirmed. The seen ids ARE that label's mail: link exactly those rows (in
+        window) to the label and unlink the rest. Only gmail-sourced, non-reserved labels are owned
+        (set_label_truth guards this), so folder/category and manual Bento labels are never disturbed.
+        An EMPTY set is accepted when complete (a label with no mail in the window); an incomplete
+        sweep is rejected rather than half-applied."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_account = parsed.get("account")
+        account = raw_account if isinstance(raw_account, str) else ""
+        raw_path = parsed.get("label")
+        label_path = raw_path if isinstance(raw_path, str) else ""
+        raw_ids = parsed.get("ids")
+        ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
+        complete = parsed.get("complete") is True
+        if not account or not label_path:
+            return _json(400, {"error": "account and label are required"}, origin)
+        if not complete:
+            reason = parsed.get("reason")
+            log.info(
+                "label-truth rejected for %s/%s: sweep not complete (%d ids, reason=%s)",
+                account,
+                label_path,
+                len(ids),
+                reason if isinstance(reason, str) and reason else "?",
+            )
+            return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+        seen = {f"gmail:{i}" for i in ids}
+        added, removed = self._store.set_label_truth(
+            account, "gmail", label_path, seen, floor=self._window_since_for(account)
+        )
+        log.info(
+            "label-truth %s/%s: +%d, -%d, from a %d-id sweep",
+            account,
+            label_path,
+            added,
+            removed,
+            len(ids),
+        )
+        return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _drafts_truth(self, origin: str | None, body: bytes) -> Response:
+        """Authoritative membership of the Drafts folder from a COMPLETE #search/in:draft page-through.
+        The seen ids ARE that account's current Gmail drafts: link exactly those rows (in window) to
+        the reserved Drafts label and unlink the rest, so a draft sent or discarded in Gmail leaves
+        the folder. An EMPTY set is accepted when complete (no drafts left); an incomplete sweep is
+        rejected rather than half-applied, so a truncated read can never empty the folder."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_account = parsed.get("account")
+        account = raw_account if isinstance(raw_account, str) else ""
+        raw_ids = parsed.get("ids")
+        ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
+        complete = parsed.get("complete") is True
+        if not account:
+            return _json(400, {"error": "account is required"}, origin)
+        if not complete:
+            reason = parsed.get("reason")
+            log.info(
+                "drafts-truth rejected for %s: sweep not complete (%d ids, reason=%s)",
+                account,
+                len(ids),
+                reason if isinstance(reason, str) and reason else "?",
+            )
+            return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+        seen = {f"gmail:{i}" for i in ids}
+        added, removed = self._store.set_drafts_truth(account, "gmail", seen, floor=self._window_since_for(account))
+        log.info("drafts-truth %s: +%d, -%d, from a %d-id sweep", account, added, removed, len(ids))
+        return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _diag(self, origin: str | None, body: bytes) -> Response:
+        """Accept a small privacy-safe diagnostics report from the extension (no message
+        content), log a one-line summary of whatever keys it carried, and acknowledge. Nothing
+        is stored: the point is to see, in the server log, why a page scraped the way it did."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        summary = " ".join(f"{key}={_diag_shape(parsed[key])}" for key in sorted(parsed))
+        log.info("diag report: %s", summary)
+        return _json(200, {"ok": True}, origin)
+
+    def _ingest_label_catalog(self, source: str, catalog: object, account: str = "", *, complete: bool = False) -> None:
+        """Resolve an optional label catalog carried by an ingest payload. Each entry maps a
+        source label to a Bento label; a malformed entry is skipped, never raised.
+
+        When ``complete`` is set the catalog is the account's FULL label list (from the dedicated
+        settings/labels scrape): reconcile to it, so renamed/deleted Gmail labels are dropped. A
+        partial catalog (the handful of labels a sweep tab happened to render) is additive only --
+        it must never delete, so ``complete`` is false for it and it just find-or-creates."""
+        if not isinstance(catalog, list):
+            return
+        specs = [spec for spec in (SourceLabel.from_json(entry, source) for entry in catalog) if spec is not None]
+        if complete and account:
+            # Diagnostic (full label sync bring-up): log what the extension's complete catalog carries,
+            # so a missing branch of the tree (e.g. the Team labels) is visible server-side without
+            # needing to see the browser. Sample a few paths and count any that look like Team labels.
+            paths = sorted(s.path for s in specs)
+            teams = [p for p in paths if "team" in p.lower()]
+            log.info(
+                "label catalog complete: account=%s count=%d team=%d sample=%s teams=%s",
+                account,
+                len(paths),
+                len(teams),
+                paths[:3] + paths[-3:],
+                teams[:5],
+            )
+            self._store.reconcile_label_catalog(source, account, specs)
+            return
+        for spec in specs:
+            self._store.find_or_create_source_label(spec, account)
+
+    def _ingest_source_labels(
+        self,
+        account: str,
+        raw_messages: list[object],
+        messages: list[IngestMessage],
+        exclude_label: str = "",
+    ) -> None:
+        """Apply each message's optional ``source_labels`` list after it is upserted, so the
+        message carries exactly the Bento labels its source labels resolve to. ``exclude_label`` is
+        the view's folded label (if any): it is dropped, because an older extension folds the
+        current view's label onto every row it scraped, and a stale render makes that wrong (see
+        _folded_view_label). Only the chips Gmail actually drew on each row survive."""
+        for raw_item, message in zip(raw_messages, messages, strict=False):
+            if not isinstance(raw_item, dict):
+                continue
+            raw_labels = raw_item.get("source_labels")
+            if not isinstance(raw_labels, list):
+                continue
+            source_label_ids = [
+                item for item in raw_labels if isinstance(item, str) and (not exclude_label or item != exclude_label)
+            ]
+            self._store.sync_message_source_labels(
+                derive_message_id(account, message), message.source, source_label_ids
+            )
+
+    def _ingest_gmail_user_labels(
+        self, account: str, raw_messages: list[object], messages: list[IngestMessage]
+    ) -> None:
+        """Apply the Gmail user-label ids ('^x_N') a full inbox read carried on each row
+        (``gmail_user_label_ids``), so a label Scott adds or removes in Gmail shows in Bento. A row
+        without the field is left alone."""
+        labels_by_message = {
+            derive_message_id(account, message): [i for i in raw["gmail_user_label_ids"] if isinstance(i, str)]
+            for raw, message in zip(raw_messages, messages, strict=False)
+            if isinstance(raw, dict) and isinstance(raw.get("gmail_user_label_ids"), list)
+        }
+        changed = self._store.apply_gmail_user_labels(account, labels_by_message)
+        if changed:
+            log.info("gmail labels: %d label change(s) from Gmail on %s", changed, account)
+
+    def _gmail_labels_to_learn(self, query: dict[str, list[str]]) -> Response:
+        """The few labels of one account whose Gmail id the extension should learn by search on this
+        full read (at most GMAIL_LABEL_LEARN_MAX), with the ids already known."""
+        account = _str_param(query, "account", "")
+        if not account:
+            return _json(400, {"error": "account is required"})
+        return _json(200, self._store.gmail_labels_to_learn(account))
+
+    def _gmail_label_ids(self, origin: str | None, body: bytes) -> Response:
+        """The extension reports Gmail label ids it learned for one account: {account, label_ids}."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account = parsed.get("account")
+        label_ids = parsed.get("label_ids")
+        if not isinstance(account, str) or not account or not isinstance(label_ids, dict):
+            return _json(400, {"error": "account and label_ids are required"}, origin)
+        self._store.record_account_gmail_label_ids(account, label_ids)
+        return _json(200, {"recorded": len(label_ids)}, origin)
+
+    def _sync_request(self, origin: str | None) -> Response:
+        """A phone Refresh: wake the extension and wait briefly for it to finish a scrape."""
+        result = self._sync.request_sync()
+        return _json(
+            200,
+            {
+                "connected": result.connected,
+                "synced": result.synced,
+                "responded": result.responded,
+                "last_sync": self._last_sync(result.last_sync),
+            },
+            origin,
+        )
+
+    def _sync_handled(self, origin: str | None) -> Response:
+        """The extension acks a refresh-triggered scrape (even with nothing new), releasing a
+        waiting Refresh so it reads up-to-date rather than "didn't respond"."""
+        self._sync.note_sync_handled()
+        return _json(200, {"ok": True}, origin)

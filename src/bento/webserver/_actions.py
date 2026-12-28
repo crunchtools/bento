@@ -1,0 +1,470 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Queued actions, sends, body/enumerate backfill, the inbox brief, and the summariser worker."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+# summarize_message is resolved off the package namespace (the monkeypatch seam).
+from bento import webserver
+from bento.eml import parse_eml
+from bento.summarize import inbox_brief
+
+from ._constants import (
+    _BODY_BATCH,
+    _SUMMARY_BATCH,
+    _SUMMARY_COOLDOWN_SECONDS,
+    _SUMMARY_TICK_SECONDS,
+    log,
+)
+from ._helpers import (
+    Response,
+    _int_param,
+    _json,
+    _json_object_body,
+    _str_param,
+)
+
+if TYPE_CHECKING:
+    from ._protocol import AppProtocol
+
+    _Base = AppProtocol
+else:
+    _Base = object
+
+
+class ActionsMixin(_Base):
+    """Queued actions, sends, body/enumerate backfill, the inbox brief, and the summariser worker."""
+
+    def run_summarizer_worker(self) -> None:
+        """Daemon loop: summarise the newest messages lacking a summary, then sleep. Never raises out
+        of the loop, so a single bad message can't stop the worker."""
+        cooldown: dict[str, float] = {}
+        while True:
+            time.sleep(_SUMMARY_TICK_SECONDS)
+            try:
+                self._summarizer_tick(cooldown)
+            except Exception as exc:
+                log.warning("summarizer tick failed: %s", exc)
+
+    def _summarizer_tick(self, cooldown: dict[str, float]) -> None:
+        """One pass: summarise up to _SUMMARY_BATCH messages (concurrency 1), logging spend per
+        provider. ``cooldown`` maps a message id to the monotonic time its retry unblocks."""
+        from bento.models import provider_for  # noqa: PLC0415 -- lazy, avoids import cycle
+
+        now = time.monotonic()
+        for mid in [m for m, exp in cooldown.items() if exp <= now]:
+            cooldown.pop(mid, None)
+        # Pull more than we'll do so cooled-down messages at the top don't starve older ones.
+        candidates = self._store.messages_needing_summary(_SUMMARY_BATCH * 6)
+        settings = self._store.get_settings()
+        self._newsletter_tick(settings, cooldown, now)
+        done = {"vertex": 0, "openrouter": 0}
+        chars = {"vertex": 0, "openrouter": 0}
+        processed = 0
+        for msg in candidates:
+            if processed >= _SUMMARY_BATCH:
+                break
+            message_id = msg["message_id"]
+            if message_id in cooldown:
+                continue
+            body = (msg["body_text"] or "").strip()
+            if not body:
+                continue
+            account = msg["account"]
+            account_row = self._store.get_account(account) if account else None
+            model = account_row.summarizer_model if account_row else ""
+            provider = provider_for(account, settings) if account else "vertex"
+            summary = webserver.summarize_message(settings, account, msg["subject"], body, model)
+            processed += 1
+            if summary:
+                self._store.set_message_summary(message_id, summary)
+                done[provider] = done.get(provider, 0) + 1
+                chars[provider] = chars.get(provider, 0) + len(body)
+            else:
+                # The provider can't summarise this one (no key / unreachable); park and move on.
+                cooldown[message_id] = now + _SUMMARY_COOLDOWN_SECONDS
+        if done["vertex"] or done["openrouter"]:
+            log.info(
+                "summarizer tick: vertex=%d (%d chars) openrouter=%d (%d chars); %d parked",
+                done["vertex"],
+                chars["vertex"],
+                done["openrouter"],
+                chars["openrouter"],
+                len(cooldown),
+            )
+
+    def _brief_get(self) -> Response:
+        """The cached Inbox briefs, per provider group: ``{"work": {...}, "personal": {...}}``. The two
+        are cached separately and never mix (work = non-personal on Vertex, personal = allowlisted on
+        OpenRouter). A group never generated reads empty."""
+        groups = self._store.get_brief_groups()
+        empty = {"content": "", "created_at": ""}
+        return _json(
+            200,
+            {
+                "work": groups.get("work", empty),
+                "personal": groups.get("personal", empty),
+            },
+        )
+
+    def _api_models(self, query: dict[str, list[str]]) -> Response:
+        """The model picker list for ``?account=``: OpenRouter's Anthropic+Gemini models for an
+        allowlisted personal account, this deployment's Vertex models otherwise (and when no account
+        is given). Each model's id, name, cost tier and whether it's callable here; ``provider`` and
+        ``openrouter_key_present`` say which provider this account uses and whether its key is mounted.
+        Cached 24h; ?recheck=1 re-probes. Lazy import; never raises."""
+        recheck = _str_param(query, "recheck", "") in ("1", "true", "yes")
+        account = _str_param(query, "account", "") or None
+        settings = self._store.get_settings()
+        try:
+            from bento.models import (  # noqa: PLC0415 -- lazy, best-effort
+                get_models,
+                last_checked,
+                provider_for,
+                read_openrouter_key,
+            )
+
+            models = get_models(settings, account, recheck=recheck)
+            provider = provider_for(account, settings) if account else "vertex"
+            return _json(
+                200,
+                {
+                    "models": models,
+                    "cached_at": last_checked(settings, account),
+                    "provider": provider,
+                    "openrouter_key_present": bool(read_openrouter_key()),
+                },
+            )
+        except Exception:
+            log.warning("model listing failed", exc_info=True)
+            return _json(
+                200,
+                {
+                    "models": [],
+                    "cached_at": "",
+                    "provider": "vertex",
+                    "openrouter_key_present": False,
+                },
+            )
+
+    def _brief_generate(self, origin: str | None, body: bytes) -> Response:
+        """Generate Inbox brief(s) PER PROVIDER GROUP and cache each separately. Work (non-personal
+        threads) runs on Vertex; personal (allowlisted threads) runs on OpenRouter -- each group only
+        ever summarises its own provider's threads, so no Red Hat content reaches OpenRouter and no
+        personal content reaches Vertex (enforced in summarize). An all-inboxes POST generates both
+        groups (work first); a single-account POST (``{"account": ...}``) generates only that
+        account's group. Each group degrades to empty + ``unavailable`` when its model isn't usable
+        (e.g. personal with no OpenRouter key) -- never a fallback to the other provider."""
+        from bento.models import provider_for  # noqa: PLC0415 -- lazy, avoids import cycle
+
+        settings = self._store.get_settings()
+        try:
+            parsed = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        account = str(parsed.get("account", "")).strip() if isinstance(parsed, dict) else ""
+        since = self._window_since()
+        addresses = [account] if account else self._store.enabled_account_addresses()
+        sections: list[dict[str, object]] = []
+        for address in addresses:
+            rows = self._store.list_threads(60, inbox_only=True, since=since, accounts=[address])
+            lines = [
+                ("[unread] " if row.unread else "")
+                + (row.from_name or row.from_address or "?")
+                + ": "
+                + (row.subject or "(no subject)")
+                for row in rows[:40]
+            ]
+            if lines:
+                sections.append({"account": address, "lines": lines})
+        if account:
+            groups = ["personal" if provider_for(account, settings) == "openrouter" else "work"]
+        else:
+            groups = ["work", "personal"]  # work first
+        out: dict[str, object] = {}
+        for grp in groups:
+            content = inbox_brief(settings, sections, grp)
+            if content:
+                out[grp] = self._store.set_brief_group(grp, content)
+            else:
+                out[grp] = {"content": "", "created_at": "", "unavailable": True}
+        return _json(200, out, origin)
+
+    def _sends_pending(self, query: dict[str, list[str]]) -> Response:
+        account = _str_param(query, "account", "")
+        if not account:
+            return _json(400, {"error": "account is required"})
+        return _json(200, {"sends": self._store.pending_sends(account)})
+
+    def _sends_pending_accounts(self) -> Response:
+        return _json(200, {"accounts": self._store.accounts_with_pending_sends()})
+
+    def _sends_failures(self, query: dict[str, list[str]]) -> Response:
+        """Drafts whose send failed since ``since`` (an ISO cursor), so the UI toasts them with a
+        Retry. Without ``since``, returns just the current cursor to seed the poll."""
+        cursor = datetime.now(UTC).isoformat()
+        if not query.get("since"):
+            return _json(200, {"failures": [], "cursor": cursor})
+        failures = self._store.failed_sends_since(_str_param(query, "since", ""))
+        return _json(200, {"failures": failures, "cursor": cursor})
+
+    def _sends_report(self, origin: str | None, body: bytes) -> Response:
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_results = parsed.get("results")
+        if not isinstance(raw_results, list):
+            return _json(400, {"error": "results must be a list"}, origin)
+        done = 0
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                continue
+            error = item.get("error")
+            # Not now (the Gmail tab was in view, or Scott had a compose open): the extension never
+            # touched the send, so it goes back in the queue without counting as a failure.
+            if item.get("retry") is True and not item.get("ok"):
+                waiting_on = error if isinstance(error, str) else ""
+                log.info("send %d waits: %s", raw_id, waiting_on or "no reason given")
+                summary = self._store.requeue_send(raw_id, waiting_on)
+            else:
+                summary = self._store.complete_send(
+                    raw_id, bool(item.get("ok")), error if isinstance(error, str) else ""
+                )
+            if summary is not None:
+                done += 1
+        return _json(200, {"recorded": done}, origin)
+
+    _ACTION_NAMES = ("archive", "trash", "read", "unread", "star", "unstar")
+
+    def _actions_submit(self, origin: str | None, body: bytes) -> Response:
+        """Apply an action to one or more threads in Bento and queue it for the extension."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        action = parsed.get("action")
+        raw_ids = parsed.get("thread_ids")
+        if action not in self._ACTION_NAMES or not isinstance(raw_ids, list):
+            return _json(400, {"error": "action and thread_ids are required"}, origin)
+        thread_ids = [t for t in raw_ids if isinstance(t, str)]
+        results = [
+            summary
+            for tid in thread_ids
+            if (summary := self._store.perform_action(action, tid, actor="web")) is not None
+        ]
+        # If anything was queued for Gmail, nudge the parked extension long-poll so a background
+        # tab drains it promptly instead of waiting for the next poll.
+        if any(r["state"] == "queued" for r in results):
+            self._sync.poke()
+        log.info("action %s applied to %d thread(s)", action, len(results))
+        return _json(200, {"applied": len(results), "actions": results}, origin)
+
+    def _actions_pending(self, query: dict[str, list[str]]) -> Response:
+        """The extension pulls the queued actions for one account (marked 'sent' as handed out)."""
+        account = _str_param(query, "account", "")
+        if not account:
+            return _json(400, {"error": "account is required"})
+        return _json(200, {"actions": self._store.pending_actions(account)})
+
+    def _actions_pending_accounts(self) -> Response:
+        """The accounts that have queued actions, without marking any sent -- so the extension
+        opens a background tab only for accounts that actually need mirroring."""
+        return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
+
+    def _actions_report(self, origin: str | None, body: bytes) -> Response:
+        """The extension reports the outcome of each mirrored action. A Gmail refusal is retried a
+        few times, then rolls Bento back. A ``retry`` result (the account's Gmail tab was not ready,
+        so nothing was attempted) is held pending with a backoff instead, and only fails after it
+        has waited out its budget -- so a tab that is briefly not ready never bounces the mail back."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_results = parsed.get("results")
+        if not isinstance(raw_results, list):
+            return _json(400, {"error": "results must be a list"}, origin)
+        done = 0
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                continue
+            ok = bool(item.get("ok"))
+            # A not-ready Gmail tab reports retry=true: transient, so hold the action rather than
+            # spending one of its (terminal) refusal tries.
+            retry = bool(item.get("retry"))
+            error = item.get("error")
+            # Item 6 dry-run: the extension reports what it WOULD have stripped; log it for the UI.
+            dry = item.get("dry_run_labels")
+            if isinstance(dry, list) and dry:
+                self._store.record_label_mirror_dryrun(raw_id, [p for p in dry if isinstance(p, str)])
+            # A relabel reports the Gmail label ids it resolved, so the next one need not search.
+            label_ids = item.get("label_ids")
+            if isinstance(label_ids, dict) and label_ids:
+                self._store.record_gmail_label_ids(raw_id, label_ids)
+            if retry:
+                summary = self._store.hold_action_not_ready(raw_id)
+            else:
+                summary = self._store.complete_action(raw_id, ok, error if isinstance(error, str) else "")
+            if summary is not None:
+                done += 1
+        return _json(200, {"recorded": done}, origin)
+
+    def _bodies_pending(self, query: dict[str, list[str]]) -> Response:
+        """One batch of Gmail messages needing a body, newest first, for the given account."""
+        account = _str_param(query, "account", "")
+        if not account:
+            return _json(400, {"error": "account is required"})
+        raw_limit = _str_param(query, "limit", "")
+        limit = int(raw_limit) if raw_limit.isdigit() else _BODY_BATCH
+        bodies = self._store.messages_needing_body(account, limit=limit)
+        return _json(200, {"bodies": bodies})
+
+    def _bodies_pending_accounts(self) -> Response:
+        """Accounts with any Gmail message still missing a body, so the extension opens a tab only
+        when there is work to do. Empty once the backfill has caught up."""
+        return _json(200, {"accounts": self._store.accounts_needing_body()})
+
+    def _bodies_stats(self) -> Response:
+        """Coverage for the backfill: total Gmail rows and how many carry a real body."""
+        return _json(200, self._store.body_backfill_stats())
+
+    def _bodies_report(self, origin: str | None, body: bytes) -> Response:
+        """The extension posts the fetched RFC 822 source for each message; we store it in place
+        (keyed on the exact message_id) and re-index FTS. A thin/failed fetch is simply skipped."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_bodies = parsed.get("bodies")
+        if not isinstance(raw_bodies, list):
+            return _json(400, {"error": "bodies must be a list"}, origin)
+        stored = 0
+        rejected = 0
+        for item in raw_bodies:
+            if not isinstance(item, dict):
+                continue
+            message_id = item.get("message_id")
+            eml = item.get("eml")
+            if not isinstance(message_id, str) or not isinstance(eml, str) or not eml:
+                continue
+            # Proof trail (per Prime): log the id the extension keyed the om fetch on against the
+            # Message-ID the returned source actually carries. When they disagree across rows of a
+            # thread, the fetch resolved to the wrong message.
+            sent_id = item.get("sent_id")
+            parsed_eml = parse_eml(eml)
+            got_mid = parsed_eml.message_id if parsed_eml is not None else ""
+            accepted = self._store.set_message_body(message_id, eml)
+            log.info(
+                "bodies/report item: row=%s sent=%s got-Message-ID=%s accepted=%s",
+                message_id,
+                sent_id if isinstance(sent_id, str) else "?",
+                got_mid or "?",
+                accepted,
+            )
+            if accepted:
+                stored += 1
+            else:
+                rejected += 1
+        # Rows the extension attempted but could not fetch at all (no 2xx raw source) never reach
+        # set_message_body, so count them here too: without this they stay bodyless with an unchanged
+        # miss count and are re-handed-out every cycle (the empty-body retry loop). A 429-throttled run
+        # reports none of these, so a transient rate-limit never burns a miss.
+        raw_misses = parsed.get("misses")
+        missed = 0
+        if isinstance(raw_misses, list):
+            for mid in raw_misses:
+                if isinstance(mid, str) and mid:
+                    self._store.note_body_miss(mid)
+                    missed += 1
+        log.info(
+            "bodies/report: received=%d stored=%d rejected=%d missed=%d", len(raw_bodies), stored, rejected, missed
+        )
+        return _json(200, {"stored": stored}, origin)
+
+    def _enumerate_pending(self, query: dict[str, list[str]]) -> Response:
+        """Gmail threads whose stored source implies more messages than we hold rows for. The
+        extension opens each thread's conversation and reads every message id, so the missing replies
+        (middle and sent messages, never seen as a list row) become their own rows."""
+        account = _str_param(query, "account", "")
+        raw_limit = _str_param(query, "limit", "")
+        limit = int(raw_limit) if raw_limit.isdigit() else _BODY_BATCH
+        threads = self._store.threads_needing_enumeration(account, limit=limit)
+        if threads:
+            # Diag: which threads are short and by how much, before the extension opens any tab.
+            log.info(
+                "enumerate/pending: account=%s flagged=%d %s",
+                account or "*",
+                len(threads),
+                " ".join(f"{t['thread_hex']}(want={t['want']},have={t['have']})" for t in threads),
+            )
+        return _json(200, {"threads": threads})
+
+    def _enumerate_pending_accounts(self) -> Response:
+        """Accounts with any thread short of its implied message count, so the extension opens a tab
+        only when there is enumeration work to do."""
+        # Server-side shortcut first: add the first message of any short thread missing it (the thread
+        # hex is its id), so the common 'original email missing' case is fixed without a DOM read and the
+        # backfill fills it. Runs on this cheap polled probe so newly-synced threads are caught without a
+        # restart. Idempotent; only the middle/sent replies then need the extension's enumeration.
+        added = self._store.ensure_first_message_rows(limit=500)
+        if added:
+            self._sync.note_ingest()
+            log.info("enumerate/accounts: added %d first-message rows via thread-hex shortcut", added)
+        return _json(200, {"accounts": self._store.accounts_needing_enumeration()})
+
+    def _enumerate_report(self, origin: str | None, body: bytes) -> Response:
+        """The extension posts every message id it read off one thread's conversation; we create a
+        bodyless row for each we do not already hold, and the per-message backfill fills it (under the
+        Message-ID guard). ``{account, thread_hex, message_hexes:[...]}`` -> ``{added}``."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account = parsed.get("account")
+        thread_hex = parsed.get("thread_hex")
+        raw_hexes = parsed.get("message_hexes")
+        if not isinstance(thread_hex, str) or not thread_hex or not isinstance(raw_hexes, list):
+            return _json(400, {"error": "thread_hex (str) and message_hexes (list) are required"}, origin)
+        hexes = [h for h in raw_hexes if isinstance(h, str) and h.strip()]
+        added = self._store.add_enumerated_messages(account if isinstance(account, str) else "", thread_hex, hexes)
+        self._store.note_enumeration(thread_hex, added)
+        if added:
+            self._sync.note_ingest()
+        # Diag: what the conversation yielded against what the server expected (``want``). ``found`` is
+        # the raw count the extension read; ``short`` is true when it still came back under target, so a
+        # conversation that could not be fully read is visible instead of silently looking complete.
+        want = parsed.get("want")
+        found = parsed.get("found")
+        want_n = int(want) if isinstance(want, int) else 0
+        found_n = int(found) if isinstance(found, int) else len(hexes)
+        log.info(
+            "enumerate/report: thread=%s want=%d found=%d discovered=%d added=%d short=%s",
+            thread_hex,
+            want_n,
+            found_n,
+            len(hexes),
+            added,
+            bool(want_n and found_n < want_n),
+        )
+        return _json(200, {"added": added}, origin)
+
+    def _label_mirror_recent(self, query: dict[str, list[str]]) -> Response:
+        """The recent dry-run @-label strip observations for one account, for the Settings panel."""
+        account = _str_param(query, "account", "")
+        if not account:
+            return _json(400, {"error": "account is required"})
+        return _json(200, {"recent": self._store.recent_label_mirror(account)})
+
+    def _actions_failures(self, query: dict[str, list[str]]) -> Response:
+        """Actions rolled back after a Gmail refusal, newer than ``since`` -- so the UI can toast
+        them. Without ``since``, returns the current max id to seed the poll (no failures)."""
+        if not query.get("since"):
+            return _json(200, {"failures": [], "max_id": self._store.max_action_id()})
+        since = _int_param(query, "since", 0)
+        failures = self._store.failed_actions_since(since)
+        return _json(200, {"failures": failures, "max_id": self._store.max_action_id()})
