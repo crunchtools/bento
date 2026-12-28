@@ -1252,3 +1252,10 @@ pattern = "accountProvider"
 justification = "per-account provider helper also called from the sidebar and settings code in app-shell.js; only looks single-use because the a2773 split moved those callers to other files. Gourmand's single-use check is per-file."
 classification = "gourmand_bug"
 
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-inbox.js"
+pattern = "addAvatarPhoto"
+justification = "shared avatar-image helper called from avatarFor (same file) and from the thread-detail messageAvatar in another split file; only looks single-use because the a2773 split moved that caller out. Gourmand's single-use check is per-file."
+classification = "gourmand_bug"
