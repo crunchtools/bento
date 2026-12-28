@@ -948,6 +948,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "sync_delta"
+justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
 path = "extension/chrome/background.js"
 pattern = "findAuthUserFor"
 justification = "findAuthUserFor and its nested tryNext retry share the account-probe shape with sendGmailReplyTab; the detector matched the try-each-tab skeleton, not shared logic -- one finds the signed-in user, the other sends a reply."

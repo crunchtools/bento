@@ -729,35 +729,33 @@ class BentoApp:
         """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.
 
         Returns ``{cursor, reset, threads, details, tombstones}``:
-          * ``cursor``   -- the new high-water mark; the cache sends it back as ``?since=`` next time.
-          * ``reset``    -- true when the caller sent no cursor (a cold cache): ``threads`` + ``details``
-                            then carry the WHOLE current inbox and the cache replaces its contents.
-          * ``threads``  -- inbox rows (the /api/threads item shape) that are new or changed since the
-                            cursor, newest first, for the cache to upsert.
+          * ``cursor``   -- the cursor to send back as ``?since=`` next time. It only advances as far
+                            as this response delivered, so nothing is skipped; the cache keeps polling
+                            until the cursor stops moving.
+          * ``reset``    -- true when the caller sent no cursor (a cold cache): the cache replaces its
+                            contents, then keeps polling -- the inbox is paged in, oldest first.
+          * ``threads``  -- inbox rows (the /api/threads item shape) new or changed since the cursor,
+                            for the cache to upsert (at most one page per response).
           * ``details``  -- each of those threads' full detail (the /api/threads/<id> shape), so an
                             offline open is instant without a second round trip.
-          * ``tombstones.threads`` -- thread ids that left the inbox since the cursor (archive, trash
-                            or spam) for the cache to drop. Always empty on a reset.
+          * ``tombstones.threads`` -- thread ids that left the inbox since the cursor (archive, trash,
+                            spam, snooze, or aged out of the window) for the cache to drop. Empty on a
+                            reset (a cold cache has nothing to drop).
 
         This GET coexists with POST /api/sync (the phone-Refresh trigger): different method, same path.
         Scoped to the enabled accounts and floored to the sync window, exactly like the inbox views."""
         accounts = self._store.enabled_account_addresses()
         window = self._window_since()
-        # Read the mark BEFORE the delta: a write landing in between is re-sent next poll (an
-        # idempotent upsert), never dropped -- at-least-once, which a cache can absorb; a miss it can't.
-        cursor = self._store.sync_cursor(accounts)
         # The cursor is an ISO timestamp carrying a ``+00:00`` offset. A client that drops it into the
         # query string without percent-encoding the ``+`` has it decoded back as a space (form rules),
         # which would read as an EARLIER instant and re-send everything every poll. Our cursor never
         # holds a real space, so restoring ``+`` is safe and also leaves a properly-encoded one intact.
         since = _str_param(query, "since", "").replace(" ", "+")
-        if not since:
-            threads = self._store.list_threads(200, inbox_only=True, since=window, accounts=accounts)
-            tombstones: list[str] = []
-            reset = True
-        else:
-            threads, tombstones = self._store.sync_delta(since, accounts, window)
-            reset = False
+        reset = not since
+        # A reset pages the whole inbox in (upserts only; the empty cache needs no tombstones); an
+        # incremental poll returns both the upserts and the tombstones since its cursor. Either way
+        # the store returns one page and the cursor that only covers what this response delivered.
+        threads, tombstones, cursor = self._store.sync_delta(since, accounts, window, upserts_only=reset)
         details = [self._thread_detail_json(d) for d in (self._store.get_thread(t.thread_id) for t in threads) if d]
         return _json(
             200,

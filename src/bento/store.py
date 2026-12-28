@@ -470,6 +470,17 @@ _FTS_COLUMNS = (
 #: Threads snoozed and not yet due. Inbox views and counts leave these out.
 _SNOOZED_NOW = "(SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))"
 
+#: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
+#: thread's newest message" and "is this thread in the inbox" exactly once.
+_LATEST_ROW = (
+    "m.rowid = (SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id"
+    " ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)"
+)
+_IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
+_NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
+#: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message and not snoozed).
+_VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)"
+
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
@@ -2925,6 +2936,11 @@ class Store:
     #: row) and an archive/trash (inbox_changed_at bumped on every row, the latest included).
     _CHANGE_INSTANT = "max(COALESCE(NULLIF(m.ts_utc, ''), m.received_at), m.inbox_changed_at)"
 
+    #: How many threads one GET /api/sync page delivers. The feed is keyset-paginated on the change
+    #: instant, so a reset or a large backlog comes in pages rather than one unbounded response, and
+    #: the per-page detail load is bounded to this many threads (no unbounded N+1).
+    _SYNC_PAGE = 200
+
     def sync_cursor(self, accounts: list[str] | None = None) -> str:
         """The change feed's high-water mark: the newest change instant across the given accounts'
         mail (a message arriving, or a thread moving into or out of the inbox). '' when there is
@@ -2946,50 +2962,80 @@ class Store:
         return str(row[0] or "")
 
     def sync_delta(
-        self, since: str, accounts: list[str], window: str | None = None, limit: int = 1000
-    ) -> tuple[list[ThreadRow], list[str]]:
-        """Everything that changed after ``since`` (an earlier sync_cursor), for the given accounts,
-        split into (upserts, tombstones). Upserts are inbox ThreadRows (same shape as list_threads)
-        the cache should store; tombstones are the thread ids that left the inbox (archived, trashed
-        or marked spam) and the cache should drop. ``window`` floors the upserts to the sync window
-        like the inbox views do; it never floors tombstones (a thread leaving the inbox must be
-        dropped whatever its age). An empty ``accounts`` list yields ([], [])."""
+        self,
+        since: str,
+        accounts: list[str],
+        window: str | None = None,
+        limit: int = _SYNC_PAGE,
+        upserts_only: bool = False,
+    ) -> tuple[list[ThreadRow], list[str], str]:
+        """One page of everything that changed after ``since`` (an earlier cursor), for the given
+        accounts, as (upserts, tombstones, next_cursor).
+
+        Upserts are inbox ThreadRows (the list_threads shape) the cache stores; tombstones are the
+        thread ids that left the windowed inbox (archived, trashed, marked spam, snoozed, or aged out
+        of the window) and the cache drops. A thread is an upsert when it is in the inbox, not snoozed,
+        and its latest message is within ``window``; any other changed thread is a tombstone.
+
+        The feed is keyset-paginated on the change instant to never silently drop data: changed threads
+        are taken OLDEST first, at most ``limit`` per call, and ``next_cursor`` only advances as far as
+        this page actually delivered (the last row's instant when a full page was returned, else the
+        global high-water mark once caught up). The caller polls with ``next_cursor`` until it stops
+        moving. ``upserts_only`` (the cold-cache reset, whose empty cache needs no tombstones) restricts
+        the page to upsert-eligible threads, so a reset pages through the whole inbox without spending
+        page slots on tombstones. An empty ``accounts`` list yields ([], [], '')."""
         if not accounts:
-            return [], []
-        account_clause = " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
-        changed_clause = f" AND {self._CHANGE_INSTANT} > ?"
-        in_inbox = " AND m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
-        not_snoozed = f" AND m.thread_id NOT IN {_SNOOZED_NOW}"
-        with self._lock:
-            # Upserts: changed AND still inbox-visible (in the inbox, not snoozed), newest first,
-            # floored to the window so the cache never holds mail the inbox itself would hide.
-            up_params: list[object] = [*accounts, since]
-            up_clauses = account_clause + changed_clause + in_inbox + not_snoozed
+            return [], [], ""
+        page = max(1, min(limit, 1000))
+        account_ph = ",".join("?" for _ in accounts)
+        params: list[object] = [*accounts, since]
+        # A reset pages over only the inbox-visible threads (its empty cache needs no tombstones); a
+        # delta scans every changed thread and classifies each in Python below.
+        inbox_filter = ""
+        if upserts_only:
+            inbox_filter = f" AND {_IN_INBOX} AND {_NOT_SNOOZED}"
             if window:
-                up_clauses += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
-                up_params.append(window)
-            up_params.append(max(1, min(limit, 1000)))
-            up_rows = self._conn.execute(
-                _THREAD_ROW_SELECT.format(clauses=up_clauses, tail="LIMIT ?"), up_params
-            ).fetchall()
-            upserts = self._rows_to_threadrows(up_rows)
-            # Tombstones: changed AND no longer inbox-visible. One row per thread via the same
-            # latest-row pin _THREAD_ROW_SELECT uses, so _CHANGE_INSTANT reads the latest row.
-            tomb_rows = self._conn.execute(
-                "SELECT m.thread_id FROM messages m WHERE m.rowid = ("  # noqa: S608 -- fixed fragments; interpolations are placeholder lists and vetted SQL constants
-                "    SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id"
-                "    ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)"
-                + account_clause
-                + changed_clause
-                + " AND (m.thread_id NOT IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
-                + f" OR m.thread_id IN {_SNOOZED_NOW})"
-                + " ORDER BY "
-                + self._CHANGE_INSTANT
-                + " DESC",
-                [*accounts, since],
-            ).fetchall()
-            tombstones = [str(r["thread_id"]) for r in tomb_rows]
-        return upserts, tombstones
+                inbox_filter += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                params.append(window)
+        params.append(page + 1)  # +1 row probes whether another page follows; it is never returned
+        scan = (
+            f"SELECT m.thread_id AS thread_id, {self._CHANGE_INSTANT} AS ci,"  # noqa: S608 -- fixed fragments; the only interpolations are placeholder lists and vetted SQL constants above
+            " COALESCE(NULLIF(m.ts_utc, ''), m.received_at) AS activity,"
+            f" {_VISIBLE_THREAD} AS visible FROM messages m"
+            f" WHERE {_LATEST_ROW} AND m.account IN ({account_ph}) AND {self._CHANGE_INSTANT} > ?"
+            f"{inbox_filter} ORDER BY ci ASC, m.rowid ASC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(scan, params).fetchall()
+            has_more = len(rows) > page
+            rows = rows[:page]
+            upsert_ids: list[str] = []
+            tombstones: list[str] = []
+            for r in rows:
+                tid = str(r["thread_id"])
+                in_window = not window or str(r["activity"]) >= window
+                if r["visible"] and in_window:
+                    upsert_ids.append(tid)
+                else:
+                    tombstones.append(tid)
+            if has_more:
+                next_cursor = str(rows[-1]["ci"] or "")
+            else:
+                caught = self._conn.execute(
+                    "SELECT MAX(max(COALESCE(NULLIF(ts_utc, ''), received_at), inbox_changed_at))"  # noqa: S608 -- fixed fragment; the only interpolation is a bound-placeholder list
+                    f" FROM messages WHERE account IN ({account_ph})",
+                    accounts,
+                ).fetchone()
+                next_cursor = str(caught[0] or "")
+            upserts: list[ThreadRow] = []
+            if upsert_ids:
+                id_ph = ",".join("?" for _ in upsert_ids)
+                up_rows = self._conn.execute(
+                    _THREAD_ROW_SELECT.format(clauses=f" AND m.thread_id IN ({id_ph})", tail=""),
+                    upsert_ids,
+                ).fetchall()
+                upserts = self._rows_to_threadrows(up_rows)
+        return upserts, tombstones, next_cursor
 
     def search_threads(  # noqa: C901, PLR0912 -- search_threads assembles SQL across independent filter facets
         self, q: str, accounts: list[str] | None = None, limit: int = 100, offset: int = 0
