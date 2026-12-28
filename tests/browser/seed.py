@@ -120,9 +120,7 @@ def seed(db_path: str) -> None:
         "INSERT OR IGNORE INTO labels (name, path, parent_id, color) VALUES (?, ?, ?, ?)",
         ("Acme", "organizations/Customers/Acme", None, ""),
     )
-    acme = c.execute(
-        "SELECT id FROM labels WHERE path = 'organizations/Customers/Acme'"
-    ).fetchone()[0]
+    acme = c.execute("SELECT id FROM labels WHERE path = 'organizations/Customers/Acme'").fetchone()[0]
 
     # 52 Gmail threads -> two pages. The first carries @Action.
     for i in range(GMAIL_THREADS):
@@ -146,9 +144,7 @@ def seed(db_path: str) -> None:
         )
 
     # A 2-message Slack DM so Move-to on Slack and the detail view can be exercised.
-    for j, (who, body) in enumerate(
-        [("Rhenshal", "ping on the thing"), ("Test", "on it, sending")]
-    ):
+    for j, (who, body) in enumerate([("Rhenshal", "ping on the thing"), ("Test", "on it, sending")]):
         _insert_message(
             st,
             {

@@ -22,6 +22,9 @@ const hidden = (page, sel) =>
 async function openList(page) {
   await page.goto("/static/index.html", { waitUntil: "domcontentloaded" });
   await page.waitForSelector("li.bento-thread", { timeout: 15_000 });
+  // Wait for the range label to actually paint a total before any flow reads it;
+  // otherwise total() returns -1 and a `t0 - 1` target can never be reached.
+  await expect.poll(() => total(page)).toBeGreaterThan(0);
 }
 
 test("flow 1: opening a thread shows the detail view", async ({ page }) => {

@@ -14,8 +14,11 @@ const baseURL = process.env.BENTO_BASE_URL || "http://127.0.0.1:8777";
 module.exports = {
   testDir: __dirname,
   testMatch: /flows\.spec\.cjs$/,
-  timeout: 60_000,
-  expect: { timeout: 10_000 },
+  // Generous timeouts: the suite shares a loaded, egress-restricted fleet host with
+  // other seats, so a poll that is comfortable in isolation is marginal under
+  // contention. Headroom here, not flaky gates.
+  timeout: 120_000,
+  expect: { timeout: 20_000 },
   fullyParallel: false,
   workers: 1,
   reporter: [["list"]],
