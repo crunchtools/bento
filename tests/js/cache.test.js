@@ -235,59 +235,6 @@ test("patchThreadList: threads with no thread_id are left in place untouched", (
   assert.equal(res.list[0], noId);
 });
 
-// patchDetail
-
-test("patchDetail: null / undefined detail is returned as-or-null without throwing", () => {
-  assert.equal(cache.patchDetail(null, {}), null);
-  assert.equal(cache.patchDetail(undefined, {}), null);
-});
-
-test("patchDetail: detail without thread_id is returned unchanged", () => {
-  const detail = { subject: "no id here" };
-  assert.equal(cache.patchDetail(detail, {}), detail);
-});
-
-test("patchDetail: tombstoned thread returns null", () => {
-  const detail = { thread_id: "t1", body: "hi" };
-  assert.equal(
-    cache.patchDetail(detail, { tombstones: { threads: ["t1"] } }),
-    null
-  );
-});
-
-test("patchDetail: a fresh detail from delta.details wins (returns that object)", () => {
-  const detail = { thread_id: "t1", body: "old" };
-  const fresh = { thread_id: "t1", body: "new" };
-  const out = cache.patchDetail(detail, { details: [fresh] });
-  assert.equal(out, fresh);
-  assert.equal(out.body, "new");
-});
-
-test("patchDetail: fresh detail matched by String() across numeric/string ids", () => {
-  const detail = { thread_id: 5, body: "old" };
-  const fresh = { thread_id: "5", body: "new" };
-  assert.equal(cache.patchDetail(detail, { details: [fresh] }), fresh);
-});
-
-test("patchDetail: with nothing relevant in the delta, the SAME object is returned", () => {
-  const detail = { thread_id: "t1", body: "keep" };
-  assert.equal(cache.patchDetail(detail, {}), detail);
-  assert.equal(cache.patchDetail(detail, null), detail);
-  assert.equal(
-    cache.patchDetail(detail, { threads: [], details: [{ thread_id: "other" }] }),
-    detail
-  );
-});
-
-test("patchDetail: tombstone takes precedence over a fresh detail for the same id", () => {
-  const detail = { thread_id: "t1", body: "old" };
-  const out = cache.patchDetail(detail, {
-    details: [{ thread_id: "t1", body: "new" }],
-    tombstones: { threads: ["t1"] },
-  });
-  assert.equal(out, null);
-});
-
 // nextCursor
 
 test("nextCursor: delta.cursor present is returned", () => {

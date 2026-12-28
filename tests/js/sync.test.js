@@ -22,11 +22,12 @@ function makeFakeIDB(opts) {
   opts = opts || {};
   const keyPaths = { lists: "key", details: "thread_id", meta: "k" };
   let stores;
+  const getAllCounts = { lists: 0, details: 0, meta: 0 };
   function fresh() { return { lists: new Map(), details: new Map(), meta: new Map() }; }
   function keyOf(name, value) { return String(value[keyPaths[name]]); }
   const handle = {
     get: function (name, key) { return Promise.resolve(stores[name].get(String(key))); },
-    getAll: function (name) { return Promise.resolve(Array.from(stores[name].values())); },
+    getAll: function (name) { getAllCounts[name] += 1; return Promise.resolve(Array.from(stores[name].values())); },
     put: function (name, value) { stores[name].set(keyOf(name, value), value); return Promise.resolve(); },
     putMany: function (name, values) {
       (values || []).forEach(function (v) { stores[name].set(keyOf(name, v), v); });
@@ -40,6 +41,7 @@ function makeFakeIDB(opts) {
     clear: function (name) { stores[name] = new Map(); return Promise.resolve(); },
     clearAll: function () { stores = fresh(); return Promise.resolve(); },
     _stores: function () { return stores; },
+    _getAllCounts: function () { return getAllCounts; },
   };
   return {
     open: function () {
@@ -216,6 +218,27 @@ test("syncNow: a delta with no cursor keeps the current cursor (a plain poll)", 
   await cache.syncNow();
   await cache.syncNow();
   assert.equal((idb._handle._stores().meta.get("sync_cursor")).v, "cur-1");
+});
+
+test("syncNow: an empty poll (no upserts/tombstones/details) never reads the lists store", async () => {
+  const idb = makeFakeIDB();
+  // Advance past the reset seed, then an empty delta poll (just a cursor move).
+  const fetchFn = makeStubFetch([{ cursor: "cur-1" }, { cursor: "cur-2" }]);
+  await freshCache(idb, fetchFn);
+  await cache.syncNow(); // seed
+  const before = idb._handle._getAllCounts().lists;
+  await cache.syncNow(); // empty poll
+  // The empty poll short-circuits: no getAll("lists"), so a 20s tick costs nothing.
+  assert.equal(idb._handle._getAllCounts().lists, before);
+  // ...but the cursor still advances so polling makes progress.
+  assert.equal((idb._handle._stores().meta.get("sync_cursor")).v, "cur-2");
+});
+
+test("patchThreadList: a non-empty delta that touches no row in this list returns the same array", () => {
+  const list = [{ thread_id: "1" }, { thread_id: "2" }];
+  const res = cache.patchThreadList(list, { threads: [{ thread_id: "99" }], tombstones: { threads: ["98"] } });
+  assert.equal(res.changed, false);
+  assert.equal(res.list, list); // same reference: no allocation for an unaffected view
 });
 
 // --- Clear local cache --------------------------------------------------------

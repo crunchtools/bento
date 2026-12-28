@@ -93,28 +93,27 @@
   function patchThreadList(threads, delta) {
     const dead = tombstonedThreadIds(delta);
     const updates = indexBy(delta && delta.threads, "thread_id");
-    let changed = false;
-    const out = [];
-    (threads || []).forEach(function (t) {
+    const src = threads || [];
+    // The common empty poll carries no tombstones and no upserts, so it can move
+    // no list at all: skip the walk and the per-view allocation entirely.
+    if (dead.size === 0 && updates.size === 0) return { list: src, changed: false };
+    // A non-empty delta still leaves most views untouched; a view holding none of
+    // the affected ids is handed back unchanged rather than rebuilt and rewritten.
+    let affected = false;
+    for (let i = 0; i < src.length; i++) {
+      const t = src[i];
       const id = t && t.thread_id != null ? String(t.thread_id) : null;
-      if (id != null && dead.has(id)) { changed = true; return; }
-      if (id != null && updates.has(id)) { out.push(updates.get(id)); changed = true; return; }
+      if (id != null && (dead.has(id) || updates.has(id))) { affected = true; break; }
+    }
+    if (!affected) return { list: src, changed: false };
+    const out = [];
+    src.forEach(function (t) {
+      const id = t && t.thread_id != null ? String(t.thread_id) : null;
+      if (id != null && dead.has(id)) return;
+      if (id != null && updates.has(id)) { out.push(updates.get(id)); return; }
       out.push(t);
     });
-    return { list: out, changed: changed };
-  }
-
-  // Patch one open thread's detail with a delta. If the thread is tombstoned the
-  // detail is gone (null). If the server sent a fresh full detail for it, that
-  // wins. Otherwise the detail is unchanged. Returns the new detail, or null if
-  // the thread no longer exists.
-  function patchDetail(detail, delta) {
-    if (!detail || detail.thread_id == null) return detail || null;
-    const id = String(detail.thread_id);
-    if (tombstonedThreadIds(delta).has(id)) return null;
-    const fresh = indexBy(delta && delta.details, "thread_id");
-    if (fresh.has(id)) return fresh.get(id);
-    return detail;
+    return { list: out, changed: true };
   }
 
   // The cursor to persist after applying a delta: the delta's own, else keep what
@@ -214,20 +213,29 @@
   // the cache stays coherent, not just the view in front of the reader.
   async function _applyToStores(delta) {
     if (!_db) return;
-    // Lists: patch each one in place.
-    try {
-      const rows = await _db.getAll("lists");
-      const rewritten = [];
-      rows.forEach(function (row) {
-        const res = patchThreadList(row.threads, delta);
-        if (res.changed) rewritten.push({ key: row.key, threads: res.list, ts: row.ts });
-      });
-      if (rewritten.length) await _db.putMany("lists", rewritten);
-    } catch (e) { if (typeof console !== "undefined") console.warn("Bento: delta list patch failed", e); }
+    const deadSet = tombstonedThreadIds(delta);
+    const hasUpserts = !!(delta && delta.threads && delta.threads.length);
+    const hasDetails = !!(delta && delta.details && delta.details.length);
+    // An empty poll (no tombstones, no upserts, no details) is the common case on
+    // a 20s tick: it touches nothing, so skip the stores entirely rather than
+    // reading every cached list and rebuilding arrays only to discard them.
+    if (deadSet.size === 0 && !hasUpserts && !hasDetails) return;
+    // Lists: only tombstones and thread upserts can move a list, so read+patch the
+    // cached lists only when the delta carries one of those.
+    if (deadSet.size || hasUpserts) {
+      try {
+        const rows = await _db.getAll("lists");
+        const rewritten = [];
+        rows.forEach(function (row) {
+          const res = patchThreadList(row.threads, delta);
+          if (res.changed) rewritten.push({ key: row.key, threads: res.list, ts: row.ts });
+        });
+        if (rewritten.length) await _db.putMany("lists", rewritten);
+      } catch (e) { if (typeof console !== "undefined") console.warn("Bento: delta list patch failed", e); }
+    }
     // Details: drop tombstoned, then upsert fresh — excluding any id the same delta
     // also tombstoned, so a self-contradictory delta lets the delete win.
     try {
-      const deadSet = tombstonedThreadIds(delta);
       const dead = Array.from(deadSet);
       if (dead.length) await _db.delMany("details", dead);
       const fresh = (((delta && delta.details) || []).filter(function (d) {
@@ -302,7 +310,6 @@
     tombstonedThreadIds: tombstonedThreadIds,
     indexBy: indexBy,
     patchThreadList: patchThreadList,
-    patchDetail: patchDetail,
     nextCursor: nextCursor,
     // browser cache API
     init: init,

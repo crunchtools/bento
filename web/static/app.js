@@ -2548,14 +2548,14 @@
     // Stale-while-revalidate: paint the cached list for this view instantly (no
     // network), then fetch fresh below and re-render. A cold cache just skips this.
     if (bentoCache) {
-      try {
-        const cachedList = await bentoCache.getList(selection);
-        if (seq === loadSeq && cachedList && cachedList.length) {
-          allThreads = cachedList;
-          pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
-          applyCurrentView();
-        }
-      } catch (e) { void e; }
+      // Instant list paint from cache. getList swallows and logs its own failures
+      // (returning null), so a cache fault just falls through to the network load.
+      const cachedList = await bentoCache.getList(selection);
+      if (seq === loadSeq && cachedList && cachedList.length) {
+        allThreads = cachedList;
+        pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
+        applyCurrentView();
+      }
     }
     try {
       const payload = await getJSON(url);
@@ -3624,10 +3624,10 @@
     // Instant paint from the local cache when we have this thread (the <100 ms open).
     let paintedSig = null;
     if (bentoCache) {
-      try {
-        const cached = await bentoCache.getDetail(threadId);
-        if (seq === threadLoadSeq && cached) { paintedSig = JSON.stringify(cached); show(cached); }
-      } catch (e) { void e; }
+      // Instant detail paint from cache. getDetail swallows and logs its own
+      // failures (returning null), so a cache fault just falls through to fetch.
+      const cached = await bentoCache.getDetail(threadId);
+      if (seq === threadLoadSeq && cached) { paintedSig = JSON.stringify(cached); show(cached); }
     }
     try {
       const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
