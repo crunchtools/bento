@@ -101,6 +101,64 @@ def test_get_thread_unknown_is_none(store: Store) -> None:
     assert store.get_thread("nope") is None
 
 
+def _seed_long_thread(store: Store, n: int = 5) -> str:
+    """Ingest ``n`` messages into one thread, oldest-first (m0 is the root), and return its id."""
+    store.upsert_messages(
+        "",
+        [_msg(subject=f"m{i}", snippet=str(i), source_thread_id="T1") for i in range(n)],
+    )
+    return store.list_threads()[0].thread_id
+
+
+def test_get_thread_unpaged_loads_all_with_no_cursor(store: Store) -> None:
+    tid = _seed_long_thread(store, 5)
+    detail = store.get_thread(tid)
+    assert detail is not None
+    assert [m.subject for m in detail.messages] == ["m0", "m1", "m2", "m3", "m4"]
+    assert detail.message_count == 5
+    assert detail.older_cursor == ""  # a whole thread reaches its start
+
+
+def test_get_thread_limit_returns_newest_page_and_cursor(store: Store) -> None:
+    tid = _seed_long_thread(store, 5)
+    detail = store.get_thread(tid, limit=2)
+    assert detail is not None
+    # The newest two messages, still oldest-first within the page.
+    assert [m.subject for m in detail.messages] == ["m3", "m4"]
+    assert detail.message_count == 5  # the full count, not the page length
+    assert detail.older_cursor  # older messages remain
+
+
+def test_get_thread_before_cursor_pages_older(store: Store) -> None:
+    tid = _seed_long_thread(store, 5)
+    first = store.get_thread(tid, limit=2)
+    assert first is not None
+    second = store.get_thread(tid, limit=2, before=first.older_cursor)
+    assert second is not None
+    assert [m.subject for m in second.messages] == ["m1", "m2"]
+    assert second.message_count == 5
+    assert second.older_cursor  # one older message (m0) still remains
+    last = store.get_thread(tid, limit=2, before=second.older_cursor)
+    assert last is not None
+    assert [m.subject for m in last.messages] == ["m0"]
+    assert last.older_cursor == ""  # the start of the thread
+
+
+def test_get_thread_limit_at_or_above_count_has_no_cursor(store: Store) -> None:
+    tid = _seed_long_thread(store, 3)
+    detail = store.get_thread(tid, limit=3)
+    assert detail is not None
+    assert [m.subject for m in detail.messages] == ["m0", "m1", "m2"]
+    assert detail.older_cursor == ""
+
+
+def test_get_thread_bad_cursor_falls_back_to_newest_page(store: Store) -> None:
+    tid = _seed_long_thread(store, 5)
+    detail = store.get_thread(tid, limit=2, before="not-a-cursor")
+    assert detail is not None
+    assert [m.subject for m in detail.messages] == ["m3", "m4"]  # treated as no cursor
+
+
 def test_list_threads_limit_is_clamped(store: Store) -> None:
     store.upsert_messages("", [_msg(subject=f"m{i}", snippet=str(i)) for i in range(5)])
     assert len(store.list_threads(limit=0)) == 1  # clamped up to at least 1

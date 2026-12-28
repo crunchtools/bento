@@ -474,6 +474,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # default; the phone swipe action per direction (archive | trash | read | none), both archive.
     "keyboard_shortcuts": True,
     "swipe": {"left": "archive", "right": "archive"},
+    # How many of a thread's messages the thread view loads at once: the newest N, with a "Load older"
+    # control paging the rest in on demand (so a 2,000-message conversation never loads whole). Global;
+    # the web client reads it and the thread endpoint defaults to it. See _THREAD_PAGE_* for the bounds.
+    "thread_page_size": 50,
 }
 
 _FTS_SCHEMA = """
@@ -808,6 +812,12 @@ class ThreadDetail:
     messages: list[StoredMessage]
     #: Slack only: everyone who posted in the thread, in order of first post, Scott as "me".
     participants: tuple[str, ...] = ()
+    #: Total messages in the thread, whether or not this detail carries them all (paging loads the
+    #: newest ``limit`` and leaves the rest behind the cursor). Equals ``len(messages)`` when unpaged.
+    message_count: int = 0
+    #: "Load older" cursor: pass it back as ``before=`` to fetch the page just older than the oldest
+    #: message carried here. "" when this detail already reaches the start of the thread.
+    older_cursor: str = ""
 
 
 @dataclass(frozen=True)
@@ -1113,6 +1123,71 @@ def _project(message: IngestMessage) -> _Projected:
         permalink=message.permalink,
         expected_count=_expected_count(parsed),
     )
+
+
+# The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL
+# injection surface (every runtime value is a bound ``?`` parameter). The ordering key is the canonical
+# UTC timestamp falling back to the ingest time, ties broken on rowid; a "Load older" cursor encodes
+# exactly that pair so a page boundary is stable even when two messages share a timestamp. One metadata
+# query (cheap columns, whole thread) feeds the title/participants/count; the three page queries load
+# full rows oldest-first (all), newest-first capped (the newest page), or newest-first capped and
+# strictly older than a cursor (an older page).
+_THREAD_META_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, chip, summary, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
+)
+# The full message columns the page queries select (what _row_to_stored_message reads), spelled out in
+# each query as pure literals so there is no dynamic SQL construction at all.
+_THREAD_PAGE_ALL_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
+    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
+)
+_THREAD_PAGE_NEWEST_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
+    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
+)
+_THREAD_PAGE_BEFORE_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
+    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
+    "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
+)
+
+
+def _encode_thread_cursor(timestamp: str, rowid: int) -> str:
+    """Opaque 'older than this' cursor for thread paging: the oldest loaded message's (timestamp,
+    rowid) pair, base64url-encoded so it is safe in a query string and never parsed by the client."""
+    raw = json.dumps([timestamp, rowid], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_thread_cursor(cursor: str) -> tuple[str, int] | None:
+    """Decode a cursor from ``_encode_thread_cursor``, or None when it is absent or malformed (a bad
+    cursor reads as 'no cursor' -- the newest page -- rather than an error)."""
+    if not cursor:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        parsed = json.loads(raw)
+    except (ValueError, binascii.Error, TypeError):
+        return None
+    if not isinstance(parsed, list) or len(parsed) != 2:
+        return None
+    ts, rowid = parsed
+    if not isinstance(ts, str) or not isinstance(rowid, int):
+        return None
+    return ts, rowid
 
 
 def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
@@ -3394,22 +3469,26 @@ class Store:
             by_thread[str(row["thread_id"])].append(row)
         return {tid: _name_column(by_thread[tid]) for tid in ids}
 
-    def get_thread(self, thread_id: str) -> ThreadDetail | None:
-        """A whole thread, messages oldest-first, or None if it is not stored."""
+    def get_thread(self, thread_id: str, *, limit: int | None = None, before: str | None = None) -> ThreadDetail | None:
+        """A thread's messages oldest-first, or None if it is not stored.
+
+        ``limit`` caps the detail to the newest ``limit`` messages (the thread view's page); ``before``
+        -- a cursor from a prior page's ``older_cursor`` -- pages further back, returning the newest
+        ``limit`` messages strictly older than it. With ``limit`` None the whole thread loads (the
+        unpaged callers: the sync feed's cold details, the MCP tool, draft prefill, summarisation).
+
+        Either way the title, participants, summary and ``message_count`` are drawn from the whole
+        thread -- computed from a light metadata query -- so a page still shows the root subject, every
+        Slack participant, and a true count without loading every message body."""
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT message_id, source, account, from_name, from_address, to_line,
-                       subject, date_raw, body_text, body_html, eml, summary, reactions, permalink,
-                       avatar_url, chip, photos, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp
-                FROM messages WHERE thread_id = ?
-                ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC
-                """,
-                (thread_id,),
-            ).fetchall()
-        if not rows:
-            return None
-        messages = [_row_to_stored_message(row) for row in rows]
+            # Metadata across EVERY message (cheap columns only): the title, participants, summary and
+            # total count never depend on which page is loaded, so they read the whole thread.
+            meta_rows = self._conn.execute(_THREAD_META_SQL, (thread_id,)).fetchall()
+            if not meta_rows:
+                return None
+            page_rows, older_cursor = self._thread_page_rows(thread_id, limit, before)
+        rows = meta_rows  # title/participants/summary/account all read the whole-thread metadata
+        messages = [_row_to_stored_message(row) for row in page_rows]
         summary = next((r["summary"] for r in rows if r["summary"]), None)
         # Title, matching the list row (_THREAD_ROW_SELECT): Gmail and Slack CHANNELS use the root
         # (earliest, rows[0]); Slack DM / Group DM (chip not '#…') use the other party's latest line.
@@ -3456,7 +3535,33 @@ class Store:
             summary=summary,
             messages=messages,
             participants=participants,
+            message_count=len(rows),
+            older_cursor=older_cursor,
         )
+
+    def _thread_page_rows(self, thread_id: str, limit: int | None, before: str | None) -> tuple[list[sqlite3.Row], str]:
+        """The page of full message rows (oldest-first) plus the 'load older' cursor. Caller holds the
+        lock. ``limit`` None loads the whole thread; otherwise the newest ``limit`` messages, strictly
+        older than ``before`` when a cursor is given. The cursor is non-empty only when older messages
+        remain beyond this page."""
+        if limit is None:
+            return self._conn.execute(_THREAD_PAGE_ALL_SQL, (thread_id,)).fetchall(), ""
+        # One past the page tells us whether older messages remain. The newest page has no cursor; an
+        # older page filters strictly before it (same timestamp breaks on rowid, matching the ordering).
+        cap = max(1, limit)
+        cursor = _decode_thread_cursor(before or "")
+        if cursor is None:
+            rows_desc = self._conn.execute(_THREAD_PAGE_NEWEST_SQL, (thread_id, cap + 1)).fetchall()
+        else:
+            cts, crow = cursor
+            rows_desc = self._conn.execute(_THREAD_PAGE_BEFORE_SQL, (thread_id, cts, cts, crow, cap + 1)).fetchall()
+        page = list(reversed(rows_desc[:cap]))  # oldest-first for rendering
+        older_cursor = (
+            _encode_thread_cursor(str(page[0]["timestamp"]), int(page[0]["rowid"]))
+            if len(rows_desc) > cap and page
+            else ""
+        )
+        return page, older_cursor
 
     def get_settings(self) -> dict[str, Any]:
         """The settings object, the stored overrides merged onto the current defaults so

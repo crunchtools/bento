@@ -155,6 +155,13 @@ _NEWSLETTER_BATCH = 2
 #: first, which are the ones expanded); the background daemon backfills the remainder.
 _SUMMARIZE_ON_OPEN_CAP = 6
 
+#: Thread paging: the thread view loads the newest N messages and pages the rest in with "Load older".
+#: N is the ``thread_page_size`` setting, clamped to these bounds so a bad value can neither load a
+#: whole 2,000-message thread (the max) nor page one message at a time (the min).
+_THREAD_PAGE_DEFAULT = 50
+_THREAD_PAGE_MIN = 10
+_THREAD_PAGE_MAX = 500
+
 #: Avatar cache. Bento fetches a known Slack-CDN avatar once and serves the bytes; a cached entry
 #: (hit or negative) is reused for 7 days. The SSRF boundary: the server only fetches https URLs whose
 #: host is Slack's avatar CDN AND which a trusted scrape actually stored (store.avatar_url_is_known).
@@ -459,7 +466,7 @@ class BentoApp:
         if path.startswith("/api/labels/") and path.endswith("/conversations"):
             return self._label_conversations(path)
         if path.startswith("/api/threads/"):
-            return self._api_thread(path[len("/api/threads/") :])
+            return self._api_thread(path[len("/api/threads/") :], query)
         if path.startswith("/static/"):
             return self._static(path[len("/static/") :])
         return _json(404, {"error": "not found"})
@@ -709,8 +716,21 @@ class BentoApp:
             for row in rows
         ]
 
-    def _api_thread(self, thread_id: str) -> Response:
-        detail = self._store.get_thread(unquote(thread_id))
+    def _thread_page_size(self) -> int:
+        """The thread view's page size: the ``thread_page_size`` setting, clamped to the safe bounds.
+        A missing or non-numeric value falls back to the default."""
+        try:
+            raw = int(self._store.get_settings().get("thread_page_size", _THREAD_PAGE_DEFAULT))
+        except (TypeError, ValueError):
+            return _THREAD_PAGE_DEFAULT
+        return max(_THREAD_PAGE_MIN, min(raw, _THREAD_PAGE_MAX))
+
+    def _api_thread(self, thread_id: str, query: dict[str, list[str]]) -> Response:
+        # The thread view loads the newest page and pages older messages in with "Load older": ``before``
+        # is the cursor from the previous page, ``limit`` (clamped) overrides the setting's page size.
+        before = _str_param(query, "before", "")
+        limit = max(_THREAD_PAGE_MIN, min(_int_param(query, "limit", self._thread_page_size()), _THREAD_PAGE_MAX))
+        detail = self._store.get_thread(unquote(thread_id), limit=limit, before=before or None)
         if detail is None:
             return _json(404, {"error": "no such thread"})
         return _json(200, self._thread_detail_json(detail))
@@ -728,6 +748,11 @@ class BentoApp:
             "labels": [_chip_json(label) for label in self._store.labels_for_thread(detail.thread_id)],
             # Slack: everyone who posted, for the header's participants line.
             "participants": list(detail.participants),
+            # Thread paging: the total message count and the "Load older" cursor. ``older_cursor`` is ""
+            # when this detail already reaches the start of the thread; otherwise the client sends it
+            # back as ``before=`` to load the next older page.
+            "message_count": detail.message_count,
+            "older_cursor": detail.older_cursor,
             "messages": [
                 {
                     "message_id": m.message_id,
@@ -795,7 +820,14 @@ class BentoApp:
         # incremental poll returns both the upserts and the tombstones since its cursor. Either way
         # the store returns one page and the cursor that only covers what this response delivered.
         threads, tombstones, cursor = self._store.sync_delta(since, accounts, window, upserts_only=reset)
-        details = [self._thread_detail_json(d) for d in (self._store.get_thread(t.thread_id) for t in threads) if d]
+        # Cache the newest page per thread, not the whole history: an offline open paints that page and
+        # "Load older" fetches the rest live, so a 2,000-message DM never lands in the cache whole.
+        page_size = self._thread_page_size()
+        details = [
+            self._thread_detail_json(d)
+            for d in (self._store.get_thread(t.thread_id, limit=page_size) for t in threads)
+            if d
+        ]
         return _json(
             200,
             {

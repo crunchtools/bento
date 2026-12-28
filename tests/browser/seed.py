@@ -27,6 +27,7 @@ _ONE_PX_PNG = base64.b64decode(
 _PHOTO_MEDIA_ID = "seedphoto1"  # colon-free: put_media rejects ids containing ':'
 
 GMAIL_THREADS = 52  # two pages at PAGE_SIZE 50
+LONG_THREAD_MESSAGES = 55  # one thread over the 50 thread-page size, so "Load older" has a second page
 DAY_SPREAD = 27  # day-of-month cycle for seeded timestamps
 HOUR_SPREAD = 24  # hour-of-day cycle for seeded timestamps
 
@@ -276,10 +277,34 @@ def seed(db_path: str) -> None:
         },
     )
 
+    # A single long Gmail conversation (55 messages) so the thread view's paging is exercised: the
+    # detail loads the newest page (50) with a "Load older" control, and one click brings the rest in.
+    # Dated well before the other threads so it sorts to the bottom of the list, leaving the inbox
+    # list-paging flows undisturbed; found by its unique "Pagingthread" token via search.
+    for i in range(LONG_THREAD_MESSAGES):
+        _insert_message(
+            st,
+            {
+                "message_id": f"gmail:pg{i}",
+                "thread_id": "gmail:tpaging",
+                "source": "gmail",
+                "account": "test@example.com",
+                "unread": 0,
+                "from_name": f"Pager {i}",
+                "from_address": f"p{i}@example.com",
+                "subject": f"Pagingthread {i}",
+                "chip": "",
+                "permalink": "",
+                "label_ids": [],
+                "ts": f"2026-11-02T{i // 60:02d}:{i % 60:02d}:00+00:00",
+            },
+        )
+
     c.commit()
     print(
-        f"seeded 52 gmail + 1 slack DM (2 msgs) + 1 messages DM (2 msgs) + 1 messages photo"
-        f" + 1 solo slack DM + 1 solo messages DM; @Action id {act_id} Acme id {acme}"
+        f"seeded 52 gmail + 1 long gmail thread ({LONG_THREAD_MESSAGES} msgs) + 1 slack DM (2 msgs)"
+        f" + 1 messages DM (2 msgs) + 1 messages photo + 1 solo slack DM + 1 solo messages DM;"
+        f" @Action id {act_id} Acme id {acme}"
     )
 
 

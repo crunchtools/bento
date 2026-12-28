@@ -603,3 +603,38 @@ test("flow 14: a Messages thread's photo renders inline in the reader", async ({
   const photo = page.locator('#detail-view img[src^="/api/media?id="]').first();
   await expect(photo).toBeVisible();
 });
+
+// Thread paging (a2772): a long conversation loads its newest page of messages with a "Load older"
+// control at the top; one click pages the rest in, in place. The page size is a global Setting.
+// Found via search so the flow doesn't depend on where the seeded long thread lands in the list.
+test("flow 15: a long thread loads a page at a time with Load older", async ({ page }) => {
+  await openList(page);
+
+  // The page size shows in Settings, defaulting to 50.
+  await page.locator("#settings-btn").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(false);
+  await expect(page.locator("#set-thread-page-size")).toHaveValue("50");
+  await page.locator("#settings-back").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(true);
+
+  // Open the 55-message conversation via its unique token.
+  await page.fill("#search-input", "Pagingthread");
+  await page.press("#search-input", "Enter");
+  const longRow = page
+    .locator("li.bento-thread")
+    .filter({ hasText: /Pagingthread/i })
+    .first();
+  await expect(longRow).toBeVisible();
+  await longRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+
+  // Only the newest page (50) is loaded, with a "Load older" control above the oldest card.
+  await expect.poll(() => page.locator("#detail-view .bento-msg").count()).toBe(50);
+  await expect(page.locator("#detail-view .bento-load-older button")).toBeVisible();
+
+  // Loading older brings the remaining five messages in; the whole thread is now present and the
+  // control is gone (the start of the thread is reached).
+  await page.locator("#detail-view .bento-load-older button").click();
+  await expect.poll(() => page.locator("#detail-view .bento-msg").count()).toBe(55);
+  await expect(page.locator("#detail-view .bento-load-older")).toHaveCount(0);
+});
