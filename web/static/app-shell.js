@@ -1,0 +1,641 @@
+// Bento web app — shell: list/thread routing, overlay + sync status, event hookup and
+// initial load (the boot tail). Split from app.js (a2773); loaded LAST so every area
+// function it wires and routes to is already defined.
+"use strict";
+
+  // ---- List + thread routing (Gmail-style) ------------------------------------
+  //
+  // The hash fully describes the view so browser-back and reload restore it: the list selection
+  // (All inboxes / a folder / a label) and the page always ride in the hash as `v=<view>&p=<n>`,
+  // and an open thread prefixes `thread/<id>`. The list entry is kept current with replaceState as
+  // the page/selection change; opening a thread pushState's over it, so one back returns to the
+  // same list page (and restores scroll + selection). Phone keeps its full-screen overlay; routing
+  // is identical. On desktop the detail REPLACES the list pane (CSS keys on .is-detail-open).
+  let listScrollTop = 0;
+  // The thread id currently rendered in the detail pane, so setViewMode can tell a tab toggle
+  // (same thread -> preserve scroll/expanded) from a fresh open (new thread -> defaults).
+  let renderedThreadId = "";
+  // True once we pushState'd a thread entry this session, so exitThread knows a history.back() will
+  // land on the list (vs a reload that opened straight onto a thread, with no list entry behind it).
+  let threadPushed = false;
+
+  // selection <-> compact hash token. Colons separate fields; emails/ids/paths carry no colon.
+  function encodeView(sel) {
+    sel = sel || selection;
+    if (sel.kind === "folder") {
+      return "folder:" + encodeURIComponent(sel.account || "") + ":" + encodeURIComponent(sel.folder || "");
+    }
+    if (sel.kind === "label") {
+      return "label:" + encodeURIComponent(sel.account || "") + ":" + (sel.id == null ? "" : sel.id) +
+        ":" + encodeURIComponent(sel.path || "");
+    }
+    return "inbox";
+  }
+  function parseView(str) {
+    if (!str) return null;
+    const parts = str.split(":");
+    if (parts[0] === "inbox") return { kind: "allinboxes" };
+    if (parts[0] === "folder") {
+      return { kind: "folder", account: decodeURIComponent(parts[1] || ""), folder: decodeURIComponent(parts[2] || "") };
+    }
+    if (parts[0] === "label") {
+      const id = parts[2] === "" ? null : Number(parts[2]);
+      return { kind: "label", account: decodeURIComponent(parts[1] || ""), id: id, path: decodeURIComponent(parts[3] || "") };
+    }
+    return null;
+  }
+  function sameSelection(a, b) {
+    if (!a || !b || a.kind !== b.kind) return false;
+    if (a.kind === "folder") return a.account === b.account && a.folder === b.folder;
+    if (a.kind === "label") return a.account === b.account && String(a.id) === String(b.id) && (a.path || "") === (b.path || "");
+    return true; // allinboxes
+  }
+
+  // Parse the current hash into {threadId, view, page}.
+  function hashState() {
+    const raw = (location.hash || "").replace(/^#/, "");
+    const parts = raw.split("&");
+    let threadId = "", view = null, page = 0;
+    const mh = /^thread\/(.+)$/.exec(parts[0] || "");
+    if (mh) threadId = decodeURIComponent(mh[1]);
+    for (let i = 0; i < parts.length; i++) {
+      const eq = parts[i].indexOf("=");
+      if (eq < 0) continue;
+      const k = parts[i].slice(0, eq), val = parts[i].slice(eq + 1);
+      if (k === "v") view = parseView(val);
+      else if (k === "p") { const n = parseInt(val, 10); if (!isNaN(n)) page = n; }
+    }
+    return { threadId: threadId, view: view, page: page };
+  }
+  function viewTail() { return "v=" + encodeView() + "&p=" + pageIndex; }
+  function listHash() { return "#" + viewTail(); }
+  function threadHash(id) { return "#thread/" + encodeURIComponent(id) + "&" + viewTail(); }
+
+  // Keep the list history entry in step with the current selection + page (replaceState, no new
+  // entry). A no-op while a thread is routed, so it never clobbers the thread hash.
+  function syncListHash() {
+    if (searchMode) return; // server-search is transient; leave the underlying view's hash alone
+    if (hashState().threadId) return; // a thread is routed; don't clobber its hash
+    const h = listHash();
+    if (location.hash !== h) history.replaceState(null, "", h);
+  }
+
+  // User action from a row: push a history entry (so browser-back returns to the list) and render.
+  // ``opts.replace`` (prev/next stepping) swaps the entry instead, so one back always lands on the list.
+  function openThread(threadId, opts) {
+    if (!threadId) return;
+    const replace = !!(opts && opts.replace);
+    if (!replace && detailView.hidden) {
+      const sec = document.querySelector(".bento-list-section");
+      listScrollTop = sec ? sec.scrollTop : 0;
+    }
+    const hash = threadHash(threadId);
+    if (location.hash === hash) return renderThread(threadId);
+    if (replace) {
+      history.replaceState(null, "", hash);
+    } else {
+      history.pushState(null, "", hash);
+      threadPushed = true;
+    }
+    return renderThread(threadId);
+  }
+
+  // Leave the detail. If we pushed a thread entry, step back (so the URL clears and the browser-back
+  // button stays consistent); otherwise (reloaded straight onto a thread) close in place and restore
+  // the list hash. Used by the back arrow, Escape and every action that closes the detail.
+  function exitThread() {
+    if (hashState().threadId && threadPushed) { history.back(); return; }
+    closeThreadPane();
+    history.replaceState(null, "", listHash());
+  }
+
+  function closeThreadPane() {
+    // Invalidate any in-flight thread open: a cached paint may have opened the pane and
+    // the user closed it before the network copy landed — bumping the token makes that
+    // slower network paint bail instead of re-opening the pane the user just closed.
+    threadLoadSeq++;
+    renderedThreadId = "";
+    threadPushed = false;
+    if (detailView.hidden) return;
+    closeOverlay(detailView);
+    if (pageEl) pageEl.classList.remove("is-detail-open");
+    const sec = document.querySelector(".bento-list-section");
+    if (sec) sec.scrollTop = listScrollTop;
+  }
+
+  // Reconcile the whole view to the URL: restore the list selection + page (reloading the list when
+  // the selection changed), then open/close the thread the hash names. Drives reload and browser-back.
+  function applyRoute() {
+    const st = hashState();
+    if (st.view) {
+      if (!sameSelection(st.view, selection)) {
+        selection = st.view;
+        renderSidebar();
+        loadThreads(st.page); // async; page clamped in applyCurrentView
+      } else if (!st.threadId) {
+        // Same view, returning to the list: restore the page in place (don't refetch).
+        pageIndex = st.page || 0;
+        applyCurrentView();
+      }
+    }
+    if (st.threadId) {
+      if (!currentThread || currentThread.thread_id !== st.threadId) renderThread(st.threadId);
+    } else {
+      closeThreadPane();
+    }
+  }
+
+  async function renderThread(threadId) {
+    if (!threadId) return;
+    const seq = ++threadLoadSeq;
+    markGmailThreadReadOnOpen(threadId);
+
+    // Apply a thread-detail object to the detail UI. Called for the instant cached
+    // paint and again for the fresh server copy; the overlay is opened only once, so
+    // a second (network) paint updates content without re-pushing it on the stack.
+    function show(threadDetail) {
+      if (seq !== threadLoadSeq) return;
+      currentThread = threadDetail;
+
+      const title = threadDetail.title || threadDetail.subject || "(no subject)";
+      detailTitle.textContent = bentoIsChatSource(threadDetail.source) ? slackUnescape(title) : title;
+
+      // Subtitle: From / date, drawn from the first message when available.
+      const first = (threadDetail.messages && threadDetail.messages[0]) || {};
+      const who = (first.from_name || first.from_address || "").trim();
+      const when = formatDetailDate(first.timestamp, first.date);
+      const parts = [];
+      if (who) parts.push(who);
+      if (when) parts.push(when);
+      detailSubtitle.textContent = parts.join("  ·  ");
+
+      // The action toolbar (back + actions + N of M) is the top row, above the subject.
+      detailActionRow.textContent = "";
+      detailActionRow.appendChild(messageToolbar());
+      renderDetailLabelsBar();
+      // Open on the account's preferred tab (Gmail→Summary, Slack→Original by default). setViewMode
+      // kicks off summary generation itself when Summary is the shown tab, so no extra call here.
+      // When the account has no AI (personal + no OpenRouter key), Summary can't work: disable that
+      // toggle and open on Original so we never show an empty tab or fire a doomed model call.
+      const aiOn = accountAiEnabled(threadDetail.account);
+      toggleSummary.disabled = !aiOn;
+      toggleSummary.title = aiOn ? "" : "Add an OpenRouter key to enable summaries.";
+      currentThread._summaryRequested = false;
+      setViewMode(aiOn ? accountDefaultTab(threadDetail.account) : "original");
+      if (detailView.hidden) {
+        openOverlay(detailView, detailPanel);
+        if (pageEl) pageEl.classList.add("is-detail-open");
+      }
+    }
+
+    // Instant paint from the local cache when we have this thread (the <100 ms open).
+    let paintedSig = null;
+    if (bentoCache) {
+      // Instant detail paint from cache. getDetail swallows and logs its own
+      // failures (returning null), so a cache fault just falls through to fetch.
+      const cached = await bentoCache.getDetail(threadId);
+      if (seq === threadLoadSeq && cached) { paintedSig = JSON.stringify(cached); show(cached); }
+    }
+    try {
+      const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
+      // A slower earlier open must not clobber a thread the user has since switched to.
+      if (seq !== threadLoadSeq) return;
+      if (bentoCache) bentoCache.putDetail(threadId, threadDetail);
+      // Repaint only when we hadn't painted from cache or the server copy actually
+      // differs — avoids a redundant re-render and a second summary request.
+      if (paintedSig === null || JSON.stringify(threadDetail) !== paintedSig) show(threadDetail);
+    } catch (err) {
+      // Don't show a stale error over a thread the user has since switched to.
+      if (seq !== threadLoadSeq) return;
+      // If the cached paint already put this thread on screen, keep it rather than
+      // covering it with an error — stale-but-readable beats a blank failure.
+      const painted = currentThread && String(currentThread.thread_id) === String(threadId);
+      if (!painted) showError("Couldn't open that thread.");
+    }
+  }
+
+  // Ask the server to summarise any of the open thread's messages that lack a per-message summary
+  // (open threads are summarised on demand; the rest are backfilled by the daemon). Cached ones
+  // already render via renderDetailBody; when new summaries land, fold them into the messages and
+  // re-render the Summary tab in place. Degrades silently (no model -> bodies stay verbatim).
+  function renderDetailSummary(threadId) {
+    // One request per open thread, even if the user toggles to Summary more than once.
+    if (currentThread && currentThread.thread_id === threadId) {
+      if (currentThread._summaryRequested) return;
+      currentThread._summaryRequested = true;
+    }
+    postJSON("/api/threads/" + encodeURIComponent(threadId) + "/summarize", {})
+      .then(function (res) {
+        // Ignore a stale response if the user already moved to another thread.
+        if (!currentThread || currentThread.thread_id !== threadId) return;
+        const items = (res && res.messages) || [];
+        const newsletters = (res && res.newsletters) || [];
+        if (!items.length && !newsletters.length) return;
+        const byId = {};
+        (currentThread.messages || []).forEach(function (m) { byId[m.message_id] = m; });
+        let changed = false;
+        items.forEach(function (it) {
+          const m = byId[it.message_id];
+          if (m && it.summary && m.summary !== it.summary) { m.summary = it.summary; changed = true; }
+        });
+        newsletters.forEach(function (it) {
+          const m = byId[it.message_id];
+          if (m && it.newsletter && it.newsletter.digest) { m.newsletter = it.newsletter; changed = true; }
+        });
+        // Re-render through setViewMode so scroll position and expanded cards are preserved; the
+        // _summaryRequested guard above keeps this from firing a second request.
+        if (changed && viewMode === "summary") setViewMode("summary");
+      })
+      .catch(function (err) { console.warn("Bento: best-effort summarize failed", err); /* best effort */ });
+  }
+
+  // --- Overlay open/close (detail + settings + label picker) ---------------
+  // A stack so overlays nest: the picker can open over the thread detail, and
+  // closing it returns focus to the control that opened it.
+
+  function openOverlay(overlay, panel) {
+    overlayStack.push({ overlay: overlay, returnFocus: document.activeElement });
+    overlay.hidden = false;
+    if (panel) panel.focus();
+    document.addEventListener("keydown", onOverlayKeydown);
+  }
+
+  function closeOverlay(overlay) {
+    const idx = overlayStack.map(function (x) { return x.overlay; }).lastIndexOf(overlay);
+    overlay.hidden = true;
+
+    if (overlay === detailView) {
+      currentThread = null;
+      if (pageEl) pageEl.classList.remove("is-detail-open");  // desktop: reveal the list pane again
+    }
+
+    // When the label picker closes, reconcile honestly: label counts and row
+    // chips may have changed on the server, so refresh the spine and the list.
+    if (overlay === labelPickerView && pickerDirty) {
+      showLabelUndoToast();
+      loadLabels();
+      loadFolders(); // refresh sidebar label counts (a customer label strips @-labels, changing counts)
+      loadThreads();
+      pickerDirty = false;
+    }
+
+    let returnFocus = null;
+    if (idx !== -1) {
+      returnFocus = overlayStack.splice(idx, 1)[0].returnFocus;
+    }
+    if (overlayStack.length === 0) {
+      document.removeEventListener("keydown", onOverlayKeydown);
+    }
+    if (returnFocus && typeof returnFocus.focus === "function") {
+      returnFocus.focus();
+    }
+  }
+
+  function onOverlayKeydown(e) {
+    if (e.key !== "Escape") return;
+    if (overlayStack.length === 0) return;
+    e.preventDefault();
+    const top = overlayStack[overlayStack.length - 1].overlay;
+    // Closing the detail must go through the router (so the #thread/<id> hash clears and
+    // browser-back stays consistent); other overlays (picker/settings) close directly.
+    if (top === detailView) { exitThread(); return; }
+    closeOverlay(top);
+  }
+
+  // --- Sync status (freshness) --------------------------------------------
+
+  // A last_sync ISO string as a local HH:MM, or "never" when we have none.
+  function lastSyncedLabel(iso) {
+    if (!iso) return "never";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "never";
+    return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function setSyncStatus(text) {
+    lastSyncText = text;
+    if (syncStatus) syncStatus.textContent = text; // desktop-only muted line
+    // Also carry it on the toolbar ⟳ (its title/aria), so the phone still surfaces it on hover/AT.
+    if (toolbarRefreshEl) {
+      const hint = "Refresh" + (text ? " · " + text : "");
+      toolbarRefreshEl.title = hint;
+      toolbarRefreshEl.setAttribute("aria-label", hint);
+    }
+  }
+
+  // Toggle the Refresh controls between idle and in-flight: the (desktop) masthead button spins and
+  // disables, and the list-toolbar ⟳ (the phone's refresh) spins too.
+  function setSyncing(busy) {
+    syncing = busy;
+    if (refreshBtn) {
+      refreshBtn.disabled = busy;
+      refreshBtn.setAttribute("aria-busy", String(busy));
+    }
+    if (refreshSpinner) refreshSpinner.hidden = !busy;
+    if (refreshLabel) refreshLabel.textContent = busy ? "Refreshing…" : "Refresh";
+    if (toolbarRefreshEl) toolbarRefreshEl.classList.toggle("is-spinning", busy);
+  }
+
+  // --- Wire up events ------------------------------------------------------
+
+  // Refresh pulls fresh mail THROUGH the container: the phone can't reach the
+  // extension, so we POST /api/sync (the server waits for the extension to
+  // scrape and send), then re-fetch and report honestly whether the pull got
+  // the latest.
+  refreshBtn.addEventListener("click", async function () {
+    setSyncing(true);
+    let result;
+    try {
+      result = await getJSON("/api/sync", { method: "POST" });
+    } catch (err) {
+      setSyncing(false);
+      showError("Couldn't reach the Bento service.");
+      return;
+    }
+    // Re-render from whatever the sync landed, then set the honest status line.
+    await loadFolders();
+    await loadLabels();
+    await loadThreads();
+    setSyncing(false);
+    if (result.synced) {
+      setSyncStatus("Updated just now");
+    } else if (result.responded) {
+      setSyncStatus("Up to date — last synced " + lastSyncedLabel(result.last_sync));
+    } else if (result.connected) {
+      setSyncStatus("Browser didn't respond — last synced " + lastSyncedLabel(result.last_sync));
+    } else {
+      setSyncStatus("No browser connected — last synced " + lastSyncedLabel(result.last_sync));
+    }
+  });
+
+  menuBtn.addEventListener("click", function () {
+    if (sidebar.classList.contains("is-open")) {
+      closeFolderDrawer();
+      return;
+    }
+    sidebar.classList.add("is-open");
+    folderScrim.hidden = false;
+    menuBtn.setAttribute("aria-expanded", "true");
+    // Focus the first nav control for keyboard users.
+    const first = folderList.querySelector(".pf-v6-c-nav__link");
+    if (first) first.focus();
+  });
+  folderScrim.addEventListener("click", function () { closeFolderDrawer(); });
+
+  searchInput.addEventListener("input", function () {
+    pageIndex = 0;
+    if (searchMode) {
+      // In server-search mode typing waits for Enter to re-search; emptying the box clears it.
+      if (!searchInput.value.trim()) clearSearch();
+      return;
+    }
+    applyCurrentView(); // normal mode: live as-you-type filter of the current view
+  });
+  // Enter escalates to a server-wide search across all stored mail.
+  searchInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); runSearch(); }
+  });
+
+  settingsBtn.addEventListener("click", async function () {
+    renderSettingsForm({}); // show the shell immediately
+    openOverlay(settingsView, settingsPanel);
+    try {
+      const settings = await getJSON("/api/settings");
+      renderSettingsForm(settings);
+    } catch (err) {
+      settingsForm.textContent = "";
+      const note = el("p", "bento-note", "Couldn't load settings.");
+      settingsForm.appendChild(note);
+    }
+  });
+  settingsBack.addEventListener("click", function () { closeOverlay(settingsView); });
+  accountDetailBack.addEventListener("click", function () { closeOverlay(accountDetailView); });
+  document.getElementById("drafts-back").addEventListener("click", function () { closeOverlay(draftsView); });
+  draftsView.addEventListener("click", function (e) {
+    if (e.target === draftsView) closeOverlay(draftsView);
+  });
+  // The back arrow is created inside the action toolbar (messageToolbar); it calls exitThread directly.
+  pickerBack.addEventListener("click", function () { closeOverlay(labelPickerView); });
+  // Click outside the dropdown panel cancels (discards the pending toggles), Gmail-style. The popover
+  // overlay fills the viewport but is transparent; a mousedown on it (not on the panel) closes.
+  labelPickerView.addEventListener("mousedown", function (e) {
+    if (e.target === labelPickerView) closeOverlay(labelPickerView);
+  });
+
+  // Editor: compose from the masthead, reply/forward from an open thread.
+  composeBtn.addEventListener("click", function () { openEditor("compose", ""); });
+
+  // --- Phone affordances: compose FAB + pull-to-refresh (Gmail-app style) ---
+  // On narrow screens the header drops the Refresh/Compose buttons (CSS); compose moves to a floating
+  // action button and refresh becomes a pull-down on the list. Both are inert/hidden on wide screens.
+  (function phoneAffordances() {
+    const page = document.getElementById("page");
+    const main = document.querySelector(".bento-list-section"); // the actual scroll container
+    if (!page || !main) return;
+
+    const fab = el("button", "bento-fab");
+    fab.type = "button";
+    fab.setAttribute("aria-label", "Compose");
+    fab.appendChild(svgIcon("edit"));
+    fab.addEventListener("click", function () { openEditor("compose", ""); });
+    page.appendChild(fab);
+
+    // Pull-to-refresh: when the list is scrolled to the top, a downward drag past a threshold triggers
+    // the same sync as the Refresh button. Passive listeners; we never block native scrolling.
+    const ind = el("div", "bento-ptr", "Pull to refresh");
+    main.insertBefore(ind, main.firstChild);
+    let startY = 0;
+    let pulling = false;
+    let armed = false;
+    const THRESHOLD = 70;
+    main.addEventListener("touchstart", function (e) {
+      if (main.scrollTop <= 0 && e.touches && e.touches.length === 1) {
+        startY = e.touches[0].clientY;
+        pulling = true;
+        armed = false;
+      }
+    }, { passive: true });
+    main.addEventListener("touchmove", function (e) {
+      if (!pulling) return;
+      const dy = e.touches[0].clientY - startY;
+      if (dy <= 0 || main.scrollTop > 0) { ind.classList.remove("is-visible", "is-armed"); return; }
+      ind.classList.add("is-visible");
+      armed = dy > THRESHOLD;
+      ind.classList.toggle("is-armed", armed);
+      ind.textContent = armed ? "Release to refresh" : "Pull to refresh";
+    }, { passive: true });
+    function endPull() {
+      if (pulling && armed) refreshBtn.click();
+      ind.classList.remove("is-visible", "is-armed");
+      pulling = false;
+      armed = false;
+    }
+    main.addEventListener("touchend", endPull, { passive: true });
+    main.addEventListener("touchcancel", endPull, { passive: true });
+  })();
+  replyBtn.addEventListener("click", function () {
+    if (currentThread) openEditor("reply", currentThread.thread_id);
+  });
+  replyAllBtn.addEventListener("click", function () {
+    if (currentThread) openEditor("reply_all", currentThread.thread_id);
+  });
+  forwardBtn.addEventListener("click", function () {
+    if (currentThread) openEditor("forward", currentThread.thread_id);
+  });
+  editorBack.addEventListener("click", function () { closeEditor(); });
+  editorSend.addEventListener("click", sendEditor);
+  editorAi.addEventListener("click", aiDraft);
+  editorDiscard.addEventListener("click", discardEditor);
+  [editorTo, editorCc, editorSubject, editorBody].forEach(function (elm) {
+    elm.addEventListener("input", scheduleEditorSave);
+  });
+  editorFrom.addEventListener("change", scheduleEditorSave);
+
+  pickerCreateForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    const name = pickerNewName.value.trim();
+    if (!name) return;
+    createLabelAndApply(name);
+  });
+
+  // Backdrop click closes the overlay (relevant on wide screens, where the
+  // sheet/modal sits over a visible backdrop; on phone the panel fills it).
+  detailView.addEventListener("click", function (e) {
+    if (e.target === detailView) exitThread();
+  });
+  settingsView.addEventListener("click", function (e) {
+    if (e.target === settingsView) closeOverlay(settingsView);
+  });
+  accountDetailView.addEventListener("click", function (e) {
+    if (e.target === accountDetailView) closeOverlay(accountDetailView);
+  });
+  labelPickerView.addEventListener("click", function (e) {
+    if (e.target === labelPickerView) closeOverlay(labelPickerView);
+  });
+
+  // Type-ahead label filters (nav + picker). Both inputs live outside the lists they filter, so a
+  // re-render preserves focus and caret while typing.
+  if (labelFilterInput) {
+    labelFilterInput.addEventListener("input", function () {
+      navLabelFilter = labelFilterInput.value || "";
+      renderSidebar();
+    });
+  }
+  if (pickerFilterInput) {
+    pickerFilterInput.addEventListener("input", function () {
+      pickerFilter = pickerFilterInput.value || "";
+      renderPicker();
+    });
+  }
+
+  toggleSummary.addEventListener("click", function () { setViewMode("summary"); });
+  toggleOriginal.addEventListener("click", function () { setViewMode("original"); });
+
+  // Esc closes the folder drawer when no overlay is open.
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && detailView.hidden && settingsView.hidden &&
+        labelPickerView.hidden && sidebar.classList.contains("is-open")) {
+      closeFolderDrawer();
+    }
+  });
+
+  // If the viewport grows past the breakpoint, make sure the drawer state is
+  // cleared (the pane becomes a docked column and the scrim must not linger).
+  narrowMQ.addEventListener("change", function (e) {
+    if (!e.matches) closeFolderDrawer();
+  });
+
+  // --- Service worker (installable / offline app shell) --------------------
+  // Registered with a feature check; failures are logged, never swallowed. The
+  // worker only ever caches the static shell — never /api responses — so the
+  // freshness line stays honest.
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", function () {
+      navigator.serviceWorker.register("/sw.js").catch(function (err) {
+        console.warn("Bento: service worker registration failed:", err);
+      });
+    });
+  }
+
+  // --- Initial load --------------------------------------------------------
+
+  // A delta landed from GET /api/sync: patch what's on screen without a network
+  // round-trip (the cache stores were already updated by cache.js).
+  function onCacheDelta(delta) {
+    if (!delta || !bentoCache) return;
+    // The list in front of the reader: drop archived/deleted rows and refresh
+    // changed ones in place. New threads surface on the next full load.
+    if (!searchMode) {
+      const res = bentoCache.patchThreadList(allThreads, delta);
+      if (res.changed) { allThreads = res.list; applyCurrentView(); }
+    }
+    // The open thread (only when the detail pane is actually on screen): close it if
+    // it's gone, else repaint from the now-updated cache when the server sent a fresh
+    // detail for it.
+    if (currentThread && !detailView.hidden) {
+      const id = String(currentThread.thread_id);
+      if (bentoCache.tombstonedThreadIds(delta).has(id)) {
+        exitThread();
+      } else if ((delta.details || []).some(function (d) { return String(d.thread_id) === id; })) {
+        renderThread(id);
+      }
+    }
+  }
+
+  (async function init() {
+    // Open the local cache first so the loads below can paint from it instantly.
+    if (bentoCache) await bentoCache.init();
+    await seedActionFailures();
+    await seedSendFailures();
+    // Load the free-form settings once so client prefs (inbox-brief per device, theme mirror) are
+    // known before the first render -- the brief gate must decide BEFORE loadThreads calls /api/brief.
+    try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
+    await loadFolders();
+    await loadLabels();
+    // Reload / deep-link: restore the list selection + page the hash names BEFORE loading, so the
+    // first load fetches the right view at the right page (not always All inboxes, page 1).
+    const route = hashState();
+    if (route.view) { selection = route.view; renderSidebar(); }
+    await loadThreads(route.view ? route.page : 0);
+    // Then open whatever thread the hash names (after the list is loaded, so the stepper's "N of M"
+    // and prev/next have allThreads to work with).
+    applyRoute();
+    // Start delta sync: poll GET /api/sync?since=<cursor> and patch changes in place.
+    if (bentoCache) bentoCache.startDeltaSync(onCacheDelta);
+    // Watch for actions Gmail refused (rollback) and sends that failed, as toasts.
+    setInterval(pollActionFailures, 20000);
+    setInterval(pollSendFailures, 20000);
+  })();
+
+  // Browser back/forward (and the back arrow's history.back()) drive the detail open/close.
+  window.addEventListener("popstate", function () { applyRoute(); });
+
+  // Never silently drop a held (undo-window) action when the app is hidden or closed — commit it with
+  // a beacon/keepalive POST that survives the page going away. pagehide covers close/navigation;
+  // visibilitychange→hidden covers the phone being backgrounded.
+  window.addEventListener("pagehide", function () { commitPendingAction(true); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") commitPendingAction(true);
+  });
+
+  // Drive the header freshness from /api/status -- the SAME connected signal Settings uses (a current
+  // version check-in within the server's connected window) -- and keep it current on an interval, so
+  // the header and Settings never disagree. "Browser didn't respond" is NOT set here: it belongs only
+  // to the post-refresh path (an actual /api/sync POST the browser didn't answer); the periodic poll
+  // only distinguishes connected ("Last synced …") from not connected ("No browser connected …").
+  async function refreshSyncStatus() {
+    try {
+      const status = await getJSON("/api/status");
+      setSyncStatus(
+        (status.connected ? "Last synced " : "No browser connected — last synced ") +
+          lastSyncedLabel(status.last_sync)
+      );
+    } catch (err) {
+      // /api/status is unreachable. loadThreads already raised the danger alert for the same outage;
+      // keep the indicator honest rather than claim a sync.
+      console.warn("Bento: /api/status unavailable:", err);
+      setSyncStatus("Last synced unknown");
+    }
+  }
+  refreshSyncStatus();
+  setInterval(refreshSyncStatus, 20000);

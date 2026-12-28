@@ -1,0 +1,538 @@
+// Bento web app — settings form, accounts list and per-account routing widgets. Split from app.js by area (a2773). Plain classic script,
+// loaded in order with defer; shares one global lexical scope with the other app-*.js
+// parts. Shared state is in app-state.js (loaded first).
+"use strict";
+
+  // --- Settings ------------------------------------------------------------
+
+  // PatternFly form-control: a wrapper span draws the border, the input lives
+  // inside it. Returns { wrap, input } so callers can read the value back.
+  function textField(id, labelText, value, type) {
+    const field = el("div", "bento-field");
+    const label = el("label", null, labelText);
+    label.setAttribute("for", id);
+    field.appendChild(label);
+
+    const control = el("span", "pf-v6-c-form-control");
+    const input = el("input");
+    input.id = id;
+    input.type = type || "text";
+    if (value != null) input.value = String(value);
+    control.appendChild(input);
+    field.appendChild(control);
+
+    return { field: field, input: input };
+  }
+
+  // Like textField, but a <select> (for the model-picker role dropdowns). Same {field, input}
+  // shape so callers read input.value exactly as a text field.
+  function selectField(id, labelText) {
+    const field = el("div", "bento-field");
+    const label = el("label", null, labelText);
+    label.setAttribute("for", id);
+    field.appendChild(label);
+    const control = el("span", "pf-v6-c-form-control pf-m-select");
+    const input = document.createElement("select");
+    input.id = id;
+    control.appendChild(input);
+    field.appendChild(control);
+    return { field: field, input: input };
+  }
+
+  // A per-million price string for a model option, when /api/models supplies pricing. Accepts either a
+  // ready-made `price` string ("$0.10/$0.50 per M") or numeric `price_in`/`price_out` (USD per million
+  // input/output tokens). Returns "" when no price is available (e.g. Vertex models).
+  function modelPrice(m) {
+    if (m && typeof m.price === "string" && m.price.trim()) return m.price.trim();
+    const pin = m && m.price_in, pout = m && m.price_out;
+    if (pin != null && pout != null) {
+      const fmt = function (v) { return "$" + Number(v).toFixed(2); };
+      return fmt(pin) + "/" + fmt(pout) + " per M";
+    }
+    return "";
+  }
+
+  // "<name> · <tier> · <price> · <status>" label for a model option from /api/models. Price only when
+  // the provider supplies it; "no access" only when the probe says the model isn't callable.
+  function modelOptionLabel(m) {
+    const tier = m.tier ? " · " + m.tier : "";
+    const price = modelPrice(m);
+    const priceStr = price ? " · " + price : "";
+    const status = m.status === "available" ? "" : " · no access";
+    return (m.name || m.id) + tier + priceStr + status;
+  }
+
+  // Fill a role <select> from the /api/models list: a "Default" option first, then every model
+  // (unavailable ones shown but disabled). Keeps the currently-selected id selected; if that id
+  // isn't in the list, adds it as a visible "(saved, not listed)" option so nothing silently drops.
+  function populateRoleSelect(select, models, currentId) {
+    select.textContent = "";
+    const def = document.createElement("option");
+    def.value = "";
+    def.textContent = "Default (newest available)";
+    select.appendChild(def);
+    let matched = !currentId;
+    (models || []).forEach(function (m) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = modelOptionLabel(m);
+      if (m.status !== "available") opt.disabled = true;
+      if (m.id === currentId) { opt.selected = true; matched = true; }
+      select.appendChild(opt);
+    });
+    if (!matched && currentId) {
+      const opt = document.createElement("option");
+      opt.value = currentId;
+      opt.textContent = currentId + " · (saved, not listed)";
+      opt.selected = true;
+      select.appendChild(opt);
+    }
+    if (!currentId) def.selected = true;
+  }
+
+  // An MCP memory server's settings: its side, where to reach it, where its token FILE is (never
+  // the token), optional tool names (blank = discovered), default tags and the "who am I" query.
+  // onSave gets the server object; onClear, when given, adds a "Use the default" button.
+  function memoryServerForm(idPrefix, server, onSave, onClear) {
+    const wrap = el("div", "bento-memory-server");
+    const side = selectField(idPrefix + "-side", "Side");
+    [["work", "Work"], ["personal", "Personal"]].forEach(function (pair) {
+      const opt = el("option", null, pair[1]);
+      opt.value = pair[0];
+      side.input.appendChild(opt);
+    });
+    side.input.value = server.side || "work";
+    wrap.appendChild(side.field);
+    const fields = [
+      ["url", "Server URL"], ["url_env", "…or env var holding the URL"],
+      ["credential_file", "Token file path"], ["credential_file_env", "…or env var holding the token file path"],
+      ["search_tool", "Search tool (blank = discover)"], ["store_tool", "Store tool (blank = discover)"],
+      ["delete_tool", "Delete tool (blank = discover)"], ["context_query", "\"Who am I\" search"],
+    ].map(function (pair) {
+      const f = textField(idPrefix + "-" + pair[0], pair[1], server[pair[0]] || "");
+      wrap.appendChild(f.field);
+      return [pair[0], f.input];
+    });
+    const tags = textField(idPrefix + "-tags", "Default tags (comma-separated)", (server.default_tags || []).join(", "));
+    wrap.appendChild(tags.field);
+    wrap.appendChild(el("p", "bento-field__hint",
+      "A work server should carry the redhat tag, so Red Hat nuggets stay out of the agents that may not see them."));
+    const buttons = el("div", "bento-field");
+    const save = el("button", "pf-v6-c-button pf-m-secondary");
+    save.type = "button";
+    save.appendChild(el("span", "pf-v6-c-button__text", "Save memory server"));
+    save.addEventListener("click", function () {
+      const out = { side: side.input.value };
+      fields.forEach(function (f) { out[f[0]] = f[1].value.trim(); });
+      out.default_tags = tags.input.value.split(",").map(function (t) { return t.trim(); }).filter(Boolean);
+      onSave(out);
+    });
+    buttons.appendChild(save);
+    if (onClear) {
+      const clear = el("button", "pf-v6-c-button pf-m-link");
+      clear.type = "button";
+      clear.appendChild(el("span", "pf-v6-c-button__text", "Use the default"));
+      clear.addEventListener("click", onClear);
+      buttons.appendChild(clear);
+    }
+    wrap.appendChild(buttons);
+    return wrap;
+  }
+
+  function switchField(id, labelText, checked) {
+    const wrap = el("label", "pf-v6-c-switch");
+    wrap.setAttribute("for", id);
+    const input = el("input", "pf-v6-c-switch__input");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = !!checked;
+    wrap.appendChild(input);
+    wrap.appendChild(el("span", "pf-v6-c-switch__toggle"));
+    wrap.appendChild(el("span", "pf-v6-c-switch__label", labelText));
+    return { wrap: wrap, input: input };
+  }
+
+  function renderSettingsForm(settings) {
+    settingsForm.textContent = "";
+    const s = settings || {};
+    lastSettings = s;
+    appSettings = s;  // keep the client-pref mirror (inbox brief, theme) fresh when settings open
+
+    // Sources are per-account now (the Accounts sliders below); the old global Gmail/Slack
+    // toggles are gone.
+
+    // --- Accounts (per detected account: enable, name, colour) ---
+    const accountsSet = el("fieldset", "bento-fieldset");
+    accountsSet.appendChild(el("legend", null, "Accounts"));
+    accountsSet.appendChild(
+      el(
+        "p",
+        "bento-field__hint",
+        "Each account you've approved. Turn one off to hide it from All inboxes " +
+          "and the nav and stop syncing it; its stored mail stays. A newly detected account " +
+          "stores nothing until you approve it."
+      )
+    );
+    const accountsList = el("div", "bento-accounts");
+    accountsList.setAttribute("aria-live", "polite");
+    accountsList.appendChild(el("p", "bento-field__hint", "Loading accounts…"));
+    accountsSet.appendChild(accountsList);
+    settingsForm.appendChild(accountsSet);
+    accountsListEl = accountsList; // so a colour save can repaint these rows without a reload
+    populateAccounts(accountsList);
+
+    // --- Appearance (theme) ---
+    settingsForm.appendChild(appearanceFieldset());
+
+    // --- Newsletter memory: the Bento-wide default MCP memory server ---
+    const memSet = el("fieldset", "bento-fieldset");
+    memSet.appendChild(el("legend", null, "Newsletter memory"));
+    memSet.appendChild(el("p", "bento-field__hint",
+      "The MCP memory server newsletter nuggets read context from and save to, for accounts without "
+        + "their own. An account only uses a server for its side: personal or work."));
+    const memStatus = el("div", "bento-settings__status");
+    const saveMode = el("label", "bento-newsletter-sender");
+    saveMode.appendChild(document.createTextNode("Save nuggets to memory: "));
+    const saveSel = el("select");
+    [["manual", "When I press Save"], ["auto", "Automatically"]].forEach(function (pair) {
+      const opt = el("option", null, pair[1]);
+      opt.value = pair[0];
+      saveSel.appendChild(opt);
+    });
+    saveSel.value = s.newsletter_save === "auto" ? "auto" : "manual";
+    saveSel.addEventListener("change", function () {
+      patchSettings({ newsletter_save: saveSel.value }, memStatus);
+    });
+    saveMode.appendChild(saveSel);
+    memSet.appendChild(saveMode);
+    memSet.appendChild(memoryServerForm("set-mem", s.memory_server || {}, function (server) {
+      patchSettings({ memory_server: server }, memStatus);
+    }));
+    memSet.appendChild(memStatus);
+    settingsForm.appendChild(memSet);
+
+    // --- Inbox brief (per-device visibility + initial state) ---
+    settingsForm.appendChild(inboxBriefFieldset());
+
+    // --- Keyboard shortcuts + phone swipe ---
+    settingsForm.appendChild(shortcutsFieldset());
+
+    // --- Local cache (per device: size + clear) ---
+    settingsForm.appendChild(localCacheFieldset());
+
+    // --- Connectors (read-only dashboard over accounts + the AI model connection) ---
+    const connSet = el("fieldset", "bento-fieldset");
+    connSet.appendChild(el("legend", null, "Connectors"));
+    connSet.appendChild(
+      el(
+        "p", "bento-field__hint",
+        "What Bento is connected to. Manage accounts and models in the sections below."
+      )
+    );
+    const connBody = el("div", "bento-connectors");
+    connBody.setAttribute("aria-live", "polite");
+    connBody.appendChild(el("p", "bento-field__hint", "Loading…"));
+    connSet.appendChild(connBody);
+    settingsForm.appendChild(connSet);
+    populateConnectors(connBody, s);
+
+    // AI models are configured per account now (Accounts → <name> → AI models), with the provider
+    // fixed by the account: Red Hat on Vertex, personal on OpenRouter. There is no global model picker.
+
+    // --- Sync interval ---
+    const syncSet = el("fieldset", "bento-fieldset");
+    syncSet.appendChild(el("legend", null, "Sync"));
+    const interval = textField(
+      "set-sync-interval", "Sync interval (seconds)",
+      s.sync_interval_seconds != null ? s.sync_interval_seconds : "", "number"
+    );
+    interval.input.min = "0";
+    syncSet.appendChild(interval.field);
+
+    // --- Sync window (how far back the list shows mail) ---
+    const windowDaysRaw = s.sync_window_days;
+    const allMail = windowDaysRaw === 0;
+    const allSwitch = switchField("set-window-all", "Show all mail", allMail);
+    const allField = el("div", "bento-field"); allField.appendChild(allSwitch.wrap);
+    syncSet.appendChild(allField);
+    const windowDays = textField(
+      "set-window-days", "Show mail from the last (days)",
+      windowDaysRaw != null && windowDaysRaw > 0 ? windowDaysRaw : 90, "number"
+    );
+    windowDays.input.min = "1";
+    windowDays.input.disabled = allMail;
+    syncSet.appendChild(windowDays.field);
+    allSwitch.input.addEventListener("change", function () {
+      windowDays.input.disabled = allSwitch.input.checked;
+    });
+    settingsForm.appendChild(syncSet);
+
+    // --- Reading (thread page size) ---
+    const readSet = el("fieldset", "bento-fieldset");
+    readSet.appendChild(el("legend", null, "Reading"));
+    readSet.appendChild(el("p", "bento-field__hint",
+      "How many of a conversation's newest messages a thread loads at once. A \"Load older\" control "
+        + "at the top pages the rest in on demand, so a very long thread opens fast."));
+    const pageSizeRaw = s.thread_page_size;
+    const pageSize = textField(
+      "set-thread-page-size", "Messages per page",
+      pageSizeRaw != null && pageSizeRaw > 0 ? pageSizeRaw : 50, "number"
+    );
+    pageSize.input.min = "10";
+    pageSize.input.max = "500";
+    readSet.appendChild(pageSize.field);
+    settingsForm.appendChild(readSet);
+
+    // --- Browser extension ---
+    const extSet = el("fieldset", "bento-fieldset");
+    extSet.appendChild(el("legend", null, "Browser extension"));
+    extSet.appendChild(
+      el(
+        "p",
+        "bento-field__hint",
+        "The extension reads your open Gmail and Slack tabs and sends them to Bento."
+      )
+    );
+    const dl = el("a", "pf-v6-c-button pf-m-secondary");
+    dl.href = "/extension/bento-chrome.zip";
+    dl.appendChild(el("span", "pf-v6-c-button__text", "Download the extension"));
+    extSet.appendChild(dl);
+    const extInfo = el("div", "bento-ext-info");
+    extInfo.setAttribute("aria-live", "polite");
+    extInfo.appendChild(el("p", "bento-field__hint", "Checking the installed extension…"));
+    extSet.appendChild(extInfo);
+    // Ask the installed extension to reload itself (and re-run its content scripts) over the
+    // long-poll — no visit to chrome://extensions.
+    const reloadWrap = el("div", "bento-ext-reload");
+    const reloadBtn = el("button", "pf-v6-c-button pf-m-secondary");
+    reloadBtn.type = "button";
+    reloadBtn.appendChild(el("span", "pf-v6-c-button__text", "Reload extension"));
+    const reloadStatus = el("span", "bento-field__hint");
+    reloadBtn.addEventListener("click", async function () {
+      reloadStatus.textContent = "Asking the extension to reload…";
+      try {
+        await postJSON("/api/extension/reload", {});
+        reloadStatus.textContent =
+          "Reload requested. If a browser tab is connected, it'll reload within a few seconds.";
+      } catch (err) {
+        reloadStatus.textContent = "Couldn't reach Bento to request a reload.";
+      }
+    });
+    reloadWrap.appendChild(reloadBtn);
+    reloadWrap.appendChild(reloadStatus);
+    extSet.appendChild(reloadWrap);
+    const steps = el("ol", "bento-ext-steps");
+    [
+      "Unzip the download.",
+      "Open chrome://extensions and turn on Developer mode.",
+      "Load unpacked and choose the bento-chrome folder — or, if it's already installed, click Reload.",
+    ].forEach(function (t) {
+      steps.appendChild(el("li", null, t));
+    });
+    extSet.appendChild(steps);
+    settingsForm.appendChild(extSet);
+    populateExtensionInfo(extInfo);
+
+    // --- Save + confirmation ---
+    const actions = el("div", "bento-field");
+    const save = el("button", "pf-v6-c-button pf-m-primary");
+    save.type = "submit";
+    save.appendChild(el("span", "pf-v6-c-button__text", "Save"));
+    actions.appendChild(save);
+    settingsForm.appendChild(actions);
+
+    const status = el("div", "bento-settings__status");
+    status.setAttribute("aria-live", "polite");
+    settingsForm.appendChild(status);
+
+    settingsForm.onsubmit = function (e) {
+      e.preventDefault();
+      const body = {};
+      const secs = parseInt(interval.input.value, 10);
+      if (!isNaN(secs)) body.sync_interval_seconds = secs;
+      if (allSwitch.input.checked) {
+        body.sync_window_days = 0;
+      } else {
+        const days = parseInt(windowDays.input.value, 10);
+        if (!isNaN(days) && days >= 1) body.sync_window_days = days;
+      }
+      const size = parseInt(pageSize.input.value, 10);
+      // Clamp to the server's bounds so a stray value can't load a whole giant thread or page one at a time.
+      if (!isNaN(size)) body.thread_page_size = Math.max(10, Math.min(size, 500));
+      saveSettings(body, status, save);
+    };
+  }
+
+  function showSettingsStatus(status, kind, message) {
+    status.textContent = "";
+    status.appendChild(buildAlert(kind, "status", message));
+  }
+
+  // PATCH one account's fields and refresh the nav so an enable/disable takes effect at once.
+  async function patchAccount(id, body) {
+    const resp = await fetch("/api/accounts/" + encodeURIComponent(id), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error("account update failed: " + resp.status);
+    await loadFolders();
+  }
+
+  // Repaint every surface that shows an account's colour after a successful colour save, so a new
+  // colour shows at once instead of waiting for a reload. patchAccount -> loadFolders has already
+  // refreshed nav and renderSidebar(), so the sidebar dots are done; this covers the rest, all from
+  // that one refreshed source: the inbox rows and the open thread read nav via accountColor(), so
+  // re-render them in place from the threads already in memory (no refetch); the Settings account
+  // list holds its own account objects, so re-fetch and rebuild it from the server.
+  function repaintAccountColors() {
+    applyCurrentView(); // inbox rows + avatars, from allThreads already loaded
+    if (!detailView.hidden && currentThread) renderThread(currentThread.thread_id); // open thread view
+    if (!settingsView.hidden && accountsListEl) populateAccounts(accountsListEl); // Settings account list
+  }
+
+  // A round colour dot for an account OBJECT (settings rows / detail), using its own stored
+  // colour. Colour reaches the DOM only as an inline style on a known-safe swatch, after the
+  // #rrggbb is validated — the same safe path accountDot() uses. Never innerHTML, never a class
+  // built from the value.
+  function accountObjDot(account) {
+    const dot = el("span", "bento-account-dot");
+    const color = account && account.color;
+    dot.style.backgroundColor = /^#[0-9a-fA-F]{6}$/.test(color || "") ? color : "#6a6e73";
+    return dot;
+  }
+
+  // Human summary of an account's lookback override: null = inherit, 0 = all mail, N = N days.
+  function lookbackSummary(lookbackDays) {
+    if (lookbackDays == null) return "Lookback: default";
+    if (lookbackDays === 0) return "Lookback: all mail";
+    return "Lookback: last " + lookbackDays + " day" + (lookbackDays === 1 ? "" : "s");
+  }
+
+  // One account row in Settings → Accounts: a clickable button (dot, name, kind, lookback,
+  // best-effort last check-in) that opens the per-account detail, plus an enable switch as a
+  // sibling so toggling on/off never also opens the detail.
+  function accountSettingRow(account, extInfo) {
+    const row = el("div", "bento-account-row");
+
+    const open = el("button", "bento-account-row__open");
+    open.type = "button";
+    open.appendChild(accountObjDot(account));
+    const body = el("div", "bento-account-row__body");
+    body.appendChild(el("div", "bento-account-row__title", account.display_name || account.address));
+    const meta = el("div", "bento-account-row__meta");
+    meta.appendChild(el("span", "bento-account-row__kind-text", bentoAccountKindLabel(account.kind)));
+    meta.appendChild(el("span", "bento-account-row__dot-sep", "·"));
+    meta.appendChild(el("span", null, lookbackSummary(account.lookback_days)));
+    // Last check-in is global (the extension reports one check-in, not per account), shown here
+    // best-effort; it's labelled "last check-in" and repeated on every row on purpose.
+    if (extInfo && extInfo.last_checkin) {
+      meta.appendChild(el("span", "bento-account-row__dot-sep", "·"));
+      meta.appendChild(
+        el("span", null, "last check-in " + formatDetailDate(extInfo.last_checkin, extInfo.last_checkin))
+      );
+    }
+    body.appendChild(meta);
+    open.appendChild(body);
+    open.appendChild(el("span", "bento-account-row__chevron", "›"));
+    open.addEventListener("click", function () { openAccountDetail(account); });
+    row.appendChild(open);
+
+    const toggle = switchField(
+      "set-acct-enabled-" + account.id, "", !!account.enabled
+    );
+    toggle.input.setAttribute(
+      "aria-label", (account.enabled ? "Disable " : "Enable ") + (account.display_name || account.address)
+    );
+    toggle.input.addEventListener("change", function () {
+      patchAccount(account.id, { enabled: toggle.input.checked }).catch(function (err) {
+        console.warn("Bento: account toggle failed", err);
+        toggle.input.checked = !toggle.input.checked; // revert on failure
+      });
+    });
+    row.appendChild(toggle.wrap);
+
+    return row;
+  }
+
+  // Fill Settings → Accounts from /api/accounts: the detected-but-unapproved accounts first, each
+  // with Approve / Dismiss, then the approved list. Fetches extension-info once (best-effort) so
+  // each row can show the last check-in.
+  async function populateAccounts(container) {
+    let accounts;
+    let pending;
+    try {
+      const resp = await fetch("/api/accounts", { headers: { Accept: "application/json" } });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const listing = (await resp.json()) || {};
+      accounts = listing.accounts || [];
+      pending = listing.pending || [];
+    } catch (err) {
+      console.warn("Bento: /api/accounts unavailable", err);
+      container.textContent = "";
+      container.appendChild(el("p", "bento-field__hint", "Couldn't load accounts."));
+      return;
+    }
+    let extInfo = null;
+    try { extInfo = await getJSON("/api/extension-info"); } catch (err) { console.warn("Bento: loading extension info failed", err); extInfo = null; }
+    container.textContent = "";
+    // A new account stores nothing until approved; a dismissed one never comes back here.
+    if (pending.length) {
+      const section = el("div", "bento-accounts__pending");
+      section.appendChild(el("p", "bento-accounts__pending-heading", "Detected — waiting for your approval"));
+      pending.forEach(function (a) {
+        const row = el("div", "bento-account-row bento-account-row--pending");
+        row.appendChild(accountObjDot(a));
+        const body = el("div", "bento-account-row__body");
+        body.appendChild(el("div", "bento-account-row__title", a.display_name || a.address));
+        const meta = el("div", "bento-account-row__meta");
+        meta.appendChild(el("span", "bento-account-row__kind-text", bentoAccountKindLabel(a.kind)));
+        meta.appendChild(el("span", "bento-account-row__dot-sep", "·"));
+        meta.appendChild(el("span", null, a.address));
+        body.appendChild(meta);
+        row.appendChild(body);
+        const approve = el("button", "pf-v6-c-button pf-m-primary pf-m-small");
+        approve.type = "button";
+        approve.appendChild(el("span", "pf-v6-c-button__text", "Approve"));
+        const dismiss = el("button", "pf-v6-c-button pf-m-secondary pf-m-small");
+        dismiss.type = "button";
+        dismiss.appendChild(el("span", "pf-v6-c-button__text", "Dismiss"));
+        // patchAccount refreshes the nav; re-fill this list so the row moves or disappears.
+        function decide(status) {
+          approve.disabled = true;
+          dismiss.disabled = true;
+          patchAccount(a.id, { status: status })
+            .then(function () { return populateAccounts(container); })
+            .catch(function (err) {
+              console.warn("Bento: account " + status + " failed", err);
+              approve.disabled = false;
+              dismiss.disabled = false;
+            });
+        }
+        approve.addEventListener("click", function () { decide("approved"); });
+        dismiss.addEventListener("click", function () { decide("dismissed"); });
+        row.appendChild(approve);
+        row.appendChild(dismiss);
+        section.appendChild(row);
+      });
+      container.appendChild(section);
+    }
+    if (!accounts.length && !pending.length) {
+      container.appendChild(
+        el("p", "bento-field__hint", "No accounts yet — open Gmail or Slack with the extension on.")
+      );
+      return;
+    }
+    accounts.forEach(function (a) { container.appendChild(accountSettingRow(a, extInfo)); });
+  }
+
+  // Open Settings → Accounts → <name> over the Settings overlay.
+  function openAccountDetail(account) {
+    accountDetailTitle.textContent = account.display_name || account.address;
+    renderAccountDetail(account);
+    openOverlay(accountDetailView, accountDetailPanel);
+  }
+
+  // Build the per-account detail form: editable display name, colour, enabled; a 3-mode Lookback
+  // control; a read-only model-routing line; a Resync button; and clearly-inert placeholders for
+  // fields with no backend yet.
