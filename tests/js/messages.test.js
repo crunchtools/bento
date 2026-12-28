@@ -13,6 +13,7 @@ const {
   parseWhen,
   listRow,
   messageRow,
+  collect,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -152,4 +153,47 @@ test("messageRow: id is stable for the same inputs and differs by rawId", () => 
 
 test("MESSAGES_ACCOUNT is the single fixed 'messages' account", () => {
   assert.equal(MESSAGES_ACCOUNT, "messages");
+});
+
+// The resurrection-safety contract for the list-row id (gatehouse a2760).
+test("listRow id: a drifting RELATIVE time label keeps the same id (no false resurrection)", () => {
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2 min ago" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "5 min ago" }, NOW);
+  // relative labels parse to null, so neither contributes to the id -> stable across the drift
+  assert.equal(a.source_message_id, b.source_message_id);
+});
+
+test("listRow id: a changed snippet changes the id (a new message resurfaces)", () => {
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2:47 PM" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "running late", whenText: "2:47 PM" }, NOW);
+  assert.notEqual(a.source_message_id, b.source_message_id);
+});
+
+test("listRow id: a repeated identical text at a new ABSOLUTE time changes the id", () => {
+  // Two "ok" replies, same sender+snippet, different clock times -> different id, so the second
+  // resurfaces an archived conversation (the parsed absolute time is the discriminator).
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:47 PM" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:48 PM" }, NOW);
+  assert.notEqual(a.source_message_id, b.source_message_id);
+});
+
+test("collect: pushes good rows, counts the throwers, and never aborts the scrape", () => {
+  const out = [];
+  const fails = collect(
+    4,
+    (i) => {
+      if (i === 1) throw new Error("malformed row");
+      if (i === 2) return null; // skipped (e.g. a tombstone)
+      return { i: i };
+    },
+    (row) => out.push(row)
+  );
+  assert.equal(fails, 1); // only index 1 threw
+  assert.deepEqual(out, [{ i: 0 }, { i: 3 }]); // continued past the throw and the null
+});
+
+test("collect: no items means no rows and no failures", () => {
+  const out = [];
+  assert.equal(collect(0, () => ({}), (r) => out.push(r)), 0);
+  assert.equal(out.length, 0);
 });

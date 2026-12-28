@@ -140,18 +140,19 @@ function bentoMsgRow(f, nowDate) {
   return row;
 }
 
-// A conversation's LIST row -- its latest rendered state. The id is keyed on the latest snippet (and
-// sender), deliberately NOT on the displayed time: a relative time label that drifts ("2 min" -> "3
-// min") must not mint a new id, or an add-only inbox-truth pass would resurrect a conversation the
-// user archived in Bento with no new message. A genuinely new message changes the snippet, which does
-// mint a new row and so correctly resurfaces the conversation.
+// A conversation's LIST row -- its latest rendered state. The id is keyed on the sender, the snippet,
+// and the PARSED (absolute) time -- never the raw displayed time. A drifting relative label parses to
+// null and so contributes nothing, so "2 min" -> "3 min" keeps the same id and never resurrects a
+// conversation the user archived in Bento with no new message. A genuinely new message changes the
+// snippet or (for a repeated identical text) the absolute time, minting a new id that resurfaces it.
 function bentoMsgListRow(f, nowDate) {
   var name = f.name || "";
   var snippet = bentoMsgToSnippet(f.snippet || "");
+  var parsed = bentoMsgParseWhen(f.whenText || "", nowDate);
   return bentoMsgRow({
     cid: f.cid || "",
     prefix: "L",
-    idSeed: name + "\x1f" + snippet,
+    idSeed: name + "\x1f" + snippet + "\x1f" + (parsed === null ? "" : String(parsed)),
     from_name: name,
     from_address: "", // a list preview has no reliable sender; the open scrape marks self
     subject: bentoMsgFirstLineOf(snippet) || name,
@@ -180,6 +181,23 @@ function bentoMsgMessageRow(f, nowDate) {
     snippet: bentoMsgToSnippet(body),
     body_text: body
   }, nowDate);
+}
+
+// Run extract(i) for each index and hand each truthy result to onRow; a row whose extract THROWS is
+// counted, not fatal (one malformed DOM row must never sink the whole scrape). Returns the failure
+// count, which the counts-only diagnostic reports so a selector drift is observable. Pure and
+// DOM-free, so the recovery/counting contract is unit-testable without a browser.
+function bentoMsgCollect(count, extract, onRow) {
+  var fails = 0;
+  for (var i = 0; i < count; i++) {
+    try {
+      var row = extract(i);
+      if (row) onRow(row);
+    } catch (e) {
+      fails++;
+    }
+  }
+  return fails;
 }
 
 (function () {
@@ -221,16 +239,16 @@ function bentoMsgMessageRow(f, nowDate) {
     return text(q(item, "[data-e2e-conversation-name]"));
   }
 
-  // One row per conversation from the rendered list. Returns the count of rows that threw, so the diag
-  // can report scrape failures without logging any content.
+  // One row per conversation from the rendered list. Returns the count of rows that threw.
   function scrapeList(messages, inboxIds) {
-    var fails = 0;
     var items = document.querySelectorAll("mws-conversation-list-item");
-    for (var i = 0; i < items.length && messages.length < Bento.MAX_ROWS; i++) {
-      try {
+    return bentoMsgCollect(
+      items.length,
+      function (i) {
+        if (messages.length >= Bento.MAX_ROWS) return null;
         var item = items[i];
         var a = q(item, "a[href]");
-        var row = bentoMsgListRow({
+        return bentoMsgListRow({
           cid: a ? bentoMsgConvIdFromHref(attr(a, "href")) : "",
           name: itemName(item),
           snippet: text(q(item, "mws-conversation-snippet")),
@@ -238,34 +256,33 @@ function bentoMsgMessageRow(f, nowDate) {
           unread: a ? attr(a, "data-e2e-is-unread") === "true" : false,
           whenText: whenText(item)
         });
-        if (!row) continue;
+      },
+      function (row) {
         messages.push(row);
         inboxIds.push(row.source_message_id);
-      } catch (e) {
-        fails++; // one malformed row must not sink the scrape; count it for the diag
       }
-    }
-    return fails;
+    );
   }
 
   // The open conversation's messages, enriching the one conversation Scott has open with full text.
   // Returns the count of rows that threw.
   function scrapeOpen(messages) {
-    var fails = 0;
     var cid = openConvId();
-    if (!cid) return fails;
+    if (!cid) return 0;
     var item = activeItem();
     var convName = item ? itemName(item) : "";
     var group = item ? !!q(item, "mws-group-avatar") : false;
     var wraps = document.querySelectorAll("mws-message-wrapper");
-    for (var i = 0; i < wraps.length && messages.length < Bento.MAX_ROWS; i++) {
-      try {
+    return bentoMsgCollect(
+      wraps.length,
+      function (i) {
+        if (messages.length >= Bento.MAX_ROWS) return null;
         var w = wraps[i];
-        if (w.closest && w.closest("mws-tombstone-message-wrapper")) continue; // system line
+        if (w.closest && w.closest("mws-tombstone-message-wrapper")) return null; // system line
         var idEl = q(w, "[data-id]") || q(w, "[data-message-id]") || q(w, "[data-e2e-message-id]");
         var rawId =
           (idEl && (attr(idEl, "data-id") || attr(idEl, "data-message-id") || attr(idEl, "data-e2e-message-id"))) || "";
-        var row = bentoMsgMessageRow({
+        return bentoMsgMessageRow({
           cid: cid,
           body: text(q(w, ".text-msg-content") || q(w, "mws-text-message-part")),
           outgoing: (w.className || "").indexOf("outgoing") >= 0 || !!q(w, ".outgoing"),
@@ -275,13 +292,11 @@ function bentoMsgMessageRow(f, nowDate) {
           index: i,
           whenText: whenText(w)
         });
-        if (!row) continue;
+      },
+      function (row) {
         messages.push(row);
-      } catch (e) {
-        fails++;
       }
-    }
-    return fails;
+    );
   }
 
   // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
@@ -350,6 +365,7 @@ if (typeof module !== "undefined" && module.exports) {
     toSnippet: bentoMsgToSnippet,
     listRow: bentoMsgListRow,
     messageRow: bentoMsgMessageRow,
+    collect: bentoMsgCollect,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }
