@@ -11,6 +11,7 @@ const {
   hash,
   convIdFromHref,
   parseWhen,
+  removalFloor,
   listRow,
   messageRow,
   collect,
@@ -280,4 +281,40 @@ test("actionKind: archive drives archive, read/unread drive read, nothing else",
   assert.equal(actionKind("trash"), ""); // never mirrored to Messages
   assert.equal(actionKind("star"), "");
   assert.equal(actionKind(""), "");
+});
+
+// ---- the inbox-truth removal floor (deleted conversations drop out; virtualised ones never do) ----
+
+test("removalFloor: the DELETED case -- a drawn, unpinned list floors at the OLDEST row rounded up", () => {
+  // Newest-first, as the web list is. The floor is the oldest drawn row ("2:14 PM") rounded UP to the
+  // next minute (clock labels are minute-coarse), so a conversation deleted from ABOVE it (newer, now
+  // absent) is swept while nothing at or below the oldest label is touched.
+  const rows = [{ whenText: "2:50 PM" }, { whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  assert.equal(removalFloor(rows, NOW), parseWhen("2:14 PM", NOW) + 60);
+});
+
+test("removalFloor: a day-coarse oldest row rounds UP to the next DAY", () => {
+  // A weekday/month-day/numeric-date label names a whole day, so its floor is the next midnight -- the
+  // whole day (and any off-screen row sharing it) sits below the floor and is never swept.
+  assert.equal(removalFloor([{ whenText: "1:00 PM" }, { whenText: "Dec 3" }], NOW), parseWhen("Dec 3", NOW) + 86400);
+  assert.equal(removalFloor([{ whenText: "Mon" }], NOW), parseWhen("Mon", NOW) + 86400);
+});
+
+test("removalFloor: a relative top row contributes no floor; the oldest absolute row still sets it", () => {
+  // "2 min"/"now" at the very top (newest) parse to null and are skipped; the floor comes from the
+  // oldest parseable row. The removal pass still proceeds, floored below those fresh top rows.
+  const rows = [{ whenText: "now" }, { whenText: "2 min" }, { whenText: "1:00 PM" }];
+  assert.equal(removalFloor(rows, NOW), parseWhen("1:00 PM", NOW) + 60);
+});
+
+test("removalFloor: a PINNED conversation means NO removal pass (pins sit out of recency order)", () => {
+  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:14 PM" }];
+  assert.equal(removalFloor(rows, NOW), null);
+});
+
+test("removalFloor: the VIRTUALISED/PARTIAL cases return null -- never empty a list you can't trust", () => {
+  assert.equal(removalFloor([], NOW), null); // an empty (not-yet-loaded) list
+  assert.equal(removalFloor(undefined, NOW), null); // defensive on a non-array
+  // Every drawn row is a relative/unparseable time: there is no floor, so no removal.
+  assert.equal(removalFloor([{ whenText: "2 min" }, { whenText: "now" }], NOW), null);
 });

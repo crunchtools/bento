@@ -124,6 +124,31 @@ function bentoMsgParseWhen(s, nowDate) {
   return null; // relative/unrecognised -> server falls back to received_at
 }
 
+// The inbox-truth removal floor for a drawn Messages list, as epoch SECONDS, or null when no removal is
+// safe. The list is recency-ordered from the top, so once the top is drawn every conversation NOT drawn
+// is older than the oldest drawn row: a floor there keeps virtualised rows safe, while a conversation
+// deleted in Messages (newer, now absent) drops out. Each time is rounded UP to its label's coarseness
+// (a clock names a whole minute, every other form a whole day) so the whole label sits BELOW the floor
+// and no off-screen row sharing it is ever swept -- over-rounding only removes fewer rows, the safe way.
+// Returns null (caller falls back to add-only) when the order can't be trusted: a pin (pins sit out of
+// recency order), an empty list, or no parseable time. Pure and DOM-free, so every case is testable.
+function bentoMsgRemovalFloor(rows, nowDate) {
+  var list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return null;
+  var floor = null;
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i] || {};
+    if (r.pinned) return null; // a pin breaks recency order -> never remove this pass
+    var t = (r.whenText || "").replace(/\s+/g, " ").trim();
+    var base = bentoMsgParseWhen(t, nowDate);
+    if (base === null) continue; // a relative ("2 min") top row contributes no floor; skip it
+    var minuteCoarse = /^\d{1,2}:\d{2}\s*(AM|PM)?$/i.test(t); // a clock time -> minute granularity
+    var c = base + (minuteCoarse ? 60 : 86400); // round UP to the label's next boundary
+    if (floor === null || c < floor) floor = c; // the OLDEST drawn row sets the floor
+  }
+  return floor;
+}
+
 // The one builder that knows the Messages row contract. Its caller supplies a conversation id, an id
 // prefix + colon-free seed, the sender fields, the displayed text, and (list rows only) an unread
 // flag; this assembles the stored shape, groups on the conversation id, labels the DM-style chip, and
@@ -308,8 +333,45 @@ function bentoMsgActionKind(action) {
     return text(q(item, "[data-e2e-conversation-name]"));
   }
 
-  // One row per conversation from the rendered list. Returns the count of rows that threw.
-  function scrapeList(messages, inboxIds) {
+  // Whether a conversation list item is PINNED. Pins sit at the top of the list out of time order, so
+  // one present makes the recency-ordered floor untrustworthy and the removal pass is skipped. The
+  // signal is best-effort and UNVERIFIED on the live client: a data flag, else Material's "keep" pin
+  // icon or a control/label naming a pin. A missed pin is still fenced by the floor; a detected one is
+  // the clean cue to fall back to add-only (bentoMsgRemovalFloor returns null when any row is pinned).
+  function itemPinned(item) {
+    if (!item || !item.querySelectorAll) return false;
+    if (q(item, "[data-e2e-is-pinned='true']")) return true;
+    var els = item.querySelectorAll("mat-icon,[aria-label],[title]");
+    for (var i = 0; i < els.length; i++) {
+      var label = (text(els[i]) || attr(els[i], "aria-label") || attr(els[i], "title") || "").trim();
+      if (/\bpin(ned)?\b/i.test(label) || /^keep$/i.test(label)) return true;
+    }
+    return false;
+  }
+
+  // True when the conversation list is scrolled to its TOP (or does not scroll at all), so the drawn
+  // rows begin at the newest conversation and the recency-ordered floor can be trusted. A list scrolled
+  // down keeps NEWER conversations virtualised ABOVE the drawn block -- which the floor cannot see -- so
+  // a removal pass would wrongly sweep them; return false then. Best-effort DOM: no scrollable ancestor
+  // means the whole list fits undrawn-off, which is itself safe (everything is drawn).
+  var LIST_SCROLL_TOP_SLOP = 4;
+  function listTopDrawn() {
+    var first = document.querySelector("mws-conversation-list-item");
+    if (!first) return false;
+    var el = first.parentElement;
+    while (el && el !== document.body) {
+      if ((el.scrollHeight || 0) - (el.clientHeight || 0) > LIST_SCROLL_TOP_SLOP) {
+        return (el.scrollTop || 0) <= LIST_SCROLL_TOP_SLOP;
+      }
+      el = el.parentElement;
+    }
+    return true;
+  }
+
+  // One row per conversation from the rendered list. Also records each drawn row's time and pinned flag
+  // into ``listMeta`` so the removal floor can be computed from the same read. Returns the count of rows
+  // that threw.
+  function scrapeList(messages, inboxIds, listMeta) {
     var items = document.querySelectorAll("mws-conversation-list-item");
     return bentoMsgCollect(
       items.length,
@@ -317,13 +379,15 @@ function bentoMsgActionKind(action) {
         if (messages.length >= Bento.MAX_ROWS) return null;
         var item = items[i];
         var a = q(item, "a[href]");
+        var wt = whenText(item);
+        listMeta.push({ whenText: wt, pinned: itemPinned(item) });
         return bentoMsgListRow({
           cid: a ? bentoMsgConvIdFromHref(attr(a, "href")) : "",
           name: itemName(item),
           snippet: text(q(item, "mws-conversation-snippet")),
           group: !!q(item, "mws-group-avatar"),
           unread: a ? attr(a, "data-e2e-is-unread") === "true" : false,
-          whenText: whenText(item)
+          whenText: wt
         });
       },
       function (row) {
@@ -489,32 +553,42 @@ function bentoMsgActionKind(action) {
     );
   }
 
+  function postInboxTruth(ids, complete, removals, floor) {
+    var payload = {
+      type: "BENTO_INBOX_TRUTH",
+      account: MESSAGES_ACCOUNT,
+      source: "messages",
+      ids: ids,
+      complete: complete,
+      removals: removals
+    };
+    if (floor !== null && floor !== undefined) payload.floor = floor;
+    chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
+  }
+
   function scrapeMessages() {
     var messages = [];
     var inboxIds = [];
+    var listMeta = [];
     photoRefs = Object.create(null); // only the current render's image elements are valid
-    var fails = scrapeList(messages, inboxIds);
+    var fails = scrapeList(messages, inboxIds, listMeta);
+    var listTruncated = messages.length >= Bento.MAX_ROWS; // list scraped first, so this is the list's own cap
     fails += scrapeOpen(messages);
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
     sendDiag(inboxIds.length, messages.length, unread, fails);
-    // Add-only inbox membership: post the conversation ids seen so each appears in Bento's inbox. NEVER
-    // removals -- the rendered list can be virtualised (not every conversation drawn), so an add-only
-    // pass can only surface conversations, never wrongly archive one; a conversation archived in Bento
-    // stays out via the server's archived_at guard. Archiving BACK to Messages is step 3; nothing is
-    // ever written to Messages here.
     if (inboxIds.length) {
-      chrome.runtime.sendMessage(
-        {
-          type: "BENTO_INBOX_TRUTH",
-          account: MESSAGES_ACCOUNT,
-          source: "messages",
-          ids: inboxIds,
-          complete: false,
-          removals: false
-        },
-        function () { void chrome.runtime.lastError; }
-      );
+      // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
+      // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
+      // oldest drawn rows (which sit at or below the removal floor) ever enter the inbox.
+      postInboxTruth(inboxIds, false, false, null);
+      // (2) Removal pass, only when the drawn list is a trustworthy recency-ordered, fully-drawn top:
+      // sweep out conversations NEWER than the floor that are gone from the list (deleted or archived in
+      // Messages). The floor is the oldest drawn row rounded up; null means the list could not be
+      // trusted (pinned, scrolled off the top, truncated, or no parseable time) -- skip removal so a
+      // virtualised or partly drawn list never archives a conversation that is still there.
+      var floor = (!listTruncated && listTopDrawn()) ? bentoMsgRemovalFloor(listMeta, new Date()) : null;
+      if (floor !== null) postInboxTruth(inboxIds, true, true, floor);
     }
     return {
       account: MESSAGES_ACCOUNT,
@@ -667,6 +741,7 @@ if (typeof module !== "undefined" && module.exports) {
     hash: bentoMsgHash,
     convIdFromHref: bentoMsgConvIdFromHref,
     parseWhen: bentoMsgParseWhen,
+    removalFloor: bentoMsgRemovalFloor,
     firstLineOf: bentoMsgFirstLineOf,
     toSnippet: bentoMsgToSnippet,
     listRow: bentoMsgListRow,
