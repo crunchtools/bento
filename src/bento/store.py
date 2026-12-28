@@ -4609,11 +4609,18 @@ class Store:
             ).rowcount
             # A draft that reached Sent (both are from the account's own address) is pulled out of
             # Sent for exactly the ids claimed here, so Drafts and Sent never both hold a draft.
+            # Scoped through ``messages`` by account, source and window exactly like the add/remove
+            # above: the request's ids alone must never reach another account's rows, so an id that
+            # is not this account's in-window gmail mail is ignored, not acted on.
             sent_id = self._label_id_locked("Sent")
             if sent_id is not None and seen:
                 self._conn.execute(
-                    "DELETE FROM message_labels WHERE label_id = ? AND message_id IN (SELECT mid FROM _drafts_truth)",
-                    (sent_id,),
+                    "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                    " SELECT m.message_id FROM messages m"
+                    " WHERE m.account = ? AND m.source = ?"
+                    " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                    " AND m.message_id IN (SELECT mid FROM _drafts_truth))",
+                    (sent_id, account, source, floor),
                 )
             self._conn.execute("DELETE FROM _drafts_truth")
             self._conn.commit()

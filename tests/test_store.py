@@ -1303,6 +1303,29 @@ def test_set_drafts_truth_pulls_a_draft_back_out_of_sent(store: Store) -> None:
     assert _labelled(store, "Sent") == []
 
 
+def test_set_drafts_truth_never_strips_another_accounts_sent(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    # One account's genuinely sent message, labelled Sent.
+    store.upsert_messages(
+        "ann@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="ann@example.com",
+                subject="Ann sent",
+                source_message_id="a1",
+                source_thread_id="a1",
+            )
+        ],
+    )
+    assert store.label_own_mail_sent("ann@example.com") == 1
+    # Another account's drafts read that (maliciously or by a bug) names Ann's message id must NOT
+    # pull Ann's message out of Sent: the Sent deletion is scoped to the requesting account.
+    store.set_drafts_truth("you@example.com", "gmail", {"a1"}, floor=_DRAFTS_FLOOR)
+    assert _labelled(store, "Sent") == ["Ann sent"]
+
+
 def test_set_drafts_truth_is_a_noop_without_a_floor(store: Store) -> None:
     from bento.eml import IngestMessage
 
