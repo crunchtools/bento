@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""MessagesMixin: store methods for the messages area."""
+"""MessagesMixin: message ingest, bodies, enumeration, and summaries."""
 
 from __future__ import annotations
 
@@ -40,6 +40,8 @@ else:
 
 
 class MessagesMixin(_Base):
+    """Message ingest and bodies: upsert, identity, body and enumeration backfill, summaries and briefs."""
+
     def _derive_body_text_from_html(self) -> None:
         """One-time repair for HTML-only mail stored before body_text was derived from HTML:
         such rows kept body_html but an empty body_text, so they were uncountable, unsearchable

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The SQLite-backed message store. One instance per process; thread-safe."""
+"""The store's base class: schema bootstrap, migrations, and the shared SQLite state."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 # did when the whole store lived in one module.
 from bento import store
 
-from ._rows import _slack_cid_from_permalink
+from ._search import _slack_cid_from_permalink
 
 log = logging.getLogger("bento.store")
 if TYPE_CHECKING:
@@ -27,6 +27,10 @@ else:
 
 
 class StoreBase(_Base):
+    """Shared store foundation: owns the SQLite connection and lock, runs the schema
+    bootstrap and migrations at construction, and provides ``close()``. The area mixins
+    and the composed ``Store`` build their methods on this state."""
+
     def __init__(self, db_path: str | Path, display_tz: tzinfo = UTC) -> None:
         # The mailbox's timezone, used to read Gmail's offset-less list dates before a message's
         # real Date header is backfilled. UTC by default; the serve command passes the configured

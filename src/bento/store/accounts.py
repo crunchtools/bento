@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""AccountsMixin: store methods for the accounts area."""
+"""AccountsMixin: settings and per-account records."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ else:
 
 
 class AccountsMixin(_Base):
+    """The settings blob and per-account records: CRUD, enablement, and counts."""
+
     def get_settings(self) -> dict[str, Any]:
         """The settings object, the stored overrides merged onto the current defaults so
         a row written before a key existed still reports that key's default."""

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""LabelsMixin: store methods for the labels area."""
+"""LabelsMixin: the label catalog and per-message/thread labels."""
 
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ else:
 
 
 class LabelsMixin(_Base):
+    """The label catalog and per-message/thread labels, source labels, and reconciliation."""
+
     def _ensure_folder_labels(self) -> None:
         """Pre-register the reserved system-folder labels (Starred/Sent/...) and their gmail
         source mapping, so a swept row carrying one links to it. Idempotent: find_or_create is a

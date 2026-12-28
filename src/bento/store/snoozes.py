@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""SnoozesMixin: store methods for the snoozes area."""
+"""SnoozesMixin: snoozing and waking threads."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ else:
 
 
 class SnoozesMixin(_Base):
+    """Snoozing and waking threads, and the snoozed-until queries."""
+
     def _wake_snoozes_locked(self, threads: set[str]) -> None:
         """New mail wakes a snoozed thread early, as in Gmail: drop a pending snooze on any touched
         thread holding a message newer than the snooze itself. The caller holds the lock."""

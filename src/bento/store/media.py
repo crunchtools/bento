@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""MediaMixin: store methods for the media area."""
+"""MediaMixin: stored photos and the avatar cache."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ else:
 
 
 class MediaMixin(_Base):
+    """Stored photos and the avatar cache, with its backfill and purges."""
+
     # --- Message media (Messages photos) ---------------------------------------------
     #
     # The content script reads the image the Messages web client already decrypted and drew, and posts

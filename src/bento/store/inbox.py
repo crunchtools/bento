@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""InboxMixin: store methods for the inbox area."""
+"""InboxMixin: inbox truth, thread listing, search, and the sync change-feed."""
 
 from __future__ import annotations
 
@@ -35,8 +35,8 @@ from ._rows import (
     _encode_thread_cursor,
     _name_column,
     _row_to_stored_message,
-    parse_search_query,
 )
+from ._search import parse_search_query
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -47,6 +47,8 @@ else:
 
 
 class InboxMixin(_Base):
+    """Inbox truth and reading: inbox/category/label reconciliation, listing, search, sync, and detail."""
+
     def count_messages(self) -> int:
         """How many messages the store holds (for the health check)."""
         with self._lock:

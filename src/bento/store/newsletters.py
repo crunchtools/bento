@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""NewslettersMixin: store methods for the newsletters area."""
+"""NewslettersMixin: per-account newsletter mode, digests, and nuggets."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ else:
 
 
 class NewslettersMixin(_Base):
+    """Per-account newsletter sender mode, digests, and nugget bookkeeping."""
+
     # ---- newsletter nuggets --------------------------------------------------
 
     def newsletter_sender_mode(self, account: str, sender: str) -> str:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""ActionsMixin: store methods for the actions area."""
+"""ActionsMixin: the action queue and the Gmail label mirror."""
 
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ else:
 
 
 class ActionsMixin(_Base):
+    """The action queue and Gmail label mirror: queue, perform, roll back, drafts-truth, label learning."""
+
     # --- Actions: archive/delete/read/unread/star, with memory and rollback -----------
     # An action is applied to Bento's own store at once (optimistic), logged, and queued for
     # the extension to mirror in Gmail. If Gmail refuses, complete_action rolls Bento back

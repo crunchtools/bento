@@ -82,7 +82,6 @@ from ._rows import (
     _encode_thread_cursor,
     _expected_count,
     _first_name,
-    _fts_phrase,
     _is_chat,
     _keep,
     _name_column,
@@ -91,17 +90,20 @@ from ._rows import (
     _project,
     _Projected,
     _row_to_stored_message,
-    _search_date,
-    _slack_cid_from_permalink,
     _thread_hex_of,
     _ts_utc,
     derive_message_id,
-    parse_search_query,
 )
 from ._schema import (
     _FTS_COLUMNS,
     _FTS_SCHEMA,
     _SCHEMA,
+)
+from ._search import (
+    _fts_phrase,
+    _search_date,
+    _slack_cid_from_permalink,
+    parse_search_query,
 )
 from .accounts import AccountsMixin
 from .actions import ActionsMixin

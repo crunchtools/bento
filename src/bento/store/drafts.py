@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""DraftsMixin: store methods for the drafts area."""
+"""DraftsMixin: drafts and the outgoing-send queue."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ else:
 
 
 class DraftsMixin(_Base):
+    """Draft records and the outgoing-send queue."""
+
     # --- Drafts (outbound; sent only by Scott's button) -------------------------------
     # send_draft is the SINGLE path that can mark a draft for sending, and it requires a one-time
     # token armed by the user's Send click. No other method flips a draft to 'queued'. "Draft with

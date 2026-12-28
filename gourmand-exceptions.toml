@@ -299,7 +299,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store/_rows.py"
+path = "src/bento/store/_search.py"
 pattern = "parse_search_query"
 justification = "parse_search_query: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa ; statement count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
