@@ -2784,3 +2784,137 @@ def test_self_identity_ignores_mail_not_sent_from_own_accounts(store: Store) -> 
     ident = store.self_identity()
     assert ident["name"] == ""  # the coworker's name is not the account owner's
     assert ident["address"] == "sam@example.net"  # falls back to the Gmail account
+
+
+# ---- Messages archive/read mirror: dry-run, trash->archive, backfill (a2789) ----
+
+
+def _messages_conv(store: Store, cid: str, subject: str = "") -> str:
+    """Ingest one Google Messages conversation and return its Bento thread id. The subject defaults to
+    one derived from the conversation id so two conversations never collide on a derived message id."""
+    subject = subject or f"Conversation {cid}"
+    _, threads, _ = store.upsert_messages(
+        "messages",
+        [IngestMessage(source="messages", source_thread_id=cid, subject=subject, snippet=subject)],
+    )
+    (thread_id,) = threads
+    return thread_id
+
+
+def _enable_messages_mirror(store: Store, *, dry_run: bool = True) -> None:
+    store.update_settings({"messages_mirror": {"enabled": True, "dry_run": dry_run}})
+
+
+def test_messages_mirror_defaults_off_and_dry_run_on() -> None:
+    # Off by default (a capability flag), but dry_run on so the first enable PROBES before it clicks.
+    assert DEFAULT_SETTINGS["messages_mirror"] == {"enabled": False, "dry_run": True}
+
+
+def test_messages_archive_stays_local_until_mirror_enabled(store: Store) -> None:
+    tid = _messages_conv(store, "conv1")
+    summary = store.perform_action("archive", tid)
+    assert summary is not None
+    assert summary["state"] == "local"  # mirror off: Bento-local like Slack, nothing queued for Messages
+    assert store.pending_actions("messages") == []
+
+
+def test_messages_archive_queues_with_dry_run_flag_when_enabled(store: Store) -> None:
+    _enable_messages_mirror(store, dry_run=True)
+    tid = _messages_conv(store, "conv1")
+    summary = store.perform_action("archive", tid)
+    assert summary["state"] == "queued"
+    [entry] = store.pending_actions("messages")
+    assert entry["source"] == "messages"
+    assert entry["messages_thread_id"] == "conv1"
+    assert entry["messages_mirror_dry_run"] is True
+
+
+def test_messages_mirror_dry_run_flag_follows_the_setting(store: Store) -> None:
+    _enable_messages_mirror(store, dry_run=False)
+    tid = _messages_conv(store, "conv2")
+    store.perform_action("read", tid)
+    [entry] = store.pending_actions("messages")
+    assert entry["messages_mirror_dry_run"] is False
+    assert entry["read"] is True
+
+
+def test_messages_trash_mirrors_as_an_archive_never_a_delete(store: Store) -> None:
+    # Prime's decision: a Bento trash of a Messages conversation mirrors as an ARCHIVE. The server
+    # queues the trash; the extension maps it to the web client's Archive control (bentoMsgActionKind).
+    _enable_messages_mirror(store, dry_run=True)
+    tid = _messages_conv(store, "conv3")
+    summary = store.perform_action("trash", tid)
+    assert summary["state"] == "queued"
+    [entry] = store.pending_actions("messages")
+    assert entry["action"] == "trash"
+    assert entry["source"] == "messages"
+    assert entry["messages_thread_id"] == "conv3"
+    assert "read" not in entry  # a trash carries no read target
+
+
+def test_note_messages_mirror_dryrun_records_and_requeues(store: Store) -> None:
+    _enable_messages_mirror(store, dry_run=True)
+    tid = _messages_conv(store, "conv4", subject="Dinner Friday")
+    action = store.perform_action("archive", tid)
+    [entry] = store.pending_actions("messages")  # hands it out: state -> 'sent'
+    assert entry["id"] == action["id"]
+
+    # A probe carrying content (name/text) alongside the content-free fields: only the safe fields survive.
+    summary = store.note_messages_mirror_dryrun(
+        action["id"],
+        {
+            "found": True,
+            "allowed": True,
+            "verb": "archive",
+            "role": "menuitem",
+            "label_hash": "abc123",
+            "name": "LEAK NAME",
+            "text": "secret message text",
+        },
+    )
+    assert summary is not None and summary["state"] == "queued"  # a probe is not an outcome: back to queued
+
+    row = store._conn.execute("SELECT state, attempts FROM actions WHERE id = ?", (action["id"],)).fetchone()
+    assert row["state"] == "queued"
+    assert row["attempts"] == 0  # a probe never spends a retry
+
+    [recent] = store.recent_messages_mirror("messages")
+    assert recent["subject"] == "Dinner Friday"
+    assert recent["probe"] == {
+        "found": True,
+        "allowed": True,
+        "verb": "archive",
+        "role": "menuitem",
+        "label_hash": "abc123",
+    }  # no name, no text
+
+
+def test_messages_mirror_probe_scrubs_an_off_allowlist_verb(store: Store) -> None:
+    _enable_messages_mirror(store, dry_run=True)
+    tid = _messages_conv(store, "conv5")
+    action = store.perform_action("archive", tid)
+    store.pending_actions("messages")
+    # A control whose label was NOT on the allow-list: the extension reports found+!allowed with no verb;
+    # even a spoofed off-list verb is scrubbed to "" so the log can never say Bento would click 'delete'.
+    store.note_messages_mirror_dryrun(
+        action["id"], {"found": True, "allowed": False, "verb": "delete", "role": "button", "label_hash": "z9"}
+    )
+    [recent] = store.recent_messages_mirror("messages")
+    assert recent["probe"]["allowed"] is False
+    assert recent["probe"]["verb"] == ""  # scrubbed: only archive/read/unread survive
+
+
+def test_backfill_messages_mirror_requeues_only_local_messages_actions(store: Store) -> None:
+    # Actions applied in Bento while the mirror was OFF sit 'local'; turning it on mirrors them once.
+    archive_tid = _messages_conv(store, "cA")
+    trash_tid = _messages_conv(store, "cB")
+    store.perform_action("archive", archive_tid)
+    store.perform_action("trash", trash_tid)
+    assert store.pending_actions("messages") == []  # both local while off
+
+    _enable_messages_mirror(store, dry_run=True)
+    assert store.backfill_messages_mirror() == 2  # both re-queued
+    assert {e["action"] for e in store.pending_actions("messages")} == {"archive", "trash"}
+
+    # Idempotent: a second enable/backfill finds nothing still 'local'.
+    assert store.backfill_messages_mirror() == 0

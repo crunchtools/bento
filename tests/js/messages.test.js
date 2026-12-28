@@ -28,6 +28,8 @@ const {
   mediaId,
   notReadyResults,
   actionKind,
+  allowedVerb,
+  probeDiag,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -314,13 +316,72 @@ test("notReadyResults: holds every action (retry:true, not ok) so the server nev
   assert.deepEqual(notReadyResults(undefined), []); // defensive on a non-array
 });
 
-test("actionKind: archive drives archive, read/unread drive read, nothing else", () => {
+test("actionKind: archive drives archive, read/unread drive read, trash ARCHIVES, nothing else", () => {
   assert.equal(actionKind("archive"), "archive");
   assert.equal(actionKind("read"), "read");
   assert.equal(actionKind("unread"), "read");
-  assert.equal(actionKind("trash"), ""); // never mirrored to Messages
+  assert.equal(actionKind("trash"), "archive"); // a Bento trash ARCHIVES in Messages, never a delete (Prime's call)
   assert.equal(actionKind("star"), "");
   assert.equal(actionKind(""), "");
+});
+
+// ---- the mirror allow-list + content-free probe diag (dry-run safety) ----
+
+// The allow-list is the hard guard: ONLY these three verbs may ever be actuated. Every destructive or
+// unrecognised label resolves to "" so a drifted selector can never click Delete, Block, Spam or Report.
+test("allowedVerb: only archive/read/unread pass; destructive and unknown labels return ''", () => {
+  assert.equal(allowedVerb("Archive"), "archive");
+  assert.equal(allowedVerb("Unarchive"), ""); // never mistake unarchive for archive
+  assert.equal(allowedVerb("Archive / Unarchive"), ""); // a mixed label is refused outright
+  assert.equal(allowedVerb("Mark as read"), "read");
+  assert.equal(allowedVerb("Mark as unread"), "unread"); // unread checked first, never read
+  assert.equal(allowedVerb("Delete"), "");
+  assert.equal(allowedVerb("Block & report spam"), "");
+  assert.equal(allowedVerb("Report spam"), "");
+  assert.equal(allowedVerb(""), "");
+});
+
+test("probeDiag: CONTENT-FREE -- scalars + key names only, never conversation text", () => {
+  const diag = probeDiag({ found: true, allowed: true, verb: "archive", role: "menuitem", host: "messages.google.com" });
+  // type and host are the only string values; every other value is a number or boolean.
+  for (const [k, v] of Object.entries(diag)) {
+    if (k === "type" || k === "host") {
+      assert.equal(typeof v, "string");
+    } else {
+      assert.notEqual(typeof v, "string", `probeDiag.${k} must not be a string value`);
+    }
+  }
+  assert.equal(diag.type, "messages-mirror-probe");
+  assert.equal(diag.found, 1); // 0/1 scalar, not a boolean-as-string
+  assert.equal(diag.allowed, 1);
+  assert.equal(diag.probeArchive, true); // the verb rides in the KEY
+  assert.equal(diag.roleMenuitem, true); // and the role too (content-free camelCase per ARIA role)
+
+  // The role maps to a single content-free key: button/menuitem/link|a/other.
+  assert.equal(probeDiag({ found: true, allowed: true, verb: "archive", role: "button", host: "h" }).roleButton, true);
+  assert.equal(probeDiag({ found: true, allowed: true, verb: "archive", role: "a", host: "h" }).roleLink, true);
+  assert.equal(probeDiag({ found: true, allowed: true, verb: "archive", role: "slider", host: "h" }).roleOther, true);
+
+  // Each verb maps to its own key; read/unread likewise.
+  assert.equal(probeDiag({ found: true, allowed: true, verb: "read", role: "button", host: "h" }).probeRead, true);
+  assert.equal(probeDiag({ found: true, allowed: true, verb: "unread", role: "button", host: "h" }).probeUnread, true);
+
+  // A control found but NOT on the allow-list: probeRefused, no verb key.
+  const refused = probeDiag({ found: true, allowed: false, verb: "", role: "button", host: "h" });
+  assert.equal(refused.found, 1);
+  assert.equal(refused.allowed, 0);
+  assert.equal(refused.probeRefused, true);
+  assert.equal("probeArchive" in refused, false);
+
+  // Nothing found: no verb key, no refused key, no role key.
+  const miss = probeDiag({ found: false, allowed: false, verb: "", role: "", host: "h" });
+  assert.equal(miss.found, 0);
+  assert.equal("probeRefused" in miss, false);
+  assert.equal("probeArchive" in miss, false);
+
+  // No conversation text ever leaks: the raw label is never a value anywhere in the object.
+  const withLabel = probeDiag({ found: true, allowed: false, verb: "", role: "menuitem", host: "h" });
+  assert.ok(!Object.values(withLabel).includes("Delete")); // a destructive label never appears
 });
 
 // ---- the inbox-truth removal floor (deleted conversations drop out; virtualised ones never do) ----

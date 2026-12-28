@@ -197,6 +197,7 @@ class AppBase(_Base):
             "/api/actions/pending-accounts": self._actions_pending_accounts,
             "/api/actions/failures": lambda: self._actions_failures(query),
             "/api/label-mirror/recent": lambda: self._label_mirror_recent(query),
+            "/api/messages-mirror/recent": lambda: self._messages_mirror_recent(query),
             "/api/sends/pending": lambda: self._sends_pending(query),
             "/api/sends/pending-accounts": self._sends_pending_accounts,
             "/api/sends/failures": lambda: self._sends_failures(query),

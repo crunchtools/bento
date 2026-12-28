@@ -261,6 +261,20 @@ CREATE TABLE IF NOT EXISTS label_mirror_log (
     at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_label_mirror_log_account ON label_mirror_log(account, id);
+-- Messages mirror dry-run log: what the Google Messages archive/read mirror WOULD click, as the
+-- extension reported it while dry_run is on. Each row is one PROBE of a queued action against the
+-- live web client: the control's role and which allow-listed verb its accessible label matched
+-- (archive / mark as read / mark as unread) -- never a conversation name, number or message text.
+-- This is the proof Prime checks before enabling real clicks. Kept to the most recent handful per
+-- account (older rows pruned), like label_mirror_log.
+CREATE TABLE IF NOT EXISTS messages_mirror_log (
+    id         INTEGER PRIMARY KEY,
+    account    TEXT NOT NULL DEFAULT '',
+    thread_id  TEXT NOT NULL DEFAULT '',
+    probe      TEXT NOT NULL DEFAULT '{}',   -- JSON: {found, allowed, verb, role, label_hash}
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_mirror_log_account ON messages_mirror_log(account, id);
 -- The last generated "Inbox brief" (one row, id pinned to 1): the model's "what needs Scott
 -- today" across accounts, cached so it isn't regenerated (and re-billed) on every load.
 CREATE TABLE IF NOT EXISTS inbox_brief (

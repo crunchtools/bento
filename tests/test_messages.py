@@ -323,9 +323,24 @@ def test_read_and_unread_mirror_carry_the_target_state(store: Store) -> None:
     assert pending[0]["messages_thread_id"] == _CID
 
 
-def test_trash_is_never_mirrored_back_to_messages(store: Store) -> None:
-    # A text is dropped from Bento's inbox but NEVER deleted from Messages, flag on or off.
+def test_trash_mirrors_as_an_archive_never_a_delete(store: Store) -> None:
+    # Prime's decision (a2789): a Bento trash of a text mirrors as an ARCHIVE in Messages -- a text is
+    # never deleted. With the mirror on it queues like an archive; the extension maps the trash to the
+    # web client's Archive control (bentoMsgActionKind maps 'trash' -> 'archive').
     _enable_mirror(store)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
+    summary = store.perform_action("trash", f"messages:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    assert "messages" in store.accounts_with_pending_actions()
+    [entry] = store.pending_actions("messages")
+    assert entry["action"] == "trash"  # the extension turns this into an Archive click, never a delete
+    assert entry["source"] == "messages"
+    assert entry["messages_thread_id"] == _CID
+
+
+def test_trash_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    # Mirror off: a trash drops the text from Bento's inbox but writes nothing to Messages.
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
     summary = store.perform_action("trash", f"messages:{_CID}")
     assert summary is not None

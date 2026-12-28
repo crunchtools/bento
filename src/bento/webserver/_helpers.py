@@ -294,6 +294,13 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
             return "self_avatar.source must be 'name', 'username' or 'manual'"
         if "letter" in self_avatar and not isinstance(self_avatar["letter"], str):
             return "self_avatar.letter must be a string"
+    messages_mirror = partial.get("messages_mirror")
+    if messages_mirror is not None:
+        if not isinstance(messages_mirror, dict):
+            return "messages_mirror must be an object"
+        for key in ("enabled", "dry_run"):
+            if key in messages_mirror and not isinstance(messages_mirror[key], bool):
+                return f"messages_mirror.{key} must be a boolean"
     return None
 
 

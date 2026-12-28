@@ -515,12 +515,52 @@ function bentoMsgNotReadyResults(actions) {
 }
 
 // Which message verb an action maps to for the web client: "archive" drives the conversation's own
-// Archive control; "read"/"unread" drive mark-as-(un)read. Anything else is not mirrored here (the
-// server only ever queues archive/read/unread for Messages). Pure, for node tests.
+// Archive control; "read"/"unread" drive mark-as-(un)read; a Bento "trash" ARCHIVES (Prime's
+// decision -- a trash of a Messages conversation is never a delete in the web client). Anything else
+// is not mirrored here. Pure, for node tests.
 function bentoMsgActionKind(action) {
   if (action === "archive") return "archive";
+  if (action === "trash") return "archive";
   if (action === "read" || action === "unread") return "read";
   return "";
+}
+
+// The ALLOW-LIST: the ONLY verbs that may ever be actuated in the web client, read from a control's
+// accessible label. Returns "archive" | "read" | "unread" | "". Unread is checked FIRST so "Mark as
+// unread" is never misread as read; archive excludes "unarchive". Anything else (delete, block, spam,
+// report, call, …) returns "" -- the guard that stops a drifted selector ever clicking a destructive
+// control. Pure (DOM-free), for node tests.
+function bentoMsgAllowedVerb(label) {
+  var s = String(label || "");
+  if (/\bmark as unread\b|\bmark unread\b/i.test(s)) return "unread";
+  if (/\bmark as read\b|\bmark read\b/i.test(s)) return "read";
+  if (/\barchive\b/i.test(s) && !/unarchive/i.test(s)) return "archive";
+  return "";
+}
+
+// Build the CONTENT-FREE "messages-mirror-probe" diag for a dry-run. The server's /api/diag logger logs
+// scalars and KEY NAMES verbatim but reduces any string VALUE to its length, so all signal lives in keys
+// and scalars -- never a string value. found/allowed are 0/1. A single verb key marks the verb when
+// present (probeArchive/probeRead/probeUnread); a control found with an off-allow-list label (allowed
+// false, verb "") sets probeRefused instead. A single role key (roleButton/roleMenuitem/roleLink/
+// roleOther) marks the control's ARIA role. NEVER carries a name, number, message text or raw label. Pure.
+function bentoMsgProbeDiag(d) {
+  var o = d || {};
+  var diag = {
+    type: "messages-mirror-probe",
+    found: o.found ? 1 : 0,
+    allowed: o.allowed ? 1 : 0,
+    host: o.host
+  };
+  if (o.verb === "archive") diag.probeArchive = true;
+  else if (o.verb === "read") diag.probeRead = true;
+  else if (o.verb === "unread") diag.probeUnread = true;
+  else if (o.found && !o.allowed) diag.probeRefused = true;
+  var r = String(o.role || "").toLowerCase();
+  if (r) {
+    diag[r === "button" ? "roleButton" : r === "menuitem" ? "roleMenuitem" : r === "link" || r === "a" ? "roleLink" : "roleOther"] = true;
+  }
+  return diag;
 }
 
 (function () {
@@ -957,6 +997,27 @@ function bentoMsgActionKind(action) {
     try { el.click(); return "clicked"; } catch (e) { void e; return "click-failed"; }
   }
 
+  // An element's accessible label (aria-label, else title, else text) -- the same read controlMatching
+  // uses. Fed to bentoMsgAllowedVerb and hashed for the probe; never logged raw.
+  function controlLabel(el) {
+    return attr(el, "aria-label") || attr(el, "title") || text(el) || "";
+  }
+
+  // An element's ARIA role: its explicit role attribute, else its tag name. bentoMsgProbeDiag turns it
+  // into the content-free role key for the probe diag.
+  function controlRole(el) {
+    return attr(el, "role") || (el.tagName ? el.tagName.toLowerCase() : "");
+  }
+
+  // Close an opened overflow menu WITHOUT actuating anything -- an Escape keydown, exactly how a user
+  // dismisses it. Used after a dry-run locates the action control, so the probe never leaves a menu open
+  // or clicks the control. Best-effort: any failure is swallowed.
+  function pressEscape() {
+    try {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    } catch (e) { void e; }
+  }
+
   // Hover an element so the web client reveals its per-row hover controls (Archive lives there), then
   // run ``fn`` on the next frame once they've rendered. Dispatching pointerenter/mouseenter is a
   // user-style interaction inside the open tab, like gmail-sync pressing Gmail's own Refresh.
@@ -969,59 +1030,105 @@ function bentoMsgActionKind(action) {
     setTimeout(fn, 60);
   }
 
-  // Drive the conversation's own Archive control -- never its Unarchive control. Resolves a reason code:
-  // "clicked" (actuated), "not-found" (no control -- a real miss the server retries then rolls back), or
-  // "click-failed". The selectors are best-effort and UNVERIFIED on the live client (no probe from a
-  // worker seat): the capability flag stays OFF until Scott/Prime confirm them on the paired tab, so a
-  // wrong selector never fires in production.
-  function driveArchive(item) {
+  // Turn a located candidate control into the STRUCTURED driver result, enforcing the allow-list and the
+  // dry-run contract in ONE place for both drivers. ``el`` is the action control (null if none found),
+  // ``menuOpened`` whether an overflow menu was opened to reveal it (closed here without actuating),
+  // ``expected`` the verb this driver intends. No control -> found:false. A verb off the allow-list or
+  // not the expected one -> found:true, allowed:false, NEVER clicked (the guard against a drifted selector
+  // clicking Delete/Block/Spam). Dry-run -> allowed:true, clicked:null, PROBE only. Live -> click it.
+  function resolveDrive(el, menuOpened, expected, dryRun, resolve) {
+    if (!el) {
+      if (menuOpened) pressEscape();
+      resolve({ found: false, allowed: false, verb: "", role: "", label: "", clicked: null });
+      return;
+    }
+    var label = controlLabel(el);
+    var role = controlRole(el);
+    var verb = bentoMsgAllowedVerb(label);
+    var allowed = verb === expected;
+    if (!allowed) {
+      if (menuOpened) pressEscape();
+      resolve({ found: true, allowed: false, verb: verb, role: role, label: label, clicked: null });
+      return;
+    }
+    if (dryRun) {
+      if (menuOpened) pressEscape();
+      resolve({ found: true, allowed: true, verb: verb, role: role, label: label, clicked: null });
+      return;
+    }
+    resolve({ found: true, allowed: true, verb: verb, role: role, label: label, clicked: clickControl(el) });
+  }
+
+  // Locate the conversation's own Archive control -- never its Unarchive control -- and resolve a
+  // STRUCTURED result (see resolveDrive). In dry-run the control is located but NEVER clicked (an opened
+  // overflow menu is closed with Escape). The selectors are best-effort and UNVERIFIED on the live client:
+  // the capability flag stays OFF until a dry-run probe confirms them on the paired tab, so a wrong
+  // selector never fires in production -- and even a drifted one is caught by the allow-list guard.
+  function driveArchive(item, dryRun) {
     return new Promise(function (resolve) {
       withHover(item, function () {
         var btn = controlMatching(item, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
-        if (btn) { resolve(clickControl(btn)); return; }
-        // Fall back to an overflow menu -> "Archive" (again excluding "Unarchive").
+        if (btn) { resolveDrive(btn, false, "archive", dryRun, resolve); return; }
+        // Fall back to an overflow menu -> "Archive" (again excluding "Unarchive"). Opening the menu
+        // only REVEALS controls, so it is permitted even in dry-run.
         var more = controlMatching(item, /more options|more|menu/i);
-        if (!more) { resolve("not-found"); return; }
+        if (!more) { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         var opened = clickControl(more);
-        if (opened !== "clicked") { resolve(opened); return; }
+        if (opened !== "clicked") { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         setTimeout(function () {
           var mi = controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
-          resolve(mi ? clickControl(mi) : "not-found");
+          resolveDrive(mi, true, "archive", dryRun, resolve);
         }, 80);
       });
     });
   }
 
-  // Drive mark-as-(un)read for the conversation via its overflow menu. Resolves the same reason codes.
-  function driveRead(item, read) {
+  // Locate mark-as-(un)read for the conversation via its overflow menu and resolve the same structured
+  // result. The expected verb is "read" or "unread" by the ``read`` arg, so the allow-list guard refuses
+  // the wrong one even if the menu labels drift.
+  function driveRead(item, read, dryRun) {
     var want = read ? /mark as read|mark read/i : /mark as unread|mark unread/i;
+    var expected = read ? "read" : "unread";
     return new Promise(function (resolve) {
       withHover(item, function () {
         var more = controlMatching(item, /more options|more|menu/i);
-        if (!more) { resolve("not-found"); return; }
+        if (!more) { resolveDrive(null, false, expected, dryRun, resolve); return; }
         var opened = clickControl(more);
-        if (opened !== "clicked") { resolve(opened); return; }
+        if (opened !== "clicked") { resolveDrive(null, false, expected, dryRun, resolve); return; }
         setTimeout(function () {
           var mi = controlMatching(document, want);
-          resolve(mi ? clickControl(mi) : "not-found");
+          resolveDrive(mi, true, expected, dryRun, resolve);
         }, 80);
       });
     });
   }
 
-  // Apply one action, resolving a privacy-safe {id, ok, error} (never message content or a number). A
-  // conversation that isn't in the rendered list is a miss (the virtualised list may not hold it)
-  // reported ok:false so it retries then rolls back; a driver's reason code maps the rest.
+  // Apply one action, resolving a privacy-safe result (never message content or a number). A conversation
+  // that isn't in the rendered list is a miss (the virtualised list may not hold it) reported ok:false so
+  // it retries then rolls back. In DRY-RUN nothing is actuated: the driver probes, we send a content-free
+  // diag and reply {id, ok:false, dry_run:true, probe:{...}} (the probe's only label is a hash). Live: the
+  // driver's structured result maps to {id, ok, error}, with a dedicated error when the allow-list guard
+  // refused a located control.
   function applyOne(a) {
     var convId = a.messages_thread_id || "";
     var kind = bentoMsgActionKind(a.action);
     if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
     var item = itemForConv(convId);
     if (!item) return Promise.resolve({ id: a.id, ok: false, error: "conversation not in the rendered list" });
-    var driver = kind === "archive" ? driveArchive(item) : driveRead(item, a.action === "read");
-    return driver.then(function (reason) {
-      if (reason === "clicked") return { id: a.id, ok: true, error: "" };
-      if (reason === "click-failed") return { id: a.id, ok: false, error: "Messages control click failed" };
+    var dryRun = a.messages_mirror_dry_run === true;
+    var driver = kind === "archive" ? driveArchive(item, dryRun) : driveRead(item, a.action === "read", dryRun);
+    return driver.then(function (r) {
+      if (dryRun) {
+        var probe = { found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, label_hash: bentoMsgHash(r.label || "") };
+        chrome.runtime.sendMessage(
+          { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
+          function () { void chrome.runtime.lastError; }
+        );
+        return { id: a.id, ok: false, dry_run: true, probe: probe };
+      }
+      if (r.clicked === "clicked") return { id: a.id, ok: true, error: "" };
+      if (r.found && !r.allowed) return { id: a.id, ok: false, error: "Messages control not on allow-list" };
+      if (r.clicked === "click-failed") return { id: a.id, ok: false, error: "Messages control click failed" };
       return { id: a.id, ok: false, error: "Messages control not found" };
     });
   }
@@ -1077,6 +1184,8 @@ if (typeof module !== "undefined" && module.exports) {
     mediaId: bentoMsgMediaId,
     notReadyResults: bentoMsgNotReadyResults,
     actionKind: bentoMsgActionKind,
+    allowedVerb: bentoMsgAllowedVerb,
+    probeDiag: bentoMsgProbeDiag,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }

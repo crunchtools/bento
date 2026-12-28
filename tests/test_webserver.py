@@ -1863,3 +1863,66 @@ def test_merge_vary() -> None:
     assert _merge_vary("Origin", "Accept-Encoding") == "Origin, Accept-Encoding"
     assert _merge_vary("Accept-Encoding", "Accept-Encoding") == "Accept-Encoding"
     assert _merge_vary("accept-encoding", "Accept-Encoding") == "accept-encoding"  # case-insensitive, no dup
+
+
+# ---- Messages archive/read mirror: dry-run report, enable-backfill, validation (a2789) ----
+
+
+def test_actions_report_messages_dry_run_probe_keeps_queued_and_logs(app: BentoApp) -> None:
+    # A dry-run probe is not an outcome: the extension found the control it WOULD click but did not
+    # click, so the action stays queued (re-probes next cycle, clicks for real once dry_run is off) and
+    # the content-free probe is logged for Settings. It must never count as a refusal.
+    _approve_account(app, "messages", "messages")
+    app._store.update_settings({"messages_mirror": {"enabled": True, "dry_run": True}})
+    _ingest_message(app, "m1", 2_000_000_000)
+    assert app._store.perform_action("archive", "messages:c_m1") is not None
+    [handed] = app._store.pending_actions("messages")
+    body = json.dumps(
+        {
+            "results": [
+                {
+                    "id": handed["id"],
+                    "ok": False,
+                    "dry_run": True,
+                    "probe": {
+                        "found": True,
+                        "allowed": True,
+                        "verb": "archive",
+                        "role": "menuitem",
+                        "label_hash": "h1",
+                    },
+                }
+            ]
+        }
+    )
+    assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
+    [(state,)] = app._store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
+    assert state == "queued"  # not completed, not rolled back
+    assert app._store.failed_actions_since(0) == []
+    recent = json.loads(app.handle("GET", "/api/messages-mirror/recent?account=messages", None, b"").body)
+    assert recent["recent"][0]["probe"]["verb"] == "archive"
+
+
+def test_settings_enabling_messages_mirror_backfills_local_actions(app: BentoApp) -> None:
+    # Archive a text while the mirror is off (Bento-local, nothing queued), then turn the mirror on:
+    # the local action is re-queued so it mirrors once.
+    _approve_account(app, "messages", "messages")
+    _ingest_message(app, "m1", 2_000_000_000)
+    assert app._store.perform_action("archive", "messages:c_m1")["state"] == "local"
+    assert app._store.pending_actions("messages") == []
+
+    r = app.handle(
+        "POST", "/api/settings", None, json.dumps({"messages_mirror": {"enabled": True, "dry_run": True}}).encode()
+    )
+    assert r.status == 200
+    assert [a["action"] for a in app._store.pending_actions("messages")] == ["archive"]
+
+
+def test_settings_rejects_a_malformed_messages_mirror(app: BentoApp) -> None:
+    assert app.handle("POST", "/api/settings", None, json.dumps({"messages_mirror": "on"}).encode()).status == 400
+    bad = json.dumps({"messages_mirror": {"enabled": "yes"}}).encode()
+    assert app.handle("POST", "/api/settings", None, bad).status == 400
+
+
+def test_messages_mirror_recent_requires_an_account(app: BentoApp) -> None:
+    assert app.handle("GET", "/api/messages-mirror/recent", None, b"").status == 400

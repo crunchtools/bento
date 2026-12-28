@@ -38,9 +38,11 @@ class ActionsMixin(_Base):
 
     _ACTIONS: tuple[str, ...] = ("archive", "trash", "spam", "read", "unread", "star", "unstar")
 
-    #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive
-    #: and read/unread only -- never trash (a text is not deleted from Messages) and never star (none).
-    _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread")
+    #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive,
+    #: read/unread, and trash -- a Bento TRASH mirrors as an ARCHIVE in Messages (Prime's decision), never
+    #: a delete (a text is never deleted from Messages) and never star (none). The extension maps a queued
+    #: 'trash' to the web client's Archive control (bentoMsgActionKind).
+    _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread", "trash")
 
     def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
@@ -332,9 +334,14 @@ class ActionsMixin(_Base):
         label paths to add and remove in Gmail (``add_labels``/``remove_labels``, never dry-run) and
         ``label_ids``: the Gmail ids already known for those paths in this account."""
         # Read the mirror config first (get_settings takes the lock) so we don't re-enter it below.
-        mirror = self.get_settings().get("gmail_label_mirror") or {}
+        settings = self.get_settings()
+        mirror = settings.get("gmail_label_mirror") or {}
         mirror_enabled = bool(mirror.get("enabled", True))
         mirror_dry_run = bool(mirror.get("dry_run", True))
+        # The Messages mirror's dry_run rides on each messages action so the extension PROBES the control
+        # it would click (reporting its role and allow-listed label match) instead of clicking, until
+        # Prime has checked the diag and turned dry_run off.
+        messages_mirror_dry_run = bool((settings.get("messages_mirror") or {}).get("dry_run", True))
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -385,6 +392,9 @@ class ActionsMixin(_Base):
             if msg_tid is not None:
                 entry["source"] = "messages"
                 entry["messages_thread_id"] = msg_tid
+                # dry_run: the extension finds the control it WOULD click and reports it, without clicking,
+                # until Prime turns dry_run off. A trash is mirrored as an archive (extension side).
+                entry["messages_mirror_dry_run"] = messages_mirror_dry_run
                 if entry["action"] in ("read", "unread"):
                     entry["read"] = entry["action"] == "read"
             # The Gmail ids already known for every label path the action adds or removes.
@@ -668,6 +678,118 @@ class ActionsMixin(_Base):
             }
             for r in rows
         ]
+
+    #: The allow-listed verbs a Messages mirror probe may name -- the only controls the extension may ever
+    #: actuate. A probe whose verb is anything else was REFUSED (an off-allow-list control, never clicked).
+    _MESSAGES_MIRROR_VERBS: tuple[str, ...] = ("archive", "read", "unread")
+
+    def _clean_mirror_probe(self, probe: dict[str, Any]) -> dict[str, Any]:
+        """Keep only the content-free fields of a Messages mirror dry-run probe: the booleans the
+        extension reported, the allow-listed verb its control's label matched (blank for a refused,
+        off-allow-list control), the control's role, and a hash of the aria-label (never the label
+        itself). A conversation name, number or message text is never stored."""
+        verb = str(probe.get("verb") or "")
+        return {
+            "found": bool(probe.get("found")),
+            "allowed": bool(probe.get("allowed")),
+            "verb": verb if verb in self._MESSAGES_MIRROR_VERBS else "",
+            "role": str(probe.get("role") or ""),
+            "label_hash": str(probe.get("label_hash") or ""),
+        }
+
+    def record_messages_mirror_dryrun(self, action_id: int, probe: dict[str, Any]) -> None:
+        """Log what the Messages archive/read mirror WOULD click for ``action_id`` (dry-run), so the
+        Settings UI can show Scott (and Prime) what turning real clicks on would do. Resolves the
+        account/thread from the action row; stores only the content-free probe (see _clean_mirror_probe);
+        keeps the most recent ~40 rows per account. No-op on an unknown id."""
+        clean = self._clean_mirror_probe(probe if isinstance(probe, dict) else {})
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            act = self._conn.execute("SELECT account, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
+            if act is None:
+                return
+            account = str(act["account"])
+            self._conn.execute(
+                "INSERT INTO messages_mirror_log (account, thread_id, probe, at) VALUES (?,?,?,?)",
+                (account, str(act["thread_id"]), json.dumps(clean), now),
+            )
+            self._conn.execute(
+                "DELETE FROM messages_mirror_log WHERE account = ? AND id NOT IN ("
+                " SELECT id FROM messages_mirror_log WHERE account = ? ORDER BY id DESC LIMIT 40)",
+                (account, account),
+            )
+            self._conn.commit()
+
+    def note_messages_mirror_dryrun(self, action_id: int, probe: dict[str, Any]) -> dict[str, Any] | None:
+        """Record a Messages mirror dry-run probe AND keep its action queued, in one step. A dry-run
+        probe is not an outcome: the extension found (or failed to find) the control it would click but
+        did NOT click, so the action neither completes nor rolls back -- it goes back to 'queued' so the
+        proof refreshes each cycle and, once Prime turns dry_run off, the same action is clicked for real.
+        Attempts are NOT bumped, so a later real refusal still has its full retry budget. Returns a small
+        summary, or None for an unknown id."""
+        self.record_messages_mirror_dryrun(action_id, probe)
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            row = self._conn.execute("SELECT action, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                "UPDATE actions SET state = 'queued', retry_after = '', updated_at = ? WHERE id = ?",
+                (now, action_id),
+            )
+            self._conn.commit()
+        return {"id": action_id, "state": "queued", "action": str(row["action"]), "thread_id": str(row["thread_id"])}
+
+    def recent_messages_mirror(self, account: str, limit: int = 8) -> list[dict[str, Any]]:
+        """The most recent Messages mirror dry-run probes for ``account``, newest first, each with the
+        conversation's subject (for a readable "would archive <subject> via a menuitem" line in Settings)
+        and the content-free probe. Local Settings only; the coarse /api/diag proof carries no subject."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT l.thread_id, l.probe, l.at,"
+                " (SELECT subject FROM messages m WHERE m.thread_id = l.thread_id"
+                "  AND m.subject != '' ORDER BY m.received_at DESC LIMIT 1) AS subject"
+                " FROM messages_mirror_log l WHERE l.account = ? ORDER BY l.id DESC LIMIT ?",
+                (account, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "thread_id": str(r["thread_id"]),
+                "probe": json.loads(r["probe"] or "{}"),
+                "at": str(r["at"]),
+                "subject": str(r["subject"] or ""),
+            }
+            for r in rows
+        ]
+
+    def backfill_messages_mirror(self) -> int:
+        """Re-queue the Messages mirror actions that were applied in Bento while the mirror was OFF, so
+        they are mirrored once now that it is on. These sit in state 'local' (Bento applied the archive/
+        trash/read locally but queued nothing). For each local messages action whose verb is mirrorable
+        and whose conversation id is still locatable, flip it to 'queued' and record the Messages
+        conversation id on the row (its gmail_thread_ids was empty). Idempotent: only 'local' rows are
+        touched, so re-enabling never re-queues one already queued, sent or done. Returns how many were
+        re-queued."""
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            # All local messages actions; the mirrorable-verb filter is applied in Python so the SQL
+            # stays a constant string (no dynamic IN list), and the id-locatable check reuses the locator.
+            rows = self._conn.execute(
+                "SELECT id, action, thread_id FROM actions WHERE state = 'local' AND thread_id LIKE 'messages:%'"
+            ).fetchall()
+            requeued = 0
+            for row in rows:
+                if str(row["action"]) not in self._MESSAGES_MIRROR_ACTIONS:
+                    continue  # star/unstar/relabel: not mirrored to Messages
+                if self._messages_thread_id(str(row["thread_id"])) is None:
+                    continue  # not a locatable Messages conversation (a derived id); leave it local
+                self._conn.execute(
+                    "UPDATE actions SET state = 'queued', updated_at = ? WHERE id = ?",
+                    (now, int(row["id"])),
+                )
+                requeued += 1
+            self._conn.commit()
+        return requeued
 
     def complete_action(self, action_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done. Otherwise
