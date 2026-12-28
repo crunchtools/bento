@@ -58,6 +58,19 @@ version-files = ["Containerfile", "src/bento/__init__.py"]
 # No in-repo Semgrep rules: the check exits 2 when .semgrep is absent rather than
 # scanning nothing and calling it a pass. Same as the other fleet python repos.
 skip = ["semgrep"]
+# The web client's JS (web/static/*.js) lives outside the Python stack, so no
+# built-in check runs its tests. Add the node:test suite as a repo check so it
+# gates at push -- and so in CI, which runs push's verdicts. See below.
+checks = ["js-tests"]
+
+# web/static JS unit + integration tests under node:test. Runs in the gate image
+# (it ships node 24), with the repo mounted read-only at /repo and no network.
+# argv is a list, run with no shell: node expands the glob itself (its own glob
+# support, >=21), so tests/js/*.test.js matches every file without a shell. The
+# tests only read, so the read-only mount is enough.
+[tool.sdlc.push.js-tests]
+kind = "command"
+argv = ["node", "--test", "tests/js/*.test.js"]
 
 [tool.sdlc.image]
 # Repo-specific image inputs, moved out of the retired container.yml into config
