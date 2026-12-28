@@ -952,7 +952,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-settings.js"
 pattern = "modelPrice"
 justification = "Formats a model's per-million price for the option label; a named formatter."
 classification = "by_design"

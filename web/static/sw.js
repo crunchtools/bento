@@ -35,6 +35,8 @@ const SHELL_ASSETS = [
   "/static/app-thread.js",
   "/static/app-compose.js",
   "/static/app-picker.js",
+  "/static/app-settings.js",
+  "/static/app-settings-detail.js",
   "/static/app-shell.js",
   "/static/patternfly.min.css",
   "/static/manifest.webmanifest",
