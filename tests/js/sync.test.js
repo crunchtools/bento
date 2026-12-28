@@ -234,6 +234,24 @@ test("syncNow: an empty poll (no upserts/tombstones/details) never reads the lis
   assert.equal((idb._handle._stores().meta.get("sync_cursor")).v, "cur-2");
 });
 
+test("syncNow: a details-only delta updates the detail and still skips the lists store", async () => {
+  const idb = makeFakeIDB();
+  // Seed the cursor, then a delta carrying only details (no upserts, no tombstones).
+  const fetchFn = makeStubFetch([
+    { cursor: "cur-1" },
+    { cursor: "cur-2", details: [{ thread_id: "7", messages: [{ message_id: "m" }] }] },
+  ]);
+  await freshCache(idb, fetchFn);
+  await cache.syncNow(); // seed
+  const before = idb._handle._getAllCounts().lists;
+  await cache.syncNow(); // details-only delta
+  // The detail is upserted into the cache...
+  assert.equal((await cache.getDetail("7")).messages.length, 1);
+  // ...but no tombstone or upsert can move a list, so the lists store is never read.
+  assert.equal(idb._handle._getAllCounts().lists, before);
+  assert.equal((idb._handle._stores().meta.get("sync_cursor")).v, "cur-2");
+});
+
 test("patchThreadList: a non-empty delta that touches no row in this list returns the same array", () => {
   const list = [{ thread_id: "1" }, { thread_id: "2" }];
   const res = cache.patchThreadList(list, { threads: [{ thread_id: "99" }], tombstones: { threads: ["98"] } });
