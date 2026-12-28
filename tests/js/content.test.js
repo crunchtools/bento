@@ -44,3 +44,33 @@ test("whoamiReply: a timed-out or failed probe reports session:false, never thro
   assert.deepEqual(whoamiReply("a@example.com", undefined), { account: "a@example.com", session: false });
   assert.deepEqual(whoamiReply("a@example.com", { session: "yes" }), { account: "a@example.com", session: false });
 });
+
+const { categoryTokenFor } = require("../../extension/chrome/content.js");
+
+test("categoryTokenFor: the current ^smartlabel_* ids map to their category tokens", () => {
+  assert.equal(categoryTokenFor(["^i", "^smartlabel_promo"]), "promotions");
+  assert.equal(categoryTokenFor(["^smartlabel_social"]), "social");
+  assert.equal(categoryTokenFor(["^smartlabel_notification"]), "updates");
+  assert.equal(categoryTokenFor(["^smartlabel_group"]), "forums");
+});
+
+test("categoryTokenFor: the older ^sq_ig_i_* family maps too, so a vocabulary shift is tolerated", () => {
+  assert.equal(categoryTokenFor(["^sq_ig_i_promo"]), "promotions");
+  assert.equal(categoryTokenFor(["^sq_ig_i_social"]), "social");
+  assert.equal(categoryTokenFor(["^sq_ig_i_notification"]), "updates");
+  assert.equal(categoryTokenFor(["^sq_ig_i_group"]), "forums");
+});
+
+test("categoryTokenFor: Primary and plain inbox mail are not a non-primary category", () => {
+  // Primary is the inbox remainder -- the server derives it, so it must NOT be reported here.
+  assert.equal(categoryTokenFor(["^i", "^u", "^smartlabel_personal"]), "");
+  assert.equal(categoryTokenFor(["^i", "^u"]), "");
+  assert.equal(categoryTokenFor(["^x_42"]), "");
+});
+
+test("categoryTokenFor: at most one category, decided by label order; empty/missing is safe", () => {
+  assert.equal(categoryTokenFor(["^smartlabel_social", "^smartlabel_promo"]), "social");
+  assert.equal(categoryTokenFor([]), "");
+  assert.equal(categoryTokenFor(undefined), "");
+  assert.equal(categoryTokenFor("^smartlabel_promo"), "");
+});

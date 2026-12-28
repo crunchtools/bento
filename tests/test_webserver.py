@@ -1193,3 +1193,131 @@ def test_get_and_post_sync_coexist_on_one_path(app: BentoApp) -> None:
     post = app.handle("POST", "/api/sync", None, b"")
     assert post.status == 200
     assert set(json.loads(post.body)) >= {"connected", "synced", "last_sync"}
+
+
+def _post(app: BentoApp, path: str, payload: dict) -> dict:
+    r = app.handle("POST", path, None, json.dumps(payload).encode())
+    assert r.status == 200, (path, r.status, r.body)
+    return json.loads(r.body)
+
+
+def _categories_by_thread(app: BentoApp) -> dict[str, list[str]]:
+    """The inbox list as {thread_id: categories tokens} -- exactly what drives the UI's category tabs."""
+    data = json.loads(app.handle("GET", "/api/threads?folder=inbox", None, b"").body)
+    return {t["thread_id"]: t["categories"] for t in data["threads"]}
+
+
+def test_category_truth_surfaces_tabs_and_follows_moves(app: BentoApp) -> None:
+    # A window must be set, or the truth floors are None and the sweeps no-op (as in production).
+    app._store.update_settings({"sync_window_days": 3650})
+    # A promotional mail and an ordinary (Primary) mail, both freshly ingested into the inbox.
+    _ingest(
+        app,
+        [
+            {
+                "from_address": "shop@store.example",
+                "subject": "50% off",
+                "source_thread_id": "TPROMO",
+                "source_message_id": "mpromo",
+            },
+            {
+                "from_address": "bob@example.com",
+                "subject": "lunch?",
+                "source_thread_id": "TPRIM",
+                "source_message_id": "mprim",
+            },
+        ],
+    )
+    # Inbox membership is owned by the inbox-truth sweep; category-truth only links inbox mail.
+    _post(app, "/api/inbox-truth", {"account": "you@example.com", "ids": ["mpromo", "mprim"], "complete": True})
+
+    # Before any category truth, neither thread carries a category: everything is Primary, no tabs.
+    assert _categories_by_thread(app) == {"gmail:TPROMO": [], "gmail:TPRIM": []}
+
+    # The full inbox read's Promotions membership: the promo mail is in Promotions, nothing else is.
+    _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "promotions", "ids": ["mpromo"], "complete": True},
+    )
+    cats = _categories_by_thread(app)
+    # The promo thread now surfaces under the Promotions tab; the Primary thread does not.
+    assert cats["gmail:TPROMO"] == ["promotions"]
+    assert cats["gmail:TPRIM"] == []
+
+    # Gmail moves the mail from Promotions to Social: the next complete read reports it under Social
+    # and absent from Promotions. Each category's truth is authoritative, so the move follows.
+    _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "promotions", "ids": [], "complete": True},
+    )
+    _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "social", "ids": ["mpromo"], "complete": True},
+    )
+    cats = _categories_by_thread(app)
+    assert cats["gmail:TPROMO"] == ["social"]
+    assert cats["gmail:TPRIM"] == []
+
+
+def test_category_truth_empty_complete_clears_a_category(app: BentoApp) -> None:
+    app._store.update_settings({"sync_window_days": 3650})
+    _ingest(
+        app,
+        [
+            {
+                "from_address": "shop@store.example",
+                "subject": "deal",
+                "source_thread_id": "TP",
+                "source_message_id": "mp",
+            }
+        ],
+    )
+    _post(app, "/api/inbox-truth", {"account": "you@example.com", "ids": ["mp"], "complete": True})
+    _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "promotions", "ids": ["mp"], "complete": True},
+    )
+    assert _categories_by_thread(app)["gmail:TP"] == ["promotions"]
+    # A complete read that saw no promotional mail clears the tab (empty-but-complete is legitimate).
+    out = _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "promotions", "ids": [], "complete": True},
+    )
+    assert out["applied"] is True
+    assert _categories_by_thread(app)["gmail:TP"] == []
+
+
+def test_category_truth_rejects_incomplete_and_primary(app: BentoApp) -> None:
+    app._store.update_settings({"sync_window_days": 3650})
+    _ingest(
+        app,
+        [
+            {
+                "from_address": "shop@store.example",
+                "subject": "deal",
+                "source_thread_id": "TP",
+                "source_message_id": "mp",
+            }
+        ],
+    )
+    _post(app, "/api/inbox-truth", {"account": "you@example.com", "ids": ["mp"], "complete": True})
+    # An incomplete sweep is never half-applied -- it could wrongly strip the tab.
+    out = _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "promotions", "ids": ["mp"], "complete": False},
+    )
+    assert out["applied"] is False
+    assert _categories_by_thread(app)["gmail:TP"] == []
+    # Primary is derived (the inbox remainder), never stored.
+    out = _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "primary", "ids": ["mp"], "complete": True},
+    )
+    assert out["applied"] is False
