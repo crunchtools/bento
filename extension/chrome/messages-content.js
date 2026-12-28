@@ -137,7 +137,7 @@ function bentoMsgRow(f, nowDate) {
     source_thread_id: cid,
     from_name: f.from_name,
     from_address: f.from_address,
-    to: "",
+    to: f.to || "",
     subject: f.subject,
     chip: f.group ? "Group DM" : "DM",
     date: f.whenText || "",
@@ -173,6 +173,11 @@ function bentoMsgListRow(f, nowDate) {
     idSeed: idSeed,
     from_name: own ? "me" : name,
     from_address: own ? "self" : "", // an incoming preview has no reliable sender; the open scrape marks self
+    // Always record who the conversation is with so the list and header can name the contact, never a
+    // bare "me" (a2782). A self ("You:") preview is from "me", so the OTHER party -- the conversation
+    // name -- is the recipient; an incoming preview is from the contact (from_name above), so it was
+    // sent TO "me". The web list derives the contact from either the sender or this to_line.
+    to: own ? name : "me",
     subject: bentoMsgFirstLineOf(shown) || name,
     group: f.group,
     whenText: f.whenText,
@@ -193,6 +198,10 @@ function bentoMsgMessageRow(f, nowDate) {
     idSeed: f.rawId ? f.rawId : (String(f.index || 0) + "\x1f" + body),
     from_name: f.outgoing ? "me" : (f.convName || ""),
     from_address: f.outgoing ? "self" : "",
+    // An outgoing bubble is from "me", so the conversation name is the recipient; an incoming bubble is
+    // from the contact (from_name above) and needs no to-line. Keeps the header naming the contact even
+    // on a thread whose only stored rows are Scott's own sends (a2782).
+    to: f.outgoing ? (f.convName || "") : "",
     subject: bentoMsgFirstLineOf(body) || f.convName || bentoMsgToSnippet(body),
     group: f.group,
     whenText: f.whenText,
