@@ -1254,7 +1254,11 @@
       actionDiag({ step: "batch", count: actions.length });
       gm("ready").then(function (state) {
         if (!state.ready) {
-          return actions.map(function (a) { return { id: a.id, ok: false, error: "Gmail session not ready" }; });
+          // Transient: the tab is still loading or signed out, so NOTHING in the batch was tried.
+          // retry:true tells the server to hold these pending (with a backoff) instead of failing
+          // them, so they apply once the tab is ready rather than bouncing back into the inbox.
+          actionDiag({ step: "not-ready", count: actions.length });
+          return actions.map(function (a) { return { id: a.id, ok: false, retry: true, error: "Gmail session not ready" }; });
         }
         var chain = Promise.resolve();
         actions.forEach(function (a) {

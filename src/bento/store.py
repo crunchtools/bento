@@ -266,8 +266,10 @@ CREATE TABLE IF NOT EXISTS actions (
     gmail_thread_ids TEXT NOT NULL DEFAULT '[]',   -- JSON: Gmail thread ids to action
     undo          TEXT NOT NULL DEFAULT '{}',      -- JSON snapshot for rollback
     state         TEXT NOT NULL DEFAULT 'queued',  -- queued|sent|done|failed|local
-    attempts      INTEGER NOT NULL DEFAULT 0,      -- reports that came back; failed at ACTION_MAX_ATTEMPTS
-    result        TEXT NOT NULL DEFAULT '',        -- error detail when failed
+    attempts      INTEGER NOT NULL DEFAULT 0,      -- Gmail REFUSALS that came back; failed at ACTION_MAX_ATTEMPTS
+    retries       INTEGER NOT NULL DEFAULT 0,      -- transient holds (tab not ready); failed at ACTION_MAX_RETRIES
+    retry_after   TEXT NOT NULL DEFAULT '',        -- a transient hold is not handed out again before this (backoff)
+    result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -946,8 +948,28 @@ _BODY_COLLISION_LIMIT = 3
 # parse -- otherwise returns empty every cycle and is re-requested forever (the empty-body retry loop);
 # this caps it the same way _BODY_COLLISION_LIMIT caps a true duplicate.
 _BODY_MISS_LIMIT = 3
-# Tries a Gmail write gets before Bento gives up, rolls its own change back and lets Gmail win.
+# Times a REFUSED Gmail write (the tab tried and Gmail said no) is sent again before Bento gives
+# up, rolls its own change back and lets Gmail win.
 ACTION_MAX_ATTEMPTS = 3
+# A "Gmail tab not ready" result is transient, not a refusal: the whole batch could not even be
+# attempted (the account's tab is still loading or signed out). Such a result holds the action
+# pending on its OWN budget -- separate from the refusal attempts above -- and backs off, so a tab
+# that stays not-ready for a minute does not burn the three refusal tries in seconds and bounce the
+# mail back into the inbox. It is only failed after this many holds or once it has waited this long.
+ACTION_MAX_RETRIES = 20
+ACTION_RETRY_WINDOW = timedelta(hours=1)
+# Each successive transient hold waits twice as long as the last (2s, 4s, 8s, ...), capped here, so
+# the drain does not re-offer the action into the same not-ready tab on every cycle.
+ACTION_RETRY_BACKOFF_CAP = timedelta(minutes=5)
+
+
+def _action_retry_backoff(retries: int) -> timedelta:
+    """How long a transient hold waits before the action is handed out again: exponential in the
+    number of holds so far, capped at ACTION_RETRY_BACKOFF_CAP."""
+    seconds = min(2**retries, int(ACTION_RETRY_BACKOFF_CAP.total_seconds()))
+    return timedelta(seconds=seconds)
+
+
 #: A Gmail user label's internal id as the web client names it ('^x_N'; the API calls it 'Label_N').
 _GMAIL_USER_LABEL_ID = re.compile(r"^\^x_[0-9A-Za-z_]+$")
 # An action handed to the extension with no report after this long counts as a failed try: the
@@ -1266,6 +1288,10 @@ class Store:
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if "retries" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
+        if "retry_after" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN retry_after TEXT NOT NULL DEFAULT ''")
         account_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
         if "lookback_days" not in account_cols:
             # Nullable: NULL inherits the global sync_window_days (see the accounts schema note).
@@ -4425,8 +4451,9 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, action, thread_id, gmail_thread_ids, undo FROM actions"
-                " WHERE state = 'queued' AND account = ? ORDER BY id ASC",
-                (account,),
+                " WHERE state = 'queued' AND account = ? AND (retry_after = '' OR retry_after <= ?)"
+                " ORDER BY id ASC",
+                (account, now),
             ).fetchall()
             ids = [int(r["id"]) for r in rows]
             self._conn.executemany(
@@ -4680,9 +4707,11 @@ class Store:
         ]
 
     def complete_action(self, action_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
-        """Mark a queued action done. When it did not reach Gmail, put it back in the queue, up to
-        ACTION_MAX_ATTEMPTS tries; after the last one roll Bento back from its undo snapshot and
-        mark it failed, so Gmail's state wins. Returns a small summary, or None for an unknown id."""
+        """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done. Otherwise
+        Gmail refused: put it back in the queue up to ACTION_MAX_ATTEMPTS tries, then roll Bento back
+        from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
+        ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
+        Returns a small summary, or None for an unknown id."""
         now = datetime.now(UTC).isoformat()
         with self._lock:
             row = self._conn.execute(
@@ -4692,15 +4721,53 @@ class Store:
                 return None
             attempts = int(row["attempts"]) + 1
             if ok:
-                state = "done"
+                state, result = "done", ""
             elif attempts < ACTION_MAX_ATTEMPTS:
-                state = "queued"
+                state, result = "queued", error[:500]
             else:
-                state = "failed"
+                state, result = "failed", error[:500]
                 self._rollback_locked(json.loads(row["undo"] or "{}"))
+            # A refusal (or success) clears any transient backoff: the action is acted on now.
             self._conn.execute(
-                "UPDATE actions SET state = ?, result = ?, attempts = ?, updated_at = ? WHERE id = ?",
-                (state, "" if ok else error[:500], attempts, now, action_id),
+                "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ? WHERE id = ?",
+                (state, result, attempts, now, action_id),
+            )
+            self._conn.commit()
+        return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
+
+    def hold_action_not_ready(self, action_id: int) -> dict[str, Any] | None:
+        """Record that the account's Gmail tab was not ready, so the action's batch was never even
+        attempted. Hold it pending with a backoff that grows each time, instead of spending one of
+        its (terminal) refusal tries -- so a tab that is briefly not ready never bounces the mail
+        back into the inbox. Give up only after ACTION_MAX_RETRIES holds, or once it has waited
+        ACTION_RETRY_WINDOW: then roll Bento back and fail it with a reason the UI can show. Returns
+        a small summary, or None for an unknown id."""
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT action, thread_id, undo, retries, created_at FROM actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            retries = int(row["retries"]) + 1
+            try:
+                aged_out = (now_dt - datetime.fromisoformat(str(row["created_at"]))) > ACTION_RETRY_WINDOW
+            except ValueError:
+                aged_out = False
+            if retries >= ACTION_MAX_RETRIES or aged_out:
+                state = "failed"
+                result = f"Gmail tab wasn't ready after {retries} tries"
+                retry_after = ""
+                self._rollback_locked(json.loads(row["undo"] or "{}"))
+            else:
+                state = "queued"
+                result = "waiting for the Gmail tab to be ready"
+                retry_after = (now_dt + _action_retry_backoff(retries)).isoformat()
+            self._conn.execute(
+                "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?, updated_at = ? WHERE id = ?",
+                (state, result, retries, retry_after, now, action_id),
             )
             self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
@@ -5097,9 +5164,12 @@ class Store:
             ).fetchall()
         for row in unreported:
             self.complete_action(int(row["id"]), ok=False, error="no report from the extension")
+        now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT DISTINCT account FROM actions WHERE state = 'queued' AND account != ''"
+                " AND (retry_after = '' OR retry_after <= ?)",
+                (now,),
             ).fetchall()
         return [str(r["account"]) for r in rows]
 

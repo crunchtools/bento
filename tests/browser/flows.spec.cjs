@@ -194,3 +194,24 @@ test("flow 7: the detail view opens at phone width", async ({ page }) => {
   await page.locator("li.bento-thread").first().click();
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
 });
+
+// Move-to is a composite: it labels the thread AND archives it. The label commits at once, but the
+// archive rides the undo window, so a dropped archive leaves the thread labelled-but-still-in-inbox
+// (the mail bounces back). Guard that the archive is actually POSTed, not just removed from the view.
+test("flow 8: Move-to POSTs an archive action, not just a label", async ({ page }) => {
+  const actionPosts = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && new URL(req.url()).pathname === "/api/actions") {
+      try { actionPosts.push(JSON.parse(req.postData() || "{}")); } catch (e) { /* ignore */ }
+    }
+  });
+  await openList(page);
+  await page.locator("li.bento-thread").first().click();
+  await page.locator('button[aria-label="Move to"]').click();
+  await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+  await page.locator(".bento-picker__row--move").first().click();
+  // Wait past the undo window so the held archive commits.
+  await expect
+    .poll(() => actionPosts.filter((b) => b.action === "archive").length, { timeout: 15_000 })
+    .toBeGreaterThan(0);
+});

@@ -779,6 +779,26 @@ def test_actions_report_stores_relabel_label_ids(app: BentoApp) -> None:
     assert cached.fetchone()["gmail_label_id"] == "^x_7"
 
 
+def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
+    # The extension reports retry=true when the account's Gmail tab is not ready: the batch was never
+    # attempted, so the action is held pending (not failed/rolled back) and applies once the tab is up.
+    store = app._store
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="x", source_message_id="m1", source_thread_id="t1")],
+    )
+    [thread_id] = [r["thread_id"] for r in store._conn.execute("SELECT thread_id FROM messages")]
+    assert store.perform_action("archive", thread_id) is not None
+    [handed] = store.pending_actions("you@example.com")
+    body = json.dumps(
+        {"results": [{"id": handed["id"], "ok": False, "retry": True, "error": "Gmail session not ready"}]}
+    )
+    assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
+    [(state,)] = store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
+    assert state == "queued"
+    assert store.failed_actions_since(0) == []
+
+
 def test_snooze_endpoint_queues_gmail_snooze(app: BentoApp) -> None:
     store = app._store
     store.upsert_messages(
