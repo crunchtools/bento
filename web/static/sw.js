@@ -26,6 +26,8 @@ const SHELL_ASSETS = [
   "/static/idb.js",
   "/static/cache.js",
   "/static/app.js",
+  "/static/app-state.js",
+  "/static/app-shell.js",
   "/static/patternfly.min.css",
   "/static/manifest.webmanifest",
   // Vendored fonts referenced by patternfly.min.css.

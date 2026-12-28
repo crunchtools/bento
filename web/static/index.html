@@ -304,6 +304,10 @@
   <script src="/static/keymap.js" defer></script>
   <script src="/static/idb.js" defer></script>
   <script src="/static/cache.js" defer></script>
+  <!-- The web app, split by area (a2773). Classic scripts sharing one global scope; order matters:
+       app.js (pure exported helpers) and app-state.js (shared state) come first, app-shell.js last. -->
   <script src="/static/app.js" defer></script>
+  <script src="/static/app-state.js" defer></script>
+  <script src="/static/app-shell.js" defer></script>
 </body>
 </html>
