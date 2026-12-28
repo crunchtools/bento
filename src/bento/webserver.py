@@ -239,6 +239,39 @@ def _json(status: int, payload: object, origin: str | None = None) -> Response:
     return Response(status, json.dumps(payload).encode("utf-8"), "application/json", _cors_headers(origin))
 
 
+def _messages_removal_floor(raw: object) -> str | None:
+    """The Messages inbox-truth removal floor as a UTC ISO-8601 string, from the epoch-seconds value the
+    extension sends (the oldest drawn conversation's time, already rounded up). None for anything missing
+    or unusable, so the caller degrades to an add-only pass rather than sweep a list it cannot trust.
+    Matches the `datetime.fromtimestamp(ts, UTC).isoformat()` shape store.py stamps into ts_utc, so the
+    string compares correctly against it."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if raw <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(float(raw), UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _resolve_messages_floor(
+    parsed: dict[str, object], source: str, removals: bool, window_floor: str | None
+) -> tuple[bool, str | None]:
+    """Resolve (removals, floor) for an inbox-truth sweep. For the Messages source a removal pass must
+    sweep only NEWER than the extension's drawn-list floor (the oldest drawn conversation, rounded up),
+    so use the newer of that and the account's window floor; when no usable floor was sent, degrade to an
+    add-only pass rather than risk emptying a virtualised list. A no-op for every other source."""
+    if not (removals and source == "messages"):
+        return removals, window_floor
+    messages_floor = _messages_removal_floor(parsed.get("floor"))
+    if messages_floor is None:
+        return False, window_floor
+    if window_floor is None or messages_floor > window_floor:
+        return True, messages_floor
+    return True, window_floor
+
+
 def _avatar_fresh(fetched_at: str) -> bool:
     """Whether a cached avatar's timestamp is within the TTL. A bad/absent timestamp is stale."""
     try:
@@ -1925,7 +1958,10 @@ class BentoApp:
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}
-        floor = self._window_since_for(account)
+        # Messages has no server-side in:inbox search: the extension proves membership only for the
+        # recency-ordered, fully-drawn TOP of the conversation list and sends a removal floor, so only
+        # conversations newer than it are swept and older, possibly virtualised ones are left alone.
+        removals, floor = _resolve_messages_floor(parsed, source, removals, self._window_since_for(account))
         added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
         if removals and source == "gmail" and floor:
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.

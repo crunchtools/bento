@@ -11,6 +11,7 @@ const {
   hash,
   convIdFromHref,
   parseWhen,
+  removalFloor,
   listRow,
   messageRow,
   collect,
@@ -280,4 +281,65 @@ test("actionKind: archive drives archive, read/unread drive read, nothing else",
   assert.equal(actionKind("trash"), ""); // never mirrored to Messages
   assert.equal(actionKind("star"), "");
   assert.equal(actionKind(""), "");
+});
+
+// ---- the inbox-truth removal floor (deleted conversations drop out; virtualised ones never do) ----
+
+test("removalFloor: the DELETED case -- a drawn, unpinned list floors at the OLDEST row rounded up", () => {
+  // Newest-first, as the web list is. The floor is the oldest drawn row ("2:14 PM") rounded UP to the
+  // next minute (clock labels are minute-coarse), so a conversation deleted from ABOVE it (newer, now
+  // absent) is swept while nothing at or below the oldest label is touched.
+  const rows = [{ whenText: "2:50 PM" }, { whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  assert.equal(removalFloor(rows, NOW), parseWhen("2:14 PM", NOW) + 60);
+});
+
+// The next local midnight after an epoch-seconds instant -- the floor a day-coarse label must round to.
+function nextLocalMidnight(epochSec) {
+  const d = new Date(epochSec * 1000);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + 1);
+  return Math.floor(d.getTime() / 1000);
+}
+
+test("removalFloor: a day-coarse oldest row rounds UP to the next local midnight", () => {
+  // A weekday/month-day/numeric-date label names a whole day, so its floor is the next midnight -- the
+  // whole day (and any off-screen row sharing it) sits below the floor and is never swept.
+  assert.equal(removalFloor([{ whenText: "1:00 PM" }, { whenText: "Dec 3" }], NOW), nextLocalMidnight(parseWhen("Dec 3", NOW)));
+  assert.equal(removalFloor([{ whenText: "Mon" }], NOW), nextLocalMidnight(parseWhen("Mon", NOW)));
+});
+
+test("removalFloor: a day-coarse floor clears a 25-hour autumn DST day (no fixed +86400)", () => {
+  // Nov 1 2026 is the US fall-back day: clocks go back, so the local day is 25 hours long. A flat +86400
+  // would land an hour BEFORE the next midnight, inside Nov 1, and could leave a later same-day row above
+  // the floor. The floor must be the next local midnight (Nov 2 00:00), a full 25 hours on.
+  const prevTz = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const now = new Date(2026, 10, 2, 12, 0); // Nov 2 2026, noon
+    const base = parseWhen("Nov 1", now);
+    const floor = removalFloor([{ whenText: "Nov 1" }], now);
+    assert.equal(floor - base, 90000); // 25 hours, not 24
+    assert.equal(floor, Math.floor(new Date(2026, 10, 2, 0, 0).getTime() / 1000)); // exactly next local midnight
+  } finally {
+    process.env.TZ = prevTz;
+  }
+});
+
+test("removalFloor: a relative top row contributes no floor; the oldest absolute row still sets it", () => {
+  // "2 min"/"now" at the very top (newest) parse to null and are skipped; the floor comes from the
+  // oldest parseable row. The removal pass still proceeds, floored below those fresh top rows.
+  const rows = [{ whenText: "now" }, { whenText: "2 min" }, { whenText: "1:00 PM" }];
+  assert.equal(removalFloor(rows, NOW), parseWhen("1:00 PM", NOW) + 60);
+});
+
+test("removalFloor: a PINNED conversation means NO removal pass (pins sit out of recency order)", () => {
+  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:14 PM" }];
+  assert.equal(removalFloor(rows, NOW), null);
+});
+
+test("removalFloor: the VIRTUALISED/PARTIAL cases return null -- never empty a list you can't trust", () => {
+  assert.equal(removalFloor([], NOW), null); // an empty (not-yet-loaded) list
+  assert.equal(removalFloor(undefined, NOW), null); // defensive on a non-array
+  // Every drawn row is a relative/unparseable time: there is no floor, so no removal.
+  assert.equal(removalFloor([{ whenText: "2 min" }, { whenText: "now" }], NOW), null);
 });

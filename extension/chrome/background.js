@@ -145,7 +145,11 @@ chrome.runtime.onMessage.addListener(function (message) {
       source: message.source || "gmail",
       ids: ids,
       complete: message.complete === true,
-      removals: message.removals !== false
+      removals: message.removals !== false,
+      // The Messages removal pass carries the oldest drawn conversation's time (epoch seconds) as the
+      // floor below which rows may be virtualised off-screen and must not be swept. Forwarded as-is;
+      // the server reads it only for the messages source and ignores it otherwise.
+      floor: typeof message.floor === "number" ? message.floor : null
     })
   }).catch(function (err) {
     console.warn("Bento: inbox-truth relay failed", err);

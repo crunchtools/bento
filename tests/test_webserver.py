@@ -1438,3 +1438,85 @@ def test_category_truth_rejects_incomplete_and_primary(app: BentoApp) -> None:
         {"account": "you@example.com", "category": "primary", "ids": ["mp"], "complete": True},
     )
     assert out["applied"] is False
+
+
+# ---- Messages inbox-truth: a deleted conversation drops out, a virtualised one never does ----------
+
+
+def _ingest_message(app: BentoApp, source_message_id: str, ts: int) -> None:
+    body = json.dumps(
+        {
+            "account": "messages",
+            "source": "messages",
+            "messages": [
+                {
+                    "source_message_id": source_message_id,
+                    "source_thread_id": f"c_{source_message_id}",
+                    "subject": "hi",
+                    "ts": ts,
+                }
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+
+def _messages_in_inbox(app: BentoApp) -> dict[str, int]:
+    rows = app._store._conn.execute(
+        "SELECT message_id, in_inbox FROM messages WHERE account = 'messages' AND source = 'messages'"
+    )
+    return {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
+
+
+def test_messages_inbox_truth_floor_removes_the_deleted_but_spares_the_virtualised(app: BentoApp) -> None:
+    _approve_account(app, "messages", "messages")
+    app._store.update_settings({"sync_window_days": 0})  # no account window -> the floor is the drawn-list floor alone
+    # Three conversations, oldest to newest: an old one scrolled off the drawn list, one still on screen,
+    # and one Scott will delete in Messages. ts are seconds-since-epoch, as the extension sends.
+    _ingest_message(app, "mold", 1_000_000_000)
+    _ingest_message(app, "mnew", 2_000_000_000)
+    _ingest_message(app, "mdel", 2_100_000_000)
+    # Seed all three into the inbox (ingest never sets membership; a prior add-only pass would have).
+    app._store.set_inbox_truth("messages", "messages", {"mold", "mnew", "mdel"}, floor=_FLOOR, remove=False)
+    assert _messages_in_inbox(app) == {"messages:mold": 1, "messages:mnew": 1, "messages:mdel": 1}
+
+    # Next scrape AFTER Scott deletes "mdel" in Messages: the drawn top shows only "mnew" (mold is
+    # virtualised off-screen, mdel is gone). The floor sits above mold and below mnew/mdel.
+    out = _post(
+        app,
+        "/api/inbox-truth",
+        {
+            "account": "messages",
+            "source": "messages",
+            "ids": ["mnew"],
+            "complete": True,
+            "removals": True,
+            "floor": 1_500_000_000,
+        },
+    )
+    assert out["applied"] is True
+    inbox = _messages_in_inbox(app)
+    assert inbox["messages:mdel"] == 0  # deleted in Messages, newer than the floor, absent -> swept out
+    assert inbox["messages:mnew"] == 1  # still on the drawn list -> kept
+    assert inbox["messages:mold"] == 1  # below the floor -> virtualised, never touched
+
+
+def test_messages_inbox_truth_without_a_floor_degrades_to_add_only(app: BentoApp) -> None:
+    # A removal pass that carries no usable floor (the list could not be trusted: pinned, scrolled, or no
+    # parseable time) must NOT remove anything -- it falls back to an add-only pass, never emptying the
+    # inbox off a list Bento cannot read top-down.
+    _approve_account(app, "messages", "messages")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_message(app, "mkeep", 2_000_000_000)
+    _ingest_message(app, "mgone", 2_100_000_000)
+    app._store.set_inbox_truth("messages", "messages", {"mkeep", "mgone"}, floor=_FLOOR, remove=False)
+
+    out = _post(
+        app,
+        "/api/inbox-truth",
+        {"account": "messages", "source": "messages", "ids": ["mkeep"], "complete": True, "removals": True},
+    )
+    assert out["applied"] is True
+    inbox = _messages_in_inbox(app)
+    assert inbox["messages:mgone"] == 1  # no floor -> add-only -> nothing is swept out
+    assert inbox["messages:mkeep"] == 1
