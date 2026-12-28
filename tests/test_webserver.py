@@ -113,6 +113,41 @@ def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
     assert detail["messages"][0]["timestamp"] == "2023-11-14T22:13:20+00:00"
 
 
+def test_messages_photo_ingests_renders_a_url_and_serves_the_bytes(app: BentoApp) -> None:
+    # A 1x1 PNG, base64 -- the bytes a content script captures from a rendered Messages image.
+    png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    _approve_account(app, "messages", "messages")
+    app._store.update_settings({"sync_window_days": 0})
+    body = json.dumps(
+        {
+            "account": "messages",
+            "source": "messages",
+            "messages": [
+                {
+                    "source_message_id": "p1",
+                    "subject": "beach",
+                    "source_thread_id": "cidphoto",
+                    "ts": 1_700_000_000,
+                    "photos": [{"id": "pic1", "mime": "image/png", "data": png_b64}],
+                }
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+    detail = json.loads(app.handle("GET", "/api/threads/messages:cidphoto", None, b"").body)
+    photos = detail["messages"][0]["photos"]
+    assert photos == [{"id": "pic1", "mime": "image/png", "url": "/api/media?id=pic1"}]
+
+    # The url serves the stored bytes as an image, from Bento's own store (never an origin).
+    served = app.handle("GET", "/api/media?id=pic1", None, b"")
+    assert served.status == 200
+    assert served.content_type == "image/png"
+    assert served.body.startswith(b"\x89PNG")
+    # An unknown id is a 404 (the reader simply shows nothing).
+    assert app.handle("GET", "/api/media?id=nope", None, b"").status == 404
+
+
 def test_diag_logs_and_returns_ok(app: BentoApp, caplog: pytest.LogCaptureFixture) -> None:
     report = {
         "type": "scrape",

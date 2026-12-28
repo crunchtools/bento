@@ -29,6 +29,10 @@ def store() -> Store:
     s.close()
 
 
+# A 1x1 PNG, base64 -- the bytes a content script would capture from a rendered image.
+_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+
 def _text(
     source_message_id: str,
     *,
@@ -39,6 +43,7 @@ def _text(
     chip: str = "DM",
     ts: float = _PAST_TS,
     unread: bool = False,
+    photos: tuple[dict[str, str], ...] = (),
 ) -> IngestMessage:
     """One Google Messages text, as the collector saw it."""
     return IngestMessage(
@@ -51,6 +56,7 @@ def _text(
         chip=chip,
         ts=ts,
         unread=unread,
+        photos=photos,
     )
 
 
@@ -215,3 +221,140 @@ def test_archived_text_with_no_machine_ts_is_not_resurrected_by_a_re_scrape(stor
     added, _ = store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {"m1"}, floor=_FLOOR, remove=False)
     assert added == 0
     assert _in_inbox_thread_ids(store) == set()
+
+
+# ---- Step 3, T8: Bento-local archive/read; no mirror unless the flag is on -------------------
+
+
+def test_read_mark_applies_locally_and_stays_local_by_default(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("u1", subject="ping", unread=True)])
+    rows = {r.thread_id: r for r in store.list_threads(source="messages")}
+    assert rows[f"messages:{_CID}"].unread is True
+    # Read-mark the conversation: Bento flips it read at once, and (mirror off) the action is 'local'.
+    summary = store.perform_action("read", f"messages:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "local"  # nothing queued for the extension by default
+    rows = {r.thread_id: r for r in store.list_threads(source="messages")}
+    assert rows[f"messages:{_CID}"].unread is False
+    # With the mirror OFF, the Messages account has no queued actions to drain.
+    assert "messages" not in store.accounts_with_pending_actions()
+
+
+def test_archive_is_local_by_default_not_queued(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
+    summary = store.perform_action("archive", f"messages:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "local"
+    assert "messages" not in store.accounts_with_pending_actions()
+
+
+# ---- Step 3, T10: archive/read mirror back, behind the capability flag -----------------------
+
+
+def _enable_mirror(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": True}})
+
+
+def test_archive_queues_for_the_extension_when_the_mirror_is_on(store: Store) -> None:
+    _enable_mirror(store)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
+    summary = store.perform_action("archive", f"messages:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"  # now handed to the extension to mirror
+    assert "messages" in store.accounts_with_pending_actions()
+    pending = store.pending_actions("messages")
+    assert len(pending) == 1
+    entry = pending[0]
+    assert entry["action"] == "archive"
+    assert entry["source"] == "messages"
+    assert entry["messages_thread_id"] == _CID  # the conversation id, no "messages:" prefix
+    # Archive carries no Gmail payload -- it is not a Gmail action.
+    assert entry["gmail_thread_ids"] == []
+
+
+def test_read_and_unread_mirror_carry_the_target_state(store: Store) -> None:
+    _enable_mirror(store)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey", unread=True)])
+    assert store.perform_action("read", f"messages:{_CID}") is not None
+    pending = store.pending_actions("messages")
+    assert len(pending) == 1
+    assert pending[0]["action"] == "read"
+    assert pending[0]["read"] is True
+    assert pending[0]["messages_thread_id"] == _CID
+
+
+def test_trash_is_never_mirrored_back_to_messages(store: Store) -> None:
+    # A text is dropped from Bento's inbox but NEVER deleted from Messages, flag on or off.
+    _enable_mirror(store)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
+    summary = store.perform_action("trash", f"messages:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "local"
+    assert "messages" not in store.accounts_with_pending_actions()
+
+
+# ---- Step 3, T9: photos stored, served, preserved ------------------------------------------
+
+
+def test_photo_is_stored_and_shown_on_the_message(store: Store) -> None:
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text("m1", subject="beach", photos=({"id": "pic1", "mime": "image/png", "data": _PNG_B64},))],
+    )
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    photos = detail.messages[0].photos
+    assert photos == ({"id": "pic1", "mime": "image/png"},)  # a ref, not the bytes
+    # The bytes round-trip through the media store (what /api/media serves).
+    served = store.get_media("pic1")
+    assert served is not None
+    data, mime = served
+    assert mime == "image/png"
+    assert data.startswith(b"\x89PNG")
+
+
+def test_photo_refs_are_preserved_when_a_later_scrape_carries_none(store: Store) -> None:
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text("m1", subject="beach", photos=({"id": "pic1", "mime": "image/png", "data": _PNG_B64},))],
+    )
+    # A thinner re-scrape (e.g. the list row, or the capture failed) carries no photos: keep the refs.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="beach")])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert detail.messages[0].photos == ({"id": "pic1", "mime": "image/png"},)
+
+
+def test_svg_photo_is_rejected_so_it_cannot_become_stored_xss(store: Store) -> None:
+    # image/svg+xml can carry active script; the media endpoint serves same-origin, so an accepted SVG
+    # would be stored XSS. Only passive raster formats are allowed, at ingest and in put_media.
+    svg = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4="  # "<svg xmlns=...>"
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text("m1", subject="nope", photos=({"id": "evil", "mime": "image/svg+xml", "data": svg},))],
+    )
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert detail.messages[0].photos == ()
+    assert store.get_media("evil") is None
+    assert store.put_media("evil2", "image/svg+xml", b"<svg/>") is False  # the direct path refuses it too
+
+
+def test_a_non_image_or_oversize_photo_is_dropped(store: Store) -> None:
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text(
+                "m1",
+                subject="nope",
+                photos=(
+                    {"id": "bad", "mime": "application/pdf", "data": _PNG_B64},  # not an image
+                    {"id": "colon:id", "mime": "image/png", "data": _PNG_B64},  # id has a colon
+                ),
+            )
+        ],
+    )
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert detail.messages[0].photos == ()  # both dropped; row carries no refs
+    assert store.get_media("bad") is None

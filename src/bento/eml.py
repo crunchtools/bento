@@ -31,6 +31,11 @@ log = logging.getLogger("bento.eml")
 KNOWN_SOURCES = ("gmail", "slack", "messages")
 DEFAULT_SOURCE = "gmail"
 
+#: The only image MIME types Bento accepts and serves for message photos. Passive raster formats only:
+#: SVG (image/svg+xml) can carry active script and would be stored same-origin XSS when the media
+#: endpoint serves it, so it is deliberately excluded here, at ingest and at serve.
+SAFE_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
 
 @dataclass(frozen=True)
 class IngestMessage:
@@ -82,6 +87,12 @@ class IngestMessage:
     #: the scraper alongside the display name. Bento caches and serves the bytes; '' falls back to a
     #: coloured initial. Gmail rows carry this only via a users.lookupByEmail match.
     avatar_url: str = ""
+    #: Photos/media the collector read from the rendered conversation (Messages step 3). Each is
+    #: ``{"id": <stable, colon-free media id>, "mime": "image/...", "data": <base64 bytes>}`` -- the
+    #: bytes the page already decrypted and drew, captured in the content script so the UI never hits
+    #: an origin and no credential is used. ``store`` writes the bytes to the media table and keeps
+    #: ``{id, mime}`` refs on the row; ``data`` is NEVER logged. ``()`` when none.
+    photos: tuple[dict[str, str], ...] = ()
 
     @classmethod
     def from_json(cls, raw: object, default_source: str = DEFAULT_SOURCE) -> IngestMessage:
@@ -140,11 +151,36 @@ class IngestMessage:
             chip=text("chip"),
             permalink=text("permalink"),
             avatar_url=text("avatar_url"),
+            photos=_photos_from_json(raw.get("photos")),
         )
 
     def display_body(self) -> str:
         """The best plain-text body for display: the text body, else the snippet."""
         return self.body_text.strip() or self.snippet.strip()
+
+
+def _photos_from_json(value: object) -> tuple[dict[str, str], ...]:
+    """The ingest batch's ``photos`` field (a list of ``{id, mime, data(base64)}`` for rendered
+    images) coerced to a clean tuple. Drops any entry without a colon-free id, an ``image/*`` mime, or
+    data -- never trusting the shape and never raising. The bytes are not decoded here (``store``
+    validates and writes them); nothing in this list is ever logged."""
+    if not isinstance(value, list):
+        return ()
+    out: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get("id")
+        mime = item.get("mime")
+        b64 = item.get("data")
+        if not (isinstance(mid, str) and mid and ":" not in mid):
+            continue
+        if not (isinstance(mime, str) and mime in SAFE_IMAGE_MIME_TYPES):
+            continue
+        if not (isinstance(b64, str) and b64):
+            continue
+        out.append({"id": mid, "mime": mime, "data": b64})
+    return tuple(out)
 
 
 def _parse_date(raw: str) -> datetime:

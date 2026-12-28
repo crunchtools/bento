@@ -109,7 +109,7 @@
 
 ## Tasks — Step 3 (archive/read mirror + photos)
 
-- [ ] **T8 — Bento-local archive/read for Messages.** Archive and read-mark a text
+- [x] **T8 — Bento-local archive/read for Messages.** Archive and read-mark a text
       conversation apply Bento-locally (as Slack does — non-Gmail ids stay `"local"`,
       `store.py:4167`,`:4202`); the UI hides any origin-mirror it cannot yet do (#10
       capabilities).
@@ -117,7 +117,7 @@
   - Test: server test — archiving a Messages conversation moves it to done locally
   - Depends on: step 2 complete
 
-- [ ] **T9 — Photos: media cache + serving endpoint.** Capture the rendered image
+- [x] **T9 — Photos: media cache + serving endpoint.** Capture the rendered image
       bytes in the content script (media is not passively fetchable; §3.3), store and
       re-serve them from a new cache+endpoint modelled on `/api/avatar`
       (`webserver.py:2245`) so the UI never hits the origin and no credential is used;
@@ -127,7 +127,7 @@
     in logs
   - Depends on: step 2 complete
 
-- [ ] **T10 — Archive/read mirror back to the web client (behind a flag).** A
+- [x] **T10 — Archive/read mirror back to the web client (behind a flag).** A
       `_messages_thread_id` locator, a non-Gmail queued-action channel and payload,
       and content-script driving of the web client's own archive/read controls **in
       the open tab only** (never a new tab, #46); gated behind the capability flag so
@@ -136,6 +136,12 @@
   - Test: server + JS test with a fake action channel and a fake tab — a queued
     mirror action is handed back and reported; a failure rolls Bento back
   - Depends on: T8
+  - **Note:** the server/extension plumbing and the flag (`messages_mirror`, default OFF)
+    are built and tested. The DOM selectors that drive the web client's own archive/read
+    controls are best-effort and NOT yet confirmed on a live paired tab (no live probe
+    from a worker seat). With the flag OFF nothing is written to Messages; before turning
+    it ON, confirm the controls on Scott's open tab (a T1-style probe) — a wrong selector
+    reports a miss, so Bento rolls its own archive back rather than losing the conversation.
 
 ## Definition of done
 

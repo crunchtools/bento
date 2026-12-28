@@ -135,11 +135,13 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   [Google Messages for web](https://messages.google.com/web). It reads the tabs you already
   have open using your browser's own session and posts only the message fields to
   `127.0.0.1:8765`; **no session cookie or token is ever pulled into a file** (constitution
-  A3/P1, spec §6.1). The server composes the stored `.eml` from them. **Messages is
-  read-only**: your SMS/RCS conversations come into Bento one card per contact or group, but
-  Bento never sends a text, never changes Messages, and never opens or reloads that tab (it
-  has one web session); text and phone numbers never reach a log, and text summaries use the
-  personal model only. See `specs/002-google-messages/`.
+  A3/P1, spec §6.1). The server composes the stored `.eml` from them. **Messages is read +
+  triage**: your SMS/RCS conversations come into Bento one card per contact or group, photos in
+  a text show inline in the reader, and archiving or read-marking a text can mirror back into
+  the Messages web client (a setting, off by default) through the tab you already have open.
+  Bento never sends a text and never opens or reloads that tab (it has one web session); text
+  and phone numbers never reach a log, and text summaries use the personal model only. See
+  `specs/002-google-messages/`.
 - **Sync is automatic and three-layered.** The extension sends new mail the moment it
   appears on the page, re-checks every few minutes as a fallback, and — so a phone with no
   extension can still pull — the web client's **Refresh** asks the container for a sync,

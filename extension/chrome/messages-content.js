@@ -218,6 +218,43 @@ function bentoMsgCollect(count, extract, onRow) {
   return fails;
 }
 
+// --- Archive/read mirror back to the Messages web client (behind the server's capability flag, OFF
+// by default) and photo capture. Pure helpers here; the IIFE does the DOM driving. ---
+
+// Photo capture caps: a text rarely has many images, and each is small; these bound a runaway scrape
+// and match the server's own caps. The server re-caps, so these are only a first fence.
+var MESSAGES_MAX_PHOTOS_PER_MSG = 6;
+// A whole-batch cap too, so a scrape that sees many image-heavy conversations can't queue a large
+// burst of captures; combined with serial capture (one at a time) this bounds peak memory and work.
+var MESSAGES_MAX_PHOTOS_PER_BATCH = 24;
+var MESSAGES_MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+
+// A stable, colon-free media id for the Nth image of a message. Keyed on the message id + position,
+// NOT the blob: URL (which the app remints each render), so a re-scrape yields the same id and the
+// server's INSERT-OR-IGNORE keeps one copy. Colon-free: ids with a colon misalign set_inbox_truth.
+function bentoMsgMediaId(sourceMessageId, index) {
+  return "P" + bentoMsgHash(String(sourceMessageId || "") + "#" + String(index));
+}
+
+// The reply for an apply-batch that found the Messages tab not ready (the conversation list hasn't
+// rendered): NOTHING was tried, so each action is reported retry:true -- the server HOLDS it pending
+// with a backoff (hold_action_not_ready) instead of failing it, so a tab briefly not ready never
+// bounces the conversation back into the inbox. Mirrors content.js's bentoNotReadyResults for Gmail.
+function bentoMsgNotReadyResults(actions) {
+  return (Array.isArray(actions) ? actions : []).map(function (a) {
+    return { id: a.id, ok: false, retry: true, error: "Messages tab not ready" };
+  });
+}
+
+// Which message verb an action maps to for the web client: "archive" drives the conversation's own
+// Archive control; "read"/"unread" drive mark-as-(un)read. Anything else is not mirrored here (the
+// server only ever queues archive/read/unread for Messages). Pure, for node tests.
+function bentoMsgActionKind(action) {
+  if (action === "archive") return "archive";
+  if (action === "read" || action === "unread") return "read";
+  return "";
+}
+
 (function () {
   "use strict";
 
@@ -231,6 +268,11 @@ function bentoMsgCollect(count, extract, onRow) {
   var q = Bento.q;
   var attr = Bento.attr;
   var text = Bento.text;
+
+  // Image elements found in the open conversation, keyed by the row's source_message_id, filled by
+  // scrapeOpen and read by enrichPhotos. Reset at the start of each scrape so it only ever holds the
+  // current render's elements (a blob: URL is invalid once the app rerenders). Never logged.
+  var photoRefs = Object.create(null);
 
   function openConvId() {
     return bentoMsgConvIdFromHref(location.pathname || "");
@@ -300,7 +342,7 @@ function bentoMsgCollect(count, extract, onRow) {
         var idEl = q(w, "[data-id]") || q(w, "[data-message-id]") || q(w, "[data-e2e-message-id]");
         var rawId =
           (idEl && (attr(idEl, "data-id") || attr(idEl, "data-message-id") || attr(idEl, "data-e2e-message-id"))) || "";
-        return bentoMsgMessageRow({
+        var row = bentoMsgMessageRow({
           cid: cid,
           body: text(q(w, ".text-msg-content") || q(w, "mws-text-message-part")),
           outgoing: (w.className || "").indexOf("outgoing") >= 0 || !!q(w, ".outgoing"),
@@ -310,11 +352,111 @@ function bentoMsgCollect(count, extract, onRow) {
           index: i,
           whenText: whenText(w)
         });
+        // Stash the wrapper's rendered images (the app already decrypted and drew them) against this
+        // row, for enrichPhotos to read the bytes from. A message with only an image and no text is
+        // null above (the no-body rule), so an image-only text carries no photos -- a known gap.
+        if (row) {
+          var imgs = w.querySelectorAll ? w.querySelectorAll("img") : [];
+          if (imgs && imgs.length) photoRefs[row.source_message_id] = imgs;
+        }
+        return row;
       },
       function (row) {
         messages.push(row);
       }
     );
+  }
+
+  // Read one rendered image's bytes as base64 (no data: prefix) with its mime. Resolves null on
+  // anything not safely capturable read-only: only same-origin blob:/data: sources (the images the
+  // Messages app decrypted in-page) are fetched -- an http(s) CDN image is skipped rather than risk a
+  // cross-origin fetch or a tainted canvas, and no credential is ever used. Caps the size. The bytes
+  // and the URL are NEVER logged. Best-effort: any failure resolves null, never rejects.
+  function capturePhoto(img) {
+    return new Promise(function (resolve) {
+      var src = (img && img.currentSrc) || (img && img.src) || "";
+      if (src.indexOf("blob:") !== 0 && src.indexOf("data:") !== 0) {
+        resolve(null);
+        return;
+      }
+      fetch(src)
+        .then(function (r) { return r.ok ? r.blob() : null; })
+        .then(function (blob) {
+          if (!blob || !blob.type || blob.type.indexOf("image/") !== 0 || blob.size > MESSAGES_MAX_PHOTO_BYTES) {
+            resolve(null);
+            return;
+          }
+          var reader = new FileReader();
+          reader.onload = function () {
+            var out = String(reader.result || "");
+            var comma = out.indexOf(",");
+            resolve(comma >= 0 ? { mime: blob.type, data: out.slice(comma + 1) } : null);
+          };
+          reader.onerror = function () { resolve(null); };
+          reader.readAsDataURL(blob);
+        })
+        .catch(function (err) { void err; resolve(null); });
+    });
+  }
+
+  // A counts-only diagnostic for photo capture: how many images were tried and how many yielded bytes,
+  // so a broken capture path is observable without logging a URL or a byte. Best-effort, like the
+  // scrape diag.
+  function sendPhotoDiag(attempted, captured) {
+    if (!attempted) return;
+    chrome.runtime.sendMessage(
+      {
+        type: "BENTO_DIAG",
+        diag: {
+          type: "messages-photos",
+          attempted: attempted,
+          captured: captured,
+          failed: attempted - captured,
+          host: location.host
+        }
+      },
+      function () { void chrome.runtime.lastError; }
+    );
+  }
+
+  // enrich hook (common.js): given the fresh rows about to be sent, attach the captured photo bytes to
+  // any open-conversation row that had rendered images. Mutates rows in place and always resolves, so a
+  // capture failure never drops the batch. Flattens to an ordered task list capped per message AND per
+  // batch, then captures SERIALLY (concurrency 1) so a batch of image-heavy conversations can't burst a
+  // pile of simultaneous fetches/blobs. Counts-only: never logs a byte or a URL.
+  function enrichPhotos(rows) {
+    var tasks = [];
+    for (var i = 0; i < rows.length && tasks.length < MESSAGES_MAX_PHOTOS_PER_BATCH; i++) {
+      var imgs = photoRefs[rows[i].source_message_id];
+      if (!imgs || !imgs.length) continue;
+      rows[i].photos = rows[i].photos || [];
+      var n = Math.min(imgs.length, MESSAGES_MAX_PHOTOS_PER_MSG);
+      for (var j = 0; j < n && tasks.length < MESSAGES_MAX_PHOTOS_PER_BATCH; j++) {
+        tasks.push({ row: rows[i], img: imgs[j], index: j });
+      }
+    }
+    if (!tasks.length) return Promise.resolve();
+    var attempted = 0;
+    var captured = 0;
+    return tasks
+      .reduce(function (chain, t) {
+        return chain.then(function () {
+          attempted++;
+          return capturePhoto(t.img).then(function (p) {
+            if (p) {
+              captured++;
+              t.row.photos.push({ id: bentoMsgMediaId(t.row.source_message_id, t.index), mime: p.mime, data: p.data });
+            }
+          });
+        });
+      }, Promise.resolve())
+      .then(function () {
+        sendPhotoDiag(attempted, captured);
+        // A row whose every capture failed carries no photos (drop the empty array left above).
+        for (var k = 0; k < rows.length; k++) {
+          if (rows[k].photos && !rows[k].photos.length) delete rows[k].photos;
+        }
+      });
   }
 
   // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
@@ -341,6 +483,7 @@ function bentoMsgCollect(count, extract, onRow) {
   function scrapeMessages() {
     var messages = [];
     var inboxIds = [];
+    photoRefs = Object.create(null); // only the current render's image elements are valid
     var fails = scrapeList(messages, inboxIds);
     fails += scrapeOpen(messages);
     var unread = 0;
@@ -371,7 +514,143 @@ function bentoMsgCollect(count, extract, onRow) {
     };
   }
 
-  Bento.start("messages", scrapeMessages);
+  // Archive/read mirror back into the web client (behind the server's capability flag). The worker
+  // hands this tab a batch of queued Messages actions (archive / read / unread) via BENTO_APPLY_ACTIONS;
+  // we drive the web client's OWN controls for the conversation, in this already-open tab -- never a new
+  // tab, never a reload (#46). Not ready (no conversation list) -> every action retry:true, the server
+  // HOLDS it. Ready but no usable control -> a real failure the server retries then rolls back (Bento's
+  // own archive already applied, so the worst case is a re-surfaced conversation). NOTHING sends a text.
+
+  // The conversation's list item for a conversation id, or null. Reuses the list DOM map.
+  function itemForConv(convId) {
+    var items = document.querySelectorAll("mws-conversation-list-item");
+    for (var i = 0; i < items.length; i++) {
+      var a = q(items[i], "a[href]");
+      if (a && bentoMsgConvIdFromHref(attr(a, "href")) === convId) return items[i];
+    }
+    return null;
+  }
+
+  // The Archive control's label, matched as a WHOLE word and never "Unarchive" -- otherwise an archive
+  // action could click the web client's Unarchive control and reverse the conversation while reporting
+  // success. ``\barchive\b`` already excludes "unarchive" (no word boundary before its 'a'); the
+  // explicit exclude is a belt-and-braces guard for a stray label like "Archive / Unarchive".
+  var MESSAGES_ARCHIVE_RE = /\barchive\b/i;
+  var MESSAGES_UNARCHIVE_RE = /unarchive/i;
+
+  // Find a clickable control under a scope whose accessible label matches ``re`` (aria-label, title, or
+  // text) and does NOT match ``excludeRe`` (optional). Returns the element or null. Used only to locate
+  // the app's own archive/menu controls; we never synthesise a control the app doesn't offer.
+  function controlMatching(scope, re, excludeRe) {
+    if (!scope || !scope.querySelectorAll) return null;
+    var els = scope.querySelectorAll("button,[role='menuitem'],[role='button'],a");
+    for (var i = 0; i < els.length; i++) {
+      var label = (attr(els[i], "aria-label") || attr(els[i], "title") || text(els[i]) || "");
+      if (re.test(label) && !(excludeRe && excludeRe.test(label))) return els[i];
+    }
+    return null;
+  }
+
+  // Click an element, reporting whether it actually fired: "clicked" on success, "click-failed" if the
+  // click threw (distinct from a selector miss, so a failure is diagnosable without logging content).
+  function clickControl(el) {
+    try { el.click(); return "clicked"; } catch (e) { void e; return "click-failed"; }
+  }
+
+  // Hover an element so the web client reveals its per-row hover controls (Archive lives there), then
+  // run ``fn`` on the next frame once they've rendered. Dispatching pointerenter/mouseenter is a
+  // user-style interaction inside the open tab, like gmail-sync pressing Gmail's own Refresh.
+  function withHover(el, fn) {
+    try {
+      ["pointerenter", "mouseenter", "mouseover"].forEach(function (type) {
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
+      });
+    } catch (e) { void e; }
+    setTimeout(fn, 60);
+  }
+
+  // Drive the conversation's own Archive control -- never its Unarchive control. Resolves a reason code:
+  // "clicked" (actuated), "not-found" (no control -- a real miss the server retries then rolls back), or
+  // "click-failed". The selectors are best-effort and UNVERIFIED on the live client (no probe from a
+  // worker seat): the capability flag stays OFF until Scott/Prime confirm them on the paired tab, so a
+  // wrong selector never fires in production.
+  function driveArchive(item) {
+    return new Promise(function (resolve) {
+      withHover(item, function () {
+        var btn = controlMatching(item, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
+        if (btn) { resolve(clickControl(btn)); return; }
+        // Fall back to an overflow menu -> "Archive" (again excluding "Unarchive").
+        var more = controlMatching(item, /more options|more|menu/i);
+        if (!more) { resolve("not-found"); return; }
+        var opened = clickControl(more);
+        if (opened !== "clicked") { resolve(opened); return; }
+        setTimeout(function () {
+          var mi = controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
+          resolve(mi ? clickControl(mi) : "not-found");
+        }, 80);
+      });
+    });
+  }
+
+  // Drive mark-as-(un)read for the conversation via its overflow menu. Resolves the same reason codes.
+  function driveRead(item, read) {
+    var want = read ? /mark as read|mark read/i : /mark as unread|mark unread/i;
+    return new Promise(function (resolve) {
+      withHover(item, function () {
+        var more = controlMatching(item, /more options|more|menu/i);
+        if (!more) { resolve("not-found"); return; }
+        var opened = clickControl(more);
+        if (opened !== "clicked") { resolve(opened); return; }
+        setTimeout(function () {
+          var mi = controlMatching(document, want);
+          resolve(mi ? clickControl(mi) : "not-found");
+        }, 80);
+      });
+    });
+  }
+
+  // Apply one action, resolving a privacy-safe {id, ok, error} (never message content or a number). A
+  // conversation that isn't in the rendered list is a miss (the virtualised list may not hold it)
+  // reported ok:false so it retries then rolls back; a driver's reason code maps the rest.
+  function applyOne(a) {
+    var convId = a.messages_thread_id || "";
+    var kind = bentoMsgActionKind(a.action);
+    if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
+    var item = itemForConv(convId);
+    if (!item) return Promise.resolve({ id: a.id, ok: false, error: "conversation not in the rendered list" });
+    var driver = kind === "archive" ? driveArchive(item) : driveRead(item, a.action === "read");
+    return driver.then(function (reason) {
+      if (reason === "clicked") return { id: a.id, ok: true, error: "" };
+      if (reason === "click-failed") return { id: a.id, ok: false, error: "Messages control click failed" };
+      return { id: a.id, ok: false, error: "Messages control not found" };
+    });
+  }
+
+  // The whole batch. If the app isn't ready (no conversation list), hold everything (retry:true).
+  function applyActions(actions) {
+    var list = Array.isArray(actions) ? actions : [];
+    if (!document.querySelector("mws-conversation-list-item")) {
+      return Promise.resolve(bentoMsgNotReadyResults(list));
+    }
+    var out = [];
+    // Serialise: each action hovers + opens a menu; running them in parallel would fight over the
+    // single open menu. Reduce over the batch, one at a time.
+    return list.reduce(function (chain, a) {
+      return chain.then(function () {
+        return applyOne(a).then(function (r) { out.push(r); });
+      });
+    }, Promise.resolve()).then(function () { return out; });
+  }
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_APPLY_ACTIONS") return undefined;
+    applyActions(message.actions).then(function (results) {
+      try { sendResponse({ results: results }); } catch (e) { void e; }
+    });
+    return true; // keep the message channel open for the async reply
+  });
+
+  Bento.start("messages", scrapeMessages, enrichPhotos);
 })();
 
 if (typeof module !== "undefined" && module.exports) {
@@ -384,6 +663,9 @@ if (typeof module !== "undefined" && module.exports) {
     listRow: bentoMsgListRow,
     messageRow: bentoMsgMessageRow,
     collect: bentoMsgCollect,
+    mediaId: bentoMsgMediaId,
+    notReadyResults: bentoMsgNotReadyResults,
+    actionKind: bentoMsgActionKind,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }

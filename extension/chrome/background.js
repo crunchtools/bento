@@ -197,6 +197,22 @@ function openGmailTabs() {
   });
 }
 
+// The one Messages account (matches messages-content.js MESSAGES_ACCOUNT and the server's account id).
+const MESSAGES_ACCOUNT = "messages";
+
+// The open Google Messages tab's id, or undefined when none is open. Never opens one (#46): a text
+// mirror only runs when Scott already has Messages open, exactly as a read only happens then. Picks a
+// live (non-discarded) tab; a discarded one can't drive its own controls.
+function findMessagesTab() {
+  return new Promise((resolve) => {
+    chrome.tabs.query({ url: MESSAGES_MATCH }, (tabs) => {
+      if (chrome.runtime.lastError) { resolve(undefined); return; }
+      const live = (tabs || []).filter((tab) => !tab.discarded);
+      resolve(live.length ? live[0].id : undefined);
+    });
+  });
+}
+
 // Read one account's inbox (BENTO_READ_INBOX) or sent mail (BENTO_READ_SENT) in its open tab:
 // {ok, error, rows, ids, complete}.
 function readListInTab(tabId, type, cutoffMs) {
@@ -504,11 +520,21 @@ async function drainActions() {
   if (!accounts.length) return;
   draining = true;
   try {
-    const tabs = await openGmailTabs();
-    workerDiag("action-drain", { step: "tabs", count: tabs.size });
-    for (const address of accounts) {
-      const tabId = tabs.get(address);
-      if (tabId !== undefined) await applyForAccount(tabId, address);
+    // Gmail accounts drain in their own signed-in Gmail tabs; the Messages account (step 3) drains in
+    // the open Messages tab. An account whose tab isn't open is simply skipped -- its actions stay
+    // queued (held), never fetched, so a closed tab never fails them (the hold contract).
+    const gmailAccounts = accounts.filter((a) => a !== MESSAGES_ACCOUNT);
+    if (gmailAccounts.length) {
+      const tabs = await openGmailTabs();
+      workerDiag("action-drain", { step: "tabs", count: tabs.size });
+      for (const address of gmailAccounts) {
+        const tabId = tabs.get(address);
+        if (tabId !== undefined) await applyForAccount(tabId, address);
+      }
+    }
+    if (accounts.includes(MESSAGES_ACCOUNT)) {
+      const msgTab = await findMessagesTab();
+      if (msgTab !== undefined) await applyForAccount(msgTab, MESSAGES_ACCOUNT);
     }
   } catch (err) {
     console.warn("Bento: action drain failed", err);

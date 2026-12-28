@@ -13,10 +13,18 @@ Requires bento on the path (installed, or PYTHONPATH=.../src).
 
 from __future__ import annotations
 
+import base64
+import json
 import sys
 from typing import Any
 
 from bento.store import Store
+
+# A 1x1 transparent PNG -- enough bytes for /api/media to serve a real image/png.
+_ONE_PX_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+)
+_PHOTO_MEDIA_ID = "seedphoto1"  # colon-free: put_media rejects ids containing ':'
 
 GMAIL_THREADS = 52  # two pages at PAGE_SIZE 50
 DAY_SPREAD = 27  # day-of-month cycle for seeded timestamps
@@ -201,8 +209,34 @@ def seed(db_path: str) -> None:
             },
         )
 
+    # A Google Messages (SMS/RCS) thread whose one message carries a photo (Messages archive/read +
+    # photos). The bytes go to the media table; the message row keeps a {id, mime} ref, which the API
+    # turns into a /api/media?id= url the reader renders as an inline <img>. Drives the photo flow.
+    _insert_message(
+        st,
+        {
+            "message_id": "messages:p0",
+            "thread_id": "messages:photo-thread",
+            "source": "messages",
+            "account": "messages",
+            "unread": 1,
+            "from_name": "Alex Photo",
+            "from_address": "",
+            "subject": "picture from the trail",
+            "chip": "SMS",
+            "permalink": "",
+            "label_ids": [],
+            "ts": "2026-12-22T09:00:00+00:00",
+        },
+    )
+    st.put_media(_PHOTO_MEDIA_ID, "image/png", _ONE_PX_PNG)
+    c.execute(
+        "UPDATE messages SET photos = ? WHERE message_id = ?",
+        (json.dumps([{"id": _PHOTO_MEDIA_ID, "mime": "image/png"}]), "messages:p0"),
+    )
+
     c.commit()
-    print(f"seeded 52 gmail + 1 slack DM (2 msgs) + 1 messages DM (2 msgs); @Action id {act_id} Acme id {acme}")
+    print(f"seeded 52 gmail + 1 slack DM + 1 messages DM + 1 messages photo; @Action id {act_id} Acme id {acme}")
 
 
 if __name__ == "__main__":
