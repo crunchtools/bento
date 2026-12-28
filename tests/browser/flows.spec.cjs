@@ -93,7 +93,9 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
   // Esc cancels first, on a pristine row: open the picker, toggle, Escape, reopen,
   // and confirm nothing was written. (Esc before Apply so there is no server write to
   // settle between them and no re-navigation.)
+  await page.locator(".bento-listbar__range").click(); // move focus off any input before the keys
   await page.keyboard.press("j"); // cursor onto a row
+  await expect.poll(() => page.locator("li.bento-thread.is-cursor").count()).toBeGreaterThan(0);
   await page.keyboard.press("l"); // open the label picker (deferred/apply mode)
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
   const before = await acmeRow();

@@ -25,8 +25,8 @@ _INSERT_MESSAGE = (
     "INSERT INTO messages ("
     "message_id, thread_id, source, account, in_inbox, unread, "
     "from_name, from_address, to_line, subject, date_raw, snippet, body_text, body_html, "
-    "eml, received_at, ts_utc, inbox_reason, inbox_changed_at, reactions, chip, permalink"
-    ") VALUES (?, ?, ?, ?, 1, ?,  ?, ?, ?, ?, ?, ?, ?, ?,  ?, ?, ?, ?, ?, ?, ?, ?)"
+    "eml, received_at, ts_utc, inbox_reason, inbox_changed_at, reactions, chip, permalink, summary"
+    ") VALUES (?, ?, ?, ?, 1, ?,  ?, ?, ?, ?, ?, ?, ?, ?,  ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _INSERT_FTS = (
     "INSERT INTO messages_fts "
@@ -40,6 +40,11 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
     subject = row["subject"]
     snippet = f"{subject} …"
     body_text = f"{subject} body text for search"
+    # A real inbox's messages mostly already carry a per-message summary; seed one so the
+    # server's background summariser worker has nothing to do (an empty summary would put every
+    # seeded message on its worklist, and its first tick -- firing 20s in, mid-suite -- would
+    # block the HTTP handlers on provider calls the test seat cannot make).
+    summary = f"{subject} summary."
     to_line = "test@example.com"
     ts = row["ts"]
     c.execute(
@@ -66,6 +71,7 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
             "",
             row["chip"],
             row["permalink"],
+            summary,
         ),
     )
     for lid in row["label_ids"]:

@@ -70,14 +70,19 @@ def _wait_healthz(port: int, timeout: float = 25.0) -> bool:
 
 
 @pytest.fixture(scope="module")
-def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    db = tmp_path_factory.mktemp("bento-test") / "bento.db"
+def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, Path]]:
+    tmp = tmp_path_factory.mktemp("bento-test")
+    db = tmp / "bento.db"
 
     # 1. Real-shape fixtures into a throwaway DB.
     subprocess.run([sys.executable, str(BROWSER_DIR / "seed.py"), str(db)], check=True)
 
-    # 2. Start the server -- this is the "bento-test" the suite drives.
+    # 2. Start the server -- this is the "bento-test" the suite drives. Send its stdout/stderr to a
+    # file, NOT an unread PIPE: the server logs a line per request, Chromium makes hundreds, and a
+    # full OS pipe buffer would block the server's next write() and hang the whole thing mid-suite.
     port = _free_port()
+    log_path = tmp / "server.log"
+    log_fh = log_path.open("w")
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -93,31 +98,38 @@ def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
             "--web-dir",
             str(WEB_DIR),
         ],
-        stdout=subprocess.PIPE,
+        stdout=log_fh,
         stderr=subprocess.STDOUT,
         text=True,
     )
     try:
         if not _wait_healthz(port):
             proc.terminate()
-            out = ""
-            with contextlib.suppress(Exception):
-                out = proc.communicate(timeout=5)[0] or ""
-            pytest.fail(f"bento serve did not become healthy on port {port}:\n{out}")
-        yield f"http://127.0.0.1:{port}"
+            pytest.fail(f"bento serve did not become healthy on port {port}:\n{_tail(log_path)}")
+        yield f"http://127.0.0.1:{port}", log_path
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        log_fh.close()
+
+
+def _tail(path: Path, limit: int = 4000) -> str:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return "(no server log)"
+    return text[-limit:]
 
 
 def _run(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False)
 
 
-def test_everyday_flows(bento_server: str, tmp_path: Path) -> None:
+def test_everyday_flows(bento_server: tuple[str, Path], tmp_path: Path) -> None:
+    base_url, log_path = bento_server
     # The repo is mounted read-only under `sdlc test`, so install Node deps and extract
     # the browser in a writable copy of the harness rather than in the source tree.
     work = tmp_path / "browser"
@@ -135,7 +147,7 @@ def test_everyday_flows(bento_server: str, tmp_path: Path) -> None:
 
     env = dict(os.environ)
     env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"  # we supply Chromium via @sparticuz, not the CDN
-    env["BENTO_BASE_URL"] = bento_server
+    env["BENTO_BASE_URL"] = base_url
 
     # Install the Node harness. `npm ci` is reproducible from the committed lockfile.
     install = _run(["npm", "ci", "--no-audit", "--no-fund"], work, env)
@@ -148,4 +160,7 @@ def test_everyday_flows(bento_server: str, tmp_path: Path) -> None:
 
     result = _run(["npx", "playwright", "test", "--config=playwright.config.cjs"], work, env)
     if result.returncode != 0:
-        pytest.fail(f"Playwright flow suite failed:\n{result.stdout}\n{result.stderr}")
+        pytest.fail(
+            f"Playwright flow suite failed:\n{result.stdout}\n{result.stderr}\n"
+            f"---- bento server log (tail) ----\n{_tail(log_path)}"
+        )
