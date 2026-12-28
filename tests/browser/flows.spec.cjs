@@ -302,3 +302,45 @@ test("flow 10: a delete the server refuses (5xx) warns and restores the conversa
   await expect(toast).toContainText(/couldn't apply/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
 });
+
+// Regression: on desktop (>= 48rem) an open thread must scroll. #detail-view is a grid item
+// in the 1fr "main" row; without min-height:0 the row grows to the thread's full content
+// height and .bento-page's overflow:hidden clips everything past the first screen, so nothing
+// scrolls (mobile, where #detail-view is a fixed overlay, was unaffected). The pane must stay
+// bounded by the viewport and its content must scroll. Content-height-independent: we force the
+// open thread's content taller than the pane so the assertion holds whatever the seed renders.
+test("flow 11: an open thread scrolls at desktop width", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openList(page);
+  await page.locator("li.bento-thread").first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+
+  const content = page.locator("#detail-view .bento-panel__content");
+  await expect(content).toBeVisible();
+
+  // Force the open thread's content past the pane so a bounded pane must scroll.
+  await content.evaluate((el) => {
+    const spacer = document.createElement("div");
+    spacer.style.height = "3000px";
+    spacer.dataset.testSpacer = "1";
+    el.appendChild(spacer);
+  });
+
+  // 1. The detail pane stays within the viewport — it is not grown to its content height.
+  const viewportH = page.viewportSize().height;
+  const detailH = await page
+    .locator("#detail-view")
+    .evaluate((e) => e.getBoundingClientRect().height);
+  expect(detailH).toBeLessThanOrEqual(viewportH + 1); // +1 for sub-pixel rounding
+
+  // 2. The content overflows the pane and actually scrolls.
+  const metrics = await content.evaluate((el) => ({
+    scroll: el.scrollHeight,
+    client: el.clientHeight,
+  }));
+  expect(metrics.scroll).toBeGreaterThan(metrics.client);
+  await content.evaluate((el) => {
+    el.scrollTop = 500;
+  });
+  await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+});

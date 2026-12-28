@@ -460,6 +460,11 @@ body { margin: 0; }
     grid-area: main;
     z-index: auto;
     min-width: 0;
+    /* As a grid item, the 1fr main row would otherwise grow to the thread's
+       content height and .bento-page's overflow:hidden would clip it, killing
+       the inner scroll. min-height:0 lets the row stay the viewport height so
+       .bento-panel__content scrolls. */
+    min-height: 0;
     background-color: var(--pf-t--global--background--color--primary--default, #fff);
   }
   #detail-view .bento-panel {
