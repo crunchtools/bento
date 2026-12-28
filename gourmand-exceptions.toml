@@ -128,14 +128,14 @@ classification = "by_design"
 # -- per-method route dispatchers, called from the request dispatcher --
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_dispatch.py"
 pattern = "_get"
 justification = "_get is the GET route table; handle() is the thin method+error dispatcher that calls it. Keeping method dispatch and path routing as separate layers is intentional; inlining the route table into handle() would breach the cyclomatic-complexity and return-count gates. This is a dispatch target, the pattern EV010 exempts."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_dispatch.py"
 pattern = "_post"
 justification = "_post is the POST route table, the counterpart to _get, called from the same thin handle() dispatcher. Same rationale: a deliberate dispatch layer, not an extraction to dodge a length warning."
 classification = "by_design"
@@ -151,14 +151,14 @@ classification = "by_design"
 # -- the documented optional-TLS switch, the same class as config.py's env config --
 [[exceptions]]
 check = "EV013-hidden_env_config"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_server.py"
 justification = "BENTO_TLS_CERT and BENTO_TLS_KEY are the documented optional-TLS switch for serve(): when both name readable files the server serves HTTPS on the same port, else plain HTTP. serve()'s signature is fixed by cli.py, so os.environ in webserver is the intended channel -- the same documented-container-config case config.py's BENTO_CONFIG already carries an EV013 exception for. A cert that is set but unreadable fails loudly rather than silently downgrading."
 classification = "by_design"
 
 # -- the HTTP request handler, instantiated per connection by the server loop --
 [[exceptions]]
 check = "DC004-dead_structs"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_server.py"
 pattern = "_RequestHandler"
 justification = "_RequestHandler is the BaseHTTPRequestHandler subclass that _BentoHTTPServer hands to socketserver, which constructs one per incoming connection. The construction happens inside the stdlib server loop, so the static dead-struct check cannot see it; the class is the server's entire request path, not dead code."
 classification = "by_design"
@@ -425,70 +425,70 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_helpers.py"
 pattern = "_account_provider"
 justification = "_account_provider: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_settings.py"
 pattern = "_account_update"
 justification = "_account_update: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_helpers.py"
 pattern = "_account_update_fields"
 justification = "_account_update_fields: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_actions.py"
 pattern = "_api_models"
 justification = "_api_models: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_actions.py"
 pattern = "_brief_generate"
 justification = "_brief_generate: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_helpers.py"
 pattern = "_openrouter_key_present"
 justification = "_openrouter_key_present: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_dispatch.py"
 pattern = "_post"
 justification = "_post: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_sync.py"
 pattern = "_reconcile"
 justification = "_reconcile: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_actions.py"
 pattern = "_summarizer_tick"
 justification = "_summarizer_tick: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_helpers.py"
 pattern = "_validate_settings_partial"
 justification = "_validate_settings_partial: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
@@ -531,7 +531,7 @@ classification = "by_design"
 # ---- #19 lint wave: singletons that are correct by design ----
 [[exceptions]]
 check = "DC008-vestigial_code"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_helpers.py"
 pattern = "redirect_request"
 justification = "redirect_request returns None ON PURPOSE: overriding HTTPRedirectHandler.redirect_request to return None is exactly how urllib is told to REFUSE a redirect, so a CDN avatar URL can't bounce the fetch to an internal host. The empty body is the security behaviour, not vestigial code."
 classification = "by_design"
@@ -713,7 +713,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "src/bento/webserver.py"
+path = "src/bento/webserver/_actions.py"
 pattern = "run_summarizer_worker"
 justification = "the summariser daemon loop MUST NOT raise out of the loop (per its docstring), so a bad tick is logged at warning and the loop continues to the next message. This is the top-level worker guard."
 classification = "by_design"
@@ -1120,10 +1120,75 @@ pattern = "settingCheckbox"
 justification = "settingCheckbox and switchField are parallel form-control builders (a checkbox vs a switch); they share the build-a-labelled-control shape but render different PatternFly widgets. Parallel builders, not duplication."
 classification = "by_design"
 
+# a2775: the webserver split moved the route-handler cluster that the one file-scoped
+# webserver.py CH012 exception used to cover into per-area modules. The rationale is
+# unchanged -- the handlers are thin, deliberately parallel endpoints that share one idiom
+# (parse/validate the request, call the matching store method, return a Response); the shared
+# SHAPE is the idiom, not shared logic, and merging them behind an abstraction reads worse than
+# the flat handlers. The genuinely shared pieces (_json, _json_object_body, param helpers) are
+# already factored out. File-scoped per module because each cluster is inherently multi-function
+# and its anchor rotates as members are excepted.
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/webserver.py"
-justification = "The BentoApp route handlers (and the _avatar/_*_report/_*_failures/_*_truth family) are thin, deliberately parallel endpoints that share one idiom -- parse/validate the request, call the matching store method, return a Response -- so the detector reports both pairwise matches and an 8-function similarity cluster whose anchor rotates as members are excepted. The shared SHAPE is the idiom, not shared logic; each handler validates different fields against different store calls, and merging them behind an abstraction reads worse than the flat handlers (same rationale as the _post/_settings_update/_label_update exceptions). File-scoped because the cluster is inherently multi-function and cannot be pinned to one. The genuinely shared pieces (_json, _json_object_body, param helpers) are already factored out."
+path = "src/bento/webserver/_actions.py"
+justification = "The queued-action, send, body/enumerate backfill handlers (_actions_submit/_actions_report/_sends_report/_sends_failures/_actions_failures/_enumerate_report and the pending/pending-accounts readers) are thin parallel endpoints sharing the parse/validate -> store call -> Response idiom; the detector reports pairwise matches and a cross-file cluster whose anchor rotates. Each validates different fields against different store calls; the shared shape is the idiom, not logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_sync.py"
+justification = "The reconcile/truth endpoints (_inbox_truth/_category_truth/_label_truth/_drafts_truth) are deliberately parallel: each takes the extension's posted view of one surface, diffs it against the store, and returns the same Response shape. The shared skeleton is the idiom; each diffs a different surface against different store calls, so merging them behind an abstraction reads worse than the flat handlers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_threads.py"
+justification = "The thread/draft/nugget handlers (_nugget_undo/_nugget_save, _thread_summarize/_draft_create, and the draft CRUD family) are thin parallel endpoints sharing the parse id -> store call -> Response idiom; the detector reports a cluster and pairwise matches whose anchor rotates. Each handler reads different fields and calls a different store method; the shared shape is the idiom, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_dispatch.py"
+justification = "_draft_action (dispatch of POST /api/drafts/<id>/<action>) shares only a short partition-rest-then-branch skeleton with ThreadsMixin._nugget_action (the /api/nuggets/<id>/<action> dispatcher); they route to unrelated handlers. Two deliberate sub-path dispatchers, the same kind EV010 exempts for the route tables, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_settings.py"
+justification = "_account_update is a thin parallel endpoint -- parse the id, validate the PATCH fields, call the store, return a Response -- that matches the same idiom across the other handler modules (_actions/_media/_threads). The shared shape is the endpoint idiom; it validates account fields against account store calls, distinct from every function it matches."
+classification = "by_design"
+
+# a2775: coincidental three/ten-statement skeletons the webserver split surfaced on the store
+# side (the pair's anchor rotated to store when webserver.py's file-scoped exception was removed).
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/base.py"
+pattern = "_migrate_fts"
+justification = "StoreBase._migrate_fts (create the FTS mirror and backfill it) and webserver._server._RequestHandler._write (send status, headers, body) are unrelated; the 100%% match is a coincidental three-statement assign/call/call skeleton across the two files, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "list_threads"
+justification = "InboxMixin.list_threads (build the thread-list query and run it) and webserver._helpers._account_update_fields (validate an account PATCH body) are unrelated functions that share only a build-up-then-return skeleton; the detector matched structure, not logic, across the two files."
+classification = "by_design"
+
+# a2775: the webserver split introduced two typing-only base classes in _protocol.py -- a plain
+# class (not a Protocol) is required so the shared mutable flags stay authoritative when a mixin
+# writes one; a Protocol would let each mixin re-infer a narrower type and clash when composed.
+[[exceptions]]
+check = "DC004-dead_structs"
+path = "src/bento/webserver/_protocol.py"
+pattern = "_AppState"
+justification = "_AppState declares the shared per-process instance state (store, mcp server, extension-status flags) so mypy can check each route mixin in isolation. It is a base class used only under TYPE_CHECKING; AppBase provides the real state at runtime and is the construction site. Never instantiated by design, like a trait/impl target."
+classification = "by_design"
+
+[[exceptions]]
+check = "DC004-dead_structs"
+path = "src/bento/webserver/_protocol.py"
+pattern = "AppProtocol"
+justification = "AppProtocol combines _AppState (shared state) and _AppMethods (every handler signature) into the single cross-area surface a route mixin lists as its base under TYPE_CHECKING. At runtime the mixins derive from object, so AppProtocol is never instantiated by design; the composed BentoApp is the real construction site."
 classification = "by_design"
 
 # ---- a2733 enumeration: fire-and-forget worker catches + deliberate mirror twins ----
@@ -1281,4 +1346,28 @@ check = "EV001-lint_suppression"
 path = "src/bento/store/_protocol.py"
 pattern = "list_threads"
 justification = "list_threads: the StoreProtocol stub mirrors the real method's signature so mypy can type cross-area calls; it carries the same PLR0913/PLR0917 suppression the implementation carries (the list_threads filter facets are distinct params), which is already excepted on the implementation."
+classification = "by_design"
+
+# a2775: MediaMixin._avatar (verbatim-moved into _media.py) shares a coincidental 9-statement
+# skeleton with a few unrelated functions across the repo; before the split these matches anchored
+# on the one webserver.py file (covered by its file-scoped exception) and now re-anchor on the
+# other member. File-scoped on _media.py, plus the current anchors, since the pair's anchor rotates.
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/webserver/_media.py"
+justification = "The media/avatar proxy handlers (_avatar/_media/_email_avatars_*) are thin parallel endpoints sharing the parse query -> fetch/store -> Response idiom; _avatar in particular matches a coincidental 9-statement skeleton in unrelated functions elsewhere. The shared shape is the idiom, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/predraft.py"
+pattern = "needs_reply"
+justification = "predraft.needs_reply (decide whether a message wants a reply) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement guard/branch/return skeleton across the two files, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/snoozes.py"
+pattern = "_queue_snooze_locked"
+justification = "SnoozesMixin._queue_snooze_locked (record a snooze row under the write lock) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement skeleton across the two files, not shared logic."
 classification = "by_design"
