@@ -304,8 +304,26 @@
   <script src="/static/keymap.js" defer></script>
   <script src="/static/idb.js" defer></script>
   <script src="/static/cache.js" defer></script>
-  <!-- The web app, split by area (a2773). Classic scripts sharing one global scope; order matters:
-       app.js (pure exported helpers) and app-state.js (shared state) come first, app-shell.js last. -->
+  <!-- The web app, split by area (a2773). These are plain classic scripts (no build step, no ES
+       modules, by design — same as keymap.js/idb.js/cache.js above), so they share one global
+       lexical scope and the load order below IS the dependency contract. Read it as the layering:
+         app.js             pure exported helpers (also required by tests/js under node)
+         app-state.js       the one shared-state module — DOM handles + mutable state; everything
+                            downstream reads/writes these, so it loads first
+         app-helpers.js     theme, UI state, small helpers, icons, error alert
+         app-actions.js     thread actions, undo, keyboard shortcuts
+         app-labels.js      label colours + per-account AI routing
+         app-leftpane.js    sidebar: inboxes, account sections, label tree
+         app-inbox.js       thread list, category tabs, inbox brief
+         app-thread.js      thread detail + message rendering (incl. Slack mrkdwn)
+         app-compose.js     compose/reply editor
+         app-picker.js      label picker + snooze
+         app-settings*.js   settings form, accounts, detail, connectors, save
+         app-shell.js       routing + overlay/sync wiring + initial load; loads LAST so every area
+                            function it wires and routes to is already defined
+       Only three places run at load time (theme in helpers, one keydown hookup in actions, the boot
+       in app-shell); each is self-contained, so area order between state and shell is not load-
+       sensitive — but keep app-state.js first and app-shell.js last. -->
   <script src="/static/app.js" defer></script>
   <script src="/static/app-state.js" defer></script>
   <script src="/static/app-helpers.js" defer></script>
