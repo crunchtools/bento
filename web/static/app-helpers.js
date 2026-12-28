@@ -7,7 +7,8 @@
   // localStorage is the source of truth (read synchronously pre-paint by an inline script in the head,
   // so there's no flash). Choice is "system" | "light" | "dark". We toggle PatternFly's OWN dark theme
   // class on <html> rather than hand-rolling colors, and keep the PWA status-bar <meta theme-color> in
-  // step. The message iframe is deliberately NOT darkened (it keeps the sender's colors on a white card).
+  // step. In dark mode the message iframe is recolored Gmail-style inside its srcdoc (app-thread.js
+// wrapEmailHtml) -- the email goes on a dark surface with light text, while images keep their colors.
   const THEME_KEY = "bento-theme";
   // The bundled PatternFly is v6, whose dark-theme class is pf-v6-theme-dark (pf-v5-theme-dark is a
   // no-op here). Keep this in sync with the pre-paint script in index.html.
