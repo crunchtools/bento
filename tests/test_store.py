@@ -864,11 +864,11 @@ _EML_MSG1 = (
     "Message-ID: <msg1@example.net>\r\n"
     'Content-Type: text/plain; charset="utf-8"\r\n'
     "\r\n"
-    "Hi Scott,\r\n\r\nI'm Rae Placeholder. Would you be available for a quick chat?\r\n\r\nBest,\r\nRae\r\n"
+    "Hi Casey,\r\n\r\nI'm Rae Placeholder. Would you be available for a quick chat?\r\n\r\nBest,\r\nRae\r\n"
 )
 
 _EML_MSG2 = (
-    "From: Scott McCarty <worker@example.com>\r\n"
+    "From: Casey Jordan <worker@example.com>\r\n"
     "To: Rae Placeholder <rae@example.net>\r\n"
     'Cc: "hello.rae@example.com" <hello.rae@example.com>\r\n'
     "Subject: Re: Compiler-enforced security for applications on RHEL\r\n"
@@ -878,14 +878,14 @@ _EML_MSG2 = (
     "References: <msg1@example.net>\r\n"
     'Content-Type: text/plain; charset="utf-8"\r\n'
     "\r\n"
-    "Rae,\r\n    Do you have an open source repository?\r\n\r\nKind Regards\r\nScott M\r\n\r\n"
+    "Rae,\r\n    Do you have an open source repository?\r\n\r\nKind Regards\r\nCasey M\r\n\r\n"
     "On Thu, Dec 17, 2026 at 7:56 AM Rae Placeholder <rae@example.net> wrote:\r\n"
-    "> Hi Scott,\r\n> Would you be available for a quick chat?\r\n> Best,\r\n> Rae\r\n"
+    "> Hi Casey,\r\n> Would you be available for a quick chat?\r\n> Best,\r\n> Rae\r\n"
 )
 
 _EML_MSG3 = (
     'From: "Rae.P" <rae.p@example.com>\r\n'
-    "To: Scott McCarty <worker@example.com>\r\n"
+    "To: Casey Jordan <worker@example.com>\r\n"
     "Cc: Rae Placeholder <rae@example.net>\r\n"
     "Subject: Re: Compiler-enforced security for applications on RHEL\r\n"
     "Date: Sun, 27 Dec 2026 10:21:31 +0800\r\n"
@@ -894,8 +894,8 @@ _EML_MSG3 = (
     "References: <msg1@example.net> <msg2@example.com>\r\n"
     'Content-Type: text/plain; charset="utf-8"\r\n'
     "\r\n"
-    "HI Scott,\r\nSorry for the late reply. We don't have an open-source repository yet.\r\n\r\nBest,\r\nRae\r\n\r\n"
-    "On Sun, Dec 20, 2026 at 11:09 AM Scott McCarty <worker@example.com> wrote:\r\n"
+    "HI Casey,\r\nSorry for the late reply. We don't have an open-source repository yet.\r\n\r\nBest,\r\nRae\r\n\r\n"
+    "On Sun, Dec 20, 2026 at 11:09 AM Casey Jordan <worker@example.com> wrote:\r\n"
     "> Rae,\r\n>     Do you have an open source repository?\r\n"
 )
 
@@ -937,7 +937,7 @@ def test_multimessage_thread_stores_each_message_with_its_own_source(store: Stor
     # Each with its OWN body -- distinct, and the reply quotes the message before it.
     assert msgs[0].body_text != msgs[1].body_text != msgs[2].body_text
     assert "Do you have an open source repository?" in msgs[1].body_text
-    assert "> Hi Scott," in msgs[1].body_text  # the reply quotes the original
+    assert "> Hi Casey," in msgs[1].body_text  # the reply quotes the original
     assert "Sorry for the late reply" in msgs[2].body_text
 
 
@@ -1050,7 +1050,7 @@ def test_colliding_duplicate_row_backs_off_the_worklist(store: Store) -> None:
 
 
 def test_resync_identity_from_eml_rederives_sender_and_thread_size(store: Store) -> None:
-    # A row backfilled by an earlier build: it holds real source (msg2, Scott's own reply) but kept the
+    # A row backfilled by an earlier build: it holds real source (msg2, Casey's own reply) but kept the
     # list scrape's conversation-level sender and expected_count 0. The startup resync re-derives both
     # from the stored source -- the From wins (and renders "me"), and the reference chain is counted.
     store.upsert_messages(
@@ -1086,7 +1086,7 @@ def test_resync_identity_from_eml_rederives_sender_and_thread_size(store: Store)
 
 def test_threads_needing_enumeration_detects_a_missing_reply(store: Store) -> None:
     # The live gap: we hold message 1 and message 3, but message 3's References name messages 1 and 2,
-    # so its headers imply a 3-message thread -- message 2 (Scott's own reply) was never a list row.
+    # so its headers imply a 3-message thread -- message 2 (Casey's own reply) was never a list row.
     store.upsert_messages(
         "worker@example.com",
         [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)],
@@ -1226,7 +1226,7 @@ def test_mail_the_account_sent_lands_in_its_sent_folder(store: Store) -> None:
 
 def test_a_trash_gmail_dropped_is_sent_again_then_given_back(store: Store) -> None:
     # Gmail took the trash (200) but never applied it: complete inbox passes keep listing the thread.
-    # Bento sends it again until ACTION_MAX_ATTEMPTS tries since Scott's change, then lets Gmail win.
+    # Bento sends it again until ACTION_MAX_ATTEMPTS tries since Casey's change, then lets Gmail win.
     from bento.store import ACTION_MAX_ATTEMPTS
 
     def age_everything() -> None:
@@ -1360,7 +1360,7 @@ def test_body_backfill_stats_counts_needing_and_stuck(store: Store) -> None:
 
 def test_backfilled_sender_comes_from_source_and_owner_renders_me(store: Store) -> None:
     # The list row for a reply carries the conversation's displayed sender, not the reply's author.
-    # Ingest Scott's own reply with a WRONG list sender, then backfill its real source: the eml's From
+    # Ingest Casey's own reply with a WRONG list sender, then backfill its real source: the eml's From
     # must win, and because it is the mailbox's own address the detail view renders it as "me".
     store.upsert_messages(
         "worker@example.com",
@@ -1870,7 +1870,7 @@ def test_gmail_labels_leave_unmapped_and_bento_only_labels_alone(store: Store) -
 def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> None:
     ids = _label_truth_setup(store)
     store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])  # queues a relabel
-    # Gmail's read predates the change: it must not undo Scott's add.
+    # Gmail's read predates the change: it must not undo Casey's add.
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0
     assert "Customers/Acme" in _paths_on(store, "gmail:m3")
     [action] = store.pending_actions(_RH)
