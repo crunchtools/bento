@@ -3369,22 +3369,31 @@ if (typeof module !== "undefined" && module.exports) {
     const wrap = el("div", "bento-load-older");
     const btn = el("button", "pf-v6-c-button pf-m-link");
     btn.type = "button";
-    const total = currentThread && currentThread.message_count;
-    const loaded = (currentThread && currentThread.messages && currentThread.messages.length) || 0;
-    const remaining = typeof total === "number" && total > loaded ? total - loaded : 0;
-    btn.appendChild(el("span", "pf-v6-c-button__text",
-      remaining ? "Load older messages (" + remaining + ")" : "Load older messages"));
-    btn.addEventListener("click", function () { loadOlderMessages(btn); });
+    setLoadOlderLabel(btn);
+    btn.addEventListener("click", function () { loadOlderMessages(btn, wrap); });
     wrap.appendChild(btn);
     return wrap;
   }
 
-  // Fetch the page of messages just older than the ones on screen, prepend them to the open thread,
-  // and re-render — anchoring the scroll so the message the reader was looking at stays in place.
-  function loadOlderMessages(btn) {
+  function setLoadOlderLabel(btn) {
+    const total = currentThread && currentThread.message_count;
+    const loaded = (currentThread && currentThread.messages && currentThread.messages.length) || 0;
+    const remaining = typeof total === "number" && total > loaded ? total - loaded : 0;
+    btn.textContent = "";
+    btn.appendChild(el("span", "pf-v6-c-button__text",
+      remaining ? "Load older messages (" + remaining + ")" : "Load older messages"));
+  }
+
+  // Fetch the page of messages just older than the ones on screen and insert them above the existing
+  // cards, WITHOUT re-rendering the cards already on screen — so paging a long thread stays linear and
+  // the reader's expanded cards and scroll position are kept. Guarded against a stale response: a view
+  // generation (threadLoadSeq, bumped on every open/close) and the cursor identity both have to still
+  // match, so leaving and reopening the thread, or a double click, can't prepend a page twice.
+  function loadOlderMessages(btn, control) {
     if (!currentThread || !currentThread.older_cursor) return;
     const threadId = currentThread.thread_id;
     const cursor = currentThread.older_cursor;
+    const seq = threadLoadSeq;
     btn.disabled = true;
     btn.textContent = "";
     btn.appendChild(el("span", "pf-v6-c-button__text", "Loading…"));
@@ -3392,28 +3401,33 @@ if (typeof module !== "undefined" && module.exports) {
     const prevTop = detailContent.scrollTop;
     getJSON("/api/threads/" + encodeURIComponent(threadId) + "?before=" + encodeURIComponent(cursor))
       .then(function (res) {
-        // Ignore a stale response if the reader has since switched threads.
-        if (!currentThread || currentThread.thread_id !== threadId) return;
+        // Drop a response from a view since left/reopened, or whose cursor has already advanced.
+        if (seq !== threadLoadSeq || !currentThread || currentThread.thread_id !== threadId) return;
+        if (currentThread.older_cursor !== cursor) return;
         const older = (res && res.messages) || [];
         currentThread.messages = older.concat(currentThread.messages || []);
         currentThread.older_cursor = (res && res.older_cursor) || "";
         if (typeof (res && res.message_count) === "number") currentThread.message_count = res.message_count;
-        // Preserve which cards are open (by position), then re-render and put them back shifted down by
-        // the newly-prepended count, so the reader's expanded card and scroll position are kept.
-        const prevOpen = captureCardOpenState();
-        renderDetailBody();
-        if (prevOpen.length) {
-          const shifted = new Array(older.length).fill(false).concat(prevOpen);
-          restoreCardOpenState(shifted);
-        }
+        // Render only the new cards (older ones collapsed) and splice them in above the first existing
+        // card; the existing cards keep their DOM, expanded state and iframes untouched.
+        const summaryMode = viewMode === "summary";
+        const frag = document.createDocumentFragment();
+        older.forEach(function (m) { frag.appendChild(renderMessageCard(m, false, summaryMode)); });
+        detailContent.insertBefore(frag, detailContent.querySelector(".bento-msg"));
+        // Keep the reader anchored on the same message; drop or relabel the control.
         detailContent.scrollTop = detailContent.scrollHeight - prevHeight + prevTop;
+        if (currentThread.older_cursor) {
+          btn.disabled = false;
+          setLoadOlderLabel(btn);
+        } else {
+          control.remove();
+        }
       })
       .catch(function (err) {
         console.warn("Bento: load older messages failed", err);
-        if (currentThread && currentThread.thread_id === threadId) {
+        if (seq === threadLoadSeq && currentThread && currentThread.thread_id === threadId) {
           btn.disabled = false;
-          btn.textContent = "";
-          btn.appendChild(el("span", "pf-v6-c-button__text", "Load older messages"));
+          setLoadOlderLabel(btn);
         }
         showToast("Couldn't load older messages.", "danger");
       });

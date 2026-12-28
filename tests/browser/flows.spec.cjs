@@ -632,9 +632,27 @@ test("flow 15: a long thread loads a page at a time with Load older", async ({ p
   await expect.poll(() => page.locator("#detail-view .bento-msg").count()).toBe(50);
   await expect(page.locator("#detail-view .bento-load-older button")).toBeVisible();
 
+  // Expand the oldest loaded card and note its viewport position; both must survive loading older.
+  const anchor = page.locator("#detail-view .bento-msg").first();
+  await anchor.locator(".bento-msg__head").click();
+  await expect(anchor).toHaveClass(/is-open/);
+  const anchorText = (await anchor.locator(".bento-msg__name").first().innerText()).trim();
+  const anchorExact = new RegExp("^" + anchorText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$");
+  const yBefore = (await anchor.boundingBox()).y;
+
   // Loading older brings the remaining five messages in; the whole thread is now present and the
   // control is gone (the start of the thread is reached).
   await page.locator("#detail-view .bento-load-older button").click();
   await expect.poll(() => page.locator("#detail-view .bento-msg").count()).toBe(55);
   await expect(page.locator("#detail-view .bento-load-older")).toHaveCount(0);
+
+  // The card the reader had expanded is still expanded and still at the same place on screen: the
+  // existing cards were never re-rendered, and the scroll was anchored across the prepend.
+  const sameCard = page
+    .locator("#detail-view .bento-msg")
+    .filter({ has: page.locator(".bento-msg__name", { hasText: anchorExact }) })
+    .first();
+  await expect(sameCard).toHaveClass(/is-open/);
+  const yAfter = (await sameCard.boundingBox()).y;
+  expect(Math.abs(yAfter - yBefore)).toBeLessThan(4);
 });

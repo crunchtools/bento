@@ -1235,6 +1235,35 @@ def test_sync_reset_seeds_the_cache_with_the_inbox(app: BentoApp) -> None:
     assert data["tombstones"]["threads"] == []
 
 
+def test_sync_delta_caches_only_the_newest_page(app: BentoApp) -> None:
+    # The offline cache must not hold a whole long thread: the sync feed's cached detail carries just
+    # the newest page, with the full count and an older cursor so "Load older" can page the rest live.
+    app._store.update_settings({"thread_page_size": 10})
+    _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": f"m{i}",
+                "body_text": f"body {i}",
+                "source_thread_id": "LONG",
+            }
+            for i in range(25)
+        ],
+    )
+    store = app._store
+    mids = {
+        str(r["message_id"])
+        for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", ("gmail:LONG",))
+    }
+    store.set_inbox_truth("you@example.com", "gmail", mids, floor=_FLOOR)
+    detail = next(d for d in _sync(app)["details"] if d["thread_id"] == "gmail:LONG")
+    assert detail["message_count"] == 25
+    assert len(detail["messages"]) == 10  # only the newest page is cached
+    assert detail["older_cursor"]  # with a cursor to page the rest live
+
+
 def test_sync_cursor_progresses_and_only_returns_new_changes(app: BentoApp) -> None:
     _inbox_thread(app, "T1")
     first = _sync(app)
