@@ -49,6 +49,11 @@ const SLACK_MATCH = "https://app.slack.com/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
+// Each non-primary inbox category's authoritative membership, derived from the same full inbox read.
+const CATEGORY_TRUTH_PATH = "/api/category-truth";
+// The categories Bento owns as tabs. Primary is omitted: the server derives it as the inbox
+// remainder and rejects a "primary" truth post.
+const INBOX_CATEGORIES = ["promotions", "social", "updates", "forums"];
 // Drafts mirror read-only into Bento's Drafts folder; a full, complete read is the truth for it.
 const DRAFTS_TRUTH_PATH = "/api/drafts-truth";
 // Label ids: the few labels to learn on a full read, and where the learned ids go.
@@ -216,6 +221,25 @@ async function postInbox(account, read, full) {
     body: JSON.stringify({ account: account, source: "gmail", ids: read.ids,
       complete: full && read.complete === true, removals: full })
   });
+  // A full, complete, non-empty inbox read is authoritative across every category: set each
+  // non-primary category's membership from it so new promotional mail lands under Promotions (and
+  // leaves Primary), and mail Gmail moved between tabs follows. An empty per-category set is posted
+  // too, so a category Gmail emptied is cleared; but the whole read being empty is skipped (same
+  // guard as inbox-truth -- a failed scrape must never clear the tabs). The server rejects an
+  // incomplete sweep, so this only fires when the read paged the whole window.
+  if (full && read.complete === true && read.ids.length) {
+    const categories = read.categories && typeof read.categories === "object" ? read.categories : {};
+    // The four categories are independent, so set them concurrently rather than one round trip each.
+    await Promise.all(INBOX_CATEGORIES.map((token) => {
+      const ids = Array.isArray(categories[token]) ? categories[token] : [];
+      return bentoFetch(CATEGORY_TRUTH_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account: account, source: "gmail", category: token,
+          ids: ids, complete: true })
+      });
+    }));
+  }
 }
 
 // Hand Bento rows from a read. ``labelTruth``: a full inbox read's rows carry Gmail's labels as the
@@ -258,8 +282,15 @@ async function syncInboxes(full) {
     const tabs = await openGmailTabs();
     for (const [account, tabId] of tabs) {
       const read = await readListInTab(tabId, "BENTO_READ_INBOX", cutoffMs);
-      workerDiag("gmail-inbox", { account: account, full: full, ok: read.ok === true, error: read.error || "",
-        messages: Array.isArray(read.ids) ? read.ids.length : 0, complete: read.complete === true });
+      const inboxDiag = { account: account, full: full, ok: read.ok === true, error: read.error || "",
+        messages: Array.isArray(read.ids) ? read.ids.length : 0, complete: read.complete === true };
+      // Content-free confirmation of which internal label ids mark the categories on the live tab:
+      // flatten the tally to scalar "cat_<labelid>" keys, because /api/diag collapses a nested object
+      // to just a length (so a nested shapes object would be invisible). Label ids only, no content.
+      Object.keys(read.categoryShapes || {}).forEach((label) => {
+        inboxDiag["cat_" + label] = read.categoryShapes[label];
+      });
+      workerDiag("gmail-inbox", inboxDiag);
       if (read.ok && full) await learnLabelIds(account, tabId);
       if (read.ok) await postInbox(account, read, full);
       if (read.ok && full) {

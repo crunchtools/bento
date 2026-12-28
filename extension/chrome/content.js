@@ -21,6 +21,52 @@ function bentoWhoamiReply(account, state) {
   return { account: account, session: !!(state && state.session === true) };
 }
 
+// Gmail's internal web-sync label ids (the ^-prefixed strings in a message's label list, m[10])
+// that mark an inbox category, mapped to the #category token the server knows (store.py
+// CATEGORY_LABEL_PATHS). Gmail has used two families over the years -- the current ^smartlabel_*
+// ids and the older ^sq_ig_i_* ids -- so both are matched: a vocabulary shift must not silently drop
+// the tabs again (which is exactly what the move off the #category DOM scrape did). Primary
+// (^..._personal) is the inbox remainder and is deliberately absent -- the server derives it and
+// rejects a "primary" truth post. The exact live strings are confirmed by the categoryShapes diag.
+var BENTO_CATEGORY_SYNC_LABELS = {
+  "^smartlabel_promo": "promotions",
+  "^sq_ig_i_promo": "promotions",
+  "^smartlabel_social": "social",
+  "^sq_ig_i_social": "social",
+  "^smartlabel_notification": "updates",
+  "^sq_ig_i_notification": "updates",
+  "^smartlabel_group": "forums",
+  "^sq_ig_i_group": "forums"
+};
+
+// Label strings that look like a category marker, for the content-free categoryShapes confirmation
+// tally (not the mapping): the two known families plus any id carrying a category word, so an
+// unrecognised scheme still shows up in the diag log rather than vanishing. Label ids only.
+var BENTO_CATEGORY_HINT_RE = /^\^(smartlabel|sq_ig)|promo|social|notif|group|forum|updat|person|categ/i;
+
+// Categorise one inbox read for the per-category truth and the content-free confirmation diag.
+// ``cells`` is the read's messages as {hex, labels}. Returns {categories, categoryShapes}: categories
+// ({token: [hex...]}) carries every non-primary category (empty when it has no mail) so a complete
+// read clears a category Gmail emptied, not just adds to a full one; categoryShapes tallies each
+// category-looking label id seen (ids only, never content) so the live strings are confirmed, and a
+// label from an unrecognised family is still tallied even though it maps to no category. A message
+// sits in at most one non-primary category; label order breaks a tie, and Primary is never emitted
+// (the server derives it as the inbox remainder). Pure and exported for node:test.
+function bentoInboxCategories(cells) {
+  var categories = { promotions: [], social: [], updates: [], forums: [] };
+  var categoryShapes = {};
+  (Array.isArray(cells) ? cells : []).forEach(function (cell) {
+    var labels = cell && Array.isArray(cell.labels) ? cell.labels : [];
+    var token = "";
+    for (var i = 0; i < labels.length && !token; i++) token = BENTO_CATEGORY_SYNC_LABELS[labels[i]] || "";
+    if (token && categories[token] && cell.hex) categories[token].push(cell.hex);
+    labels.forEach(function (l) {
+      if (BENTO_CATEGORY_HINT_RE.test(l)) categoryShapes[l] = (categoryShapes[l] || 0) + 1;
+    });
+  });
+  return { categories: categories, categoryShapes: categoryShapes };
+}
+
 (function () {
   "use strict";
 
@@ -1021,9 +1067,32 @@ function bentoWhoamiReply(account, state) {
     return sendToGmail(a, "mutate", { changes: changes }, changes.length, { dry_run_labels: dryRunLabels });
   }
 
+  // One /api/ingest row from a parsed sync message, shared by the inbox/sent read and the drafts read
+  // (which differ only in subject source, thread fallback and unread), so the row shape lives in one
+  // place. Body fields are empty here; they are backfilled later.
+  function gmailRow(subject, hex, threadHex, m, unread) {
+    return {
+      source: "gmail",
+      source_message_id: hex,
+      source_thread_id: threadHex,
+      from_name: m.name,
+      from_address: m.email,
+      subject: subject,
+      unread: unread,
+      // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
+      gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
+      ts: m.ts ? m.ts / 1000 : null,
+      snippet: m.snippet,
+      body_text: "",
+      body_html: "",
+      eml: ""
+    };
+  }
+
   // One Gmail search (in:inbox, in:sent) since cutoffMs, in one list request: every message of every
-  // matching thread. Returns {ok, error, rows, ids, complete}: rows for /api/ingest, ids (legacy
-  // hex) for the inbox truth.
+  // matching thread. Returns {ok, error, rows, ids, categories, categoryShapes, complete}: rows for
+  // /api/ingest, ids (legacy hex) for the inbox truth, categories ({token: [hex...]}) for the
+  // per-category truth, categoryShapes a content-free tally of category-looking label ids seen.
   function readGmailList(folderQuery, cutoffMs) {
     var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
     var query = folderQuery + (afterSec ? " after:" + afterSec : "");
@@ -1033,31 +1102,22 @@ function bentoWhoamiReply(account, state) {
       }
       var rows = [];
       var ids = [];
+      // Each message as {hex, labels} for the per-category truth and the category-shapes diag, both
+      // derived once from this complete read by bentoInboxCategories.
+      var cells = [];
       resp.threads.forEach(function (t) {
         var threadHex = decimalToHex(t.thread);
         t.messages.forEach(function (m) {
           var hex = decimalToHex(m.id);
           if (!hex || !threadHex) return;
           ids.push(hex);
-          rows.push({
-            source: "gmail",
-            source_message_id: hex,
-            source_thread_id: threadHex,
-            from_name: m.name,
-            from_address: m.email,
-            subject: t.subject,
-            unread: m.labels.indexOf("^u") >= 0,
-            // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
-            gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
-            ts: m.ts ? m.ts / 1000 : null,
-            snippet: m.snippet,
-            body_text: "",
-            body_html: "",
-            eml: ""
-          });
+          cells.push({ hex: hex, labels: m.labels });
+          rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
         });
       });
-      return { ok: true, error: "", rows: rows, ids: ids, complete: resp.threads.length < INBOX_LIST_MAX };
+      var cats = bentoInboxCategories(cells);
+      return { ok: true, error: "", rows: rows, ids: ids, categories: cats.categories,
+        categoryShapes: cats.categoryShapes, complete: resp.threads.length < INBOX_LIST_MAX };
     });
   }
 
@@ -1084,22 +1144,7 @@ function bentoWhoamiReply(account, state) {
           // message's own hex rather than drop the draft for lack of a thread.
           var threadHex = (t.thread && decimalToHex(t.thread)) || hex;
           ids.push(hex);
-          rows.push({
-            source: "gmail",
-            source_message_id: hex,
-            source_thread_id: threadHex,
-            from_name: m.name,
-            from_address: m.email,
-            subject: t.subject,
-            unread: false,
-            // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
-            gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
-            ts: m.ts ? m.ts / 1000 : null,
-            snippet: m.snippet,
-            body_text: "",
-            body_html: "",
-            eml: ""
-          });
+          rows.push(gmailRow(t.subject, hex, threadHex, m, false));
         });
       });
       return { ok: true, error: "", rows: rows, ids: ids,
@@ -1384,5 +1429,9 @@ function bentoWhoamiReply(account, state) {
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { notReadyResults: bentoNotReadyResults, whoamiReply: bentoWhoamiReply };
+  module.exports = {
+    notReadyResults: bentoNotReadyResults,
+    whoamiReply: bentoWhoamiReply,
+    inboxCategories: bentoInboxCategories
+  };
 }

@@ -71,3 +71,86 @@ test("openGmailTabs: a discarded tab or one that never answers is left out", asy
   const byAccount = await worker.openGmailTabs();
   assert.equal(byAccount.size, 0);
 });
+
+// A worker whose fetch records every request (method, path without the version tag, parsed JSON
+// body) and answers 200, so a post sequence can be asserted. Only the fields postInbox needs are
+// mocked; everything else is a no-op, as in loadWorker.
+function loadWorkerRecording(calls) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
+    storage: { local: { get: noop, set: () => Promise.resolve() },
+      session: { get: noop, set: () => Promise.resolve() } },
+    tabs: { query: (filter, cb) => cb([]), sendMessage: noop, reload: noop },
+  };
+  const fetch = (url, opts) => {
+    const path = String(url).replace(/[?&]v=[^&]*/, "");
+    calls.push({ method: (opts && opts.method) || "GET", path: path,
+      body: opts && opts.body ? JSON.parse(opts.body) : null });
+    return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return context;
+}
+
+function categoryTruthCalls(calls) {
+  return calls.filter((c) => c.path.endsWith("/api/category-truth")).map((c) => c.body);
+}
+
+test("postInbox: a full, complete, non-empty read posts each non-primary category's truth", async () => {
+  const calls = [];
+  const worker = loadWorkerRecording(calls);
+  const read = {
+    ok: true, complete: true,
+    ids: ["a1", "a2", "a3"],
+    rows: [{ source_message_id: "a1" }, { source_message_id: "a2" }, { source_message_id: "a3" }],
+    categories: { promotions: ["a1"], social: ["a2"], updates: [], forums: [] },
+  };
+  await worker.postInbox("you@example.com", read, true);
+  const cats = categoryTruthCalls(calls);
+  // One post per category Bento owns, Primary never among them.
+  assert.deepEqual(cats.map((b) => b.category), ["promotions", "social", "updates", "forums"]);
+  for (const b of cats) {
+    assert.equal(b.account, "you@example.com");
+    assert.equal(b.source, "gmail");
+    assert.equal(b.complete, true); // a complete read is authoritative, so removals apply server-side
+  }
+  assert.deepEqual(cats.find((b) => b.category === "promotions").ids, ["a1"]);
+  assert.deepEqual(cats.find((b) => b.category === "social").ids, ["a2"]);
+  // An empty category is still posted, so a category Gmail emptied is cleared.
+  assert.deepEqual(cats.find((b) => b.category === "updates").ids, []);
+});
+
+test("postInbox: a quick (add-only) read never posts category truth", async () => {
+  const calls = [];
+  const worker = loadWorkerRecording(calls);
+  const read = { ok: true, complete: true, ids: ["a1"], rows: [{ source_message_id: "a1" }],
+    categories: { promotions: ["a1"], social: [], updates: [], forums: [] } };
+  await worker.postInbox("you@example.com", read, false);
+  assert.deepEqual(categoryTruthCalls(calls), []);
+});
+
+test("postInbox: an incomplete full read never posts category truth (would be half the inbox)", async () => {
+  const calls = [];
+  const worker = loadWorkerRecording(calls);
+  const read = { ok: true, complete: false, ids: ["a1"], rows: [{ source_message_id: "a1" }],
+    categories: { promotions: ["a1"], social: [], updates: [], forums: [] } };
+  await worker.postInbox("you@example.com", read, true);
+  assert.deepEqual(categoryTruthCalls(calls), []);
+});
+
+test("postInbox: an empty full read never posts category truth (a failed scrape must not clear tabs)", async () => {
+  const calls = [];
+  const worker = loadWorkerRecording(calls);
+  const read = { ok: true, complete: true, ids: [], rows: [],
+    categories: { promotions: [], social: [], updates: [], forums: [] } };
+  await worker.postInbox("you@example.com", read, true);
+  assert.deepEqual(categoryTruthCalls(calls), []);
+});

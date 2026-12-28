@@ -117,6 +117,14 @@ path = "src/bento/cli.py"
 justification = "The subcommand builders (_add_draft_parser, _add_serve_parser) and the shared _add_common_args are each a run of argparse add_argument calls, so the copy-paste detector reads their shape as identical even though each configures different flags. The genuinely shared flags (--config, --verbose) are already factored into _add_common_args; the rest are per-command and cannot be deduplicated without an indirection that reads worse than the flat calls."
 classification = "by_design"
 
+# -- the two deliberate sync-read entry points, kept separate by design (a2744) --
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/content.js"
+pattern = "readGmailList"
+justification = "readGmailList (in:inbox/in:sent) and readGmailDrafts (in:draft) are the two deliberate sync-read entry points, kept separate by design (a2744) so the normal path is untouched by the draft-tolerant one -- the same normal-vs-draft split the gmail-sync parseThreads/parseDrafts pair carries. The genuinely shared part, the /api/ingest row shape, is already factored into the one gmailRow builder they both call; what remains similar is the unavoidable read skeleton (query, one list request, status guard, per-message loop, return), while they differ in the query, the thread-id fallback, unread, the category truth, and the draft id-shape tally. Merging them behind a flag would read worse than the two flat readers."
+classification = "by_design"
+
 # -- per-method route dispatchers, called from the request dispatcher --
 [[exceptions]]
 check = "EV010-single_use_helpers"
