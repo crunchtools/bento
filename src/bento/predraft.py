@@ -219,8 +219,7 @@ def _log_dry_run(thread: Thread, decision: ReplyDecision, summary: str, body: st
     if log.isEnabledFor(logging.DEBUG):
         preview = reply if len(reply) <= _PREVIEW_CHARS else reply[:_PREVIEW_CHARS] + "\n[...]"
         log.debug(
-            "WOULD DRAFT [%s]\n  from: %s\n  subject: %s\n  summary: %s\n"
-            "  --- reply ---\n%s\n  --- end reply ---",
+            "WOULD DRAFT [%s]\n  from: %s\n  subject: %s\n  summary: %s\n  --- reply ---\n%s\n  --- end reply ---",
             thread.thread_id,
             thread.latest.sender,
             thread.subject[:70],

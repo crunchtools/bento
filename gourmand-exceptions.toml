@@ -31,6 +31,13 @@ path = "src/bento/config.py"
 justification = "ANTHROPIC_VERTEX_PROJECT_ID is the standard Vertex ADC project variable (DESIGN.md §4.2); BENTO_CONFIG is the documented config-path override. Both are documented in bento.toml and the README, and are the normal credential/config inputs for a container, not undocumented behavior switches."
 classification = "by_design"
 
+# -- the same documented Vertex ADC project var, used as the web server's fallback project --
+[[exceptions]]
+check = "EV013-hidden_env_config"
+path = "src/bento/summarize.py"
+justification = "ANTHROPIC_VERTEX_PROJECT_ID is the standard Vertex ADC project variable (DESIGN.md §4.2, README), the same documented input config.py already carries an EV013 exception for. summarize reads it only as the fallback project for the Vertex client when a settings row pins none, so no project id is baked into this public repo."
+classification = "by_design"
+
 # -- an MCP protocol revision identifier, not a calendar year --
 [[exceptions]]
 check = "CQ013-hardcoded_years"

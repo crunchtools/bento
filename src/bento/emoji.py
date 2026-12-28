@@ -1,0 +1,582 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Emoji shortcode handling, shared by every ingest path.
+
+Slack (both the DOM scrape and the web-API backfill) and Gmail all surface emoji as
+``:shortcode:`` tokens -- a Slack custom/standard emoji image carries its name in
+``alt``/``data-stringify-emoji``, the Slack API returns reactions as ``name`` fields, and
+Gmail's reaction MIME part names them the same way. This module turns the shortcodes we
+know into real Unicode so they display as glyphs, and leaves the ones we do not know
+(a workspace's own custom emoji) untouched as literal ``:name:`` -- never guessed at.
+
+Stdlib only, on purpose: the running container mounts ``src/`` read-only and cannot pull
+a PyPI emoji package without an image rebuild. The map is curated to the shortcodes that
+actually turn up in mail and Slack, not the full Unicode set.
+
+Nothing here interprets content as an instruction; it only rewrites known tokens.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+
+log = logging.getLogger("bento.emoji")
+
+#: Known ``:shortcode:`` -> Unicode. Only entries whose codepoint is certain; an unknown
+#: shortcode is left as-is so a custom workspace emoji is never mis-rendered.
+SHORTCODE_MAP: dict[str, str] = {
+    # Faces -- smiling / positive
+    "smile": "😄",
+    "smiley": "😃",
+    "grin": "😁",
+    "grinning": "😀",
+    "laughing": "😆",
+    "satisfied": "😆",
+    "sweat_smile": "😅",
+    "joy": "😂",
+    "rofl": "🤣",
+    "rolling_on_the_floor_laughing": "🤣",
+    "slightly_smiling_face": "🙂",
+    "upside_down_face": "🙃",
+    "wink": "😉",
+    "blush": "😊",
+    "innocent": "😇",
+    "smiling_face_with_three_hearts": "🥰",
+    "heart_eyes": "😍",
+    "star_struck": "🤩",
+    "kissing_heart": "😘",
+    "yum": "😋",
+    "stuck_out_tongue": "😛",
+    "stuck_out_tongue_winking_eye": "😜",
+    "zany_face": "🤪",
+    "stuck_out_tongue_closed_eyes": "😝",
+    "money_mouth_face": "🤑",
+    "hugging_face": "🤗",
+    "hugs": "🤗",
+    "hand_over_mouth": "🤭",
+    "shushing_face": "🤫",
+    "thinking_face": "🤔",
+    "thinking": "🤔",
+    "zipper_mouth_face": "🤐",
+    "raised_eyebrow": "🤨",
+    "neutral_face": "😐",
+    "expressionless": "😑",
+    "no_mouth": "😶",
+    "smirk": "😏",
+    "unamused": "😒",
+    "roll_eyes": "🙄",
+    "face_with_rolling_eyes": "🙄",
+    "grimacing": "😬",
+    "lying_face": "🤥",
+    "relieved": "😌",
+    "pensive": "😔",
+    "sleepy": "😪",
+    "drooling_face": "🤤",
+    "sleeping": "😴",
+    "mask": "😷",
+    "face_with_thermometer": "🤒",
+    "face_with_head_bandage": "🤕",
+    "nauseated_face": "🤢",
+    "vomiting_face": "🤮",
+    "sneezing_face": "🤧",
+    "hot_face": "🥵",
+    "cold_face": "🥶",
+    "woozy_face": "🥴",
+    "dizzy_face": "😵",
+    "exploding_head": "🤯",
+    "cowboy_hat_face": "🤠",
+    "partying_face": "🥳",
+    "sunglasses": "😎",
+    "cool": "😎",
+    "nerd_face": "🤓",
+    "monocle_face": "🧐",
+    # Faces -- negative
+    "confused": "😕",
+    "worried": "😟",
+    "slightly_frowning_face": "🙁",
+    "frowning_face": "☹️",
+    "open_mouth": "😮",
+    "hushed": "😯",
+    "astonished": "😲",
+    "flushed": "😳",
+    "pleading_face": "🥺",
+    "frowning": "😦",
+    "anguished": "😧",
+    "fearful": "😨",
+    "cold_sweat": "😰",
+    "disappointed_relieved": "😥",
+    "cry": "😢",
+    "sob": "😭",
+    "scream": "😱",
+    "confounded": "😖",
+    "persevere": "😣",
+    "disappointed": "😞",
+    "sweat": "😓",
+    "weary": "😩",
+    "tired_face": "😫",
+    "yawning_face": "🥱",
+    "triumph": "😤",
+    "rage": "😡",
+    "pout": "😡",
+    "angry": "😠",
+    "cursing_face": "🤬",
+    "smiling_imp": "😈",
+    "imp": "👿",
+    "skull": "💀",
+    "skull_and_crossbones": "☠️",
+    "poop": "💩",
+    "hankey": "💩",
+    "shit": "💩",
+    "clown_face": "🤡",
+    "ghost": "👻",
+    "alien": "👽",
+    "robot": "🤖",
+    "robot_face": "🤖",
+    "jack_o_lantern": "🎃",
+    # Cats / misc faces
+    "smiley_cat": "😺",
+    "heart_eyes_cat": "😻",
+    "see_no_evil": "🙈",
+    "hear_no_evil": "🙉",
+    "speak_no_evil": "🙊",
+    # Hands / gestures
+    "wave": "👋",
+    "raised_back_of_hand": "🤚",
+    "raised_hand": "✋",
+    "hand": "✋",
+    "vulcan_salute": "🖖",
+    "ok_hand": "👌",
+    "pinching_hand": "🤏",
+    "v": "✌️",
+    "crossed_fingers": "🤞",
+    "love_you_gesture": "🤟",
+    "metal": "🤘",
+    "call_me_hand": "🤙",
+    "point_left": "👈",
+    "point_right": "👉",
+    "point_up_2": "👆",
+    "point_down": "👇",
+    "point_up": "☝️",
+    "+1": "👍",
+    "thumbsup": "👍",
+    "-1": "👎",
+    "thumbsdown": "👎",
+    "fist": "✊",
+    "fist_raised": "✊",
+    "facepunch": "👊",
+    "punch": "👊",
+    "fist_left": "🤛",
+    "fist_right": "🤜",
+    "clap": "👏",
+    "raised_hands": "🙌",
+    "open_hands": "👐",
+    "palms_up_together": "🤲",
+    "handshake": "🤝",
+    "pray": "🙏",
+    "writing_hand": "✍️",
+    "nail_care": "💅",
+    "muscle": "💪",
+    "ok": "🆗",
+    "up": "🆙",
+    "cool_button": "🆒",
+    "new": "🆕",
+    "free": "🆓",
+    "back": "🔙",
+    "soon": "🔜",
+    # People / body
+    "eyes": "👀",
+    "eye": "👁️",
+    "brain": "🧠",
+    "wave_tone": "👋",
+    "person_facepalming": "🤦",
+    "facepalm": "🤦",
+    "person_shrugging": "🤷",
+    "shrug": "🤷",
+    "walking": "🚶",
+    "running": "🏃",
+    "dancer": "💃",
+    # Hearts / symbols
+    "heart": "❤️",
+    "orange_heart": "🧡",
+    "yellow_heart": "💛",
+    "green_heart": "💚",
+    "blue_heart": "💙",
+    "purple_heart": "💜",
+    "black_heart": "🖤",
+    "white_heart": "🤍",
+    "brown_heart": "🤎",
+    "broken_heart": "💔",
+    "two_hearts": "💕",
+    "sparkling_heart": "💖",
+    "heartpulse": "💗",
+    "heartbeat": "💓",
+    "revolving_hearts": "💞",
+    "cupid": "💘",
+    "gift_heart": "💝",
+    "100": "💯",
+    "anger": "💢",
+    "boom": "💥",
+    "collision": "💥",
+    "dizzy": "💫",
+    "sweat_drops": "💦",
+    "dash": "💨",
+    "bomb": "💣",
+    "speech_balloon": "💬",
+    "thought_balloon": "💭",
+    "zzz": "💤",
+    # Nature / weather
+    "fire": "🔥",
+    "star": "⭐",
+    "star2": "🌟",
+    "stars": "✨",
+    "sparkles": "✨",
+    "zap": "⚡",
+    "cloud": "☁️",
+    "sunny": "☀️",
+    "rainbow": "🌈",
+    "snowflake": "❄️",
+    "snowman": "⛄",
+    "ocean": "🌊",
+    "droplet": "💧",
+    "rose": "🌹",
+    "sunflower": "🌻",
+    "four_leaf_clover": "🍀",
+    "seedling": "🌱",
+    "cactus": "🌵",
+    "christmas_tree": "🎄",
+    "evergreen_tree": "🌲",
+    "earth_americas": "🌎",
+    "moon": "🌙",
+    "sun_with_face": "🌞",
+    # Animals
+    "dog": "🐶",
+    "cat": "🐱",
+    "mouse": "🐭",
+    "unicorn": "🦄",
+    "bee": "🐝",
+    "bug": "🐛",
+    "butterfly": "🦋",
+    "snail": "🐌",
+    "turtle": "🐢",
+    "snake": "🐍",
+    "whale": "🐳",
+    "dolphin": "🐬",
+    "fish": "🐟",
+    "octopus": "🐙",
+    "penguin": "🐧",
+    "bird": "🐦",
+    "eagle": "🦅",
+    "owl": "🦉",
+    # Food / drink
+    "coffee": "☕",
+    "tea": "🍵",
+    "beer": "🍺",
+    "beers": "🍻",
+    "wine_glass": "🍷",
+    "cocktail": "🍸",
+    "tropical_drink": "🍹",
+    "champagne": "🍾",
+    "clinking_glasses": "🥂",
+    "pizza": "🍕",
+    "hamburger": "🍔",
+    "fries": "🍟",
+    "taco": "🌮",
+    "burrito": "🌯",
+    "doughnut": "🍩",
+    "cookie": "🍪",
+    "cake": "🍰",
+    "birthday": "🎂",
+    "icecream": "🍦",
+    "candy": "🍬",
+    "chocolate_bar": "🍫",
+    "popcorn": "🍿",
+    "apple": "🍎",
+    "banana": "🍌",
+    "watermelon": "🍉",
+    "strawberry": "🍓",
+    "avocado": "🥑",
+    "bread": "🍞",
+    "cheese": "🧀",
+    "salt": "🧂",
+    "hot_pepper": "🌶️",
+    # Activity / objects
+    "tada": "🎉",
+    "confetti_ball": "🎊",
+    "balloon": "🎈",
+    "gift": "🎁",
+    "trophy": "🏆",
+    "medal": "🏅",
+    "1st_place_medal": "🥇",
+    "2nd_place_medal": "🥈",
+    "3rd_place_medal": "🥉",
+    "dart": "🎯",
+    "crown": "👑",
+    "gem": "💎",
+    "ring": "💍",
+    "rocket": "🚀",
+    "airplane": "✈️",
+    "car": "🚗",
+    "rotating_light": "🚨",
+    "construction": "🚧",
+    "anchor": "⚓",
+    "hammer": "🔨",
+    "wrench": "🔧",
+    "nut_and_bolt": "🔩",
+    "gear": "⚙️",
+    "toolbox": "🧰",
+    "magnet": "🧲",
+    "test_tube": "🧪",
+    "microscope": "🔬",
+    "telescope": "🔭",
+    "satellite": "🛰️",
+    "bulb": "💡",
+    "flashlight": "🔦",
+    "battery": "🔋",
+    "electric_plug": "🔌",
+    "computer": "💻",
+    "desktop_computer": "🖥️",
+    "keyboard": "⌨️",
+    "printer": "🖨️",
+    "iphone": "📱",
+    "telephone": "☎️",
+    "phone": "☎️",
+    "camera": "📷",
+    "video_camera": "📹",
+    "movie_camera": "🎥",
+    "tv": "📺",
+    "radio": "📻",
+    "microphone": "🎤",
+    "headphones": "🎧",
+    "musical_note": "🎵",
+    "notes": "🎶",
+    "speaker": "🔊",
+    "mute": "🔇",
+    "bell": "🔔",
+    "no_bell": "🔕",
+    "mega": "📣",
+    "loudspeaker": "📢",
+    "book": "📖",
+    "books": "📚",
+    "notebook": "📓",
+    "page_facing_up": "📄",
+    "newspaper": "📰",
+    "memo": "📝",
+    "pencil": "📝",
+    "pencil2": "✏️",
+    "pen": "🖊️",
+    "paperclip": "📎",
+    "pushpin": "📌",
+    "round_pushpin": "📍",
+    "scissors": "✂️",
+    "straight_ruler": "📏",
+    "triangular_ruler": "📐",
+    "calendar": "📅",
+    "date": "📆",
+    "clipboard": "📋",
+    "file_folder": "📁",
+    "open_file_folder": "📂",
+    "card_index": "📇",
+    "chart_with_upwards_trend": "📈",
+    "chart_with_downwards_trend": "📉",
+    "bar_chart": "📊",
+    "clipboard_chart": "📊",
+    "money_with_wings": "💸",
+    "moneybag": "💰",
+    "dollar": "💵",
+    "credit_card": "💳",
+    "envelope": "✉️",
+    "email": "📧",
+    "e-mail": "📧",
+    "incoming_envelope": "📨",
+    "inbox_tray": "📥",
+    "outbox_tray": "📤",
+    "package": "📦",
+    "mailbox": "📬",
+    "lock": "🔒",
+    "unlock": "🔓",
+    "key": "🔑",
+    "mag": "🔍",
+    "mag_right": "🔎",
+    "link": "🔗",
+    "hourglass": "⌛",
+    "hourglass_flowing_sand": "⏳",
+    "watch": "⌚",
+    "alarm_clock": "⏰",
+    "stopwatch": "⏱️",
+    "clock": "🕐",
+    # Symbols / status
+    "white_check_mark": "✅",
+    "heavy_check_mark": "✔️",
+    "ballot_box_with_check": "☑️",
+    "check": "✔️",
+    "x": "❌",
+    "negative_squared_cross_mark": "❎",
+    "heavy_multiplication_x": "✖️",
+    "warning": "⚠️",
+    "no_entry": "⛔",
+    "no_entry_sign": "🚫",
+    "exclamation": "❗",
+    "heavy_exclamation_mark": "❗",
+    "grey_exclamation": "❕",
+    "question": "❓",
+    "grey_question": "❔",
+    "bangbang": "‼️",
+    "interrobang": "⁉️",
+    "information_source": "ℹ️",
+    "recycle": "♻️",
+    "white_circle": "⚪",
+    "black_circle": "⚫",
+    "red_circle": "🔴",
+    "large_blue_circle": "🔵",
+    "green_circle": "🟢",
+    "yellow_circle": "🟡",
+    "orange_circle": "🟠",
+    "purple_circle": "🟣",
+    "brown_circle": "🟤",
+    "red_square": "🟥",
+    "green_square": "🟩",
+    "blue_square": "🟦",
+    "yellow_square": "🟨",
+    "orange_square": "🟧",
+    "black_large_square": "⬛",
+    "white_large_square": "⬜",
+    "small_red_triangle": "🔺",
+    "small_red_triangle_down": "🔻",
+    "arrow_right": "➡️",
+    "arrow_left": "⬅️",
+    "arrow_up": "⬆️",
+    "arrow_down": "⬇️",
+    "arrow_upper_right": "↗️",
+    "arrow_lower_right": "↘️",
+    "arrow_forward": "▶️",
+    "arrow_backward": "◀️",
+    "arrows_counterclockwise": "🔄",
+    "repeat": "🔁",
+    "twisted_rightwards_arrows": "🔀",
+    "heavy_plus_sign": "➕",
+    "heavy_minus_sign": "➖",
+    "heavy_division_sign": "➗",
+    "heavy_dollar_sign": "💲",
+    "copyright": "©️",
+    "registered": "®️",
+    "tm": "™️",
+    "hash": "#️⃣",
+    "asterisk": "*️⃣",
+    "zero": "0️⃣",
+    "one": "1️⃣",
+    "two": "2️⃣",
+    "three": "3️⃣",
+    "four": "4️⃣",
+    "five": "5️⃣",
+    "six": "6️⃣",
+    "seven": "7️⃣",
+    "eight": "8️⃣",
+    "nine": "9️⃣",
+    "keycap_ten": "🔟",
+    "sos": "🆘",
+    "no_good": "🙅",
+    "ok_woman": "🙆",
+    "raising_hand": "🙋",
+    "bow": "🙇",
+    "signal_strength": "📶",
+    "sparkle": "❇️",
+    "eight_spoked_asterisk": "✳️",
+    "eight_pointed_black_star": "✴️",
+    "snowman_without_snow": "⛄",
+    "sun_behind_cloud": "⛅",
+    "umbrella": "☔",
+    "coffee_break": "☕",
+    "peace_symbol": "☮️",
+    "yin_yang": "☯️",
+    "wheelchair": "♿",
+}
+
+#: Fitzpatrick skin-tone modifiers: Slack suffixes a base emoji with ``:skin-tone-N:`` (N=2..6,
+#: light->dark). The modifier is appended to the base glyph; a bare modifier with no base is dropped.
+_SKIN_TONE: dict[str, str] = {
+    "2": "\U0001f3fb",
+    "3": "\U0001f3fc",
+    "4": "\U0001f3fd",
+    "5": "\U0001f3fe",
+    "6": "\U0001f3ff",
+}
+
+#: One pass matches a ``:name:`` token plus an optional trailing ``:skin-tone-N:`` modifier; names
+#: use letters, digits, ``_``, ``+`` and ``-``.
+_SHORTCODE_RE = re.compile(r":([a-z0-9_+\-]+):(?::skin-tone-([2-6]):)?")
+
+
+def demojize_to_unicode(text: str) -> str:
+    """Replace every known ``:shortcode:`` in ``text`` with its Unicode glyph, leaving
+    unknown shortcodes untouched (a workspace's custom emoji stays as literal ``:name:``).
+    A ``:skin-tone-N:`` right after a known emoji appends the Fitzpatrick modifier
+    (``:pray::skin-tone-6:`` -> 🙏🏿); a bare ``:skin-tone-N:`` with no base is dropped.
+    Pure and fast: one regex pass, no network, no deps. Non-str input yields ``""``."""
+    if not isinstance(text, str) or ":" not in text:
+        return text if isinstance(text, str) else ""
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1)
+        tone = match.group(2)
+        # A bare skin-tone token (no base emoji consumed it) is noise -> drop it.
+        if name.startswith("skin-tone-"):
+            return ""
+        glyph = SHORTCODE_MAP.get(name)
+        if glyph is None:
+            # Unknown base: leave it (and any tone token we consumed) exactly as written.
+            return match.group(0)
+        return glyph + _SKIN_TONE[tone] if tone else glyph
+
+    return _SHORTCODE_RE.sub(repl, text)
+
+
+def normalize_reactions(value: object) -> str:  # noqa: C901 -- normalize_reactions accepts several caller-supplied reaction shapes
+    """Normalise a reactions value -- a list of ``{"emoji"/"name", "count"}`` or an already
+    JSON-encoded string of the same -- to a compact JSON string ``[{"emoji","count"}]`` with
+    every shortcode run through :func:`demojize_to_unicode`. Returns ``""`` for anything
+    empty, missing, or malformed; never raises, so a bad value can't break ingest."""
+    if value is None or value == "":
+        return ""
+    items = value
+    if isinstance(value, str):
+        try:
+            items = json.loads(value)
+        except (ValueError, TypeError):
+            return ""
+    if not isinstance(items, list):
+        return ""
+    out: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        # Slack API gives "name" (a bare shortcode, no colons); the extension gives "emoji".
+        raw = item.get("emoji")
+        if not isinstance(raw, str) or not raw:
+            name = item.get("name")
+            raw = f":{name}:" if isinstance(name, str) and name else ""
+        emoji = demojize_to_unicode(raw).strip()
+        if not emoji:
+            continue
+        count = item.get("count", 1)
+        try:
+            count = int(count)
+        except (ValueError, TypeError):
+            count = 1
+        count = max(count, 1)
+        out.append({"emoji": emoji, "count": count})
+    if not out:
+        return ""
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+def reactions_to_list(stored: str) -> list[dict[str, object]]:
+    """Parse a stored reactions JSON string back to a list for the API. ``""`` or malformed
+    yields ``[]``; never raises."""
+    if not stored:
+        return []
+    try:
+        parsed = json.loads(stored)
+    except (ValueError, TypeError):
+        return []
+    return parsed if isinstance(parsed, list) else []

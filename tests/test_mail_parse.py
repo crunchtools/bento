@@ -28,12 +28,12 @@ BATCH = """Retrieved 2 messages:
 
 Message ID: 1a28e7d4510e4752
 Subject: Re: Great Meeting You!
-From: Henry Trowbridge <henry.trowbridge2@gmail.com>
+From: Ada Fictional <ada@example.com>
 Date: Sat, 19 Dec 2026 08:28:12 -0500
-Message-ID: <CAHG7gd_uJgh@mail.gmail.com>
-In-Reply-To: <CA+=sWc3je7@mail.gmail.com>
-References: <a@mail.gmail.com> <b@mail.gmail.com>
-To: Scott McCarty <scott.mccarty@gmail.com>
+Message-ID: <CAHG7gd_uJgh@example.com>
+In-Reply-To: <CA+=sWc3je7@example.com>
+References: <a@example.com> <b@example.com>
+To: Scott McCarty <scott@example.com>
 Web Link: https://mail.google.com/mail/u/0/#all/1a28e7d4510e4752
 
 --- BODY ---
@@ -41,17 +41,17 @@ Scott,
 
 Of course! Family is coming in today, keep me posted.
 
-Henry
+Ada
 
 ---
 
 Message ID: 1a28a190a9816f5c
 Subject: Experience Gained Article
-From: "kane@appalachianadv.com" <kane@appalachianadv.com>
+From: "sam@example.net" <sam@example.net>
 Date: Fri, 18 Dec 2026 17:00:26 +0000
-Message-ID: <p9ud@kit-mail3.com>
-To: <scott.mccarty@gmail.com>
-List-Unsubscribe: <mailto:unsub@convertkit-mail.com>
+Message-ID: <p9ud@example.net>
+To: <scott@example.com>
+List-Unsubscribe: <mailto:unsub@example.net>
 Precedence: bulk
 Web Link: https://mail.google.com/mail/u/0/#all/1a28a190a9816f5c
 
@@ -82,11 +82,11 @@ def test_parse_messages_headers_and_body():
 
     henry = msgs[0]
     assert henry.id == "1a28e7d4510e4752"
-    assert henry.sender == "henry.trowbridge2@gmail.com"
-    assert henry.sender_name == "Henry Trowbridge"
-    assert "scott.mccarty@gmail.com" in henry.to
+    assert henry.sender == "ada@example.com"
+    assert henry.sender_name == "Ada Fictional"
+    assert "scott@example.com" in henry.to
     assert henry.subject == "Re: Great Meeting You!"
-    assert henry.rfc_message_id == "<CAHG7gd_uJgh@mail.gmail.com>"
+    assert henry.rfc_message_id == "<CAHG7gd_uJgh@example.com>"
     assert henry.has_list_unsubscribe is False
     assert henry.precedence is None
     assert "Of course!" in henry.body
@@ -96,7 +96,7 @@ def test_parse_messages_headers_and_body():
 
     kane = msgs[1]
     assert kane.id == "1a28a190a9816f5c"
-    assert kane.sender == "kane@appalachianadv.com"
+    assert kane.sender == "sam@example.net"
     assert kane.has_list_unsubscribe is True
     assert kane.precedence == "bulk"
     assert kane.list_id is None
@@ -124,9 +124,9 @@ def test_parse_messages_empty():
 
 
 def test_bare_address_forms():
-    assert _bare_address("Henry Trowbridge <henry@gmail.com>") == (
-        "henry@gmail.com",
-        "Henry Trowbridge",
+    assert _bare_address("Ada Fictional <ada@example.com>") == (
+        "ada@example.com",
+        "Ada Fictional",
     )
     assert _bare_address('"Quoted Name" <q@x.com>') == ("q@x.com", "Quoted Name")
     assert _bare_address("plain@x.com") == ("plain@x.com", "")
@@ -194,17 +194,17 @@ def test_undated_messages_sort_first_so_a_dated_one_is_latest():
 def test_build_draft_spec_targets_latest_message():
     latest = _msg(
         "m2",
-        "henry@gmail.com",
+        "ada@example.com",
         LATER,
         subject="Re: Great Meeting",
-        rfc_message_id="<msg2@gmail.com>",
+        rfc_message_id="<msg2@example.com>",
     )
     thread = Thread(thread_id="t1", messages=[latest])
     spec = build_draft_spec(thread, "my reply body")
     assert spec.thread_id == "t1"
-    assert spec.to == "henry@gmail.com"
+    assert spec.to == "ada@example.com"
     assert spec.subject == "Re: Great Meeting"
-    assert spec.in_reply_to == "<msg2@gmail.com>"
+    assert spec.in_reply_to == "<msg2@example.com>"
     assert spec.body == "my reply body"
 
 

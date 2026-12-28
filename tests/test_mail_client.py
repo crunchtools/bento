@@ -109,7 +109,7 @@ def test_fetch_threads_groups_by_thread():
     ids = sorted(t.thread_id for t in threads)
     assert ids == ["tHENRY", "tKANE"]
     henry = next(t for t in threads if t.thread_id == "tHENRY")
-    assert henry.latest.sender == "henry.trowbridge2@gmail.com"
+    assert henry.latest.sender == "ada@example.com"
 
 
 def test_fetch_threads_empty_hits_skips_call():
@@ -126,7 +126,7 @@ def test_fetch_threads_folds_in_owner_sent_reply():
         "Retrieved 2 messages:\n\n"
         "Message ID: in1\n"
         "Subject: Question\n"
-        "From: Kane <kane@x.com>\n"
+        "From: Sam Sample <sam@example.net>\n"
         "Date: Fri, 18 Dec 2026 09:00:00 +0000\n"
         "To: owner@example.com\n\n"
         "--- BODY ---\n"
@@ -136,7 +136,7 @@ def test_fetch_threads_folds_in_owner_sent_reply():
         "Subject: Re: Question\n"
         "From: owner@example.com\n"
         "Date: Fri, 18 Dec 2026 10:00:00 +0000\n"
-        "To: Kane <kane@x.com>\n\n"
+        "To: Sam Sample <sam@example.net>\n\n"
         "--- BODY ---\n"
         "Sure, here you go.\n"
     )
@@ -150,9 +150,7 @@ def test_fetch_threads_folds_in_owner_sent_reply():
     assert len(threads) == 1
     assert threads[0].latest.sender == "owner@example.com"
     # The sent search was issued, scoped to the owner's sent mail.
-    assert any(
-        name == "search_gmail_messages" and args["query"] == "in:sent" for name, args in fake.calls
-    )
+    assert any(name == "search_gmail_messages" and args["query"] == "in:sent" for name, args in fake.calls)
 
 
 # --- transport security -----------------------------------------------------
@@ -235,9 +233,7 @@ def test_create_draft_passes_reply_fields():
     from bento.mail import DraftSpec
 
     fake = FakeClient(responses={"draft_gmail_message": "Draft created: r9"})
-    spec = DraftSpec(
-        thread_id="t1", to="x@y.com", subject="Re: Hi", body="hello", in_reply_to="<m@y.com>"
-    )
+    spec = DraftSpec(thread_id="t1", to="x@y.com", subject="Re: Hi", body="hello", in_reply_to="<m@y.com>")
     assert McpMail(fake).create_draft(spec) == "Draft created: r9"
     name, args = fake.calls[0]
     assert name == "draft_gmail_message"

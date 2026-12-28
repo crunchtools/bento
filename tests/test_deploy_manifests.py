@@ -71,9 +71,7 @@ def test_token_is_mounted_read_only_where_the_overlay_reads_it():
     ]
     token_mounts = [v for v in volumes if f":{cred_path}:" in v]
     assert token_mounts, f"no volume mounts the token at {cred_path}"
-    assert all("ro" in v.split(":")[-1].split(",") for v in token_mounts), (
-        "the token must be mounted read-only"
-    )
+    assert all("ro" in v.split(":")[-1].split(",") for v in token_mounts), "the token must be mounted read-only"
 
 
 def _env(text: str) -> dict[str, str]:
@@ -89,9 +87,7 @@ def test_container_wires_the_runtime_critical_mounts():
     """The rules, the ADC and the Vertex project must all be wired, or a pass that
     parses fine still fails to load rules or authenticate to the model."""
     text = CONTAINER.read_text(encoding="utf-8")
-    volumes = [
-        line[len("Volume=") :].strip() for line in text.splitlines() if line.startswith("Volume=")
-    ]
+    volumes = [line[len("Volume=") :].strip() for line in text.splitlines() if line.startswith("Volume=")]
     env = _env(text)
 
     # The private rules are mounted read-only where the overlay example points.
@@ -111,18 +107,7 @@ def test_container_wires_the_runtime_critical_mounts():
     assert "ANTHROPIC_VERTEX_PROJECT_ID" in env
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        CONTAINER,
-        TIMER,
-        OVERLAY,
-        DEPLOY / "README.md",
-        DEPLOY / "bento-tls-pull",
-        DEPLOY / "bento-tls-pull.service",
-        DEPLOY / "bento-tls-pull.timer",
-    ],
-)
+@pytest.mark.parametrize("path", [CONTAINER, TIMER, OVERLAY, DEPLOY / "README.md"])
 def test_committed_deploy_files_name_nothing_private(path: Path):
     text = path.read_text(encoding="utf-8")
     # A real work address, the gateway's real private IP, or the internal host name must

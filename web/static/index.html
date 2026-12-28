@@ -172,6 +172,23 @@
     </section>
 
     <!-- Per-account settings. Opens over the Settings overlay (nested): Settings → Accounts → name. -->
+    <section class="bento-overlay" id="drafts-view" hidden>
+      <div class="bento-panel bento-panel--settings" role="dialog" aria-modal="true"
+           aria-labelledby="drafts-title" tabindex="-1">
+        <header class="bento-panel__bar">
+          <button class="bento-back-btn" type="button" id="drafts-back" aria-label="Close drafts">
+            <span class="bento-icon" aria-hidden="true">&#8592;</span>
+          </button>
+          <div class="bento-panel__titles">
+            <h2 class="pf-v6-c-title pf-m-lg" id="drafts-title">Drafts</h2>
+          </div>
+        </header>
+        <div class="bento-panel__content">
+          <ul class="bento-drafts" id="drafts-list" role="list"></ul>
+        </div>
+      </div>
+    </section>
+
     <section class="bento-overlay" id="account-detail-view" hidden>
       <div class="bento-panel bento-panel--settings" role="dialog" aria-modal="true"
            aria-labelledby="account-detail-title" tabindex="-1">

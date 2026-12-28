@@ -361,6 +361,12 @@ class McpClient:
             self._client.close()
             self._client = None
 
+    def list_tools(self) -> list[dict[str, Any]]:
+        """The server's tools (each a dict with ``name`` and ``inputSchema``), from ``tools/list``."""
+        _, result = self._request("tools/list", {})
+        tools = result.get("tools") or []
+        return [tool for tool in tools if isinstance(tool, dict)]
+
     def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Call a gateway tool and return its text content, raising on any error."""
         _, result = self._request("tools/call", {"name": name, "arguments": arguments})
@@ -374,9 +380,7 @@ class McpClient:
 
     # -- internals --
 
-    def _request(
-        self, method: str, params: dict[str, Any]
-    ) -> tuple[httpx.Response, dict[str, Any]]:
+    def _request(self, method: str, params: dict[str, Any]) -> tuple[httpx.Response, dict[str, Any]]:
         """Post an id-bearing JSON-RPC request and return the response and its result."""
         resp = self._post(method, params, with_id=True)
         return resp, self._parse_rpc(resp)
@@ -481,9 +485,7 @@ class McpMail:
 
     def _labels(self) -> dict[str, str]:
         if self._label_ids is None:
-            text = self._client.call_tool(
-                "list_gmail_labels", {"compact": True, "include_system": False}
-            )
+            text = self._client.call_tool("list_gmail_labels", {"compact": True, "include_system": False})
             label_payload = json.loads(text)
             self._label_ids = {lbl["name"]: lbl["id"] for lbl in label_payload.get("labels", [])}
         return self._label_ids

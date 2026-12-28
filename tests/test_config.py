@@ -58,9 +58,7 @@ def test_from_dict_defaults_on_empty():
 
 
 def test_require_owner_lowercases_and_raises():
-    assert Config.from_dict({"gmail": {"address": "Scott@Example.COM"}}).require_owner() == (
-        "scott@example.com"
-    )
+    assert Config.from_dict({"gmail": {"address": "Scott@Example.COM"}}).require_owner() == ("scott@example.com")
     with pytest.raises(ConfigError):
         Config.from_dict({}).require_owner()
 

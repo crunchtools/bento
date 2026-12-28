@@ -116,9 +116,7 @@ class ClaudeDrafter:
             system=system,
             messages=[{"role": "user", "content": render_thread(thread)}],
         )
-        text = "".join(
-            block.text for block in message.content if getattr(block, "type", "") == "text"
-        )
+        text = "".join(block.text for block in message.content if getattr(block, "type", "") == "text")
         return parse_output(text)
 
 
