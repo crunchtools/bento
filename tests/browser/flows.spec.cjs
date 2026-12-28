@@ -215,3 +215,31 @@ test("flow 8: Move-to POSTs an archive action, not just a label", async ({ page 
     .poll(() => actionPosts.filter((b) => b.action === "archive").length, { timeout: 15_000 })
     .toBeGreaterThan(0);
 });
+
+// Regression (a2766): a delete the server could not record (it returns 200 with applied:0 -- e.g. the
+// thread was re-keyed by a sync between the optimistic removal and the commit) must NOT look like a
+// success. The row is removed optimistically; if the short count is swallowed, the mail silently
+// stays gone from the list yet bounces back on the next sync with no warning. Guard that the commit
+// surfaces a danger toast and reloads so the conversation comes back.
+test("flow 9: a delete the server does not record warns and restores the conversation", async ({ page }) => {
+  // Intercept the commit so the server records nothing, as a stale/re-keyed thread id would.
+  await page.route("**/api/actions", (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ applied: 0, actions: [] }),
+    });
+  });
+  await openList(page);
+  const t0 = await total(page);
+  // Delete (trash) the first conversation: it leaves the list optimistically.
+  await page.locator("li.bento-thread").first().click();
+  await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
+  await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
+  // Past the undo window the held delete commits; the server records 0, so the app must warn and
+  // reload, bringing the conversation back.
+  const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
+  await expect(toast).toContainText(/restored/i, { timeout: 15_000 });
+  await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});

@@ -710,11 +710,30 @@
         }
       } catch (e) { console.warn("Bento: sendBeacon failed, using keepalive fetch", e); }
     }
+    const wanted = p.threadIds.length;
     fetch("/api/actions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: body,
       keepalive: !!useBeacon,
+    }).then(function (resp) {
+      // The page is going away on the beacon path; nothing can react to the result, so don't try.
+      if (useBeacon) return null;
+      // fetch only rejects on a network failure, not on a 4xx/5xx — check the status ourselves so a
+      // refused POST is never swallowed as success.
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (!data) return;
+      // The server applies each thread it can locate and returns how many it actually recorded. A
+      // thread it could not (e.g. re-keyed by a sync between the optimistic removal and this commit)
+      // is silently absent from the count, so the delete never reached the server for it. Treat a
+      // short count as a failure: warn and reload so the mail comes back rather than staying gone.
+      const applied = typeof data.applied === "number" ? data.applied : 0;
+      if (applied < wanted) {
+        showToast("Couldn't apply that action — restored.", "danger");
+        loadThreads();
+      }
     }).catch(function (err) {
       console.warn("Bento: applying action failed", err);
       if (!useBeacon) { showToast("Couldn't apply that action.", "danger"); loadThreads(); }
