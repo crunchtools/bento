@@ -832,19 +832,22 @@ function bentoNotReadyResults(actions) {
   // or clicks a control: hidden sweep and drain tabs got the account locked for unusual activity.
 
   var GM_TIMEOUT_MS = 30000;
+  // WHOAMI must answer well inside the worker's WHOAMI_TIMEOUT_MS, even from a tab whose page script
+  // never loaded.
+  var SESSION_PROBE_MS = 1500;
   // One list request covers the inbox window; a result this full may have more, so it is incomplete.
   var INBOX_LIST_MAX = 1000;
   var gmSeq = 0;
 
   // Ask gmail-sync.js for one thing; resolves its reply, or {status: 0, error} on timeout.
-  function gm(kind, extra) {
+  function gm(kind, extra, timeoutMs) {
     return new Promise(function (resolve) {
       gmSeq += 1;
       var id = "bento-" + Date.now() + "-" + gmSeq;
       var timer = setTimeout(function () {
         window.removeEventListener("message", onReply);
         resolve({ status: 0, error: kind + " timed out" });
-      }, GM_TIMEOUT_MS);
+      }, timeoutMs || GM_TIMEOUT_MS);
       function onReply(event) {
         var answer = event.data;
         if (event.source !== window || !answer || answer.bento !== "gm-resp" || answer.id !== id) return;
@@ -1303,8 +1306,13 @@ function bentoNotReadyResults(actions) {
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return;
     if (message.type === "BENTO_WHOAMI") {
-      sendResponse({ account: currentAccountAddress() });
-      return false;
+      // session says whether this tab can act now, so with two tabs on one account the worker uses
+      // the live one rather than whichever answered first.
+      var account = currentAccountAddress();
+      gm("session", null, SESSION_PROBE_MS).then(function (state) {
+        sendResponse({ account: account, session: !!(state && state.session) });
+      });
+      return true;
     }
     if (message.type === "BENTO_APPLY_ACTIONS") {
       // Apply the batch in order, then press Gmail's Refresh once so this tab shows the result.

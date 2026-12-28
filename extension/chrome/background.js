@@ -169,14 +169,19 @@ function openGmailTabs() {
   return new Promise((resolve) => {
     chrome.tabs.query({ url: GMAIL_MATCH }, (tabs) => {
       const byAccount = new Map();
+      const withSession = new Set();
       const live = (tabs || []).filter((tab) => !tab.discarded);
       let left = live.length;
       if (!left) { resolve(byAccount); return; }
       setTimeout(() => resolve(byAccount), WHOAMI_TIMEOUT_MS);
       live.forEach((tab) => {
         chrome.tabs.sendMessage(tab.id, { type: "BENTO_WHOAMI" }, (resp) => {
-          if (!chrome.runtime.lastError && resp && resp.account && !byAccount.has(resp.account)) {
+          // First tab per account wins, except that a tab holding a live Gmail session replaces
+          // one that doesn't: a stale tab answering first must not strand the account's actions.
+          if (!chrome.runtime.lastError && resp && resp.account &&
+              (!byAccount.has(resp.account) || (resp.session && !withSession.has(resp.account)))) {
             byAccount.set(resp.account, tab.id);
+            if (resp.session) withSession.add(resp.account);
           }
           left -= 1;
           if (!left) resolve(byAccount);
