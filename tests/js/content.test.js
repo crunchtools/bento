@@ -34,13 +34,13 @@ test("notReadyResults: an empty or missing batch yields an empty reply, never th
 const { whoamiReply } = require("../../extension/chrome/content.js");
 
 test("whoamiReply: a tab whose page script saw a session reports session:true", () => {
-  assert.deepEqual(whoamiReply("a@x.com", { session: true }), { account: "a@x.com", session: true });
+  assert.deepEqual(whoamiReply("a@example.com", { session: true }), { account: "a@example.com", session: true });
 });
 
 test("whoamiReply: a timed-out or failed probe reports session:false, never throws", () => {
   // gm() resolves {status: 0, error: "session timed out"} when the page script never answers.
-  assert.deepEqual(whoamiReply("a@x.com", { status: 0, error: "session timed out" }),
-    { account: "a@x.com", session: false });
-  assert.deepEqual(whoamiReply("a@x.com", undefined), { account: "a@x.com", session: false });
-  assert.deepEqual(whoamiReply("a@x.com", { session: "yes" }), { account: "a@x.com", session: false });
+  assert.deepEqual(whoamiReply("a@example.com", { status: 0, error: "session timed out" }),
+    { account: "a@example.com", session: false });
+  assert.deepEqual(whoamiReply("a@example.com", undefined), { account: "a@example.com", session: false });
+  assert.deepEqual(whoamiReply("a@example.com", { session: "yes" }), { account: "a@example.com", session: false });
 });
