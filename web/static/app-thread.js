@@ -115,18 +115,17 @@
   }
 
   function wrapEmailHtml(html, allowImages, dark) {
-    // Dark mode recolors the email the way Gmail's app does, in pure CSS (the sandbox runs no
-    // scripts): invert the whole document so light backgrounds turn dark and dark text turns light,
-    // with hue-rotate(180deg) to keep hues recognisable (blue links stay blue, just lighter), then
-    // re-invert images, video and background-image carriers so photos and logos keep their own
-    // colors. color-scheme:dark darkens the UA canvas and default form controls. The body default
-    // color #151515 inverts to near-white, so text with no inline color is readable. The iframe
-    // element's own backdrop is darkened in app.css (.pf-v6-theme-dark .bento-message__frame) so
-    // transparent email backgrounds sit on the dark surface, not a white card.
+    // Dark mode recolors the email like Gmail's app, in pure CSS (the sandbox runs no scripts):
+    // invert the whole document (light bg -> dark, dark text -> light) with hue-rotate(180deg) to
+    // keep hues recognisable, then re-invert image-only carriers so photos and logos keep their
+    // colors. We do NOT re-invert background-image/`background=` elements: re-inverting a whole
+    // element also un-inverts its own text, which would leave a cell with a background showing dark,
+    // unreadable text -- losing the bg image's colors but keeping text readable is the right trade.
+    // The iframe element's own backdrop is darkened in app.css (.pf-v6-theme-dark); the body default
+    // color #151515 inverts to near-white so uncolored text stays readable.
     const darkStyle = dark
       ? "html{color-scheme:dark;filter:invert(1) hue-rotate(180deg);}" +
-        "img,picture,video,[style*=\"background-image\"],[background]" +
-        "{filter:invert(1) hue-rotate(180deg);}"
+        "img,picture,video,svg image{filter:invert(1) hue-rotate(180deg);}"
       : "";
     const style =
       "<style>html,body{margin:0;padding:0;}" +

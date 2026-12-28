@@ -34,6 +34,52 @@ test("flow 1: opening a thread shows the detail view", async ({ page }) => {
   await expect(page.locator('.bento-mtoolbar .bento-back-btn')).toBeVisible();
 });
 
+test("flow 1b: dark mode recolors the email body in the sandboxed frame, light mode does not", async ({ page }) => {
+  await openList(page);
+  // Start in light mode: the parent must NOT carry the PatternFly dark class.
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.evaluate(() => document.documentElement.classList.remove("pf-v6-theme-dark"));
+
+  // Open the seeded HTML newsletter (top of page 1) and show the Original (HTML) body.
+  const row = page.locator("li.bento-thread").filter({ hasText: /sample HTML newsletter/i }).first();
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await page.click("#toggle-original");
+  const frame = page.locator("iframe.bento-message__frame");
+  await expect(frame).toBeVisible();
+  const sandbox = await frame.getAttribute("sandbox");
+  expect(sandbox).toContain("allow-same-origin"); // same-origin, but NEVER allow-scripts
+
+  // Light mode: the srcdoc carries the CSP image gate and no dark recoloring.
+  const lightDoc = await frame.getAttribute("srcdoc");
+  expect(lightDoc).toContain("default-src 'none'");
+  expect(lightDoc).toContain("script-src 'none'");
+  expect(lightDoc).not.toContain("allow-scripts");
+  expect(lightDoc).not.toContain("invert(1)");
+  expect(lightDoc).not.toContain("color-scheme:dark");
+
+  // Switch the parent to dark and force the body to re-render (dark is read at render time).
+  // Re-clicking Original re-renders unconditionally via setViewMode (Summary can be AI-disabled).
+  await page.evaluate(() => document.documentElement.classList.add("pf-v6-theme-dark"));
+  await page.click("#toggle-original");
+  await expect(frame).toBeVisible();
+  const darkDoc = await frame.getAttribute("srcdoc");
+  // Dark recoloring is present: whole-document invert, re-invert of image-only carriers.
+  expect(darkDoc).toContain("color-scheme:dark");
+  expect(darkDoc).toContain("filter:invert(1) hue-rotate(180deg)");
+  expect(darkDoc).toContain("img,picture,video,svg image{filter:invert(1) hue-rotate(180deg);}");
+  // The image/background re-invert must NOT flip whole background-image elements (that would
+  // un-invert their text): no [background] / background-image selector in the re-invert rule.
+  expect(darkDoc).not.toContain("[background]");
+  expect(darkDoc).not.toContain("[style*=\"background-image\"]");
+  // The CSP image gate and the script-free sandbox are unchanged by dark mode.
+  expect(darkDoc).toContain("default-src 'none'");
+  expect(darkDoc).toContain("script-src 'none'");
+  expect(darkDoc).not.toContain("allow-scripts");
+  expect(await frame.getAttribute("sandbox")).toBe(sandbox);
+});
+
 test("flow 2: paging forward, and back from page 2 keeps the page", async ({ page }) => {
   await openList(page);
   const p1 = await rangeText(page);

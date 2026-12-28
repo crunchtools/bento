@@ -26,6 +26,21 @@ _ONE_PX_PNG = base64.b64decode(
 )
 _PHOTO_MEDIA_ID = "seedphoto1"  # colon-free: put_media rejects ids containing ':'
 
+# A small HTML email body (newsletter-shaped: a header cell, an inline logo image, a link) so a
+# flow can drive the sandboxed reader iframe and its dark-mode recoloring. The image is a data: URI
+# (the CSP always allows data:) so it loads without the per-sender "Show images" consent.
+_SAMPLE_EMAIL_HTML = (
+    '<table role="presentation" width="100%" style="background-color:#ffffff;"><tr>'
+    '<td style="padding:16px;">'
+    '<img width="120" height="24" alt="Logo" '
+    "src=\"data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='120'"
+    "%20height='24'%3E%3Crect%20width='120'%20height='24'%20fill='%23000000'/%3E%3C/svg%3E\">"
+    '<h1 style="color:#1a1a1a;">Markets Daily</h1>'
+    '<p style="color:#333333;">Stocks closed higher. Read the full '
+    '<a href="https://example.com/wrap" style="color:#0068ff;">markets wrap</a>.</p>'
+    "</td></tr></table>"
+)
+
 GMAIL_THREADS = 52  # two pages at PAGE_SIZE 50
 LONG_THREAD_MESSAGES = 55  # one thread over the 50 thread-page size, so "Load older" has a second page
 DAY_SPREAD = 27  # day-of-month cycle for seeded timestamps
@@ -50,6 +65,7 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
     subject = row["subject"]
     snippet = f"{subject} …"
     body_text = f"{subject} body text for search"
+    body_html = row.get("body_html", "")  # most rows are plain-text; an email body sets its HTML
     # A real inbox's messages mostly already carry a per-message summary; seed one so the
     # server's background summariser worker has nothing to do (an empty summary would put every
     # seeded message on its worklist, and its first tick -- firing 20s in, mid-suite -- would
@@ -74,7 +90,7 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
             ts,
             snippet,
             body_text,
-            "",
+            body_html,
             "",
             ts,
             ts,
@@ -144,26 +160,32 @@ def seed(db_path: str) -> None:
     )
     acme = c.execute("SELECT id FROM labels WHERE path = 'organizations/Customers/Acme'").fetchone()[0]
 
-    # 52 Gmail threads -> two pages. The first carries @Action.
+    # 52 Gmail threads -> two pages. Thread 0 carries @Action. Thread 1 is a real HTML email,
+    # dated newest so it sits at the top of page 1, for the dark-mode / sandbox-frame flow; the
+    # total stays 52 (an existing thread re-dated, not an added one).
     for i in range(GMAIL_THREADS):
         ts = f"2026-12-{1 + i % DAY_SPREAD:02d}T{i % HOUR_SPREAD:02d}:00:00+00:00"
-        _insert_message(
-            st,
-            {
-                "message_id": f"gmail:m{i}",
-                "thread_id": f"gmail:t{i}",
-                "source": "gmail",
-                "account": "test@example.com",
-                "unread": 1 if i % 3 == 0 else 0,
-                "from_name": f"Sender {i}",
-                "from_address": f"s{i}@example.com",
-                "subject": f"Subject number {i}",
-                "chip": "",
-                "permalink": "",
-                "label_ids": [act_id] if i == 0 else [],
-                "ts": ts,
-            },
-        )
+        row = {
+            "message_id": f"gmail:m{i}",
+            "thread_id": f"gmail:t{i}",
+            "source": "gmail",
+            "account": "test@example.com",
+            "unread": 1 if i % 3 == 0 else 0,
+            "from_name": f"Sender {i}",
+            "from_address": f"s{i}@example.com",
+            "subject": f"Subject number {i}",
+            "chip": "",
+            "permalink": "",
+            "label_ids": [act_id] if i == 0 else [],
+            "ts": ts,
+        }
+        if i == 1:
+            row["from_name"] = "Markets Daily"
+            row["from_address"] = "news@example.com"
+            row["subject"] = "Markets Daily: a sample HTML newsletter"
+            row["body_html"] = _SAMPLE_EMAIL_HTML
+            row["ts"] = "2026-12-28T12:00:00+00:00"  # newest overall -> top of page 1
+        _insert_message(st, row)
 
     # A 2-message Slack DM so Move-to on Slack and the detail view can be exercised.
     for j, (who, body) in enumerate([("Rhenshal", "ping on the thing"), ("Test", "on it, sending")]):
