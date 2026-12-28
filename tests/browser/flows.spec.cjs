@@ -397,3 +397,57 @@ test("flow 12: a new account colour repaints the Settings list and inbox rows li
   await expect.poll(() => hidden(page, "#settings-view")).toBe(true);
   await expect.poll(() => bg(inboxDot)).toBe(TARGET);
 });
+
+// Regression (a2768): the open thread must repaint too. An own message's avatar takes the account
+// colour (senderColor -> accountColor), so changing that account's colour while its thread is open
+// must recolour the avatar live -- the thread is never reopened or reloaded. Uses the Messages DM,
+// whose "me" message is Scott's own and so carries the account colour.
+test("flow 13: changing an account colour repaints the open thread live", async ({ page }) => {
+  await openList(page);
+
+  // Every message avatar's colour in the open thread. The own ("me") message's avatar is the one
+  // tied to the account colour; asserting on the set is robust to which card holds it.
+  const avatarColors = () =>
+    page
+      .locator("#detail-view .bento-msg__avatar")
+      .evaluateAll((els) => els.map((e) => getComputedStyle(e).backgroundColor));
+
+  // Open the Messages conversation (it has an own "me" message).
+  const msgRow = page
+    .locator("li.bento-thread")
+    .filter({ hasText: /running late|no worries, see you then|Jordan/i })
+    .first();
+  await expect(msgRow).toBeVisible();
+  await msgRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await expect.poll(async () => (await avatarColors()).length).toBeGreaterThan(0);
+
+  const TARGET = "rgb(18, 52, 86)"; // #123456
+  expect(await avatarColors()).not.toContain(TARGET); // own avatar starts on its seeded colour
+
+  // Open Settings over the still-open thread and recolour the Messages account.
+  await page.locator("#settings-btn").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(false);
+  await page
+    .locator("#settings-view .bento-account-row")
+    .filter({ has: page.locator(".bento-account-row__title", { hasText: /^Messages$/ }) })
+    .locator(".bento-account-row__open")
+    .click();
+  await expect.poll(() => hidden(page, "#account-detail-view")).toBe(false);
+  await page.locator("#acct-detail-color").evaluate((el) => {
+    el.value = "#123456";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await expect(page.locator("#account-detail-form")).toContainText("Saved.", { timeout: 10_000 });
+
+  // Close the overlays back to the SAME open thread (never reopened, never reloaded).
+  await page.locator("#account-detail-back").click();
+  await expect.poll(() => hidden(page, "#account-detail-view")).toBe(true);
+  await page.locator("#settings-back").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(true);
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+
+  // The own message's avatar now carries the new account colour.
+  await expect.poll(async () => (await avatarColors()).includes(TARGET), { timeout: 10_000 }).toBe(true);
+});

@@ -4809,7 +4809,7 @@ if (typeof module !== "undefined" && module.exports) {
   // that one refreshed source: the inbox rows and the open thread read nav via accountColor(), so
   // re-render them in place from the threads already in memory (no refetch); the Settings account
   // list holds its own account objects, so re-fetch and rebuild it from the server.
-  function repaintAccountColours() {
+  function repaintAccountColors() {
     applyCurrentView(); // inbox rows + avatars, from allThreads already loaded
     if (!detailView.hidden && currentThread) renderThread(currentThread.thread_id); // open thread view
     if (!settingsView.hidden && accountsListEl) populateAccounts(accountsListEl); // Settings account list
@@ -4995,7 +4995,7 @@ if (typeof module !== "undefined" && module.exports) {
     color.value = /^#[0-9a-fA-F]{6}$/.test(account.color || "") ? account.color : "#0066cc";
     color.addEventListener("change", function () {
       patchAccount(account.id, { color: color.value })
-        .then(function () { account.color = color.value; repaintAccountColours(); showSettingsStatus(status, "success", "Saved."); })
+        .then(function () { account.color = color.value; repaintAccountColors(); showSettingsStatus(status, "success", "Saved."); })
         .catch(function (err) { console.warn("Bento: saving account colour failed", err); showSettingsStatus(status, "danger", "Couldn't save the colour."); });
     });
     colorField.appendChild(color);
