@@ -451,3 +451,21 @@ test("flow 13: changing an account colour repaints the open thread live", async 
   // The own message's avatar now carries the new account colour.
   await expect.poll(async () => (await avatarColors()).includes(TARGET), { timeout: 10_000 }).toBe(true);
 });
+
+// Messages photos: a Google Messages text with an image must render the image inline in the reader,
+// as an <img> pointing at Bento's own /api/media endpoint (never a Google CDN). Found via search so
+// the flow doesn't depend on where the seeded thread lands in the paged list.
+test("flow 14: a Messages thread's photo renders inline in the reader", async ({ page }) => {
+  await openList(page);
+  await page.fill("#search-input", "trail"); // unique to the seeded photo message's body
+  await page.press("#search-input", "Enter");
+  const photoRow = page
+    .locator("li.bento-thread")
+    .filter({ hasText: /picture from the trail|Alex Photo/i })
+    .first();
+  await expect(photoRow).toBeVisible();
+  await photoRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const photo = page.locator('#detail-view img[src^="/api/media?id="]').first();
+  await expect(photo).toBeVisible();
+});

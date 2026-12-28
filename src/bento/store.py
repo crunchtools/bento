@@ -13,6 +13,8 @@ threaded HTTP server never races itself -- code is the only writer (constitution
 
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import hashlib
 import json
@@ -29,6 +31,7 @@ from typing import Any
 from .eml import (
     DEFAULT_SOURCE,
     KNOWN_SOURCES,
+    SAFE_IMAGE_MIME_TYPES,
     IngestMessage,
     ParsedEml,
     attachment_note,
@@ -90,6 +93,10 @@ CREATE TABLE IF NOT EXISTS messages (
     -- Sender's small profile-photo URL (Slack profile.image_72), resolved by the scraper; '' falls
     -- back to a coloured initial. Bento caches/serves the bytes. Added to existing dbs by the migration.
     avatar_url   TEXT NOT NULL DEFAULT '',
+    -- Photos/media on this message as a JSON list of {"id","mime"} refs into the media table (Messages
+    -- step 3): the bytes the content script read from the rendered conversation, served by /api/media so
+    -- the UI never hits an origin. '' when none. Added to existing dbs by the migration.
+    photos       TEXT NOT NULL DEFAULT '',
     -- When the body backfill last handed this message out to the extension (ISO-8601), '' if never.
     -- The worklist orders untried-first then oldest-tried, so an un-fetchable message rotates to the
     -- back instead of blocking the newest-first window. Added to existing dbs by the migration.
@@ -121,6 +128,17 @@ CREATE TABLE IF NOT EXISTS avatar_cache (
     content_type TEXT NOT NULL DEFAULT '',
     fetched_at   TEXT NOT NULL DEFAULT '',
     missing      INTEGER NOT NULL DEFAULT 0
+);
+-- Message media bytes (Messages step 3 photos): the content script reads the image the web client
+-- already decrypted and drew and posts the bytes with the ingest batch; the server stores them here
+-- and serves them from /api/media so the UI never reaches a Google CDN and no credential is used.
+-- Content-addressed by the collector's stable media id; the message row keeps {id,mime} refs. The
+-- bytes are Scott's private data: stored and served, never logged.
+CREATE TABLE IF NOT EXISTS media (
+    media_id     TEXT PRIMARY KEY,
+    content_type TEXT NOT NULL DEFAULT '',
+    data         BLOB NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
@@ -442,6 +460,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # a background or bulk write (it rides the action a person took). Dry-run is ON by default: the
     # extension LOGS what it would strip and makes no Gmail write until dry_run is turned off.
     "gmail_label_mirror": {"enabled": True, "dry_run": True},
+    # Messages archive/read mirror: when ON, archiving or read-marking a text conversation in Bento is mirrored
+    # back into the Google Messages web client, through the tab Scott already has open. OFF by default
+    # (a capability flag, spec 002 §9 Q2): until it is turned on, archive/read stay Bento-local like
+    # Slack -- the conversation leaves Bento's inbox but nothing is written to Messages. The mirror
+    # never sends a text and never opens, reloads or focuses a tab.
+    "messages_mirror": {"enabled": False},
     # The Bento-wide default MCP memory server for newsletter nuggets (see newsletter.py): {side,
     # url|url_env, credential_file|credential_file_env, *_tool, default_tags, context_query}. Empty =
     # none. An account uses it only when the server's side matches the account's (personal/work).
@@ -763,6 +787,9 @@ class StoredMessage:
     #: A one-line note of this message's attachments ("2 images, 1 PDF"), derived from the ``.eml``
     #: at read time; "" when none. Shown in the Summary tab where the body becomes a summary.
     attachments: str = ""
+    #: Photos on this message as ``({"id","mime"}, ...)`` refs into the media table (Messages step 3);
+    #: ``()`` when none. The API turns each into a ``/api/media?id=`` url the reader renders.
+    photos: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1073,7 +1100,23 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         avatar_url=str(row["avatar_url"]) if "avatar_url" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         summary=str(row["summary"]) if "summary" in row.keys() and row["summary"] else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         attachments=attachment_note(eml),
+        photos=_photos_refs(str(row["photos"])) if "photos" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
+
+
+def _photos_refs(raw: str) -> tuple[dict[str, str], ...]:
+    """The stored ``photos`` JSON column (a list of ``{id, mime}``) as a tuple, defensively: a bad or
+    empty value is no photos, never a raise."""
+    try:
+        items = json.loads(raw) if raw else []
+    except (ValueError, TypeError):
+        items = []
+    out: list[dict[str, str]] = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+            mime = item.get("mime")
+            out.append({"id": item["id"], "mime": mime if isinstance(mime, str) else ""})
+    return tuple(out)
 
 
 def _ts_utc(message: IngestMessage, tz: tzinfo = UTC) -> str:
@@ -1285,6 +1328,8 @@ class Store:
             self._conn.execute("ALTER TABLE messages ADD COLUMN body_collisions INTEGER NOT NULL DEFAULT 0")
         if "body_misses" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN body_misses INTEGER NOT NULL DEFAULT 0")
+        if "photos" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN photos TEXT NOT NULL DEFAULT ''")
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -1506,7 +1551,7 @@ class Store:
             _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
         )
 
-    def upsert_messages(  # noqa: C901, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
+    def upsert_messages(  # noqa: C901, PLR0912, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
         self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
     ) -> tuple[int, set[str], int]:
         """Store (or replace) each message. Returns ``(count stored, set of thread ids touched,
@@ -1531,7 +1576,7 @@ class Store:
                     "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count, received_at"
+                    " expected_count, received_at, photos"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -1613,14 +1658,21 @@ class Store:
                 row_received_at = received_at
                 if existing is not None and message.source == "messages":
                     row_received_at = str(existing["received_at"]) or received_at
+                # Photos (Messages step 3): write each image's bytes to the media table and keep
+                # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
+                # that carried no photos (a list row, or the capture failed this time) keeps the refs
+                # an earlier open-conversation scrape stored. The bytes are never logged.
+                photos_json = self._store_photos_locked(message.photos)
+                if not photos_json and existing is not None:
+                    photos_json = str(existing["photos"] or "")
                 self._conn.execute(
                     """
                     INSERT INTO messages (
                         message_id, thread_id, source, account, from_name, from_address,
                         to_line, subject, date_raw, snippet, body_text, body_html,
                         eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
-                        reactions, chip, permalink, avatar_url, expected_count
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        reactions, chip, permalink, avatar_url, expected_count, photos
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET
                         thread_id=excluded.thread_id, source=excluded.source,
                         account=excluded.account,
@@ -1637,7 +1689,8 @@ class Store:
                         chip=excluded.chip,
                         permalink=excluded.permalink,
                         avatar_url=excluded.avatar_url,
-                        expected_count=MAX(expected_count, excluded.expected_count)
+                        expected_count=MAX(expected_count, excluded.expected_count),
+                        photos=excluded.photos
                     """,
                     (
                         message_id,
@@ -1664,6 +1717,7 @@ class Store:
                         permalink,
                         avatar_url,
                         expected_count,
+                        photos_json,
                     ),
                 )
                 if self._fts:
@@ -2276,6 +2330,80 @@ class Store:
                 continue  # the first message is already a row; only middle/sent replies remain
             added += self.add_enumerated_messages(account, thread_hex, [thread_hex])
         return added
+
+    # --- Message media (Messages photos) ---------------------------------------------
+    #
+    # The content script reads the image the Messages web client already decrypted and drew, and posts
+    # the bytes with the ingest batch. We store them here and serve them from /api/media, so the UI
+    # never reaches a Google CDN and no credential is used. Content-addressed by the collector's own
+    # stable media id. The bytes are Scott's private data: stored and served, never logged.
+
+    #: A served image's bytes are capped so one runaway attachment can't bloat the store or a response.
+    _MEDIA_MAX_BYTES = 8 * 1024 * 1024
+
+    def put_media(self, media_id: str, content_type: str, image_bytes: bytes) -> bool:
+        """Store one media blob under its id (idempotent: a re-ingest of the same id is a no-op, since
+        the bytes are content for that id). Returns True when stored or already present, False when the
+        id/mime/bytes are unusable (empty, non-image, or over the size cap). Never logs the bytes."""
+        if not media_id or ":" in media_id:
+            return False
+        if content_type not in SAFE_IMAGE_MIME_TYPES:  # passive raster only; no image/svg+xml (XSS)
+            return False
+        if not image_bytes or len(image_bytes) > self._MEDIA_MAX_BYTES:
+            return False
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO media (media_id, content_type, data, created_at) VALUES (?,?,?,?)"
+                " ON CONFLICT(media_id) DO NOTHING",
+                (media_id, content_type, image_bytes, now),
+            )
+            self._conn.commit()
+        return True
+
+    def get_media(self, media_id: str) -> tuple[bytes, str] | None:
+        """The stored ``(image bytes, content_type)`` for a media id, or None when unknown. The
+        /api/media endpoint serves exactly these local bytes -- it never fetches an origin."""
+        if not media_id:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT data, content_type FROM media WHERE media_id = ?", (media_id,)).fetchone()
+        if row is None or row["data"] is None:
+            return None
+        return (bytes(row["data"]), str(row["content_type"]))
+
+    #: At most this many photos are kept per message, so a malformed scrape can't flood the store.
+    _MEDIA_MAX_PER_MESSAGE = 12
+
+    def _store_photos_locked(self, photos: tuple[dict[str, str], ...]) -> str:
+        """Write each photo's base64 bytes to the media table and return a JSON list of ``{id, mime}``
+        refs for the message row. Skips any entry whose id/mime/bytes are unusable or over the caps.
+        Returns ``""`` when nothing usable was given, so the caller can preserve stored refs. The
+        caller holds the lock; the bytes are never logged. Decodes defensively -- bad base64 is a
+        skipped photo, never a raise."""
+        if not photos:
+            return ""
+        now = datetime.now(UTC).isoformat()
+        refs: list[dict[str, str]] = []
+        for item in photos[: self._MEDIA_MAX_PER_MESSAGE]:
+            media_id = item.get("id", "")
+            mime = item.get("mime", "")
+            raw = item.get("data", "")
+            if not media_id or ":" in media_id or mime not in SAFE_IMAGE_MIME_TYPES or not raw:
+                continue
+            try:
+                image_bytes = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError):
+                continue
+            if not image_bytes or len(image_bytes) > self._MEDIA_MAX_BYTES:
+                continue
+            self._conn.execute(
+                "INSERT INTO media (media_id, content_type, data, created_at) VALUES (?,?,?,?)"
+                " ON CONFLICT(media_id) DO NOTHING",
+                (media_id, mime, image_bytes, now),
+            )
+            refs.append({"id": media_id, "mime": mime})
+        return json.dumps(refs, separators=(",", ":")) if refs else ""
 
     # --- Avatar cache ----------------------------------------------------------------
     #
@@ -3223,7 +3351,7 @@ class Store:
                 """
                 SELECT message_id, source, account, from_name, from_address, to_line,
                        subject, date_raw, body_text, body_html, eml, summary, reactions, permalink,
-                       avatar_url, chip, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp
+                       avatar_url, chip, photos, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp
                 FROM messages WHERE thread_id = ?
                 ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC
                 """,
@@ -4175,22 +4303,42 @@ class Store:
     _ACTIONS: tuple[str, ...] = ("archive", "trash", "read", "unread", "star", "unstar")
 
     @staticmethod
-    def _gmail_thread_id(thread_id: str) -> str | None:
-        """The real Gmail thread id behind a Bento thread id, or None for a derived or
-        non-Gmail thread the extension cannot locate in Gmail."""
-        prefix = "gmail:"
+    def _source_id_behind(thread_id: str, source: str) -> str | None:
+        """The source's own id behind a Bento thread id (``gmail:<id>`` -> ``<id>``), or None for a
+        thread of another source or a derived one the extension cannot locate at the source. Shared by
+        the Gmail and Messages locators: an action only mirrors to a real, source-locatable thread."""
+        prefix = source + ":"
         if thread_id.startswith(prefix) and not thread_id.startswith(prefix + "derived:"):
-            rest = thread_id[len(prefix) :]
-            return rest or None
+            return thread_id[len(prefix) :] or None
         return None
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
+    @classmethod
+    def _gmail_thread_id(cls, thread_id: str) -> str | None:
+        """The real Gmail thread id behind a Bento thread id, or None for a derived or
+        non-Gmail thread the extension cannot locate in Gmail."""
+        return cls._source_id_behind(thread_id, "gmail")
+
+    @classmethod
+    def _messages_thread_id(cls, thread_id: str) -> str | None:
+        """The Google Messages conversation id behind a Bento thread id, or None for a non-Messages
+        thread. The extension locates the conversation by this id in the open Messages tab to mirror
+        an archive/read back (Messages step 3). A derived id (never minted for Messages) is excluded."""
+        return cls._source_id_behind(thread_id, "messages")
+
+    #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive
+    #: and read/unread only -- never trash (a text is not deleted from Messages) and never star (none).
+    _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread")
+
+    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
         label and drops the thread from the inbox; it never deletes a message."""
         if action not in self._ACTIONS:
             return None
+        # Read the Messages mirror flag BEFORE the lock (get_settings takes it; the lock is not
+        # reentrant). OFF by default: a Messages archive/read then stays Bento-local like Slack.
+        messages_mirror = bool((self.get_settings().get("messages_mirror") or {}).get("enabled", False))
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -4247,6 +4395,17 @@ class Store:
             # 'local' means Bento applied it but no Gmail row can be located to mirror it;
             # the next inbox sweep reconciles any drift.
             state = "queued" if gmail_thread_ids else "local"
+            # Messages mirror: with the flag ON, queue an archive/read so the extension drives
+            # the web client's own control in the open Messages tab. OFF (the default) leaves it 'local'
+            # exactly like Slack -- Bento's own archive/read still works, nothing is written to Messages.
+            if (
+                state == "local"
+                and messages_mirror
+                and source == "messages"
+                and action in self._MESSAGES_MIRROR_ACTIONS
+                and self._messages_thread_id(thread_id) is not None
+            ):
+                state = "queued"
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
                 " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -4501,6 +4660,15 @@ class Store:
                     wake_ms=int(datetime.fromisoformat(wake_at).timestamp() * 1000),
                     gmail_latest_message=self._gmail_latest_message_hex(entry["thread_id"]),
                 )
+            # Messages mirror: a text-conversation archive/read mirror. The extension drives the web
+            # client's own control for this conversation in the open Messages tab. ``read`` names the
+            # target state for a read/unread; ``source`` lets the extension route it to the Messages tab.
+            msg_tid = self._messages_thread_id(entry["thread_id"])
+            if msg_tid is not None:
+                entry["source"] = "messages"
+                entry["messages_thread_id"] = msg_tid
+                if entry["action"] in ("read", "unread"):
+                    entry["read"] = entry["action"] == "read"
             # The Gmail ids already known for every label path the action adds or removes.
             entry["label_ids"] = {
                 p: known_ids[p] for p in (*entry.get("add_labels", []), *entry["remove_labels"]) if p in known_ids

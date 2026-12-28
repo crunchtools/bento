@@ -56,9 +56,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
 from typing import TypedDict, cast
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .eml import DEFAULT_SOURCE, IngestMessage, parse_eml
+from .eml import DEFAULT_SOURCE, SAFE_IMAGE_MIME_TYPES, IngestMessage, parse_eml
 from .mcpserver import McpServer
 from .newsletter import (
     SAVE_MODES,
@@ -440,6 +440,7 @@ class BentoApp:
             "/api/enumerate/pending": lambda: self._enumerate_pending(query),
             "/api/enumerate/pending-accounts": self._enumerate_pending_accounts,
             "/api/avatar": lambda: self._avatar(query),
+            "/api/media": lambda: self._media(query),
             "/api/avatars/email-pending": self._email_avatars_pending,
             "/api/avatars/email-stats": self._email_avatars_stats,
             "/api/brief": self._brief_get,
@@ -750,6 +751,12 @@ class BentoApp:
                     # worker fills it), and a one-line note of this message's attachments.
                     "summary": m.summary,
                     "attachments": m.attachments,
+                    # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
+                    # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
+                    "photos": [
+                        {"id": p["id"], "mime": p.get("mime", ""), "url": "/api/media?id=" + quote(p["id"], safe="")}
+                        for p in m.photos
+                    ],
                     "newsletter": self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml),
                     "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
                 }
@@ -2276,6 +2283,26 @@ class BentoApp:
         image_bytes, content_type = fetched
         self._store.put_cached_avatar(url, url, image_bytes, content_type)
         return Response(200, image_bytes, content_type or "image/jpeg", {"Cache-Control": "max-age=86400"})
+
+    def _media(self, query: dict[str, list[str]]) -> Response:
+        """Serve a Messages photo as the bytes the content script captured and Bento stored. ``?id=``
+        is the media id a stored message references (via its ``photos``). No origin is ever fetched --
+        these are local bytes -- so there is no SSRF surface; an unknown id is a 404 and the reader
+        simply shows nothing. Only a passive raster type (``SAFE_IMAGE_MIME_TYPES``) is served -- never
+        ``image/svg+xml``, which could run script on Bento's origin -- and ``nosniff`` stops the browser
+        second-guessing the declared type, so a stored blob can never be rendered as active content."""
+        media_id = _str_param(query, "id", "")
+        if not media_id:
+            return _json(400, {"error": "id is required"})
+        found = self._store.get_media(media_id)
+        if found is None:
+            return _json(404, {"error": "unknown media"})
+        image_bytes, content_type = found
+        if content_type not in SAFE_IMAGE_MIME_TYPES:
+            return _json(404, {"error": "unknown media"})
+        return Response(
+            200, image_bytes, content_type, {"Cache-Control": "max-age=86400", "X-Content-Type-Options": "nosniff"}
+        )
 
     def _email_avatars_pending(self) -> Response:
         """A batch of Gmail sender emails not yet resolved to a Slack photo, for the lookupByEmail

@@ -14,6 +14,9 @@ const {
   listRow,
   messageRow,
   collect,
+  mediaId,
+  notReadyResults,
+  actionKind,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -223,4 +226,31 @@ test("collect: no items means no rows and no failures", () => {
   const out = [];
   assert.equal(collect(0, () => ({}), (r) => out.push(r)), 0);
   assert.equal(out.length, 0);
+});
+
+// ---- mirror + photo helpers ------------------------------------------------------------------
+
+test("mediaId: stable per message+index, colon-free, differs by position", () => {
+  assert.equal(mediaId("messages:cid_abc", 0), mediaId("messages:cid_abc", 0)); // stable
+  assert.notEqual(mediaId("m1", 0), mediaId("m1", 1)); // position matters
+  assert.notEqual(mediaId("m1", 0), mediaId("m2", 0)); // message matters
+  for (let i = 0; i < 4; i++) assert.ok(!mediaId("a:b:c", i).includes(":")); // never a colon
+});
+
+test("notReadyResults: holds every action (retry:true, not ok) so the server never fails them", () => {
+  const out = notReadyResults([{ id: 7, action: "archive" }, { id: 8, action: "read" }]);
+  assert.deepEqual(out, [
+    { id: 7, ok: false, retry: true, error: "Messages tab not ready" },
+    { id: 8, ok: false, retry: true, error: "Messages tab not ready" },
+  ]);
+  assert.deepEqual(notReadyResults(undefined), []); // defensive on a non-array
+});
+
+test("actionKind: archive drives archive, read/unread drive read, nothing else", () => {
+  assert.equal(actionKind("archive"), "archive");
+  assert.equal(actionKind("read"), "read");
+  assert.equal(actionKind("unread"), "read");
+  assert.equal(actionKind("trash"), ""); // never mirrored to Messages
+  assert.equal(actionKind("star"), "");
+  assert.equal(actionKind(""), "");
 });

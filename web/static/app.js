@@ -2987,6 +2987,26 @@ if (typeof module !== "undefined" && module.exports) {
     if (row.childNodes.length) host.appendChild(row);
   }
 
+  // Inline photos attached to a message (Google Messages SMS/RCS images). Each entry is
+  // { id, mime, url } where url is a same-origin Bento endpoint serving the image bytes. The url is
+  // set via img.src (a DOM property, never innerHTML) and the bytes stay private — never logged.
+  // Renders nothing when the message has no photos.
+  function renderPhotos(m, host) {
+    const photos = (m && m.photos) || [];
+    if (!photos.length) return;
+    const gallery = el("div", "bento-msg__photos");
+    for (let i = 0; i < photos.length; i++) {
+      const p = photos[i] || {};
+      if (!p.url) continue;
+      const img = el("img", "bento-msg__photo");
+      img.src = p.url; // same-origin media endpoint; set as a property, never innerHTML
+      img.loading = "lazy";
+      img.alt = "Photo"; // no caption text available
+      gallery.appendChild(img);
+    }
+    if (gallery.childNodes.length) host.appendChild(gallery);
+  }
+
   // The round avatar for a message's sender (coloured initial). Gmail-style: each PARTICIPANT gets a
   // stable colour hashed from their identity (account colours excluded), while Scott's own messages
   // take the account colour — so a conversation reads as a dialogue, not one flat colour.
@@ -3109,6 +3129,7 @@ if (typeof module !== "undefined" && module.exports) {
     }
     if (summaryMode) renderSummaryBody(m, bodyWrap);
     else renderMessageBody(m, bodyWrap);
+    renderPhotos(m, bodyWrap);
     renderReactions(m, bodyWrap);
     card.appendChild(bodyWrap);
 
