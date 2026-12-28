@@ -155,6 +155,7 @@ if (typeof module !== "undefined" && module.exports) {
   let viewMode = "summary"; // "summary" (default) | "original"
   let accountTabs = {}; // address -> saved default reading tab ("summary"|"original"); server-backed
   let accountAi = {};   // address -> { provider, keyPresent }: per-account AI routing, server-backed
+  let accountsListEl = null; // the live Settings → Accounts list container, so a colour save can repaint it
   let appSettings = {}; // the free-form /api/settings object, fetched once at boot for client prefs
 
   // Phone = narrow viewport; the one breakpoint the responsive UI keys on (toolbar overflow, header,
@@ -4620,6 +4621,7 @@ if (typeof module !== "undefined" && module.exports) {
     accountsList.appendChild(el("p", "bento-field__hint", "Loading accounts…"));
     accountsSet.appendChild(accountsList);
     settingsForm.appendChild(accountsSet);
+    accountsListEl = accountsList; // so a colour save can repaint these rows without a reload
     populateAccounts(accountsList);
 
     // --- Appearance (theme) ---
@@ -4799,6 +4801,18 @@ if (typeof module !== "undefined" && module.exports) {
     });
     if (!resp.ok) throw new Error("account update failed: " + resp.status);
     await loadFolders();
+  }
+
+  // Repaint every surface that shows an account's colour after a successful colour save, so a new
+  // colour shows at once instead of waiting for a reload. patchAccount -> loadFolders has already
+  // refreshed nav and renderSidebar(), so the sidebar dots are done; this covers the rest, all from
+  // that one refreshed source: the inbox rows and the open thread read nav via accountColor(), so
+  // re-render them in place from the threads already in memory (no refetch); the Settings account
+  // list holds its own account objects, so re-fetch and rebuild it from the server.
+  function repaintAccountColors() {
+    applyCurrentView(); // inbox rows + avatars, from allThreads already loaded
+    if (!detailView.hidden && currentThread) renderThread(currentThread.thread_id); // open thread view
+    if (!settingsView.hidden && accountsListEl) populateAccounts(accountsListEl); // Settings account list
   }
 
   // A round colour dot for an account OBJECT (settings rows / detail), using its own stored
@@ -4981,7 +4995,7 @@ if (typeof module !== "undefined" && module.exports) {
     color.value = /^#[0-9a-fA-F]{6}$/.test(account.color || "") ? account.color : "#0066cc";
     color.addEventListener("change", function () {
       patchAccount(account.id, { color: color.value })
-        .then(function () { account.color = color.value; showSettingsStatus(status, "success", "Saved."); })
+        .then(function () { account.color = color.value; repaintAccountColors(); showSettingsStatus(status, "success", "Saved."); })
         .catch(function (err) { console.warn("Bento: saving account colour failed", err); showSettingsStatus(status, "danger", "Couldn't save the colour."); });
     });
     colorField.appendChild(color);
