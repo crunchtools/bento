@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Typing-only structural surface shared by the store's area mixins.
+
+Each mixin reaches members defined in its siblings, and the shared SQLite connection and
+lock, through ``self``. This Protocol declares that cross-area surface so mypy can check the
+mixins in isolation; it is imported only under ``TYPE_CHECKING`` and adds nothing at runtime.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import tzinfo
+from typing import Any, Protocol
+
+from ._rows import ThreadRow
+
+
+class StoreProtocol(Protocol):
+    _conn: sqlite3.Connection
+    _lock: threading.Lock
+    _display_tz: tzinfo
+    _fts: bool
+    _path: str
+
+    def _clear_thread_level_summaries(self) -> None: ...
+
+    def _derive_body_text_from_html(self) -> None: ...
+
+    def _ensure_folder_labels(self) -> None: ...
+
+    @classmethod
+    def _gmail_thread_id(cls, thread_id: str) -> str | None: ...
+
+    def _label_id_locked(self, path: str) -> int | None: ...
+
+    @classmethod
+    def _messages_thread_id(cls, thread_id: str) -> str | None: ...
+
+    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> None: ...
+
+    def _queue_relabel_locked(
+        self, msg: sqlite3.Row, message_id: str, added_ids: list[int], removed_ids: list[int]
+    ) -> None: ...
+
+    def _resync_identity_from_eml(self) -> dict[str, int]: ...
+
+    def _rows_by_thread_ids(self, sql_with_ids: str, thread_ids: list[str] | set[str]) -> list[sqlite3.Row]: ...
+
+    def _rows_to_threadrows(self, rows: list[sqlite3.Row]) -> list[ThreadRow]: ...
+
+    def _store_photos_locked(self, photos: tuple[dict[str, str], ...]) -> str: ...
+
+    def _wake_snoozes_locked(self, threads: set[str]) -> None: ...
+
+    def ensure_first_message_rows(self, limit: int = 100000) -> int: ...
+
+    def get_settings(self) -> dict[str, Any]: ...
+
+    def label_id_by_path(self, path: str) -> int | None: ...
+
+    def list_threads(  # noqa: PLR0913, PLR0917 -- list_threads filter facets (account/folder/label/category/page) are distinct params
+        self,
+        limit: int = 200,
+        source: str | None = None,
+        label_id: int | None = None,
+        inbox_only: bool = False,
+        since: str | None = None,
+        accounts: list[str] | None = None,
+        view: str = "",
+    ) -> list[ThreadRow]: ...
+
+    def repair_duplicated_gmail_bodies(self) -> dict[str, int]: ...

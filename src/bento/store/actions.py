@@ -1,0 +1,831 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""ActionsMixin: store methods for the actions area."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from ._constants import (
+    _GMAIL_USER_LABEL_ID,
+    ACTION_LABEL_PATHS,
+    ACTION_MAX_ATTEMPTS,
+    ACTION_MAX_RETRIES,
+    ACTION_REPORT_TIMEOUT,
+    ACTION_RETRY_WINDOW,
+    GMAIL_LABEL_LEARN_MAX,
+    RESERVED_LABEL_PATHS,
+)
+from ._rows import _action_retry_backoff
+
+if TYPE_CHECKING:
+    from ._protocol import StoreProtocol
+
+    _Base = StoreProtocol
+else:
+    _Base = object
+
+
+class ActionsMixin(_Base):
+    # --- Actions: archive/delete/read/unread/star, with memory and rollback -----------
+    # An action is applied to Bento's own store at once (optimistic), logged, and queued for
+    # the extension to mirror in Gmail. If Gmail refuses, complete_action rolls Bento back
+    # from the undo snapshot. Delete means Gmail Trash, never an outright delete.
+
+    _ACTIONS: tuple[str, ...] = ("archive", "trash", "read", "unread", "star", "unstar")
+
+    #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive
+    #: and read/unread only -- never trash (a text is not deleted from Messages) and never star (none).
+    _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread")
+
+    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
+        """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
+        return a summary for the HTTP layer to queue for the extension. Returns None if the
+        action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
+        label and drops the thread from the inbox; it never deletes a message."""
+        if action not in self._ACTIONS:
+            return None
+        # Read the Messages mirror flag BEFORE the lock (get_settings takes it; the lock is not
+        # reentrant). OFF by default: a Messages archive/read then stays Bento-local like Slack.
+        messages_mirror = bool((self.get_settings().get("messages_mirror") or {}).get("enabled", False))
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, in_inbox, unread, account, source, archived_at FROM messages WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchall()
+            if not rows:
+                return None
+            account = str(rows[0]["account"])
+            source = str(rows[0]["source"])
+            message_ids = [str(r["message_id"]) for r in rows]
+            undo: dict[str, Any] = {}
+
+            if action in ("archive", "trash"):
+                undo["in_inbox"] = {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
+                self._conn.executemany(
+                    "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
+                    [(f"user:{action}", now, mid) for mid in message_ids],
+                )
+                # Slack and Messages have no server-side archive Bento mirrors in step 2, so archive is
+                # Bento-local: stamp archived_at now, and their inbox-truth keeps the conversation out
+                # until a message newer than this arrives (see set_inbox_truth). Snapshot for rollback.
+                if source in ("slack", "messages"):
+                    undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
+                    self._conn.executemany(
+                        "UPDATE messages SET archived_at = ? WHERE message_id = ?",
+                        [(now, mid) for mid in message_ids],
+                    )
+                # Scott's rule (mirrors inbox-tagger): archiving clears all four triage action labels,
+                # since the thread has left the triage flow. Recorded for rollback.
+                removed_actions: dict[str, list[str]] = {}
+                for path in ACTION_LABEL_PATHS:
+                    got = self._remove_label_from_messages_locked(path, message_ids)
+                    if got:
+                        removed_actions[path] = got
+                if removed_actions:
+                    undo["removed_action_labels"] = removed_actions
+            if action == "trash":
+                undo["removed_trash"] = self._add_label_to_messages_locked("Trash", message_ids)
+            if action in ("read", "unread"):
+                undo["unread"] = {str(r["message_id"]): int(r["unread"]) for r in rows}
+                target = 1 if action == "unread" else 0
+                self._conn.executemany(
+                    "UPDATE messages SET unread = ? WHERE message_id = ?",
+                    [(target, mid) for mid in message_ids],
+                )
+            if action == "star":
+                undo["removed_star"] = self._add_label_to_messages_locked("Starred", message_ids)
+            if action == "unstar":
+                undo["added_star"] = self._remove_label_from_messages_locked("Starred", message_ids)
+
+            gmail_tid = self._gmail_thread_id(thread_id)
+            gmail_thread_ids = [gmail_tid] if gmail_tid else []
+            # 'local' means Bento applied it but no Gmail row can be located to mirror it;
+            # the next inbox sweep reconciles any drift.
+            state = "queued" if gmail_thread_ids else "local"
+            # Messages mirror: with the flag ON, queue an archive/read so the extension drives
+            # the web client's own control in the open Messages tab. OFF (the default) leaves it 'local'
+            # exactly like Slack -- Bento's own archive/read still works, nothing is written to Messages.
+            if (
+                state == "local"
+                and messages_mirror
+                and source == "messages"
+                and action in self._MESSAGES_MIRROR_ACTIONS
+                and self._messages_thread_id(thread_id) is not None
+            ):
+                state = "queued"
+            cur = self._conn.execute(
+                "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
+                " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    actor,
+                    action,
+                    thread_id,
+                    account,
+                    json.dumps(gmail_thread_ids),
+                    json.dumps(undo),
+                    state,
+                    now,
+                    now,
+                ),
+            )
+            action_id = cur.lastrowid
+            if action_id is None:  # INSERT always sets lastrowid
+                raise RuntimeError("inserting the action did not set a rowid")
+            self._conn.commit()
+        return {
+            "id": action_id,
+            "action": action,
+            "thread_id": thread_id,
+            "account": account,
+            "gmail_thread_ids": gmail_thread_ids,
+            "state": state,
+        }
+
+    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> None:
+        """Queue (or merge into) a thread-level 'delabel' action that strips ``paths`` from the
+        Gmail thread -- item 6's customer-label mirror. Deduped per thread so the picker's per-message
+        loop produces ONE action; its undo records which messages lost which label so a Gmail refusal
+        rolls the Bento strip back. Internal only: 'delabel' is never accepted from the public action
+        endpoint. The caller holds the lock."""
+        now = datetime.now(UTC).isoformat()
+        existing = self._conn.execute(
+            "SELECT id, undo FROM actions WHERE thread_id = ? AND action = 'delabel'"
+            " AND state IN ('queued', 'sent') ORDER BY id DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        if existing is not None:
+            undo = json.loads(existing["undo"] or "{}")
+            removed = undo.setdefault("removed_action_labels", {})
+            for path in paths:
+                mids = removed.setdefault(path, [])
+                if message_id not in mids:
+                    mids.append(message_id)
+            # Re-queue so a merge after it was handed out is re-sent with the fuller label set.
+            self._conn.execute(
+                "UPDATE actions SET undo = ?, state = 'queued', updated_at = ? WHERE id = ?",
+                (json.dumps(undo), now, int(existing["id"])),
+            )
+            return
+        gmail_tid = self._gmail_thread_id(thread_id)
+        gmail_thread_ids = [gmail_tid] if gmail_tid else []
+        state = "queued" if gmail_thread_ids else "local"
+        undo = {"removed_action_labels": {path: [message_id] for path in paths}}
+        self._conn.execute(
+            "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
+            " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "web",
+                "delabel",
+                thread_id,
+                account,
+                json.dumps(gmail_thread_ids),
+                json.dumps(undo),
+                state,
+                now,
+                now,
+            ),
+        )
+
+    def _queue_relabel_locked(
+        self, msg: sqlite3.Row, message_id: str, added_ids: list[int], removed_ids: list[int]
+    ) -> None:
+        """Queue (or merge into) a thread-level 'relabel' action that mirrors a manual label change
+        on a Gmail message (``msg``: its thread_id, account, source) to Gmail. Only labels that exist
+        in Gmail for this account (a gmail ``label_sources`` row) are mirrored; Bento-only labels,
+        system folders and categories are not, and nothing is queued for a non-Gmail message. The undo records
+        which messages gained/lost which label path, so a Gmail refusal rolls both directions back.
+        Merged per thread while still queued (the picker applies a label one message at a time):
+        adding what is pending removal for that message, or the reverse, cancels out. An action
+        already handed out is left alone; the change after it gets an action of its own. Internal
+        only, like 'delabel'. The caller holds the lock."""
+        if str(msg["source"]) != "gmail":
+            return
+        thread_id = str(msg["thread_id"])
+        account = str(msg["account"])
+        gmail_paths = {
+            int(row["id"]): str(row["path"])
+            for row in self._conn.execute(
+                "SELECT l.id, l.path FROM labels l JOIN label_sources s ON s.label_id = l.id"
+                " WHERE s.source = 'gmail' AND s.account = ?",
+                (account,),
+            )
+        }
+        add_paths = [gmail_paths[i] for i in added_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)]
+        remove_paths = [
+            gmail_paths[i] for i in removed_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)
+        ]
+        if not add_paths and not remove_paths:
+            return
+        now = datetime.now(UTC).isoformat()
+        existing = self._conn.execute(
+            "SELECT id, undo FROM actions WHERE thread_id = ? AND action = 'relabel'"
+            " AND state = 'queued' ORDER BY id DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        undo = json.loads(existing["undo"] or "{}") if existing is not None else {}
+        added = undo.setdefault("added_labels", {})
+        removed = undo.setdefault("removed_labels", {})
+        for key, opposite, paths in ((added, removed, add_paths), (removed, added, remove_paths)):
+            for path in paths:
+                pending = opposite.get(path, [])
+                if message_id in pending:
+                    # The reverse change is still queued for this message: the two cancel out.
+                    pending.remove(message_id)
+                elif message_id not in key.setdefault(path, []):
+                    key[path].append(message_id)
+        # Drop the paths a cancellation emptied, so the payload names only real changes.
+        undo["added_labels"] = added = {path: mids for path, mids in added.items() if mids}
+        undo["removed_labels"] = removed = {path: mids for path, mids in removed.items() if mids}
+        if existing is not None:
+            # Nothing left to send: close it out rather than hand Gmail an empty change.
+            no_change = not added and not removed
+            self._conn.execute(
+                "UPDATE actions SET undo = ?, state = ?, result = ?, updated_at = ? WHERE id = ?",
+                (
+                    json.dumps(undo),
+                    "done" if no_change else "queued",
+                    "cancelled: no net label change" if no_change else "",
+                    now,
+                    int(existing["id"]),
+                ),
+            )
+            return
+        gmail_tid = self._gmail_thread_id(thread_id)
+        gmail_thread_ids = [gmail_tid] if gmail_tid else []
+        self._conn.execute(
+            "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
+            " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "web",
+                "relabel",
+                thread_id,
+                account,
+                json.dumps(gmail_thread_ids),
+                json.dumps(undo),
+                "queued" if gmail_thread_ids else "local",
+                now,
+                now,
+            ),
+        )
+
+    def _label_id_locked(self, path: str) -> int | None:
+        """Id of the label with this exact path, or None. The caller holds the lock."""
+        row = self._conn.execute("SELECT id FROM labels WHERE path = ?", (path,)).fetchone()
+        return None if row is None else int(row["id"])
+
+    def _add_label_to_messages_locked(self, path: str, message_ids: list[str]) -> list[str]:
+        """Add the label at ``path`` to each message that lacks it; return the ids that
+        actually gained it (so a rollback removes only those). The caller holds the lock."""
+        label_id = self._label_id_locked(path)
+        if label_id is None:
+            return []
+        added: list[str] = []
+        for mid in message_ids:
+            had = self._conn.execute(
+                "SELECT 1 FROM message_labels WHERE message_id = ? AND label_id = ?",
+                (mid, label_id),
+            ).fetchone()
+            if had is None:
+                added.append(mid)
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)",
+                    (mid, label_id),
+                )
+        return added
+
+    def _remove_label_from_messages_locked(self, path: str, message_ids: list[str]) -> list[str]:
+        """Remove the label at ``path`` from each message that carries it; return the ids that
+        actually lost it (so a rollback re-adds only those). The caller holds the lock."""
+        label_id = self._label_id_locked(path)
+        if label_id is None:
+            return []
+        removed: list[str] = []
+        for mid in message_ids:
+            had = self._conn.execute(
+                "SELECT 1 FROM message_labels WHERE message_id = ? AND label_id = ?",
+                (mid, label_id),
+            ).fetchone()
+            if had is not None:
+                removed.append(mid)
+                self._conn.execute(
+                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                    (mid, label_id),
+                )
+        return removed
+
+    def pending_actions(self, account: str) -> list[dict[str, Any]]:
+        """Queued actions for one account, marked 'sent' as they are handed out so the same
+        action is not applied twice. Each carries the Gmail thread ids to action, and -- for item 6
+        -- the @-triage labels to strip in Gmail (``remove_labels``) with the mirror's enabled/
+        dry_run flags, so the extension logs-only until dry_run is turned off. A 'relabel' carries the
+        label paths to add and remove in Gmail (``add_labels``/``remove_labels``, never dry-run) and
+        ``label_ids``: the Gmail ids already known for those paths in this account."""
+        # Read the mirror config first (get_settings takes the lock) so we don't re-enter it below.
+        mirror = self.get_settings().get("gmail_label_mirror") or {}
+        mirror_enabled = bool(mirror.get("enabled", True))
+        mirror_dry_run = bool(mirror.get("dry_run", True))
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action, thread_id, gmail_thread_ids, undo FROM actions"
+                " WHERE state = 'queued' AND account = ? AND (retry_after = '' OR retry_after <= ?)"
+                " ORDER BY id ASC",
+                (account, now),
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            self._conn.executemany(
+                "UPDATE actions SET state = 'sent', updated_at = ? WHERE id = ?",
+                [(now, i) for i in ids],
+            )
+            self._conn.commit()
+            known_ids = self._known_gmail_label_ids_locked(account)
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            undo = json.loads(r["undo"] or "{}")
+            gmail_thread_ids = json.loads(r["gmail_thread_ids"] or "[]")
+            entry = {
+                "id": int(r["id"]),
+                "action": str(r["action"]),
+                "thread_id": str(r["thread_id"]),
+                "gmail_thread_ids": gmail_thread_ids,
+                "gmail_messages": {tid: self._gmail_message_hexes(tid) for tid in gmail_thread_ids},
+                # The @-triage labels this action stripped in Bento -> the ones to strip in Gmail too.
+                # Only when the mirror is enabled; the dry_run flag rides along so the extension decides.
+                "remove_labels": sorted((undo.get("removed_action_labels") or {}).keys()) if mirror_enabled else [],
+                "remove_labels_dry_run": mirror_dry_run,
+            }
+            if entry["action"] == "relabel":
+                add_labels = sorted(undo.get("added_labels") or {})
+                # A path one message gained and another lost nets to an add (Gmail labels a thread).
+                remove_labels = sorted(set(undo.get("removed_labels") or {}) - set(add_labels))
+                entry.update(add_labels=add_labels, remove_labels=remove_labels, remove_labels_dry_run=False)
+            elif entry["action"] == "snooze":
+                # Gmail's snooze names the wake time and the thread's latest message.
+                wake_at = str(undo.get("snooze_until") or "")
+                entry.update(
+                    wake_at=wake_at,
+                    wake_ms=int(datetime.fromisoformat(wake_at).timestamp() * 1000),
+                    gmail_latest_message=self._gmail_latest_message_hex(entry["thread_id"]),
+                )
+            # Messages mirror: a text-conversation archive/read mirror. The extension drives the web
+            # client's own control for this conversation in the open Messages tab. ``read`` names the
+            # target state for a read/unread; ``source`` lets the extension route it to the Messages tab.
+            msg_tid = self._messages_thread_id(entry["thread_id"])
+            if msg_tid is not None:
+                entry["source"] = "messages"
+                entry["messages_thread_id"] = msg_tid
+                if entry["action"] in ("read", "unread"):
+                    entry["read"] = entry["action"] == "read"
+            # The Gmail ids already known for every label path the action adds or removes.
+            entry["label_ids"] = {
+                p: known_ids[p] for p in (*entry.get("add_labels", []), *entry["remove_labels"]) if p in known_ids
+            }
+            out.append(entry)
+        return out
+
+    def _gmail_latest_message_hex(self, thread_id: str) -> str:
+        """The Gmail message id (legacy hex) of the thread's newest message, or '' if it has none."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT message_id FROM messages WHERE thread_id = ? AND message_id LIKE 'gmail:%'"
+                " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+        return "" if row is None else str(row["message_id"])[len("gmail:") :]
+
+    def _known_gmail_label_ids_locked(self, account: str) -> dict[str, str]:
+        """{label path: Gmail id} for the labels of ``account`` whose Gmail id is known. The caller
+        holds the lock."""
+        return {
+            str(row["path"]): str(row["gmail_label_id"])
+            for row in self._conn.execute(
+                "SELECT l.path, s.gmail_label_id FROM label_sources s JOIN labels l ON l.id = s.label_id"
+                " WHERE s.source = 'gmail' AND s.account = ? AND s.gmail_label_id IS NOT NULL",
+                (account,),
+            )
+        }
+
+    def record_gmail_label_ids(self, action_id: int, label_ids: dict[str, str]) -> None:
+        """Cache the Gmail label ids the extension resolved while applying ``action_id``, against
+        that action's account (see record_account_gmail_label_ids). No-op on an unknown action."""
+        with self._lock:
+            act = self._conn.execute("SELECT account FROM actions WHERE id = ?", (action_id,)).fetchone()
+        if act is not None:
+            self.record_account_gmail_label_ids(str(act["account"]), label_ids)
+
+    def record_account_gmail_label_ids(self, account: str, label_ids: dict[str, str]) -> None:
+        """Cache Gmail label ids for ``account``: ``label_ids`` maps a Bento label path to Gmail's
+        internal id ('^x_N'). Only a gmail ``label_sources`` row that already maps the path for that
+        account is updated; a value not shaped like a Gmail user-label id is ignored."""
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE label_sources SET gmail_label_id = ? WHERE source = 'gmail' AND account = ?"
+                " AND label_id = (SELECT id FROM labels WHERE path = ?)",
+                [
+                    (gmail_id, account, path)
+                    for path, gmail_id in label_ids.items()
+                    if isinstance(path, str) and isinstance(gmail_id, str) and _GMAIL_USER_LABEL_ID.match(gmail_id)
+                ],
+            )
+            self._conn.commit()
+
+    def gmail_labels_to_learn(self, account: str, limit: int = GMAIL_LABEL_LEARN_MAX) -> dict[str, object]:
+        """The few labels of ``account`` whose Gmail id is still unknown, for the extension to resolve
+        by search on a full inbox read: ``{"paths": [...], "known": {path: id}}`` (``known`` helps it
+        tell labels apart). At most GMAIL_LABEL_LEARN_MAX, never more: a burst of searches is what got
+        the account locked. Oldest-tried first, and each handed out is stamped, so a label with no
+        mail (which search can't resolve) rotates to the back. System folders and categories are
+        never asked about."""
+        limit = max(0, min(limit, GMAIL_LABEL_LEARN_MAX))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.source_label_id, l.path FROM label_sources s JOIN labels l ON l.id = s.label_id"
+                " WHERE s.source = 'gmail' AND s.account = ? AND s.gmail_label_id IS NULL"
+                " ORDER BY s.gmail_id_tried_at, l.path",
+                (account,),
+            ).fetchall()
+            picked = [r for r in rows if str(r["path"]) not in RESERVED_LABEL_PATHS][:limit]
+            self._conn.executemany(
+                "UPDATE label_sources SET gmail_id_tried_at = ?"
+                " WHERE source = 'gmail' AND account = ? AND source_label_id = ?",
+                [(datetime.now(UTC).isoformat(), account, str(r["source_label_id"])) for r in picked],
+            )
+            self._conn.commit()
+            known = self._known_gmail_label_ids_locked(account)
+        return {"paths": [str(r["path"]) for r in picked], "known": known}
+
+    def label_own_mail_sent(self, account: str) -> int:
+        """Put every Gmail message the account itself sent in its Sent folder: Gmail's Sent is mail
+        from the account's own address. A Gmail DRAFT is also from the account's own address but is
+        not sent mail, so a message carrying the reserved Drafts label (set by the drafts sweep) is
+        excluded -- a draft belongs in Drafts, never Sent. Add-only, since sent mail stays sent.
+        Returns how many messages gained it."""
+        if "@" not in account:
+            return 0  # no address to match: a blank sender must not read as the account's own
+        with self._lock:
+            label_id = self._label_id_locked("Sent")
+            if label_id is None:
+                return 0
+            drafts_id = self._label_id_locked("Drafts")
+            added = self._conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                " SELECT message_id, ? FROM messages"
+                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?)"
+                " AND message_id NOT IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
+                (label_id, account, account, drafts_id if drafts_id is not None else -1),
+            ).rowcount
+            self._conn.commit()
+        return added
+
+    def set_drafts_truth(
+        self,
+        account: str,
+        source: str,
+        seen_ids: set[str],
+        floor: str | None = None,
+    ) -> tuple[int, int]:
+        """Authoritative membership of the reserved Drafts folder from a COMPLETE #search/in:draft
+        page-through. The seen ids ARE that account's current Gmail drafts: within the window
+        ``floor``, link exactly those rows to the Drafts label and unlink every OTHER in-window row
+        of this account from it -- a draft sent or discarded in Gmail leaves the folder on the next
+        sweep. Drafts is a reserved folder label pre-registered with a gmail source, so (unlike
+        set_label_truth, which refuses reserved paths) this owns it directly. An EMPTY confirmed set
+        clears the folder (every draft gone). A draft that slipped into Sent (its own address) is
+        pulled out of Sent as it is claimed here, so a message is never in both. Returns
+        (added, removed). The caller gates on complete:true; floor is required."""
+        if not floor:
+            return (0, 0)
+        label_id = self.label_id_by_path("Drafts")
+        if label_id is None:
+            return (0, 0)
+        seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
+        with self._lock:
+            self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _drafts_truth (mid TEXT PRIMARY KEY)")
+            self._conn.execute("DELETE FROM _drafts_truth")
+            if seen:
+                self._conn.executemany("INSERT OR IGNORE INTO _drafts_truth (mid) VALUES (?)", [(m,) for m in seen])
+            added = self._conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                " SELECT m.message_id, ? FROM messages m"
+                " WHERE m.account = ? AND m.source = ?"
+                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                " AND m.message_id IN (SELECT mid FROM _drafts_truth)",
+                [label_id, account, source, floor],
+            ).rowcount
+            removed = self._conn.execute(
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                " SELECT m.message_id FROM messages m"
+                " WHERE m.account = ? AND m.source = ?"
+                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                " AND m.message_id NOT IN (SELECT mid FROM _drafts_truth))",
+                [label_id, account, source, floor],
+            ).rowcount
+            # A draft that reached Sent (both are from the account's own address) is pulled out of
+            # Sent for exactly the ids claimed here, so Drafts and Sent never both hold a draft.
+            # Scoped through ``messages`` by account, source and window exactly like the add/remove
+            # above: the request's ids alone must never reach another account's rows, so an id that
+            # is not this account's in-window gmail mail is ignored, not acted on.
+            sent_id = self._label_id_locked("Sent")
+            if sent_id is not None and seen:
+                self._conn.execute(
+                    "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                    " SELECT m.message_id FROM messages m"
+                    " WHERE m.account = ? AND m.source = ?"
+                    " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                    " AND m.message_id IN (SELECT mid FROM _drafts_truth))",
+                    (sent_id, account, source, floor),
+                )
+            self._conn.execute("DELETE FROM _drafts_truth")
+            self._conn.commit()
+        return (added, removed)
+
+    def apply_gmail_user_labels(self, account: str, labels_by_message: dict[str, list[str]]) -> int:
+        """Gmail's labels flowing back into Bento. ``labels_by_message`` maps a Gmail message id to
+        the user-label ids ('^x_N') Gmail has on it, from a full inbox read. Each id with a known
+        mapping for this account (label_sources.gmail_label_id) is a Bento label Gmail owns here: the
+        message gains the ones Gmail has and loses the ones it no longer has. A label with no known
+        id, a Bento-only label, and system folders/categories are never touched. A thread with a
+        label change of Bento's own still in flight (a relabel or delabel queued, sent, or done in the
+        last 10 minutes) is skipped, since Gmail's read may predate it. While the @-label mirror is off
+        or in dry run, the four @-triage labels are left alone too: Gmail still carries the ones Bento's
+        filing rule stripped, and that rule wins until Scott turns the mirror live. Queues nothing: this
+        is Gmail's truth, not a change to mirror. Returns how many labels were added or removed."""
+        mirror = self.get_settings().get("gmail_label_mirror") or {}
+        mirror_live = bool(mirror.get("enabled", True)) and mirror.get("dry_run", True) is False
+        skipped_paths = RESERVED_LABEL_PATHS if mirror_live else RESERVED_LABEL_PATHS | set(ACTION_LABEL_PATHS)
+        with self._lock:
+            mapping = {
+                str(row["gmail_label_id"]): int(row["label_id"])
+                for row in self._conn.execute(
+                    "SELECT s.gmail_label_id, s.label_id, l.path FROM label_sources s"
+                    " JOIN labels l ON l.id = s.label_id"
+                    " WHERE s.source = 'gmail' AND s.account = ? AND s.gmail_label_id IS NOT NULL",
+                    (account,),
+                )
+                if str(row["path"]) not in skipped_paths
+            }
+            owned = set(mapping.values())
+            in_flight = {
+                str(row["thread_id"])
+                for row in self._conn.execute(
+                    "SELECT thread_id FROM actions WHERE account = ? AND action IN ('relabel', 'delabel')"
+                    " AND (state IN ('queued', 'sent') OR (state = 'done'"
+                    " AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))",
+                    (account,),
+                )
+            }
+            changed = 0
+            for message_id, gmail_ids in labels_by_message.items():
+                row = self._conn.execute(
+                    "SELECT thread_id FROM messages WHERE message_id = ? AND account = ? AND source = 'gmail'",
+                    (message_id, account),
+                ).fetchone()
+                if row is None or str(row["thread_id"]) in in_flight:
+                    continue
+                want = {mapping[g] for g in gmail_ids if g in mapping}
+                have = owned & {
+                    int(r["label_id"])
+                    for r in self._conn.execute(
+                        "SELECT label_id FROM message_labels WHERE message_id = ?", (message_id,)
+                    )
+                }
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)",
+                    [(message_id, label_id) for label_id in want - have],
+                )
+                self._conn.executemany(
+                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                    [(message_id, label_id) for label_id in have - want],
+                )
+                changed += len(want ^ have)
+            self._conn.commit()
+        return changed
+
+    def _gmail_message_hexes(self, thread_hex: str) -> list[str]:
+        """The Gmail message ids (legacy hex) Bento holds for one Gmail thread. Gmail applies a label
+        change to the messages it names, so the extension sends every one of them."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM messages WHERE thread_id = ? AND message_id LIKE 'gmail:%'",
+                (f"gmail:{thread_hex}",),
+            ).fetchall()
+        return sorted(str(row["message_id"])[len("gmail:") :] for row in rows)
+
+    def record_label_mirror_dryrun(self, action_id: int, labels: list[str]) -> None:
+        """Log what the Gmail @-label mirror WOULD have stripped for ``action_id`` (dry-run), so the
+        Settings UI can show Scott recent cases before he turns it On. Resolves the account/thread from
+        the action row; keeps only the most recent ~40 rows per account. No-op on an unknown id or no
+        labels."""
+        clean = [str(p) for p in labels if isinstance(p, str) and p]
+        if not clean:
+            return
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            act = self._conn.execute("SELECT account, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
+            if act is None:
+                return
+            account = str(act["account"])
+            self._conn.execute(
+                "INSERT INTO label_mirror_log (account, thread_id, labels, at) VALUES (?,?,?,?)",
+                (account, str(act["thread_id"]), json.dumps(clean), now),
+            )
+            # Prune to the most recent 40 for this account.
+            self._conn.execute(
+                "DELETE FROM label_mirror_log WHERE account = ? AND id NOT IN ("
+                " SELECT id FROM label_mirror_log WHERE account = ? ORDER BY id DESC LIMIT 40)",
+                (account, account),
+            )
+            self._conn.commit()
+
+    def recent_label_mirror(self, account: str, limit: int = 8) -> list[dict[str, Any]]:
+        """The most recent dry-run @-label strip observations for ``account``, newest first, each
+        with the thread's subject (for a readable "would strip @Read from <subject>" line)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT l.thread_id, l.labels, l.at,"
+                " (SELECT subject FROM messages m WHERE m.thread_id = l.thread_id"
+                "  AND m.subject != '' ORDER BY m.received_at DESC LIMIT 1) AS subject"
+                " FROM label_mirror_log l WHERE l.account = ? ORDER BY l.id DESC LIMIT ?",
+                (account, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "thread_id": str(r["thread_id"]),
+                "labels": json.loads(r["labels"] or "[]"),
+                "at": str(r["at"]),
+                "subject": str(r["subject"] or ""),
+            }
+            for r in rows
+        ]
+
+    def complete_action(self, action_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
+        """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done. Otherwise
+        Gmail refused: put it back in the queue up to ACTION_MAX_ATTEMPTS tries, then roll Bento back
+        from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
+        ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
+        Returns a small summary, or None for an unknown id."""
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT action, thread_id, undo, attempts FROM actions WHERE id = ?", (action_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            attempts = int(row["attempts"]) + 1
+            if ok:
+                state, result = "done", ""
+            elif attempts < ACTION_MAX_ATTEMPTS:
+                state, result = "queued", error[:500]
+            else:
+                state, result = "failed", error[:500]
+                self._rollback_locked(json.loads(row["undo"] or "{}"))
+            # A refusal (or success) clears any transient backoff: the action is acted on now.
+            self._conn.execute(
+                "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ? WHERE id = ?",
+                (state, result, attempts, now, action_id),
+            )
+            self._conn.commit()
+        return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
+
+    def hold_action_not_ready(self, action_id: int) -> dict[str, Any] | None:
+        """Record that the account's Gmail tab was not ready, so the action's batch was never even
+        attempted. Hold it pending with a backoff that grows each time, instead of spending one of
+        its (terminal) refusal tries -- so a tab that is briefly not ready never bounces the mail
+        back into the inbox. Give up only after ACTION_MAX_RETRIES holds, or once it has waited
+        ACTION_RETRY_WINDOW: then roll Bento back and fail it with a reason the UI can show. Returns
+        a small summary, or None for an unknown id."""
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT action, thread_id, undo, retries, created_at FROM actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            retries = int(row["retries"]) + 1
+            try:
+                aged_out = (now_dt - datetime.fromisoformat(str(row["created_at"]))) > ACTION_RETRY_WINDOW
+            except ValueError:
+                aged_out = False
+            if retries >= ACTION_MAX_RETRIES or aged_out:
+                state = "failed"
+                result = f"Gmail tab wasn't ready after {retries} tries"
+                retry_after = ""
+                self._rollback_locked(json.loads(row["undo"] or "{}"))
+            else:
+                state = "queued"
+                result = "waiting for the Gmail tab to be ready"
+                retry_after = (now_dt + _action_retry_backoff(retries)).isoformat()
+            self._conn.execute(
+                "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?, updated_at = ? WHERE id = ?",
+                (state, result, retries, retry_after, now, action_id),
+            )
+            self._conn.commit()
+        return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
+
+    def _rollback_locked(self, undo: dict[str, Any]) -> None:  # noqa: C901 -- _rollback_locked inverts each action verb
+        """Reverse a locally-applied action from its undo snapshot. The caller holds the lock."""
+        now = datetime.now(UTC).isoformat()
+        # A refused snooze/unsnooze: put the thread's snooze back exactly as it was before.
+        restore = undo.get("snooze_restore")
+        if restore:
+            self._conn.execute("DELETE FROM snoozes WHERE thread_id = ?", (restore["thread_id"],))
+            self._conn.executemany(
+                "INSERT INTO snoozes (thread_id, until, created_at) VALUES (?,?,?)",
+                [(restore["thread_id"], until, created) for until, created in restore["prior"]],
+            )
+        for mid, val in (undo.get("in_inbox") or {}).items():
+            self._conn.execute(
+                "UPDATE messages SET in_inbox = ?, inbox_reason = 'rollback',"
+                " inbox_changed_at = ? WHERE message_id = ?",
+                (int(val), now, mid),
+            )
+        for mid, val in (undo.get("unread") or {}).items():
+            self._conn.execute("UPDATE messages SET unread = ? WHERE message_id = ?", (int(val), mid))
+        # Restore the Slack Bento-local archive stamp a rolled-back archive had set.
+        for mid, val in (undo.get("archived_at") or {}).items():
+            self._conn.execute("UPDATE messages SET archived_at = ? WHERE message_id = ?", (str(val), mid))
+        trash_id = self._label_id_locked("Trash")
+        if trash_id is not None:
+            for mid in undo.get("removed_trash", []):
+                self._conn.execute(
+                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                    (mid, trash_id),
+                )
+        star_id = self._label_id_locked("Starred")
+        if star_id is not None:
+            for mid in undo.get("removed_star", []):
+                self._conn.execute(
+                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                    (mid, star_id),
+                )
+            for mid in undo.get("added_star", []):
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)",
+                    (mid, star_id),
+                )
+        # Label paths per message: a failed relabel takes back the labels it added and gives back
+        # the ones it removed; archiving (or the customer-label rule) re-adds the action labels it
+        # stripped.
+        add_back = "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)"
+        take_back = "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?"
+        for key, sql in (
+            ("added_labels", take_back),
+            ("removed_labels", add_back),
+            ("removed_action_labels", add_back),
+        ):
+            for path, mids in (undo.get(key) or {}).items():
+                lid = self._label_id_locked(path)
+                if lid is not None:
+                    self._conn.executemany(sql, [(mid, lid) for mid in mids])
+
+    def failed_actions_since(self, after_id: int = 0) -> list[dict[str, Any]]:
+        """Actions that were rolled back after a Gmail refusal, with id greater than
+        ``after_id`` (so the UI polls for new failures to toast without re-reporting old ones)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action, thread_id, result FROM actions WHERE state = 'failed' AND id > ? ORDER BY id ASC",
+                (after_id,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "action": str(r["action"]),
+                "thread_id": str(r["thread_id"]),
+                "result": str(r["result"]),
+            }
+            for r in rows
+        ]
+
+    def accounts_with_pending_actions(self) -> list[str]:
+        """The distinct accounts that have at least one queued (not yet handed out) action, so
+        the extension opens a background tab only where there is work to mirror. First, an action
+        handed out longer than ACTION_REPORT_TIMEOUT ago with no report counts as a failed try,
+        which requeues it (or, on the last try, rolls Bento back)."""
+        cutoff = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT).isoformat()
+        with self._lock:
+            unreported = self._conn.execute(
+                "SELECT id FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
+            ).fetchall()
+        for row in unreported:
+            self.complete_action(int(row["id"]), ok=False, error="no report from the extension")
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT account FROM actions WHERE state = 'queued' AND account != ''"
+                " AND (retry_after = '' OR retry_after <= ?)",
+                (now,),
+            ).fetchall()
+        return [str(r["account"]) for r in rows]
+
+    def max_action_id(self) -> int:
+        """The highest action id, or 0 when none. The UI seeds its failure poll with this so it
+        only ever toasts failures that happen after it loaded."""
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(id) AS n FROM actions").fetchone()
+        return int(row["n"]) if row and row["n"] is not None else 0

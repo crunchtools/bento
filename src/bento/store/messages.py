@@ -1,0 +1,952 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""MessagesMixin: store methods for the messages area."""
+
+from __future__ import annotations
+
+import logging
+import re
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from bento.eml import IngestMessage, html_to_text, parse_date_utc, parse_eml
+from bento.emoji import demojize_to_unicode, normalize_reactions
+
+from ._constants import (
+    _BODY_COLLISION_LIMIT,
+    _BODY_MISS_LIMIT,
+    _ENUM_PENDING_SQL_ACCOUNT,
+    _ENUM_PENDING_SQL_ALL,
+    _SLACK_TO_HANDLE_RE,
+)
+from ._rows import (
+    _expected_count,
+    _keep,
+    _norm_account,
+    _project,
+    _Projected,
+    _thread_hex_of,
+    _ts_utc,
+    derive_message_id,
+)
+
+log = logging.getLogger("bento.store")
+if TYPE_CHECKING:
+    from ._protocol import StoreProtocol
+
+    _Base = StoreProtocol
+else:
+    _Base = object
+
+
+class MessagesMixin(_Base):
+    def _derive_body_text_from_html(self) -> None:
+        """One-time repair for HTML-only mail stored before body_text was derived from HTML:
+        such rows kept body_html but an empty body_text, so they were uncountable, unsearchable
+        and never left the backfill worklist. Derive body_text from body_html and reindex FTS.
+        Idempotent -- only touches rows that still have html but no text. Caller holds the lock."""
+        rows = self._conn.execute(
+            "SELECT message_id, body_html FROM messages"
+            " WHERE TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) <> ''"
+        ).fetchall()
+        if not rows:
+            return
+        repaired = 0
+        for row in rows:
+            text = html_to_text(str(row["body_html"]))
+            if not text.strip():
+                continue
+            mid = str(row["message_id"])
+            self._conn.execute("UPDATE messages SET body_text = ? WHERE message_id = ?", (text, mid))
+            if self._fts:
+                meta = self._conn.execute(
+                    "SELECT subject, from_name, from_address, to_line, snippet FROM messages WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if meta is not None:
+                    self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (mid,))
+                    self._conn.execute(
+                        "INSERT INTO messages_fts (message_id, subject, from_name,"
+                        " from_address, to_line, body_text, snippet) VALUES (?,?,?,?,?,?,?)",
+                        (
+                            mid,
+                            str(meta["subject"]),
+                            str(meta["from_name"]),
+                            str(meta["from_address"]),
+                            str(meta["to_line"]),
+                            text,
+                            str(meta["snippet"]),
+                        ),
+                    )
+            repaired += 1
+        log.info("derived body_text from html for %d message(s)", repaired)
+
+    def _clear_thread_level_summaries(self) -> None:
+        """One-time repair for summaries written by the old THREAD-level summariser, which stored
+        one summary across every message of a thread. The Summary tab now shows a summary PER
+        message, so those identical copies are wrong; clear any summary shared by 2+ messages of a
+        thread so the per-message worker regenerates each one. Self-limiting: once regenerated the
+        per-message summaries differ, so they no longer match and are left alone. Caller holds the
+        lock."""
+        cur = self._conn.execute(
+            "UPDATE messages SET summary = NULL WHERE thread_id || char(0) || summary IN ("
+            "  SELECT thread_id || char(0) || summary FROM messages"
+            "  WHERE TRIM(COALESCE(summary, '')) <> ''"
+            "  GROUP BY thread_id, summary HAVING COUNT(*) > 1"
+            ")"
+        )
+        if cur.rowcount:
+            log.info("cleared %d thread-level summary copies for per-message regen", cur.rowcount)
+
+    def _resolve_slack_handles(self, source: str, to_line: str) -> str:
+        """Turn each "@handle" entry of a Slack "to" line into a person's name. The extension sends
+        "@handle" for a group-DM member it knows only from the conversation's "mpdm-" name (Grid
+        refuses conversations.members). A Slack handle is the mail local part in Scott's org, so the
+        name is the one most often shown on mail from ``handle@…``. No match leaves the bare handle."""
+        if source != "slack" or "@" not in to_line:
+            return to_line
+
+        def name_for(match: re.Match[str]) -> str:
+            handle = match.group(1).lower()
+            pattern = handle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "@%"
+            row = self._conn.execute(
+                "SELECT from_name FROM messages WHERE source != 'slack' AND from_name != ''"
+                " AND from_name NOT LIKE '%@%' AND from_name != 'me'"
+                " AND lower(from_address) LIKE ? ESCAPE '\\'"
+                " GROUP BY from_name ORDER BY count(*) DESC LIMIT 1",
+                (pattern,),
+            ).fetchone()
+            return str(row[0]) if row else handle
+
+        return _SLACK_TO_HANDLE_RE.sub(name_for, to_line)
+
+    def _resolve_identity(
+        self, message: IngestMessage, projected: _Projected, existing: sqlite3.Row | None
+    ) -> tuple[str, str, str, str, str]:
+        """Resolve a row's per-message identity -- (from_name, from_address, to_line, date_raw,
+        ts_utc) -- under the source-wins rule. Per-message identity is owned by the real source,
+        not the conversation-level list row: when THIS scrape brings real source its eml headers
+        win outright; when it does not but the row was already sourced, keep the stored
+        header-derived values rather than let a thin list re-scrape downgrade them (this stopped a
+        later inbox scrape from re-stamping a reply with the thread's displayed sender and a
+        locale-date timestamp, and a round-minute ts clobbering the Date header); only an unsourced
+        row merges on empty."""
+        sourced_now = bool(message.eml) and projected.eml == message.eml
+        if sourced_now:
+            return (
+                projected.from_name,
+                projected.from_address,
+                projected.to,
+                projected.date,
+                _ts_utc(message, self._display_tz),
+            )
+        # The source-wins rule protects real, header-derived identity, and only gmail carries a real
+        # source ``.eml``. A slack row's stored eml is COMPOSED from the scrape (``compose_eml``), so
+        # keying "already sourced" off its presence pinned every slack row's sender and to-line forever
+        # (the composed eml made ``bool(existing["eml"])`` always true). Gate it on gmail; slack merges.
+        if message.source == "gmail" and existing is not None and bool(str(existing["eml"]).strip()):
+            return (
+                str(existing["from_name"]),
+                str(existing["from_address"]),
+                str(existing["to_line"]),
+                str(existing["date_raw"]),
+                str(existing["ts_utc"]),
+            )
+        # Merge on empty so a thinner re-scrape never blanks richer stored content. The sender name is
+        # the one exception: the Slack API backfill resolves the REAL name from users.info and marks it
+        # ``from_name_sourced`` -- that is authoritative and always wins; a DOM scrape (which reads
+        # whatever Slack rendered, a handle or a real name) only FILLS an empty name. So the two passes
+        # can never flip a sender between "Lee Sample" and "lsample" on successive runs.
+        if message.from_name_sourced and projected.from_name:
+            from_name = projected.from_name
+        elif message.source != "gmail" and existing is not None and str(existing["from_name"]):
+            from_name = str(existing["from_name"])
+        else:
+            from_name = _keep(projected.from_name, existing, "from_name")
+        return (
+            from_name,
+            _keep(projected.from_address, existing, "from_address"),
+            _keep(projected.to, existing, "to_line"),
+            _keep(projected.date, existing, "date_raw"),
+            _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
+        )
+
+    def upsert_messages(  # noqa: C901, PLR0912, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
+        self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
+    ) -> tuple[int, set[str], int]:
+        """Store (or replace) each message. Returns ``(count stored, set of thread ids touched,
+        count of brand-new messages)``. Idempotent: re-ingesting the same message overwrites it.
+        ``reason`` records why in_inbox is at its value for any row whose membership this call
+        changes, so a later reconcile bug can be undone surgically."""
+        received_at = datetime.now(UTC).isoformat()
+        threads: set[str] = set()
+        new_count = 0
+        with self._lock:
+            for message in messages:
+                message_id = derive_message_id(account, message)
+                thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
+                threads.add(thread_id)
+                projected = _project(message)
+                # A re-scrape can arrive thinner than what we already hold (e.g. the
+                # extension's "show original" fetch failed this time, so eml and the
+                # bodies come back empty). Never let an empty field clobber richer stored
+                # content: merge against the existing row and keep the non-empty value.
+                # Done in Python so the row and its FTS index stay in step.
+                existing = self._conn.execute(
+                    "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
+                    " body_text, body_html, eml, ts_utc, in_inbox,"
+                    " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
+                    " expected_count, received_at, photos"
+                    " FROM messages WHERE message_id = ?",
+                    (message_id,),
+                ).fetchone()
+                if existing is None:
+                    new_count += 1  # a genuinely new message (not a re-scrape update)
+
+                # Per-message identity (sender, recipients, date, canonical ts) is owned by the
+                # real source, not the conversation-level list row. _resolve_identity applies the
+                # source-wins rule over this scrape vs the stored row.
+                from_name, from_address, to_line, date_raw, ts_utc = self._resolve_identity(
+                    message, projected, existing
+                )
+                to_line = self._resolve_slack_handles(message.source, to_line)
+                subject = _keep(projected.subject, existing, "subject")
+                # Known emoji shortcodes -> Unicode on the text we show, for every source. Demojize
+                # is idempotent, so re-applying it to a kept (already-demojized) stored value is safe.
+                snippet = demojize_to_unicode(_keep(message.snippet, existing, "snippet"))
+                body_text = demojize_to_unicode(_keep(projected.body_text, existing, "body_text"))
+                body_html = _keep(projected.body_html, existing, "body_html")
+                # Reactions: canonicalise + demojize what the scrape/source carried; preserve the
+                # stored set when a thinner re-scrape brought none, like the other fields.
+                reactions = normalize_reactions(projected.reactions)
+                if not reactions and existing is not None:
+                    reactions = str(existing["reactions"])
+                # Conversation chip ('#channel'/'DM'/'Group DM'/''): preserve-on-empty like the rest.
+                chip = _keep(projected.chip, existing, "chip")
+                # Source permalink ('Open in Slack'): preserve-on-empty, so a reply re-scrape that
+                # carries none never blanks a permalink an earlier search match supplied.
+                permalink = _keep(projected.permalink, existing, "permalink")
+                # Avatar URL: preserve-on-empty, so a re-scrape that didn't resolve the photo (name
+                # cache miss, users.info unavailable) never blanks one an earlier pass supplied.
+                avatar_url = _keep(projected.avatar_url, existing, "avatar_url")
+                # Gmail self-stamp: a new message from a sender already resolved via users.lookupByEmail
+                # gets the cached photo at ingest, so it shows a face without waiting for the next lookup.
+                if message.source == "gmail" and not avatar_url and from_address:
+                    cached_av = self._conn.execute(
+                        "SELECT image_url, missing FROM avatar_cache WHERE cache_key = ?",
+                        ("email:" + from_address,),
+                    ).fetchone()
+                    if cached_av is not None and not cached_av["missing"] and cached_av["image_url"]:
+                        avatar_url = str(cached_av["image_url"])
+                # Keep the LARGEST implied thread size seen: the latest reply references the most, and
+                # a thin re-scrape (expected_count 0) must not shrink it below what a real source set.
+                expected_count = max(
+                    projected.expected_count,
+                    int(existing["expected_count"]) if existing is not None else 0,
+                )
+                # _project always yields a non-empty eml (verbatim source, or one composed
+                # from the fields), so _keep can't guard it. Only replace the stored eml
+                # when this scrape actually brought a source eml; otherwise keep what we
+                # have, so a composed-from-thin-fields eml never buries a real source.
+                if message.eml:
+                    eml = projected.eml
+                elif existing is not None:
+                    eml = str(existing["eml"])
+                else:
+                    eml = projected.eml
+                # Inbox membership is NEVER inferred from a scrape's view. Gmail updates the URL
+                # hash before the rendered list catches up, so a system-folder / All-Mail / label
+                # page scraped while the hash still read #inbox wrongly claimed the inbox (this put
+                # ~45 personal, then 192, then 198 Red Hat rows back into the inbox). So upsert will
+                # not set in_inbox=1 from any scrape: it keeps an EXISTING row's membership untouched
+                # and defaults a BRAND-NEW row OUT of the inbox (0). message.in_inbox is ignored.
+                # Membership (1s and 0s) is owned solely by the #search/in:inbox truth sweep via
+                # set_inbox_truth(), which pages the complete inbox and sets the whole picture at once.
+                in_inbox = int(existing["in_inbox"]) if existing is not None else 0
+                # Stamp the reason/time only when membership actually changes (or on a new row);
+                # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
+                prev_inbox = int(existing["in_inbox"]) if existing is not None else None
+                if prev_inbox is None or prev_inbox != in_inbox:
+                    inbox_reason = reason
+                    inbox_changed_at = received_at
+                else:
+                    inbox_reason = str(existing["inbox_reason"])
+                    inbox_changed_at = str(existing["inbox_changed_at"])
+                # Messages has no machine ts, so its archive guard falls back to received_at; keep an
+                # existing messages row's received_at STABLE so a no-op re-scrape can't churn it past
+                # an archive stamp and resurrect an archived conversation (a2760).
+                row_received_at = received_at
+                if existing is not None and message.source == "messages":
+                    row_received_at = str(existing["received_at"]) or received_at
+                # Photos (Messages step 3): write each image's bytes to the media table and keep
+                # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
+                # that carried no photos (a list row, or the capture failed this time) keeps the refs
+                # an earlier open-conversation scrape stored. The bytes are never logged.
+                photos_json = self._store_photos_locked(message.photos)
+                if not photos_json and existing is not None:
+                    photos_json = str(existing["photos"] or "")
+                self._conn.execute(
+                    """
+                    INSERT INTO messages (
+                        message_id, thread_id, source, account, from_name, from_address,
+                        to_line, subject, date_raw, snippet, body_text, body_html,
+                        eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
+                        reactions, chip, permalink, avatar_url, expected_count, photos
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        thread_id=excluded.thread_id, source=excluded.source,
+                        account=excluded.account,
+                        from_name=excluded.from_name, from_address=excluded.from_address,
+                        to_line=excluded.to_line, subject=excluded.subject,
+                        date_raw=excluded.date_raw, snippet=excluded.snippet,
+                        body_text=excluded.body_text, body_html=excluded.body_html,
+                        eml=excluded.eml, received_at=excluded.received_at,
+                        ts_utc=excluded.ts_utc, in_inbox=excluded.in_inbox,
+                        inbox_reason=excluded.inbox_reason,
+                        inbox_changed_at=excluded.inbox_changed_at,
+                        unread=excluded.unread,
+                        reactions=excluded.reactions,
+                        chip=excluded.chip,
+                        permalink=excluded.permalink,
+                        avatar_url=excluded.avatar_url,
+                        expected_count=MAX(expected_count, excluded.expected_count),
+                        photos=excluded.photos
+                    """,
+                    (
+                        message_id,
+                        thread_id,
+                        message.source,
+                        account,
+                        from_name,
+                        from_address,
+                        to_line,
+                        subject,
+                        date_raw,
+                        snippet,
+                        body_text,
+                        body_html,
+                        eml,
+                        row_received_at,
+                        ts_utc,
+                        in_inbox,
+                        inbox_reason,
+                        inbox_changed_at,
+                        1 if message.unread else 0,
+                        reactions,
+                        chip,
+                        permalink,
+                        avatar_url,
+                        expected_count,
+                        photos_json,
+                    ),
+                )
+                if self._fts:
+                    self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+                    self._conn.execute(
+                        "INSERT INTO messages_fts (message_id, subject, from_name,"
+                        " from_address, to_line, body_text, snippet) VALUES (?,?,?,?,?,?,?)",
+                        (
+                            message_id,
+                            subject,
+                            from_name,
+                            from_address,
+                            to_line,
+                            body_text,
+                            snippet,
+                        ),
+                    )
+                self._collapse_derived_duplicates(message, account, from_address, subject)
+            # Summaries are PER MESSAGE now: a new message in a thread carries no summary of its own
+            # (the worker picks it up), and its siblings' summaries still describe their own bodies,
+            # so there is nothing to clear thread-wide here.
+            self._wake_snoozes_locked(threads)
+            self._conn.commit()
+        return len(messages), threads, new_count
+
+    # --- Body backfill ---------------------------------------------------------------
+    #
+    # Most older Gmail rows were ingested before the "show original" fetch was reliable, so they
+    # hold a composed-from-the-snippet eml (body_text == '') rather than real RFC 822 source. That
+    # starves summaries and body search, and makes opening one wait on a live fetch. The extension
+    # backfills them a few at a time from Gmail's om endpoint and posts the source back here; these
+    # two methods are the worklist and the in-place store. A row drops off the worklist the instant
+    # its body lands, so the backfill is naturally resumable.
+
+    def messages_needing_body(self, account: str = "", limit: int = 20, days: int = 0) -> list[dict[str, str]]:
+        """Gmail messages with no stored body, as ``{message_id, thread_hex}``. ``thread_hex`` is the
+        legacy hex the extension feeds Gmail's ``view=om&th=`` URL. Scoped to one account when given,
+        and to the last ``days`` when > 0.
+
+        Ordered untried-first, then by how long ago it was last handed out, then newest. Handing a
+        batch out STAMPS it (backfill_tried_at = now), so a message the om fetch can't satisfy rotates
+        to the back instead of blocking the window head-of-line -- without that, un-fetchable newest
+        messages were re-requested every cycle and starved the fetchable ones below them.
+
+        "No body" means no text AND no html: an HTML-only message that yielded no extractable text
+        still has its real source stored, so it is done and must not churn in the worklist forever."""
+        where = [
+            "source = 'gmail'",
+            "TRIM(COALESCE(body_text, '')) = ''",
+            "TRIM(COALESCE(body_html, '')) = ''",
+            # A row that has collided with a sibling's Message-ID this many times is a confirmed
+            # duplicate (one message under two keys); drop it from the worklist so it stops retrying.
+            "COALESCE(body_collisions, 0) < ?",
+            # A row whose fetch has come back with no usable body this many times is one the om view
+            # can never render; drop it so it stops being re-requested every cycle (the empty-body loop).
+            "COALESCE(body_misses, 0) < ?",
+        ]
+        params: list[object] = [_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT]
+        if account:
+            where.append("account = ?")
+            params.append(account)
+        if days > 0:
+            cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+            where.append("COALESCE(NULLIF(ts_utc, ''), received_at) >= ?")
+            params.append(cutoff)
+        capped = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, thread_id FROM messages WHERE "  # noqa: S608 — WHERE built from constant fragments; all values are ? params
+                + " AND ".join(where)
+                + " ORDER BY backfill_tried_at ASC,"
+                " COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?",
+                (*params, capped),
+            ).fetchall()
+            if rows:
+                now = datetime.now(UTC).isoformat()
+                self._conn.executemany(
+                    "UPDATE messages SET backfill_tried_at = ? WHERE message_id = ?",
+                    [(now, str(r["message_id"])) for r in rows],
+                )
+                self._conn.commit()
+        out: list[dict[str, str]] = []
+        for row in rows:
+            thread_id = str(row["thread_id"])
+            thread_hex = thread_id.split("gmail:", 1)[1] if "gmail:" in thread_id else thread_id
+            # ``message_id`` is the DB key ("gmail:<hex>"), used to report the body back. The om
+            # permmsgid needs the BARE legacy hex, so hand that separately: the extension must key
+            # the per-message fetch on this id, NOT the thread hex (keying on the thread returns the
+            # thread's first message for every row -- the duplicated-body bug).
+            mid = str(row["message_id"])
+            message_hex = mid.split(":", 1)[1] if ":" in mid else mid
+            out.append({"message_id": mid, "message_hex": message_hex, "thread_hex": thread_hex})
+        return out
+
+    def _heal_sibling_collision(
+        self, message_id: str, thread_id: str, parsed_message_id: str, collisions: int
+    ) -> tuple[int, bool]:
+        """Resolve the case where a backfill source's RFC Message-ID already belongs to a SIBLING row
+        of the same thread (the duplicated-body bug's residue). The fetch was keyed on ``message_id``'s
+        own id, so its source is authoritative for this row and the sibling is the stale one: clear the
+        sibling (so the backfill refetches it by its own id) and count the heal. Past
+        ``_BODY_COLLISION_LIMIT`` heals the two are one message under two keys (a true duplicate), so
+        the row backs off. Returns ``(collisions, backed_off)``; the caller must refuse when backed_off.
+        Caller holds the lock. No-op (returns the input unchanged) when no sibling collides."""
+        collider = None
+        for sib in self._conn.execute(
+            "SELECT message_id, eml FROM messages WHERE thread_id = ? AND message_id <> ?"
+            " AND TRIM(COALESCE(eml, '')) <> ''",
+            (thread_id, message_id),
+        ).fetchall():
+            other = parse_eml(str(sib["eml"]))
+            if other is not None and other.message_id == parsed_message_id:
+                collider = str(sib["message_id"])
+                break
+        if collider is None:
+            return collisions, False
+        if collisions >= _BODY_COLLISION_LIMIT:
+            self._conn.execute(
+                "UPDATE messages SET backfill_tried_at = ? WHERE message_id = ?",
+                (datetime.now(UTC).isoformat(), message_id),
+            )
+            self._conn.commit()
+            log.warning(
+                "set_message_body: backing off %s -- Message-ID %s is a confirmed duplicate of %s in "
+                "thread %s after %d heals",
+                message_id,
+                parsed_message_id,
+                collider,
+                thread_id,
+                collisions,
+            )
+            return collisions, True
+        self._conn.execute(
+            "UPDATE messages SET body_text = '', body_html = '', eml = '', backfill_tried_at = '' WHERE message_id = ?",
+            (collider,),
+        )
+        if self._fts:
+            self._conn.execute("UPDATE messages_fts SET body_text = '' WHERE message_id = ?", (collider,))
+        log.warning(
+            "set_message_body: cleared stale sibling %s holding Message-ID %s; accepting %s into thread %s (heal %d)",
+            collider,
+            parsed_message_id,
+            message_id,
+            thread_id,
+            collisions + 1,
+        )
+        return collisions + 1, False
+
+    def note_body_miss(self, message_id: str) -> None:
+        """Count one backfill fetch that returned no usable body for this row. Past ``_BODY_MISS_LIMIT``
+        such misses ``messages_needing_body`` drops the row, so a message the om view can never render
+        (attachment- or calendar-only mail, an unparseable source) or one the extension could not fetch
+        at all stops being re-requested every cycle. Mirrors the body-collision backoff; no-op when the
+        row is gone."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE messages SET body_misses = COALESCE(body_misses, 0) + 1 WHERE message_id = ?",
+                (message_id,),
+            )
+            self._conn.commit()
+
+    def set_message_body(self, message_id: str, eml: str) -> bool:
+        """Replace one message's composed shell with real source, in place and keyed on the exact
+        ``message_id`` (no id re-derivation). Parses ``eml`` to body_text/body_html, AND re-derives
+        the header projection (sender, recipients, timestamp) from THIS message's own source,
+        updates the row and re-indexes FTS. Returns False when the row is gone, the source carries
+        no usable body, or the source's Message-ID is already held by another message of the same
+        thread (a fetch that resolved to the wrong message -- e.g. the thread's first instead of this
+        row's own), so a failed or mis-targeted fetch never buries a good snippet or stamps a
+        sibling's body onto this row.
+
+        Re-deriving the headers here is what makes a multi-message thread correct: the list scrape
+        stores one row per message but has no recipients and only a locale-formatted date, so a row
+        whose body is now its own real source must also pick up its own To/Cc and real Date header
+        (with the sender's real offset). Mirrors ``_project`` on the ingest path: fill a header only
+        where the scrape left it empty, except recipients -- the scrape never has them, so the parsed
+        To line is always taken."""
+        parsed = parse_eml(eml)
+        if parsed is None:
+            # Real source that will not parse is a miss, not a transient skip: count it so a row whose
+            # fetch is forever unparseable backs off the worklist instead of churning (the empty-body loop).
+            self.note_body_miss(message_id)
+            return False
+        body_text = demojize_to_unicode(parsed.body_text.strip())
+        body_html = parsed.body_html.strip()
+        if not body_text and not body_html:
+            # Parsed, but no extractable text or html (attachment- or calendar-only mail): a miss. Count
+            # it so the row stops being handed out once it has missed _BODY_MISS_LIMIT times.
+            self.note_body_miss(message_id)
+            return False
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT thread_id, subject, from_name, from_address, to_line, snippet, ts_utc,"
+                " expected_count, body_collisions FROM messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if existing is None:
+                return False
+            # Identity guard: a message's RFC Message-ID is unique within its thread, so if this
+            # source's Message-ID already belongs to a SIBLING row, one of the two is the duplicated-body
+            # bug's residue. The fetch was keyed on THIS row's own id, so its source is authoritative for
+            # this row and the SIBLING is the one holding a Message-ID from an earlier wrong (thread-
+            # fallback) fetch: clear the stale sibling so the backfill refetches it by its own id, and
+            # accept this row. Count each heal -- if a row keeps colliding past _BODY_COLLISION_LIMIT the
+            # two really are one message under two keys (a true duplicate), so it backs off the worklist
+            # instead of retrying every cycle.
+            thread_id = str(existing["thread_id"])
+            collisions = int(existing["body_collisions"])
+            if parsed.message_id:
+                collisions, backed_off = self._heal_sibling_collision(
+                    message_id, thread_id, parsed.message_id, collisions
+                )
+                if backed_off:
+                    return False
+            # The real source owns this message's identity: its From/To/Date win over the list row's
+            # conversation-level values (the list "From" is the thread's displayed sender, not this
+            # reply's author -- that is why a reply showed the wrong sender). Fall back to the stored
+            # value only when the header is absent.
+            from_name = parsed.from_name or str(existing["from_name"])
+            from_address = parsed.from_address or str(existing["from_address"])
+            to_line = parsed.to or str(existing["to_line"])
+            when = parse_date_utc(parsed.date) if parsed.date else None
+            ts_utc = when.isoformat() if when is not None else str(existing["ts_utc"])
+            # The real source reveals this message's reference chain, so refresh the thread-size
+            # estimate (keeping the largest seen) -- this is what lets the enumeration worklist notice
+            # a reply that references messages the inbox never showed as a list row.
+            expected_count = max(_expected_count(parsed), int(existing["expected_count"]))
+            self._conn.execute(
+                "UPDATE messages SET body_text = ?, body_html = ?, eml = ?, from_name = ?,"
+                " from_address = ?, to_line = ?, ts_utc = ?, expected_count = ?, body_collisions = ?"
+                " WHERE message_id = ?",
+                (
+                    body_text,
+                    body_html,
+                    eml,
+                    from_name,
+                    from_address,
+                    to_line,
+                    ts_utc,
+                    expected_count,
+                    collisions,
+                    message_id,
+                ),
+            )
+            # Real source replacing a shell is new content for THIS message: drop its snippet-made
+            # summary (per-message now) so the async worker re-summarises it from the real body. Its
+            # siblings' summaries describe their own bodies and are left untouched.
+            self._conn.execute(
+                "UPDATE messages SET summary = NULL WHERE message_id = ? AND summary IS NOT NULL",
+                (message_id,),
+            )
+            if self._fts:
+                self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+                self._conn.execute(
+                    "INSERT INTO messages_fts (message_id, subject, from_name,"
+                    " from_address, to_line, body_text, snippet) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        message_id,
+                        str(existing["subject"]),
+                        from_name,
+                        from_address,
+                        to_line,
+                        body_text,
+                        str(existing["snippet"]),
+                    ),
+                )
+            self._conn.commit()
+        return True
+
+    def repair_duplicated_gmail_bodies(self) -> dict[str, int]:
+        """Repair the bug where every message of a Gmail thread was stamped with the thread's FIRST
+        message's source. The enrich/backfill fetch keyed the om ``permmsgid`` on the THREAD id, so
+        each row of a multi-message thread received the same raw ``.eml`` -- hence the same body,
+        sender/recipient projection and date on every reply. Clear the body, html, source and
+        backfill stamp of any Gmail row whose non-empty ``.eml`` is byte-identical to a sibling in
+        the same thread, so the now per-message backfill refetches each by its own id and fills its
+        own source (``set_message_body`` then re-derives its own sender, recipients and timestamp).
+
+        Self-limiting and idempotent: once refetched, the siblings' sources differ, so they no
+        longer match and are left alone; a row that is legitimately the thread's first message keeps
+        its own source back on the next backfill. Returns ``{multi_message_threads, repaired_rows}``
+        and logs both -- the before count of multi-message Gmail threads and how many duplicated
+        bodies were cleared for refetch."""
+        with self._lock:
+            multi_threads = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM ("
+                    "  SELECT thread_id FROM messages WHERE source = 'gmail'"
+                    "  GROUP BY thread_id HAVING COUNT(*) > 1)"
+                ).fetchone()[0]
+            )
+            victims = [
+                str(r["message_id"])
+                for r in self._conn.execute(
+                    "SELECT message_id FROM messages WHERE source = 'gmail'"
+                    " AND thread_id || char(0) || eml IN ("
+                    "   SELECT thread_id || char(0) || eml FROM messages"
+                    "   WHERE source = 'gmail' AND TRIM(COALESCE(eml, '')) <> ''"
+                    "   GROUP BY thread_id, eml HAVING COUNT(*) > 1)"
+                ).fetchall()
+            ]
+            for mid in victims:
+                self._conn.execute(
+                    "UPDATE messages SET body_text = '', body_html = '', eml = '',"
+                    " backfill_tried_at = '' WHERE message_id = ?",
+                    (mid,),
+                )
+                if self._fts:
+                    # The row's indexed body is now the wrong (shared) text; blank it until the
+                    # per-message backfill refills and re-indexes it with this message's own body.
+                    self._conn.execute(
+                        "UPDATE messages_fts SET body_text = '' WHERE message_id = ?",
+                        (mid,),
+                    )
+            self._conn.commit()
+        if victims:
+            log.info(
+                "repair: %d multi-message Gmail thread(s); cleared %d duplicated message "
+                "bodies for per-message refetch",
+                multi_threads,
+                len(victims),
+            )
+        return {"multi_message_threads": multi_threads, "repaired_rows": len(victims)}
+
+    def _resync_identity_from_eml(self) -> dict[str, int]:
+        """Re-derive per-message identity (sender, recipients, timestamp) and the thread-size estimate
+        from the stored source of every Gmail row that already holds real source, mirroring what
+        ``set_message_body`` now does on fetch. Two live regressions this heals on rows backfilled by an
+        earlier build: (1) the row kept the list scrape's conversation-level sender, so a reply -- even
+        Scott's own -- showed the thread's displayed name instead of its true From (and never rendered
+        "me"); (2) expected_count stayed 0, so ``threads_needing_enumeration`` never saw the reply's
+        reference chain and a short thread was never enumerated. Only touches rows whose eml is real
+        source (a parsed Message-ID); a composed shell has none and is left for the body backfill.
+        Idempotent -- re-deriving from the same source yields the same values. Returns
+        ``{sourced_rows, updated_rows}`` and logs the updated count."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, from_name, from_address, to_line, ts_utc, subject, snippet,"
+                " expected_count, eml FROM messages"
+                " WHERE source = 'gmail' AND TRIM(COALESCE(eml, '')) <> ''"
+            ).fetchall()
+            sourced = 0
+            updated = 0
+            for row in rows:
+                parsed = parse_eml(str(row["eml"]))
+                if parsed is None or not parsed.message_id:
+                    continue  # a composed shell, not real source -- leave it for the body backfill
+                sourced += 1
+                from_name = parsed.from_name or str(row["from_name"])
+                from_address = parsed.from_address or str(row["from_address"])
+                to_line = parsed.to or str(row["to_line"])
+                when = parse_date_utc(parsed.date) if parsed.date else None
+                ts_utc = when.isoformat() if when is not None else str(row["ts_utc"])
+                expected_count = max(_expected_count(parsed), int(row["expected_count"]))
+                if (
+                    from_name == str(row["from_name"])
+                    and from_address == str(row["from_address"])
+                    and to_line == str(row["to_line"])
+                    and ts_utc == str(row["ts_utc"])
+                    and expected_count == int(row["expected_count"])
+                ):
+                    continue  # already in step; nothing to rewrite
+                mid = str(row["message_id"])
+                self._conn.execute(
+                    "UPDATE messages SET from_name = ?, from_address = ?, to_line = ?, ts_utc = ?,"
+                    " expected_count = ? WHERE message_id = ?",
+                    (from_name, from_address, to_line, ts_utc, expected_count, mid),
+                )
+                if self._fts:
+                    self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (mid,))
+                    self._conn.execute(
+                        "INSERT INTO messages_fts (message_id, subject, from_name,"
+                        " from_address, to_line, body_text, snippet)"
+                        " SELECT message_id, subject, from_name, from_address, to_line, body_text, snippet"
+                        " FROM messages WHERE message_id = ?",
+                        (mid,),
+                    )
+                updated += 1
+            self._conn.commit()
+        if updated:
+            log.info("resync: re-derived identity/thread-size from source for %d of %d Gmail row(s)", updated, sourced)
+        return {"sourced_rows": sourced, "updated_rows": updated}
+
+    def threads_needing_enumeration(self, account: str = "", limit: int = 20) -> list[dict[str, object]]:
+        """Gmail threads whose stored source implies MORE messages than we hold rows for -- replies
+        that were never scraped as a list row (a message is only a row while it is the conversation's
+        latest, so a middle or sent message is missed). Compares a thread's largest reference chain
+        (MAX(expected_count), set from real source) to its row count. Returns ``{thread_hex, account}``
+        for the extension to open the conversation and read every message id. Newest-active first."""
+        capped = max(1, min(int(limit), 200))
+        with self._lock:
+            if account:
+                rows = self._conn.execute(_ENUM_PENDING_SQL_ACCOUNT, (account, capped)).fetchall()
+            else:
+                rows = self._conn.execute(_ENUM_PENDING_SQL_ALL, (capped,)).fetchall()
+        # ``want``/``have`` ride along so the extension knows how many messages the conversation should
+        # render (it waits for that many before reading, instead of scraping the first one painted) and
+        # so the server log shows each thread's shortfall, not just the final added count.
+        return [
+            {
+                "thread_hex": _thread_hex_of(str(row["thread_id"])),
+                "account": str(row["account"]),
+                "want": int(row["want"]),
+                "have": int(row["have"]),
+            }
+            for row in rows
+        ]
+
+    def accounts_needing_enumeration(self) -> list[str]:
+        """Gmail accounts with any thread short of its implied message count, so the extension opens a
+        tab only when there is enumeration work. Empty once every thread is complete."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account FROM messages WHERE source = 'gmail' AND account <> ''"
+                " AND thread_id NOT IN (SELECT thread_id FROM enum_attempts"
+                "   WHERE tried_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days'))"
+                " GROUP BY thread_id, account HAVING MAX(expected_count) > COUNT(*)"
+            ).fetchall()
+        return sorted({str(row["account"]) for row in rows})
+
+    def add_enumerated_messages(self, account: str, thread_hex: str, message_hexes: list[str]) -> int:
+        """Create bodyless Gmail rows for the message ids the extension read off a conversation that
+        we do not already hold, so the per-message backfill fills each with its own source (under the
+        Message-ID identity guard). Existing rows are left untouched (upsert keys on the message id).
+        Returns how many NEW rows were added."""
+        msgs = [
+            IngestMessage(source="gmail", source_message_id=h, source_thread_id=thread_hex)
+            for h in message_hexes
+            if h and h.strip()
+        ]
+        if not msgs:
+            return 0
+        _stored, _threads, new_rows = self.upsert_messages(account, msgs, reason="enumerate")
+        return new_rows
+
+    def note_enumeration(self, thread_hex: str, added: int) -> None:
+        """Record one enumeration of a thread. Nothing new read: hold it back from the worklist for a
+        week. Something new: clear any hold, since the thread may still be short and worth one more pass."""
+        thread_id = f"gmail:{thread_hex}"
+        with self._lock:
+            if added:
+                self._conn.execute("DELETE FROM enum_attempts WHERE thread_id = ?", (thread_id,))
+            else:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO enum_attempts (thread_id, tried_at)"
+                    " VALUES (?, strftime('%Y-%m-%dT%H:%M:%S', 'now'))",
+                    (thread_id,),
+                )
+            self._conn.commit()
+
+    def ensure_first_message_rows(self, limit: int = 100000) -> int:
+        """Add the FIRST message of each short Gmail thread we don't already hold. Gmail's legacy thread
+        id is the legacy id of the thread's first message, so a short thread whose thread hex is not
+        stored as a ``message_id`` is missing its original email -- the common 'first email missing'
+        case. Create that row; the per-message backfill then fills it by its own id (the om permmsgid
+        resolves the thread hex to the first message), under the Message-ID identity guard. This is a
+        server-side shortcut that needs no DOM read; the extension enumeration still recovers the middle
+        and sent replies. Idempotent and self-limiting: once the row exists (filled or not) the thread is
+        no longer short of its first message. Returns how many first-message rows were added."""
+        with self._lock:
+            rows = self._conn.execute(_ENUM_PENDING_SQL_ALL, (max(1, int(limit)),)).fetchall()
+        shortfalls = [(str(r["thread_id"]), str(r["account"])) for r in rows]
+        added = 0
+        for thread_id, account in shortfalls:
+            thread_hex = _thread_hex_of(thread_id)
+            with self._lock:
+                held = self._conn.execute(
+                    "SELECT 1 FROM messages WHERE message_id = ? LIMIT 1", (f"gmail:{thread_hex}",)
+                ).fetchone()
+            if held is not None:
+                continue  # the first message is already a row; only middle/sent replies remain
+            added += self.add_enumerated_messages(account, thread_hex, [thread_hex])
+        return added
+
+    def messages_needing_summary(self, limit: int = 20) -> list[dict[str, str]]:
+        """Messages that carry a body but no per-message summary yet, newest first -- the async
+        summariser's worklist now that the Summary tab shows a summary PER message. A message drops
+        off the instant its summary lands and re-appears when a backfilled body replaces its shell.
+        Returns the fields the worker summarises with: ``{message_id, account, subject, body_text}``."""
+        capped = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, account, subject, body_text FROM messages"
+                " WHERE TRIM(COALESCE(body_text, '')) <> '' AND TRIM(COALESCE(summary, '')) = ''"
+                " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT ?",
+                (capped,),
+            ).fetchall()
+        return [
+            {
+                "message_id": str(row["message_id"]),
+                "account": str(row["account"]),
+                "subject": str(row["subject"]),
+                "body_text": str(row["body_text"]),
+            }
+            for row in rows
+        ]
+
+    def accounts_needing_body(self) -> list[str]:
+        """The Gmail accounts with any message still missing a body, so the extension opens a tab
+        only when there is work. Empty once the backfill has caught up."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT account FROM messages WHERE source = 'gmail'"
+                " AND TRIM(COALESCE(body_text, '')) = '' AND account <> ''"
+            ).fetchall()
+        return [str(row["account"]) for row in rows]
+
+    def body_backfill_stats(self) -> dict[str, int]:
+        """Coverage counters for the body backfill: total gmail rows, how many carry a real body, how
+        many still need one (empty text AND html, not yet backed off), and how many have backed off
+        (a confirmed duplicate or past the empty-body miss cap). ``needing`` falling to ``stuck`` is
+        the signal that the backfill has drained and the retry loop is capped, not spinning."""
+        with self._lock:
+            total = self._conn.execute("SELECT COUNT(*) FROM messages WHERE source = 'gmail'").fetchone()[0]
+            with_body = self._conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail' AND TRIM(COALESCE(body_text, '')) <> ''"
+            ).fetchone()[0]
+            # A row "needs" a body while it has neither text nor html and has not backed off; once it hits
+            # either cap it is "stuck" (a confirmed duplicate, or past the empty-body miss limit).
+            needing = self._conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail'"
+                " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
+                " AND COALESCE(body_collisions, 0) < ? AND COALESCE(body_misses, 0) < ?",
+                (_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT),
+            ).fetchone()[0]
+            stuck = self._conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail'"
+                " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
+                " AND (COALESCE(body_collisions, 0) >= ? OR COALESCE(body_misses, 0) >= ?)",
+                (_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT),
+            ).fetchone()[0]
+        return {"total": int(total), "with_body": int(with_body), "needing": int(needing), "stuck": int(stuck)}
+
+    def _collapse_derived_duplicates(
+        self, message: IngestMessage, account: str, from_address: str, subject: str
+    ) -> None:
+        """Remove rows this message now supersedes. When a Gmail message arrives with a real
+        source id, its id is ``gmail:<id>`` -- but the same message may already be stored under
+        a ``gmail:derived:...`` id from before the source id was available. Delete any such
+        derived twin (same account, from and subject), along with its FTS and label rows, so
+        the inbox shows the message once. The caller holds the lock and will commit."""
+        if message.source != "gmail" or not message.source_message_id:
+            return
+        # Match on from + subject + the exact display date, not the account: a derived twin
+        # from before the account regex was fixed carries a polluted account ("(scott@x"),
+        # so an account column match misses it. date_raw disambiguates recurring mail (two
+        # "Daily Status" rows from one sender). The normalised-account guard then rejects the
+        # rare cross-account collision of identical from+subject+date.
+        twins = self._conn.execute(
+            "SELECT message_id, account FROM messages WHERE message_id LIKE 'gmail:derived:%'"
+            " AND from_address = ? AND subject = ? AND date_raw = ?",
+            (from_address, subject, message.date),
+        ).fetchall()
+        norm = _norm_account(account)
+        for twin in twins:
+            if _norm_account(str(twin["account"])) != norm:
+                continue
+            twin_id = str(twin["message_id"])
+            self._conn.execute("DELETE FROM messages WHERE message_id = ?", (twin_id,))
+            self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (twin_id,))
+            if self._fts:
+                self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (twin_id,))
+
+    # --- Summaries and the Inbox brief ------------------------------------------------
+
+    def set_message_summary(self, message_id: str, summary: str) -> bool:
+        """Store a model summary on ONE message (the Summary tab shows a summary per message now).
+        Returns False if no message with that id exists."""
+        with self._lock:
+            cursor = self._conn.execute("UPDATE messages SET summary = ? WHERE message_id = ?", (summary, message_id))
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def get_brief(self) -> dict[str, str] | None:
+        """The cached Inbox brief, or None if none generated yet."""
+        with self._lock:
+            row = self._conn.execute("SELECT content, created_at FROM inbox_brief WHERE id = 1").fetchone()
+        return None if row is None else {"content": str(row["content"]), "created_at": str(row["created_at"])}
+
+    def set_brief(self, content: str) -> dict[str, str]:
+        """Cache the Inbox brief (replaces any prior one). Returns it with its timestamp."""
+        created_at = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO inbox_brief (id, content, created_at) VALUES (1, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET content = excluded.content,"
+                " created_at = excluded.created_at",
+                (content, created_at),
+            )
+            self._conn.commit()
+        return {"content": content, "created_at": created_at}
+
+    def get_brief_groups(self) -> dict[str, dict[str, str]]:
+        """Every cached per-group brief: ``{grp: {"content", "created_at"}, ...}``. Groups never seen
+        are simply absent; an empty dict means nothing has been generated yet."""
+        with self._lock:
+            rows = self._conn.execute("SELECT grp, content, created_at FROM inbox_brief_group").fetchall()
+        return {str(row["grp"]): {"content": str(row["content"]), "created_at": str(row["created_at"])} for row in rows}
+
+    def set_brief_group(self, grp: str, content: str) -> dict[str, str]:
+        """Cache one provider group's brief ('work'|'personal'), replacing that group's prior one and
+        leaving the other group untouched. Returns it with its timestamp."""
+        created_at = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO inbox_brief_group (grp, content, created_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(grp) DO UPDATE SET content = excluded.content,"
+                " created_at = excluded.created_at",
+                (grp, content, created_at),
+            )
+            self._conn.commit()
+        return {"content": content, "created_at": created_at}

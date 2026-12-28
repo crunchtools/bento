@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""SQLite DDL for the store: base schema and the FTS5 index."""
+
+from __future__ import annotations
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    message_id   TEXT PRIMARY KEY,
+    thread_id    TEXT NOT NULL,
+    source       TEXT NOT NULL DEFAULT 'gmail',
+    account      TEXT NOT NULL DEFAULT '',
+    from_name    TEXT NOT NULL DEFAULT '',
+    from_address TEXT NOT NULL DEFAULT '',
+    to_line      TEXT NOT NULL DEFAULT '',
+    subject      TEXT NOT NULL DEFAULT '',
+    date_raw     TEXT NOT NULL DEFAULT '',
+    snippet      TEXT NOT NULL DEFAULT '',
+    body_text    TEXT NOT NULL DEFAULT '',
+    body_html    TEXT NOT NULL DEFAULT '',
+    eml          TEXT NOT NULL,
+    summary      TEXT,
+    received_at  TEXT NOT NULL,
+    -- The message's canonical UTC timestamp as an ISO-8601 string, or '' when unknown.
+    -- Ordering keys on COALESCE(NULLIF(ts_utc,''), received_at) so a row without one still
+    -- sorts by its ingest time. Added to existing dbs by the migration in Store.__init__.
+    ts_utc       TEXT NOT NULL DEFAULT '',
+    -- 1 when the message is in its account's inbox, mirroring Gmail. Set from the scrape's
+    -- view and the message's labels; an inbox scrape reconciles archived messages to 0.
+    -- Existing rows default to 1 (in inbox) until the first inbox reconcile sorts them out.
+    in_inbox     INTEGER NOT NULL DEFAULT 1,
+    -- Why in_inbox last changed and when (ISO-8601): 'inbox-scrape', 'label-ingest',
+    -- 'reconcile', 'user:archive', 'user:trash', 'rollback', ''. Lets a future reconcile bug be
+    -- undone surgically ("rows flipped to 0 by reconcile after <time>") instead of guessed at.
+    inbox_reason TEXT NOT NULL DEFAULT '',
+    inbox_changed_at TEXT NOT NULL DEFAULT '',
+    -- 1 when the source shows the message as unread (drives the bold list treatment).
+    unread       INTEGER NOT NULL DEFAULT 0,
+    -- Emoji reactions as a JSON string [{"emoji","count"}], shortcodes already demojized to
+    -- Unicode on write; '' when the message has none. Added to existing dbs by the migration.
+    reactions    TEXT NOT NULL DEFAULT '',
+    -- Conversation descriptor shown as the row's chip: '#channel' for a Slack channel, 'DM' for a
+    -- 1:1, 'Group DM' for an mpim; '' for Gmail. Added to existing dbs by the migration.
+    chip         TEXT NOT NULL DEFAULT '',
+    -- When this message's conversation was archived in Bento (ISO-8601), or '' if not. Slack has no
+    -- server-side archive, so archive is Bento-local: a Slack conversation stays out of the inbox
+    -- until a message newer than its archived_at arrives (Gmail semantics). Added by the migration.
+    archived_at  TEXT NOT NULL DEFAULT '',
+    -- Canonical source permalink (Slack's own message URL), for "Open in Slack"; '' for Gmail and
+    -- for Slack messages that carried none. Added to existing dbs by the migration.
+    permalink    TEXT NOT NULL DEFAULT '',
+    -- Sender's small profile-photo URL (Slack profile.image_72), resolved by the scraper; '' falls
+    -- back to a coloured initial. Bento caches/serves the bytes. Added to existing dbs by the migration.
+    avatar_url   TEXT NOT NULL DEFAULT '',
+    -- Photos/media on this message as a JSON list of {"id","mime"} refs into the media table (Messages
+    -- step 3): the bytes the content script read from the rendered conversation, served by /api/media so
+    -- the UI never hits an origin. '' when none. Added to existing dbs by the migration.
+    photos       TEXT NOT NULL DEFAULT '',
+    -- When the body backfill last handed this message out to the extension (ISO-8601), '' if never.
+    -- The worklist orders untried-first then oldest-tried, so an un-fetchable message rotates to the
+    -- back instead of blocking the newest-first window. Added to existing dbs by the migration.
+    backfill_tried_at TEXT NOT NULL DEFAULT '',
+    -- How many messages this one's headers imply its thread holds: the count of distinct RFC
+    -- Message-IDs in its References/In-Reply-To plus its own. A thread's MAX across rows above its
+    -- row count means replies exist that were never scraped as a list row -- the enumeration worklist
+    -- (threads_needing_enumeration) keys on that. 0 until a row carries real source. Added by migration.
+    expected_count INTEGER NOT NULL DEFAULT 0,
+    -- How many times a backfill fetch for THIS row resolved to a Message-ID a sibling already holds
+    -- (the duplicated-body bug's residue). Each collision heals the stale sibling and accepts this
+    -- row's source; once it reaches _BODY_COLLISION_LIMIT the pair is a true duplicate (two keys, one
+    -- message), so the row backs off the worklist instead of retrying forever. Added by migration.
+    body_collisions INTEGER NOT NULL DEFAULT 0
+    -- How many times a backfill fetch for THIS row came back with no usable body -- the om view
+    -- rendered nothing extractable (attachment- or calendar-only mail, an unparseable source) or the
+    -- fetch could not be satisfied at all. Once it reaches _BODY_MISS_LIMIT the row backs off the
+    -- worklist instead of being re-requested every cycle forever (the empty-body retry loop). Added
+    -- by migration.
+    , body_misses INTEGER NOT NULL DEFAULT 0
+);
+-- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
+-- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a
+-- negative result (a users.lookupByEmail miss) so we don't re-ask; ``fetched_at`` drives the 7-day TTL.
+CREATE TABLE IF NOT EXISTS avatar_cache (
+    cache_key    TEXT PRIMARY KEY,
+    image_url    TEXT NOT NULL DEFAULT '',
+    data         BLOB,
+    content_type TEXT NOT NULL DEFAULT '',
+    fetched_at   TEXT NOT NULL DEFAULT '',
+    missing      INTEGER NOT NULL DEFAULT 0
+);
+-- Message media bytes (Messages step 3 photos): the content script reads the image the web client
+-- already decrypted and drew and posts the bytes with the ingest batch; the server stores them here
+-- and serves them from /api/media so the UI never reaches a Google CDN and no credential is used.
+-- Content-addressed by the collector's stable media id; the message row keeps {id,mime} refs. The
+-- bytes are Scott's private data: stored and served, never logged.
+CREATE TABLE IF NOT EXISTS media (
+    media_id     TEXT PRIMARY KEY,
+    content_type TEXT NOT NULL DEFAULT '',
+    data         BLOB NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
+-- Serves the latest-message-per-thread lookup in list_threads: an index seek per
+-- thread instead of a scan-and-sort of its rows (rowid is the implicit tiebreak).
+CREATE INDEX IF NOT EXISTS idx_messages_thread_recent
+    ON messages(thread_id, received_at DESC);
+-- A single JSON blob holds the whole settings object (id is pinned to 1). One row keeps
+-- merge-on-write trivial and matches how the UI reads it: one GET, one object.
+CREATE TABLE IF NOT EXISTS settings (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    data TEXT NOT NULL
+);
+-- Gmail-style labels, owned by Bento. A label nests under a parent; `path` is the full
+-- nested path ("Customers/Acme") and is unique, so a lookup or a move is one row by path.
+CREATE TABLE IF NOT EXISTS labels (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT NOT NULL,
+    parent_id INTEGER,
+    color     TEXT NOT NULL DEFAULT '',
+    path      TEXT NOT NULL UNIQUE
+);
+-- Which messages carry which label. A message from any source can carry any Bento label.
+CREATE TABLE IF NOT EXISTS message_labels (
+    message_id TEXT NOT NULL,
+    label_id   INTEGER NOT NULL,
+    PRIMARY KEY (message_id, label_id)
+);
+-- Per-label lookups (the nav's per-label conversation counts) -- without it every label scanned every
+-- message-label row, which made the folder nav take ~7s on a 1,000-label account.
+CREATE INDEX IF NOT EXISTS idx_message_labels_label ON message_labels(label_id);
+-- Snooze is Bento-local (Gmail's own snooze is not mirrored): a snoozed thread leaves every inbox
+-- view until ``until`` (UTC ISO), then returns ordered at its wake time, like Gmail. A message newer
+-- than ``created_at`` wakes it early. The row is kept after it wakes so the thread stays floated.
+CREATE TABLE IF NOT EXISTS snoozes (
+    thread_id  TEXT PRIMARY KEY,
+    until      TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+-- A Gmail thread whose conversation the extension opened and read with nothing new to show for it.
+-- It is not offered for enumeration again until the attempt ages out (_ENUM_RETRY), so a thread
+-- Gmail cannot render in full is not reloaded every few seconds (Google locked the account for it).
+CREATE TABLE IF NOT EXISTS enum_attempts (
+    thread_id TEXT PRIMARY KEY,
+    tried_at  TEXT NOT NULL
+);
+-- Maps one Bento label to the labels of source systems (gmail today). A mapping table,
+-- not columns on the label: the Bento label is owned by Bento, this only records that a
+-- given source label resolves to it, so a re-sync can replace just that source's labels.
+CREATE TABLE IF NOT EXISTS label_sources (
+    label_id        INTEGER NOT NULL,
+    source          TEXT NOT NULL,
+    account         TEXT NOT NULL DEFAULT '',   -- the account whose nav this source label came from
+    source_label_id TEXT NOT NULL,
+    -- Gmail's internal id for this label in this account ('^x_N'), learned by the extension the
+    -- first time it mirrors a label change; NULL until then. Labels are per account in Gmail.
+    gmail_label_id  TEXT,
+    -- When the extension was last asked to learn gmail_label_id by search ('' never). The few labels
+    -- asked about per full read rotate oldest-first, so a label with no mail can't hold its slot.
+    gmail_id_tried_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source, account, source_label_id)
+);
+-- One row per account the extension has detected (a Gmail address or a Slack workspace),
+-- so Bento can show a Gmail-style "All inboxes" plus a per-account section. `address` is the
+-- messages.account value, unique, so detection upserts idempotently. `enabled` off hides it
+-- from All inboxes and the nav and stops sync, but its stored mail stays. `status` gates whether
+-- an account exists at all: a newly detected address lands 'pending' (and disabled), stores
+-- nothing until Scott approves it, and a 'dismissed' one is never prompted for again.
+CREATE TABLE IF NOT EXISTS accounts (
+    id           INTEGER PRIMARY KEY,
+    kind         TEXT NOT NULL DEFAULT 'gmail',
+    address      TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL DEFAULT '',
+    color        TEXT NOT NULL DEFAULT '',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    -- Per-account lookback override in days: NULL inherits the global sync_window_days, 0 means
+    -- all mail, N means the last N days. Everything that floors on the window reads the account's
+    -- effective value (new Slack accounts default to 14 days when first detected).
+    lookback_days INTEGER,
+    -- Which reading tab opens first for this account's conversations: 'summary' or 'original'.
+    -- '' inherits the per-source default (gmail->summary, slack->original); see effective_default_tab.
+    default_tab  TEXT NOT NULL DEFAULT '',
+    -- Per-account AI model overrides for the summariser and drafter. '' uses the provider's role
+    -- default. The provider itself is NOT stored here: it is derived fail-closed from the address by
+    -- models.provider_for (personal allowlist -> OpenRouter, everything else -> Vertex). A model id
+    -- must match the account's provider (OpenRouter ids carry a 'vendor/' prefix; Vertex ids don't);
+    -- the webserver rejects a mismatch, so a Red Hat account can never be pointed at OpenRouter.
+    summarizer_model TEXT NOT NULL DEFAULT '',
+    drafter_model    TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'approved',  -- approved | pending | dismissed
+    -- This account's own MCP memory server for newsletter nuggets (JSON, see newsletter.py), or NULL
+    -- to use the Bento-wide default in settings. Only where to find a token, never the token itself.
+    memory_server    TEXT,
+    -- When newsletter nuggets were turned on for this account ('' = off). Only newsletters dated
+    -- after it are digested in the background; an older one only when Scott opens its Summary tab.
+    newsletter_enabled_at TEXT NOT NULL DEFAULT ''
+);
+-- Newsletter digests: the context-aware summary of one newsletter message, cached so it is made
+-- once. status 'done', or 'not_newsletter' for a checked message so the worker doesn't recheck it.
+CREATE TABLE IF NOT EXISTS newsletter_digests (
+    message_id TEXT PRIMARY KEY,
+    account    TEXT NOT NULL DEFAULT '',
+    status     TEXT NOT NULL DEFAULT 'done',
+    summary    TEXT NOT NULL DEFAULT '',
+    note       TEXT NOT NULL DEFAULT '',   -- shown under the nuggets, e.g. why none were saved
+    created_at TEXT NOT NULL
+);
+-- Each golden nugget of a digest and what became of it in the memory server: memory_ref is the id
+-- the store tool returned ('' = none usable, so no Undo), error why it wasn't saved.
+CREATE TABLE IF NOT EXISTS newsletter_nuggets (
+    id         INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    account    TEXT NOT NULL DEFAULT '',
+    text       TEXT NOT NULL,
+    why        TEXT NOT NULL DEFAULT '',
+    memory_ref TEXT NOT NULL DEFAULT '',
+    saved_at   TEXT NOT NULL DEFAULT '',
+    undone_at  TEXT NOT NULL DEFAULT '',
+    error      TEXT NOT NULL DEFAULT '',
+    url        TEXT NOT NULL DEFAULT '',   -- the article the nugget came from ('' = none cited)
+    memory_text TEXT NOT NULL DEFAULT '',  -- what a save stores: the fact, source, article and why
+    tags       TEXT NOT NULL DEFAULT '[]'  -- the model's topic tags (JSON list)
+);
+CREATE INDEX IF NOT EXISTS idx_newsletter_nuggets_message ON newsletter_nuggets(message_id);
+-- Scott's per-sender newsletter override for one account: 'on' or 'off' (no row = auto-detect).
+CREATE TABLE IF NOT EXISTS newsletter_senders (
+    account TEXT NOT NULL,
+    sender  TEXT NOT NULL,
+    mode    TEXT NOT NULL,
+    PRIMARY KEY (account, sender)
+);
+-- The action log: one row per archive/delete/read/unread/star issued from Bento's UI. The
+-- action is applied to Bento's own store at once (optimistic) and queued for the extension to
+-- mirror in Gmail in that account's background tab; the extension reports back. `undo` holds a
+-- JSON snapshot of the prior per-message state so a Gmail refusal rolls Bento back exactly.
+-- This is the start of "archive/delete with memory": who, what, when, and the result.
+CREATE TABLE IF NOT EXISTS actions (
+    id            INTEGER PRIMARY KEY,
+    actor         TEXT NOT NULL DEFAULT 'web',
+    action        TEXT NOT NULL,            -- archive|trash|read|unread|star|unstar
+    thread_id     TEXT NOT NULL,
+    account       TEXT NOT NULL DEFAULT '',
+    gmail_thread_ids TEXT NOT NULL DEFAULT '[]',   -- JSON: Gmail thread ids to action
+    undo          TEXT NOT NULL DEFAULT '{}',      -- JSON snapshot for rollback
+    state         TEXT NOT NULL DEFAULT 'queued',  -- queued|sent|done|failed|local
+    attempts      INTEGER NOT NULL DEFAULT 0,      -- Gmail REFUSALS that came back; failed at ACTION_MAX_ATTEMPTS
+    retries       INTEGER NOT NULL DEFAULT 0,      -- transient holds (tab not ready); failed at ACTION_MAX_RETRIES
+    retry_after   TEXT NOT NULL DEFAULT '',        -- a transient hold is not handed out again before this (backoff)
+    result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actions_state ON actions(state);
+-- Item 6 dry-run log: what the Gmail @-label mirror WOULD have stripped, as the extension reported
+-- it while dry_run is on. Lets Scott see from his phone what turning it On would do before he flips
+-- it. One row per observed thread; kept to the most recent handful per account (older rows pruned).
+CREATE TABLE IF NOT EXISTS label_mirror_log (
+    id         INTEGER PRIMARY KEY,
+    account    TEXT NOT NULL DEFAULT '',
+    thread_id  TEXT NOT NULL DEFAULT '',
+    labels     TEXT NOT NULL DEFAULT '[]',   -- JSON list of label paths it would strip
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_label_mirror_log_account ON label_mirror_log(account, id);
+-- The last generated "Inbox brief" (one row, id pinned to 1): the model's "what needs Scott
+-- today" across accounts, cached so it isn't regenerated (and re-billed) on every load.
+CREATE TABLE IF NOT EXISTS inbox_brief (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    content    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+-- Per-provider-group Inbox briefs, cached SEPARATELY so the two never mix (and are re-billed
+-- independently): 'work' is the non-personal threads summarised on Vertex, 'personal' the
+-- allowlisted threads summarised on OpenRouter. One row per group.
+CREATE TABLE IF NOT EXISTS inbox_brief_group (
+    grp        TEXT PRIMARY KEY,
+    content    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+-- Outbound drafts. A draft only ever LEAVES by Scott's Send button: send_draft (the single send
+-- path) requires a one-time token armed by that click, flips state to 'queued', and the extension
+-- sends it in the account's own tab. Code never sends on its own; "Draft with AI" only writes body
+-- text here. Delete goes nowhere outbound.
+CREATE TABLE IF NOT EXISTS drafts (
+    id              INTEGER PRIMARY KEY,
+    account         TEXT NOT NULL DEFAULT '',   -- the From account (an enabled account's address)
+    source          TEXT NOT NULL DEFAULT 'gmail',  -- gmail | slack | messages
+    kind            TEXT NOT NULL DEFAULT 'compose',  -- reply | reply_all | forward | compose
+    thread_id       TEXT NOT NULL DEFAULT '',   -- Bento thread replied to ('' for a fresh compose)
+    gmail_thread_id TEXT NOT NULL DEFAULT '',   -- for opening/threading in Gmail
+    slack_channel   TEXT NOT NULL DEFAULT '',   -- for a Slack reply
+    to_addr         TEXT NOT NULL DEFAULT '',
+    cc_addr         TEXT NOT NULL DEFAULT '',
+    subject         TEXT NOT NULL DEFAULT '',
+    body            TEXT NOT NULL DEFAULT '',
+    state           TEXT NOT NULL DEFAULT 'draft',  -- draft | queued | sending | sent | failed
+    send_token      TEXT NOT NULL DEFAULT '',   -- one-time arm token; send_draft requires it
+    result          TEXT NOT NULL DEFAULT '',   -- error detail when a send fails
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
+"""
+
+_FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED, subject, from_name, from_address, to_line, body_text, snippet
+);
+"""
+# The FTS columns in index order; used to detect an older index (missing to_line) and rebuild it.
+_FTS_COLUMNS = (
+    "message_id",
+    "subject",
+    "from_name",
+    "from_address",
+    "to_line",
+    "body_text",
+    "snippet",
+)
