@@ -143,7 +143,18 @@ function bentoMsgRemovalFloor(rows, nowDate) {
     var base = bentoMsgParseWhen(t, nowDate);
     if (base === null) continue; // a relative ("2 min") top row contributes no floor; skip it
     var minuteCoarse = /^\d{1,2}:\d{2}\s*(AM|PM)?$/i.test(t); // a clock time -> minute granularity
-    var c = base + (minuteCoarse ? 60 : 86400); // round UP to the label's next boundary
+    var c;
+    if (minuteCoarse) {
+      c = base + 60; // a clock label names a whole minute -> the next minute
+    } else {
+      // A day-coarse label names a whole local calendar day; round up to the NEXT local midnight. Use
+      // Date arithmetic, not a fixed +86400: a daylight-saving day is 23 or 25 hours, so a flat day
+      // could land before the next midnight (25h day) and leave a later row above the floor.
+      var d = new Date(base * 1000);
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() + 1);
+      c = Math.floor(d.getTime() / 1000);
+    }
     if (floor === null || c < floor) floor = c; // the OLDEST drawn row sets the floor
   }
   return floor;

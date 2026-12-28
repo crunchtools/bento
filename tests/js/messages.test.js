@@ -293,11 +293,36 @@ test("removalFloor: the DELETED case -- a drawn, unpinned list floors at the OLD
   assert.equal(removalFloor(rows, NOW), parseWhen("2:14 PM", NOW) + 60);
 });
 
-test("removalFloor: a day-coarse oldest row rounds UP to the next DAY", () => {
+// The next local midnight after an epoch-seconds instant -- the floor a day-coarse label must round to.
+function nextLocalMidnight(epochSec) {
+  const d = new Date(epochSec * 1000);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + 1);
+  return Math.floor(d.getTime() / 1000);
+}
+
+test("removalFloor: a day-coarse oldest row rounds UP to the next local midnight", () => {
   // A weekday/month-day/numeric-date label names a whole day, so its floor is the next midnight -- the
   // whole day (and any off-screen row sharing it) sits below the floor and is never swept.
-  assert.equal(removalFloor([{ whenText: "1:00 PM" }, { whenText: "Dec 3" }], NOW), parseWhen("Dec 3", NOW) + 86400);
-  assert.equal(removalFloor([{ whenText: "Mon" }], NOW), parseWhen("Mon", NOW) + 86400);
+  assert.equal(removalFloor([{ whenText: "1:00 PM" }, { whenText: "Dec 3" }], NOW), nextLocalMidnight(parseWhen("Dec 3", NOW)));
+  assert.equal(removalFloor([{ whenText: "Mon" }], NOW), nextLocalMidnight(parseWhen("Mon", NOW)));
+});
+
+test("removalFloor: a day-coarse floor clears a 25-hour autumn DST day (no fixed +86400)", () => {
+  // Nov 1 2026 is the US fall-back day: clocks go back, so the local day is 25 hours long. A flat +86400
+  // would land an hour BEFORE the next midnight, inside Nov 1, and could leave a later same-day row above
+  // the floor. The floor must be the next local midnight (Nov 2 00:00), a full 25 hours on.
+  const prevTz = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const now = new Date(2026, 10, 2, 12, 0); // Nov 2 2026, noon
+    const base = parseWhen("Nov 1", now);
+    const floor = removalFloor([{ whenText: "Nov 1" }], now);
+    assert.equal(floor - base, 90000); // 25 hours, not 24
+    assert.equal(floor, Math.floor(new Date(2026, 10, 2, 0, 0).getTime() / 1000)); // exactly next local midnight
+  } finally {
+    process.env.TZ = prevTz;
+  }
 });
 
 test("removalFloor: a relative top row contributes no floor; the oldest absolute row still sets it", () => {
