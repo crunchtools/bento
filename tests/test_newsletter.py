@@ -27,7 +27,7 @@ from bento.store import DEFAULT_SETTINGS
 from bento.summarize import parse_newsletter_reply
 
 PERSONAL = "me@personal.example"  # placed on the OpenRouter allowlist by _settings()
-WORK = "worker@redhat.com"
+WORK = "worker@example.com"
 
 
 def _eml(extra: str = "", unsubscribe: bool = True) -> str:
@@ -53,7 +53,7 @@ def test_newsletter_needs_unsubscribe_and_an_outside_or_no_list_id() -> None:
     assert is_newsletter(_eml(), WORK) is True
     assert is_newsletter(_eml(unsubscribe=False), WORK) is False
     # An internal discussion list (the account's own domain) stays out; an outside one counts.
-    assert is_newsletter(_eml("List-Id: Memo <memo-list.redhat.com>"), WORK) is False
+    assert is_newsletter(_eml("List-Id: Memo <memo-list.example.com>"), WORK) is False
     assert is_newsletter(_eml("List-Id: Weekly <weekly.letters.example.org>"), WORK) is True
 
 

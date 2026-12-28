@@ -17,7 +17,7 @@ import pytest
 from bento import summarize
 
 PERSONAL = "alice@example.com"
-REDHAT = "worker@redhat.com"
+REDHAT = "worker@example.com"
 OTHER = "user@example.com"
 
 # Settings whose allowlist makes PERSONAL the only OpenRouter account; everything else is Vertex.

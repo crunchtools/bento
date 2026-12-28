@@ -17,7 +17,7 @@ import pytest
 from bento import models
 
 PERSONAL = "alice@example.com"
-REDHAT = "worker@redhat.com"
+REDHAT = "worker@example.com"
 OTHER = "user@example.com"
 # A fake ADC access-token value; named so it reads as test data, not a credential.
 _FAKE_ADC_VALUE = "fake-adc-value"
