@@ -45,32 +45,58 @@ test("whoamiReply: a timed-out or failed probe reports session:false, never thro
   assert.deepEqual(whoamiReply("a@example.com", { session: "yes" }), { account: "a@example.com", session: false });
 });
 
-const { categoryTokenFor } = require("../../extension/chrome/content.js");
+const { inboxCategories } = require("../../extension/chrome/content.js");
 
-test("categoryTokenFor: the current ^smartlabel_* ids map to their category tokens", () => {
-  assert.equal(categoryTokenFor(["^i", "^smartlabel_promo"]), "promotions");
-  assert.equal(categoryTokenFor(["^smartlabel_social"]), "social");
-  assert.equal(categoryTokenFor(["^smartlabel_notification"]), "updates");
-  assert.equal(categoryTokenFor(["^smartlabel_group"]), "forums");
+test("inboxCategories: groups each message's hex under its category, across both label families", () => {
+  const out = inboxCategories([
+    { hex: "a1", labels: ["^i", "^smartlabel_promo"] },
+    { hex: "a2", labels: ["^sq_ig_i_social"] },         // the older family maps too
+    { hex: "a3", labels: ["^i", "^u"] },               // Primary -> no non-primary category
+    { hex: "a4", labels: ["^smartlabel_promo"] },       // a second promotion
+    { hex: "a5", labels: [] },                           // no labels -> uncategorised
+    { hex: "a6", labels: ["^smartlabel_notification"] }, // Updates
+    { hex: "a7", labels: ["^smartlabel_group"] },        // Forums
+    { hex: "a8", labels: ["^i", "^u", "^smartlabel_personal"] }, // Primary marker -> not emitted
+    { hex: "a9", labels: ["^x_42"] },                    // a user label is not a category
+  ]);
+  assert.deepEqual(out.categories, {
+    promotions: ["a1", "a4"],
+    social: ["a2"],
+    updates: ["a6"],
+    forums: ["a7"],
+  });
 });
 
-test("categoryTokenFor: the older ^sq_ig_i_* family maps too, so a vocabulary shift is tolerated", () => {
-  assert.equal(categoryTokenFor(["^sq_ig_i_promo"]), "promotions");
-  assert.equal(categoryTokenFor(["^sq_ig_i_social"]), "social");
-  assert.equal(categoryTokenFor(["^sq_ig_i_notification"]), "updates");
-  assert.equal(categoryTokenFor(["^sq_ig_i_group"]), "forums");
+test("inboxCategories: a message sits in at most one category, decided by label order", () => {
+  const out = inboxCategories([{ hex: "a1", labels: ["^smartlabel_social", "^smartlabel_promo"] }]);
+  assert.deepEqual(out.categories.social, ["a1"]);
+  assert.deepEqual(out.categories.promotions, []);
 });
 
-test("categoryTokenFor: Primary and plain inbox mail are not a non-primary category", () => {
-  // Primary is the inbox remainder -- the server derives it, so it must NOT be reported here.
-  assert.equal(categoryTokenFor(["^i", "^u", "^smartlabel_personal"]), "");
-  assert.equal(categoryTokenFor(["^i", "^u"]), "");
-  assert.equal(categoryTokenFor(["^x_42"]), "");
+test("inboxCategories: categoryShapes tallies every category-looking id, even an unknown family", () => {
+  const out = inboxCategories([
+    { hex: "a1", labels: ["^i", "^smartlabel_promo"] },
+    { hex: "a2", labels: ["^smartlabel_promo"] },
+    { hex: "a3", labels: ["^sq_ig_i_social"] },
+    // An id Bento does not map yet must still surface in the diag so the real string is confirmed...
+    { hex: "a4", labels: ["^smartlabel_newfangled"] },
+  ]);
+  assert.deepEqual(out.categoryShapes, {
+    "^smartlabel_promo": 2,
+    "^sq_ig_i_social": 1,
+    "^smartlabel_newfangled": 1,
+  });
+  // ...while an unmapped id adds no category membership.
+  assert.deepEqual(out.categories, { promotions: ["a1", "a2"], social: ["a3"], updates: [], forums: [] });
 });
 
-test("categoryTokenFor: at most one category, decided by label order; empty/missing is safe", () => {
-  assert.equal(categoryTokenFor(["^smartlabel_social", "^smartlabel_promo"]), "social");
-  assert.equal(categoryTokenFor([]), "");
-  assert.equal(categoryTokenFor(undefined), "");
-  assert.equal(categoryTokenFor("^smartlabel_promo"), "");
+test("inboxCategories: empty, missing, or malformed input is safe and never throws", () => {
+  assert.deepEqual(inboxCategories([]).categories,
+    { promotions: [], social: [], updates: [], forums: [] });
+  assert.deepEqual(inboxCategories([]).categoryShapes, {});
+  assert.deepEqual(inboxCategories(undefined).categoryShapes, {});
+  // A cell missing hex or labels is skipped, not a crash.
+  const out = inboxCategories([{ labels: ["^smartlabel_promo"] }, { hex: "a1" }, null]);
+  assert.deepEqual(out.categories.promotions, []); // no hex -> not added to a category
+  assert.deepEqual(out.categoryShapes, { "^smartlabel_promo": 1 }); // but still tallied
 });

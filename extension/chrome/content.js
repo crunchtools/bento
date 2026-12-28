@@ -39,16 +39,32 @@ var BENTO_CATEGORY_SYNC_LABELS = {
   "^sq_ig_i_group": "forums"
 };
 
-// The inbox category token (promotions/social/updates/forums) a message's Gmail labels place it in,
-// or "" for Primary or none. A message sits in at most one non-primary category; if Gmail ever
-// carries more than one marker, label order decides (deterministic). Pure and exported for node:test.
-function bentoCategoryTokenFor(labels) {
-  var list = Array.isArray(labels) ? labels : [];
-  for (var i = 0; i < list.length; i++) {
-    var token = BENTO_CATEGORY_SYNC_LABELS[list[i]];
-    if (token) return token;
-  }
-  return "";
+// Label strings that look like a category marker, for the content-free categoryShapes confirmation
+// tally (not the mapping): the two known families plus any id carrying a category word, so an
+// unrecognised scheme still shows up in the diag log rather than vanishing. Label ids only.
+var BENTO_CATEGORY_HINT_RE = /^\^(smartlabel|sq_ig)|promo|social|notif|group|forum|updat|person|categ/i;
+
+// Categorise one inbox read for the per-category truth and the content-free confirmation diag.
+// ``cells`` is the read's messages as {hex, labels}. Returns {categories, categoryShapes}: categories
+// ({token: [hex...]}) carries every non-primary category (empty when it has no mail) so a complete
+// read clears a category Gmail emptied, not just adds to a full one; categoryShapes tallies each
+// category-looking label id seen (ids only, never content) so the live strings are confirmed, and a
+// label from an unrecognised family is still tallied even though it maps to no category. A message
+// sits in at most one non-primary category; label order breaks a tie, and Primary is never emitted
+// (the server derives it as the inbox remainder). Pure and exported for node:test.
+function bentoInboxCategories(cells) {
+  var categories = { promotions: [], social: [], updates: [], forums: [] };
+  var categoryShapes = {};
+  (Array.isArray(cells) ? cells : []).forEach(function (cell) {
+    var labels = cell && Array.isArray(cell.labels) ? cell.labels : [];
+    var token = "";
+    for (var i = 0; i < labels.length && !token; i++) token = BENTO_CATEGORY_SYNC_LABELS[labels[i]] || "";
+    if (token && categories[token] && cell.hex) categories[token].push(cell.hex);
+    labels.forEach(function (l) {
+      if (BENTO_CATEGORY_HINT_RE.test(l)) categoryShapes[l] = (categoryShapes[l] || 0) + 1;
+    });
+  });
+  return { categories: categories, categoryShapes: categoryShapes };
 }
 
 (function () {
@@ -1051,10 +1067,27 @@ function bentoCategoryTokenFor(labels) {
     return sendToGmail(a, "mutate", { changes: changes }, changes.length, { dry_run_labels: dryRunLabels });
   }
 
-  // Label strings that look like a category marker, for the content-free categoryShapes confirmation
-  // tally (not the mapping): the two known families plus any id carrying a category word, so an
-  // unrecognised scheme still shows up in the diag log rather than vanishing. Label ids only.
-  var CATEGORY_HINT_RE = /^\^(smartlabel|sq_ig)|promo|social|notif|group|forum|updat|person|categ/i;
+  // One /api/ingest row from a parsed sync message, shared by the inbox/sent read and the drafts read
+  // (which differ only in subject source, thread fallback and unread), so the row shape lives in one
+  // place. Body fields are empty here; they are backfilled later.
+  function gmailRow(subject, hex, threadHex, m, unread) {
+    return {
+      source: "gmail",
+      source_message_id: hex,
+      source_thread_id: threadHex,
+      from_name: m.name,
+      from_address: m.email,
+      subject: subject,
+      unread: unread,
+      // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
+      gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
+      ts: m.ts ? m.ts / 1000 : null,
+      snippet: m.snippet,
+      body_text: "",
+      body_html: "",
+      eml: ""
+    };
+  }
 
   // One Gmail search (in:inbox, in:sent) since cutoffMs, in one list request: every message of every
   // matching thread. Returns {ok, error, rows, ids, categories, categoryShapes, complete}: rows for
@@ -1069,45 +1102,22 @@ function bentoCategoryTokenFor(labels) {
       }
       var rows = [];
       var ids = [];
-      // Per-category inbox membership from this same complete read: {token: [hex...]}. Every
-      // non-primary category is present (empty when it has no mail) so a complete read clears a
-      // category Gmail emptied, not just adds to a full one.
-      var categories = { promotions: [], social: [], updates: [], forums: [] };
-      // Content-free: how often each category-looking label id appears across this read, so the
-      // server log confirms which internal ids really mark the categories on the live tab. Label
-      // ids only -- never a subject, address or snippet.
-      var categoryShapes = {};
+      // Each message as {hex, labels} for the per-category truth and the category-shapes diag, both
+      // derived once from this complete read by bentoInboxCategories.
+      var cells = [];
       resp.threads.forEach(function (t) {
         var threadHex = decimalToHex(t.thread);
         t.messages.forEach(function (m) {
           var hex = decimalToHex(m.id);
           if (!hex || !threadHex) return;
           ids.push(hex);
-          var token = bentoCategoryTokenFor(m.labels);
-          if (token && categories[token]) categories[token].push(hex);
-          (Array.isArray(m.labels) ? m.labels : []).forEach(function (l) {
-            if (CATEGORY_HINT_RE.test(l)) categoryShapes[l] = (categoryShapes[l] || 0) + 1;
-          });
-          rows.push({
-            source: "gmail",
-            source_message_id: hex,
-            source_thread_id: threadHex,
-            from_name: m.name,
-            from_address: m.email,
-            subject: t.subject,
-            unread: m.labels.indexOf("^u") >= 0,
-            // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
-            gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
-            ts: m.ts ? m.ts / 1000 : null,
-            snippet: m.snippet,
-            body_text: "",
-            body_html: "",
-            eml: ""
-          });
+          cells.push({ hex: hex, labels: m.labels });
+          rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
         });
       });
-      return { ok: true, error: "", rows: rows, ids: ids, categories: categories,
-        categoryShapes: categoryShapes, complete: resp.threads.length < INBOX_LIST_MAX };
+      var cats = bentoInboxCategories(cells);
+      return { ok: true, error: "", rows: rows, ids: ids, categories: cats.categories,
+        categoryShapes: cats.categoryShapes, complete: resp.threads.length < INBOX_LIST_MAX };
     });
   }
 
@@ -1134,22 +1144,7 @@ function bentoCategoryTokenFor(labels) {
           // message's own hex rather than drop the draft for lack of a thread.
           var threadHex = (t.thread && decimalToHex(t.thread)) || hex;
           ids.push(hex);
-          rows.push({
-            source: "gmail",
-            source_message_id: hex,
-            source_thread_id: threadHex,
-            from_name: m.name,
-            from_address: m.email,
-            subject: t.subject,
-            unread: false,
-            // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
-            gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
-            ts: m.ts ? m.ts / 1000 : null,
-            snippet: m.snippet,
-            body_text: "",
-            body_html: "",
-            eml: ""
-          });
+          rows.push(gmailRow(t.subject, hex, threadHex, m, false));
         });
       });
       return { ok: true, error: "", rows: rows, ids: ids,
@@ -1437,6 +1432,6 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     notReadyResults: bentoNotReadyResults,
     whoamiReply: bentoWhoamiReply,
-    categoryTokenFor: bentoCategoryTokenFor
+    inboxCategories: bentoInboxCategories
   };
 }

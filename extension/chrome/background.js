@@ -229,15 +229,16 @@ async function postInbox(account, read, full) {
   // incomplete sweep, so this only fires when the read paged the whole window.
   if (full && read.complete === true && read.ids.length) {
     const categories = read.categories && typeof read.categories === "object" ? read.categories : {};
-    for (const token of INBOX_CATEGORIES) {
+    // The four categories are independent, so set them concurrently rather than one round trip each.
+    await Promise.all(INBOX_CATEGORIES.map((token) => {
       const ids = Array.isArray(categories[token]) ? categories[token] : [];
-      await bentoFetch(CATEGORY_TRUTH_PATH, {
+      return bentoFetch(CATEGORY_TRUTH_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ account: account, source: "gmail", category: token,
           ids: ids, complete: true })
       });
-    }
+    }));
   }
 }
 
