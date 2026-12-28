@@ -664,14 +664,14 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-compose.js"
 pattern = "populateEditorFrom"
 justification = "the account-list load is best-effort; on failure the editor falls back to just the selected address. Logged at warning."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-compose.js"
 pattern = "discardEditor"
 justification = "best-effort draft delete when the user discards; a failed cleanup is logged at warning and never surfaced -- the draft is being thrown away regardless."
 classification = "by_design"
@@ -917,21 +917,21 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-compose.js"
 pattern = "populateEditorFrom"
 justification = "One named step of opening the draft editor (populate the From accounts); inlining it and fillEditorFields into showEditorFor would make a ~35-line function."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-compose.js"
 pattern = "fillEditorFields"
 justification = "One named step of opening the draft editor (fill the fields); paired with populateEditorFrom."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-compose.js"
 pattern = "openDraftById"
 justification = "Opens a draft by id; also passed as the Retry-toast click handler, so it is a reused callback reference, not inlinable."
 classification = "by_design"
@@ -1259,7 +1259,6 @@ pattern = "addAvatarPhoto"
 justification = "shared avatar-image helper called from avatarFor (same file) and from the thread-detail messageAvatar in another split file; only looks single-use because the a2773 split moved that caller out. Gourmand's single-use check is per-file."
 classification = "gourmand_bug"
 
-
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "web/static/app-thread.js"
@@ -1273,3 +1272,4 @@ path = "web/static/app-thread.js"
 pattern = "renderDetailLabelsBar"
 justification = "redraws the open thread's labels bar; called from the detail render path (same file) and from the routing/label code in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
 classification = "gourmand_bug"
+
