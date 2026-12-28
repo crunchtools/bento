@@ -126,19 +126,19 @@ function bentoMsgParseWhen(s, nowDate) {
 
 // The inbox-truth removal floor for a drawn Messages list, as epoch SECONDS, or null when no removal is
 // safe. The list is recency-ordered from the top, so once the top is drawn every conversation NOT drawn
-// is older than the oldest drawn row: a floor there keeps virtualised rows safe, while a conversation
-// deleted in Messages (newer, now absent) drops out. Each time is rounded UP to its label's coarseness
-// (a clock names a whole minute, every other form a whole day) so the whole label sits BELOW the floor
-// and no off-screen row sharing it is ever swept -- over-rounding only removes fewer rows, the safe way.
-// Returns null (caller falls back to add-only) when the order can't be trusted: a pin (pins sit out of
-// recency order), an empty list, or no parseable time. Pure and DOM-free, so every case is testable.
+// is older than the oldest drawn row: a floor there keeps virtualised rows safe while a deleted (newer,
+// now absent) one drops out. Each time rounds UP to its label's coarseness (a clock -> the whole minute,
+// else the whole day) so no off-screen row sharing it is swept. A PINNED row is EXCLUDED, not aborting:
+// pins sit out of recency order so never anchor the floor, and being always drawn are never swept anyway.
+// Returns null when still untrustworthy: empty, all-pinned, or no parseable time. Pure and DOM-free;
+// bentoMsgRemovalPass wraps this with the DOM gates and the skip reason.
 function bentoMsgRemovalFloor(rows, nowDate) {
   var list = Array.isArray(rows) ? rows : [];
   if (!list.length) return null;
   var floor = null;
   for (var i = 0; i < list.length; i++) {
     var r = list[i] || {};
-    if (r.pinned) return null; // a pin breaks recency order -> never remove this pass
+    if (r.pinned) continue; // a pin sits out of recency order -> skip it; the unpinned rows set the floor
     var t = (r.whenText || "").replace(/\s+/g, " ").trim();
     var base = bentoMsgParseWhen(t, nowDate);
     if (base === null) continue; // a relative ("2 min") top row contributes no floor; skip it
@@ -158,6 +158,27 @@ function bentoMsgRemovalFloor(rows, nowDate) {
     if (floor === null || c < floor) floor = c; // the OLDEST drawn row sets the floor
   }
   return floor;
+}
+
+// Decide the removal pass for a scrape and say WHY when it can't run, as {floor, reason}. The caller
+// gates the server's removal on floor !== null and reports the reason in the live diagnostic, so a pass
+// that silently never fires is visible. The order of checks is the order of trust: a truncated list (hit
+// the row cap, so its tail is undrawn) or one not scrolled to its newest row ("top-not-drawn") can't be
+// trusted at all; an empty list has nothing to floor; an all-pinned drawn block has no recency row to
+// anchor a floor ("pinned"); and a list whose unpinned rows carry no parseable time yields no floor
+// ("no-time"). reason is "" exactly when floor is non-null. Pure and DOM-free (the two booleans are read
+// from the DOM by the caller), so every branch is unit-testable.
+function bentoMsgRemovalPass(rows, listTruncated, topDrawn, nowDate) {
+  if (listTruncated) return { floor: null, reason: "truncated" };
+  if (!topDrawn) return { floor: null, reason: "top-not-drawn" };
+  var list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return { floor: null, reason: "empty" };
+  var unpinned = 0;
+  for (var i = 0; i < list.length; i++) if (!(list[i] && list[i].pinned)) unpinned++;
+  if (!unpinned) return { floor: null, reason: "pinned" };
+  var floor = bentoMsgRemovalFloor(list, nowDate);
+  if (floor === null) return { floor: null, reason: "no-time" };
+  return { floor: floor, reason: "" };
 }
 
 // The one builder that knows the Messages row contract. Its caller supplies a conversation id, an id
@@ -546,20 +567,28 @@ function bentoMsgActionKind(action) {
   // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
   // that threw during scraping, so a selector drift is observable without logging content. Best-effort,
   // like every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
-  function sendDiag(convCount, msgCount, unreadCount, failures) {
+  function sendDiag(convCount, msgCount, unreadCount, failures, removal) {
+    var diag = {
+      type: "messages-scrape",
+      conversations: convCount,
+      rows: msgCount,
+      unread: unreadCount,
+      failures: failures,
+      open: openConvId() ? 1 : 0,
+      host: location.host
+    };
+    // The removal pass's outcome, encoded as a SCALAR so the server's privacy-safe /api/diag logger
+    // prints it verbatim -- a string VALUE would be reduced to its length (see _diag_shape) and the
+    // reason would be invisible. A fired pass reports its floor (epoch seconds) in removalFloor; a
+    // skipped one flags WHY with a per-reason boolean key (removalSkip_<reason>), so the reason rides in
+    // the KEY name, which IS logged verbatim -- mirroring the gmail diag's flattened cat_/shape_ keys.
+    if (removal && removal.floor !== null && removal.floor !== undefined) {
+      diag.removalFloor = removal.floor;
+    } else if (removal && removal.reason) {
+      diag["removalSkip_" + removal.reason] = true;
+    }
     chrome.runtime.sendMessage(
-      {
-        type: "BENTO_DIAG",
-        diag: {
-          type: "messages-scrape",
-          conversations: convCount,
-          rows: msgCount,
-          unread: unreadCount,
-          failures: failures,
-          open: openConvId() ? 1 : 0,
-          host: location.host
-        }
-      },
+      { type: "BENTO_DIAG", diag: diag },
       function () { void chrome.runtime.lastError; }
     );
   }
@@ -587,7 +616,10 @@ function bentoMsgActionKind(action) {
     fails += scrapeOpen(messages);
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
-    sendDiag(inboxIds.length, messages.length, unread, fails);
+    // Decide the removal pass BEFORE the diag so the diag can report its floor or the reason it skipped.
+    // The two DOM gates (truncated, top-drawn) and the pure floor math all live in bentoMsgRemovalPass.
+    var removal = bentoMsgRemovalPass(listMeta, listTruncated, listTopDrawn(), new Date());
+    sendDiag(inboxIds.length, messages.length, unread, fails, removal);
     if (inboxIds.length) {
       // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
       // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
@@ -595,11 +627,12 @@ function bentoMsgActionKind(action) {
       postInboxTruth(inboxIds, false, false, null);
       // (2) Removal pass, only when the drawn list is a trustworthy recency-ordered, fully-drawn top:
       // sweep out conversations NEWER than the floor that are gone from the list (deleted or archived in
-      // Messages). The floor is the oldest drawn row rounded up; null means the list could not be
-      // trusted (pinned, scrolled off the top, truncated, or no parseable time) -- skip removal so a
-      // virtualised or partly drawn list never archives a conversation that is still there.
-      var floor = (!listTruncated && listTopDrawn()) ? bentoMsgRemovalFloor(listMeta, new Date()) : null;
-      if (floor !== null) postInboxTruth(inboxIds, true, true, floor);
+      // Messages). The floor is the oldest UNPINNED drawn row rounded up; a null floor means the list
+      // could not be trusted (reason in the diag: truncated, top-not-drawn, all-pinned, empty, or no
+      // parseable time) -- skip removal so a virtualised or partly drawn list never archives a
+      // conversation that is still there. A pinned conversation is always drawn, so always in inboxIds,
+      // so the server never removes it even when the pass fires.
+      if (removal.floor !== null) postInboxTruth(inboxIds, true, true, removal.floor);
     }
     return {
       account: MESSAGES_ACCOUNT,
@@ -753,6 +786,7 @@ if (typeof module !== "undefined" && module.exports) {
     convIdFromHref: bentoMsgConvIdFromHref,
     parseWhen: bentoMsgParseWhen,
     removalFloor: bentoMsgRemovalFloor,
+    removalPass: bentoMsgRemovalPass,
     firstLineOf: bentoMsgFirstLineOf,
     toSnippet: bentoMsgToSnippet,
     listRow: bentoMsgListRow,

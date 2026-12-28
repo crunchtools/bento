@@ -1520,3 +1520,35 @@ def test_messages_inbox_truth_without_a_floor_degrades_to_add_only(app: BentoApp
     inbox = _messages_in_inbox(app)
     assert inbox["messages:mgone"] == 1  # no floor -> add-only -> nothing is swept out
     assert inbox["messages:mkeep"] == 1
+
+
+def test_messages_inbox_truth_with_pins_sweeps_the_deleted_but_never_the_pin(app: BentoApp) -> None:
+    # The a2785 fix: with a pinned conversation on top the removal pass now FIRES (floored by the unpinned
+    # rows), so a deleted conversation is swept -- but the pin itself, always drawn and so always in the
+    # posted ids, is never removed even though it sits ABOVE the floor.
+    _approve_account(app, "messages", "messages")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_message(app, "mkeep", 2_000_000_000)  # an ordinary unpinned conversation (sets the floor region)
+    _ingest_message(app, "mpin", 2_050_000_000)  # pinned to the top, above the floor
+    _ingest_message(app, "mdel", 2_100_000_000)  # newest, deleted in Messages
+    app._store.set_inbox_truth("messages", "messages", {"mkeep", "mpin", "mdel"}, floor=_FLOOR, remove=False)
+
+    # The drawn top still shows the pin and the ordinary row (mdel is gone); the floor sits above mkeep and
+    # below the pin and mdel. The extension posts the pin in ids because a pin is always drawn.
+    out = _post(
+        app,
+        "/api/inbox-truth",
+        {
+            "account": "messages",
+            "source": "messages",
+            "ids": ["mkeep", "mpin"],
+            "complete": True,
+            "removals": True,
+            "floor": 2_010_000_000,
+        },
+    )
+    assert out["applied"] is True
+    inbox = _messages_in_inbox(app)
+    assert inbox["messages:mdel"] == 0  # deleted, newer than the floor, absent -> swept out
+    assert inbox["messages:mpin"] == 1  # pinned above the floor but always seen -> never removed
+    assert inbox["messages:mkeep"] == 1  # below the floor -> untouched

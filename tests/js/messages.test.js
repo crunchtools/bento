@@ -12,6 +12,7 @@ const {
   convIdFromHref,
   parseWhen,
   removalFloor,
+  removalPass,
   listRow,
   messageRow,
   collect,
@@ -332,8 +333,16 @@ test("removalFloor: a relative top row contributes no floor; the oldest absolute
   assert.equal(removalFloor(rows, NOW), parseWhen("1:00 PM", NOW) + 60);
 });
 
-test("removalFloor: a PINNED conversation means NO removal pass (pins sit out of recency order)", () => {
-  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:14 PM" }];
+test("removalFloor: a PINNED top row is EXCLUDED, not aborting -- the unpinned rows still set the floor", () => {
+  // Scott pins conversations, which sit at the top out of recency order. A pin must never ANCHOR the
+  // floor (it would wrongly raise it), but it must not abort the pass either: the unpinned rows below
+  // still floor it. Here "2:50 PM" is pinned and ignored; the floor comes from the oldest UNPINNED row.
+  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  assert.equal(removalFloor(rows, NOW), parseWhen("2:14 PM", NOW) + 60);
+});
+
+test("removalFloor: an ALL-pinned drawn block yields no floor (no recency row to anchor it)", () => {
+  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:14 PM", pinned: true }];
   assert.equal(removalFloor(rows, NOW), null);
 });
 
@@ -342,4 +351,38 @@ test("removalFloor: the VIRTUALISED/PARTIAL cases return null -- never empty a l
   assert.equal(removalFloor(undefined, NOW), null); // defensive on a non-array
   // Every drawn row is a relative/unparseable time: there is no floor, so no removal.
   assert.equal(removalFloor([{ whenText: "2 min" }, { whenText: "now" }], NOW), null);
+});
+
+test("removalPass: pinned-on-top FIRES, floored by the unpinned rows, reason empty (the a2784 bug)", () => {
+  // The regression a2785 fixes: a pin used to abort the whole pass, so with pins at the top (Scott's
+  // setup) removal NEVER fired. Now the pass fires with a floor from the unpinned rows and no skip reason.
+  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  const pass = removalPass(rows, false, true, NOW);
+  assert.equal(pass.reason, "");
+  assert.equal(pass.floor, parseWhen("2:14 PM", NOW) + 60);
+});
+
+test("removalPass: a deleted unpinned conversation falls ABOVE the floor (swept); a pin is spared", () => {
+  // The floor is the oldest UNPINNED row ("2:14 PM") rounded up. A conversation at "2:40 PM" deleted in
+  // Messages is newer than the floor, so absent-from-ids it is swept server-side; the pinned "2:50 PM" is
+  // always drawn (always in ids) so the server never removes it even though it too sits above the floor.
+  const rows = [{ whenText: "2:50 PM", pinned: true }, { whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  const floor = removalPass(rows, false, true, NOW).floor;
+  assert.ok(parseWhen("2:40 PM", NOW) >= floor); // the deleted unpinned row is eligible for removal
+  assert.ok(parseWhen("2:50 PM", NOW) >= floor); // the pin is above the floor too -- kept only by being seen
+});
+
+test("removalPass: each UNTRUSTWORTHY list reports its skip reason, floor null", () => {
+  const rows = [{ whenText: "2:30 PM" }, { whenText: "2:14 PM" }];
+  assert.deepEqual(removalPass(rows, true, true, NOW), { floor: null, reason: "truncated" }); // hit the row cap
+  assert.deepEqual(removalPass(rows, false, false, NOW), { floor: null, reason: "top-not-drawn" }); // scrolled off top
+  assert.deepEqual(removalPass([], false, true, NOW), { floor: null, reason: "empty" });
+  assert.deepEqual(
+    removalPass([{ whenText: "2:50 PM", pinned: true }, { whenText: "2:14 PM", pinned: true }], false, true, NOW),
+    { floor: null, reason: "pinned" } // every drawn row is pinned -> no recency anchor
+  );
+  assert.deepEqual(
+    removalPass([{ whenText: "2 min" }, { whenText: "now" }], false, true, NOW),
+    { floor: null, reason: "no-time" } // no parseable time among the unpinned rows
+  );
 });
