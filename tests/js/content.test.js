@@ -31,6 +31,132 @@ test("notReadyResults: an empty or missing batch yields an empty reply, never th
   assert.deepEqual(notReadyResults(undefined), []);
 });
 
+const { confirmChange, groupActions } = require("../../extension/chrome/content.js");
+
+// --- confirmChange: the fix for "Gmail said 200 but never applied it" -------------------------
+// A filing is two Gmail changes (label, then archive). Gmail can answer 200 yet apply nothing -- a
+// thread re-keyed by a sync, or an archive that lost the per-thread revision race to the label change
+// -- and the extension used to trust the 200 and report the thread filed. It then showed in Bento as
+// filed (in_inbox 0) while a complete Gmail inbox pass kept listing it, bouncing it back +1 at a time.
+// confirmChange re-reads the labels Gmail echoed in its mutate response and only believes a change
+// that landed.
+
+test("confirmChange: an archive Gmail accepted (200) but did not apply is reported not-done", () => {
+  // t1 is still in the inbox (^i present) though Gmail answered 200: the bug, now caught.
+  const v = confirmChange({ add: [], remove: ["^i"], threads: ["111"] }, { "111": ["^i", "^x_7"] });
+  assert.equal(v.ok, false);
+  assert.match(v.error, /\^i/); // content-free: a label token, never message text
+});
+
+test("confirmChange: an archive Gmail actually applied is confirmed done", () => {
+  const v = confirmChange({ add: [], remove: ["^i"], threads: ["111"] }, { "111": ["^x_7"] });
+  assert.deepEqual(v, { ok: true, error: "" });
+});
+
+test("confirmChange: a relabel whose label never landed is reported not-done", () => {
+  const v = confirmChange({ add: ["^x_7"], remove: [], threads: ["111"] }, { "111": ["^i"] });
+  assert.equal(v.ok, false);
+  assert.match(v.error, /\^x_7/);
+});
+
+test("confirmChange: the atomic filing is done only when the label landed AND the inbox was left", () => {
+  const spec = { add: ["^x_7"], remove: ["^i"], threads: ["111"] };
+  // Labelled and out of the inbox: the whole filing stuck.
+  assert.equal(confirmChange(spec, { "111": ["^x_7"] }).ok, true);
+  // Labelled but still in the inbox (the exact symptom): not done.
+  assert.equal(confirmChange(spec, { "111": ["^x_7", "^i"] }).ok, false);
+});
+
+test("confirmChange: no response map trusts the 200, so a working mutate is never failed", () => {
+  // confirmLabels returns undefined when Gmail's body is absent or unparseable: degrade safely.
+  assert.deepEqual(confirmChange({ add: [], remove: ["^i"], threads: ["111"] }, undefined),
+    { ok: true, error: "" });
+});
+
+test("confirmChange: a response naming only other threads is no evidence, so it trusts the 200", () => {
+  const v = confirmChange({ add: [], remove: ["^i"], threads: ["111"] }, { "999": ["^i"] });
+  assert.deepEqual(v, { ok: true, error: "" });
+});
+
+test("confirmChange: across several target threads, any one not applied fails the change", () => {
+  const spec = { add: [], remove: ["^i"], threads: ["111", "222"] };
+  // 111 left the inbox but 222 did not.
+  assert.equal(confirmChange(spec, { "111": ["^x_7"], "222": ["^i"] }).ok, false);
+  assert.equal(confirmChange(spec, { "111": ["^x_7"], "222": ["^x_8"] }).ok, true);
+});
+
+test("confirmChange: malformed input is safe and never throws", () => {
+  assert.deepEqual(confirmChange(undefined, undefined), { ok: true, error: "" });
+  assert.deepEqual(confirmChange({}, {}), { ok: true, error: "" });
+  assert.deepEqual(confirmChange({ remove: ["^i"], threads: ["1"] }, { "1": "not-an-array" }),
+    { ok: true, error: "" });
+});
+
+// --- groupActions: fold a thread's label + archive into ONE atomic mutate ----------------------
+
+test("groupActions: a relabel and the archive filing the same thread become one atomic group", () => {
+  const relabel = { id: 1, action: "relabel", gmail_thread_ids: ["a1"], add_labels: ["Orders"] };
+  const archive = { id: 2, action: "archive", gmail_thread_ids: ["a1"] };
+  const groups = groupActions([relabel, archive]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0], [relabel, archive]);
+});
+
+test("groupActions: three rows filing one thread (relabel, delabel, archive) merge into one group", () => {
+  const rows = [
+    { id: 1, action: "relabel", gmail_thread_ids: ["a1"], add_labels: ["Orders"] },
+    { id: 2, action: "delabel", gmail_thread_ids: ["a1"] },
+    { id: 3, action: "archive", gmail_thread_ids: ["a1"] },
+  ];
+  const groups = groupActions(rows);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].length, 3);
+});
+
+test("groupActions: actions on different threads stay in separate groups", () => {
+  const a = { id: 1, action: "relabel", gmail_thread_ids: ["a1"], add_labels: ["Orders"] };
+  const b = { id: 2, action: "archive", gmail_thread_ids: ["a2"] };
+  const groups = groupActions([a, b]);
+  assert.deepEqual(groups, [[a], [b]]);
+});
+
+test("groupActions: a snooze is never merged, even onto the same thread", () => {
+  const snooze = { id: 1, action: "snooze", gmail_thread_ids: ["a1"], wake_ms: 1 };
+  const archive = { id: 2, action: "archive", gmail_thread_ids: ["a1"] };
+  const groups = groupActions([snooze, archive]);
+  assert.deepEqual(groups, [[snooze], [archive]]);
+});
+
+test("groupActions: a multi-thread (bulk) action is never merged", () => {
+  const bulk = { id: 1, action: "relabel", gmail_thread_ids: ["a1", "a2"], add_labels: ["Orders"] };
+  const archive = { id: 2, action: "archive", gmail_thread_ids: ["a1"] };
+  const groups = groupActions([bulk, archive]);
+  assert.deepEqual(groups, [[bulk], [archive]]);
+});
+
+test("groupActions: an unknown verb is its own group of one", () => {
+  const a = { id: 1, action: "frobnicate", gmail_thread_ids: ["a1"] };
+  const b = { id: 2, action: "archive", gmail_thread_ids: ["a1"] };
+  const groups = groupActions([a, b]);
+  assert.deepEqual(groups, [[a], [b]]);
+});
+
+test("groupActions: opposing same-thread actions (read + unread) still group; applyGroup unwinds the conflict", () => {
+  // Grouping is by thread, not by whether the labels oppose. read removes ^u and unread adds ^u, so
+  // the merged change would carry ^u in both add and remove; applyGroup detects that and falls back to
+  // applying them one at a time in order. This test pins the grouping; the unwind lives in applyGroup.
+  const read = { id: 1, action: "read", gmail_thread_ids: ["a1"] };
+  const unread = { id: 2, action: "unread", gmail_thread_ids: ["a1"] };
+  assert.deepEqual(groupActions([read, unread]), [[read, unread]]);
+});
+
+test("groupActions: a lone action is a group of one; empty or missing input is safe", () => {
+  const a = { id: 1, action: "archive", gmail_thread_ids: ["a1"] };
+  assert.deepEqual(groupActions([a]), [[a]]);
+  assert.deepEqual(groupActions([]), []);
+  assert.deepEqual(groupActions(undefined), []);
+});
+
 const { whoamiReply } = require("../../extension/chrome/content.js");
 
 test("whoamiReply: a tab whose page script saw a session reports session:true", () => {
