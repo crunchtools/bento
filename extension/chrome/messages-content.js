@@ -191,24 +191,42 @@ function bentoMsgRemovalSkipKey(reason) {
   return "removalSkip" + suffix;
 }
 
-// The counts-only messages-scrape diag payload. The removal pass's outcome is encoded PRIVACY-SAFE: a
-// fired pass sets removalFired:true and a COARSE removalFloorAgeDays (whole days), NEVER the floor's exact
-// epoch -- that would time Scott's oldest drawn conversation. A skipped one sets a single camelCase
-// boolean key naming why (removalSkipPinned, removalSkipTruncated, ...). Scalars and key names are what
-// /api/diag logs verbatim. Pure (open/host/now are passed in), so both branches are unit-testable.
-function bentoMsgScrapeDiag(convCount, msgCount, unreadCount, failures, removal, open, host, nowDate) {
+/**
+ * Build the counts-only "messages-scrape" diagnostic payload. Content-free by construction: only counts,
+ * the open flag, the host, and the removal pass's PRIVACY-SAFE outcome ever go in -- never a name, number,
+ * or any message text. Takes an options object (like the bentoMsgRow builders) so the eight fields are
+ * named at the call site. Pure: ``open``/``host``/``now`` are passed in, so both branches are unit-testable.
+ *
+ * @param {Object} d
+ * @param {number} d.conversations  conversations seen in the drawn list (-> diag.conversations)
+ * @param {number} d.rows           total message rows scraped, list + open conversation (-> diag.rows)
+ * @param {number} d.unread         unread rows among them (-> diag.unread)
+ * @param {number} d.failures       rows that threw while scraping, a selector-drift signal (-> diag.failures)
+ * @param {{floor: (number|null), reason: string}} d.removal  the removal pass result (bentoMsgRemovalPass)
+ * @param {number} d.open           1 when a conversation is open, else 0
+ * @param {string} d.host           location.host of the scraped tab
+ * @param {Date} [d.now]            injectable "now" for the coarse floor age; defaults to new Date()
+ * @returns {Object} the payload: {type:"messages-scrape", conversations, rows, unread, failures, open,
+ *   host} PLUS the removal outcome -- when the pass fired, removalFired:true and removalFloorAgeDays (the
+ *   floor's age in WHOLE DAYS, floored at 0, never the floor's exact epoch); when it stood down, a single
+ *   camelCase boolean key naming why (removalSkipPinned / removalSkipTruncated / removalSkipTopNotDrawn /
+ *   removalSkipEmpty / removalSkipNoTime). Scalars and key names are what /api/diag logs verbatim.
+ */
+function bentoMsgScrapeDiag(d) {
+  var o = d || {};
   var diag = {
     type: "messages-scrape",
-    conversations: convCount,
-    rows: msgCount,
-    unread: unreadCount,
-    failures: failures,
-    open: open,
-    host: host
+    conversations: o.conversations,
+    rows: o.rows,
+    unread: o.unread,
+    failures: o.failures,
+    open: o.open,
+    host: o.host
   };
+  var removal = o.removal;
   if (removal && removal.floor !== null && removal.floor !== undefined) {
     diag.removalFired = true;
-    var now = Math.floor((nowDate || new Date()).getTime() / 1000);
+    var now = Math.floor((o.now || new Date()).getTime() / 1000);
     diag.removalFloorAgeDays = Math.max(0, Math.floor((now - removal.floor) / 86400));
   } else if (removal && removal.reason) {
     diag[bentoMsgRemovalSkipKey(removal.reason)] = true;
@@ -603,9 +621,16 @@ function bentoMsgActionKind(action) {
   // that threw during scraping, so a selector drift is observable without logging content. Best-effort,
   // like every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
   function sendDiag(convCount, msgCount, unreadCount, failures, removal) {
-    var diag = bentoMsgScrapeDiag(
-      convCount, msgCount, unreadCount, failures, removal, openConvId() ? 1 : 0, location.host, new Date()
-    );
+    var diag = bentoMsgScrapeDiag({
+      conversations: convCount,
+      rows: msgCount,
+      unread: unreadCount,
+      failures: failures,
+      removal: removal,
+      open: openConvId() ? 1 : 0,
+      host: location.host,
+      now: new Date()
+    });
     chrome.runtime.sendMessage(
       { type: "BENTO_DIAG", diag: diag },
       function () { void chrome.runtime.lastError; }
