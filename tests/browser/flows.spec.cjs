@@ -344,3 +344,56 @@ test("flow 11: an open thread scrolls at desktop width", async ({ page }) => {
   });
   await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
 });
+
+// Regression (a2768): saving an account's colour must show everywhere at once -- the Settings account
+// list and the inbox rows' account dots, not just the sidebar -- and without a reload. Before the fix
+// the save repainted the sidebar alone, leaving the Settings list and the list rows on their old
+// colour until a browser hard refresh.
+test("flow 12: a new account colour repaints the Settings list and inbox rows live", async ({ page }) => {
+  await openList(page);
+
+  const bg = (loc) => loc.evaluate((el) => getComputedStyle(el).backgroundColor);
+  // Any gmail inbox row's account dot: all 50 belong to the "Test" account, tagged by aria-label.
+  const inboxDot = page.locator('li.bento-thread .bento-account-dot[aria-label="Account: Test"]').first();
+  await expect(inboxDot).toBeVisible();
+  const beforeInbox = await bg(inboxDot);
+
+  // Open Settings -> Accounts -> Test.
+  await page.locator("#settings-btn").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(false);
+  const testRow = page
+    .locator("#settings-view .bento-account-row")
+    .filter({ has: page.locator(".bento-account-row__title", { hasText: /^Test$/ }) });
+  await expect(testRow).toHaveCount(1);
+  // The Settings list dot is re-queried live (populateAccounts rebuilds the row on save).
+  const settingsDot = () =>
+    page
+      .locator("#settings-view .bento-account-row")
+      .filter({ has: page.locator(".bento-account-row__title", { hasText: /^Test$/ }) })
+      .locator(".bento-account-dot")
+      .first();
+  await testRow.locator(".bento-account-row__open").click();
+  await expect.poll(() => hidden(page, "#account-detail-view")).toBe(false);
+
+  // Pick a distinctive colour and fire the change event the picker listens for.
+  const TARGET = "rgb(18, 52, 86)"; // #123456
+  await page.locator("#acct-detail-color").evaluate((el) => {
+    el.value = "#123456";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await expect(page.locator("#account-detail-form")).toContainText("Saved.", { timeout: 10_000 });
+
+  // No reload, no further navigation since the save: both surfaces must already carry the new colour.
+  await expect.poll(() => bg(settingsDot()), { timeout: 10_000 }).toBe(TARGET);
+  await expect.poll(() => bg(inboxDot), { timeout: 10_000 }).toBe(TARGET);
+  expect(beforeInbox).not.toBe(TARGET); // the colour genuinely changed from its seeded default
+
+  // And it persists as the overlays close back to the list (still no reload).
+  await page.locator("#account-detail-back").click();
+  await expect.poll(() => hidden(page, "#account-detail-view")).toBe(true);
+  await expect.poll(() => bg(settingsDot())).toBe(TARGET);
+  await page.locator("#settings-back").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(true);
+  await expect.poll(() => bg(inboxDot)).toBe(TARGET);
+});
