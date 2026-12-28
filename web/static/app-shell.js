@@ -585,6 +585,16 @@
   (async function init() {
     // Open the local cache first so the loads below can paint from it instantly.
     if (bentoCache) await bentoCache.init();
+    // Reload / deep-link: restore the list selection + page the hash names BEFORE loading, so the
+    // first load fetches the right view at the right page (not always All inboxes, page 1).
+    const route = hashState();
+    if (route.view) selection = route.view;
+    // Paint the last-known inbox from the device's local cache BEFORE any network round-trip, so a
+    // returning or hard-refreshed phone shows its mail at once instead of a blank screen while
+    // settings, folders (which can take most of a second) and labels load. The loads below refresh
+    // everything, and delta sync then patches it live. Cold cache: this is a no-op and loadThreads
+    // shows the usual "Loading…" placeholder once it runs.
+    await paintCachedThreads(route.view ? route.page : 0);
     await seedActionFailures();
     await seedSendFailures();
     // Load the free-form settings once so client prefs (inbox-brief per device, theme mirror) are
@@ -592,10 +602,7 @@
     try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadFolders();
     await loadLabels();
-    // Reload / deep-link: restore the list selection + page the hash names BEFORE loading, so the
-    // first load fetches the right view at the right page (not always All inboxes, page 1).
-    const route = hashState();
-    if (route.view) { selection = route.view; renderSidebar(); }
+    if (route.view) renderSidebar();
     await loadThreads(route.view ? route.page : 0);
     // Then open whatever thread the hash names (after the list is loaded, so the stepper's "N of M"
     // and prev/next have allThreads to work with).

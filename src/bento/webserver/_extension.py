@@ -18,6 +18,7 @@ from ._helpers import (
     Response,
     _json,
     _json_object_body,
+    _static_cache_control,
 )
 
 if TYPE_CHECKING:
@@ -61,7 +62,10 @@ class ExtensionMixin(_Base):
     """Static UI assets, health/status, and the browser-extension endpoints."""
 
     def _index(self) -> Response:
-        return self._file(self._web_dir / "index.html", "text/html; charset=utf-8")
+        resp = self._file(self._web_dir / "index.html", "text/html; charset=utf-8")
+        if resp.status == 200:
+            resp.extra_headers["Cache-Control"] = "no-cache"
+        return resp
 
     def _favicon(self) -> Response:
         return Response(200, _FAVICON, "image/svg+xml")
@@ -146,7 +150,10 @@ class ExtensionMixin(_Base):
         if self._web_dir not in candidate.parents:
             return _json(403, {"error": "forbidden"})
         content_type = _CONTENT_TYPES.get(candidate.suffix, "application/octet-stream")
-        return self._file(candidate, content_type)
+        resp = self._file(candidate, content_type)
+        if resp.status == 200:
+            resp.extra_headers["Cache-Control"] = _static_cache_control(rel)
+        return resp
 
     def _file(self, path: Path, content_type: str) -> Response:
         try:

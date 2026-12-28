@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import signal
 import ssl
@@ -23,7 +24,10 @@ from ._constants import (
 )
 from ._helpers import (
     Response,
+    _accepts_gzip,
+    _is_compressible,
     _json,
+    _merge_vary,
 )
 
 if TYPE_CHECKING:
@@ -74,14 +78,25 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self._write(app.handle(method, self.path, self.headers.get("Origin"), body))
 
     def _write(self, response: Response) -> None:
+        body = response.body
+        headers = dict(response.extra_headers)
+        if (
+            response.status not in (204, 304)
+            and "Content-Encoding" not in headers
+            and _accepts_gzip(self.headers.get("Accept-Encoding"))
+            and _is_compressible(response.content_type, len(body))
+        ):
+            body = gzip.compress(body, compresslevel=6)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = _merge_vary(headers.get("Vary"), "Accept-Encoding")
         self.send_response(response.status)
         self.send_header("Content-Type", response.content_type)
-        self.send_header("Content-Length", str(len(response.body)))
-        for key, value in response.extra_headers.items():
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
-        if response.body:
-            self.wfile.write(response.body)
+        if body:
+            self.wfile.write(body)
 
     def log_message(self, fmt: str, *args: object) -> None:
         log.info("%s - %s", self.address_string(), fmt % args)
