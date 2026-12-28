@@ -2017,3 +2017,146 @@ def test_newsletter_digest_records_nuggets_and_undo(store: Store) -> None:
     store.mark_nugget_undone(first["id"])
     assert store.newsletter_nugget(first["id"])["undone_at"]
     assert store.newsletter_nugget(999) is None
+
+
+# ---- the GET /api/sync change feed (sync_cursor / sync_delta) ----------------------------------
+
+
+def _inbox(store: Store, source_thread_id: str, account: str = "you@example.com") -> str:
+    """Upsert one thread for ``account`` and put it in the inbox via an inbox-truth sweep (upsert
+    alone never sets membership). Returns the Bento thread id."""
+    # A unique subject per thread so the content-derived message_id never collides across threads.
+    store.upsert_messages(account, [_msg(subject=f"Hi {source_thread_id}", source_thread_id=source_thread_id)])
+    mids = {
+        str(r["message_id"])
+        for r in store._conn.execute(
+            "SELECT message_id FROM messages WHERE thread_id = ?", (f"gmail:{source_thread_id}",)
+        )
+    }
+    # remove=False (add-only): a later thread's sweep must not evict the earlier ones, so several
+    # threads can sit in the inbox together for the multi-thread sync cases.
+    store.set_inbox_truth(account, "gmail", mids, floor="1970-01-01T00:00:00+00:00", remove=False)
+    return f"gmail:{source_thread_id}"
+
+
+def test_sync_cursor_is_empty_without_mail_and_advances_with_it(store: Store) -> None:
+    accounts = ["you@example.com"]
+    assert store.sync_cursor(accounts) == ""
+    assert store.sync_cursor([]) == ""  # nothing in scope
+    _inbox(store, "T1")
+    assert store.sync_cursor(accounts)  # a non-empty high-water mark now
+
+
+_EPOCH = "1970-01-01T00:00:00+00:00"
+
+
+def test_sync_delta_reports_new_inbox_threads_as_upserts(store: Store) -> None:
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    up, tomb, cursor = store.sync_delta(_EPOCH, accounts)
+    assert [t.thread_id for t in up] == [tid]
+    assert tomb == []
+    assert cursor  # the high-water mark, caught up
+    # Caught up: nothing newer than the cursor is returned, and the cursor holds.
+    up2, tomb2, cursor2 = store.sync_delta(cursor, accounts)
+    assert up2 == [] and tomb2 == []
+    assert cursor2 == cursor
+
+
+def test_sync_delta_tombstones_archived_and_trashed_threads(store: Store) -> None:
+    accounts = ["you@example.com"]
+    archived = _inbox(store, "T1")
+    trashed = _inbox(store, "T2")
+    cursor = store.sync_cursor(accounts)
+    store.perform_action("archive", archived)
+    store.perform_action("trash", trashed)
+    up, tomb, _ = store.sync_delta(cursor, accounts)
+    assert up == []  # both left the inbox
+    assert set(tomb) == {archived, trashed}
+
+
+def test_sync_delta_is_scoped_to_the_given_accounts(store: Store) -> None:
+    store.upsert_account("gmail", "other@example.com")
+    store.update_account(store.get_account("other@example.com").id, status="approved", enabled=True)
+    mine = _inbox(store, "T1", account="you@example.com")
+    _inbox(store, "T2", account="other@example.com")
+    up, _, _ = store.sync_delta(_EPOCH, ["you@example.com"])
+    assert [t.thread_id for t in up] == [mine]
+    assert store.sync_delta(_EPOCH, []) == ([], [], "")
+
+
+def test_sync_delta_window_excludes_old_inbox_threads_from_upserts(store: Store) -> None:
+    # An inbox thread older than the window is not an upsert (the windowed inbox hides it) but, being
+    # a changed thread the cache should not keep, is a tombstone; a thread inside the window upserts.
+    accounts = ["you@example.com"]
+    fresh = _inbox(store, "FRESH")
+    stale = _inbox(store, "STALE")
+    store._conn.execute(
+        "UPDATE messages SET ts_utc = '2020-01-01T00:00:00+00:00', received_at = '2020-01-01T00:00:00+00:00'"
+        " WHERE thread_id = ?",
+        (stale,),
+    )
+    store._conn.commit()
+    up, tomb, _ = store.sync_delta(_EPOCH, accounts, window="2023-01-01T00:00:00+00:00")
+    assert [t.thread_id for t in up] == [fresh]
+    assert stale in tomb
+
+
+def test_sync_delta_snoozed_thread_is_a_tombstone_not_an_upsert(store: Store) -> None:
+    # A snoozed thread leaves the inbox view, so a changed-and-snoozed thread is a tombstone, never an
+    # upsert. (A snooze alone does not touch a message, so the cursor only surfaces it when the thread
+    # is independently changed; here the full scan from the epoch surfaces it.)
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    store.snooze_thread(tid, "2099-01-01T00:00:00+00:00")
+    up, tomb, _ = store.sync_delta(_EPOCH, accounts)
+    assert [t.thread_id for t in up] == []
+    assert tomb == [tid]
+
+
+def test_sync_delta_paginates_without_dropping_threads(store: Store) -> None:
+    # Keyset pagination: a backlog larger than one page is delivered across pages with the cursor
+    # advancing only as far as each page reached, so no thread is ever skipped (the pre-fix bug was a
+    # hard cap plus a cursor jumped to the global max, stranding everything past the cap).
+    accounts = ["you@example.com"]
+    ids = {_inbox(store, f"T{i}") for i in range(5)}
+    seen: list[str] = []
+    cursor = ""
+    for _ in range(20):  # bounded so a cursor that fails to advance can't loop forever
+        up, _, nxt = store.sync_delta(cursor, accounts, limit=2, upserts_only=True)
+        seen.extend(t.thread_id for t in up)
+        if nxt == cursor:
+            break
+        cursor = nxt
+    assert set(seen) == ids  # every thread delivered across pages, none dropped
+
+
+def test_sync_feed_migration_is_safe_on_a_preexisting_db(tmp_path: Path) -> None:
+    # A legacy db whose messages table predates inbox_changed_at: opening a Store must migrate the
+    # column in AND create the change-feed index without error, and the feed must then work.
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,"
+        " source TEXT NOT NULL DEFAULT 'gmail', account TEXT NOT NULL DEFAULT '',"
+        " from_name TEXT NOT NULL DEFAULT '', from_address TEXT NOT NULL DEFAULT '',"
+        " to_line TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',"
+        " date_raw TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',"
+        " body_text TEXT NOT NULL DEFAULT '', body_html TEXT NOT NULL DEFAULT '',"
+        " eml TEXT NOT NULL, summary TEXT, received_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO messages (message_id, thread_id, account, eml, received_at)"
+        " VALUES ('gmail:g1', 'gmail:T', 'you@example.com', 'x', '2020-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(path)
+    try:
+        indexes = {r["name"] for r in store._conn.execute("PRAGMA index_list(messages)")}
+        assert "idx_messages_inbox_changed" in indexes
+        assert store.sync_cursor(["you@example.com"])  # the migrated row carries a change instant
+    finally:
+        store.close()
+    Store(path).close()  # idempotent on reopen

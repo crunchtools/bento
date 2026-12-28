@@ -328,6 +328,20 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store.py"
+pattern = "sync_cursor"
+justification = "sync_cursor: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "sync_delta"
+justification = "sync_delta: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
 pattern = "sync_message_source_labels"
 justification = "sync_message_source_labels: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
@@ -931,6 +945,13 @@ justification = "Refreshes the sync-status line in place (14 lines); a named UI 
 classification = "by_design"
 
 # ---- #19 lint wave: CH012 deliberate-parallel / coincidental-shape (Prime-approved; none extracted cleanly) ----
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "sync_delta"
+justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
+classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"

@@ -999,3 +999,101 @@ def test_slack_thread_title_names_the_conversation_and_lists_participants(app: B
     store._conn.execute("UPDATE messages SET chip = '#forum-hummingbird'")
     detail = json.loads(app.handle("GET", "/api/threads/slack%3AC1", None, b"").body)
     assert detail["title"] == "#forum-hummingbird — Who owns the build?"
+
+
+# ---- GET /api/sync: the IndexedDB cache's change feed -----------------------------------------
+
+_FLOOR = "1970-01-01T00:00:00+00:00"
+
+
+def _inbox_thread(app: BentoApp, source_thread_id: str, subject: str = "Hi") -> str:
+    """Ingest one Gmail thread for the fixture account and put it in the inbox via an inbox-truth
+    sweep (ingest alone never sets membership). Returns the Bento thread id."""
+    _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": subject,
+                "body_text": "hello",
+                "source_thread_id": source_thread_id,
+            }
+        ],
+    )
+    store = app._store
+    mids = {
+        str(r["message_id"])
+        for r in store._conn.execute(
+            "SELECT message_id FROM messages WHERE thread_id = ?", (f"gmail:{source_thread_id}",)
+        )
+    }
+    store.set_inbox_truth("you@example.com", "gmail", mids, floor=_FLOOR)
+    return f"gmail:{source_thread_id}"
+
+
+def _sync(app: BentoApp, since: str | None = None) -> dict:
+    target = "/api/sync" if since is None else f"/api/sync?since={since}"
+    r = app.handle("GET", target, None, b"")
+    assert r.status == 200
+    return json.loads(r.body)
+
+
+def test_sync_reset_seeds_the_cache_with_the_inbox(app: BentoApp) -> None:
+    tid = _inbox_thread(app, "T1")
+    data = _sync(app)  # no cursor -> cold cache
+    assert data["reset"] is True
+    assert data["cursor"]  # a non-empty high-water mark the cache will send back
+    assert [t["thread_id"] for t in data["threads"]] == [tid]
+    # details carry the full /api/threads/<id> shape so an offline open needs no round trip.
+    assert [d["thread_id"] for d in data["details"]] == [tid]
+    assert data["details"][0]["messages"][0]["body_text"] == "hello"
+    assert data["tombstones"]["threads"] == []
+
+
+def test_sync_cursor_progresses_and_only_returns_new_changes(app: BentoApp) -> None:
+    _inbox_thread(app, "T1")
+    first = _sync(app)
+    cursor1 = first["cursor"]
+    # Nothing changed since: the delta is empty and the cursor holds.
+    quiet = _sync(app, cursor1)
+    assert quiet["reset"] is False
+    assert quiet["threads"] == []
+    assert quiet["tombstones"]["threads"] == []
+    assert quiet["cursor"] >= cursor1
+    # A second thread arrives and enters the inbox: it alone comes back, and the cursor advances.
+    tid2 = _inbox_thread(app, "T2", subject="Second")
+    delta = _sync(app, cursor1)
+    assert [t["thread_id"] for t in delta["threads"]] == [tid2]
+    assert [d["thread_id"] for d in delta["details"]] == [tid2]
+    assert delta["cursor"] > cursor1
+
+
+def test_sync_archive_leaves_a_tombstone(app: BentoApp) -> None:
+    tid = _inbox_thread(app, "T1")
+    cursor = _sync(app)["cursor"]
+    assert app._store.perform_action("archive", tid) is not None
+    delta = _sync(app, cursor)
+    assert delta["threads"] == []  # it left the inbox, so it is no longer an upsert
+    assert delta["tombstones"]["threads"] == [tid]
+    assert delta["cursor"] > cursor
+
+
+def test_sync_trash_leaves_a_tombstone(app: BentoApp) -> None:
+    tid = _inbox_thread(app, "T1")
+    cursor = _sync(app)["cursor"]
+    assert app._store.perform_action("trash", tid) is not None
+    delta = _sync(app, cursor)
+    assert delta["threads"] == []
+    assert delta["tombstones"]["threads"] == [tid]
+
+
+def test_get_and_post_sync_coexist_on_one_path(app: BentoApp) -> None:
+    _inbox_thread(app, "T1")
+    # GET is the change feed...
+    get_body = _sync(app)
+    assert set(get_body) >= {"cursor", "reset", "threads", "details", "tombstones"}
+    # ...and POST on the same path is still the phone-Refresh trigger, untouched.
+    post = app.handle("POST", "/api/sync", None, b"")
+    assert post.status == 200
+    assert set(json.loads(post.body)) >= {"connected", "synced", "last_sync"}
