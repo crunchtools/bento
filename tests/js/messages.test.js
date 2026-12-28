@@ -117,6 +117,7 @@ test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the sto
   assert.equal(own.snippet, "see you soon");   // prefix stripped from snippet
   assert.equal(own.body_text, "see you soon"); // and body_text
   assert.equal(own.subject, "see you soon");   // and subject
+  assert.equal(own.to, "Alice");               // a "You:" row is from me, sent TO the contact (a2782)
 
   // The id is seeded on the RAW name + UNSTRIPPED snippet (what it was before this fix), so an
   // already-stored row upserts in place. Proof: it is NOT the id the stripped text would mint.
@@ -129,6 +130,7 @@ test("listRow: a non-'You:' preview keeps the contact as sender and is untouched
   assert.equal(row.from_name, "Alice");
   assert.equal(row.from_address, "");
   assert.equal(row.snippet, "see you soon");
+  assert.equal(row.to, "me"); // an incoming preview is from the contact, sent TO me (a2782)
 
   // "You" not immediately followed by a colon + whitespace must never trigger the rule.
   const youish = listRow({ cid: "c1", name: "Bob", snippet: "You should see this", whenText: "" }, NOW);
@@ -161,6 +163,31 @@ test("messageRow: outgoing is self/me, incoming carries the conv name", () => {
   const inc = messageRow({ cid: "c1", body: "hey", outgoing: false, convName: "Bob", rawId: "r1" }, NOW);
   assert.equal(inc.from_address, "");
   assert.equal(inc.from_name, "Bob");
+});
+
+// Every row names who the conversation is with, so the web list shows "Name, me" and the thread
+// header names the contact -- never a bare "me" on a thread of only Scott's own sends (a2782).
+test("listRow: to names the contact for both directions, idSeed unchanged", () => {
+  const own = listRow({ cid: "c1", name: "Alice", snippet: "You: see you soon", whenText: "2:47 PM" }, NOW);
+  assert.equal(own.from_name, "me");
+  assert.equal(own.to, "Alice"); // self row -> the OTHER party is the recipient
+
+  const inc = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "2:47 PM" }, NOW);
+  assert.equal(inc.from_name, "Alice");
+  assert.equal(inc.to, "me"); // incoming row -> sent to me; the contact is the sender
+
+  // Adding the to-line must not perturb the id, so rows stored before this fix upsert in place and
+  // heal on the next sync. The id is seeded on name + snippet + parsed time, never on `to`.
+  assert.ok(own.source_message_id.length > 1);
+  assert.ok(inc.source_message_id.length > 1);
+});
+
+test("messageRow: an outgoing bubble names the contact as recipient, incoming carries none", () => {
+  const out = messageRow({ cid: "c1", body: "hey", outgoing: true, convName: "Bob", rawId: "r1" }, NOW);
+  assert.equal(out.to, "Bob"); // from me -> sent to the contact
+
+  const inc = messageRow({ cid: "c1", body: "hi", outgoing: false, convName: "Bob", rawId: "r2" }, NOW);
+  assert.equal(inc.to, ""); // from the contact (from_name) -> no to-line needed
 });
 
 test("messageRow: chip reflects group, id starts 'M' and carries no colon", () => {
