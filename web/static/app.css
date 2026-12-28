@@ -1166,6 +1166,9 @@ body { margin: 0; }
 
 .bento-editor { display: flex; flex-direction: column; gap: 0.6rem; }
 .bento-editor__row { display: flex; align-items: center; gap: 0.6rem; }
+/* A chat (Slack) draft hides the email To/Cc/Subject rows via the `hidden` attribute; the display:flex
+   above outranks the UA `[hidden]` rule, so restate it here or those rows stay visible. */
+.bento-editor__row[hidden] { display: none; }
 .bento-editor__label {
   flex: 0 0 4rem;
   color: var(--pf-t--global--text--color--subtle, #5f6368);
@@ -1191,12 +1194,6 @@ body { margin: 0; }
   line-height: 1.3;
   word-break: break-word;
   /* The whole subject, wrapped, like Gmail: a clamp left only its first words on a phone. */
-}
-/* A Slack thread's participants, under its title. */
-.bento-participants {
-  margin: 0 0 0.75rem;
-  font-size: 0.85rem;
-  color: var(--pf-t--global--text--color--subtle, #6a6e73);
 }
 .bento-panel__toolbar .bento-reply-actions { display: none; }
 

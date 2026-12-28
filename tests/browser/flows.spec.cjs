@@ -196,10 +196,20 @@ test("flow 7: the detail view opens at phone width", async ({ page }) => {
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
 });
 
-// Google Messages is a read-only chat source, treated like Slack. Settings must name the account
-// "Messages" (not "Gmail"), and a text thread must open as a read-only chat: no bottom reply pills,
-// no per-message Reply, but the Bento-local Move-to still present.
-test("flow 9: Messages is labelled 'Messages' in Settings and opens with no reply box", async ({ page }) => {
+// Helpers for the cross-source presentation flows (a2769). Open a thread by matching text in its row.
+async function openThreadMatching(page, re) {
+  await openList(page);
+  const row = page.locator("li.bento-thread").filter({ hasText: re }).first();
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+}
+
+// Google Messages is read-only, but it is still presented exactly like a Gmail thread: the same
+// email-shaped header with a "to …" recipients line (the contact), no participants row above the
+// first message, and the same toolbar (Archive/Delete/Move to). The ONE difference is send: a text
+// has no bottom reply pills and no per-message Reply. Settings must also name the account "Messages".
+test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped but read-only", async ({ page }) => {
   await openList(page);
 
   // Settings → Accounts names the Messages account "Messages".
@@ -212,23 +222,132 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens with no repl
   await expect(page.locator("#settings-view .bento-account-row__kind-text", { hasText: /^Slack$/ }))
     .toHaveCount(1);
 
-  // Open the Messages conversation and confirm it is a read-only chat.
-  await openList(page);
-  const msgRow = page
-    .locator("li.bento-thread")
-    .filter({ hasText: /no worries, see you then|running late|Jordan/i })
-    .first();
-  await expect(msgRow).toBeVisible();
-  await msgRow.click();
-  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  // Open the Messages conversation.
+  await openThreadMatching(page, /no worries, see you then|running late|Jordan/i);
   await expect(page.locator("#detail-view")).toContainText(/running late|no worries, see you then/i);
 
-  // No reply box: no bottom reply pills and no per-message Reply control.
+  // Email-shaped, like Gmail: a "to …" header line naming the text's contact (not the fallback "to …"),
+  // and NO separate participants row.
+  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").first()).toBeVisible();
+  await expect(page.locator("#detail-content .bento-msg__to").first()).toHaveText("to Jordan");
+  await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
+
+  // Read-only: no bottom reply pills and no per-message Reply control.
   await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(0);
   await expect(page.locator('#detail-view [aria-label="Reply"], #detail-view [title="Reply"]'))
     .toHaveCount(0);
-  // But chat is still archivable/movable from Bento.
+  // But the email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
+  await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+});
+
+// Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
+// reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
+// members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)
+test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page }) => {
+  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
+
+  // Same header shape as Gmail: a "to …" line naming the DM member (not the fallback "to …"), and no
+  // separate participants row.
+  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").first()).toBeVisible();
+  await expect(page.locator("#detail-content .bento-msg__to").first()).toHaveText("to Rhenshal");
+  await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
+
+  // Slack can send: bottom reply pills (Reply only — no Reply all / Forward) and a per-message Reply.
+  await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(1);
+  await expect(page.locator("#detail-view .bento-replypills .pf-v6-c-button__text", { hasText: /Reply/ }))
+    .toHaveCount(1); // exactly one pill: Reply, not Reply all / Forward
+  await expect(page.locator('#detail-view [aria-label="Reply"]').first()).toBeVisible();
+
+  // Clicking Reply opens the Slack reply editor, not a plain email compose: the status line tells Scott
+  // the reply posts into his Slack tab, and the email-only To field is hidden. This exercises the new
+  // Slack reply path (openEditor → a Slack draft), which did not exist before this change.
+  await page.locator('#detail-view [aria-label="Reply"]').first().click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  await expect(page.locator("#editor-status")).toContainText(/Slack/i);
+  await expect(page.locator("#editor-to")).toBeHidden(); // no email recipient field for Slack (row hidden)
+  await page.keyboard.press("Escape"); // close the editor
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+
+  // Same email toolbar, plus Slack's link out.
+  await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
+  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Open in Slack"]')).toHaveCount(1);
+});
+
+// The point of a2769: the three sources read as one presentation. Open a Gmail, a Slack and a
+// Messages thread and confirm each draws the same header shape (avatar + sender + "to …" line) and
+// the same toolbar — only the reply box differs (present for Gmail and Slack, absent for Messages).
+test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", async ({ page }) => {
+  const openers = [
+    { name: "gmail", re: null, canSend: true },
+    { name: "slack", re: /Rhenshal|ping on the thing|on it, sending/i, canSend: true },
+    { name: "messages", re: /no worries, see you then|running late|Jordan/i, canSend: false },
+  ];
+  for (const o of openers) {
+    if (o.re) {
+      await openThreadMatching(page, o.re);
+    } else {
+      await openList(page);
+      await page.locator("li.bento-thread").first().click();
+      await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    }
+    // Shared header shape: avatar, sender name and a "to …" line on the newest message.
+    const card = page.locator("#detail-content .bento-msg").last();
+    await expect(card.locator(".bento-msg__avatar")).toBeVisible();
+    await expect(card.locator(".bento-msg__name")).toBeVisible();
+    await expect(card.locator(".bento-msg__meta .bento-msg__to")).toContainText(/^to /);
+    // Shared toolbar chrome.
+    await expect(page.locator(".bento-mtoolbar .bento-back-btn")).toBeVisible();
+    await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
+    // The only presentation difference: the reply box, by send capability.
+    await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(o.canSend ? 1 : 0);
+  }
+});
+
+// The keyboard shortcuts follow the same capability rule as the buttons (a2769). Reply (r) opens the
+// editor where the source can send — Gmail and Slack, not a read-only text. Reply all / Forward (a/f)
+// are email-only, so they stay no-ops on any chat thread even though Slack can reply.
+test("flow 13: r/a/f shortcuts respect send capability per source", async ({ page }) => {
+  // r opens the editor; Escape closes it. Returns once the editor is hidden again.
+  async function expectReplyOpens(page) {
+    await page.keyboard.press("r");
+    await expect.poll(() => hidden(page, "#editor-view"), { timeout: 10_000 }).toBe(false);
+    await page.keyboard.press("Escape");
+    await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+  }
+  // A key that must NOT open the editor: press it, then prove shortcuts are still live by pressing a
+  // key that SHOULD act, so a dead handler can't masquerade as a correct no-op.
+  async function expectNoOp(page, key, proof) {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(500); // let a stray openEditor POST land if one were (wrongly) fired
+    expect(await hidden(page, "#editor-view")).toBe(true);
+    if (proof) await proof();
+  }
+
+  // Gmail: r opens a reply.
+  await openList(page);
+  await page.locator("li.bento-thread").first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await expectReplyOpens(page);
+
+  // Slack: r opens a reply (Slack can send); a and f stay no-ops (no Slack equivalent). The follow-up
+  // r in each proof confirms the handler was live, so a/f genuinely did nothing.
+  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await expectNoOp(page, "a", () => expectReplyOpens(page));
+  await expectNoOp(page, "f", () => expectReplyOpens(page));
+
+  // Messages: r does not open a reply (read-only). Prove the handler is live with `U` (mark unread),
+  // which chat supports Bento-locally and leaves the thread open.
+  await openThreadMatching(page, /no worries, see you then|running late|Jordan/i);
+  await expectNoOp(page, "r", async () => {
+    await page.keyboard.press("U");
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false); // still open, editor never shown
+    expect(await hidden(page, "#editor-view")).toBe(true);
+  });
 });
 
 // Move-to is a composite: it labels the thread AND archives it. The label commits at once, but the

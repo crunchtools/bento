@@ -46,7 +46,9 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
     # seeded message on its worklist, and its first tick -- firing 20s in, mid-suite -- would
     # block the HTTP handlers on provider calls the test seat cannot make).
     summary = f"{subject} summary."
-    to_line = "test@example.com"
+    # Gmail defaults to an email recipient; a chat DM carries its members instead (Slack channel/DM
+    # members, a text's contact) so the "to …" header line reads the same shape for every source.
+    to_line = row.get("to_line", "test@example.com")
     ts = row["ts"]
     c.execute(
         _INSERT_MESSAGE,
@@ -168,6 +170,7 @@ def seed(db_path: str) -> None:
                 "from_address": "",
                 "subject": body,
                 "chip": "DM",
+                "to_line": "Rhenshal",  # the DM's other member, shown on the "to …" line
                 "permalink": f"https://slack.example.com/archives/D07UWBY80QH/p179700000000000{j}",
                 "label_ids": [],
                 "ts": f"2026-12-20T1{j}:00:00+00:00",
@@ -191,6 +194,7 @@ def seed(db_path: str) -> None:
                 "from_address": addr,
                 "subject": body,
                 "chip": "DM",
+                "to_line": "Jordan",  # the text's contact, shown on the "to …" line
                 "permalink": "",
                 "label_ids": [],
                 "ts": f"2026-12-21T1{j}:00:00+00:00",
