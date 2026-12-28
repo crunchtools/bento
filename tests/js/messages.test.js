@@ -13,6 +13,7 @@ const {
   parseWhen,
   removalFloor,
   removalPass,
+  scrapeDiag,
   listRow,
   messageRow,
   collect,
@@ -370,6 +371,34 @@ test("removalPass: a deleted unpinned conversation falls ABOVE the floor (swept)
   const floor = removalPass(rows, false, true, NOW).floor;
   assert.ok(parseWhen("2:40 PM", NOW) >= floor); // the deleted unpinned row is eligible for removal
   assert.ok(parseWhen("2:50 PM", NOW) >= floor); // the pin is above the floor too -- kept only by being seen
+});
+
+test("scrapeDiag: a FIRED pass reports removalFired + a COARSE age in days, never the floor epoch", () => {
+  const nowSec = Math.floor(NOW.getTime() / 1000);
+  const floor = nowSec - 3 * 86400 - 100; // the oldest drawn row, ~3 days back
+  const diag = scrapeDiag(5, 7, 2, 0, { floor: floor, reason: "" }, 1, "messages.google.com", NOW);
+  assert.equal(diag.type, "messages-scrape");
+  assert.equal(diag.conversations, 5);
+  assert.equal(diag.removalFired, true);
+  assert.equal(diag.removalFloorAgeDays, 3); // whole days only
+  assert.equal("removalFloor" in diag, false); // the exact epoch is NEVER sent -- it would time the list
+});
+
+test("scrapeDiag: a floor at or just ahead of now reports age 0, never a negative", () => {
+  const nowSec = Math.floor(NOW.getTime() / 1000);
+  const diag = scrapeDiag(1, 1, 0, 0, { floor: nowSec + 30, reason: "" }, 0, "h", NOW); // rounded-up floor
+  assert.equal(diag.removalFired, true);
+  assert.equal(diag.removalFloorAgeDays, 0);
+});
+
+test("scrapeDiag: a SKIPPED pass names the reason in ONE camelCase boolean key, no floor fields", () => {
+  const diag = scrapeDiag(3, 3, 0, 1, { floor: null, reason: "top-not-drawn" }, 0, "messages.google.com", NOW);
+  assert.equal(diag.removalSkipTopNotDrawn, true);
+  assert.equal("removalFired" in diag, false);
+  assert.equal("removalFloorAgeDays" in diag, false);
+  assert.equal(scrapeDiag(0, 0, 0, 0, { floor: null, reason: "pinned" }, 0, "h", NOW).removalSkipPinned, true);
+  assert.equal(scrapeDiag(0, 0, 0, 0, { floor: null, reason: "no-time" }, 0, "h", NOW).removalSkipNoTime, true);
+  assert.equal(scrapeDiag(0, 0, 0, 0, { floor: null, reason: "truncated" }, 0, "h", NOW).removalSkipTruncated, true);
 });
 
 test("removalPass: each UNTRUSTWORTHY list reports its skip reason, floor null", () => {

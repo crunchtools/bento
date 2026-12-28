@@ -181,6 +181,41 @@ function bentoMsgRemovalPass(rows, listTruncated, topDrawn, nowDate) {
   return { floor: floor, reason: "" };
 }
 
+// The skip-reason diag key for a removal reason, camelCased: "top-not-drawn" -> "removalSkipTopNotDrawn".
+// The reason rides in the KEY because the server's /api/diag logger reduces a string VALUE to its length
+// (so the word would be invisible) but prints key names verbatim. Pure.
+function bentoMsgRemovalSkipKey(reason) {
+  var parts = String(reason || "").split("-");
+  var suffix = "";
+  for (var i = 0; i < parts.length; i++) suffix += parts[i].charAt(0).toUpperCase() + parts[i].slice(1);
+  return "removalSkip" + suffix;
+}
+
+// The counts-only messages-scrape diag payload. The removal pass's outcome is encoded PRIVACY-SAFE: a
+// fired pass sets removalFired:true and a COARSE removalFloorAgeDays (whole days), NEVER the floor's exact
+// epoch -- that would time Scott's oldest drawn conversation. A skipped one sets a single camelCase
+// boolean key naming why (removalSkipPinned, removalSkipTruncated, ...). Scalars and key names are what
+// /api/diag logs verbatim. Pure (open/host/now are passed in), so both branches are unit-testable.
+function bentoMsgScrapeDiag(convCount, msgCount, unreadCount, failures, removal, open, host, nowDate) {
+  var diag = {
+    type: "messages-scrape",
+    conversations: convCount,
+    rows: msgCount,
+    unread: unreadCount,
+    failures: failures,
+    open: open,
+    host: host
+  };
+  if (removal && removal.floor !== null && removal.floor !== undefined) {
+    diag.removalFired = true;
+    var now = Math.floor((nowDate || new Date()).getTime() / 1000);
+    diag.removalFloorAgeDays = Math.max(0, Math.floor((now - removal.floor) / 86400));
+  } else if (removal && removal.reason) {
+    diag[bentoMsgRemovalSkipKey(removal.reason)] = true;
+  }
+  return diag;
+}
+
 // The one builder that knows the Messages row contract. Its caller supplies a conversation id, an id
 // prefix + colon-free seed, the sender fields, the displayed text, and (list rows only) an unread
 // flag; this assembles the stored shape, groups on the conversation id, labels the DM-style chip, and
@@ -568,25 +603,9 @@ function bentoMsgActionKind(action) {
   // that threw during scraping, so a selector drift is observable without logging content. Best-effort,
   // like every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
   function sendDiag(convCount, msgCount, unreadCount, failures, removal) {
-    var diag = {
-      type: "messages-scrape",
-      conversations: convCount,
-      rows: msgCount,
-      unread: unreadCount,
-      failures: failures,
-      open: openConvId() ? 1 : 0,
-      host: location.host
-    };
-    // The removal pass's outcome, encoded as a SCALAR so the server's privacy-safe /api/diag logger
-    // prints it verbatim -- a string VALUE would be reduced to its length (see _diag_shape) and the
-    // reason would be invisible. A fired pass reports its floor (epoch seconds) in removalFloor; a
-    // skipped one flags WHY with a per-reason boolean key (removalSkip_<reason>), so the reason rides in
-    // the KEY name, which IS logged verbatim -- mirroring the gmail diag's flattened cat_/shape_ keys.
-    if (removal && removal.floor !== null && removal.floor !== undefined) {
-      diag.removalFloor = removal.floor;
-    } else if (removal && removal.reason) {
-      diag["removalSkip_" + removal.reason] = true;
-    }
+    var diag = bentoMsgScrapeDiag(
+      convCount, msgCount, unreadCount, failures, removal, openConvId() ? 1 : 0, location.host, new Date()
+    );
     chrome.runtime.sendMessage(
       { type: "BENTO_DIAG", diag: diag },
       function () { void chrome.runtime.lastError; }
@@ -787,6 +806,7 @@ if (typeof module !== "undefined" && module.exports) {
     parseWhen: bentoMsgParseWhen,
     removalFloor: bentoMsgRemovalFloor,
     removalPass: bentoMsgRemovalPass,
+    scrapeDiag: bentoMsgScrapeDiag,
     firstLineOf: bentoMsgFirstLineOf,
     toSnippet: bentoMsgToSnippet,
     listRow: bentoMsgListRow,

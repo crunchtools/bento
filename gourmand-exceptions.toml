@@ -1229,6 +1229,13 @@ pattern = "applyActions"
 justification = "The BENTO_APPLY_ACTIONS batch entry point: the not-ready gate (hold the whole batch) plus the serial per-action loop. Named and called from the one onMessage listener; keeping the batch orchestration a named function separates it from the message plumbing, as the Gmail path keeps applyForAccount separate."
 classification = "by_design"
 
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgScrapeDiag"
+justification = "Deliberate test seam and exported helper (a2785): builds the privacy-safe messages-scrape diag payload, including the removal pass's PRIVACY-SENSITIVE encoding -- removalFired + a coarse age in days (never the floor's exact epoch) when it fires, a camelCase skip-reason key when it stands down. A Gatehouse HIGH finding required that encoding be exact, so tests/js/messages.test.js requires this pure builder and asserts both branches directly; it is unreachable from node:test when inlined into sendDiag, which the browser IIFE skips when it sees no window. sendDiag is the thin DOM-reading wrapper (openConvId/location.host) that only looks like a sole caller."
+classification = "by_design"
+
 # -- a2773 web split: helpers whose callers now span files; the per-file single-use
 #    check can no longer see the cross-file callers --
 [[exceptions]]
