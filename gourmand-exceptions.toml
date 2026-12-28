@@ -657,7 +657,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-thread.js"
 pattern = "measureFrame"
 justification = "iframe height measurement is best-effort; on a body it cannot read it leaves the default height and logs, rather than throwing over a resize. Logged at warning."
 classification = "by_design"
@@ -882,14 +882,14 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-thread.js"
 pattern = "relativeTime"
 justification = "Formats a timestamp as relative text across many branches (19 lines); a named formatter, inlining into cardTimeText would breach the complexity gate."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-thread.js"
 pattern = "threadHasMultipleRecipients"
 justification = "A named predicate over a thread's recipients; clearer than an inline scan inside bottomReplyPills."
 classification = "by_design"
@@ -1252,10 +1252,24 @@ pattern = "accountProvider"
 justification = "per-account provider helper also called from the sidebar and settings code in app-shell.js; only looks single-use because the a2773 split moved those callers to other files. Gourmand's single-use check is per-file."
 classification = "gourmand_bug"
 
-
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "web/static/app-inbox.js"
 pattern = "addAvatarPhoto"
 justification = "shared avatar-image helper called from avatarFor (same file) and from the thread-detail messageAvatar in another split file; only looks single-use because the a2773 split moved that caller out. Gourmand's single-use check is per-file."
+classification = "gourmand_bug"
+
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-thread.js"
+pattern = "threadLabelObjects"
+justification = "builds a thread's label objects; called from the detail labels bar (same file) and from the label-apply path in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-thread.js"
+pattern = "renderDetailLabelsBar"
+justification = "redraws the open thread's labels bar; called from the detail render path (same file) and from the routing/label code in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
 classification = "gourmand_bug"

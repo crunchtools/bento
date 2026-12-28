@@ -1,0 +1,953 @@
+// Bento web app — thread view: thread detail, Gmail-style message cards, Slack mrkdwn rendering. Split from app.js by area (a2773). Plain classic script,
+// loaded in order with defer; shares one global lexical scope with the other app-*.js
+// parts. Shared state is in app-state.js (loaded first).
+"use strict";
+
+  // --- Thread detail -------------------------------------------------------
+
+  function setViewMode(mode) {
+    // Switching tabs within the same thread keeps the scroll position and which messages are
+    // expanded (Prime's spec); a fresh thread open (renderedThreadId differs) takes the defaults.
+    const sameThread = currentThread && renderedThreadId === currentThread.thread_id;
+    const prevOpen = sameThread ? captureCardOpenState() : null;
+    const prevScroll = sameThread && detailContent ? detailContent.scrollTop : 0;
+    viewMode = mode;
+    const summarySelected = mode === "summary";
+    toggleSummary.classList.toggle("pf-m-selected", summarySelected);
+    toggleOriginal.classList.toggle("pf-m-selected", !summarySelected);
+    toggleSummary.setAttribute("aria-pressed", String(summarySelected));
+    toggleOriginal.setAttribute("aria-pressed", String(!summarySelected));
+    renderDetailBody();
+    renderedThreadId = currentThread ? currentThread.thread_id : "";
+    if (prevOpen) restoreCardOpenState(prevOpen);
+    if (sameThread && detailContent) detailContent.scrollTop = prevScroll;
+    // Generate summaries lazily, only when Summary is shown and a message still lacks one — so a
+    // conversation that opens on Original (e.g. Slack) never spends a model call it won't display.
+    // Never for an account whose provider has no key (personal + no OpenRouter key): no AI call.
+    if (summarySelected && currentThread && threadHasUnsummarizedMessage()
+        && accountAiEnabled(currentThread.account)) {
+      renderDetailSummary(currentThread.thread_id);
+    }
+  }
+
+  // Which message cards are currently expanded, by order, so a re-render (tab toggle, summary
+  // landing) can put them back exactly as the reader left them.
+  function captureCardOpenState() {
+    return Array.prototype.map.call(
+      detailContent.querySelectorAll(".bento-msg"),
+      function (card) { return card.classList.contains("is-open"); }
+    );
+  }
+  function restoreCardOpenState(flags) {
+    const cards = detailContent.querySelectorAll(".bento-msg");
+    for (let i = 0; i < cards.length && i < flags.length; i++) {
+      cards[i].classList.toggle("is-open", flags[i]);
+      cards[i].classList.toggle("is-collapsed", !flags[i]);
+    }
+  }
+
+  // The union of label objects across every message in the open thread.
+  function threadLabelObjects(messages) {
+    const seen = new Map();
+    (messages || []).forEach(function (m) {
+      (m.labels || []).forEach(function (l) {
+        if (l && l.id != null && !seen.has(l.id)) seen.set(l.id, l);
+      });
+    });
+    return Array.from(seen.values());
+  }
+
+  // Render the persistent labels bar at the top of the open thread (both view
+  // modes). Chips reflect the thread's current labels; the button edits them.
+  function renderDetailLabelsBar() {
+    detailLabels.textContent = "";
+    if (!currentThread) return;
+    const messages = currentThread.messages || [];
+    // Chips only: the duplicate "Labels" link that used to sit here above the toolbar is dropped;
+    // label editing lives in the message toolbar's Labels action (in the ⋮ overflow on narrow).
+    const chips = labelChipRow(threadLabelObjects(messages));
+    detailLabels.appendChild(chips);
+  }
+
+  // --- Gmail-like thread detail ---------------------------------------------
+
+  // A relative-age phrase for a date ("17 hours ago", "just now", "3 days ago"), or "" if the
+  // date doesn't parse. Mirrors Gmail's parenthetical next to the absolute time.
+  function relativeTime(timestamp, fallback) {
+    const d = parseDate(timestamp) || parseDate(fallback);
+    if (!d) return "";
+    let secs = Math.round((Date.now() - d.getTime()) / 1000);
+    const future = secs < 0;
+    secs = Math.abs(secs);
+    const units = [
+      ["year", 31536000], ["month", 2592000], ["day", 86400],
+      ["hour", 3600], ["minute", 60],
+    ];
+    for (let i = 0; i < units.length; i++) {
+      const n = Math.floor(secs / units[i][1]);
+      if (n >= 1) {
+        const phrase = n + " " + units[i][0] + (n === 1 ? "" : "s");
+        return future ? "in " + phrase : phrase + " ago";
+      }
+    }
+    return "just now";
+  }
+
+  // The card's right-hand time: "6:05 AM (17 hours ago)". Absolute clock time (today) or a short
+  // date (older), plus the relative age in parentheses.
+  function cardTimeText(timestamp, fallback) {
+    const abs = formatDetailDate(timestamp, fallback);
+    const rel = relativeTime(timestamp, fallback);
+    return rel ? abs + " (" + rel + ")" : abs;
+  }
+
+  // Message HTML is UNTRUSTED email. It is only ever rendered inside a sandboxed iframe whose
+  // sandbox withholds allow-scripts, so no script in the email can run. allow-same-origin is set
+  // ONLY so the parent can read the rendered body height to auto-size the frame (no inner
+  // scrollbar); without scripts, same-origin grants the email nothing it can act on.
+  function looksLikeEscapedWrapper(html) {
+    const s = (html || "").trimStart();
+    // The old "Original Message" wrapper stored escaped markup; treat "&lt;...", "&amp;" etc. as
+    // not-real-HTML so we fall back to the plain-text body instead of showing escaped source.
+    if (!s) return true;
+    if (s.slice(0, 200).indexOf("&lt;") !== -1 && s.indexOf("<") === -1) return true;
+    return false;
+  }
+
+  function wrapEmailHtml(html, allowImages) {
+    const style =
+      "<style>html,body{margin:0;padding:0;}" +
+      "body{font:14px/1.5 Arial,Helvetica,sans-serif;color:#151515;" +
+      "word-wrap:break-word;overflow-wrap:break-word;}" +
+      "img{max-width:100%;height:auto;}" +
+      "table{max-width:100%;}" +
+      "*{max-width:100%;box-sizing:border-box;}</style>";
+    // Content-Security-Policy inside the srcdoc is the real image gate (defence-in-depth with the
+    // script-free sandbox): remote images and trackers are refused unless Scott chose "Show images"
+    // for this sender. Inline images (data:, cid:) always load; scripts are 'none' regardless.
+    // Remote fetches (images AND fonts) are a tracking channel: a remote @font-face load phones
+    // home just like a remote image and reveals the open. Gate BOTH on the per-sender "Show images"
+    // consent -- only then may https: resources load; otherwise fonts, like images, stay local.
+    const imgSrc = allowImages ? "https: data: cid:" : "data: cid:";
+    const fontSrc = allowImages ? "data: https:" : "data:";
+    const csp =
+      "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; " +
+      "img-src " + imgSrc + "; style-src 'unsafe-inline'; font-src " + fontSrc + "; " +
+      "media-src data:; script-src 'none'\">";
+    return "<!doctype html><html><head><meta charset=\"utf-8\">" + csp +
+      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+      "<base target=\"_blank\">" + style + "</head><body>" + (html || "") + "</body></html>";
+  }
+
+  // Remember Scott's "Show images" choice per sender address (local only).
+  function imagesPrefKey(addr) { return "bentoShowImages:" + (addr || "").toLowerCase(); }
+  function senderAllowsImages(addr) {
+    try { return localStorage.getItem(imagesPrefKey(addr)) === "1"; } catch (e) { console.warn("Bento: reading image pref failed", e); return false; }
+  }
+  function rememberSenderImages(addr) {
+    try { localStorage.setItem(imagesPrefKey(addr), "1"); } catch (e) { void e; }
+  }
+  // Whether the HTML references any remote image/background (so we only show the bar when relevant).
+  function htmlHasRemoteImages(html) {
+    return /\bsrc\s*=\s*["']?\s*https?:/i.test(html) ||
+      /background(-image)?\s*[:=][^;"')]*https?:/i.test(html);
+  }
+
+  // Current detail iframes, so a window resize can re-measure their heights.
+  let detailFrames = [];
+  function measureFrame(iframe) {
+    try {
+      const doc = iframe.contentDocument;
+      const h = doc && doc.body ? doc.body.scrollHeight : 0;
+      if (h) iframe.style.height = Math.min(h + 16, 20000) + "px";
+    } catch (e) {
+      // Shouldn't happen (allow-same-origin), but never throw over a body we can't measure.
+      console.warn("Bento: couldn't measure frame height", e);
+    }
+  }
+  let resizeHooked = false;
+  function hookFrameResize() {
+    if (resizeHooked) return;
+    resizeHooked = true;
+    window.addEventListener("resize", function () {
+      detailFrames.forEach(measureFrame);
+    });
+  }
+
+  // Render one message's body into `host`: the HTML email in a sandboxed iframe (auto-sized), or
+  // the plain-text body when there's no usable HTML. Never injects HTML anywhere but the iframe.
+  function renderMessageBody(m, host) {
+    const html = m.body_html || "";
+    if (html && !looksLikeEscapedWrapper(html)) {
+      const addr = (m.from_address || "").toLowerCase();
+      const allowImages = senderAllowsImages(addr);
+      // "Show images" bar: only when images are blocked AND the message actually has remote ones.
+      if (!allowImages && htmlHasRemoteImages(html)) {
+        const imagesBar = el("div", "bento-images-bar");
+        imagesBar.appendChild(el("span", "bento-images-bar__text", "Images in this message are blocked."));
+        const show = el("button", "pf-v6-c-button pf-m-link pf-m-inline", "Show images");
+        show.type = "button";
+        show.addEventListener("click", function () {
+          if (addr) rememberSenderImages(addr);
+          host.textContent = ""; // re-render this message's body with images enabled
+          renderMessageBody(m, host);
+        });
+        imagesBar.appendChild(show);
+        host.appendChild(imagesBar);
+      }
+      const iframe = document.createElement("iframe");
+      iframe.className = "bento-message__frame";
+      // NO allow-scripts: email JS never runs. allow-popups lets a link open (the srcdoc's base is
+      // target=_blank), and escape-sandbox gives the opened page a normal tab, not this sandbox.
+      iframe.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+      iframe.setAttribute("title", "Message content");
+      iframe.setAttribute("scrolling", "no");
+      iframe.srcdoc = wrapEmailHtml(html, allowImages);
+      iframe.addEventListener("load", function () { measureFrame(iframe); });
+      host.appendChild(iframe);
+      detailFrames.push(iframe);
+      hookFrameResize();
+      return;
+    }
+    // Plain-text fallback (pre-wrap keeps line breaks, proportional font).
+    let text = (m.body_text || "").trim() || (m.snippet || "").trim();
+    // Slack bodies carry mrkdwn: render it to safe DOM nodes (links/bold/italic/code), never innerHTML.
+    if (m.source === "slack") {
+      const body = el("div", "bento-message__body bento-message__body--mrkdwn");
+      if (!text) text = "(no message text)";
+      body.appendChild(mrkdwnFragment(text));
+      host.appendChild(body);
+      return;
+    }
+    const body = el("div", "bento-message__body");
+    if (!text) text = "Only the preview was captured; open Gmail to fetch the full message.";
+    appendLinkified(text, body);
+    host.appendChild(body);
+  }
+
+  // Append text to parent with every bare http(s) URL as a link that opens in a new tab. Text nodes
+  // and a.href only, never innerHTML; the regex admits only http(s), so no javascript: href. A
+  // trailing ) . , ; : ! ? or quote is left out of the link, the way mail clients do.
+  function appendLinkified(text, parent) {
+    const RE = /https?:\/\/[^\s<>"']+/g;
+    let last = 0;
+    let m;
+    while ((m = RE.exec(text)) !== null) {
+      const url = m[0].replace(/[).,;:!?\]]+$/, "");
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const a = el("a", "bento-mrkdwn__link", url);
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      parent.appendChild(a);
+      last = m.index + url.length;
+      RE.lastIndex = last;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  // --- Slack mrkdwn -> safe DOM --------------------------------------------
+  // Convert Slack's mrkdwn to a DocumentFragment of text/anchor/strong/em/code/pre nodes. NEVER uses
+  // innerHTML on message-derived strings. Handles ```blocks```, `code`, <url|label>, <url>, <#C|name>,
+  // <@U|name>, *bold*, _italic_. Newlines are preserved by CSS (white-space: pre-wrap on the body).
+  function mrkdwnFragment(raw) {
+    const frag = document.createDocumentFragment();
+    const parts = String(raw == null ? "" : raw).split("```");
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        // Odd segments sit between a pair of ``` fences: a code block.
+        const pre = el("pre", "bento-mrkdwn__pre");
+        pre.appendChild(el("code", null, slackUnescape(parts[i].replace(/^\n/, "").replace(/\n$/, ""))));
+        frag.appendChild(pre);
+      } else if (parts[i]) {
+        parseMrkdwnInline(parts[i], frag);
+      }
+    }
+    return frag;
+  }
+
+  // Slack escapes &, < and > in message text as &amp; &lt; &gt; (so a typed "<" can't pass for one
+  // of its <...> entities). Decoded only in text that is already parsed, and always set as text.
+  function slackUnescape(text) {
+    return String(text).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  }
+
+  // One Slack <...> entity -> a link node (URLs only) or plain text (channels/users/unknown).
+  function mrkdwnEntity(inner) {
+    const pipe = inner.indexOf("|");
+    const head = slackUnescape(pipe >= 0 ? inner.slice(0, pipe) : inner);
+    const label = slackUnescape(pipe >= 0 ? inner.slice(pipe + 1) : "");
+    if (head.charAt(0) === "#") return document.createTextNode("#" + (label || head.slice(1)));
+    if (head.charAt(0) === "@") return document.createTextNode("@" + (label || head.slice(1)));
+    if (/^(https?:\/\/|mailto:)/i.test(head)) {
+      const a = el("a", "bento-mrkdwn__link", label || head);
+      a.href = head; // scheme already vetted; a.href never set to javascript:
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      return a;
+    }
+    return document.createTextNode(label || head); // unknown entity -> raw text, never a bad href
+  }
+
+  // Inline mrkdwn (outside code blocks). Recurses into bold/italic. Appends text nodes (with their
+  // newlines intact) between tokens; a malformed token simply stays literal text.
+  function parseMrkdwnInline(text, parent) {
+    // Entities and `code` first (code is literal — never re-parsed for bold/italic). Then *bold*,
+    // _italic_, ~strike~, but ONLY at word boundaries, Slack's rule: the marker can't be flanked by a
+    // word character, so underscores/asterisks inside a token (5.14.0-427.el9_4.x86_64, PREEMPT_DYNAMIC)
+    // stay literal. \w here includes '_', so a '_' mid-identifier never opens italics.
+    const RE = new RegExp(
+      "<([^>]+)>" +
+      "|`([^`]+)`" +
+      "|(?<![\\w])\\*(\\S(?:[^*\\n]*\\S)?)\\*(?![\\w])" +
+      "|(?<![\\w])_(\\S(?:[^_\\n]*\\S)?)_(?![\\w])" +
+      "|(?<![\\w])~(\\S(?:[^~\\n]*\\S)?)~(?![\\w])",
+      "g"
+    );
+    let last = 0;
+    let m;
+    while ((m = RE.exec(text)) !== null) {
+      if (m.index > last) appendLinkified(slackUnescape(text.slice(last, m.index)), parent);
+      if (m[1] !== undefined) {
+        parent.appendChild(mrkdwnEntity(m[1]));
+      } else if (m[2] !== undefined) {
+        parent.appendChild(el("code", "bento-mrkdwn__code", slackUnescape(m[2])));
+      } else if (m[3] !== undefined) {
+        const strong = el("strong");
+        parseMrkdwnInline(m[3], strong);
+        parent.appendChild(strong);
+      } else if (m[4] !== undefined) {
+        const em = el("em");
+        parseMrkdwnInline(m[4], em);
+        parent.appendChild(em);
+      } else if (m[5] !== undefined) {
+        const del = el("del");
+        parseMrkdwnInline(m[5], del);
+        parent.appendChild(del);
+      }
+      last = RE.lastIndex;
+    }
+    if (last < text.length) appendLinkified(slackUnescape(text.slice(last)), parent);
+  }
+
+  // The emoji reaction pills under a message (Slack reactions, Gmail reaction parts). Each pill is
+  // an emoji glyph (or an unconverted custom :shortcode:) and its count. textContent-safe: every
+  // value is set as text, never innerHTML. Renders nothing when the message has no reactions.
+  function renderReactions(m, host) {
+    const reactions = (m && m.reactions) || [];
+    if (!reactions.length) return;
+    const row = el("div", "bento-msg__reactions");
+    for (let i = 0; i < reactions.length; i++) {
+      const r = reactions[i] || {};
+      if (!r.emoji) continue;
+      const pill = el("span", "bento-reaction");
+      pill.appendChild(el("span", "bento-reaction__emoji", String(r.emoji)));
+      const count = parseInt(r.count, 10);
+      if (count && count > 1) pill.appendChild(el("span", "bento-reaction__count", String(count)));
+      row.appendChild(pill);
+    }
+    if (row.childNodes.length) host.appendChild(row);
+  }
+
+  // Inline photos attached to a message (Google Messages SMS/RCS images). Each entry is
+  // { id, mime, url } where url is a same-origin Bento endpoint serving the image bytes. The url is
+  // set via img.src (a DOM property, never innerHTML) and the bytes stay private — never logged.
+  // Renders nothing when the message has no photos.
+  function renderPhotos(m, host) {
+    const photos = (m && m.photos) || [];
+    if (!photos.length) return;
+    const gallery = el("div", "bento-msg__photos");
+    for (let i = 0; i < photos.length; i++) {
+      const p = photos[i] || {};
+      if (!p.url) continue;
+      const img = el("img", "bento-msg__photo");
+      img.src = p.url; // same-origin media endpoint; set as a property, never innerHTML
+      img.loading = "lazy";
+      img.alt = "Photo"; // no caption text available
+      gallery.appendChild(img);
+    }
+    if (gallery.childNodes.length) host.appendChild(gallery);
+  }
+
+  // The round avatar for a message's sender (coloured initial). Gmail-style: each PARTICIPANT gets a
+  // stable colour hashed from their identity (account colours excluded), while Scott's own messages
+  // take the account colour — so a conversation reads as a dialogue, not one flat colour.
+  function messageAvatar(m) {
+    const who = (m.from_name || m.from_address || "?").trim();
+    const initial = (who.replace(/^[^A-Za-z0-9]+/, "")[0] || "?").toUpperCase();
+    const av = el("span", "bento-avatar bento-msg__avatar", initial);
+    const account = m.account || (currentThread && currentThread.account) || "";
+    av.style.backgroundColor = senderColor(m, account);
+    av.setAttribute("aria-hidden", "true");
+    return addAvatarPhoto(av, m.avatar_url);
+  }
+
+  // An inert small icon button for a message card (emoji/⋮ etc.).
+  function cardIcon(glyph, ariaLabel, onClick) {
+    const btn = el("button", "pf-v6-c-button pf-m-plain pf-m-small bento-msg__icon");
+    btn.type = "button";
+    btn.setAttribute("aria-label", ariaLabel);
+    btn.title = ariaLabel;
+    // glyph may be an SVG node (preferred) or a legacy text glyph string.
+    if (glyph && glyph.nodeType) {
+      btn.appendChild(glyph);
+    } else {
+      const g = el("span", "bento-icon", glyph);
+      g.setAttribute("aria-hidden", "true");
+      btn.appendChild(g);
+    }
+    if (onClick) btn.addEventListener("click", function (e) { e.stopPropagation(); onClick(e); });
+    else btn.addEventListener("click", function (e) { e.stopPropagation(); });
+    return btn;
+  }
+
+  // One message card. Earlier messages in a multi-message thread start collapsed (a single line:
+  // sender · snippet · date) and expand on click; the newest stays open.
+  function renderMessageCard(m, expanded, summaryMode) {
+    const card = el("div", "bento-msg" + (expanded ? " is-open" : " is-collapsed"));
+
+    const head = el("div", "bento-msg__head");
+    head.appendChild(messageAvatar(m));
+
+    const idblock = el("div", "bento-msg__idblock");
+    const nameRow = el("div", "bento-msg__namerow");
+    const name = (m.from_name || "").trim();
+    const addr = (m.from_address || "").trim();
+    nameRow.appendChild(el("span", "bento-msg__name", name || addr || "(unknown sender)"));
+    // Chat sources have no email addresses; from_address is only ever the internal "self" marker (or
+    // a phone number for Messages), so never render it as an address (it would show "<self>" on
+    // Scott's own messages).
+    if (addr && name && !bentoIsChatSource(m.source)) {
+      nameRow.appendChild(el("span", "bento-msg__addr", "<" + addr + ">"));
+    }
+    idblock.appendChild(nameRow);
+
+    // "to me ▾" — the same Gmail recipients line on every source, toggling the From/To/Date/Subject
+    // detail rows. For email the recipients are the To/Cc addresses; for Slack they are the channel or
+    // DM members; for a text they are the contact or me. A chat mirror has no email address or subject,
+    // so those rows are simply omitted, but the line and its layout are identical.
+    const isChat = bentoIsChatSource(m.source);
+    const meta = el("button", "bento-msg__meta");
+    meta.type = "button";
+    meta.setAttribute("aria-expanded", "false");
+    meta.appendChild(el("span", "bento-msg__to", "to " + (recipientHint(m) || "…")));
+    meta.appendChild(el("span", "bento-msg__caret", " ▾"));
+    idblock.appendChild(meta);
+
+    const metaDetail = el("dl", "bento-msg__metadetail");
+    metaDetail.hidden = true;
+    // Chat senders have no email address (from_address is the internal "self" marker or a phone
+    // number), so the From row is just the name there — never "<self>".
+    addMetaRow(metaDetail, "From",
+      isChat ? name : (name ? name + " " : "") + (addr ? "<" + addr + ">" : ""));
+    const rec = m.recipients || {};
+    const fullList = function (list) {
+      return list.map(function (p) { return p.name ? p.name + " <" + p.address + ">" : p.address; }).join(", ");
+    };
+    if ((rec.to || []).length) addMetaRow(metaDetail, "To", fullList(rec.to));
+    else if (m.to) addMetaRow(metaDetail, "To", m.to);
+    if ((rec.cc || []).length) addMetaRow(metaDetail, "Cc", fullList(rec.cc));
+    addMetaRow(metaDetail, "Date", formatDetailDate(m.timestamp, m.date));
+    if (m.subject) addMetaRow(metaDetail, "Subject", m.subject);
+    idblock.appendChild(metaDetail);
+    meta.addEventListener("click", function (e) {
+      e.stopPropagation();
+      const open = metaDetail.hidden;
+      metaDetail.hidden = !open;
+      meta.setAttribute("aria-expanded", String(open));
+    });
+
+    head.appendChild(idblock);
+
+    const right = el("div", "bento-msg__right");
+    right.appendChild(el("span", "bento-msg__time", cardTimeText(m.timestamp, m.date)));
+    const starred = !!m.starred;
+    right.appendChild(cardIcon(svgIcon(starred ? "star" : "starOutline"),
+      starred ? "Starred" : "Star", function () {
+        if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
+      }));
+    right.appendChild(cardIcon(svgIcon("react"), "React (coming soon)")); // inert
+    // Reply only where the source can send (Gmail, Slack); a read-only text source shows none.
+    if (bentoSourceCanSend(m.source)) {
+      right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
+        if (currentThread) openEditor("reply", currentThread.thread_id);
+      }));
+    }
+    right.appendChild(cardIcon(svgIcon("more"), "More")); // inert overflow
+    head.appendChild(right);
+
+    card.appendChild(head);
+
+    // Collapsed preview line (sender · snippet · date), shown only when collapsed.
+    const preview = el("div", "bento-msg__preview");
+    preview.textContent = (m.snippet || (m.body_text || "").slice(0, 140) || "").trim();
+    card.appendChild(preview);
+
+    const bodyWrap = el("div", "bento-msg__bodywrap");
+    if (m.labels && m.labels.length) {
+      const chips = labelChipRow(m.labels);
+      chips.classList.add("bento-msg__chips");
+      bodyWrap.appendChild(chips);
+    }
+    if (summaryMode) renderSummaryBody(m, bodyWrap);
+    else renderMessageBody(m, bodyWrap);
+    renderPhotos(m, bodyWrap);
+    renderReactions(m, bodyWrap);
+    card.appendChild(bodyWrap);
+
+    // Click the head (or preview) to toggle collapse, except on interactive controls.
+    function toggleCard() {
+      const open = card.classList.toggle("is-open");
+      card.classList.toggle("is-collapsed", !open);
+    }
+    head.addEventListener("click", function (e) {
+      if (e.target.closest("button")) return; // let buttons do their thing
+      toggleCard();
+    });
+    preview.addEventListener("click", toggleCard);
+
+    return card;
+  }
+
+  function addMetaRow(dl, term, value) {
+    if (!value) return;
+    dl.appendChild(el("dt", "bento-msg__dt", term));
+    dl.appendChild(el("dd", "bento-msg__dd", value));
+  }
+
+  // A short recipient hint for the "to …" line: "me" when it's the thread's own account, the
+  // first name of the To address otherwise, or "" when unknown.
+  // Gmail's collapsed recipients line: everyone on To and Cc in header order, the account's own
+  // address as "me", first names, two shown and the rest as "+N" ("me, Steffen, +3").
+  function recipientHint(m) {
+    const rec = m.recipients || {};
+    const people = (rec.to || []).concat(rec.cc || []);
+    const acct = (m.account || currentThread && currentThread.account || "").toLowerCase();
+    if (people.length) {
+      const names = people.map(function (p) {
+        if ((p.address || "").toLowerCase() === acct) return "me";
+        return (p.name || (p.address || "").split("@")[0]).trim().split(/\s+/)[0];
+      });
+      return names.slice(0, 2).join(", ") + (names.length > 2 ? ", +" + (names.length - 2) : "");
+    }
+    const to = (m.to || "").trim();
+    if (!to) return "";
+    if (acct && to.toLowerCase().indexOf(acct) !== -1) return "me";
+    const first = to.split(",")[0].trim();
+    const nameMatch = first.match(/^"?([^"<]+?)"?\s*</);
+    if (nameMatch) return nameMatch[1].trim().split(/\s+/)[0];
+    return first.split("@")[0];
+  }
+
+  // The Gmail message toolbar: archive / spam / delete / unread / snooze / tasks / move / labels /
+  // overflow on the left; "N of M" with ‹ › plus print / open-in-new on the right.
+  // An overflow (⋮) menu holding the secondary actions on narrow screens. Each item is {icon, label,
+  // fn}. Shown only on narrow via CSS; the same actions also sit inline (hidden on narrow).
+  function overflowMenu(items) {
+    const wrap = el("div", "bento-overflow bento-mtoolbar__overflow");
+    const btn = cardIcon(svgIcon("more"), "More actions");
+    const menu = el("div", "bento-overflow__menu");
+    menu.hidden = true;
+    // Close on an outside click, but only subscribe to document WHILE the menu is open and
+    // unsubscribe on close. The old code added a fresh document listener on every toolbar render
+    // and never removed it, so each closure pinned a detached menu node -- a leak that grew with
+    // every thread opened over a long session.
+    function onDocClick() { closeMenu(); }
+    function closeMenu() {
+      menu.hidden = true;
+      document.removeEventListener("click", onDocClick);
+    }
+    items.forEach(function (it) {
+      const mi = el("button", "bento-overflow__item");
+      mi.type = "button";
+      mi.appendChild(svgIcon(it.icon));
+      mi.appendChild(el("span", "bento-overflow__label", it.label));
+      mi.addEventListener("click", function (e) {
+        e.stopPropagation();
+        closeMenu();
+        if (it.fn) it.fn();
+      });
+      menu.appendChild(mi);
+    });
+    btn.addEventListener("click", function (e) {
+      e.stopPropagation();
+      if (menu.hidden) {
+        menu.hidden = false;
+        document.addEventListener("click", onDocClick);
+      } else {
+        closeMenu();
+      }
+    });
+    wrap.appendChild(btn);
+    wrap.appendChild(menu);
+    return wrap;
+  }
+
+  function messageToolbar() {
+    const toolbar = el("div", "bento-mtoolbar");
+    const left = el("div", "bento-mtoolbar__left");
+    // Gmail-style: the back arrow leads the action row (bare icon, round tap target).
+    const back = el("button", "bento-back-btn");
+    back.type = "button";
+    back.setAttribute("aria-label", "Back to list");
+    back.title = "Back to list";
+    back.appendChild(el("span", "bento-icon", "←"));
+    back.addEventListener("click", function () { exitThread(); });
+    left.appendChild(back);
+    const tid = currentThread && currentThread.thread_id;
+    function act(icon, label, fn, cls) {
+      const b = cardIcon(svgIcon(icon), label, fn);
+      if (cls) b.classList.add(cls);
+      return b;
+    }
+    function openLabels(e) {
+      const anchor = e && (e.currentTarget || (e.target && e.target.closest("button")));
+      if (currentThread) openLabelPicker(currentThread.messages || [], function () {
+        renderDetailLabelsBar(); renderDetailBody();
+      }, { anchor: anchor });
+    }
+    // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to
+    // and Labels all apply to Slack and Messages too — Bento applies them locally and (for Gmail)
+    // mirrors them out. The only Slack-specific affordance is the web permalink, folded into the
+    // right-hand "Open in …" button below; Messages has no link out.
+    const slackPermalink = currentThread && (currentThread.source === "slack" ||
+      (currentThread.messages || []).some(function (m) { return m && m.source === "slack"; }))
+      ? (currentThread.messages || []).map(function (m) { return m && m.permalink; }).find(Boolean)
+      : null;
+    // Primary actions: always visible, even on the narrowest phone (Gmail-app style).
+    left.appendChild(act("archive", "Archive", function () {
+      if (tid) { doThreadAction("archive", [tid]); exitThread(); }
+    }));
+    left.appendChild(act("delete", "Delete", function () {
+      if (tid) { doThreadAction("trash", [tid]); exitThread(); }
+    }));
+    left.appendChild(act("unread", "Mark unread", function () {
+      if (tid) { doThreadAction("unread", [tid]); exitThread(); }
+    }));
+    // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
+    const secondary = [
+      { icon: "spam", label: "Report spam", fn: null },
+      { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
+      { icon: "tasks", label: "Add to tasks", fn: null },
+      { icon: "move", label: "Move to", fn: function () { if (tid) doMoveTo([tid]); } },
+      { icon: "label", label: "Labels", fn: openLabels }
+    ];
+    secondary.forEach(function (it) {
+      left.appendChild(act(it.icon, it.label, it.fn, "bento-mtoolbar__secondary"));
+    });
+    left.appendChild(overflowMenu(secondary));
+    toolbar.appendChild(left);
+
+    const right = el("div", "bento-mtoolbar__right");
+    const idx = currentThreadIndex();
+    const total = Array.isArray(allThreads) ? allThreads.length : 0;
+    if (total > 0 && idx >= 0) {
+      right.appendChild(el("span", "bento-mtoolbar__count", (idx + 1) + " of " + total));
+      const prev = act("prev", "Newer", function () { stepThread(-1); });
+      const next = act("next", "Older", function () { stepThread(1); });
+      if (idx <= 0) prev.disabled = true;
+      if (idx >= total - 1) next.disabled = true;
+      right.appendChild(prev);
+      right.appendChild(next);
+    }
+    right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
+    // Open-in-new: inert for mail (no per-thread web URL), but a real link out for Slack threads.
+    right.appendChild(slackPermalink
+      ? act("openNew", "Open in Slack", function () { window.open(slackPermalink, "_blank", "noopener"); },
+        "bento-mtoolbar__secondary")
+      : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary"));
+    toolbar.appendChild(right);
+    return toolbar;
+  }
+
+  function currentThreadIndex() {
+    if (!currentThread || !Array.isArray(allThreads)) return -1;
+    return allThreads.findIndex(function (t) { return t.thread_id === currentThread.thread_id; });
+  }
+  function stepThread(delta) {
+    const idx = currentThreadIndex();
+    if (idx < 0) return;
+    const next = allThreads[idx + delta];
+    // Stepping swaps the history entry rather than pushing, so one browser-back always returns to
+    // the list (not step-by-step back through every thread read).
+    if (next) openThread(next.thread_id, { replace: true });
+  }
+
+  // The bottom reply pills, Gmail-style. Reply all only when there's more than one recipient. Slack
+  // replies post back into the one thread, so it gets Reply alone — Reply all and Forward are email
+  // concepts with no Slack equivalent.
+  function bottomReplyPills(source) {
+    const row = el("div", "bento-replypills");
+    const tid = currentThread && currentThread.thread_id;
+    function pill(glyph, label, kind) {
+      const b = el("button", "pf-v6-c-button pf-m-secondary bento-replypills__btn");
+      b.type = "button";
+      b.appendChild(el("span", "pf-v6-c-button__text", glyph + " " + label));
+      b.addEventListener("click", function () { if (tid) openEditor(kind, tid); });
+      return b;
+    }
+    row.appendChild(pill("↩", "Reply", "reply"));
+    if (!bentoIsChatSource(source)) {
+      if (threadHasMultipleRecipients()) row.appendChild(pill("↩", "Reply all", "reply_all"));
+      row.appendChild(pill("↪", "Forward", "forward"));
+    }
+    return row;
+  }
+
+  function threadHasMultipleRecipients() {
+    const msgs = (currentThread && currentThread.messages) || [];
+    if (msgs.length > 1) return true;
+    const to = (msgs[0] && msgs[0].to) || "";
+    return to.indexOf(",") !== -1;
+  }
+
+  // Render the body of the detail panel. Both tabs share the SAME chrome -- one card per message
+  // with its full header, chips and reply pills; only the card BODY differs. In Summary mode each
+  // card shows a summary of THAT message (renderSummaryBody), falling back to the verbatim body
+  // when none exists yet; in Original mode each shows the real body (renderMessageBody).
+  // The "Load older" control at the top of a paged thread. Shows how many older messages remain
+  // (total minus what's loaded) when the count is known, and fetches the next older page on click.
+  function loadOlderControl() {
+    const wrap = el("div", "bento-load-older");
+    const btn = el("button", "pf-v6-c-button pf-m-link");
+    btn.type = "button";
+    setLoadOlderLabel(btn);
+    btn.addEventListener("click", function () { loadOlderMessages(btn, wrap); });
+    wrap.appendChild(btn);
+    return wrap;
+  }
+
+  function setLoadOlderLabel(btn) {
+    const total = currentThread && currentThread.message_count;
+    const loaded = (currentThread && currentThread.messages && currentThread.messages.length) || 0;
+    const remaining = typeof total === "number" && total > loaded ? total - loaded : 0;
+    btn.textContent = "";
+    btn.appendChild(el("span", "pf-v6-c-button__text",
+      remaining ? "Load older messages (" + remaining + ")" : "Load older messages"));
+  }
+
+  // Fetch the page of messages just older than the ones on screen and insert them above the existing
+  // cards, WITHOUT re-rendering the cards already on screen — so paging a long thread stays linear and
+  // the reader's expanded cards and scroll position are kept. Guarded against a stale response: a view
+  // generation (threadLoadSeq, bumped on every open/close) and the cursor identity both have to still
+  // match, so leaving and reopening the thread, or a double click, can't prepend a page twice.
+  function loadOlderMessages(btn, control) {
+    if (!currentThread || !currentThread.older_cursor) return;
+    const threadId = currentThread.thread_id;
+    const cursor = currentThread.older_cursor;
+    const seq = threadLoadSeq;
+    btn.disabled = true;
+    btn.textContent = "";
+    btn.appendChild(el("span", "pf-v6-c-button__text", "Loading…"));
+    const prevHeight = detailContent.scrollHeight;
+    const prevTop = detailContent.scrollTop;
+    getJSON("/api/threads/" + encodeURIComponent(threadId) + "?before=" + encodeURIComponent(cursor))
+      .then(function (res) {
+        // Drop a response from a view since left/reopened, or whose cursor has already advanced.
+        if (seq !== threadLoadSeq || !currentThread || currentThread.thread_id !== threadId) return;
+        if (currentThread.older_cursor !== cursor) return;
+        const older = (res && res.messages) || [];
+        currentThread.messages = older.concat(currentThread.messages || []);
+        currentThread.older_cursor = (res && res.older_cursor) || "";
+        if (typeof (res && res.message_count) === "number") currentThread.message_count = res.message_count;
+        // Render only the new cards (older ones collapsed) and splice them in above the first existing
+        // card; the existing cards keep their DOM, expanded state and iframes untouched.
+        const summaryMode = viewMode === "summary";
+        const frag = document.createDocumentFragment();
+        older.forEach(function (m) { frag.appendChild(renderMessageCard(m, false, summaryMode)); });
+        detailContent.insertBefore(frag, detailContent.querySelector(".bento-msg"));
+        // Keep the reader anchored on the same message; drop or relabel the control.
+        detailContent.scrollTop = detailContent.scrollHeight - prevHeight + prevTop;
+        if (currentThread.older_cursor) {
+          btn.disabled = false;
+          setLoadOlderLabel(btn);
+        } else {
+          control.remove();
+        }
+      })
+      .catch(function (err) {
+        console.warn("Bento: load older messages failed", err);
+        if (seq === threadLoadSeq && currentThread && currentThread.thread_id === threadId) {
+          btn.disabled = false;
+          setLoadOlderLabel(btn);
+        }
+        showToast("Couldn't load older messages.", "danger");
+      });
+  }
+
+  function renderDetailBody() {
+    detailContent.textContent = "";
+    detailFrames = [];
+    if (!currentThread) return;
+
+    const messages = currentThread.messages || [];
+    if (messages.length === 0) {
+      detailContent.appendChild(el("p", "bento-note", "This thread has no messages."));
+      return;
+    }
+
+    // One card per message, oldest first (newest at the bottom), drawn the same email shape for every
+    // source: only the newest message stays expanded, the rest collapse to their preview line. Slack's
+    // channel/DM members ride each message's "to …" header line, so there is no separate participants
+    // row above the thread. (A chat-log view that expands the whole history is later work, bento#48.)
+    const summaryMode = viewMode === "summary";
+    // Long threads load the newest page; a "Load older" control at the top pages the rest in on
+    // demand (older messages collapsed, like Gmail), keeping the reader's scroll position put.
+    if (currentThread.older_cursor) detailContent.appendChild(loadOlderControl());
+    const lastIndex = messages.length - 1;
+    messages.forEach(function (m, i) {
+      detailContent.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
+    });
+
+    // Reply pills only where the thread's source can send (Gmail, Slack); a read-only text source
+    // shows none. bottomReplyPills itself drops Reply all / Forward for Slack (thread replies only).
+    const source = (messages[0] && messages[0].source) || currentThread.source;
+    if (bentoSourceCanSend(source)) detailContent.appendChild(bottomReplyPills(source));
+  }
+
+  // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its
+  // attachments ("2 images, 1 PDF"). Falls back to the verbatim body when there is no summary yet
+  // (never blank) or when the original is already no longer than its summary (a one-liner is shown
+  // as-is rather than "expanded"). Images/attachments collapse to the note only in the summary path.
+  function renderSummaryBody(m, host) {
+    const digest = m.newsletter && m.newsletter.digest;
+    const senderToggle = m.source === "gmail" && m.newsletter && m.newsletter.sender ? newsletterSenderToggle(m) : null;
+    if (digest && (digest.summary || "").trim()) {
+      // A newsletter's context-aware summary, then its golden nuggets: each a fact, why it matters
+      // to Scott, and what became of it in his memory server. All of it goes in through textContent.
+      host.appendChild(el("div", "bento-message__body", digest.summary));
+      const nuggets = digest.nuggets || [];
+      if (nuggets.length) {
+        const list = el("ul", "bento-nuggets");
+        nuggets.forEach(function (n) { list.appendChild(nuggetItem(n)); });
+        host.appendChild(list);
+      }
+      if (digest.note) host.appendChild(el("div", "bento-message__attnote", digest.note));
+      host.appendChild(senderToggle);
+      return;
+    }
+    const summary = (m.summary || "").trim();
+    const bodyText = (m.body_text || "").trim() || (m.snippet || "").trim();
+    if (!summary || bodyText.length <= summary.length) {
+      renderMessageBody(m, host); // no summary yet, or already short: show the real message
+    } else {
+      const body = el("div", "bento-message__body");
+      body.textContent = summary; // model-derived text: textContent-safe, CSS preserves wrapping
+      host.appendChild(body);
+      const note = (m.attachments || "").trim();
+      if (note) host.appendChild(el("div", "bento-message__attnote", note));
+    }
+    if (senderToggle) host.appendChild(senderToggle);
+  }
+
+  // One nugget: the fact, why it matters, a link to its article, and a Save / Unsave toggle for
+  // Scott's memory server (nothing is saved until he presses Save, unless auto-save is on).
+  function nuggetItem(n) {
+    const saved = !!n.saved_at && !n.undone_at;
+    const li = el("li", "bento-nugget" + (saved ? " bento-nugget--saved" : ""));
+    const text = el("div", "bento-nugget__text");
+    if (/^https?:\/\//i.test(n.url || "")) {
+      // The nugget itself opens its article (the real address once saved).
+      const link = el("a", "bento-nugget__link", n.text);
+      link.href = n.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      text.appendChild(link);
+    } else {
+      text.textContent = n.text;
+    }
+    li.appendChild(text);
+    if (n.why) li.appendChild(el("div", "bento-nugget__why", n.why));
+    const state = el("div", "bento-nugget__state");
+    if (saved && !n.memory_ref) {
+      state.appendChild(document.createTextNode("Saved (the memory server gave no id, so it can't be unsaved)"));
+      li.appendChild(state);
+      return li;
+    }
+    if (saved) state.appendChild(document.createTextNode("Saved · "));
+    else if (n.error) state.appendChild(document.createTextNode(n.error + " · "));
+    const toggle = el("button", "pf-v6-c-button pf-m-link pf-m-inline", saved ? "Unsave" : "Save");
+    toggle.type = "button";
+    toggle.addEventListener("click", function () {
+      toggle.disabled = true;
+      postJSON("/api/nuggets/" + encodeURIComponent(n.id) + (saved ? "/undo" : "/save"), {})
+        .then(function (resp) {
+          if (saved) {
+            n.undone_at = new Date().toISOString();
+          } else {
+            n.saved_at = resp.saved_at;
+            n.memory_ref = resp.memory_ref;
+            n.url = resp.url || n.url;
+            n.undone_at = "";
+            n.error = "";
+          }
+          li.replaceWith(nuggetItem(n));
+        })
+        .catch(function (err) {
+          console.warn("Bento: nugget " + (saved ? "unsave" : "save") + " failed", err);
+          toggle.disabled = false;
+          showToast(saved ? "Couldn't remove that nugget from memory." : "Couldn't save that nugget to memory.", "danger");
+        });
+    });
+    state.appendChild(toggle);
+    li.appendChild(state);
+    return li;
+  }
+
+  // Scott's per-sender newsletter override: Auto (detected from the list headers), Always, Never.
+  function newsletterSenderToggle(m) {
+    const wrap = el("label", "bento-newsletter-sender");
+    wrap.appendChild(document.createTextNode("Newsletter nuggets for " + m.newsletter.sender + ":"));
+    const sel = el("select");
+    [["auto", "Auto"], ["on", "Always"], ["off", "Never"]].forEach(function (pair) {
+      const opt = el("option", null, pair[1]);
+      opt.value = pair[0];
+      sel.appendChild(opt);
+    });
+    sel.value = m.newsletter.mode || "auto";
+    sel.addEventListener("change", function () {
+      postJSON("/api/newsletter-senders", {
+        account: currentThread && currentThread.account, sender: m.newsletter.sender, mode: sel.value,
+      }).then(function () {
+        m.newsletter.mode = sel.value === "auto" ? "" : sel.value;
+        if (currentThread) openThread(currentThread.thread_id); // re-read detection and digests
+      }).catch(function (err) {
+        console.warn("Bento: newsletter override failed", err);
+        showToast("Couldn't change that sender.", "danger");
+      });
+    });
+    wrap.appendChild(sel);
+    return wrap;
+  }
+
+  // True when any message in the open thread has a body but no summary yet (so a Summary-tab open
+  // should ask the server to fill the gaps). Used to avoid a doomed request on a fully-summarised
+  // thread or one with nothing but empty shells.
+  function threadHasUnsummarizedMessage() {
+    const msgs = (currentThread && currentThread.messages) || [];
+    return msgs.some(function (m) {
+      const awaitingDigest = m.newsletter && m.newsletter.detected && !m.newsletter.digest;
+      return (m.body_text || m.snippet) && (!(m.summary || "").trim() || awaitingDigest);
+    });
+  }
+
+  // Opening a Gmail conversation marks it read, like Gmail itself. Fire the existing read action
+  // (it mirrors to Gmail through the extension and flips Bento's unread at once, so the badge stays
+  // dropped after the next nav refresh) and drop the unread indicators immediately -- no undo toast,
+  // because opening isn't a destructive action. Chat (Slack, Messages) has no read state Bento can
+  // mirror, so it's left untouched.
+  function markGmailThreadReadOnOpen(threadId) {
+    const t = allThreads.find(function (x) { return x.thread_id === threadId; });
+    if (!t || bentoIsChatSource(t.source) || !t.unread) return;
+    t.unread = false;
+    const acct = (nav.accounts || []).find(function (a) { return a.address === t.account; });
+    if (acct && Number(acct.unread) > 0) acct.unread = Number(acct.unread) - 1;
+    renderSidebar();      // account unread badge drops now
+    applyCurrentView();   // the row un-bolds now
+    fetch("/api/actions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "read", thread_ids: [threadId] }),
+    }).catch(function (err) { console.warn("Bento: summarize-on-open failed", err); /* a later sweep reconciles; opening never toasts */ });
+  }
+
