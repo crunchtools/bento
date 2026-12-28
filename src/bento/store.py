@@ -902,6 +902,57 @@ def _first_name(from_name: str, from_address: str) -> str:
     return local.split(".")[0] if local else ""
 
 
+def _is_chat(row: Any) -> bool:
+    """Whether a message row is a Slack or Messages (chat) line, not Gmail."""
+    return str(row["source"]) in ("slack", "messages")
+
+
+def _name_column(rows: list[Any]) -> tuple[str, ...]:
+    """The inbox list's name column for one thread's messages (oldest first), deduped.
+
+    Gmail reads the senders, "me" for one of Scott's own addresses. Chat (Slack / Messages)
+    names WHO the conversation is with -- see ``_chat_name_column`` -- so a thread whose one
+    stored line is Scott's own still lists the contact, never a bare "me" (a2771)."""
+    senders: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        # Scott's own line: his account address (Gmail), or the "self" marker (chat).
+        is_me = (bool(row["from_address"]) and row["from_address"] == row["account"]) or (
+            _is_chat(row) and str(row["from_address"]) == "self"
+        )
+        who = "me" if is_me else _first_name(str(row["from_name"] or ""), str(row["from_address"] or ""))
+        if who and who not in seen:
+            seen.add(who)
+            senders.append(who)
+    if not any(_is_chat(row) for row in rows):
+        return tuple(senders)  # Gmail: the senders, oldest-first.
+    return _chat_name_column(rows, senders)
+
+
+def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
+    """Chat (Slack / Messages), like Gmail: the other party -- the DM contact or group members
+    from each line's recipients, or the channel chip when only Scott posted -- then "me" when
+    Scott took part. ``senders`` is the deduped oldest-first sender list from ``_name_column``."""
+    chat_rows = [row for row in rows if _is_chat(row)]
+    # The other parties, oldest-first: every non-"me" name on any line's recipients (to_line),
+    # deduped. The lists are tiny, so a membership check beats a side set.
+    others: list[str] = []
+    for row in chat_rows:
+        for raw in str(row["to_line"] or "").split(","):
+            recipient = raw.strip()
+            if recipient and recipient != "me" and recipient not in others:
+                others.append(recipient)
+    # A channel only Scott posted in has no recipient to name it, so its chip stands in.
+    channel = next((str(row["chip"]) for row in chat_rows if str(row["chip"] or "").startswith("#")), "")
+    people = [who for who in senders if who != "me"]
+    people.extend(name for name in others if name not in people)
+    if not people and channel:
+        people.append(channel)
+    if "me" in senders:
+        people.append("me")
+    return tuple(people) if people else tuple(senders)
+
+
 def _norm_account(account: str) -> str:
     """The bare email address in an account string, lowercased. Early scrapes stored the
     account with surrounding junk (a leading ``(`` from the pre-fix label regex), so the
@@ -3319,30 +3370,29 @@ class Store:
             return self._rows_to_threadrows(rows)
 
     def _participants_for(self, thread_ids: set[str]) -> dict[str, tuple[str, ...]]:
-        """For each thread, its participants oldest-message-first, deduped: a sender's first
-        name, or "me" for one of the thread's own account address. The caller holds the lock."""
+        """For each thread, the names for the inbox list's name column, deduped.
+
+        Gmail reads the senders oldest-message-first, "me" for one of Scott's own addresses.
+        Chat (Slack / Messages) names WHO the conversation is with, like Gmail: the other
+        party — the DM contact or group members from each line's recipients, or the channel
+        chip for a channel only Scott posted in — then "me" when Scott took part. So a thread
+        whose one stored line is Scott's own still lists the contact, never a bare "me"
+        (a2771). The caller holds the lock."""
         if not thread_ids:
             return {}
         ids = sorted(thread_ids)
         placeholders = ",".join("?" for _ in ids)
         rows = self._conn.execute(
-            "SELECT thread_id, account, from_name, from_address,"  # noqa: S608 -- bound values
+            "SELECT thread_id, source, account, from_name, from_address, to_line, chip,"  # noqa: S608 -- bound values
             " COALESCE(NULLIF(ts_utc, ''), received_at) AS ts, rowid"
             f" FROM messages WHERE thread_id IN ({placeholders})"
             " ORDER BY ts ASC, rowid ASC",
             ids,
         ).fetchall()
-        out: dict[str, list[str]] = {tid: [] for tid in ids}
-        seen: dict[str, set[str]] = {tid: set() for tid in ids}
+        by_thread: dict[str, list[Any]] = {tid: [] for tid in ids}
         for row in rows:
-            tid = str(row["thread_id"])
-            is_me = bool(row["from_address"]) and row["from_address"] == row["account"]
-            token = "me" if is_me else _first_name(str(row["from_name"] or ""), str(row["from_address"] or ""))
-            if not token or token in seen[tid]:
-                continue
-            seen[tid].add(token)
-            out[tid].append(token)
-        return {tid: tuple(names) for tid, names in out.items()}
+            by_thread[str(row["thread_id"])].append(row)
+        return {tid: _name_column(by_thread[tid]) for tid in ids}
 
     def get_thread(self, thread_id: str) -> ThreadDetail | None:
         """A whole thread, messages oldest-first, or None if it is not stored."""

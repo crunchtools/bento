@@ -373,6 +373,44 @@ def test_list_threads_filters_by_source(store: Store) -> None:
     assert len(store.list_threads()) == 2  # no filter -> all
 
 
+def test_list_name_names_the_slack_dm_contact_when_the_only_line_is_mine(store: Store) -> None:
+    # a2771: a Slack DM whose one stored line is Scott's own still names who it is with.
+    store.upsert_messages(
+        "slack",
+        [
+            IngestMessage(
+                source="slack",
+                source_thread_id="D1",
+                from_address="self",
+                from_name="me",
+                to="Quinn",
+                chip="DM",
+                subject="ping",
+            ),
+        ],
+    )
+    assert store.list_threads()[0].participants == ("Quinn", "me")
+
+
+def test_list_name_falls_back_to_the_channel_for_a_solo_slack_post(store: Store) -> None:
+    # A channel only Scott posted in has no other party on the line, so the channel chip
+    # stands in for the conversation name -- never a bare "me".
+    store.upsert_messages(
+        "slack",
+        [
+            IngestMessage(
+                source="slack",
+                source_thread_id="C9",
+                from_address="self",
+                from_name="me",
+                chip="#general",
+                subject="heads up",
+            ),
+        ],
+    )
+    assert store.list_threads()[0].participants == ("#general", "me")
+
+
 def test_settings_defaults_when_empty(store: Store) -> None:
     settings = store.get_settings()
     assert settings == DEFAULT_SETTINGS

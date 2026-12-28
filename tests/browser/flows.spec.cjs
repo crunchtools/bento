@@ -350,6 +350,21 @@ test("flow 13: r/a/f shortcuts respect send capability per source", async ({ pag
   });
 });
 
+// a2771: the inbox list's name column names WHO a conversation is with, like Gmail — never a bare
+// "me". The hard case is a chat whose only stored line is Scott's own: the sender is "me", so the
+// name must come from the other party (the DM contact / channel), not collapse to "me".
+test("flow 15: the list names who a one-line chat is with, never a bare 'me'", async ({ page }) => {
+  await openList(page);
+  // A text whose single stored line Scott sent: the contact names the row, then "me".
+  const textRow = page.locator("li.bento-thread").filter({ hasText: /on my way, 5 min/i }).first();
+  await expect(textRow).toBeVisible();
+  await expect(textRow.locator(".bento-thread__names")).toHaveText("Casey, me");
+  // A Slack DM Scott posted in, same rule: the other member names the row.
+  const slackRow = page.locator("li.bento-thread").filter({ hasText: /shipping it now/i }).first();
+  await expect(slackRow).toBeVisible();
+  await expect(slackRow.locator(".bento-thread__names")).toHaveText("Devin, me");
+});
+
 // Move-to is a composite: it labels the thread AND archives it. The label commits at once, but the
 // archive rides the undo window, so a dropped archive leaves the thread labelled-but-still-in-inbox
 // (the mail bounces back). Guard that the archive is actually POSTed, not just removed from the view.

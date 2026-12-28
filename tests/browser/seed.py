@@ -235,8 +235,52 @@ def seed(db_path: str) -> None:
         (json.dumps([{"id": _PHOTO_MEDIA_ID, "mime": "image/png"}]), "messages:p0"),
     )
 
+    # A ONE-row Messages conversation whose only stored line is Scott's own (a2771). The sender is
+    # "me", so the list name column must fall back to the contact (the to … line), not a bare "me".
+    _insert_message(
+        st,
+        {
+            "message_id": "messages:solo0",
+            "thread_id": "messages:c-solo",
+            "source": "messages",
+            "account": "messages",
+            "unread": 0,
+            "from_name": "me",
+            "from_address": "self",
+            "subject": "on my way, 5 min",
+            "chip": "DM",
+            "to_line": "Casey",  # the contact; the only name that is not "me"
+            "permalink": "",
+            "label_ids": [],
+            "ts": "2026-12-24T09:00:00+00:00",
+        },
+    )
+
+    # A ONE-row Slack DM Scott posted in, same shape: the DM's other member names the row (a2771).
+    _insert_message(
+        st,
+        {
+            "message_id": "slack:solo0",
+            "thread_id": "slack:D0SOLO",
+            "source": "slack",
+            "account": "slack",
+            "unread": 0,
+            "from_name": "me",
+            "from_address": "self",
+            "subject": "shipping it now",
+            "chip": "DM",
+            "to_line": "Devin",  # the DM's other member, shown on the "to …" line
+            "permalink": "https://slack.example.com/archives/D0SOLO/p1797000000000099",
+            "label_ids": [],
+            "ts": "2026-12-25T09:00:00+00:00",
+        },
+    )
+
     c.commit()
-    print(f"seeded 52 gmail + 1 slack DM + 1 messages DM + 1 messages photo; @Action id {act_id} Acme id {acme}")
+    print(
+        f"seeded 52 gmail + 1 slack DM (2 msgs) + 1 messages DM (2 msgs) + 1 messages photo"
+        f" + 1 solo slack DM + 1 solo messages DM; @Action id {act_id} Acme id {acme}"
+    )
 
 
 if __name__ == "__main__":
