@@ -79,6 +79,85 @@ def test_get_thread_raw_returns_eml(server: McpServer) -> None:
     assert resp["result"]["content"][0]["text"].startswith("From:")
 
 
+def _thread_id(server: McpServer) -> str:
+    listed = server.handle(_req("tools/call", {"name": "list_threads", "arguments": {}}))
+    return json.loads(listed["result"]["content"][0]["text"])["threads"][0]["thread_id"]
+
+
+def _get_thread_text(server: McpServer, args: dict) -> str:
+    resp = server.handle(_req("tools/call", {"name": "get_thread", "arguments": args}))
+    return resp["result"]["content"][0]["text"]
+
+
+@pytest.fixture
+def server_with_summary() -> McpServer:
+    """A store holding one thread whose single message carries a model summary."""
+    store = Store(":memory:")
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                from_name="Alice",
+                from_address="a@example.com",
+                subject="Lunch?",
+                body_text="Are you free for lunch on Tuesday?",
+                source_thread_id="T1",
+            ),
+        ],
+    )
+    thread = store.list_threads(10)[0]
+    detail = store.get_thread(thread.thread_id)
+    assert detail is not None
+    # Stamp a model summary onto the message so get_thread reports a thread summary.
+    assert store.set_message_summary(detail.messages[0].message_id, "SUMMARY: Alice asks about lunch Tuesday.")
+    return McpServer(store, version="9.9.9")
+
+
+def test_get_thread_raw_true_returns_joined_eml_source(server: McpServer) -> None:
+    """raw=True (the real boolean) returns the .eml source, not a summary/snippet."""
+    text = _get_thread_text(server, {"thread_id": _thread_id(server), "raw": True})
+    assert text.startswith("From:")
+    assert "Subject: Lunch?" in text
+    assert "No model summary yet" not in text
+
+
+def test_get_thread_omitted_raw_returns_summary_when_present(server_with_summary: McpServer) -> None:
+    """raw omitted returns the stored summary when one exists."""
+    text = _get_thread_text(server_with_summary, {"thread_id": _thread_id(server_with_summary)})
+    assert text == "SUMMARY: Alice asks about lunch Tuesday."
+
+
+def test_get_thread_raw_string_false_does_not_return_eml(server_with_summary: McpServer) -> None:
+    """raw='false' is a truthy non-bool: the strict fix must treat it as NOT raw, so it returns
+    the summary path and never dumps the .eml source."""
+    text = _get_thread_text(server_with_summary, {"thread_id": _thread_id(server_with_summary), "raw": "false"})
+    assert text == "SUMMARY: Alice asks about lunch Tuesday."
+    assert not text.startswith("From:")
+    assert "X-Bento-Source" not in text
+
+
+def test_get_thread_raw_int_one_does_not_return_eml(server_with_summary: McpServer) -> None:
+    """raw=1 is truthy but not the boolean True: strict fix returns the summary, never the .eml."""
+    text = _get_thread_text(server_with_summary, {"thread_id": _thread_id(server_with_summary), "raw": 1})
+    assert text == "SUMMARY: Alice asks about lunch Tuesday."
+    assert not text.startswith("From:")
+
+
+def test_get_thread_raw_string_false_falls_back_to_snippet_when_no_summary(server: McpServer) -> None:
+    """raw='false' with no summary yet takes the snippet-fallback path (with its note), NOT the raw
+    .eml -- proving the loose coercion no longer leaks the unredacted source."""
+    text = _get_thread_text(server, {"thread_id": _thread_id(server), "raw": "false"})
+    assert "No model summary yet" in text
+    assert "Are you free?" in text
+    assert "X-Bento-Source" not in text
+
+
+def test_get_thread_raw_true_with_no_summary_still_returns_eml(server: McpServer) -> None:
+    """raw=True with no summary yet returns the .eml source (the genuine opt-in path)."""
+    text = _get_thread_text(server, {"thread_id": _thread_id(server), "raw": True})
+    assert text.startswith("From:")
+
+
 def test_get_thread_requires_id(server: McpServer) -> None:
     resp = server.handle(_req("tools/call", {"name": "get_thread", "arguments": {}}))
     assert resp["error"]["code"] == -32602

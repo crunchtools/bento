@@ -47,7 +47,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.parser import HeaderParser
@@ -604,7 +604,7 @@ class BentoApp:
             return _json(
                 200,
                 {
-                    "threads": [self._thread_row_json(row) for row in rows],
+                    "threads": self._thread_rows_json(rows),
                     "count": len(rows),
                     "search": True,
                 },
@@ -637,14 +637,25 @@ class BentoApp:
                     rows = self._store.list_threads(limit, inbox_only=inbox_only, since=since, accounts=accounts)
         return _json(
             200,
-            {"threads": [self._thread_row_json(row) for row in rows], "count": len(rows)},
+            {"threads": self._thread_rows_json(rows), "count": len(rows)},
         )
 
-    def _thread_row_json(self, row: ThreadRow) -> dict[str, object]:
+    def _thread_row_json(
+        self,
+        row: ThreadRow,
+        *,
+        labels: list[LabelRow] | None = None,
+        snoozed_until: str | None = None,
+    ) -> dict[str, object]:
         """One inbox-list row as JSON. The row's reserved labels (system folders and inbox
         categories) are kept out of the visible chips; the category ones are surfaced separately
-        as ``categories`` tokens to drive the inbox category tabs."""
-        thread_labels = self._store.labels_for_thread(row.thread_id)
+        as ``categories`` tokens to drive the inbox category tabs.
+
+        ``labels`` / ``snoozed_until`` let a list caller pass in data it prefetched for the whole
+        page in one query each (see ``_thread_rows_json``), avoiding a per-row N+1 fan-out. When
+        omitted they are fetched per-thread, so single-row callers are unchanged."""
+        thread_labels = self._store.labels_for_thread(row.thread_id) if labels is None else labels
+        snoozed = self._store.snoozed_until(row.thread_id) if snoozed_until is None else snoozed_until
         return {
             "thread_id": row.thread_id,
             "source": row.source,
@@ -662,7 +673,7 @@ class BentoApp:
             "last_received": row.last_received,
             "timestamp": row.timestamp,
             # When a pending snooze is due (UTC ISO), "" when the thread isn't snoozed.
-            "snoozed_until": self._store.snoozed_until(row.thread_id),
+            "snoozed_until": snoozed,
             "unread": row.unread,
             "starred": row.starred,
             "participants": list(row.participants),
@@ -675,6 +686,22 @@ class BentoApp:
                 CATEGORY_PATH_TOKENS[label.path] for label in thread_labels if label.path in CATEGORY_PATH_TOKENS
             ],
         }
+
+    def _thread_rows_json(self, rows: Sequence[ThreadRow]) -> list[dict[str, object]]:
+        """A whole list page as JSON, prefetching the labels and snooze state for every row in
+        one query each (instead of two per row), then handing each row its own slice. Output is
+        row-for-row identical to mapping ``_thread_row_json`` over ``rows``."""
+        thread_ids = [row.thread_id for row in rows]
+        labels_by_thread = self._store.labels_for_threads(thread_ids)
+        snoozed_by_thread = self._store.snoozed_until_many(thread_ids)
+        return [
+            self._thread_row_json(
+                row,
+                labels=labels_by_thread.get(row.thread_id, []),
+                snoozed_until=snoozed_by_thread.get(row.thread_id, ""),
+            )
+            for row in rows
+        ]
 
     def _api_thread(self, thread_id: str) -> Response:
         detail = self._store.get_thread(unquote(thread_id))
@@ -762,7 +789,7 @@ class BentoApp:
             {
                 "cursor": cursor,
                 "reset": reset,
-                "threads": [self._thread_row_json(row) for row in threads],
+                "threads": self._thread_rows_json(threads),
                 "details": details,
                 "tombstones": {"threads": tombstones},
             },
@@ -1442,13 +1469,11 @@ class BentoApp:
         account, participants and a snippet. Backs the merged view a unified label opens."""
         label_path = unquote(path[len("/api/labels/") : -len("/conversations")])
         rows = self._store.threads_for_label_path(label_path)
-        conversations = []
-        for row in rows:
-            conv = self._thread_row_json(row)
+        conversations = self._thread_rows_json(rows)
+        for row, conv in zip(rows, conversations, strict=True):
             # Normalise the date to ISO 8601 for both sources: row.date is a Gmail display string or a
             # Slack epoch string, but row.timestamp is COALESCE(ts_utc, received_at) -- ISO for both.
             conv["date"] = row.timestamp or conv.get("date", "")
-            conversations.append(conv)
         return _json(
             200,
             {"label": label_path, "conversations": conversations, "count": len(conversations)},
@@ -2261,7 +2286,7 @@ class BentoApp:
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
-        summary = " ".join(f"{key}={parsed[key]!r}" for key in sorted(parsed))
+        summary = " ".join(f"{key}={_diag_shape(parsed[key])}" for key in sorted(parsed))
         log.info("diag report: %s", summary)
         return _json(200, {"ok": True}, origin)
 
@@ -2409,6 +2434,23 @@ def _int_param(query: dict[str, list[str]], name: str, default: int) -> int:
 def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     values = query.get(name)
     return values[0] if values else default
+
+
+def _diag_shape(value: object) -> str:
+    """A privacy-safe descriptor of one diag value for the server log. Scalars (bool/int/float/
+    None) ARE the diagnostic signal, so they go in verbatim via repr; a string is reduced to its
+    length (``str[42]``) and a list/dict to its length (``list[3]`` / ``dict[2]``), so a verbatim
+    subject, address or body snippet never reaches the log. The docstring's "no message content"
+    promise rides on this: only shapes and scalars are logged, never client-supplied text."""
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return f"str[{len(value)}]"
+    if isinstance(value, list):
+        return f"list[{len(value)}]"
+    if isinstance(value, dict):
+        return f"dict[{len(value)}]"
+    return type(value).__name__
 
 
 def _json_object_body(body: bytes, origin: str | None) -> dict[str, object] | Response:

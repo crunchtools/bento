@@ -673,6 +673,23 @@ _LABELS_FOR_THREAD = (
     " JOIN messages m ON m.message_id = ml.message_id"
     " WHERE m.thread_id = ? GROUP BY l.id ORDER BY l.path"
 )
+# The batch form of _LABELS_FOR_THREAD: same columns in the same order (so _row_to_label reads
+# them identically), plus the owning thread_id so one query can be bucketed per thread. The
+# SELECT list is spelled out rather than reusing _LABEL_SELECT because thread_id has to sit
+# before FROM. The {ids} placeholder list is filled with bound ? params, never interpolated.
+_LABELS_FOR_THREADS = (
+    "SELECT l.id, l.name, l.parent_id, l.color, l.path,"
+    " (SELECT COUNT(DISTINCT mlc.message_id) FROM message_labels mlc WHERE mlc.label_id = l.id) AS count,"
+    " m.thread_id AS thread_id"
+    " FROM labels l JOIN message_labels ml ON ml.label_id = l.id"
+    " JOIN messages m ON m.message_id = ml.message_id"
+    " WHERE m.thread_id IN ({ids}) GROUP BY m.thread_id, l.id ORDER BY l.path"
+)
+# Batch snooze lookup: each thread's pending (not-yet-due) snooze. {ids} is filled with bound ?
+# params, never interpolated values.
+_SNOOZED_UNTIL_MANY = (
+    "SELECT thread_id, until FROM snoozes WHERE thread_id IN ({ids}) AND until > strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+)
 
 #: Sentinel for ``update_label``'s optional fields: tells "leave unchanged" apart from an
 #: explicit ``None`` (which, for ``parent_id``, means "make this a top-level label").
@@ -1769,6 +1786,15 @@ class Store:
                 (thread_id,),
             ).fetchone()
         return str(row[0]) if row else ""
+
+    def snoozed_until_many(self, thread_ids: list[str]) -> dict[str, str]:
+        """The batch form of ``snoozed_until``: each thread's pending-snooze due time in ONE
+        query, as a ``{thread_id: until}`` map, so a list page prefetches once instead of a
+        per-row fan-out. Only threads with a pending (not-yet-due) snooze appear; callers default
+        a missing id to "" exactly as ``snoozed_until`` returns for an un-snoozed thread."""
+        with self._lock:
+            rows = self._rows_by_thread_ids(_SNOOZED_UNTIL_MANY, thread_ids)
+        return {str(row["thread_id"]): str(row["until"]) for row in rows}
 
     # --- Body backfill ---------------------------------------------------------------
     #
@@ -3929,6 +3955,29 @@ class Store:
         detail chips)."""
         return self._labels_query(_LABELS_FOR_THREAD, (thread_id,))
 
+    def _rows_by_thread_ids(self, sql_with_ids: str, thread_ids: list[str] | set[str]) -> list[sqlite3.Row]:
+        """Run a batch SELECT whose WHERE carries ``thread_id IN ({ids})``, binding every id as a
+        parameter. ``sql_with_ids`` holds one ``{ids}`` field for the placeholder list; the ids are
+        deduped (order kept) and an empty set returns []. The caller owns locking."""
+        ids = list(dict.fromkeys(thread_ids))
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        return self._conn.execute(sql_with_ids.format(ids=placeholders), tuple(ids)).fetchall()
+
+    def labels_for_threads(self, thread_ids: list[str]) -> dict[str, list[LabelRow]]:
+        """The batch form of ``labels_for_thread``: every thread's labels in ONE query, as a
+        ``{thread_id: [LabelRow]}`` map, so a list page prefetches once instead of a per-row
+        fan-out. A thread with no labels is absent from the map (callers default to []). Each
+        list matches what ``labels_for_thread`` would return for that id (same columns, same
+        path order)."""
+        with self._lock:
+            rows = self._rows_by_thread_ids(_LABELS_FOR_THREADS, thread_ids)
+        out: dict[str, list[LabelRow]] = {}
+        for row in rows:
+            out.setdefault(str(row["thread_id"]), []).append(self._row_to_label(row))
+        return out
+
     def find_or_create_source_label(self, spec: SourceLabel, account: str = "") -> LabelRow:
         """Resolve a source system's label to a Bento label. If the source label is already
         mapped for this account, return that Bento label; otherwise find-or-create a Bento label
@@ -4070,10 +4119,14 @@ class Store:
             )
             # One parameterised insert per source label (via executemany) keeps the SQL
             # static: no formatted "IN (...)" list, nothing interpolated into the statement.
+            # label_sources is keyed (source, account, source_label_id): the SAME source id maps
+            # to a different Bento label per account, so scope the SELECT to the message's OWN
+            # account (from the messages table) or a message in account A picks up account B's label.
             self._conn.executemany(
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
-                " SELECT ?, label_id FROM label_sources WHERE source = ? AND source_label_id = ?",
-                [(message_id, source, source_label_id) for source_label_id in source_label_ids],
+                " SELECT ?, label_id FROM label_sources WHERE source = ? AND source_label_id = ?"
+                " AND account = (SELECT account FROM messages WHERE message_id = ?)",
+                [(message_id, source, source_label_id, message_id) for source_label_id in source_label_ids],
             )
             self._conn.commit()
 

@@ -210,7 +210,7 @@ class McpServer:
         detail = self._store.get_thread(thread_id)
         if detail is None:
             raise McpError(INVALID_PARAMS, f"no such thread: {thread_id}")
-        want_raw = bool(args.get("raw", False))
+        want_raw = args.get("raw", False) is True
         if want_raw:
             body = "\n\n".join(m.eml for m in detail.messages)
             return _text_result(body)

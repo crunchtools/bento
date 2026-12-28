@@ -27,7 +27,7 @@ from bento.store import DEFAULT_SETTINGS
 from bento.summarize import parse_newsletter_reply
 
 PERSONAL = "me@personal.example"  # placed on the OpenRouter allowlist by _settings()
-WORK = "smccarty@redhat.com"
+WORK = "worker@redhat.com"
 
 
 def _eml(extra: str = "", unsubscribe: bool = True) -> str:

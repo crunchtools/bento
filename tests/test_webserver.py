@@ -132,6 +132,27 @@ def test_diag_logs_and_returns_ok(app: BentoApp, caplog: pytest.LogCaptureFixtur
     assert "rows=12" in logged  # a value made it into the one-line summary
 
 
+def test_diag_does_not_log_string_values_verbatim(app: BentoApp, caplog: pytest.LogCaptureFixture) -> None:
+    # The endpoint promises "no message content": a client-supplied string (a subject, address or
+    # body snippet) must NOT reach the server log verbatim -- only its shape and the key name.
+    private_text = "Quarterly layoffs memo -- do not forward"
+    report = {
+        "subject": private_text,
+        "recipients": ["a@example.com", "b@example.com"],
+        "headers": {"x": 1, "y": 2},
+        "rows": 12,  # a scalar: the diagnostic signal, shown verbatim
+    }
+    with caplog.at_level("INFO", logger="bento.server"):
+        r = app.handle("POST", "/api/diag", None, json.dumps(report).encode())
+    assert r.status == 200
+    logged = "\n".join(caplog.messages)
+    assert private_text not in logged  # the string's content never lands in the log
+    assert "subject=str[" in logged  # key name kept, value reduced to a length
+    assert "recipients=list[2]" in logged
+    assert "headers=dict[2]" in logged
+    assert "rows=12" in logged  # scalars stay verbatim -- they are the signal
+
+
 def test_diag_rejects_bad_body(app: BentoApp) -> None:
     assert app.handle("POST", "/api/diag", None, b"{not json").status == 400
     assert app.handle("POST", "/api/diag", None, b"[]").status == 400
@@ -938,9 +959,9 @@ def test_account_newsletter_fields(app: BentoApp) -> None:
     server = {"side": "personal", "url": "https://home.example/mcp"}
     r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"memory_server": server}).encode())
     assert "personal accounts" in json.loads(r.body)["memory_status"]
-    bad = json.dumps(
-        {"memory_server": {"token": "secret"}}  # gatehouse: allow-secret -- test fixture, not a real credential
-    ).encode()
+    # A memory_server with only a token field (no side/url) is malformed and rejected; the value is
+    # inert test data, not a credential.
+    bad = json.dumps({"memory_server": {"token": "demo-value-123"}}).encode()
     assert app.handle("PATCH", f"/api/accounts/{account_id}", None, bad).status == 400
 
 

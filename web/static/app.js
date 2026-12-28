@@ -124,6 +124,7 @@
   let syncing = false;
   let toolbarRefreshEl = null;
   let currentThread = null; // open thread detail
+  let threadOpenSeq = 0;    // bumped per open/close so an out-of-order fetch can't paint the wrong thread
   let viewMode = "summary"; // "summary" (default) | "original"
   let accountTabs = {}; // address -> saved default reading tab ("summary"|"original"); server-backed
   let accountAi = {};   // address -> { provider, keyPresent }: per-account AI routing, server-backed
@@ -649,8 +650,12 @@
     const body = JSON.stringify({ action: p.verb, thread_ids: p.threadIds });
     if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
       try {
-        navigator.sendBeacon("/api/actions", new Blob([body], { type: "application/json" }));
-        return;
+        // sendBeacon returns false when the agent refused to queue it (payload/queue limits);
+        // only return on a true queue, otherwise fall through to the keepalive fetch so the
+        // action is never silently dropped as the page goes away.
+        if (navigator.sendBeacon("/api/actions", new Blob([body], { type: "application/json" }))) {
+          return;
+        }
       } catch (e) { console.warn("Bento: sendBeacon failed, using keepalive fetch", e); }
     }
     fetch("/api/actions", {
@@ -1618,18 +1623,25 @@
       } else {
         (nav.accounts || []).forEach(function (a) {
           expandedAccounts.add(a.address);
+          // Pre-collect the set of parent ids once (O(n)) instead of re-scanning every label for a
+          // child on each label (O(n^2)): open any label that is some other label's parent.
+          const parentIds = new Set();
+          (a.labels || []).forEach(function (c) {
+            if (c && c.parent_id != null) parentIds.add(c.parent_id);
+          });
           (a.labels || []).forEach(function (l) {
-            if ((a.labels || []).some(function (c) { return c.parent_id === l.id; })) {
-              expandedLabels.add(l.id);
-            }
+            if (parentIds.has(l.id)) expandedLabels.add(l.id);
           });
         });
         syncExpandState();
       }
       navInitialized = true;
     }
-    // Keep the selection valid: if its account vanished (disabled), fall back to All inboxes.
-    if (selection.kind !== "allinboxes") {
+    // Keep the selection valid: if an ACCOUNT-SCOPED selection's account vanished (disabled), fall
+    // back to All inboxes. A unified folder/label view carries account === "" (it spans every
+    // account) and must be preserved -- the old check reset it on every nav refresh because no real
+    // address equals "".
+    if (selection.kind !== "allinboxes" && selection.account) {
       const present = (nav.accounts || []).some(function (a) {
         return a.address === selection.account;
       });
@@ -2636,10 +2648,14 @@
     // Content-Security-Policy inside the srcdoc is the real image gate (defence-in-depth with the
     // script-free sandbox): remote images and trackers are refused unless Scott chose "Show images"
     // for this sender. Inline images (data:, cid:) always load; scripts are 'none' regardless.
+    // Remote fetches (images AND fonts) are a tracking channel: a remote @font-face load phones
+    // home just like a remote image and reveals the open. Gate BOTH on the per-sender "Show images"
+    // consent -- only then may https: resources load; otherwise fonts, like images, stay local.
     const imgSrc = allowImages ? "https: data: cid:" : "data: cid:";
+    const fontSrc = allowImages ? "data: https:" : "data:";
     const csp =
       "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; " +
-      "img-src " + imgSrc + "; style-src 'unsafe-inline'; font-src data: https:; " +
+      "img-src " + imgSrc + "; style-src 'unsafe-inline'; font-src " + fontSrc + "; " +
       "media-src data:; script-src 'none'\">";
     return "<!doctype html><html><head><meta charset=\"utf-8\">" + csp +
       "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
@@ -3033,6 +3049,15 @@
     const btn = cardIcon(svgIcon("more"), "More actions");
     const menu = el("div", "bento-overflow__menu");
     menu.hidden = true;
+    // Close on an outside click, but only subscribe to document WHILE the menu is open and
+    // unsubscribe on close. The old code added a fresh document listener on every toolbar render
+    // and never removed it, so each closure pinned a detached menu node -- a leak that grew with
+    // every thread opened over a long session.
+    function onDocClick() { closeMenu(); }
+    function closeMenu() {
+      menu.hidden = true;
+      document.removeEventListener("click", onDocClick);
+    }
     items.forEach(function (it) {
       const mi = el("button", "bento-overflow__item");
       mi.type = "button";
@@ -3040,16 +3065,20 @@
       mi.appendChild(el("span", "bento-overflow__label", it.label));
       mi.addEventListener("click", function (e) {
         e.stopPropagation();
-        menu.hidden = true;
+        closeMenu();
         if (it.fn) it.fn();
       });
       menu.appendChild(mi);
     });
     btn.addEventListener("click", function (e) {
       e.stopPropagation();
-      menu.hidden = !menu.hidden;
+      if (menu.hidden) {
+        menu.hidden = false;
+        document.addEventListener("click", onDocClick);
+      } else {
+        closeMenu();
+      }
     });
-    document.addEventListener("click", function () { menu.hidden = true; });
     wrap.appendChild(btn);
     wrap.appendChild(menu);
     return wrap;
@@ -3479,6 +3508,7 @@
   function closeThreadPane() {
     renderedThreadId = "";
     threadPushed = false;
+    threadOpenSeq++; // invalidate any in-flight open so its late response can't reopen the pane
     if (detailView.hidden) return;
     closeOverlay(detailView);
     if (pageEl) pageEl.classList.remove("is-detail-open");
@@ -3510,9 +3540,14 @@
 
   async function renderThread(threadId) {
     if (!threadId) return;
+    // Opening thread B while A's fetch is still in flight must not let A's late response paint
+    // over B: tag this open with a sequence number and bail after the await if a newer open (or a
+    // close) has superseded it.
+    const seq = ++threadOpenSeq;
     markGmailThreadReadOnOpen(threadId);
     try {
       const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
+      if (seq !== threadOpenSeq) return;
       currentThread = threadDetail;
 
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
@@ -3543,6 +3578,7 @@
       openOverlay(detailView, detailPanel);
       if (pageEl) pageEl.classList.add("is-detail-open");
     } catch (err) {
+      if (seq !== threadOpenSeq) return;
       showError("Couldn't open that thread.");
     }
   }
@@ -3680,7 +3716,13 @@
 
   async function aiDraft() {
     if (!currentDraft) return;
-    await saveEditor(); // persist any subject/recipients the model should see
+    // Persist the user's latest subject/recipients so the model drafts against them, not stale
+    // server content. If that save failed, don't draft against the old state -- stop and say so.
+    const saved = await saveEditor();
+    if (saved === null) {
+      showToast("Couldn't save your changes — try again before drafting.", "danger");
+      return;
+    }
     editorStatus.textContent = "Drafting…";
     editorAi.disabled = true;
     try {
@@ -3710,7 +3752,13 @@
     }
     editorSend.disabled = true;
     try {
-      await saveEditor();
+      // Never arm/send against stale server content: if the save of the user's latest edits
+      // failed, saveEditor returns null -- stop here rather than send what the server last had.
+      const saved = await saveEditor();
+      if (saved === null) {
+        showToast("Couldn't save your changes — not sent.", "danger");
+        return;
+      }
       const armed = await postJSON("/api/drafts/" + currentDraft.id + "/arm", {});
       await postJSON("/api/drafts/" + currentDraft.id + "/send", { token: armed.token });
       showToast("Send queued — your browser will deliver it.", "success");

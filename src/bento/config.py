@@ -35,6 +35,7 @@ DEFAULT_MAX_THREADS = 20
 DEFAULT_MAX_TOKENS = 1024
 # Default port the inbox server listens on.
 DEFAULT_PORT = 8765
+MAX_TCP_PORT = 65535
 # Where the container keeps its data; a volume is mounted here (see the Containerfile).
 DEFAULT_DB_PATH = "/data/bento.db"
 
@@ -165,8 +166,22 @@ class ServerConfig:
 
     def resolve_port(self) -> int:
         """The listen port: the configured ``port`` (when non-zero), else ``$BENTO_PORT``,
-        else the default 8765."""
-        return self.port or int(os.environ.get("BENTO_PORT", str(DEFAULT_PORT)))
+        else the default 8765.
+
+        A non-integer or out-of-range ``$BENTO_PORT`` raises ``ConfigError`` with a
+        clear message rather than crashing the server with a bare ``ValueError``."""
+        if self.port:
+            return self.port
+        raw = os.environ.get("BENTO_PORT")
+        if raw is None or raw == "":
+            return DEFAULT_PORT
+        try:
+            port = int(raw)
+        except ValueError:
+            raise ConfigError(f"$BENTO_PORT is not an integer: {raw!r}") from None
+        if not 0 < port <= MAX_TCP_PORT:
+            raise ConfigError(f"$BENTO_PORT is not a usable TCP port (1-{MAX_TCP_PORT}): {raw!r}")
+        return port
 
     def resolve_db_path(self) -> str:
         """The SQLite path: the configured ``db_path``, else ``$BENTO_DB``, else the
