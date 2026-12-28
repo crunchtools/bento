@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Module-level constants and SQL fragments shared across the store."""
+
+from __future__ import annotations
+
+import re
+from datetime import timedelta
+from typing import Any
+
+#: Gmail's system folders, modelled as reserved Bento labels so the sweep can back them with
+#: the same source-label machinery as user labels. Kept OUT of the user label tree and the
+#: picker (they surface as per-account folders instead). Path == the reserved label path.
+RESERVED_FOLDER_PATHS: tuple[str, ...] = ("Starred", "Sent", "Drafts", "Spam", "Trash")
+#: Maps a folder id (the UI/view token) to its reserved label path.
+FOLDER_LABEL_PATHS: dict[str, str] = {
+    "starred": "Starred",
+    "sent": "Sent",
+    "drafts": "Drafts",
+    "spam": "Spam",
+    "trash": "Trash",
+}
+
+#: Gmail's inbox categories, modelled as reserved labels under a ``Category/`` prefix so the
+#: sweep can back them like a label while the UI shows them as inbox tabs (Primary/Promotions/
+#: ...). Category mail is still in the inbox, unlike the system folders above. Kept OUT of the
+#: user label tree, the picker, and the row chips.
+#: Maps a category token (the Gmail ``#category/<token>`` hash) to its reserved label path.
+CATEGORY_LABEL_PATHS: dict[str, str] = {
+    "primary": "Category/Primary",
+    "social": "Category/Social",
+    "promotions": "Category/Promotions",
+    "updates": "Category/Updates",
+    "forums": "Category/Forums",
+    "purchases": "Category/Purchases",
+}
+#: The non-Primary categories, in Gmail's tab order. Primary is the remainder (inbox mail carrying
+#: none of these), so it is never swept or stored as a label -- it is derived.
+NON_PRIMARY_CATEGORY_TOKENS: tuple[str, ...] = (
+    "social",
+    "promotions",
+    "updates",
+    "forums",
+    "purchases",
+)
+#: The reserved category label paths.
+CATEGORY_PATHS: tuple[str, ...] = tuple(CATEGORY_LABEL_PATHS.values())
+#: The synthetic parent(s) of the category paths ("Category"), created as ancestors when the
+#: category labels are registered. They are not real Gmail labels and must stay out of the user
+#: tree, picker and chips too, so they are reserved alongside the leaves.
+CATEGORY_PARENT_PATHS: tuple[str, ...] = tuple(dict.fromkeys(p.rsplit("/", 1)[0] for p in CATEGORY_PATHS if "/" in p))
+#: Reverse of CATEGORY_LABEL_PATHS: a reserved category label path back to its token.
+CATEGORY_PATH_TOKENS: dict[str, str] = {v: k for k, v in CATEGORY_LABEL_PATHS.items()}
+#: Every reserved label path (system folders + categories): excluded from the user label tree,
+#: the picker, and the list row chips.
+RESERVED_LABEL_PATHS: frozenset[str] = (
+    frozenset(RESERVED_FOLDER_PATHS) | frozenset(CATEGORY_PATHS) | frozenset(CATEGORY_PARENT_PATHS)
+)
+
+#: Scott's four triage action labels, inbox-only. His rule (same as inbox-tagger): archiving a
+#: thread, or applying a customer label to it, clears all four -- the thread has left the triage flow.
+ACTION_LABEL_PATHS: tuple[str, ...] = ("@Action", "@Waiting", "@Read", "@FYI")
+#: A label under this path is a customer reference label; applying one is "this is now filed under a
+#: customer", which clears the action labels too.
+CUSTOMER_LABEL_PREFIX: str = "organizations/Customers/"
+
+#: Sentinel for update_account(lookback_days=...): None there means "inherit the default", so an
+#: unset marker is needed to tell "don't change" from "clear the override".
+_UNSET: Any = object()
+
+#: New Slack workspaces default to a 14-day lookback (chat moves faster than mail); new Gmail
+#: accounts inherit the global default (None).
+SLACK_DEFAULT_LOOKBACK_DAYS: int = 14
+
+#: Hex palette for auto-assigning a colour to a newly detected account, round-robin by the
+#: number of accounts already known. Matches the PatternFly label swatch hues the UI uses.
+ACCOUNT_COLORS: tuple[str, ...] = (
+    "#0066cc",
+    "#4cb140",
+    "#c9190b",
+    "#f0ab00",
+    "#8476d1",
+    "#009596",
+    "#ec7a08",
+    "#b8bbbe",
+    "#5752d1",
+    "#38812f",
+)
+
+
+#: The settings object served when nothing is stored yet, and the shape every stored
+#: object is merged onto so an old row still gains any later-added default key.
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "sources": {"gmail": True, "slack": True, "messages": True},
+    # Defaults that work out of the box against a mounted Vertex ADC. The project is never baked into
+    # this public repo: an empty project here falls back in summarize's Vertex client to
+    # $ANTHROPIC_VERTEX_PROJECT_ID (the standard ADC project var), or the operator pins it in settings.
+    "model": {
+        "backend": "vertex",
+        "project": "",
+        "region": "global",
+        "model": "claude-sonnet-4-6",
+        # Two roles sharing the base backend/project by default: a blank field inherits the base, so
+        # the Summarizer and Drafter can run on different models (e.g. a cheap model for one-line
+        # summaries, a stronger one for drafts) without reconfiguring the connection.
+        "roles": {
+            "summarizer": {"model": ""},
+            "drafter": {"model": ""},
+        },
+    },
+    "sync_interval_seconds": 300,
+    # How far back the list shows mail, in days; 0 means "all mail" (no window). Default 90,
+    # the IMAP-style last-N-days default. Applied to what the list shows (and, later, pruning
+    # -- deferred until starred/important mail can be protected from deletion).
+    "sync_window_days": 90,
+    # The OpenRouter (personal) account allowlist -- the ONLY accounts whose mail may reach
+    # OpenRouter. Fail-closed: every other account (@redhat.com, all Slack, unknown/future) is
+    # Vertex-only. See models.provider_for, the single routing decision. Empty by default so no
+    # personal address ships in this repo; the operator adds accounts in Settings (stored). A
+    # present-but-empty list means "everything is Vertex" (the safe end).
+    "openrouter_accounts": [],
+    # Item 6: when Scott archives a thread OR files it under a customer label in Bento, the queued
+    # Gmail mirror also strips the four @-triage labels (@Action/@Waiting/@Read/@FYI) in Gmail -- so
+    # a triage he does in Bento clears the labels inbox-tagger would have. User-initiated only, never
+    # a background or bulk write (it rides the action a person took). Dry-run is ON by default: the
+    # extension LOGS what it would strip and makes no Gmail write until dry_run is turned off.
+    "gmail_label_mirror": {"enabled": True, "dry_run": True},
+    # Messages archive/read mirror: when ON, archiving or read-marking a text conversation in Bento is mirrored
+    # back into the Google Messages web client, through the tab Scott already has open. OFF by default
+    # (a capability flag, spec 002 §9 Q2): until it is turned on, archive/read stay Bento-local like
+    # Slack -- the conversation leaves Bento's inbox but nothing is written to Messages. The mirror
+    # never sends a text and never opens, reloads or focuses a tab.
+    "messages_mirror": {"enabled": False},
+    # The Bento-wide default MCP memory server for newsletter nuggets (see newsletter.py): {side,
+    # url|url_env, credential_file|credential_file_env, *_tool, default_tags, context_query}. Empty =
+    # none. An account uses it only when the server's side matches the account's (personal/work).
+    "memory_server": {},
+    # Client UI prefs (free-form; the web app reads these). Gmail-style keyboard shortcuts on by
+    # default; the phone swipe action per direction (archive | trash | read | none), both archive.
+    "keyboard_shortcuts": True,
+    "swipe": {"left": "archive", "right": "archive"},
+    # How many of a thread's messages the thread view loads at once: the newest N, with a "Load older"
+    # control paging the rest in on demand (so a 2,000-message conversation never loads whole). Global;
+    # the web client reads it and the thread endpoint defaults to it. See _THREAD_PAGE_* for the bounds.
+    "thread_page_size": 50,
+}
+
+#: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.
+#: Threads snoozed and not yet due. Inbox views and counts leave these out.
+_SNOOZED_NOW = "(SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))"
+
+#: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
+#: thread's newest message" and "is this thread in the inbox" exactly once.
+_LATEST_ROW = (
+    "m.rowid = (SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id"
+    " ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)"
+)
+_IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
+_NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
+#: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message and not snoozed).
+_VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)"
+
+# One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
+# first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
+# two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
+# row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound.
+_THREAD_ROW_SELECT = """
+SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
+       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.avatar_url,
+       -- The list timestamp: the latest message, or the time a snooze woke the thread if that is
+       -- later, so a woken thread returns to the top of the inbox as Gmail does.
+       MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at),
+           COALESCE((SELECT s.until FROM snoozes s WHERE s.thread_id = m.thread_id
+                     AND s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')) AS timestamp,
+       -- Row title. Gmail AND Slack CHANNELS: the thread's EARLIEST (root) message -- Scott's
+       -- original rule, "use the first message in a thread for the title". Slack DM / Group DM
+       -- (chip not '#…'): the OTHER party's LATEST line -- the latest message whose sender isn't
+       -- Scott (from_address='self'); if every message is his, fall back to the latest.
+       (SELECT c.subject FROM messages c WHERE c.thread_id = m.thread_id
+           ORDER BY
+             CASE WHEN m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%' AND c.from_address = 'self'
+                  THEN 1 ELSE 0 END ASC,
+             CASE WHEN m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%'
+                  THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
+             CASE WHEN NOT (m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%')
+                  THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END ASC,
+             c.rowid ASC LIMIT 1) AS title,
+       (SELECT COUNT(*) FROM messages c WHERE c.thread_id = m.thread_id) AS message_count,
+       (SELECT MAX(c.unread) FROM messages c WHERE c.thread_id = m.thread_id) AS unread,
+       EXISTS(
+           SELECT 1 FROM message_labels ml2
+           JOIN labels l2 ON l2.id = ml2.label_id
+           JOIN messages c2 ON c2.message_id = ml2.message_id
+           WHERE c2.thread_id = m.thread_id AND l2.path = 'Starred'
+       ) AS starred
+FROM messages m
+WHERE m.rowid = (
+    SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id
+    ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1
+){clauses}
+ORDER BY timestamp DESC, m.rowid DESC
+{tail}
+"""
+
+# Search-query tokeniser: each token is an optional `operator:` prefix on either a "quoted phrase"
+# or a bare run of non-space characters.
+_SEARCH_TOKEN_RE = re.compile(r'(?:(\w+):)?"([^"]*)"|(?:(\w+):)?(\S+)')
+_SEARCH_DATE_RE = re.compile(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$")
+_MAX_MONTH = 12
+_MAX_DAY = 31
+_SEND_TOKEN_BYTES = 24  # entropy for a one-time draft-send token
+
+
+_SLACK_ARCHIVES_RE = re.compile(r"/archives/([A-Za-z0-9]+)")
+# An "@handle" entry in a Slack "to" line (a whole comma-separated entry, never an address).
+_SLACK_TO_HANDLE_RE = re.compile(r"(?:^|(?<=, ))@([A-Za-z0-9._-]+)(?=,|$)")
+
+
+# One row per label with its direct message count (distinct messages carrying it). Callers
+# append a WHERE/JOIN/ORDER tail; the count subquery is correlated on l.id, so a JOIN that
+# fans the label across its messages still reports the true per-label total.
+_LABEL_SELECT = """
+SELECT l.id, l.name, l.parent_id, l.color, l.path,
+       (SELECT COUNT(DISTINCT mlc.message_id) FROM message_labels mlc
+        WHERE mlc.label_id = l.id) AS count
+FROM labels l
+"""
+
+# The whole-query forms built once from _LABEL_SELECT, so the methods that run them stay
+# one line each and the join/order tail lives in exactly one place per shape.
+_LABEL_BY_ID = _LABEL_SELECT + " WHERE l.id = ?"
+_LABELS_ALL = _LABEL_SELECT + " ORDER BY l.path"
+_LABELS_FOR_MESSAGE = (
+    _LABEL_SELECT + " JOIN message_labels ml ON ml.label_id = l.id WHERE ml.message_id = ? ORDER BY l.path"
+)
+_LABELS_FOR_THREAD = (
+    _LABEL_SELECT + " JOIN message_labels ml ON ml.label_id = l.id"
+    " JOIN messages m ON m.message_id = ml.message_id"
+    " WHERE m.thread_id = ? GROUP BY l.id ORDER BY l.path"
+)
+# The batch form of _LABELS_FOR_THREAD: same columns in the same order (so _row_to_label reads
+# them identically), plus the owning thread_id so one query can be bucketed per thread. The
+# SELECT list is spelled out rather than reusing _LABEL_SELECT because thread_id has to sit
+# before FROM. The {ids} placeholder list is filled with bound ? params, never interpolated.
+_LABELS_FOR_THREADS = (
+    "SELECT l.id, l.name, l.parent_id, l.color, l.path,"
+    " (SELECT COUNT(DISTINCT mlc.message_id) FROM message_labels mlc WHERE mlc.label_id = l.id) AS count,"
+    " m.thread_id AS thread_id"
+    " FROM labels l JOIN message_labels ml ON ml.label_id = l.id"
+    " JOIN messages m ON m.message_id = ml.message_id"
+    " WHERE m.thread_id IN ({ids}) GROUP BY m.thread_id, l.id ORDER BY l.path"
+)
+# Batch snooze lookup: each thread's pending (not-yet-due) snooze. {ids} is filled with bound ?
+# params, never interpolated values.
+_SNOOZED_UNTIL_MANY = (
+    "SELECT thread_id, until FROM snoozes WHERE thread_id IN ({ids}) AND until > strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+)
+
+#: Sentinel for ``update_label``'s optional fields: tells "leave unchanged" apart from an
+#: explicit ``None`` (which, for ``parent_id``, means "make this a top-level label").
+UNSET: object = object()
+
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+# After this many collision heals, a row's backfill fetch keeps resolving to a Message-ID a sibling
+# holds: the two rows are the same underlying message under different keys (a true duplicate, not the
+# old stale-sibling residue), so the row backs off the body worklist instead of retrying every cycle.
+_BODY_COLLISION_LIMIT = 3
+
+# After this many fetches that came back with no usable body, a row backs off the body worklist. A
+# message the om view can never render -- attachment- or calendar-only mail, a source that will not
+# parse -- otherwise returns empty every cycle and is re-requested forever (the empty-body retry loop);
+# this caps it the same way _BODY_COLLISION_LIMIT caps a true duplicate.
+_BODY_MISS_LIMIT = 3
+# Times a REFUSED Gmail write (the tab tried and Gmail said no) is sent again before Bento gives
+# up, rolls its own change back and lets Gmail win.
+ACTION_MAX_ATTEMPTS = 3
+# A "Gmail tab not ready" result is transient, not a refusal: the whole batch could not even be
+# attempted (the account's tab is still loading or signed out). Such a result holds the action
+# pending on its OWN budget -- separate from the refusal attempts above -- and backs off, so a tab
+# that stays not-ready for a minute does not burn the three refusal tries in seconds and bounce the
+# mail back into the inbox. It is only failed after this many holds or once it has waited this long.
+ACTION_MAX_RETRIES = 20
+ACTION_RETRY_WINDOW = timedelta(hours=1)
+# Each successive transient hold waits twice as long as the last (2s, 4s, 8s, ...), capped here, so
+# the drain does not re-offer the action into the same not-ready tab on every cycle.
+ACTION_RETRY_BACKOFF_CAP = timedelta(minutes=5)
+
+
+#: A Gmail user label's internal id as the web client names it ('^x_N'; the API calls it 'Label_N').
+_GMAIL_USER_LABEL_ID = re.compile(r"^\^x_[0-9A-Za-z_]+$")
+# An action handed to the extension with no report after this long counts as a failed try: the
+# browser closed or the worker died mid-batch. A Gmail label change is safe to send twice.
+ACTION_REPORT_TIMEOUT = timedelta(minutes=5)
+#: How much of a Slack thread's first line its header title shows after the channel or DM.
+_SLACK_TITLE_LINE_CHARS = 80
+# A draft handed to the extension to send with no report after this long fails back to a draft. It
+# is never re-queued on its own: unlike a label change, the mail may already have gone out.
+SEND_REPORT_TIMEOUT = timedelta(minutes=10)
+#: Most label ids the extension is asked to learn by search per full inbox read (one search each).
+GMAIL_LABEL_LEARN_MAX = 5
+
+
+# The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL
+# injection surface (every runtime value is a bound ``?`` parameter). The ordering key is the canonical
+# UTC timestamp falling back to the ingest time, ties broken on rowid; a "Load older" cursor encodes
+# exactly that pair so a page boundary is stable even when two messages share a timestamp. One metadata
+# query (cheap columns, whole thread) feeds the title/participants/count; the three page queries load
+# full rows oldest-first (all), newest-first capped (the newest page), or newest-first capped and
+# strictly older than a cursor (an older page).
+_THREAD_META_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, chip, summary, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
+)
+# The full message columns the page queries select (what _row_to_stored_message reads), spelled out in
+# each query as pure literals so there is no dynamic SQL construction at all.
+_THREAD_PAGE_ALL_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
+    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
+)
+_THREAD_PAGE_NEWEST_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
+    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
+)
+_THREAD_PAGE_BEFORE_SQL = (
+    "SELECT message_id, source, account, from_name, from_address, to_line, "
+    "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
+    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "FROM messages WHERE thread_id = ? "
+    "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
+    "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
+    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
+)
+
+
+# Threads whose largest reference chain (MAX(expected_count), set from real source) exceeds the rows
+# we hold -- replies never scraped as a list row. Two complete literal forms (all accounts, one
+# account) so the SQL is never built from runtime fragments. A thread with a futile enumeration in the
+# last week (enum_attempts) is left out, so it is not reopened every pass.
+_ENUM_PENDING_SQL_ALL = (
+    "SELECT thread_id, account, MAX(expected_count) AS want, COUNT(*) AS have,"
+    " MAX(COALESCE(NULLIF(ts_utc, ''), received_at)) AS recent FROM messages"
+    " WHERE source = 'gmail' AND thread_id NOT IN"
+    " (SELECT thread_id FROM enum_attempts WHERE tried_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days'))"
+    " GROUP BY thread_id HAVING want > have ORDER BY recent DESC, thread_id LIMIT ?"
+)
+_ENUM_PENDING_SQL_ACCOUNT = (
+    "SELECT thread_id, account, MAX(expected_count) AS want, COUNT(*) AS have,"
+    " MAX(COALESCE(NULLIF(ts_utc, ''), received_at)) AS recent FROM messages"
+    " WHERE source = 'gmail' AND account = ? AND thread_id NOT IN"
+    " (SELECT thread_id FROM enum_attempts WHERE tried_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days'))"
+    " GROUP BY thread_id HAVING want > have ORDER BY recent DESC, thread_id LIMIT ?"
+)

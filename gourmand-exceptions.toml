@@ -243,133 +243,133 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/base.py"
 pattern = "_migrate"
 justification = "_migrate: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "_participants_for"
 justification = "_participants_for: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/actions.py"
 pattern = "_rollback_locked"
 justification = "_rollback_locked: ruff-required suppression(s) — inherent complexity, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/_rows.py"
 pattern = "_row_to_stored_message"
 justification = "_row_to_stored_message: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "count_primary_unread"
 justification = "count_primary_unread: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/drafts.py"
 pattern = "create_draft"
 justification = "create_draft: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "list_threads"
 justification = "list_threads: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/messages.py"
 pattern = "messages_needing_body"
 justification = "messages_needing_body: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/_search.py"
 pattern = "parse_search_query"
 justification = "parse_search_query: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa ; statement count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/actions.py"
 pattern = "perform_action"
 justification = "perform_action: ruff-required suppression(s) — a ruff-required suppression kept by design. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "reconcile_inbox"
 justification = "reconcile_inbox: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "search_threads"
 justification = "search_threads: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "set_inbox_truth"
 justification = "set_inbox_truth: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "sync_cursor"
 justification = "sync_cursor: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "sync_delta"
 justification = "sync_delta: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/labels.py"
 pattern = "sync_message_source_labels"
 justification = "sync_message_source_labels: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/accounts.py"
 pattern = "update_account"
 justification = "update_account: ruff-required suppression(s) — parameter list mirrors the domain fields, reasoned on the noqa ; positional parameters mirror the domain fields, reasoned on the noqa ; a fixed SQL fragment with every value bound as a ? parameter ; the typeshed stub is narrower than the runtime value here. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/drafts.py"
 pattern = "update_draft"
 justification = "update_draft: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
-path = "src/bento/store.py"
+path = "src/bento/store/messages.py"
 pattern = "upsert_messages"
 justification = "upsert_messages: ruff-required suppression(s) — statement count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
@@ -495,35 +495,35 @@ classification = "by_design"
 
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "reconcile_inbox"
 justification = "reconcile_inbox: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "set_inbox_truth"
 justification = "set_inbox_truth: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
-path = "src/bento/store.py"
+path = "src/bento/store/accounts.py"
 pattern = "update_account"
 justification = "update_account: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
-path = "src/bento/store.py"
+path = "src/bento/store/labels.py"
 pattern = "sync_message_source_labels"
 justification = "sync_message_source_labels: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
-path = "src/bento/store.py"
+path = "src/bento/store/drafts.py"
 pattern = "update_draft"
 justification = "update_draft: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
@@ -968,7 +968,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "sync_delta"
 justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
 classification = "by_design"
@@ -1052,63 +1052,63 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "set_inbox_truth"
 justification = "set_inbox_truth / set_category_truth / set_label_truth are mirror truth-setters for different id namespaces (inbox vs category vs label); the parallel trio is clearer than a merged setter that branches on kind for every SQL statement."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "set_category_truth"
 justification = "Mirror of set_inbox_truth/set_label_truth for the category namespace; kept parallel deliberately (see set_inbox_truth) rather than merged behind a kind flag."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "set_label_truth"
 justification = "Mirror of set_inbox_truth/set_category_truth for the user-label namespace; kept parallel deliberately (see set_inbox_truth). With the fourth setter added (set_drafts_truth, a2744) the detector's cluster anchor can land on this one too."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/actions.py"
 pattern = "set_drafts_truth"
 justification = "The fourth mirror truth-setter (a2744), owning the reserved Drafts folder from a complete in:draft read. Same deliberate parallel shape as set_inbox_truth/set_category_truth/set_label_truth but a different namespace and reserved label; merging the family behind a kind flag that branches every SQL statement reads worse than the flat setters. The detector's 4-function cluster anchor now lands on this one."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/messages.py"
 pattern = "set_brief"
 justification = "set_brief and set_brief_group write the two brief scopes (per-account vs per-group) with the same upsert shape but different keys; the parallel pair reads clearer than a merged writer."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/media.py"
 pattern = "purge_non_slack_avatars"
 justification = "purge_non_slack_avatars (a one-shot DELETE) matches set_brief / set_brief_group only on a short lock-execute-commit skeleton; unrelated logic, coincidental shape."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/inbox.py"
 pattern = "count_threads"
 justification = "count_threads shares the WHERE-clause build with list_threads and update_account because it counts the same rows they read/update; the shared filter is intentional parallelism, and the bodies (COUNT vs SELECT vs UPDATE) differ."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/actions.py"
 pattern = "_add_label_to_messages_locked"
 justification = "_add_label_to_messages_locked and _remove_label_from_messages_locked are mirror twins differing only in the membership test (None vs not-None) and INSERT-vs-DELETE; the mirrored pair is clearer than one method that branches the body on an add flag."
 classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/messages.py"
 pattern = "_derive_body_text_from_html"
 justification = "_derive_body_text_from_html (strip HTML to text) and webserver._window_since_for (compute a time window) are unrelated 4-statement functions; the 100%% match is a coincidental skeleton across files."
 classification = "by_design"
@@ -1158,7 +1158,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "src/bento/store.py"
+path = "src/bento/store/messages.py"
 pattern = "threads_needing_enumeration"
 justification = "threads_needing_enumeration mirrors messages_needing_summary because both are worklist queries: a LIMIT-bounded SELECT over one account's rows filtered to those still needing a pass, returned as a list of small dicts. They query different columns against different predicates (expected_count vs summary-null); the shared shape is the worklist idiom, not shared logic."
 classification = "by_design"
@@ -1273,3 +1273,12 @@ pattern = "renderDetailLabelsBar"
 justification = "redraws the open thread's labels bar; called from the detail render path (same file) and from the routing/label code in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
 classification = "gourmand_bug"
 
+
+# a2774: the store split introduced a typing-only StoreProtocol whose stubs mirror the real
+# signatures so mypy can check the mixins in isolation.
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/_protocol.py"
+pattern = "list_threads"
+justification = "list_threads: the StoreProtocol stub mirrors the real method's signature so mypy can type cross-area calls; it carries the same PLR0913/PLR0917 suppression the implementation carries (the list_threads filter facets are distinct params), which is already excepted on the implementation."
+classification = "by_design"

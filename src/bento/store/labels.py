@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""LabelsMixin: the label catalog and per-message/thread labels."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import TYPE_CHECKING
+
+from ._constants import (
+    _LABEL_BY_ID,
+    _LABELS_ALL,
+    _LABELS_FOR_MESSAGE,
+    _LABELS_FOR_THREAD,
+    _LABELS_FOR_THREADS,
+    ACTION_LABEL_PATHS,
+    CATEGORY_PATHS,
+    CUSTOMER_LABEL_PREFIX,
+    RESERVED_FOLDER_PATHS,
+    RESERVED_LABEL_PATHS,
+    UNSET,
+)
+from ._rows import LabelRow, SourceLabel, ThreadRow
+
+if TYPE_CHECKING:
+    from ._protocol import StoreProtocol
+
+    _Base = StoreProtocol
+else:
+    _Base = object
+
+
+class LabelsMixin(_Base):
+    """The label catalog and per-message/thread labels, source labels, and reconciliation."""
+
+    def _ensure_folder_labels(self) -> None:
+        """Pre-register the reserved system-folder labels (Starred/Sent/...) and their gmail
+        source mapping, so a swept row carrying one links to it. Idempotent: find_or_create is a
+        no-op when the mapping already exists. These are excluded from the user label tree and
+        picker; they back the per-account folders."""
+        for path in (*RESERVED_FOLDER_PATHS, *CATEGORY_PATHS):
+            self.find_or_create_source_label(SourceLabel(source="gmail", source_label_id=path, name=path, path=path))
+
+    # ---- labels -------------------------------------------------------------
+
+    def _row_to_label(self, row: sqlite3.Row) -> LabelRow:
+        return LabelRow(
+            id=int(row["id"]),
+            name=str(row["name"]),
+            parent_id=None if row["parent_id"] is None else int(row["parent_id"]),
+            color=str(row["color"]),
+            path=str(row["path"]),
+            count=int(row["count"]),
+        )
+
+    def _get_label(self, label_id: int) -> LabelRow | None:
+        """One label with its count, or None. The caller already holds the lock."""
+        row = self._conn.execute(_LABEL_BY_ID, (label_id,)).fetchone()
+        return None if row is None else self._row_to_label(row)
+
+    def _labels_query(self, query: str, params: tuple[object, ...] = ()) -> list[LabelRow]:
+        """Run one of the _LABELS_* queries and build its LabelRows. Takes the lock."""
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._row_to_label(row) for row in rows]
+
+    def _insert_label(self, name: str, parent_id: int | None, color: str, path: str) -> int:
+        """Insert one label row and return its new id. The caller holds the lock and has
+        already resolved the path and checked for a duplicate."""
+        cursor = self._conn.execute(
+            "INSERT INTO labels (name, parent_id, color, path) VALUES (?,?,?,?)",
+            (name, parent_id, color, path),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def list_labels(self) -> list[LabelRow]:
+        """Every USER label, path-ordered, each with its direct message count. Reserved
+        system-folder labels (Starred/Sent/...) are excluded -- they are folders, not labels."""
+        return [label for label in self._labels_query(_LABELS_ALL) if label.path not in RESERVED_LABEL_PATHS]
+
+    def label_id_by_path(self, path: str) -> int | None:
+        """The id of the label with this exact path, or None. Used to resolve a reserved
+        system-folder label (Starred/Sent/...) to query its threads."""
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM labels WHERE path = ?", (path,)).fetchone()
+        return None if row is None else int(row["id"])
+
+    def threads_for_label_path(self, path: str, limit: int = 500) -> list[ThreadRow]:
+        """Every conversation carrying the label at this exact path, across ALL accounts (Gmail and
+        Slack), newest first — the cross-source label history. No sync-window filter: the full history,
+        not just the recent window. Empty when the path is unknown."""
+        label_id = self.label_id_by_path(path)
+        if label_id is None:
+            return []
+        return self.list_threads(limit, label_id=label_id)
+
+    def labels_for_account(self, address: str) -> list[LabelRow]:
+        """The USER labels this account HAS, path-ordered, each with a conversation count scoped to
+        that account (0 when the label carries no mail in the sync window). A label belongs to the
+        account's tree if the full catalog sync mapped it to this account (so a Gmail label with no
+        recent mail still appears) OR a message in this account carries it. Backs the per-account
+        label tree. Reserved system-folder labels are excluded -- they surface as folders."""
+        return [
+            label
+            for label in self._labels_query(
+                """
+                WITH base AS (
+                    SELECT id, path FROM labels
+                    WHERE id IN (SELECT label_id FROM label_sources WHERE account = ?)
+                       OR id IN (SELECT ml.label_id FROM message_labels ml
+                                 JOIN messages m ON m.message_id = ml.message_id
+                                 WHERE m.account = ?)
+                )
+                SELECT l.id, l.name, l.parent_id, l.color, l.path,
+                       (SELECT COUNT(DISTINCT m.thread_id)
+                          FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
+                         WHERE ml.label_id = l.id AND m.account = ?) AS count
+                FROM labels l
+                WHERE l.id IN (SELECT id FROM base)
+                   OR EXISTS (SELECT 1 FROM base b WHERE b.path LIKE l.path || '/%')
+                ORDER BY l.path
+                """,
+                (address, address, address),
+            )
+            if label.path not in RESERVED_LABEL_PATHS
+        ]
+
+    def labels_in_use(self) -> list[LabelRow]:
+        """The USER labels SHARED across 2+ accounts, path-ordered, each with a conversation count
+        merged across accounts (labels are global, so a path is one id — Deutsche Bank's email and
+        its Slack threads count together). Backs the unified LABELS section under All inboxes: a path
+        appears only when at least two accounts HAVE it (Slack counts as an account), so a work-only
+        label stays under the Red Hat account and never clutters the shared view. An account "has" a
+        label if the catalog mapped it to that account (label_sources) OR a message in that account
+        carries it. Reserved system-folder labels are excluded."""
+        return [
+            label
+            for label in self._labels_query(
+                """
+                SELECT l.id, l.name, l.parent_id, l.color, l.path,
+                       (SELECT COUNT(DISTINCT m.thread_id)
+                          FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
+                         WHERE ml.label_id = l.id) AS count
+                FROM labels l
+                WHERE (
+                    SELECT COUNT(DISTINCT acct) FROM (
+                        SELECT account AS acct FROM label_sources
+                         WHERE label_id = l.id AND account <> ''
+                        UNION
+                        SELECT m.account AS acct FROM message_labels ml
+                         JOIN messages m ON m.message_id = ml.message_id
+                         WHERE ml.label_id = l.id AND m.account <> ''
+                    )
+                ) >= 2
+                ORDER BY l.path
+                """,
+                (),
+            )
+            if label.path not in RESERVED_LABEL_PATHS
+        ]
+
+    def create_label(self, name: str, parent_id: int | None = None, color: str = "") -> LabelRow:
+        """Create a label, computing its path from the parent. Raises ValueError on a blank
+        name, an unknown parent, or a duplicate path (the route maps that to 400/409)."""
+        clean = name.strip()
+        if not clean:
+            raise ValueError("label name is required")
+        with self._lock:
+            parent_path = ""
+            if parent_id is not None:
+                parent = self._conn.execute("SELECT path FROM labels WHERE id = ?", (parent_id,)).fetchone()
+                if parent is None:
+                    raise ValueError(f"no such parent label: {parent_id}")
+                parent_path = str(parent["path"])
+            path = f"{parent_path}/{clean}" if parent_path else clean
+            if self._conn.execute("SELECT 1 FROM labels WHERE path = ?", (path,)).fetchone():
+                raise ValueError(f"label already exists: {path}")
+            label_id = self._insert_label(clean, parent_id, color, path)
+            self._conn.commit()
+        return LabelRow(id=label_id, name=clean, parent_id=parent_id, color=color, path=path, count=0)
+
+    def update_label(
+        self,
+        label_id: int,
+        name: object = UNSET,
+        color: object = UNSET,
+        parent_id: object = UNSET,
+    ) -> LabelRow | None:
+        """Rename, recolour, or move a label. A move or rename recomputes this label's path
+        and every descendant's. Returns the updated label, or None if it does not exist.
+        Raises ValueError on a blank name, a bad move (cycle/unknown parent), or a path that
+        would collide with another label."""
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id, name, parent_id, color, path FROM labels WHERE id = ?", (label_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            old_path = str(existing["path"])
+            new_name = str(existing["name"]) if name is UNSET else str(name).strip()
+            if not new_name:
+                raise ValueError("label name is required")
+            new_color = existing["color"] if color is UNSET else color
+            new_parent = existing["parent_id"] if parent_id is UNSET else parent_id
+            new_path = self._resolve_move_path(label_id, new_name, new_parent, old_path)
+            if (
+                new_path != old_path
+                and self._conn.execute(
+                    "SELECT 1 FROM labels WHERE path = ? AND id != ?", (new_path, label_id)
+                ).fetchone()
+            ):
+                raise ValueError(f"label already exists: {new_path}")
+            self._conn.execute(
+                "UPDATE labels SET name = ?, color = ?, parent_id = ?, path = ? WHERE id = ?",
+                (new_name, new_color, new_parent, new_path, label_id),
+            )
+            if new_path != old_path:
+                # Swap the old path prefix for the new one on every descendant in one pass.
+                self._conn.execute(
+                    "UPDATE labels SET path = ? || substr(path, ?) WHERE path LIKE ?",
+                    (new_path, len(old_path) + 1, f"{old_path}/%"),
+                )
+            self._conn.commit()
+            return self._get_label(label_id)
+
+    def _resolve_move_path(self, label_id: int, new_name: str, new_parent: object, old_path: str) -> str:
+        """The path a label would take under ``new_parent``, guarding against a move that
+        would make a label its own ancestor. The caller holds the lock."""
+        if new_parent is None:
+            return new_name
+        if new_parent == label_id:
+            raise ValueError("a label cannot be its own parent")
+        parent = self._conn.execute("SELECT path FROM labels WHERE id = ?", (new_parent,)).fetchone()
+        if parent is None:
+            raise ValueError(f"no such parent label: {new_parent}")
+        parent_path = str(parent["path"])
+        if parent_path == old_path or parent_path.startswith(f"{old_path}/"):
+            raise ValueError("cannot move a label under its own descendant")
+        return f"{parent_path}/{new_name}"
+
+    def delete_label(self, label_id: int) -> bool:
+        """Delete a label and all its descendants, with their message_labels and
+        label_sources rows. Returns False if the label does not exist."""
+        with self._lock:
+            row = self._conn.execute("SELECT path FROM labels WHERE id = ?", (label_id,)).fetchone()
+            if row is None:
+                return False
+            path = str(row["path"])
+            rows = self._conn.execute(
+                "SELECT id FROM labels WHERE id = ? OR path LIKE ?", (label_id, f"{path}/%")
+            ).fetchall()
+            keys = [(int(r["id"]),) for r in rows]
+            # One parameterised delete per id (via executemany) keeps the SQL static -- no
+            # formatted "IN (...)" list, so nothing is interpolated into the statement.
+            self._conn.executemany("DELETE FROM message_labels WHERE label_id = ?", keys)
+            self._conn.executemany("DELETE FROM label_sources WHERE label_id = ?", keys)
+            self._conn.executemany("DELETE FROM labels WHERE id = ?", keys)
+            self._conn.commit()
+        return True
+
+    def set_message_labels(self, message_id: str, add_ids: list[int], remove_ids: list[int]) -> list[int] | None:
+        """Apply a manual label change to one message (Bento-only; no source writeback).
+        Returns the message's label ids afterwards, or None if the message is unknown.
+
+        Item 6: filing a Gmail message under a customer label clears the four @-triage labels in
+        Bento (Scott's rule) AND queues a Gmail-side strip of exactly the ones that were present,
+        through the rollback-capable action queue. User-initiated only -- it rides this manual apply.
+
+        For a Gmail message, the labels this call actually added or removed are also mirrored to
+        Gmail through a thread-level 'relabel' action (see _queue_relabel_locked)."""
+        with self._lock:
+            msg = self._conn.execute(
+                "SELECT thread_id, account, source FROM messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if msg is None:
+                return None
+            removed_ids = [
+                label_id
+                for label_id in remove_ids
+                if self._conn.execute(
+                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                    (message_id, label_id),
+                ).rowcount
+            ]
+            customer_applied = False
+            added_ids: list[int] = []
+            for label_id in add_ids:
+                # Only add a label that actually exists, so a bad id never orphans a row.
+                if self._conn.execute(
+                    "INSERT OR IGNORE INTO message_labels (message_id, label_id) SELECT ?, id FROM labels WHERE id = ?",
+                    (message_id, label_id),
+                ).rowcount:
+                    added_ids.append(label_id)
+                row = self._conn.execute("SELECT path FROM labels WHERE id = ?", (label_id,)).fetchone()
+                if row is not None and str(row["path"]).startswith(CUSTOMER_LABEL_PREFIX):
+                    customer_applied = True
+            # Scott's rule (mirrors inbox-tagger): applying a customer label clears the four triage
+            # action labels -- the thread is now filed under a customer, out of the triage flow.
+            if customer_applied:
+                removed_here: list[str] = []
+                for path in ACTION_LABEL_PATHS:
+                    lid = self._label_id_locked(path)
+                    if lid is None:
+                        continue
+                    had = self._conn.execute(
+                        "SELECT 1 FROM message_labels WHERE message_id = ? AND label_id = ?",
+                        (message_id, lid),
+                    ).fetchone()
+                    if had is not None:
+                        self._conn.execute(
+                            "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                            (message_id, lid),
+                        )
+                        removed_here.append(path)
+                # Mirror the strip into Gmail via a thread-level delabel action (deduped/merged across
+                # the picker's per-message loop). Gmail only; Slack has no Gmail labels to strip.
+                if removed_here and str(msg["source"]) == "gmail":
+                    self._queue_delabel_locked(str(msg["thread_id"]), str(msg["account"]), message_id, removed_here)
+            self._queue_relabel_locked(msg, message_id, added_ids, removed_ids)
+            rows = self._conn.execute(
+                "SELECT label_id FROM message_labels WHERE message_id = ? ORDER BY label_id",
+                (message_id,),
+            ).fetchall()
+            self._conn.commit()
+        return [int(r["label_id"]) for r in rows]
+
+    def labels_for_message(self, message_id: str) -> list[LabelRow]:
+        """The labels carried by one message, path-ordered (for the detail chips)."""
+        return self._labels_query(_LABELS_FOR_MESSAGE, (message_id,))
+
+    def labels_for_thread(self, thread_id: str) -> list[LabelRow]:
+        """The union of labels across a thread's messages, path-ordered (for the row and
+        detail chips)."""
+        return self._labels_query(_LABELS_FOR_THREAD, (thread_id,))
+
+    def _rows_by_thread_ids(self, sql_with_ids: str, thread_ids: list[str] | set[str]) -> list[sqlite3.Row]:
+        """Run a batch SELECT whose WHERE carries ``thread_id IN ({ids})``, binding every id as a
+        parameter. ``sql_with_ids`` holds one ``{ids}`` field for the placeholder list; the ids are
+        deduped (order kept) and an empty set returns []. The caller owns locking."""
+        ids = list(dict.fromkeys(thread_ids))
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        return self._conn.execute(sql_with_ids.format(ids=placeholders), tuple(ids)).fetchall()
+
+    def labels_for_threads(self, thread_ids: list[str]) -> dict[str, list[LabelRow]]:
+        """The batch form of ``labels_for_thread``: every thread's labels in ONE query, as a
+        ``{thread_id: [LabelRow]}`` map, so a list page prefetches once instead of a per-row
+        fan-out. A thread with no labels is absent from the map (callers default to []). Each
+        list matches what ``labels_for_thread`` would return for that id (same columns, same
+        path order)."""
+        with self._lock:
+            rows = self._rows_by_thread_ids(_LABELS_FOR_THREADS, thread_ids)
+        out: dict[str, list[LabelRow]] = {}
+        for row in rows:
+            out.setdefault(str(row["thread_id"]), []).append(self._row_to_label(row))
+        return out
+
+    def find_or_create_source_label(self, spec: SourceLabel, account: str = "") -> LabelRow:
+        """Resolve a source system's label to a Bento label. If the source label is already
+        mapped for this account, return that Bento label; otherwise find-or-create a Bento label
+        by path (creating ancestor labels per path segment, nesting preserved), record the mapping
+        under ``account``, and return it. ``account`` scopes the mapping so a full catalog sync can
+        reconcile one Gmail account's labels without touching another's."""
+        with self._lock:
+            mapped = self._conn.execute(
+                "SELECT label_id FROM label_sources WHERE source = ? AND account = ? AND source_label_id = ?",
+                (spec.source, account, spec.source_label_id),
+            ).fetchone()
+            if mapped is not None:
+                existing = self._get_label(int(mapped["label_id"]))
+                if existing is not None:
+                    return existing
+            leaf_id = self._find_or_create_path(spec.path, spec.name, spec.color)
+            # OR REPLACE heals a mapping whose Bento label was deleted out from under it.
+            self._conn.execute(
+                "INSERT OR REPLACE INTO label_sources (label_id, source, account, source_label_id) VALUES (?,?,?,?)",
+                (leaf_id, spec.source, account, spec.source_label_id),
+            )
+            self._conn.commit()
+            resolved = self._get_label(leaf_id)
+        if resolved is None:  # unreachable: we just created or found it
+            raise RuntimeError("label vanished during find_or_create_source_label")
+        return resolved
+
+    #: Pruning is ENABLED. The #settings/labels margin-stack scrape now lands the full nested set
+    #: reliably (1,014 of ~1,015 for the Red Hat account, verified), so reconcile may again drop labels
+    #: a complete catalog no longer lists (a Gmail delete, or the old side of a rename). The >1/3 safety
+    #: valve in reconcile_label_catalog stays as a backstop: a scrape that ever comes back short skips
+    #: the prune rather than deleting a third of the tree. It was briefly OFF while the scrape was only
+    #: partial (an early version saw ~40%), which had deleted real labels.
+    _LABEL_PRUNE_ENABLED = True
+
+    def reconcile_label_catalog(self, source: str, account: str, specs: list[SourceLabel]) -> None:
+        """Merge ``specs`` (the labels a catalog scrape found for this account) into Bento, creating
+        any that are missing so a label with no recent mail still appears. Pruning of labels the
+        scrape did NOT return is gated behind ``_LABEL_PRUNE_ENABLED`` and currently OFF: a virtualized
+        settings table yields a partial scrape, and a partial "complete" set must never delete. So this
+        is additive-only today -- renames leave the old path until pruning is safe to turn back on."""
+        keep_ids = set()
+        for spec in specs:
+            keep_ids.add(spec.source_label_id)
+            self.find_or_create_source_label(spec, account)
+        if not self._LABEL_PRUNE_ENABLED:
+            return
+        with self._lock:
+            stale = self._conn.execute(
+                "SELECT source_label_id, label_id FROM label_sources WHERE source = ? AND account = ?",
+                (source, account),
+            ).fetchall()
+            # Safety valve: a scrape that renders only part of the tree would present a short catalog
+            # and wrongly prune the rest. Real deletes trickle, so if this catalog would drop more than
+            # a third of the account's mapped labels (floored so a small account can still clear a few),
+            # treat it as suspect: keep the creations, skip the pruning.
+            to_prune = [r for r in stale if str(r["source_label_id"]) not in keep_ids]
+            if stale and len(to_prune) > max(5, len(stale) // 3):
+                self._conn.commit()
+                return
+            orphan_label_ids: list[int] = []
+            for row in stale:
+                if str(row["source_label_id"]) in keep_ids:
+                    continue
+                self._conn.execute(
+                    "DELETE FROM label_sources WHERE source = ? AND account = ? AND source_label_id = ?",
+                    (source, account, str(row["source_label_id"])),
+                )
+                orphan_label_ids.append(int(row["label_id"]))
+            for label_id in orphan_label_ids:
+                self._delete_label_if_orphan(label_id)
+            self._conn.commit()
+
+    def _delete_label_if_orphan(self, label_id: int) -> None:
+        """Delete this label, then walk up its ancestors, deleting each one that is now empty:
+        no child label, no remaining source mapping, no message carries it, and it is not a
+        reserved system-folder/category label. The caller holds the lock and commits."""
+        current: int | None = label_id
+        while current is not None:
+            row = self._conn.execute("SELECT parent_id, path FROM labels WHERE id = ?", (current,)).fetchone()
+            if row is None:
+                return
+            parent_id = None if row["parent_id"] is None else int(row["parent_id"])
+            if str(row["path"]) in RESERVED_LABEL_PATHS:
+                return
+            # Referenced if it has a child label, a source mapping, or any tagged message. Short-circuit
+            # OR so a cheap hit skips the rest; a referenced label is kept, an orphan is deleted.
+            referenced = (
+                self._conn.execute("SELECT 1 FROM labels WHERE parent_id = ? LIMIT 1", (current,)).fetchone()
+                or self._conn.execute("SELECT 1 FROM label_sources WHERE label_id = ? LIMIT 1", (current,)).fetchone()
+                or self._conn.execute("SELECT 1 FROM message_labels WHERE label_id = ? LIMIT 1", (current,)).fetchone()
+            )
+            if referenced:
+                return
+            self._conn.execute("DELETE FROM labels WHERE id = ?", (current,))
+            current = parent_id
+
+    def _find_or_create_path(self, path: str, name: str, color: str) -> int:
+        """Ensure every label along ``path`` exists, nesting preserved, and return the leaf
+        id. Only the leaf takes ``color``; ancestors created on the way are left uncoloured.
+        The caller holds the lock."""
+        segments = [segment.strip() for segment in path.split("/") if segment.strip()]
+        if not segments:
+            clean = name.strip()
+            if not clean:
+                raise ValueError("a source label needs a name or path")
+            segments = [clean]
+        parent_id: int | None = None
+        leaf_id = 0
+        accumulated = ""
+        for index, segment in enumerate(segments):
+            accumulated = segment if not accumulated else f"{accumulated}/{segment}"
+            row = self._conn.execute("SELECT id FROM labels WHERE path = ?", (accumulated,)).fetchone()
+            if row is not None:
+                leaf_id = int(row["id"])
+            else:
+                leaf_color = color if index == len(segments) - 1 else ""
+                leaf_id = self._insert_label(segment, parent_id, leaf_color, accumulated)
+            parent_id = leaf_id
+        return leaf_id
+
+    def sync_message_source_labels(self, message_id: str, source: str, source_label_ids: list[str]) -> None:
+        """Set the SOURCE-derived labels for one message: replace only the message's labels
+        that are linked to THIS source, leaving manual Bento labels and other sources'
+        labels untouched. An empty ``source_label_ids`` clears this source's labels.
+
+        RESERVED labels (the system folders and the inbox categories) are NEVER touched here: they are
+        not drawn as row chips, so a chip-based replace would wrongly drop them. They are owned by their
+        own authoritative sweeps (category-truth and the folder sweep). Without this guard the All-Mail
+        label sweep -- which scrapes rows whose chips omit the category -- would wipe category links."""
+        reserved = tuple(RESERVED_LABEL_PATHS)
+        reserved_ph = ",".join("?" for _ in reserved)
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM message_labels WHERE message_id = ? AND label_id IN"  # noqa: S608 — only ? placeholders are interpolated; values are bound params
+                " (SELECT label_id FROM label_sources WHERE source = ?)"
+                f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
+                (message_id, source, *reserved),
+            )
+            # One parameterised insert per source label (via executemany) keeps the SQL
+            # static: no formatted "IN (...)" list, nothing interpolated into the statement.
+            # label_sources is keyed (source, account, source_label_id): the SAME source id maps
+            # to a different Bento label per account, so scope the SELECT to the message's OWN
+            # account (from the messages table) or a message in account A picks up account B's label.
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                " SELECT ?, label_id FROM label_sources WHERE source = ? AND source_label_id = ?"
+                " AND account = (SELECT account FROM messages WHERE message_id = ?)",
+                [(message_id, source, source_label_id, message_id) for source_label_id in source_label_ids],
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _source_id_behind(thread_id: str, source: str) -> str | None:
+        """The source's own id behind a Bento thread id (``gmail:<id>`` -> ``<id>``), or None for a
+        thread of another source or a derived one the extension cannot locate at the source. Shared by
+        the Gmail and Messages locators: an action only mirrors to a real, source-locatable thread."""
+        prefix = source + ":"
+        if thread_id.startswith(prefix) and not thread_id.startswith(prefix + "derived:"):
+            return thread_id[len(prefix) :] or None
+        return None
+
+    @classmethod
+    def _gmail_thread_id(cls, thread_id: str) -> str | None:
+        """The real Gmail thread id behind a Bento thread id, or None for a derived or
+        non-Gmail thread the extension cannot locate in Gmail."""
+        return cls._source_id_behind(thread_id, "gmail")
+
+    @classmethod
+    def _messages_thread_id(cls, thread_id: str) -> str | None:
+        """The Google Messages conversation id behind a Bento thread id, or None for a non-Messages
+        thread. The extension locates the conversation by this id in the open Messages tab to mirror
+        an archive/read back (Messages step 3). A derived id (never minted for Messages) is excluded."""
+        return cls._source_id_behind(thread_id, "messages")

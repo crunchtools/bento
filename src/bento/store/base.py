@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The store's base class: schema bootstrap, migrations, and the shared SQLite state."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from datetime import UTC, tzinfo
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+# Read the schema DDL off the package namespace so a test that monkeypatches
+# ``bento.store._FTS_SCHEMA`` (test_store_works_without_fts5) still reaches it, as it
+# did when the whole store lived in one module.
+from bento import store
+
+from ._search import _slack_cid_from_permalink
+
+log = logging.getLogger("bento.store")
+if TYPE_CHECKING:
+    from ._protocol import StoreProtocol
+
+    _Base = StoreProtocol
+else:
+    _Base = object
+
+
+class StoreBase(_Base):
+    """Shared store foundation: owns the SQLite connection and lock, runs the schema
+    bootstrap and migrations at construction, and provides ``close()``. The area mixins
+    and the composed ``Store`` build their methods on this state."""
+
+    def __init__(self, db_path: str | Path, display_tz: tzinfo = UTC) -> None:
+        # The mailbox's timezone, used to read Gmail's offset-less list dates before a message's
+        # real Date header is backfilled. UTC by default; the serve command passes the configured
+        # zone so pre-backfill rows sort by the user's local time, not UTC.
+        self._display_tz = display_tz
+        self._path = str(db_path)
+        if self._path != ":memory:":
+            Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(store._SCHEMA)
+            self._migrate()
+            try:
+                self._conn.executescript(store._FTS_SCHEMA)
+                self._fts = True
+                self._migrate_fts()
+            except sqlite3.OperationalError:
+                # A SQLite without the FTS5 module: the store still works, just unindexed.
+                self._fts = False
+            self._derive_body_text_from_html()
+            self._clear_thread_level_summaries()
+            self._conn.commit()
+        self._ensure_folder_labels()
+        # Repair any thread whose replies were stamped with the thread's first message (the om
+        # permmsgid bug), so the per-message backfill refills each reply with its own source. Takes
+        # its own lock, so it runs after the init block. Idempotent and self-limiting.
+        self.repair_duplicated_gmail_bodies()
+        # Re-derive sender/recipients/timestamp and the thread-size estimate for rows that ALREADY
+        # hold real source: a row backfilled before set_message_body re-derived identity kept the list
+        # row's conversation-level sender (a reply showing the thread's displayed name, never "me") and
+        # had expected_count 0 (so the enumeration worklist never noticed its missing siblings). Both
+        # are recomputed from the row's own stored eml. Idempotent and self-limiting.
+        self._resync_identity_from_eml()
+        # Add the first message of every short thread that is missing it (the thread hex IS the first
+        # message's id). Runs after the resync so expected_count is set and short threads are visible;
+        # the backfill then fills each. Idempotent and self-limiting.
+        self.ensure_first_message_rows()
+
+    def _migrate(self) -> None:  # noqa: C901, PLR0912, PLR0915 -- schema migration: one guarded branch per additive column
+        """Bring an existing db's schema up to date. ``CREATE TABLE IF NOT EXISTS`` never
+        touches a table that already exists, so a column added after a db was created has to
+        be ALTERed in. Idempotent: it only adds a column that is absent. The caller holds the
+        lock and will commit."""
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
+        if "ts_utc" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN ts_utc TEXT NOT NULL DEFAULT ''")
+        if "in_inbox" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN in_inbox INTEGER NOT NULL DEFAULT 1")
+        if "unread" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
+        if "inbox_reason" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN inbox_reason TEXT NOT NULL DEFAULT ''")
+        if "inbox_changed_at" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN inbox_changed_at TEXT NOT NULL DEFAULT ''")
+        if "reactions" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''")
+        if "chip" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN chip TEXT NOT NULL DEFAULT ''")
+        if "archived_at" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''")
+        if "permalink" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN permalink TEXT NOT NULL DEFAULT ''")
+        if "avatar_url" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
+        if "backfill_tried_at" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN backfill_tried_at TEXT NOT NULL DEFAULT ''")
+        if "expected_count" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN expected_count INTEGER NOT NULL DEFAULT 0")
+        if "body_collisions" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN body_collisions INTEGER NOT NULL DEFAULT 0")
+        if "body_misses" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN body_misses INTEGER NOT NULL DEFAULT 0")
+        if "photos" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN photos TEXT NOT NULL DEFAULT ''")
+        action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
+        if "attempts" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if "retries" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
+        if "retry_after" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN retry_after TEXT NOT NULL DEFAULT ''")
+        account_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
+        if "lookback_days" not in account_cols:
+            # Nullable: NULL inherits the global sync_window_days (see the accounts schema note).
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN lookback_days INTEGER")
+        if "default_tab" not in account_cols:
+            # '' inherits the per-source default (gmail->summary, slack->original); see
+            # effective_default_tab. Which reading tab opens first for this account's conversations.
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN default_tab TEXT NOT NULL DEFAULT ''")
+        if "summarizer_model" not in account_cols:
+            # '' uses the provider's role default; the provider is derived from the address.
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN summarizer_model TEXT NOT NULL DEFAULT ''")
+        if "drafter_model" not in account_cols:
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN drafter_model TEXT NOT NULL DEFAULT ''")
+        if "status" not in account_cols:
+            # Every account that predates approval was one Scott already uses: it stays approved.
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'")
+        if "memory_server" not in account_cols:
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN memory_server TEXT")
+        if "newsletter_enabled_at" not in account_cols:
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN newsletter_enabled_at TEXT NOT NULL DEFAULT ''")
+        nugget_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(newsletter_nuggets)")}
+        nugget_additions = {
+            "url": "ALTER TABLE newsletter_nuggets ADD COLUMN url TEXT NOT NULL DEFAULT ''",
+            "memory_text": "ALTER TABLE newsletter_nuggets ADD COLUMN memory_text TEXT NOT NULL DEFAULT ''",
+            "tags": "ALTER TABLE newsletter_nuggets ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'",
+        }
+        for column, statement in nugget_additions.items():
+            if column not in nugget_cols:
+                self._conn.execute(statement)
+        # label_sources gains `account`: Gmail labels are per-account, so a full catalog sync must
+        # attribute each source label to the account whose nav it came from (and reconcile that
+        # account's labels in isolation). Legacy rows predate per-account catalogs -> account=''.
+        # The PK moves to (source, account, source_label_id); SQLite can't alter a PK in place, so
+        # the table is rebuilt. It is a derived mapping (rebuilt on the next sweep), so this is safe.
+        label_source_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(label_sources)")}
+        if label_source_cols and "account" not in label_source_cols:
+            self._conn.executescript(
+                """
+                CREATE TABLE label_sources_new (
+                    label_id        INTEGER NOT NULL,
+                    source          TEXT NOT NULL,
+                    account         TEXT NOT NULL DEFAULT '',
+                    source_label_id TEXT NOT NULL,
+                    PRIMARY KEY (source, account, source_label_id)
+                );
+                INSERT INTO label_sources_new (label_id, source, account, source_label_id)
+                    SELECT label_id, source, '', source_label_id FROM label_sources;
+                DROP TABLE label_sources;
+                ALTER TABLE label_sources_new RENAME TO label_sources;
+                """
+            )
+            # Bridge the legacy account='' rows to real accounts so the per-account label tree shows
+            # the labels at once, rather than waiting for the first complete sweep to re-key them.
+            # A label with mail: attribute to the Gmail account carrying the most of it. A label with
+            # no mail (most of the customer/team tree): attribute to the primary Gmail account -- the
+            # one with the most labelled Gmail mail -- so the full tree lands under it. A later
+            # complete sweep reconciles any of this precisely. COALESCE keeps account NOT NULL when no
+            # Gmail mail exists at all (a fresh DB), leaving those rows '' harmlessly.
+            self._conn.execute(
+                """
+                UPDATE label_sources SET account = COALESCE((
+                    SELECT m.account FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
+                    WHERE ml.label_id = label_sources.label_id AND m.source = 'gmail'
+                    GROUP BY m.account ORDER BY COUNT(*) DESC LIMIT 1
+                ), '')
+                WHERE source = 'gmail' AND account = ''
+                """
+            )
+            primary = self._conn.execute(
+                """
+                SELECT m.account FROM messages m JOIN message_labels ml ON ml.message_id = m.message_id
+                WHERE m.source = 'gmail' GROUP BY m.account ORDER BY COUNT(*) DESC LIMIT 1
+                """
+            ).fetchone()
+            if primary is not None and str(primary["account"]):
+                self._conn.execute(
+                    "UPDATE label_sources SET account = ? WHERE source = 'gmail' AND account = ''",
+                    (str(primary["account"]),),
+                )
+        label_source_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(label_sources)")}
+        if "gmail_label_id" not in label_source_cols:
+            # Nullable: unknown until the extension resolves the label's Gmail id on a relabel.
+            self._conn.execute("ALTER TABLE label_sources ADD COLUMN gmail_label_id TEXT")
+        if "gmail_id_tried_at" not in label_source_cols:
+            self._conn.execute("ALTER TABLE label_sources ADD COLUMN gmail_id_tried_at TEXT NOT NULL DEFAULT ''")
+        # #27 heal: an older extension (<= 0.3.77) misclassified Enterprise-Grid group DMs (mpim, whose
+        # id is C-prefixed like a channel) as channels, so each message landed under its own ts
+        # (thread_id 'slack:<ts>') instead of folding under the one conversation, and carried the mpim's
+        # raw 'mpdm-…' name as its chip. Re-home each such split row to 'slack:<cid>' (from its permalink)
+        # and restore the 'Group DM' chip. Idempotent: a re-homed row's thread_id no longer contains a
+        # dot, so it is not matched again. A '.' in a Slack thread_id only ever comes from a ts; a cid
+        # has none, so the LIKE cannot touch a correctly-grouped row.
+        split_rows = self._conn.execute(
+            "SELECT message_id, thread_id, permalink FROM messages"
+            " WHERE source = 'slack' AND thread_id LIKE 'slack:%.%'"
+            " AND (chip LIKE '#mpdm-%' OR chip = 'Group DM')"
+        ).fetchall()
+        rehomed = 0
+        for row in split_rows:
+            cid = _slack_cid_from_permalink(str(row["permalink"]))
+            if not cid or f"slack:{cid}" == str(row["thread_id"]):
+                continue
+            self._conn.execute(
+                "UPDATE messages SET thread_id = ?, chip = 'Group DM' WHERE message_id = ?",
+                (f"slack:{cid}", row["message_id"]),
+            )
+            rehomed += 1
+        if rehomed:
+            log.info("store: re-homed %d split Slack group-DM message(s) to their conversation", rehomed)
+
+        # Index the GET /api/sync change feed's scan (rows whose inbox membership changed after a
+        # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
+        # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+
+    def _migrate_fts(self) -> None:
+        """Rebuild the FTS index when its columns are out of date (e.g. to_line was added for search).
+        FTS content is fully derived from ``messages``, so a drop-and-reindex is safe. The caller holds
+        the lock and will commit. No-op when the index already has the current columns."""
+        have = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages_fts)")}
+        if "to_line" in have:
+            return
+        self._conn.execute("DROP TABLE messages_fts")
+        self._conn.executescript(store._FTS_SCHEMA)
+        self._conn.execute(
+            "INSERT INTO messages_fts (message_id, subject, from_name, from_address, to_line,"
+            " body_text, snippet)"
+            " SELECT message_id, subject, from_name, from_address, to_line, body_text, snippet"
+            " FROM messages"
+        )
+
+    @property
+    def has_fts(self) -> bool:
+        """True when this build's SQLite has FTS5 and the index is live."""
+        return self._fts
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection. The store is unusable afterwards."""
+        with self._lock:
+            self._conn.close()
