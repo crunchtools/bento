@@ -72,6 +72,13 @@ _cache: dict[tuple[str, str], dict[str, Any]] = {}
 # The built-in fallback is EMPTY (fail-closed); the real allowlist comes from settings.
 PERSONAL_ACCOUNTS_DEFAULT: tuple[str, ...] = ()
 
+# The one fixed Google Messages account (SMS/RCS). Texts are private data, so for this source the
+# bad failure is REVERSED from the Red Hat case: leaking a text to a WORK model (Vertex) is the bad
+# failure, so the Messages account is personal BY DESIGN -- always OpenRouter, never Vertex -- and
+# fails closed to NO AI (no summary) when OpenRouter is unconfigured, exactly like any personal
+# account with no key (see read_openrouter_key). The scraper hard-codes this same account id.
+MESSAGES_ACCOUNT = "messages"
+
 
 def personal_accounts(settings: dict[str, Any]) -> set[str]:
     """The allowlist of OpenRouter (personal) accounts, lower-cased. ``settings['openrouter_accounts']``
@@ -84,9 +91,11 @@ def personal_accounts(settings: dict[str, Any]) -> set[str]:
 
 
 def is_personal(address: str, settings: dict[str, Any]) -> bool:
-    """True only when ``address`` is on the explicit personal allowlist -> OpenRouter-only. Every
-    other account (Red Hat, Slack, unknown, future) is False -> Vertex-only. Fail-closed."""
-    return (address or "").strip().lower() in personal_accounts(settings)
+    """True only when ``address`` is on the explicit personal allowlist -> OpenRouter-only, OR it is
+    the fixed Messages account (texts are personal by design). Every other account (Red Hat, Slack,
+    unknown, future) is False -> Vertex-only. Fail-closed."""
+    addr = (address or "").strip().lower()
+    return addr == MESSAGES_ACCOUNT or addr in personal_accounts(settings)
 
 
 def provider_for(address: str, settings: dict[str, Any]) -> str:

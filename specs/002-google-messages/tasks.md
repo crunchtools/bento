@@ -23,7 +23,7 @@
 
 ## Tasks — Step 2 (read-only ingest)
 
-- [ ] **T1 — Live-tab read-path probe (diagnostic, no shipped code).** On Scott's
+- [x] **T1 — Live-tab read-path probe (diagnostic, no shipped code).** On Scott's
       open `messages.google.com/web` tab, confirm which read path works and capture
       what the current client exposes: the DOM structure of the conversation list and
       an open conversation (selectors for sender name, text, timestamp, unread/archive
@@ -35,8 +35,21 @@
   - Test: a throwaway diagnostic run (like `slack-api.js`'s `probe()`), results
     recorded here; not a CI test
   - Depends on: — (this design merged)
+  - **Result (a2760, live on Dolza, counts/flags only):** DOM scrape is the read
+    path. List item `mws-conversation-list-item > a.list-item`,
+    `href=/web/conversations/<id>` (an ~18-char opaque token — the stable
+    conversation id and `source_thread_id`); name `[data-e2e-conversation-name]`;
+    unread `a[data-e2e-is-unread="true"]`; group `mws-group-avatar` vs
+    `mws-conversation-avatar`; snippet `mws-conversation-snippet`. Open conversation:
+    `mws-message-wrapper` (skip `mws-tombstone-message-wrapper`); text
+    `mws-text-message-part`/`.text-msg-content`; self an `.outgoing` class; per-message
+    id a descendant `[data-id]`-type attr. **No machine-readable timestamp anywhere**
+    (`[datetime]`/title/aria all absent) — only rendered text, so time is parsed
+    best-effort. The page does **not** show Scott's own number (no `tel:` href, none in
+    the app bar), so one fixed `messages` account is used. `g_crypto_msg_enc_key`/
+    `g_crypto_msg_hmac` are **absent** (names drifted) — moot for DOM scrape.
 
-- [ ] **T2 — Make `"messages"` a known source, server-side.** Add `"messages"` to
+- [x] **T2 — Make `"messages"` a known source, server-side.** Add `"messages"` to
       `KNOWN_SOURCES` (`eml.py:31`); add it to the `/api/inbox-truth` source
       whitelist (`webserver.py:1862`); give it Slack-style DM rendering (the
       `source == "slack"` branches in `store.py` `get_thread` title/participants
@@ -48,7 +61,7 @@
     to gmail), composes an `.eml`, and renders DM-style with no subject
   - Depends on: —
 
-- [ ] **T3 — `messages-content.js` scraper + manifest wiring.** New ISOLATED-world
+- [x] **T3 — `messages-content.js` scraper + manifest wiring.** New ISOLATED-world
       content script registering `Bento.start("messages", scrapeAll, enrich)`; scrape
       the rendered conversation list and open conversation into Bento rows (grouping
       by conversation id, `from_name` → number fallback, `self` marking, `chip`,
@@ -60,7 +73,7 @@
     names/numbers, P2), assert the rows and the one-thread-per-conversation grouping
   - Depends on: T1 (selectors), T2 (server accepts the source)
 
-- [ ] **T4 — From/identity for phone-number senders.** Ensure `from_name` is always
+- [x] **T4 — From/identity for phone-number senders.** Ensure `from_name` is always
       populated (name where known, else number) so the From column is never blank
       given the server's email-shaped helpers don't fire for a number
       (`store.py:868`,`:2340`); mark Scott's outgoing texts `from_address:"self"`.
@@ -69,13 +82,13 @@
     renders as "me"
   - Depends on: T3
 
-- [ ] **T5 — Read/unread state on the item.** Carry the conversation's unread state
+- [x] **T5 — Read/unread state on the item.** Carry the conversation's unread state
       (`unread`) from the DOM onto the row and assert it reaches the stored message.
   - Proves: spec AC "read/unread state reflected on the item"
   - Test: server test — an unread conversation ingests as unread
   - Depends on: T3
 
-- [ ] **T6 — Counts-only diagnostics.** A per-scrape diag (conversation count,
+- [x] **T6 — Counts-only diagnostics.** A per-scrape diag (conversation count,
       message count, has-name, unread count, which read path matched) with **no text
       and no phone number**, routed `BENTO_DIAG` → `/api/diag` like Slack's.
   - Proves: spec AC "no message text / no phone number in any log; diags counts only"
@@ -83,7 +96,7 @@
     fixture with known content
   - Depends on: T3
 
-- [ ] **T7 — Inbox membership + reconciliation.** Post `BENTO_INBOX_TRUTH`
+- [x] **T7 — Inbox membership + reconciliation.** Post `BENTO_INBOX_TRUTH`
       (`source:"messages"`) so conversations show in the inbox and an add-only quick
       pass keeps new ones appearing (new rows default **out** of the inbox,
       `store.py:1592`); a conversation archived in Bento is not resurrected (the

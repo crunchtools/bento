@@ -276,11 +276,15 @@ def _cors_headers(origin: str | None) -> dict[str, str]:
     return {}
 
 
-# The long-poll runs in the content scripts of the open Gmail and Slack tabs, so its requests carry
-# the page's origin, not the extension's: without a grant for those two origins Chrome hides every
-# answer from the script, and the server's poke (sync, sweep, reload) never reaches the extension.
-# Only these two paths are opened to them: they return flags, never mail.
-_PAGE_CHANNEL_ORIGINS = ("https://mail.google.com", "https://app.slack.com")
+# The long-poll runs in the content scripts of the open Gmail, Slack and Messages tabs, so its
+# requests carry the page's origin, not the extension's: without a grant for those origins Chrome
+# hides every answer from the script, and the server's poke (sync, sweep, reload) never reaches the
+# extension. Only these two paths are opened to them: they return flags, never mail.
+_PAGE_CHANNEL_ORIGINS = (
+    "https://mail.google.com",
+    "https://app.slack.com",
+    "https://messages.google.com",
+)
 _PAGE_CHANNEL_PATHS = ("/api/sync/wait", "/api/sync/handled")
 
 
@@ -1403,7 +1407,7 @@ class BentoApp:
         has backed it). Counts honour the ACCOUNT's own lookback window."""
         since = self._window_since_for(address)
         if folder_id == "inbox":
-            if kind == "slack":
+            if kind in ("slack", "messages"):
                 return self._store.count_threads(inbox_only=True, since=since, accounts=[address])
             return self._store.count_primary_unread(address, "gmail", since=since)
         if folder_id == "allmail":
@@ -1428,7 +1432,7 @@ class BentoApp:
             if not account.enabled:
                 continue
             addr = account.address
-            folder_defs = self._SLACK_FOLDERS if account.kind == "slack" else self._ACCOUNT_FOLDERS
+            folder_defs = self._SLACK_FOLDERS if account.kind in ("slack", "messages") else self._ACCOUNT_FOLDERS
             folders = [
                 {
                     "id": fid,
@@ -1859,7 +1863,7 @@ class BentoApp:
         # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
         # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
         raw_source = parsed.get("source")
-        source = raw_source if raw_source in ("gmail", "slack") else "gmail"
+        source = raw_source if raw_source in ("gmail", "slack", "messages") else "gmail"
         raw_ids = parsed.get("ids")
         ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
         complete = parsed.get("complete") is True
@@ -2517,7 +2521,7 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
     if sources is not None:
         if not isinstance(sources, dict):
             return "sources must be an object"
-        for key in ("gmail", "slack"):
+        for key in ("gmail", "slack", "messages"):
             if key in sources and not isinstance(sources[key], bool):
                 return f"sources.{key} must be a boolean"
     model = partial.get("model")
@@ -2604,7 +2608,8 @@ def _account_json(account: Account, settings: dict[str, object]) -> dict[str, ob
         # Which reading tab opens first for this account's conversations. ``default_tab`` is the raw
         # setting ('' = inherit); ``default_tab_effective`` resolves the per-source default the UI uses.
         "default_tab": account.default_tab,
-        "default_tab_effective": account.default_tab or ("original" if account.kind == "slack" else "summary"),
+        "default_tab_effective": account.default_tab
+        or ("original" if account.kind in ("slack", "messages") else "summary"),
         # Per-account AI model overrides ('' = provider's role default). ``provider`` is derived from
         # the address fail-closed (personal allowlist -> OpenRouter, else Vertex); the picker loads the
         # matching model list from /api/models?account=, and a PATCH id must match this provider.
