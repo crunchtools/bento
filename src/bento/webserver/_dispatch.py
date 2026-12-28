@@ -47,6 +47,14 @@ class AppBase(_Base):
     """The router: holds the store, the MCP server, the asset directories, and routes each request."""
 
     def __init__(self, store: Store, *, web_dir: Path, extension_dir: Path, version: str) -> None:
+        """Build the app over its backing state.
+
+        ``store`` is the SQLite-backed message store every handler reads and writes (and the MCP
+        server shares). ``web_dir`` is the directory of built web-UI assets served at ``/`` and
+        ``/static/`` (resolved once, so ``_static`` can refuse paths that escape it). ``extension_dir``
+        is the unpacked Chrome extension, zipped on the fly for ``/extension/bento-chrome.zip``.
+        ``version`` is the running build's version: it is handed to the MCP server and is the version
+        the served manifest is compared against to gate or reload a stale extension."""
         self._store = store
         self._web_dir = web_dir.resolve()
         self._extension_dir = extension_dir
