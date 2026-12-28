@@ -39,6 +39,7 @@ def _text(
     source_thread_id: str = _CID,
     from_name: str = "Alex",
     from_address: str = "alex",
+    to: str = "",
     subject: str = "hi",
     chip: str = "DM",
     ts: float = _PAST_TS,
@@ -52,6 +53,7 @@ def _text(
         source_thread_id=source_thread_id,
         from_name=from_name,
         from_address=from_address,
+        to=to,
         subject=subject,
         chip=chip,
         ts=ts,
@@ -127,6 +129,33 @@ def test_group_dm_renders_with_every_other_party(store: Store) -> None:
     # Group DM: the chip lists the other parties and the title carries the latest non-self line.
     assert detail.title == "Group DM: Alex, Bri — On it"
     assert detail.participants == ("Alex", "Bri", "me")
+
+
+# ---- 3b. the inbox list's name column names the contact, never a bare "me" ----
+
+
+def test_list_name_names_the_contact_when_the_only_line_is_mine(store: Store) -> None:
+    # The common case behind a2771: a text conversation whose one stored row is Scott's own.
+    # The sender is "me"; the contact rides the row's recipients (to_line).
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text("m1", from_name="me", from_address="self", to="Jordan", subject="running late", ts=_PAST_TS)],
+    )
+    row = store.list_threads()[0]
+    # Gmail-style "contact, me" -- never the bare "me" the screenshot showed.
+    assert row.participants == ("Jordan", "me")
+
+
+def test_list_name_puts_the_contact_first_and_me_last(store: Store) -> None:
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text("m1", from_name="Alex", from_address="alex", to="Alex", subject="dinner?", ts=_PAST_TS),
+            _text("m2", from_name="me", from_address="self", to="Alex", subject="sure", ts=_PAST_TS + 60),
+        ],
+    )
+    row = store.list_threads()[0]
+    assert row.participants == ("Alex", "me")
 
 
 # ---- 4. unread ingests as unread --------------------------------------------
