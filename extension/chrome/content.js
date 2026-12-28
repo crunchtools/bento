@@ -4,9 +4,22 @@
 // Reads the currently-rendered thread list from the DOM; sends nothing but
 // message fields, never cookies or tokens.
 
+// The reply for an apply-batch that found the Gmail tab not ready: NOTHING in the batch was tried,
+// so each action is reported retry:true. That tells the server to HOLD it pending (with a backoff)
+// rather than fail it -- see hold_action_not_ready server-side -- so the action applies once the tab
+// is ready instead of bouncing the mail back into the inbox. Pure and exported for node:test.
+function bentoNotReadyResults(actions) {
+  return (Array.isArray(actions) ? actions : []).map(function (a) {
+    return { id: a.id, ok: false, retry: true, error: "Gmail session not ready" };
+  });
+}
+
 (function () {
   "use strict";
 
+  // Required under node:test (no browser) only for the pure export below; skip all browser wiring so
+  // requiring the file never touches window.
+  if (typeof window === "undefined") return;
   // Needs common.js; guard against double-start on re-injection.
   if (!window.Bento || window.__bentoGmailStarted) return;
   window.__bentoGmailStarted = true;
@@ -1300,7 +1313,8 @@
       actionDiag({ step: "batch", count: actions.length });
       gm("ready").then(function (state) {
         if (!state.ready) {
-          return actions.map(function (a) { return { id: a.id, ok: false, error: "Gmail session not ready" }; });
+          actionDiag({ step: "not-ready", count: actions.length });
+          return bentoNotReadyResults(actions);
         }
         var chain = Promise.resolve();
         actions.forEach(function (a) {
@@ -1353,3 +1367,7 @@
 
   Bento.start("gmail", scrapeGmail, enrichGmail);
 })();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { notReadyResults: bentoNotReadyResults };
+}

@@ -2063,8 +2063,10 @@ class BentoApp:
         return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response:
-        """The extension reports the outcome of each mirrored action. A failure is retried, then
-        rolls Bento back."""
+        """The extension reports the outcome of each mirrored action. A Gmail refusal is retried a
+        few times, then rolls Bento back. A ``retry`` result (the account's Gmail tab was not ready,
+        so nothing was attempted) is held pending with a backoff instead, and only fails after it
+        has waited out its budget -- so a tab that is briefly not ready never bounces the mail back."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -2079,6 +2081,9 @@ class BentoApp:
             if isinstance(raw_id, bool) or not isinstance(raw_id, int):
                 continue
             ok = bool(item.get("ok"))
+            # A not-ready Gmail tab reports retry=true: transient, so hold the action rather than
+            # spending one of its (terminal) refusal tries.
+            retry = bool(item.get("retry"))
             error = item.get("error")
             # Item 6 dry-run: the extension reports what it WOULD have stripped; log it for the UI.
             dry = item.get("dry_run_labels")
@@ -2088,7 +2093,10 @@ class BentoApp:
             label_ids = item.get("label_ids")
             if isinstance(label_ids, dict) and label_ids:
                 self._store.record_gmail_label_ids(raw_id, label_ids)
-            summary = self._store.complete_action(raw_id, ok, error if isinstance(error, str) else "")
+            if retry:
+                summary = self._store.hold_action_not_ready(raw_id)
+            else:
+                summary = self._store.complete_action(raw_id, ok, error if isinstance(error, str) else "")
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)

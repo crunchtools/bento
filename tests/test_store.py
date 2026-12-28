@@ -1152,6 +1152,109 @@ def test_failed_action_is_retried_then_rolled_back(store: Store) -> None:
     assert store.pending_actions("worker@example.com") == []
 
 
+def _rearm(store: Store, action_id: int) -> dict[str, object]:
+    """Clear a held action's backoff (so pending_actions offers it again without waiting) and hand
+    it back out, mimicking the next drain after the backoff elapsed."""
+    store._conn.execute("UPDATE actions SET retry_after = '' WHERE id = ?", (action_id,))
+    store._conn.commit()
+    [action] = store.pending_actions("worker@example.com")
+    return action
+
+
+def test_not_ready_tab_holds_the_action_without_spending_a_refusal_try(store: Store) -> None:
+    # "Gmail tab not ready" means the batch was never attempted. It must NOT burn one of the three
+    # terminal refusal tries: the action stays queued (backing off) and Bento is never rolled back,
+    # so the mail does not bounce back into the inbox while the tab is still loading.
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("worker@example.com")
+    for _ in range(ACTION_MAX_ATTEMPTS + 2):  # far more than the refusal budget
+        summary = store.hold_action_not_ready(action["id"])
+        assert summary is not None and summary["state"] == "queued"
+        # Backing off: not handed out again until retry_after passes.
+        assert store.pending_actions("worker@example.com") == []
+        action = _rearm(store, action["id"])
+    # The tab comes up and the write lands: done, and no refusal try was ever spent.
+    assert store.complete_action(action["id"], ok=True)["state"] == "done"
+
+
+def test_not_ready_holds_do_not_eat_the_refusal_budget(store: Store) -> None:
+    # After holding for a not-ready tab, a genuine Gmail refusal still gets the FULL refusal budget.
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("worker@example.com")
+    store.hold_action_not_ready(action["id"])
+    action = _rearm(store, action["id"])
+    states = []
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        states.append(store.complete_action(action["id"], ok=False, error="Gmail refused")["state"])
+        if states[-1] == "queued":
+            [action] = store.pending_actions("worker@example.com")
+    assert states == ["queued"] * (ACTION_MAX_ATTEMPTS - 1) + ["failed"]
+
+
+def test_not_ready_action_eventually_fails_after_max_retries(store: Store) -> None:
+    # A tab that never comes ready can't hold the action forever: after ACTION_MAX_RETRIES holds it
+    # fails and rolls Bento back, surfacing a clear reason for the UI to show.
+    from bento.store import ACTION_MAX_RETRIES
+
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("worker@example.com")
+    final = None
+    for _ in range(ACTION_MAX_RETRIES):
+        final = store.hold_action_not_ready(action["id"])
+        if final["state"] == "queued":
+            action = _rearm(store, action["id"])
+    assert final is not None and final["state"] == "failed"
+    assert store.pending_actions("worker@example.com") == []
+    [(result,)] = store._conn.execute("SELECT result FROM actions WHERE id = ?", (action["id"],)).fetchall()
+    assert "ready" in result
+
+
+def test_not_ready_action_aged_past_the_window_is_failed(store: Store) -> None:
+    # A tab that is never ready can't hold mail forever: once the action has waited ACTION_RETRY_WINDOW
+    # the next hold gives up, even though it is nowhere near ACTION_MAX_RETRIES holds.
+    from bento.store import ACTION_MAX_RETRIES, ACTION_RETRY_WINDOW
+
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("worker@example.com")
+    aged = (datetime.now(UTC) - ACTION_RETRY_WINDOW - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE actions SET created_at = ? WHERE id = ?", (aged, action["id"]))
+    store._conn.commit()
+    summary = store.hold_action_not_ready(action["id"])
+    assert summary is not None and summary["state"] == "failed"
+    [(retries,)] = store._conn.execute("SELECT retries FROM actions WHERE id = ?", (action["id"],)).fetchall()
+    assert retries < ACTION_MAX_RETRIES  # it aged out, it did not run out of tries
+    assert store.pending_actions("worker@example.com") == []
+
+
+def test_held_action_returns_to_the_queue_once_its_backoff_elapses(store: Store) -> None:
+    # The backoff boundary: a held action is withheld while retry_after is in the future (so a
+    # not-ready tab is not re-hammered every drain) and handed out again the moment it has passed.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("worker@example.com")
+    store.hold_action_not_ready(action["id"])
+
+    future = (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
+    store._conn.execute("UPDATE actions SET retry_after = ? WHERE id = ?", (future, action["id"]))
+    store._conn.commit()
+    assert store.pending_actions("worker@example.com") == []
+    assert store.accounts_with_pending_actions() == []
+
+    past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    store._conn.execute("UPDATE actions SET retry_after = ? WHERE id = ?", (past, action["id"]))
+    store._conn.commit()
+    assert store.accounts_with_pending_actions() == ["worker@example.com"]
+    assert [a["id"] for a in store.pending_actions("worker@example.com")] == [action["id"]]
+
+
 def test_inbox_read_lagging_a_trash_does_not_bring_the_thread_back(store: Store) -> None:
     # Trashed in Bento while it knew only m1; the next read lists the thread (Gmail's search lags the
     # trash) and brings m3, a row Bento has not seen. m3 must not put the thread back in the inbox.
