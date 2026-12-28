@@ -66,9 +66,10 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
     await page.click(".bento-mtoolbar .bento-back-btn");
     await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
   }
+  // Match the Slack DM by its own text, not the shared "DM" chip (the Messages DM carries one too).
   const slackRow = page
     .locator("li.bento-thread")
-    .filter({ hasText: /Rhenshal|ping on the thing|on it, sending|DM/i })
+    .filter({ hasText: /Rhenshal|ping on the thing|on it, sending/i })
     .first();
   await expect(slackRow).toBeVisible(); // the Slack DM row must actually exist
   await slackRow.click();
@@ -193,6 +194,41 @@ test("flow 7: the detail view opens at phone width", async ({ page }) => {
   await openList(page);
   await page.locator("li.bento-thread").first().click();
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+});
+
+// Google Messages is a read-only chat source, treated like Slack. Settings must name the account
+// "Messages" (not "Gmail"), and a text thread must open as a read-only chat: no bottom reply pills,
+// no per-message Reply, but the Bento-local Move-to still present.
+test("flow 9: Messages is labelled 'Messages' in Settings and opens with no reply box", async ({ page }) => {
+  await openList(page);
+
+  // Settings → Accounts names the Messages account "Messages".
+  await page.locator("#settings-btn").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(false);
+  await expect(
+    page.locator("#settings-view .bento-account-row__kind-text", { hasText: /^Messages$/ }),
+  ).toHaveCount(1);
+  // The kind label must not be the old wrong "Gmail" for all three accounts: Gmail, Slack, Messages.
+  await expect(page.locator("#settings-view .bento-account-row__kind-text", { hasText: /^Slack$/ }))
+    .toHaveCount(1);
+
+  // Open the Messages conversation and confirm it is a read-only chat.
+  await openList(page);
+  const msgRow = page
+    .locator("li.bento-thread")
+    .filter({ hasText: /no worries, see you then|running late|Jordan/i })
+    .first();
+  await expect(msgRow).toBeVisible();
+  await msgRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await expect(page.locator("#detail-view")).toContainText(/running late|no worries, see you then/i);
+
+  // No reply box: no bottom reply pills and no per-message Reply control.
+  await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(0);
+  await expect(page.locator('#detail-view [aria-label="Reply"], #detail-view [title="Reply"]'))
+    .toHaveCount(0);
+  // But chat is still archivable/movable from Bento.
+  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
 });
 
 // Move-to is a composite: it labels the thread AND archives it. The label commits at once, but the

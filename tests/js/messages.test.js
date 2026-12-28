@@ -107,6 +107,33 @@ test("listRow: shape, chip, unread, and a colon-free 'L' id", () => {
   assert.equal(listRow({ cid: "c1", group: true, snippet: "x" }, NOW).chip, "Group DM");
 });
 
+test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the stored text", () => {
+  const own = listRow({ cid: "c1", name: "Alice", snippet: "You: see you soon", whenText: "" }, NOW);
+  assert.equal(own.from_name, "me");
+  assert.equal(own.from_address, "self");
+  assert.equal(own.snippet, "see you soon");   // prefix stripped from snippet
+  assert.equal(own.body_text, "see you soon"); // and body_text
+  assert.equal(own.subject, "see you soon");   // and subject
+
+  // The id is seeded on the RAW name + UNSTRIPPED snippet (what it was before this fix), so an
+  // already-stored row upserts in place. Proof: it is NOT the id the stripped text would mint.
+  const stripped = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "" }, NOW);
+  assert.notEqual(own.source_message_id, stripped.source_message_id);
+});
+
+test("listRow: a non-'You:' preview keeps the contact as sender and is untouched", () => {
+  const row = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "" }, NOW);
+  assert.equal(row.from_name, "Alice");
+  assert.equal(row.from_address, "");
+  assert.equal(row.snippet, "see you soon");
+
+  // "You" not immediately followed by a colon + whitespace must never trigger the rule.
+  const youish = listRow({ cid: "c1", name: "Bob", snippet: "You should see this", whenText: "" }, NOW);
+  assert.equal(youish.from_name, "Bob");
+  assert.equal(youish.from_address, "");
+  assert.equal(youish.snippet, "You should see this");
+});
+
 test("listRow: ts present for an absolute whenText, absent for a drifting/empty one", () => {
   const abs = listRow({ cid: "c1", snippet: "hi", whenText: "12/25/24" }, NOW);
   assert.equal(typeof abs.ts, "number");

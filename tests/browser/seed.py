@@ -3,8 +3,9 @@
 Seeds a throwaway Bento DB with data shaped like a real inbox so the seven flows
 have something honest to drive: 52 Gmail threads (two pages at PAGE_SIZE 50, so
 paging and back-from-page-2 are exercised), one @Action thread, an Acme customer
-label for the label/move pickers, and a two-message Slack DM (so Move-to and the
-detail view work for Slack too). Throwaway data only -- no real mail.
+label for the label/move pickers, a two-message Slack DM (so Move-to and the
+detail view work for Slack too), and a two-message Google Messages DM (so the
+read-only chat behaviour is exercised). Throwaway data only -- no real mail.
 
 Usage: python seed.py <db_path>
 Requires bento on the path (installed, or PYTHONPATH=.../src).
@@ -119,6 +120,10 @@ def seed(db_path: str) -> None:
         "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
         "VALUES (2, 'slack', 'slack', 'Slack', ' ', 1)"
     )
+    c.execute(
+        "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
+        "VALUES (3, 'messages', 'messages', 'Messages', ' ', 1)"
+    )
 
     arow = c.execute("SELECT id FROM labels WHERE path = '@Action'").fetchone()
     act_id = arow[0] if arow else st.create_label("@Action").id
@@ -169,8 +174,31 @@ def seed(db_path: str) -> None:
             },
         )
 
+    # A 2-message Google Messages DM so the read-only chat behaviour (no reply box, Messages
+    # account label) can be exercised. One text Scott sent (self/me), one from the contact.
+    for j, (name, addr, body) in enumerate(
+        [("me", "self", "running late, 10 min"), ("Jordan", "", "no worries, see you then")]
+    ):
+        _insert_message(
+            st,
+            {
+                "message_id": f"messages:m{j}",
+                "thread_id": "messages:c-rb42",
+                "source": "messages",
+                "account": "messages",
+                "unread": 1 if j == 1 else 0,
+                "from_name": name,
+                "from_address": addr,
+                "subject": body,
+                "chip": "DM",
+                "permalink": "",
+                "label_ids": [],
+                "ts": f"2026-12-21T1{j}:00:00+00:00",
+            },
+        )
+
     c.commit()
-    print(f"seeded 52 gmail + 1 slack DM (2 msgs); @Action id {act_id} Acme id {acme}")
+    print(f"seeded 52 gmail + 1 slack DM (2 msgs) + 1 messages DM (2 msgs); @Action id {act_id} Acme id {acme}")
 
 
 if __name__ == "__main__":

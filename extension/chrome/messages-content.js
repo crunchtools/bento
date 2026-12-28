@@ -37,6 +37,18 @@ function bentoMsgToSnippet(body) {
   return one.length > MESSAGES_SNIPPET_LEN ? one.slice(0, MESSAGES_SNIPPET_LEN) : one;
 }
 
+// Google Messages prefixes a conversation's LIST preview with "You: " when the latest line is one
+// Scott sent. Detect that, and strip the prefix from displayed text. True only for the list preview;
+// the open conversation marks an outgoing bubble structurally (f.outgoing), so this never applies
+// there. The match is "You:" followed by whitespace (the snippet is already collapsed and trimmed).
+var BENTO_MSG_YOU_PREFIX = /^You:\s/;
+function bentoMsgIsOwnPreview(snippet) {
+  return BENTO_MSG_YOU_PREFIX.test(snippet || "");
+}
+function bentoMsgStripYouPrefix(snippet) {
+  return (snippet || "").replace(/^You:\s+/, "");
+}
+
 function bentoMsgFirstLineOf(body) {
   var lines = (body || "").split("\n");
   for (var i = 0; i < lines.length; i++) {
@@ -149,17 +161,23 @@ function bentoMsgListRow(f, nowDate) {
   var name = f.name || "";
   var snippet = bentoMsgToSnippet(f.snippet || "");
   var parsed = bentoMsgParseWhen(f.whenText || "", nowDate);
+  // A "You: …" preview is a line Scott sent: mark it his own (self), like an outgoing bubble, and
+  // strip the prefix from the stored text. Seed the id on the RAW name and UNSTRIPPED snippet so a
+  // row already stored under the old shape upserts in place rather than duplicating.
+  var own = bentoMsgIsOwnPreview(snippet);
+  var idSeed = name + "\x1f" + snippet + "\x1f" + (parsed === null ? "" : String(parsed));
+  var shown = own ? bentoMsgStripYouPrefix(snippet) : snippet;
   return bentoMsgRow({
     cid: f.cid || "",
     prefix: "L",
-    idSeed: name + "\x1f" + snippet + "\x1f" + (parsed === null ? "" : String(parsed)),
-    from_name: name,
-    from_address: "", // a list preview has no reliable sender; the open scrape marks self
-    subject: bentoMsgFirstLineOf(snippet) || name,
+    idSeed: idSeed,
+    from_name: own ? "me" : name,
+    from_address: own ? "self" : "", // an incoming preview has no reliable sender; the open scrape marks self
+    subject: bentoMsgFirstLineOf(shown) || name,
     group: f.group,
     whenText: f.whenText,
-    snippet: snippet,
-    body_text: snippet,
+    snippet: shown,
+    body_text: shown,
     unread: !!f.unread
   }, nowDate);
 }
