@@ -163,7 +163,6 @@ pattern = "_RequestHandler"
 justification = "_RequestHandler is the BaseHTTPRequestHandler subclass that _BentoHTTPServer hands to socketserver, which constructs one per incoming connection. The construction happens inside the stdlib server loop, so the static dead-struct check cannot see it; the class is the server's entire request path, not dead code."
 classification = "by_design"
 
-
 # ---- #19 lint wave (Ashigaru a2728): ruff-required suppressions and parametrised SQL ----
 [[exceptions]]
 check = "EV001-lint_suppression"
@@ -529,7 +528,6 @@ pattern = "update_draft"
 justification = "update_draft: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
-
 # ---- #19 lint wave: singletons that are correct by design ----
 [[exceptions]]
 check = "DC008-vestigial_code"
@@ -603,21 +601,21 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "setThemeChoice"
 justification = "best-effort localStorage write of the theme; it fails only in private mode / on quota, where there is nothing to recover -- the in-memory theme still applies via applyTheme(). Logged at warning."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "watchSystemTheme"
 justification = "best-effort matchMedia listener registration; a missing matchMedia just means no live OS-theme updates. Logged at warning."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "saveUiState"
 justification = "best-effort localStorage write of per-device UI state; fails only in private mode / on quota, with nothing to recover. Logged at warning."
 classification = "by_design"
@@ -807,21 +805,21 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "prefersDark"
 justification = "Best-effort matchMedia(prefers-color-scheme) read wrapped in its own try/catch; it cannot inline into applyTheme's boolean expression without pulling the error handling inline too."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "loadUiState"
 justification = "localStorage read wrapped in try/catch for private mode; the try/catch does not inline cleanly into its caller and the name documents the persistence boundary."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "saveUiState"
 justification = "localStorage write wrapped in try/catch for private mode; same boundary as loadUiState, not inlinable as an expression."
 classification = "by_design"
@@ -1117,7 +1115,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "web/static/app-shell.js"
+path = "web/static/app-helpers.js"
 pattern = "settingCheckbox"
 justification = "settingCheckbox and switchField are parallel form-control builders (a checkbox vs a switch); they share the build-a-labelled-control shape but render different PatternFly widgets. Parallel builders, not duplication."
 classification = "by_design"
@@ -1230,3 +1228,13 @@ path = "extension/chrome/messages-content.js"
 pattern = "applyActions"
 justification = "The BENTO_APPLY_ACTIONS batch entry point: the not-ready gate (hold the whole batch) plus the serial per-action loop. Named and called from the one onMessage listener; keeping the batch orchestration a named function separates it from the message plumbing, as the Gmail path keeps applyForAccount separate."
 classification = "by_design"
+
+
+# -- a2773 web split: helpers whose callers now span files; the per-file single-use
+#    check can no longer see the cross-file callers --
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-helpers.js"
+pattern = "postJSON2"
+justification = "shared HTTP helper called from postJSON (same file) and from the draft-save path in app-compose.js; it only looks single-use because the a2773 split moved the second caller to another file. Gourmand's single-use check is per-file and cannot see it."
+classification = "gourmand_bug"
