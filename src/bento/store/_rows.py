@@ -212,8 +212,8 @@ def _first_name(from_name: str, from_address: str) -> str:
 
 
 def _is_chat(row: Any) -> bool:
-    """Whether a message row is a Slack or Messages (chat) line, not Gmail."""
-    return str(row["source"]) in ("slack", "messages")
+    """Whether a message row is a Slack, Messages or Messenger (chat) line, not Gmail."""
+    return str(row["source"]) in ("slack", "messages", "messenger")
 
 
 def _name_column(rows: list[Any]) -> tuple[str, ...]:

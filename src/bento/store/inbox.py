@@ -235,10 +235,11 @@ class InboxMixin(_Base):
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _inbox_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _inbox_truth")
             self._conn.executemany("INSERT OR IGNORE INTO _inbox_truth (mid) VALUES (?)", [(m,) for m in seen])
-            # Archive guard. Slack: Bento-local archive -- re-add only rows never archived or newer than
-            # their conversation's archive stamp, so a new message resurrects the conversation. Gmail:
-            # never resurrect a row the user archived/trashed in Bento (inbox_reason 'user:…').
-            if source in ("slack", "messages"):
+            # Archive guard. Slack / Messages / Messenger: Bento-local archive -- re-add only rows never
+            # archived or newer than their conversation's archive stamp, so a new message resurrects the
+            # conversation. Gmail: never resurrect a row the user archived/trashed in Bento (inbox_reason
+            # 'user:…').
+            if source in ("slack", "messages", "messenger"):
                 archive_guard = " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at)"
             else:
                 # Also skip a thread archived or trashed in the last 10 minutes: Gmail's search lags a
@@ -647,10 +648,11 @@ class InboxMixin(_Base):
             )
             params.append(parsed["fts_match"])
         scope = parsed["account_scope"]
-        if scope == "slack":
-            clauses += " AND m.source = 'slack'"
-        elif scope == "messages":
-            clauses += " AND m.source = 'messages'"
+        if scope in ("slack", "messages", "messenger"):
+            # A single-source scope (one chat connector): filter to that source. The scope token is the
+            # source name, validated against the allowlist in _search.py, and bound as a parameter.
+            clauses += " AND m.source = ?"
+            params.append(scope)
         elif scope in ("redhat", "personal"):
             with self._lock:
                 arows = self._conn.execute("SELECT address, kind FROM accounts").fetchall()
@@ -762,9 +764,11 @@ class InboxMixin(_Base):
         # Title, matching the list row (_THREAD_ROW_SELECT): Gmail and Slack CHANNELS use the root
         # (earliest, rows[0]); Slack DM / Group DM (chip not '#…') use the other party's latest line.
         latest = rows[-1]
-        # Messages (SMS/RCS) renders exactly like a Slack DM/Group DM: no subject, the other party's
-        # latest line as the title, DM-style header. A text conversation's chip is never '#…'.
-        is_dm_style = str(latest["source"]) in ("slack", "messages") and not str(latest["chip"]).startswith("#")
+        # Messages (SMS/RCS) and Messenger render exactly like a Slack DM/Group DM: no subject, the
+        # other party's latest line as the title, DM-style header. A chat conversation's chip is never '#…'.
+        is_dm_style = str(latest["source"]) in ("slack", "messages", "messenger") and not str(
+            latest["chip"]
+        ).startswith("#")
         if is_dm_style:
             title = next(
                 (str(r["subject"]) for r in reversed(rows) if str(r["from_address"]) != "self"),
@@ -774,7 +778,7 @@ class InboxMixin(_Base):
             # Gmail: the thread's subject -- the root's, or the first message that carries one.
             title = next((str(r["subject"]) for r in rows if str(r["subject"]).strip()), str(rows[0]["subject"]))
         participants: tuple[str, ...] = ()
-        if str(latest["source"]) in ("slack", "messages"):
+        if str(latest["source"]) in ("slack", "messages", "messenger"):
             # Slack: the conversation (channel, or who the DM is with) then its line, so the header
             # says where this is, plus everyone who posted.
             participants = tuple(

@@ -24,26 +24,28 @@
 // Pure, DOM-free source/kind helpers at module scope (outside the IIFE), exported under the node
 // guard so tests/js can cover them like the extension modules.
 //
-// A "chat" source is a conversation mirror (Slack, Google Messages), not mail: own-message detection
-// by the 'self' sender, the Original tab by default, and the same vocabulary tags a message's
-// `source` and an account's `kind`. The thread view itself is drawn the same email shape for every
-// source (one sender header with a "to …" line, same layout, same toolbar); this predicate only
-// decides the few things a chat mirror genuinely lacks (an email address to show, an email subject).
+// A "chat" source is a conversation mirror (Slack, Google Messages, Facebook Messenger), not mail:
+// own-message detection by the 'self' sender, the Original tab by default, and the same vocabulary
+// tags a message's `source` and an account's `kind`. The thread view itself is drawn the same email
+// shape for every source (one sender header with a "to …" line, same layout, same toolbar); this
+// predicate only decides the few things a chat mirror genuinely lacks (an email address, a subject).
 function bentoIsChatSource(sourceOrKind) {
-  return sourceOrKind === "slack" || sourceOrKind === "messages";
+  return sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger";
 }
 
 // Whether Bento can send into a source. The only real capability split in the thread view: Gmail and
 // Slack take a reply/draft (Slack posts it into the thread via the Slack tab), while Google Messages
-// is a read-only mirror Bento never texts into. Everything presentational is identical regardless.
+// and Facebook Messenger are read-only mirrors Bento never texts into. Everything presentational is
+// identical regardless.
 function bentoSourceCanSend(sourceOrKind) {
-  return sourceOrKind !== "messages";
+  return sourceOrKind !== "messages" && sourceOrKind !== "messenger";
 }
 
 // The human label for an account kind, shown in Settings and the connectors list.
 function bentoAccountKindLabel(kind) {
   if (kind === "slack") return "Slack";
   if (kind === "messages") return "Messages";
+  if (kind === "messenger") return "Messenger";
   return "Gmail";
 }
 

@@ -1378,3 +1378,105 @@ path = "src/bento/store/snoozes.py"
 pattern = "_queue_snooze_locked"
 justification = "SnoozesMixin._queue_snooze_locked (record a snooze row under the write lock) and webserver._media.MediaMixin._avatar (proxy an avatar image) are unrelated; the 100%% match is a coincidental nine-statement skeleton across the two files, not shared logic."
 classification = "by_design"
+
+# ---- a2786: Facebook Messenger source, a per-source scraper modeled on Google Messages (issue #57) ----
+# messenger-content.js is the Messenger parallel of messages-content.js, exactly as slack-content.js /
+# content.js are parallel per-source scrapers (the #19 lint wave above). Each runs in its own isolated
+# world, loaded independently by the manifest for its own host, and its pure helpers are intertwined
+# with source-specific DOM reading; the #19 wave already found "none extracted cleanly" across these
+# content scripts. The brief for #57 is explicitly "model it on the Google Messages source", so the
+# parallel is by design: the shared SHAPE (time parsing, the removal-floor math, the counts-only diag,
+# the row contract) is the Messages model reused, while each file's DOM map and send policy differ
+# (Messenger is strictly read-only -- no archive/read mirror). Anchored on the messages-content.js side
+# the detector reported.
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgParseWhen"
+justification = "bentoMsgParseWhen and messenger's bentoMsgrParseWhen parse the same handful of absolute time-label shapes both web clients render; the Messenger source reuses the Messages time model by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgRemovalFloor"
+justification = "bentoMsgRemovalFloor and messenger's bentoMsgrRemovalFloor are the same recency-ordered, DST-safe removal-floor math; the safe-removal model is reused across the two DOM-scraped chat sources by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgRemovalPass"
+justification = "bentoMsgRemovalPass and messenger's bentoMsgrRemovalPass are the same trust-ordered skip-reason gate over the removal floor; reused across the two scraped chat sources by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgScrapeDiag"
+justification = "bentoMsgScrapeDiag and messenger's bentoMsgrScrapeDiag build the same counts-only, content-free diagnostic shape (only the type string differs); reused by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgRow"
+justification = "bentoMsgRow and messenger's bentoMsgrRow assemble the same stored row contract (grouping id, DM chip, ts); the row shape is shared across chat sources by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgListRow"
+justification = "bentoMsgListRow and messenger's bentoMsgrListRow apply the same list-row rules (You:-prefix self detection, to-line naming the other party, resurrection-safe id seed); reused by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgMessageRow"
+justification = "bentoMsgMessageRow and messenger's bentoMsgrMessageRow apply the same open-conversation message-row rules (outgoing -> self + to-line); reused by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgCollect"
+justification = "bentoMsgCollect and messenger's bentoMsgrCollect are the same per-row try/count recovery helper (one bad DOM row never sinks the scrape); reused by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "scrapeMessages"
+justification = "scrapeMessages and messenger's scrapeMessenger share the scrape-list-then-open-then-post-inbox-truth skeleton; the DOM reads and (for Messenger) the read-only policy differ. Parallel per-source scrapers, by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "whenText"
+justification = "whenText reads the rendered timestamp nearest a scope in each scraper; the body is a two-selector fallback that happens to match. Parallel per-source helper, by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "listTopDrawn"
+justification = "listTopDrawn walks scrollable ancestors to decide the list is at its newest row in each scraper; the same virtualisation guard reused across scraped chat sources, by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "sendDiag"
+justification = "sendDiag posts the counts-only scrape diagnostic to the worker in each scraper; parallel post-and-swallow helper, by design (#57)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messages-content.js"
+pattern = "postInboxTruth"
+justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
+classification = "by_design"

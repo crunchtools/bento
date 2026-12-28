@@ -90,7 +90,7 @@ ACCOUNT_COLORS: tuple[str, ...] = (
 #: The settings object served when nothing is stored yet, and the shape every stored
 #: object is merged onto so an old row still gains any later-added default key.
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "sources": {"gmail": True, "slack": True, "messages": True},
+    "sources": {"gmail": True, "slack": True, "messages": True, "messenger": True},
     # Defaults that work out of the box against a mounted Vertex ADC. The project is never baked into
     # this public repo: an empty project here falls back in summarize's Vertex client to
     # $ANTHROPIC_VERTEX_PROJECT_ID (the standard ADC project var), or the operator pins it in settings.
@@ -177,11 +177,12 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        -- Scott (from_address='self'); if every message is his, fall back to the latest.
        (SELECT c.subject FROM messages c WHERE c.thread_id = m.thread_id
            ORDER BY
-             CASE WHEN m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%' AND c.from_address = 'self'
+             CASE WHEN m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%'
+                       AND c.from_address = 'self'
                   THEN 1 ELSE 0 END ASC,
-             CASE WHEN m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%'
+             CASE WHEN m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%'
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
-             CASE WHEN NOT (m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%')
+             CASE WHEN NOT (m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%')
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END ASC,
              c.rowid ASC LIMIT 1) AS title,
        (SELECT COUNT(*) FROM messages c WHERE c.thread_id = m.thread_id) AS message_count,

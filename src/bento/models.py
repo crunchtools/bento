@@ -79,6 +79,12 @@ PERSONAL_ACCOUNTS_DEFAULT: tuple[str, ...] = ()
 # account with no key (see read_openrouter_key). The scraper hard-codes this same account id.
 MESSAGES_ACCOUNT = "messages"
 
+# The one fixed Facebook Messenger account. Modelled on MESSAGES_ACCOUNT: a Messenger chat is private
+# data, so leaking it to a WORK model (Vertex) is the bad failure -- this account is personal BY
+# DESIGN (always OpenRouter, never Vertex) and fails closed to NO AI when OpenRouter is unconfigured.
+# The scraper (messenger-content.js) hard-codes this same account id.
+MESSENGER_ACCOUNT = "messenger"
+
 
 def personal_accounts(settings: dict[str, Any]) -> set[str]:
     """The allowlist of OpenRouter (personal) accounts, lower-cased. ``settings['openrouter_accounts']``
@@ -92,10 +98,10 @@ def personal_accounts(settings: dict[str, Any]) -> set[str]:
 
 def is_personal(address: str, settings: dict[str, Any]) -> bool:
     """True only when ``address`` is on the explicit personal allowlist -> OpenRouter-only, OR it is
-    the fixed Messages account (texts are personal by design). Every other account (Red Hat, Slack,
-    unknown, future) is False -> Vertex-only. Fail-closed."""
+    the fixed Messages or Messenger account (texts and chats are personal by design). Every other
+    account (Red Hat, Slack, unknown, future) is False -> Vertex-only. Fail-closed."""
     addr = (address or "").strip().lower()
-    return addr == MESSAGES_ACCOUNT or addr in personal_accounts(settings)
+    return addr in (MESSAGES_ACCOUNT, MESSENGER_ACCOUNT) or addr in personal_accounts(settings)
 
 
 def provider_for(address: str, settings: dict[str, Any]) -> str:

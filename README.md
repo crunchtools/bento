@@ -127,7 +127,7 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
 ```
 
 - **A PatternFly inbox** at `/`, a phone-first From/Subject list over a local
-  **SQLite (+FTS5)** store, each row marked by its source (Gmail, Slack or Messages). Each
+  **SQLite (+FTS5)** store, each row marked by its source (Gmail, Slack, Messages or Messenger). Each
   message's raw source is kept as its canonical **`.eml`** — the base unit the spec names —
   so a re-read makes no model call.
 - **A browser extension collects Gmail, Slack and Messages in the browser**, automatically.

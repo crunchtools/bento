@@ -274,11 +274,11 @@ class MessagesMixin(_Base):
                 else:
                     inbox_reason = str(existing["inbox_reason"])
                     inbox_changed_at = str(existing["inbox_changed_at"])
-                # Messages has no machine ts, so its archive guard falls back to received_at; keep an
-                # existing messages row's received_at STABLE so a no-op re-scrape can't churn it past
-                # an archive stamp and resurrect an archived conversation (a2760).
+                # Messages and Messenger have no machine ts, so the archive guard falls back to
+                # received_at; keep an existing chat row's received_at STABLE so a no-op re-scrape can't
+                # churn it past an archive stamp and resurrect an archived conversation (a2760).
                 row_received_at = received_at
-                if existing is not None and message.source == "messages":
+                if existing is not None and message.source in ("messages", "messenger"):
                     row_received_at = str(existing["received_at"]) or received_at
                 # Photos (Messages step 3): write each image's bytes to the media table and keep
                 # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape

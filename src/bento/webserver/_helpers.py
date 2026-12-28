@@ -86,11 +86,12 @@ def _messages_removal_floor(raw: object) -> str | None:
 def _resolve_messages_floor(
     parsed: dict[str, object], source: str, removals: bool, window_floor: str | None
 ) -> tuple[bool, str | None]:
-    """Resolve (removals, floor) for an inbox-truth sweep. For the Messages source a removal pass must
-    sweep only NEWER than the extension's drawn-list floor (the oldest drawn conversation, rounded up),
-    so use the newer of that and the account's window floor; when no usable floor was sent, degrade to an
-    add-only pass rather than risk emptying a virtualised list. A no-op for every other source."""
-    if not (removals and source == "messages"):
+    """Resolve (removals, floor) for an inbox-truth sweep. For a DOM-scraped chat source (Messages or
+    Messenger) a removal pass must sweep only NEWER than the extension's drawn-list floor (the oldest
+    drawn conversation, rounded up), so use the newer of that and the account's window floor; when no
+    usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list. A
+    no-op for every other source."""
+    if not (removals and source in ("messages", "messenger")):
         return removals, window_floor
     messages_floor = _messages_removal_floor(parsed.get("floor"))
     if messages_floor is None:
@@ -198,7 +199,7 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
     if sources is not None:
         if not isinstance(sources, dict):
             return "sources must be an object"
-        for key in ("gmail", "slack", "messages"):
+        for key in ("gmail", "slack", "messages", "messenger"):
             if key in sources and not isinstance(sources[key], bool):
                 return f"sources.{key} must be a boolean"
     model = partial.get("model")
@@ -286,7 +287,7 @@ def _account_json(account: Account, settings: dict[str, object]) -> dict[str, ob
         # setting ('' = inherit); ``default_tab_effective`` resolves the per-source default the UI uses.
         "default_tab": account.default_tab,
         "default_tab_effective": account.default_tab
-        or ("original" if account.kind in ("slack", "messages") else "summary"),
+        or ("original" if account.kind in ("slack", "messages", "messenger") else "summary"),
         # Per-account AI model overrides ('' = provider's role default). ``provider`` is derived from
         # the address fail-closed (personal allowlist -> OpenRouter, else Vertex); the picker loads the
         # matching model list from /api/models?account=, and a PATCH id must match this provider.

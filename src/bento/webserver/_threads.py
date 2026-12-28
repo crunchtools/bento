@@ -646,7 +646,7 @@ class ThreadsMixin(_Base):
         has backed it). Counts honour the ACCOUNT's own lookback window."""
         since = self._window_since_for(address)
         if folder_id == "inbox":
-            if kind in ("slack", "messages"):
+            if kind in ("slack", "messages", "messenger"):
                 return self._store.count_threads(inbox_only=True, since=since, accounts=[address])
             return self._store.count_primary_unread(address, "gmail", since=since)
         if folder_id == "allmail":
@@ -671,7 +671,9 @@ class ThreadsMixin(_Base):
             if not account.enabled:
                 continue
             addr = account.address
-            folder_defs = self._SLACK_FOLDERS if account.kind in ("slack", "messages") else self._ACCOUNT_FOLDERS
+            folder_defs = (
+                self._SLACK_FOLDERS if account.kind in ("slack", "messages", "messenger") else self._ACCOUNT_FOLDERS
+            )
             folders = [
                 {
                     "id": fid,
