@@ -51,7 +51,7 @@ USER 1001
 VOLUME ["/data"]
 
 LABEL name="bento" \
-      version="0.2.1" \
+      version="0.3.0" \
       summary="Rules-first, model-fallback inbox triage" \
       description="Labels a Gmail inbox for one-tap mobile triage: deterministic rules, a recipient gate, and decorrelated model consensus, with code holding the only write pen" \
       maintainer="crunchtools.com" \
