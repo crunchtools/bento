@@ -847,28 +847,28 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-labels.js"
 pattern = "labelChip"
 justification = "Builds one label chip element (16 lines of DOM); a named component, inlining into labelChipRow would bloat it."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-labels.js"
 pattern = "senderPalette"
 justification = "One step of the sender-colour pipeline (the palette); kept named alongside isOwnMessage/senderColor."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-labels.js"
 pattern = "isOwnMessage"
 justification = "One step of the sender-colour pipeline (own-message test); a named predicate."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-labels.js"
 pattern = "senderColor"
 justification = "Picks a sender's avatar colour from palette + own-message test; a named step of the avatar pipeline."
 classification = "by_design"
@@ -1238,3 +1238,17 @@ pattern = "postJSON2"
 justification = "shared HTTP helper called from postJSON (same file) and from the draft-save path in app-compose.js; it only looks single-use because the a2773 split moved the second caller to another file. Gourmand's single-use check is per-file and cannot see it."
 classification = "gourmand_bug"
 
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-labels.js"
+pattern = "providerForAddress"
+justification = "per-account provider lookup also called from the left-pane/account code in app-shell.js; only looks single-use because the a2773 split moved that caller to another file. Gourmand's single-use check is per-file."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "web/static/app-labels.js"
+pattern = "accountProvider"
+justification = "per-account provider helper also called from the sidebar and settings code in app-shell.js; only looks single-use because the a2773 split moved those callers to other files. Gourmand's single-use check is per-file."
+classification = "gourmand_bug"
