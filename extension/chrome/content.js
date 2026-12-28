@@ -14,6 +14,13 @@ function bentoNotReadyResults(actions) {
   });
 }
 
+// The BENTO_WHOAMI reply: the tab's account, and whether its page script has seen a Gmail session.
+// A probe that timed out or failed (the page script never loaded) counts as no session, so the
+// worker prefers another tab on the account. Pure and exported for node:test.
+function bentoWhoamiReply(account, state) {
+  return { account: account, session: !!(state && state.session === true) };
+}
+
 (function () {
   "use strict";
 
@@ -1310,7 +1317,7 @@ function bentoNotReadyResults(actions) {
       // the live one rather than whichever answered first.
       var account = currentAccountAddress();
       gm("session", null, SESSION_PROBE_MS).then(function (state) {
-        sendResponse({ account: account, session: !!(state && state.session) });
+        sendResponse(bentoWhoamiReply(account, state));
       });
       return true;
     }
@@ -1377,5 +1384,5 @@ function bentoNotReadyResults(actions) {
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { notReadyResults: bentoNotReadyResults };
+  module.exports = { notReadyResults: bentoNotReadyResults, whoamiReply: bentoWhoamiReply };
 }
