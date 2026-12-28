@@ -1128,3 +1128,11 @@ path = "src/bento/store.py"
 pattern = "threads_needing_enumeration"
 justification = "threads_needing_enumeration mirrors messages_needing_summary because both are worklist queries: a LIMIT-bounded SELECT over one account's rows filtered to those still needing a pass, returned as a list of small dicts. They query different columns against different predicates (expected_count vs summary-null); the shared shape is the worklist idiom, not shared logic."
 classification = "by_design"
+
+# -- deliberate test seam: the content script is a browser IIFE that can't be required under node --
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoNotReadyResults"
+justification = "Deliberate test seam (Ashigaru a2757 Gatehouse HIGH finding). content.js is a browser IIFE that returns the moment it sees no window, so its not-ready apply reply is unreachable from node:test when inlined. The reply is this pure, named helper purely so tests/js/content.test.js can require and assert it directly; the name documents intent and the body is a pure map with no browser access."
+classification = "by_design"
