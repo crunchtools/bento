@@ -11,7 +11,7 @@
 // script gets only results (status codes and thread/message ids, senders, subjects, snippets, labels).
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
-// {bento: "gm-resp", id, ...} back. Kinds: "ready", "mutate", "snooze", "list", "refresh".
+// {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "mutate", "snooze", "list", "refresh".
 (function () {
   "use strict";
   if (window.__bentoGmailSync) return;
@@ -198,6 +198,12 @@
     // Refresh makes it send one, so press it and wait up to READY_WAIT_MS for the session.
     ready: function () {
       return waitForSession().then(function () { return { ready: !!session }; });
+    },
+
+    // Whether this tab has already seen one of Gmail's own sync requests, without pressing Refresh
+    // or waiting. Lets the worker pick, among several tabs on one account, a tab that can act now.
+    session: function () {
+      return Promise.resolve({ session: !!session });
     },
 
     // Label changes on threads, the request Gmail sends for archive, delete, read, star and label.

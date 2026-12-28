@@ -8,6 +8,8 @@
 // now lives in the content scripts (common.js), which run in persistent tabs; the
 // worker stays a lightweight ingest + periodic-sweep coordinator.
 
+importScripts("tabpick.js");
+
 "use strict";
 
 const BENTO_URL = "http://127.0.0.1:8765";
@@ -168,16 +170,15 @@ chrome.runtime.onMessage.addListener(function (message) {
 function openGmailTabs() {
   return new Promise((resolve) => {
     chrome.tabs.query({ url: GMAIL_MATCH }, (tabs) => {
-      const byAccount = new Map();
+      const picker = bentoTabPicker();
+      const byAccount = picker.byAccount;
       const live = (tabs || []).filter((tab) => !tab.discarded);
       let left = live.length;
       if (!left) { resolve(byAccount); return; }
       setTimeout(() => resolve(byAccount), WHOAMI_TIMEOUT_MS);
       live.forEach((tab) => {
         chrome.tabs.sendMessage(tab.id, { type: "BENTO_WHOAMI" }, (resp) => {
-          if (!chrome.runtime.lastError && resp && resp.account && !byAccount.has(resp.account)) {
-            byAccount.set(resp.account, tab.id);
-          }
+          if (!chrome.runtime.lastError) picker.offer(resp, tab.id);
           left -= 1;
           if (!left) resolve(byAccount);
         });

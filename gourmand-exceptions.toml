@@ -1164,3 +1164,10 @@ path = "extension/chrome/content.js"
 pattern = "bentoNotReadyResults"
 justification = "Deliberate test seam (Ashigaru a2757 Gatehouse HIGH finding). content.js is a browser IIFE that returns the moment it sees no window, so its not-ready apply reply is unreachable from node:test when inlined. The reply is this pure, named helper purely so tests/js/content.test.js can require and assert it directly; the name documents intent and the body is a pure map with no browser access."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoWhoamiReply"
+justification = "Deliberate test seam (Gatehouse finding on bento#45), same shape as bentoNotReadyResults. content.js is a browser IIFE that returns when it sees no window, so the WHOAMI reply's timed-out-probe path is unreachable from node:test when inlined. The pure named helper lets tests/js/content.test.js assert that a failed session probe reports session:false."
+classification = "by_design"
