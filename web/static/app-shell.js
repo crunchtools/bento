@@ -1,5 +1,6 @@
-// Bento web app — shell: overlay/sync wiring, event hookup and initial load (the boot tail).
-// Split from app.js (a2773); loaded LAST so every area function it wires is already defined.
+// Bento web app — shell: list/thread routing, overlay + sync status, event hookup and
+// initial load (the boot tail). Split from app.js (a2773); loaded LAST so every area
+// function it wires and routes to is already defined.
 "use strict";
 
   // ---- List + thread routing (Gmail-style) ------------------------------------
