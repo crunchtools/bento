@@ -14,6 +14,76 @@ function bentoNotReadyResults(actions) {
   });
 }
 
+// Actions that change Gmail through one label mutate (content.js applyGroup) and so can be folded
+// with others on the SAME thread into a single atomic mutate. ``snooze`` is excluded (it is a
+// different two-op request, snoozeThread); an unknown action is excluded so applyGroup reports it
+// unsupported rather than silently dropping it into a merge.
+var BENTO_MERGEABLE_ACTIONS = {
+  relabel: true, delabel: true, archive: true, trash: true,
+  read: true, unread: true, star: true, unstar: true, unsnooze: true
+};
+
+// Group an apply batch so every mergeable action on the SAME single Gmail thread applies as ONE
+// atomic mutate. Filing queues a ``relabel`` and an ``archive`` as two rows handed out together
+// (store.pending_actions); as two separate mutates the second can lose Gmail's per-thread revision
+// race and come back 200 without applying -- the archive reported done that never leaves the inbox.
+// One mutate removes the second, so label and inbox-removal land together or not at all. A
+// multi-thread action, a snooze, or an unknown verb is never merged (its own group of one), so a
+// single action behaves exactly as before. Pure and exported for node:test.
+function bentoGroupActions(actions) {
+  var list = Array.isArray(actions) ? actions : [];
+  var groups = [];
+  var byThread = {};
+  list.forEach(function (a) {
+    var ids = a && Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : [];
+    var key = BENTO_MERGEABLE_ACTIONS[a && a.action] && ids.length === 1 ? ids[0] : null;
+    if (key === null) {
+      groups.push([a]); // its own group: multi-thread, snooze, or unknown verb
+      return;
+    }
+    if (byThread[key]) {
+      byThread[key].push(a);
+    } else {
+      var group = [a];
+      byThread[key] = group;
+      groups.push(group);
+    }
+  });
+  return groups;
+}
+
+// Decide whether Gmail actually applied a label change, from the content-free {decimalThreadId:
+// [label,...]} map the mutate response echoed back (gmail-sync.js confirmLabels). ``spec`` is the
+// change asked for: {add, remove, threads} (threads are decimal ids). A target thread is confirmed
+// when every ``add`` label is present on it and every ``remove`` label is gone. Returns {ok, error}:
+// ok:false (so the server retries, then rolls Bento back to match Gmail) only when a target thread
+// IS in the response and plainly still carries a removed label or lacks an added one. When there is
+// no response map, or it names none of the target threads, this trusts the HTTP 200 (ok:true) -- a
+// belt-and-braces check that never makes a working mutate look failed. Pure and exported for node:test.
+function bentoConfirmChange(spec, confirm) {
+  if (!confirm || typeof confirm !== "object") return { ok: true, error: "" };
+  var add = spec && Array.isArray(spec.add) ? spec.add : [];
+  var remove = spec && Array.isArray(spec.remove) ? spec.remove : [];
+  var threads = spec && Array.isArray(spec.threads) ? spec.threads : [];
+  for (var i = 0; i < threads.length; i++) {
+    var labels = confirm[threads[i]];
+    if (!Array.isArray(labels)) continue; // response did not carry this thread: no evidence either way
+    var present = {};
+    labels.forEach(function (l) { present[l] = true; });
+    for (var r = 0; r < remove.length; r++) {
+      if (present[remove[r]]) {
+        return { ok: false, error: "Gmail accepted the change but did not apply it (still " + remove[r] + ")" };
+      }
+    }
+    for (var d = 0; d < add.length; d++) {
+      if (!present[add[d]]) {
+        return { ok: false, error: "Gmail accepted the change but did not apply it (missing " + add[d] + ")" };
+      }
+    }
+  }
+  return { ok: true, error: "" };
+}
+
 // The BENTO_WHOAMI reply: the tab's account, and whether its page script has seen a Gmail session.
 // A probe that timed out or failed (the page script never loaded) counts as no session, so the
 // worker prefers another tab on the account. Pure and exported for node:test.
@@ -990,40 +1060,125 @@ function bentoInboxCategories(cells) {
     return chain.then(function (error) { return { ids: ids, error: error }; });
   }
 
-  // Apply one action as one label change on each of its Gmail threads. The server sends each
-  // thread's message ids (Gmail ignores a change that names none); a thread it has none for falls
-  // back to the thread id, which is also its first message's id. Label paths to add ('relabel') or
-  // remove (relabel, and the @-labels a delabel or archive stripped, once the mirror is live) are
-  // resolved to Gmail ids, folded into the same change, and reported back as label_ids. In dry run
-  // the @-labels are only reported as dry_run_labels. Resolves {id, ok, error}.
-  function applyAction(a) {
-    if (a.action === "snooze") return snoozeThread(a);
+  // The label change ONE action asks for, before id resolution: its system-label add/remove
+  // (ACTION_LABELS), the label PATHS it adds ('relabel') or removes (relabel, and the @-labels a
+  // delabel or archive strips once the mirror is live), and the @-labels a dry run only REPORTS
+  // (dry_run_labels). ``base`` is null for an unsupported verb. ``labelOnly`` marks relabel/delabel,
+  // which fail if a label can't be named (an archive still goes ahead without an @-label it couldn't
+  // resolve). Pure given the action.
+  function actionSpec(a) {
     var labelOnly = a.action === "relabel" || a.action === "delabel";
     var base = ACTION_LABELS[a.action] || (labelOnly ? { add: [], remove: [] } : null);
-    if (!base) return Promise.resolve({ id: a.id, ok: false, error: "unsupported action: " + a.action });
     var removeLabels = Array.isArray(a.remove_labels) ? a.remove_labels : [];
     var live = a.remove_labels_dry_run === false;
-    var dryRunLabels = !live && removeLabels.length ? removeLabels : null;
-    var addPaths = a.action === "relabel" && Array.isArray(a.add_labels) ? a.add_labels : [];
-    var removePaths = live ? removeLabels : [];
-    if (!addPaths.length && !removePaths.length) {
-      // Nothing for Gmail: a dry-run (or mirror-off) delabel only reports what it would strip.
-      if (labelOnly) return Promise.resolve({ id: a.id, ok: true, error: "", dry_run_labels: dryRunLabels });
-      return mutateThreads(a, base, dryRunLabels);
+    return {
+      action: a,
+      labelOnly: labelOnly,
+      base: base,
+      addPaths: a.action === "relabel" && Array.isArray(a.add_labels) ? a.add_labels : [],
+      removePaths: live ? removeLabels : [],
+      dryRunLabels: !live && removeLabels.length ? removeLabels : null
+    };
+  }
+
+  // Apply a group of actions that all target the SAME single Gmail thread as ONE atomic label mutate,
+  // and resolve one {id, ok, error} per action. A group of one behaves exactly as a single action
+  // did. The group's add/remove label paths are resolved once and folded, with every action's
+  // system-label add/remove, into a single change; the one mutate's outcome is confirmed against
+  // Gmail's echoed labels and shared by every action in the group (the whole point of merging:
+  // label + archive land together or not at all). A label-only action still fails on its own
+  // unresolved label; a non-label action (archive/trash) goes ahead without an @-label it couldn't
+  // resolve, exactly as before. A snooze is never grouped (its own path).
+  function applyGroup(actions) {
+    if (actions.length === 1 && actions[0].action === "snooze") return snoozeThread(actions[0]).then(wrap);
+    var specs = actions.map(actionSpec);
+    var unsupported = specs.filter(function (s) { return !s.base; });
+    if (unsupported.length) {
+      // A merge never mixes verbs across threads, so an unsupported verb is its own group of one.
+      return Promise.resolve(actions.map(function (a) {
+        return { id: a.id, ok: false, error: "unsupported action: " + a.action };
+      }));
     }
-    return resolveLabelIds(addPaths.concat(removePaths), a.label_ids).then(function (resolved) {
-      // A label-only action fails on a label it can't name; an archive or trash still goes ahead
-      // without the @-labels it couldn't resolve, so a label id never rolls back an archive.
-      if (resolved.error && labelOnly) return { id: a.id, ok: false, error: resolved.error, label_ids: resolved.ids };
+    var addPaths = [];
+    var removePaths = [];
+    var known = {};
+    specs.forEach(function (s) {
+      addPaths = addPaths.concat(s.addPaths);
+      removePaths = removePaths.concat(s.removePaths);
+      Object.assign(known, s.action.label_ids || {});
+    });
+    return resolveLabelIds(addPaths.concat(removePaths), known).then(function (resolved) {
       function idsOf(paths) {
         return paths.map(function (p) { return resolved.ids[p]; }).filter(Boolean);
       }
-      var change = { add: base.add.concat(idsOf(addPaths)), remove: base.remove.concat(idsOf(removePaths)) };
-      return mutateThreads(a, change, null).then(function (r) {
-        r.label_ids = resolved.ids;
-        return r;
-      });
+      function resolvedAll(s) {
+        return s.addPaths.concat(s.removePaths).every(function (p) { return resolved.ids[p]; });
+      }
+      var change = {
+        add: dedupe(flat(specs.map(function (s) { return s.base.add; })).concat(idsOf(addPaths))),
+        remove: dedupe(flat(specs.map(function (s) { return s.base.remove; })).concat(idsOf(removePaths)))
+      };
+      // Opposing actions on one thread (queued read + unread both touch ^u; star + unstar touch ^t;
+      // archive + unsnooze touch ^i) would put one label in BOTH add and remove -- an undefined,
+      // unconfirmable mutate that would fail both. Only ordered, one-at-a-time application has a
+      // defined result, so fall back to applying this group's actions in queued order, as before
+      // merging. A single action can never self-conflict this way, so this only ever unwinds a merge.
+      var addSet = {};
+      change.add.forEach(function (l) { addSet[l] = true; });
+      if (actions.length > 1 && change.remove.some(function (l) { return addSet[l]; })) {
+        return applyInOrder(actions);
+      }
+      // Per-action result. A label-only action whose label did not resolve fails on its own (and
+      // carries the ids learned so far). An action that puts NO live change on Gmail (a dry-run or
+      // mirror-off delabel) reports ok:true without riding the shared mutate -- so it is never failed
+      // just because the archive it was grouped with was not confirmed. Everything that contributed to
+      // the mutate shares its ok. Each action reports its own dry_run_labels and (relabel) label_ids,
+      // matching the per-action reporting before merging.
+      function results(mutate) {
+        return specs.map(function (s) {
+          var livePaths = s.addPaths.length || s.removePaths.length;
+          var contributes = s.base.add.length || s.base.remove.length || livePaths;
+          var r;
+          if (s.labelOnly && !resolvedAll(s)) {
+            r = { id: s.action.id, ok: false, error: resolved.error || "Gmail label id unknown" };
+          } else if (!contributes) {
+            r = { id: s.action.id, ok: true, error: "" };
+          } else {
+            r = { id: s.action.id, ok: mutate.ok, error: mutate.ok ? "" : mutate.error };
+          }
+          if (s.action.action === "relabel") r.label_ids = resolved.ids;
+          if (!livePaths && s.dryRunLabels) r.dry_run_labels = s.dryRunLabels;
+          return r;
+        });
+      }
+      if (!change.add.length && !change.remove.length) {
+        // Nothing for Gmail: a dry-run (or mirror-off) delabel, or a relabel whose only label didn't
+        // resolve, reports without a mutate -- ok:true for a genuine no-op, ok:false for the latter.
+        return results({ ok: true, error: "" });
+      }
+      return mutateThreads(actions[0], change).then(results);
     });
+  }
+
+  // node has no Array.prototype.flat on every supported runtime path; keep a tiny local flatten.
+  function flat(arrays) {
+    return arrays.reduce(function (acc, a) { return acc.concat(a); }, []);
+  }
+  function dedupe(items) {
+    var seen = {};
+    return items.filter(function (x) { return seen[x] ? false : (seen[x] = true); });
+  }
+  // Wrap snoozeThread's single {id, ok, error} as the one-element group result applyGroup returns.
+  function wrap(r) { return [r]; }
+  // Apply each action as its own single-action mutate, in order, concatenating the results. The unwind
+  // path when a merge would produce a self-conflicting change (opposing actions on one thread).
+  function applyInOrder(actions) {
+    var out = [];
+    var chain = Promise.resolve();
+    actions.forEach(function (a) {
+      chain = chain.then(function () { return applyGroup([a]); }).then(function (rs) { out = out.concat(rs); });
+    });
+    return chain.then(function () { return out; });
   }
 
   // Snooze the action's Gmail thread until a.wake_ms (Gmail wakes it itself then). Gmail's snooze
@@ -1036,35 +1191,50 @@ function bentoInboxCategories(cells) {
       return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread or wake time to snooze" });
     }
     var request = { thread: hexToDecimal(hex), messages: messages, latest: latest, wakeMs: a.wake_ms };
-    return sendToGmail(a, "snooze", request, 1, {});
-  }
-
-  // Send one gmail-sync.js request for action ``a`` over ``threads`` threads and turn Gmail's answer
-  // into the action's result, with ``extra`` fields added on success.
-  function sendToGmail(a, kind, request, threads, extra) {
-    return gm(kind, request).then(function (resp) {
-      actionDiag({ step: kind, action: a.action, threads: threads, status: resp.status });
-      if (resp.status !== 200) {
-        return { id: a.id, ok: false, error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
-      }
-      return Object.assign({ id: a.id, ok: true, error: "" }, extra);
+    return sendToGmail(a, "snooze", request, 1).then(function (r) {
+      return { id: a.id, ok: r.ok, error: r.error };
     });
   }
 
-  // One mutate adding labels.add and removing labels.remove on every message of the action's threads.
-  function mutateThreads(a, labels, dryRunLabels) {
+  // Send one gmail-sync.js request for action ``a`` over ``threads`` threads and turn Gmail's answer
+  // into a bare {ok, error} outcome (the caller stamps the id). When ``confirmSpec`` is given, a 200
+  // is believed only if Gmail's echoed labels confirm the change (bentoConfirmChange): a 200 that
+  // changed nothing -- a re-keyed or stale thread, or a mutate that lost the revision race -- reports
+  // ok:false, so the server retries it and finally rolls Bento back to match Gmail rather than leaving
+  // mail marked filed that is still in the inbox.
+  function sendToGmail(a, kind, request, threads, confirmSpec) {
+    return gm(kind, request).then(function (resp) {
+      actionDiag({ step: kind, action: a.action, threads: threads, status: resp.status });
+      if (resp.status !== 200) {
+        return { ok: false, error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
+      }
+      if (confirmSpec) {
+        var verdict = bentoConfirmChange(confirmSpec, resp.confirm);
+        actionDiag({ step: kind + "-confirm", action: a.action, confirmed: verdict.ok, evidence: !!resp.confirm });
+        if (!verdict.ok) return { ok: false, error: verdict.error };
+      }
+      return { ok: true, error: "" };
+    });
+  }
+
+  // One mutate adding change.add and removing change.remove on every message of ``a``'s threads, with
+  // the result confirmed against the labels Gmail echoes back. Resolves a bare {ok, error}; applyGroup
+  // stamps the per-action ids. All of a group's actions target the same single thread, so one mutate
+  // carries the whole filing (label + archive) atomically.
+  function mutateThreads(a, change) {
     var byThread = a.gmail_messages || {};
     var changes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).map(function (hex) {
       var messages = Array.isArray(byThread[hex]) && byThread[hex].length ? byThread[hex] : [hex];
       return {
         thread: hexToDecimal(hex),
         messages: messages.map(hexToDecimal).filter(Boolean),
-        add: labels.add,
-        remove: labels.remove
+        add: change.add,
+        remove: change.remove
       };
     }).filter(function (change) { return change.thread && change.messages.length; });
-    if (!changes.length) return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread to change" });
-    return sendToGmail(a, "mutate", { changes: changes }, changes.length, { dry_run_labels: dryRunLabels });
+    if (!changes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
+    var confirmSpec = { add: change.add, remove: change.remove, threads: changes.map(function (c) { return c.thread; }) };
+    return sendToGmail(a, "mutate", { changes: changes }, changes.length, confirmSpec);
   }
 
   // One /api/ingest row from a parsed sync message, shared by the inbox/sent read and the drafts read
@@ -1376,9 +1546,13 @@ function bentoInboxCategories(cells) {
           actionDiag({ step: "not-ready", count: actions.length });
           return bentoNotReadyResults(actions);
         }
+        // Group so a thread's label + archive apply as ONE atomic mutate (bentoGroupActions); a lone
+        // action is a group of one and behaves as before.
         var chain = Promise.resolve();
-        actions.forEach(function (a) {
-          chain = chain.then(function () { return applyAction(a); }).then(function (r) { results.push(r); });
+        bentoGroupActions(actions).forEach(function (group) {
+          chain = chain.then(function () { return applyGroup(group); }).then(function (rs) {
+            rs.forEach(function (r) { results.push(r); });
+          });
         });
         return chain.then(function () { return gm("refresh"); }).then(function () { return results; });
       }).then(function (done) {
@@ -1432,6 +1606,8 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     notReadyResults: bentoNotReadyResults,
     whoamiReply: bentoWhoamiReply,
-    inboxCategories: bentoInboxCategories
+    inboxCategories: bentoInboxCategories,
+    groupActions: bentoGroupActions,
+    confirmChange: bentoConfirmChange
   };
 }

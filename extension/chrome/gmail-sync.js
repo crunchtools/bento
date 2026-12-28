@@ -144,6 +144,37 @@
     return out;
   }
 
+  // The affected conversations out of a mutate ("s") response, as a content-free
+  // {decimalThreadId: [label,...]} map: each thread's labels are the UNION of its messages' labels
+  // (so a label ANY message carries counts present, and a system label like ^i counts gone only when
+  // NO message carries it -- the thread is out of the inbox when none of its messages is). Reuses
+  // parseThreads to walk the itemlist tree the sync response echoes, then keeps only the label tokens,
+  // dropping every content field (subject, snippet, sender). Returns undefined when the body is empty
+  // or will not parse, so the caller falls back to trusting the HTTP status.
+  function confirmLabels(text) {
+    if (!text) return undefined;
+    var threads;
+    try {
+      threads = parseThreads(JSON.parse(text));
+    } catch (err) {
+      // A body that is not the itemlist JSON we expect: surface WHY (so a changed response shape is
+      // visible in the console), then leave confirmation to the HTTP status rather than guess.
+      console.warn("Bento: mutate response not parseable for confirmation", err);
+      return undefined;
+    }
+    if (!threads.length) return undefined;
+    var map = {};
+    threads.forEach(function (t) {
+      if (!t.thread) return;
+      var labels = {};
+      (t.messages || []).forEach(function (m) {
+        (m.labels || []).forEach(function (l) { if (typeof l === "string") labels[l] = true; });
+      });
+      map[t.thread] = Object.keys(labels);
+    });
+    return Object.keys(map).length ? map : undefined;
+  }
+
   // Strip "msg-f:" or "msg-a:" off a draft message id and keep the decimal remainder. Draft message
   // ids do not all use "msg-f:" the way normal mail does (a draft may be "msg-a:<id>"), so accept
   // either; "" for anything that matches neither (that message is then dropped).
@@ -209,6 +240,10 @@
     // Label changes on threads, the request Gmail sends for archive, delete, read, star and label.
     // Each change is {thread, messages, add, remove}; thread and messages are Gmail's decimal ids.
     // Gmail ignores a change that names no message, so the caller always passes the thread's messages.
+    // The ``s`` response echoes the affected conversations with their NEW labels; we parse it into a
+    // content-free {decimalThreadId: [label,...]} map (``confirm``, label tokens only) so the content
+    // script can verify Gmail actually applied the change instead of trusting a bare 200 that changed
+    // nothing. ``confirm`` is undefined (caller falls back to the HTTP status) when the body will not parse.
     mutate: function (req) {
       var changes = Array.isArray(req.changes) ? req.changes : [];
       var ops = changes.map(function (change, i) {
@@ -219,7 +254,7 @@
       var now = Date.now();
       var payload = [null, [ops], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
       return post("s", payload).then(function (resp) {
-        return { status: resp.status, error: resp.error || "" };
+        return { status: resp.status, error: resp.error || "", confirm: confirmLabels(resp.text) };
       });
     },
 
