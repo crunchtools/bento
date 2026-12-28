@@ -213,7 +213,7 @@ file = "extension/chrome/content.js"
 evidence = "function buildOmUrls(authuser, ik, threadFDecimal, legacyThreadHex) {"
 status = "not-a-bug"
 reason = "Cosmetic naming preference; the code is correct. The parameter is named to match the ids.threadFDecimal field that callers pass into it and the worked examples in the doc comment just above; renaming only the parameter would desync it from that field and the examples, so the slight gain in local clarity is not worth the churn or the inconsistency in a faithful port of this file."
-# ---- a2746 code-move: 18 Gatehouse findings deferred to a2751 ----
+# ---- a2746 code-move: 19 Gatehouse findings deferred to a2751 ----
 # Genuine defects, already live in production. This PR relocates bento-live onto main
 # as-is and introduces none of them; each is fixed under a2751, which removes its entry
 # here as it lands. Prime split them out (2026-12-27).
