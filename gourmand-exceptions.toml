@@ -678,7 +678,7 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-picker.js"
 pattern = "doMoveTo"
 justification = "a thread whose messages can't be loaded is skipped and logged at warning; the move proceeds for the remaining threads."
 classification = "by_design"
@@ -938,14 +938,14 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-picker.js"
 pattern = "pickerTouched"
 justification = "Named predicate (has the label picker changed?) read by renderPickerFooter to switch the footer between links and Apply; from crunchtools/bento#29."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-picker.js"
 pattern = "showPickerCreate"
 justification = "Passed as the 'Create new' footer click handler and called from openManageLabels; a callback reference, not inlinable."
 classification = "by_design"
