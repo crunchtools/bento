@@ -214,22 +214,3 @@ evidence = "function buildOmUrls(authuser, ik, threadFDecimal, legacyThreadHex) 
 status = "not-a-bug"
 reason = "Cosmetic naming preference; the code is correct. The parameter is named to match the ids.threadFDecimal field that callers pass into it and the worked examples in the doc comment just above; renaming only the parameter would desync it from that field and the examples, so the slight gain in local clarity is not worth the churn or the inconsistency in a faithful port of this file."
 
-# -- the browser harness is a pinned test dependency fetched from npm, the same
-#    package-source role uv sync plays for PyPI; Playwright's own CDN is blocked --
-[[findings]]
-agent = "constitution"
-category = "constitution"
-file = "tests/test_browser_flows.py"
-evidence = "install = _run([\"npm\", \"ci\", \"--no-audit\", \"--no-fund\"], work, env)\nif install.returncode != 0:\n    install = _run([\"npm\", \"install\", \"--no-audit\", \"--no-fund\"], work, env)"
-status = "not-a-bug"
-reason = "The Node Playwright harness (Chromium plus its shared libs and fonts) is a pinned test dependency fetched from the npm registry -- the same fleet-approved package source uv sync pulls PyPI test deps from before every pytest run. Playwright's own browser CDN is blocked on the egress-restricted seats, so npm is the only allowed source. This is dependency provisioning from a package registry, not a live call to the system under test or an external data service, and package-lock.json pins the exact versions; nothing reaches an outside service at assertion time."
-
-# -- the only skip that fires is the server's absence, intentional and temporary
-#    until a2746 lands it; node and web assets are always present in CI --
-[[findings]]
-agent = "constitution"
-category = "constitution"
-file = "tests/test_browser_flows.py"
-evidence = "pytestmark = [pytest.mark.skipif(not _HAVE_NODE, ...), pytest.mark.skipif(not _HAVE_SERVER, ...), pytest.mark.skipif(not WEB_DIR.is_dir(), ...)]"
-status = "not-a-bug"
-reason = "Not a silent pass of a required check. The only guard that fires here is the web server's absence, which is intentional and temporary: this branch predates the server (a2746), and once it lands and the suite is rebased the guard is satisfied and the check runs for real. Node and the web assets are present in the sdlc test image and in CI, so those guards never mask a required run -- they only keep the suite honest in a bare environment where the browser genuinely cannot be driven, which C4 distinguishes from a could-not-run of a required gate."

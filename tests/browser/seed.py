@@ -163,7 +163,7 @@ def seed(db_path: str) -> None:
                 "from_address": "",
                 "subject": body,
                 "chip": "DM",
-                "permalink": f"https://x.slack.com/archives/D07UWBY80QH/p179700000000000{j}",
+                "permalink": f"https://slack.example.com/archives/D07UWBY80QH/p179700000000000{j}",
                 "label_ids": [],
                 "ts": f"2026-12-20T1{j}:00:00+00:00",
             },

@@ -75,7 +75,26 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   // Confirm it is really the Slack conversation that opened, not a leftover Gmail one.
   await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
-  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+  const slackMoveBtn = page.locator('button[aria-label="Move to"]');
+  await expect(slackMoveBtn).toBeVisible();
+
+  // Actually move the Slack conversation, not just confirm the control exists: pick a
+  // destination and confirm the Slack thread leaves the inbox -- the total drops by one
+  // and its row is gone from the list.
+  const tBeforeSlack = await total(page);
+  await slackMoveBtn.click();
+  await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+  const slackMoveRow = page.locator(".bento-picker__row--move").first();
+  await expect(slackMoveRow).toBeVisible();
+  await slackMoveRow.click();
+  await expect.poll(() => total(page), { timeout: 15_000 }).toBe(tBeforeSlack - 1);
+  if (!(await hidden(page, "#detail-view"))) {
+    await page.click(".bento-mtoolbar .bento-back-btn");
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
+  }
+  await expect(
+    page.locator("li.bento-thread").filter({ hasText: /ping on the thing|on it, sending/i }),
+  ).toHaveCount(0);
 });
 
 test("flow 4: label picker applies on Apply and discards on Esc", async ({ page }) => {
@@ -116,6 +135,22 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
   await expect(page.locator(".bento-picker__apply")).toBeVisible();
   await page.click(".bento-picker__apply");
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(true);
+
+  // Apply must persist, not just close the UI. The write refreshes the list (dropping the
+  // keyboard cursor), so reload, return to the same row via the same navigation, reopen the
+  // picker, and confirm Acme now reads checked -- i.e. the write reached the server.
+  await openList(page);
+  await page.locator(".bento-listbar__range").click();
+  await page.keyboard.press("j");
+  await expect.poll(() => page.locator("li.bento-thread.is-cursor").count()).toBeGreaterThan(0);
+  await page.keyboard.press("l");
+  await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+  await expect
+    .poll(async () => {
+      const r = await acmeRow();
+      return !!(r && r.checked);
+    })
+    .toBe(true);
 });
 
 test("flow 5: Summary / Original toggle flips and keeps the body rendered", async ({ page }) => {
@@ -123,14 +158,22 @@ test("flow 5: Summary / Original toggle flips and keeps the body rendered", asyn
   await page.locator("li.bento-thread").first().click();
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   const pressed = () => page.locator("#toggle-summary").getAttribute("aria-pressed");
+  const bodyText = async () => (await page.locator("#detail-content").innerText()).trim();
   const before = await pressed();
+  expect(before).not.toBe("false"); // summary was the default view
+  const summaryText = await bodyText();
+  expect(summaryText.length).toBeGreaterThan(0);
+
+  // Original must actually swap the body in, not just flip the button: the rendered
+  // content has to change from the summary and then change back.
   await page.click("#toggle-original");
   await expect.poll(pressed).toBe("false");
+  await expect.poll(bodyText).not.toBe(summaryText);
+  expect((await bodyText()).length).toBeGreaterThan(0);
+
   await page.click("#toggle-summary");
   await expect.poll(pressed).toBe("true");
-  expect(before).not.toBe("false"); // summary was the default view
-  const len = await page.locator("#detail-content").innerText();
-  expect(len.trim().length).toBeGreaterThan(0);
+  await expect.poll(bodyText).toBe(summaryText);
 });
 
 test("flow 6: selecting several rows and bulk-archiving removes them", async ({ page }) => {

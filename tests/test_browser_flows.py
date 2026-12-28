@@ -10,16 +10,16 @@ cannot fetch Chromium. This module is the single pytest test that:
   3. bootstraps Chromium + its libs + fonts from the npm packages, and
   4. runs ``npx playwright test`` against the server, failing if any flow fails.
 
-It skips (never errors) when Node is absent or when the web server is not in the
-tree yet, so it is green on a checkout that predates the server and runs for real
-once the server has landed and in CI.
+It never skips: the web server and ``web/static`` are in the tree, and the gate
+image that runs ``sdlc test`` ships Node. A missing prerequisite is a could-not-run
+of a required gate (constitution C4), so it fails loudly here rather than passing
+green without driving a browser.
 """
 
 from __future__ import annotations
 
 import contextlib
 import http.client
-import importlib.util
 import os
 import shutil
 import socket
@@ -34,17 +34,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BROWSER_DIR = Path(__file__).parent / "browser"
 WEB_DIR = REPO_ROOT / "web" / "static"
-
-# Node is required to run the Playwright suite; the web server must be present (it
-# lands with the server PR). Either absence is a skip, not a failure.
-_HAVE_NODE = shutil.which("node") is not None and shutil.which("npm") is not None
-_HAVE_SERVER = importlib.util.find_spec("bento.webserver") is not None
-
-pytestmark = [
-    pytest.mark.skipif(not _HAVE_NODE, reason="node and npm are required for the Playwright suite"),
-    pytest.mark.skipif(not _HAVE_SERVER, reason="bento web server not in this tree yet"),
-    pytest.mark.skipif(not WEB_DIR.is_dir(), reason="web/static assets are not present"),
-]
 
 
 def _free_port() -> int:
@@ -149,11 +138,11 @@ def test_everyday_flows(bento_server: tuple[str, Path], tmp_path: Path) -> None:
     env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"  # we supply Chromium via @sparticuz, not the CDN
     env["BENTO_BASE_URL"] = base_url
 
-    # Install the Node harness. `npm ci` is reproducible from the committed lockfile.
+    # Install the Node harness with `npm ci` only: it installs the exact versions the
+    # committed package-lock.json pins and fails if the lockfile is stale, so the suite is
+    # reproducible. Falling back to `npm install` would silently resolve unpinned versions.
     install = _run(["npm", "ci", "--no-audit", "--no-fund"], work, env)
-    if install.returncode != 0:
-        install = _run(["npm", "install", "--no-audit", "--no-fund"], work, env)
-    assert install.returncode == 0, f"npm install failed:\n{install.stdout}\n{install.stderr}"
+    assert install.returncode == 0, f"npm ci failed:\n{install.stdout}\n{install.stderr}"
 
     boot = _run(["node", "bootstrap.cjs"], work, env)
     assert boot.returncode == 0, f"browser bootstrap failed:\n{boot.stdout}\n{boot.stderr}"
