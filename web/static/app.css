@@ -1192,12 +1192,6 @@ body { margin: 0; }
   word-break: break-word;
   /* The whole subject, wrapped, like Gmail: a clamp left only its first words on a phone. */
 }
-/* A Slack thread's participants, under its title. */
-.bento-participants {
-  margin: 0 0 0.75rem;
-  font-size: 0.85rem;
-  color: var(--pf-t--global--text--color--subtle, #6a6e73);
-}
 .bento-panel__toolbar .bento-reply-actions { display: none; }
 
 /* AI one-line summary: a slim tinted, collapsible strip under the subject. */
