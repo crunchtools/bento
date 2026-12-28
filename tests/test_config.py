@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import pytest
 
-from bento.config import Config, ConfigError, MailConfig, ModelConfig
+from bento.config import DEFAULT_PORT, Config, ConfigError, MailConfig, ModelConfig, ServerConfig
 
 
 def test_from_dict_maps_every_section():
@@ -129,3 +129,32 @@ def test_resolve_anthropic_key(tmp_path):
     assert ModelConfig(anthropic_api_key_file=str(f)).resolve_anthropic_key() == "sk-ant-xyz"
     with pytest.raises(ConfigError):
         ModelConfig().resolve_anthropic_key()
+
+
+def test_resolve_port_from_env(monkeypatch):
+    monkeypatch.setenv("BENTO_PORT", "9000")
+    assert ServerConfig().resolve_port() == 9000
+
+
+def test_resolve_port_default_when_unset(monkeypatch):
+    monkeypatch.delenv("BENTO_PORT", raising=False)
+    assert ServerConfig().resolve_port() == DEFAULT_PORT
+
+
+def test_resolve_port_non_integer_raises_config_error(monkeypatch):
+    monkeypatch.setenv("BENTO_PORT", "not-a-port")
+    with pytest.raises(ConfigError) as exc:
+        ServerConfig().resolve_port()
+    assert "BENTO_PORT" in str(exc.value)
+
+
+def test_resolve_port_out_of_range_raises_config_error(monkeypatch):
+    monkeypatch.setenv("BENTO_PORT", "70000")
+    with pytest.raises(ConfigError) as exc:
+        ServerConfig().resolve_port()
+    assert "BENTO_PORT" in str(exc.value)
+
+
+def test_resolve_port_configured_wins_over_env(monkeypatch):
+    monkeypatch.setenv("BENTO_PORT", "9000")
+    assert ServerConfig(port=4321).resolve_port() == 4321
