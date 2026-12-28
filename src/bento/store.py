@@ -1506,7 +1506,7 @@ class Store:
             _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
         )
 
-    def upsert_messages(
+    def upsert_messages(  # noqa: C901, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
         self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
     ) -> tuple[int, set[str], int]:
         """Store (or replace) each message. Returns ``(count stored, set of thread ids touched,
@@ -1531,7 +1531,7 @@ class Store:
                     "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count"
+                    " expected_count, received_at"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -1607,6 +1607,12 @@ class Store:
                 else:
                     inbox_reason = str(existing["inbox_reason"])
                     inbox_changed_at = str(existing["inbox_changed_at"])
+                # Messages has no machine ts, so its archive guard falls back to received_at; keep an
+                # existing messages row's received_at STABLE so a no-op re-scrape can't churn it past
+                # an archive stamp and resurrect an archived conversation (a2760).
+                row_received_at = received_at
+                if existing is not None and message.source == "messages":
+                    row_received_at = str(existing["received_at"]) or received_at
                 self._conn.execute(
                     """
                     INSERT INTO messages (
@@ -1647,7 +1653,7 @@ class Store:
                         body_text,
                         body_html,
                         eml,
-                        received_at,
+                        row_received_at,
                         ts_utc,
                         in_inbox,
                         inbox_reason,

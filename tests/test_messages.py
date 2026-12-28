@@ -195,3 +195,23 @@ def test_archived_text_is_not_resurrected_but_a_newer_message_brings_it_back(sto
     added, _ = store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {"m2"}, floor=_FLOOR, remove=False)
     assert added == 1
     assert _in_inbox_thread_ids(store) == {f"messages:{_CID}"}
+
+
+def test_archived_text_with_no_machine_ts_is_not_resurrected_by_a_re_scrape(store: Store) -> None:
+    # A list-row text can arrive with NO machine ts (the Messages web client exposes none for a
+    # relative label). The archive guard then falls back to received_at -- which upsert must keep
+    # STABLE across re-scrapes, or a no-op re-ingest would churn received_at past the archive stamp
+    # and wrongly resurrect the conversation (gatehouse a2760, HIGH).
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="old text", ts=None)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {"m1"}, floor=_FLOOR, remove=False)
+    assert _in_inbox_thread_ids(store) == {f"messages:{_CID}"}
+
+    assert store.perform_action("archive", f"messages:{_CID}") is not None
+    assert _in_inbox_thread_ids(store) == set()
+
+    # Re-scrape the SAME row (same id, no new text) and re-run the add-only truth pass: still archived,
+    # because the preserved received_at stays older than the archive stamp.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="old text", ts=None)])
+    added, _ = store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {"m1"}, floor=_FLOOR, remove=False)
+    assert added == 0
+    assert _in_inbox_thread_ids(store) == set()

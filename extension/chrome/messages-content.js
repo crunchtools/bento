@@ -140,15 +140,18 @@ function bentoMsgRow(f, nowDate) {
   return row;
 }
 
-// A conversation's LIST row -- its latest rendered state. The id is snippet-sensitive, so a new
-// message resurfaces the conversation while an unchanged re-scrape updates it in place.
+// A conversation's LIST row -- its latest rendered state. The id is keyed on the latest snippet (and
+// sender), deliberately NOT on the displayed time: a relative time label that drifts ("2 min" -> "3
+// min") must not mint a new id, or an add-only inbox-truth pass would resurrect a conversation the
+// user archived in Bento with no new message. A genuinely new message changes the snippet, which does
+// mint a new row and so correctly resurfaces the conversation.
 function bentoMsgListRow(f, nowDate) {
   var name = f.name || "";
   var snippet = bentoMsgToSnippet(f.snippet || "");
   return bentoMsgRow({
     cid: f.cid || "",
     prefix: "L",
-    idSeed: name + "\x1f" + snippet + "\x1f" + (f.whenText || ""),
+    idSeed: name + "\x1f" + snippet,
     from_name: name,
     from_address: "", // a list preview has no reliable sender; the open scrape marks self
     subject: bentoMsgFirstLineOf(snippet) || name,
@@ -218,8 +221,10 @@ function bentoMsgMessageRow(f, nowDate) {
     return text(q(item, "[data-e2e-conversation-name]"));
   }
 
-  // One row per conversation from the rendered list. Returns the colon-free ids for inbox-truth.
+  // One row per conversation from the rendered list. Returns the count of rows that threw, so the diag
+  // can report scrape failures without logging any content.
   function scrapeList(messages, inboxIds) {
+    var fails = 0;
     var items = document.querySelectorAll("mws-conversation-list-item");
     for (var i = 0; i < items.length && messages.length < Bento.MAX_ROWS; i++) {
       try {
@@ -237,15 +242,18 @@ function bentoMsgMessageRow(f, nowDate) {
         messages.push(row);
         inboxIds.push(row.source_message_id);
       } catch (e) {
-        continue; // one malformed row must not sink the scrape
+        fails++; // one malformed row must not sink the scrape; count it for the diag
       }
     }
+    return fails;
   }
 
   // The open conversation's messages, enriching the one conversation Scott has open with full text.
+  // Returns the count of rows that threw.
   function scrapeOpen(messages) {
+    var fails = 0;
     var cid = openConvId();
-    if (!cid) return;
+    if (!cid) return fails;
     var item = activeItem();
     var convName = item ? itemName(item) : "";
     var group = item ? !!q(item, "mws-group-avatar") : false;
@@ -270,14 +278,16 @@ function bentoMsgMessageRow(f, nowDate) {
         if (!row) continue;
         messages.push(row);
       } catch (e) {
-        continue;
+        fails++;
       }
     }
+    return fails;
   }
 
-  // Counts-only diagnostic: never a name, a number, or any message text. Best-effort, like every
-  // chrome.runtime.sendMessage in common.js: the callback clears lastError and we do not re-wrap it.
-  function sendDiag(convCount, msgCount, unreadCount) {
+  // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
+  // that threw during scraping, so a selector drift is observable without logging content. Best-effort,
+  // like every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
+  function sendDiag(convCount, msgCount, unreadCount, failures) {
     chrome.runtime.sendMessage(
       {
         type: "BENTO_DIAG",
@@ -286,6 +296,7 @@ function bentoMsgMessageRow(f, nowDate) {
           conversations: convCount,
           rows: msgCount,
           unread: unreadCount,
+          failures: failures,
           open: openConvId() ? 1 : 0,
           host: location.host
         }
@@ -297,11 +308,11 @@ function bentoMsgMessageRow(f, nowDate) {
   function scrapeMessages() {
     var messages = [];
     var inboxIds = [];
-    scrapeList(messages, inboxIds);
-    scrapeOpen(messages);
+    var fails = scrapeList(messages, inboxIds);
+    fails += scrapeOpen(messages);
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
-    sendDiag(inboxIds.length, messages.length, unread);
+    sendDiag(inboxIds.length, messages.length, unread, fails);
     // Add-only inbox membership: post the conversation ids seen so each appears in Bento's inbox. NEVER
     // removals -- the rendered list can be virtualised (not every conversation drawn), so an add-only
     // pass can only surface conversations, never wrongly archive one; a conversation archived in Bento

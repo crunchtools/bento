@@ -35,7 +35,7 @@
   - Test: a throwaway diagnostic run (like `slack-api.js`'s `probe()`), results
     recorded here; not a CI test
   - Depends on: — (this design merged)
-  - **Result (a2760, live on Dolza, counts/flags only):** DOM scrape is the read
+  - **Result (a2760, live on the paired dev tab, counts/flags only):** DOM scrape is the read
     path. List item `mws-conversation-list-item > a.list-item`,
     `href=/web/conversations/<id>` (an ~18-char opaque token — the stable
     conversation id and `source_thread_id`); name `[data-e2e-conversation-name]`;
