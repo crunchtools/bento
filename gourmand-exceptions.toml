@@ -328,6 +328,20 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store.py"
+pattern = "sync_cursor"
+justification = "sync_cursor: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
+pattern = "sync_delta"
+justification = "sync_delta: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store.py"
 pattern = "sync_message_source_labels"
 justification = "sync_message_source_labels: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"

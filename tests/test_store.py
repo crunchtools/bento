@@ -2017,3 +2017,93 @@ def test_newsletter_digest_records_nuggets_and_undo(store: Store) -> None:
     store.mark_nugget_undone(first["id"])
     assert store.newsletter_nugget(first["id"])["undone_at"]
     assert store.newsletter_nugget(999) is None
+
+
+# ---- the GET /api/sync change feed (sync_cursor / sync_delta) ----------------------------------
+
+
+def _inbox(store: Store, source_thread_id: str, account: str = "you@example.com") -> str:
+    """Upsert one thread for ``account`` and put it in the inbox via an inbox-truth sweep (upsert
+    alone never sets membership). Returns the Bento thread id."""
+    # A unique subject per thread so the content-derived message_id never collides across threads.
+    store.upsert_messages(account, [_msg(subject=f"Hi {source_thread_id}", source_thread_id=source_thread_id)])
+    mids = {
+        str(r["message_id"])
+        for r in store._conn.execute(
+            "SELECT message_id FROM messages WHERE thread_id = ?", (f"gmail:{source_thread_id}",)
+        )
+    }
+    store.set_inbox_truth(account, "gmail", mids, floor="1970-01-01T00:00:00+00:00")
+    return f"gmail:{source_thread_id}"
+
+
+def test_sync_cursor_is_empty_without_mail_and_advances_with_it(store: Store) -> None:
+    accounts = ["you@example.com"]
+    assert store.sync_cursor(accounts) == ""
+    assert store.sync_cursor([]) == ""  # nothing in scope
+    _inbox(store, "T1")
+    assert store.sync_cursor(accounts)  # a non-empty high-water mark now
+
+
+def test_sync_delta_reports_new_inbox_threads_as_upserts(store: Store) -> None:
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    up, tomb = store.sync_delta("1970-01-01T00:00:00+00:00", accounts)
+    assert [t.thread_id for t in up] == [tid]
+    assert tomb == []
+    # Caught up: nothing newer than the cursor is returned.
+    up2, tomb2 = store.sync_delta(store.sync_cursor(accounts), accounts)
+    assert up2 == [] and tomb2 == []
+
+
+def test_sync_delta_tombstones_archived_and_trashed_threads(store: Store) -> None:
+    accounts = ["you@example.com"]
+    archived = _inbox(store, "T1")
+    trashed = _inbox(store, "T2")
+    cursor = store.sync_cursor(accounts)
+    store.perform_action("archive", archived)
+    store.perform_action("trash", trashed)
+    up, tomb = store.sync_delta(cursor, accounts)
+    assert up == []  # both left the inbox
+    assert set(tomb) == {archived, trashed}
+
+
+def test_sync_delta_is_scoped_to_the_given_accounts(store: Store) -> None:
+    store.upsert_account("gmail", "other@example.com")
+    store.update_account(store.get_account("other@example.com").id, status="approved", enabled=True)
+    mine = _inbox(store, "T1", account="you@example.com")
+    _inbox(store, "T2", account="other@example.com")
+    up, _ = store.sync_delta("1970-01-01T00:00:00+00:00", ["you@example.com"])
+    assert [t.thread_id for t in up] == [mine]
+    assert store.sync_delta("1970-01-01T00:00:00+00:00", []) == ([], [])
+
+
+def test_sync_feed_migration_is_safe_on_a_preexisting_db(tmp_path: Path) -> None:
+    # A legacy db whose messages table predates inbox_changed_at: opening a Store must migrate the
+    # column in AND create the change-feed index without error, and the feed must then work.
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,"
+        " source TEXT NOT NULL DEFAULT 'gmail', account TEXT NOT NULL DEFAULT '',"
+        " from_name TEXT NOT NULL DEFAULT '', from_address TEXT NOT NULL DEFAULT '',"
+        " to_line TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',"
+        " date_raw TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',"
+        " body_text TEXT NOT NULL DEFAULT '', body_html TEXT NOT NULL DEFAULT '',"
+        " eml TEXT NOT NULL, summary TEXT, received_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO messages (message_id, thread_id, account, eml, received_at)"
+        " VALUES ('gmail:g1', 'gmail:T', 'you@example.com', 'x', '2020-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(path)
+    try:
+        indexes = {r["name"] for r in store._conn.execute("PRAGMA index_list(messages)")}
+        assert "idx_messages_inbox_changed" in indexes
+        assert store.sync_cursor(["you@example.com"])  # the migrated row carries a change instant
+    finally:
+        store.close()
+    Store(path).close()  # idempotent on reopen

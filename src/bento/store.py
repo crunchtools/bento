@@ -1348,6 +1348,11 @@ class Store:
         if rehomed:
             log.info("store: re-homed %d split Slack group-DM message(s) to their conversation", rehomed)
 
+        # Index the GET /api/sync change feed's scan (rows whose inbox membership changed after a
+        # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
+        # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+
     def _migrate_fts(self) -> None:
         """Rebuild the FTS index when its columns are out of date (e.g. to_line was added for search).
         FTS content is fully derived from ``messages``, so a drop-and-reindex is safe. The caller holds
@@ -2906,6 +2911,85 @@ class Store:
             )
             for row in rows
         ]
+
+    # ---- the GET /api/sync change feed -------------------------------------------------------
+    #
+    # The browser's IndexedDB cache polls GET /api/sync?since=<cursor> for a delta instead of
+    # re-downloading the inbox on every wake. The cursor is a high-water mark over times the store
+    # already records -- a message's own timestamp and inbox_changed_at -- so no new column is
+    # needed (only an additive index). See sync_cursor and sync_delta below for the details.
+
+    #: One thread's change instant: the newer of its latest message's time and its last inbox-
+    #: membership change. ``m`` is the latest-message row (the _THREAD_ROW_SELECT / tombstone
+    #: correlated subquery already pins one row per thread), so this reflects both new mail (a newer
+    #: row) and an archive/trash (inbox_changed_at bumped on every row, the latest included).
+    _CHANGE_INSTANT = "max(COALESCE(NULLIF(m.ts_utc, ''), m.received_at), m.inbox_changed_at)"
+
+    def sync_cursor(self, accounts: list[str] | None = None) -> str:
+        """The change feed's high-water mark: the newest change instant across the given accounts'
+        mail (a message arriving, or a thread moving into or out of the inbox). '' when there is
+        nothing yet. GET /api/sync returns this as ``cursor`` and takes it back as ``?since=``. An
+        empty ``accounts`` list yields '' (nothing is in scope)."""
+        if accounts is not None and not accounts:
+            return ""
+        params: list[object] = []
+        clause = ""
+        if accounts is not None:
+            clause = " WHERE account IN (" + ",".join("?" for _ in accounts) + ")"
+            params.extend(accounts)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(max(COALESCE(NULLIF(ts_utc, ''), received_at), inbox_changed_at))"  # noqa: S608 -- fixed fragment; the only interpolation is a bound-placeholder list
+                f" FROM messages{clause}",
+                params,
+            ).fetchone()
+        return str(row[0] or "")
+
+    def sync_delta(
+        self, since: str, accounts: list[str], window: str | None = None, limit: int = 1000
+    ) -> tuple[list[ThreadRow], list[str]]:
+        """Everything that changed after ``since`` (an earlier sync_cursor), for the given accounts,
+        split into (upserts, tombstones). Upserts are inbox ThreadRows (same shape as list_threads)
+        the cache should store; tombstones are the thread ids that left the inbox (archived, trashed
+        or marked spam) and the cache should drop. ``window`` floors the upserts to the sync window
+        like the inbox views do; it never floors tombstones (a thread leaving the inbox must be
+        dropped whatever its age). An empty ``accounts`` list yields ([], [])."""
+        if not accounts:
+            return [], []
+        account_clause = " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
+        changed_clause = f" AND {self._CHANGE_INSTANT} > ?"
+        in_inbox = " AND m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
+        not_snoozed = f" AND m.thread_id NOT IN {_SNOOZED_NOW}"
+        with self._lock:
+            # Upserts: changed AND still inbox-visible (in the inbox, not snoozed), newest first,
+            # floored to the window so the cache never holds mail the inbox itself would hide.
+            up_params: list[object] = [*accounts, since]
+            up_clauses = account_clause + changed_clause + in_inbox + not_snoozed
+            if window:
+                up_clauses += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                up_params.append(window)
+            up_params.append(max(1, min(limit, 1000)))
+            up_rows = self._conn.execute(
+                _THREAD_ROW_SELECT.format(clauses=up_clauses, tail="LIMIT ?"), up_params
+            ).fetchall()
+            upserts = self._rows_to_threadrows(up_rows)
+            # Tombstones: changed AND no longer inbox-visible. One row per thread via the same
+            # latest-row pin _THREAD_ROW_SELECT uses, so _CHANGE_INSTANT reads the latest row.
+            tomb_rows = self._conn.execute(
+                "SELECT m.thread_id FROM messages m WHERE m.rowid = ("  # noqa: S608 -- fixed fragments; interpolations are placeholder lists and vetted SQL constants
+                "    SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id"
+                "    ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)"
+                + account_clause
+                + changed_clause
+                + " AND (m.thread_id NOT IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
+                + f" OR m.thread_id IN {_SNOOZED_NOW})"
+                + " ORDER BY "
+                + self._CHANGE_INSTANT
+                + " DESC",
+                [*accounts, since],
+            ).fetchall()
+            tombstones = [str(r["thread_id"]) for r in tomb_rows]
+        return upserts, tombstones
 
     def search_threads(  # noqa: C901, PLR0912 -- search_threads assembles SQL across independent filter facets
         self, q: str, accounts: list[str] | None = None, limit: int = 100, offset: int = 0

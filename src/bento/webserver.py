@@ -13,6 +13,8 @@ Routes:
   GET  /healthz                  deterministic health (constitution O6)
   GET  /api/threads              the inbox list, newest first (optional ?folder= or ?label=)
   GET  /api/threads/<id>         one thread's messages and summary
+  GET  /api/sync                 the IndexedDB cache's delta: ?since=<cursor> -> changed threads,
+                                 their details, and tombstones (coexists with POST /api/sync)
   GET  /api/folders              Inbox, Drafts, Archive (sources are a tag on the row now)
   GET  /api/labels               the Bento label tree, each with a message count
   POST /api/labels               create a label
@@ -412,6 +414,7 @@ class BentoApp:
             "/healthz": self._health,
             "/api/status": self._status,
             "/api/version": self._api_version,
+            "/api/sync": lambda: self._api_sync_delta(query),
             "/api/sync/wait": lambda: self._sync_wait(query),
             "/api/extension-info": self._extension_info,
             "/extension": self._extension_page,
@@ -677,48 +680,93 @@ class BentoApp:
         detail = self._store.get_thread(unquote(thread_id))
         if detail is None:
             return _json(404, {"error": "no such thread"})
+        return _json(200, self._thread_detail_json(detail))
+
+    def _thread_detail_json(self, detail: ThreadDetail) -> dict[str, object]:
+        """One thread's full detail as JSON -- the /api/threads/<id> shape. Shared by that endpoint
+        and the GET /api/sync change feed, so the cache stores exactly what an open thread fetches."""
+        return {
+            "thread_id": detail.thread_id,
+            "source": detail.source,
+            "subject": detail.subject,
+            "title": detail.title,
+            "account": detail.account,
+            "summary": detail.summary,
+            "labels": [_chip_json(label) for label in self._store.labels_for_thread(detail.thread_id)],
+            # Slack: everyone who posted, for the header's participants line.
+            "participants": list(detail.participants),
+            "messages": [
+                {
+                    "message_id": m.message_id,
+                    "source": m.source,
+                    "from_name": m.from_name,
+                    "from_address": m.from_address,
+                    "to": m.to,
+                    # Gmail: To and Cc as [{name, address}] from the message's own headers, for the
+                    # header's "to me, Jo, +3" line and its expanded list.
+                    "recipients": _recipients_json(m.eml, m.to) if m.source == "gmail" else {"to": [], "cc": []},
+                    "subject": m.subject,
+                    "date": m.date,
+                    "timestamp": m.timestamp,
+                    "body_text": m.body_text,
+                    "body_html": m.body_html,
+                    "eml": m.eml,
+                    "reactions": list(m.reactions),
+                    "permalink": m.permalink,
+                    "avatar_url": m.avatar_url,
+                    # Per-message summary for the Summary tab (summary of THIS message, "" until the
+                    # worker fills it), and a one-line note of this message's attachments.
+                    "summary": m.summary,
+                    "attachments": m.attachments,
+                    "newsletter": self._newsletter_state(detail.account, m.message_id, m.source, m.from_address, m.eml),
+                    "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
+                }
+                for m in detail.messages
+            ],
+        }
+
+    def _api_sync_delta(self, query: dict[str, list[str]]) -> Response:
+        """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.
+
+        Returns ``{cursor, reset, threads, details, tombstones}``:
+          * ``cursor``   -- the new high-water mark; the cache sends it back as ``?since=`` next time.
+          * ``reset``    -- true when the caller sent no cursor (a cold cache): ``threads`` + ``details``
+                            then carry the WHOLE current inbox and the cache replaces its contents.
+          * ``threads``  -- inbox rows (the /api/threads item shape) that are new or changed since the
+                            cursor, newest first, for the cache to upsert.
+          * ``details``  -- each of those threads' full detail (the /api/threads/<id> shape), so an
+                            offline open is instant without a second round trip.
+          * ``tombstones.threads`` -- thread ids that left the inbox since the cursor (archive, trash
+                            or spam) for the cache to drop. Always empty on a reset.
+
+        This GET coexists with POST /api/sync (the phone-Refresh trigger): different method, same path.
+        Scoped to the enabled accounts and floored to the sync window, exactly like the inbox views."""
+        accounts = self._store.enabled_account_addresses()
+        window = self._window_since()
+        # Read the mark BEFORE the delta: a write landing in between is re-sent next poll (an
+        # idempotent upsert), never dropped -- at-least-once, which a cache can absorb; a miss it can't.
+        cursor = self._store.sync_cursor(accounts)
+        # The cursor is an ISO timestamp carrying a ``+00:00`` offset. A client that drops it into the
+        # query string without percent-encoding the ``+`` has it decoded back as a space (form rules),
+        # which would read as an EARLIER instant and re-send everything every poll. Our cursor never
+        # holds a real space, so restoring ``+`` is safe and also leaves a properly-encoded one intact.
+        since = _str_param(query, "since", "").replace(" ", "+")
+        if not since:
+            threads = self._store.list_threads(200, inbox_only=True, since=window, accounts=accounts)
+            tombstones: list[str] = []
+            reset = True
+        else:
+            threads, tombstones = self._store.sync_delta(since, accounts, window)
+            reset = False
+        details = [self._thread_detail_json(d) for d in (self._store.get_thread(t.thread_id) for t in threads) if d]
         return _json(
             200,
             {
-                "thread_id": detail.thread_id,
-                "source": detail.source,
-                "subject": detail.subject,
-                "title": detail.title,
-                "account": detail.account,
-                "summary": detail.summary,
-                "labels": [_chip_json(label) for label in self._store.labels_for_thread(detail.thread_id)],
-                # Slack: everyone who posted, for the header's participants line.
-                "participants": list(detail.participants),
-                "messages": [
-                    {
-                        "message_id": m.message_id,
-                        "source": m.source,
-                        "from_name": m.from_name,
-                        "from_address": m.from_address,
-                        "to": m.to,
-                        # Gmail: To and Cc as [{name, address}] from the message's own headers, for the
-                        # header's "to me, Jo, +3" line and its expanded list.
-                        "recipients": _recipients_json(m.eml, m.to) if m.source == "gmail" else {"to": [], "cc": []},
-                        "subject": m.subject,
-                        "date": m.date,
-                        "timestamp": m.timestamp,
-                        "body_text": m.body_text,
-                        "body_html": m.body_html,
-                        "eml": m.eml,
-                        "reactions": list(m.reactions),
-                        "permalink": m.permalink,
-                        "avatar_url": m.avatar_url,
-                        # Per-message summary for the Summary tab (summary of THIS message, "" until the
-                        # worker fills it), and a one-line note of this message's attachments.
-                        "summary": m.summary,
-                        "attachments": m.attachments,
-                        "newsletter": self._newsletter_state(
-                            detail.account, m.message_id, m.source, m.from_address, m.eml
-                        ),
-                        "labels": [_chip_json(label) for label in self._store.labels_for_message(m.message_id)],
-                    }
-                    for m in detail.messages
-                ],
+                "cursor": cursor,
+                "reset": reset,
+                "threads": [self._thread_row_json(row) for row in threads],
+                "details": details,
+                "tombstones": {"threads": tombstones},
             },
         )
 
