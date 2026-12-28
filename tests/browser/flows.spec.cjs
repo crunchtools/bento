@@ -243,3 +243,26 @@ test("flow 9: a delete the server does not record warns and restores the convers
   await expect(toast).toContainText(/restored/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
 });
+
+// Regression (a2766): the other way a commit can fail -- the server refuses the POST with a 5xx.
+// fetch does not reject on an HTTP error status, so without the resp.ok check the refusal is
+// swallowed exactly like the applied:0 case. Guard that a refused POST also warns and restores.
+test("flow 10: a delete the server refuses (5xx) warns and restores the conversation", async ({ page }) => {
+  await page.route("**/api/actions", (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    return route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "boom" }),
+    });
+  });
+  await openList(page);
+  const t0 = await total(page);
+  await page.locator("li.bento-thread").first().click();
+  await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
+  await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
+  // Past the undo window the held delete commits; the server refuses, so the app must warn and reload.
+  const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
+  await expect(toast).toContainText(/couldn't apply/i, { timeout: 15_000 });
+  await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});
