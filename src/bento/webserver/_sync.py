@@ -26,7 +26,7 @@ from ._helpers import (
     _json,
     _json_object_body,
     _raw_source_labels,
-    _resolve_messages_floor,
+    _resolve_chat_removal_floor,
     _str_param,
 )
 
@@ -268,10 +268,11 @@ class SyncMixin(_Base):
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}
-        # Messages has no server-side in:inbox search: the extension proves membership only for the
-        # recency-ordered, fully-drawn TOP of the conversation list and sends a removal floor, so only
-        # conversations newer than it are swept and older, possibly virtualised ones are left alone.
-        removals, floor = _resolve_messages_floor(parsed, source, removals, self._window_since_for(account))
+        # A DOM-scraped chat source (Messages or Messenger) has no server-side in:inbox search: the
+        # extension proves membership only for the recency-ordered, fully-drawn TOP of the conversation
+        # list and sends a removal floor, so only conversations newer than it are swept and older,
+        # possibly virtualised ones are left alone.
+        removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._window_since_for(account))
         added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
         if removals and source == "gmail" and floor:
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.

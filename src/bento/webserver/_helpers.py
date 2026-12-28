@@ -83,7 +83,7 @@ def _messages_removal_floor(raw: object) -> str | None:
         return None
 
 
-def _resolve_messages_floor(
+def _resolve_chat_removal_floor(
     parsed: dict[str, object], source: str, removals: bool, window_floor: str | None
 ) -> tuple[bool, str | None]:
     """Resolve (removals, floor) for an inbox-truth sweep. For a DOM-scraped chat source (Messages or

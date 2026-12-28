@@ -130,9 +130,10 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   **SQLite (+FTS5)** store, each row marked by its source (Gmail, Slack, Messages or Messenger). Each
   message's raw source is kept as its canonical **`.eml`** — the base unit the spec names —
   so a re-read makes no model call.
-- **A browser extension collects Gmail, Slack and Messages in the browser**, automatically.
-  Download it from `/extension/`, load it unpacked, and open Gmail, Slack and/or
-  [Google Messages for web](https://messages.google.com/web). It reads the tabs you already
+- **A browser extension collects Gmail, Slack, Messages and Messenger in the browser**,
+  automatically. Download it from `/extension/`, load it unpacked, and open Gmail, Slack,
+  [Google Messages for web](https://messages.google.com/web) and/or
+  [Messenger](https://www.messenger.com/). It reads the tabs you already
   have open using your browser's own session and posts only the message fields to
   `127.0.0.1:8765`; **no session cookie or token is ever pulled into a file** (constitution
   A3/P1, spec §6.1). The server composes the stored `.eml` from them. **Messages is read +
@@ -141,7 +142,10 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   the Messages web client (a setting, off by default) through the tab you already have open.
   Bento never sends a text and never opens or reloads that tab (it has one web session); text
   and phone numbers never reach a log, and text summaries use the personal model only. See
-  `specs/002-google-messages/`.
+  `specs/002-google-messages/`. **Messenger is read-only**: your conversations come into Bento
+  one card per contact or group, sent and received lines both show, and deleting or archiving a
+  conversation drops it from Bento — but Bento never sends, never marks read, and never drives
+  your Messenger account, and chats use the personal model only.
 - **Sync is automatic and three-layered.** The extension sends new mail the moment it
   appears on the page, re-checks every few minutes as a fallback, and — so a phone with no
   extension can still pull — the web client's **Refresh** asks the container for a sync,
