@@ -113,6 +113,7 @@
 
   let allThreads = []; // threads for the current selection, before client search
   let loadSeq = 0; // monotonic token: only the latest loadThreads() may touch allThreads/render
+  let threadLoadSeq = 0; // monotonic token: only the latest renderThread() may touch currentThread/detail UI
   // Server-side search (Enter in the box): searches ALL stored mail via /api/threads?q=, replacing
   // the list until cleared. Distinct from the live as-you-type filter of the current view.
   let searchMode = false;
@@ -350,6 +351,53 @@
 
   let lastSettings = {}; // the settings object last rendered, for the per-account model-routing readout
 
+  // Settings → Local cache: a size readout and a Clear button. The cache holds
+  // real mail in plaintext in this browser profile, so the hint repeats the
+  // "only a browser you own" rule from the design.
+  function localCacheFieldset() {
+    const set = el("fieldset", "bento-fieldset");
+    set.appendChild(el("legend", null, "Local cache"));
+    set.appendChild(el("p", "bento-field__hint",
+      "Bento keeps recent conversations in this browser so they open instantly and update quietly. "
+        + "The cache is stored unencrypted in this browser profile and holds your mail — open Bento "
+        + "only in a browser you own."));
+    const status = el("p", "bento-settings__status");
+    status.setAttribute("aria-live", "polite");
+    const readout = el("p", "bento-field__hint", "Measuring cache size…");
+    set.appendChild(readout);
+    function refreshSize() {
+      if (!bentoCache) { readout.textContent = "Local cache is off in this browser."; return; }
+      bentoCache.size().then(function (bytes) {
+        if (bytes == null) { readout.textContent = "Storage size isn't available in this browser."; return; }
+        // Human-readable size. The figure is origin-wide — it also counts the offline app
+        // files — so it won't drop to zero after a clear; it reflects all of Bento's storage.
+        let v = Number(bytes) || 0;
+        const units = ["B", "KB", "MB", "GB"];
+        let i = 0;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        const size = i === 0 ? v + " B" : v.toFixed(1) + " " + units[i];
+        readout.textContent = "Bento is using about " + size + " of browser storage on this device.";
+      });
+    }
+    refreshSize();
+    const btn = el("button", "pf-v6-c-button pf-m-secondary");
+    btn.type = "button";
+    btn.disabled = !bentoCache;
+    btn.appendChild(el("span", "pf-v6-c-button__text", "Clear local cache"));
+    btn.addEventListener("click", function () {
+      if (!bentoCache) return;
+      btn.disabled = true;
+      bentoCache.clear().then(function () {
+        showSettingsStatus(status, "success", "Local cache cleared.");
+        refreshSize();
+        btn.disabled = false;
+      });
+    });
+    set.appendChild(btn);
+    set.appendChild(status);
+    return set;
+  }
+
   // Client-side paging and selection over the loaded threads. The list is fetched in one
   // go (up to the server limit) and paged locally; both are purely local per spec.
   const PAGE_SIZE = 50;
@@ -378,6 +426,11 @@
   const overlayStack = []; // [{ overlay, returnFocus }] — supports nesting
 
   const narrowMQ = window.matchMedia("(max-width: 47.99rem)");
+
+  // The local cache + delta sync (cache.js). Null if the script failed to load;
+  // every method is also a no-op when IndexedDB is unavailable, so call sites only
+  // guard against it being wholly absent.
+  const bentoCache = window.BentoCache || null;
 
   // --- Small helpers -------------------------------------------------------
 
@@ -2492,11 +2545,24 @@
     // All-Mail fetch must not overwrite the inbox once it finally lands. Each call takes a
     // token; a stale token (a newer load started) bails without touching state or the DOM.
     const seq = ++loadSeq;
+    // Stale-while-revalidate: paint the cached list for this view instantly (no
+    // network), then fetch fresh below and re-render. A cold cache just skips this.
+    if (bentoCache) {
+      // Instant list paint from cache. getList swallows and logs its own failures
+      // (returning null), so a cache fault just falls through to the network load.
+      const cachedList = await bentoCache.getList(selection);
+      if (seq === loadSeq && cachedList && cachedList.length) {
+        allThreads = cachedList;
+        pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
+        applyCurrentView();
+      }
+    }
     try {
       const payload = await getJSON(url);
       if (seq !== loadSeq) return;
       // The full-history endpoint returns ``conversations``; the thread list returns ``threads``.
       allThreads = (payload && (payload.threads || payload.conversations)) || [];
+      if (bentoCache) bentoCache.putList(selection, allThreads);
       // Default to page 0; a route restore (back/reload) passes the page to land on, clamped in
       // applyCurrentView once the filtered length is known.
       pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
@@ -3477,6 +3543,10 @@
   }
 
   function closeThreadPane() {
+    // Invalidate any in-flight thread open: a cached paint may have opened the pane and
+    // the user closed it before the network copy landed — bumping the token makes that
+    // slower network paint bail instead of re-opening the pane the user just closed.
+    threadLoadSeq++;
     renderedThreadId = "";
     threadPushed = false;
     if (detailView.hidden) return;
@@ -3510,9 +3580,14 @@
 
   async function renderThread(threadId) {
     if (!threadId) return;
+    const seq = ++threadLoadSeq;
     markGmailThreadReadOnOpen(threadId);
-    try {
-      const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
+
+    // Apply a thread-detail object to the detail UI. Called for the instant cached
+    // paint and again for the fresh server copy; the overlay is opened only once, so
+    // a second (network) paint updates content without re-pushing it on the stack.
+    function show(threadDetail) {
+      if (seq !== threadLoadSeq) return;
       currentThread = threadDetail;
 
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
@@ -3540,10 +3615,35 @@
       toggleSummary.title = aiOn ? "" : "Add an OpenRouter key to enable summaries.";
       currentThread._summaryRequested = false;
       setViewMode(aiOn ? accountDefaultTab(threadDetail.account) : "original");
-      openOverlay(detailView, detailPanel);
-      if (pageEl) pageEl.classList.add("is-detail-open");
+      if (detailView.hidden) {
+        openOverlay(detailView, detailPanel);
+        if (pageEl) pageEl.classList.add("is-detail-open");
+      }
+    }
+
+    // Instant paint from the local cache when we have this thread (the <100 ms open).
+    let paintedSig = null;
+    if (bentoCache) {
+      // Instant detail paint from cache. getDetail swallows and logs its own
+      // failures (returning null), so a cache fault just falls through to fetch.
+      const cached = await bentoCache.getDetail(threadId);
+      if (seq === threadLoadSeq && cached) { paintedSig = JSON.stringify(cached); show(cached); }
+    }
+    try {
+      const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
+      // A slower earlier open must not clobber a thread the user has since switched to.
+      if (seq !== threadLoadSeq) return;
+      if (bentoCache) bentoCache.putDetail(threadId, threadDetail);
+      // Repaint only when we hadn't painted from cache or the server copy actually
+      // differs — avoids a redundant re-render and a second summary request.
+      if (paintedSig === null || JSON.stringify(threadDetail) !== paintedSig) show(threadDetail);
     } catch (err) {
-      showError("Couldn't open that thread.");
+      // Don't show a stale error over a thread the user has since switched to.
+      if (seq !== threadLoadSeq) return;
+      // If the cached paint already put this thread on screen, keep it rather than
+      // covering it with an error — stale-but-readable beats a blank failure.
+      const painted = currentThread && String(currentThread.thread_id) === String(threadId);
+      if (!painted) showError("Couldn't open that thread.");
     }
   }
 
@@ -4453,6 +4553,9 @@
 
     // --- Keyboard shortcuts + phone swipe ---
     settingsForm.appendChild(shortcutsFieldset());
+
+    // --- Local cache (per device: size + clear) ---
+    settingsForm.appendChild(localCacheFieldset());
 
     // --- Connectors (read-only dashboard over accounts + the AI model connection) ---
     const connSet = el("fieldset", "bento-fieldset");
@@ -5643,7 +5746,32 @@
 
   // --- Initial load --------------------------------------------------------
 
+  // A delta landed from GET /api/sync: patch what's on screen without a network
+  // round-trip (the cache stores were already updated by cache.js).
+  function onCacheDelta(delta) {
+    if (!delta || !bentoCache) return;
+    // The list in front of the reader: drop archived/deleted rows and refresh
+    // changed ones in place. New threads surface on the next full load.
+    if (!searchMode) {
+      const res = bentoCache.patchThreadList(allThreads, delta);
+      if (res.changed) { allThreads = res.list; applyCurrentView(); }
+    }
+    // The open thread (only when the detail pane is actually on screen): close it if
+    // it's gone, else repaint from the now-updated cache when the server sent a fresh
+    // detail for it.
+    if (currentThread && !detailView.hidden) {
+      const id = String(currentThread.thread_id);
+      if (bentoCache.tombstonedThreadIds(delta).has(id)) {
+        exitThread();
+      } else if ((delta.details || []).some(function (d) { return String(d.thread_id) === id; })) {
+        renderThread(id);
+      }
+    }
+  }
+
   (async function init() {
+    // Open the local cache first so the loads below can paint from it instantly.
+    if (bentoCache) await bentoCache.init();
     await seedActionFailures();
     await seedSendFailures();
     // Load the free-form settings once so client prefs (inbox-brief per device, theme mirror) are
@@ -5659,6 +5787,8 @@
     // Then open whatever thread the hash names (after the list is loaded, so the stepper's "N of M"
     // and prev/next have allThreads to work with).
     applyRoute();
+    // Start delta sync: poll GET /api/sync?since=<cursor> and patch changes in place.
+    if (bentoCache) bentoCache.startDeltaSync(onCacheDelta);
     // Watch for actions Gmail refused (rollback) and sends that failed, as toasts.
     setInterval(pollActionFailures, 20000);
     setInterval(pollSendFailures, 20000);
