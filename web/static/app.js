@@ -20,8 +20,35 @@
  * the label picker takes over the screen on phone and becomes a sheet/modal on
  * desktop; overlays nest (the picker can open over the detail).
  */
+
+// Pure, DOM-free source/kind helpers at module scope (outside the IIFE), exported under the node
+// guard so tests/js can cover them like the extension modules.
+//
+// A "chat" source is a conversation mirror (Slack, Google Messages), not mail: own-message detection
+// by the 'self' sender, the Original tab by default, no email-only actions (reply/forward/recipient),
+// the whole history expanded, no read-state to mirror. This one predicate decides "chat, not mail"
+// everywhere, and the same vocabulary tags a message's `source` and an account's `kind`.
+function bentoIsChatSource(sourceOrKind) {
+  return sourceOrKind === "slack" || sourceOrKind === "messages";
+}
+
+// The human label for an account kind, shown in Settings and the connectors list.
+function bentoAccountKindLabel(kind) {
+  if (kind === "slack") return "Slack";
+  if (kind === "messages") return "Messages";
+  return "Gmail";
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { isChatSource: bentoIsChatSource, accountKindLabel: bentoAccountKindLabel };
+}
+
 (function () {
   "use strict";
+
+  // No DOM under node (tests import this file only for the module-scope helpers above), so bail
+  // before touching document. In the browser this always runs; nothing else guards on it.
+  if (typeof document === "undefined") return;
 
   // --- DOM handles ---------------------------------------------------------
   const menuBtn = document.getElementById("menu-btn");
@@ -796,11 +823,12 @@
   }
   function moveCursor(delta) { setCursor(cursorIndex < 0 ? 0 : cursorIndex + delta); }
 
-  // Whether the shortcut's target (the open thread, else the cursor row) is a Slack conversation.
-  // Slack is a read-only mirror, so reply/forward (r/a/f) and delete (#) are no-ops on it.
-  function targetIsSlack() {
+  // Whether the shortcut's target (the open thread, else the cursor row) is a chat conversation
+  // (Slack or Messages). Both are read-only mirrors, so reply/forward (r/a/f) and delete (#) are
+  // no-ops on them.
+  function targetIsChat() {
     const th = currentThread || cursorThread();
-    return !!(th && (th.source === "slack" || (th.chip != null && th.chip !== "")));
+    return !!(th && (bentoIsChatSource(th.source) || (th.chip != null && th.chip !== "")));
   }
 
   // The threads a shortcut acts on: the open thread, else the ticked set, else the cursor row.
@@ -894,7 +922,7 @@
       case "action": {
         const ids = shortcutTargets();
         if (!ids.length) break;
-        if (intent.verb === "trash" && targetIsSlack()) { e.preventDefault(); break; } // # no-op on Slack
+        if (intent.verb === "trash" && targetIsChat()) { e.preventDefault(); break; } // # no-op on chat
         e.preventDefault();
         if (intent.verb === "star") {
           const th = currentThread || cursorThread();
@@ -910,7 +938,7 @@
       case "compose": {
         e.preventDefault();
         if (intent.kind === "compose") { openEditor("compose", ""); break; }
-        if (targetIsSlack()) break; // Slack is read-only: r/a/f do nothing
+        if (targetIsChat()) break; // chat is read-only: r/a/f do nothing
         const th = currentThread || cursorThread();
         if (th) openEditor(intent.kind, th.thread_id);
         break;
@@ -1113,11 +1141,12 @@
     });
     return pal.length ? pal : SENDER_PALETTE;
   }
-  // Scott's own message in a thread: Slack marks it from_address='self'; Gmail's own sent message
-  // carries his account address as the sender. Those get the ACCOUNT colour, not a sender hue.
+  // Scott's own message in a thread: chat sources (Slack, Messages) mark it from_address='self';
+  // Gmail's own sent message carries his account address as the sender. Those get the ACCOUNT
+  // colour, not a sender hue.
   function isOwnMessage(m, account) {
     const addr = (m.from_address || "").trim().toLowerCase();
-    if ((m.source || "") === "slack") return addr === "self";
+    if (bentoIsChatSource(m.source || "")) return addr === "self";
     return !!(addr && account && addr === String(account).trim().toLowerCase());
   }
   // The avatar colour for one message's sender: the account colour for Scott's own, else a stable
@@ -1131,13 +1160,13 @@
   }
 
   // The reading tab a conversation should OPEN on, from its account's saved preference: Gmail defaults
-  // to Summary, Slack to Original (summaries read poorly for chat). Switching tabs in the open pane is
-  // per-view and never changes this.
+  // to Summary, chat (Slack, Messages) to Original (summaries read poorly for chat). Switching tabs in
+  // the open pane is per-view and never changes this.
   function accountDefaultTab(address) {
     const t = accountTabs[(address || "").trim()];
     if (t === "summary" || t === "original") return t;
     const known = (nav.accounts || []).find(function (a) { return a.address === (address || "").trim(); });
-    return known && known.kind === "slack" ? "original" : "summary";
+    return known && bentoIsChatSource(known.kind) ? "original" : "summary";
   }
 
   // --- Per-account AI routing (mirrors the server; never sets it) -----------
@@ -1529,7 +1558,8 @@
       const li = el("li", "bento-draft");
       const open = el("button", "bento-draft__open");
       open.type = "button";
-      const who = d.source === "slack" ? "Slack reply" : (d.to ? "To " + d.to : "No recipient");
+      const who = d.source === "messages" ? "Message" : d.source === "slack" ? "Slack reply"
+        : (d.to ? "To " + d.to : "No recipient");
       open.appendChild(el("div", "bento-draft__head", d.subject || "(no subject)"));
       open.appendChild(el("div", "bento-draft__meta", who + " · from " + d.account));
       const failed = d.state === "draft" && !!d.result;
@@ -1936,18 +1966,18 @@
       chips.classList.add("bento-thread__chips");
       body.appendChild(chips);
     }
-    // Slack rows: title is the thread's root message (server-set `title`); a grey chip shows the
-    // channel/DM ("#rhel-pm" / "DM" / "Group DM"); the snippet is prefixed with the latest sender.
-    // Gmail rows are unchanged (subject as title, no chip, no sender prefix).
-    const isSlack = thread.source === "slack" || thread.chip != null;
-    const titleText = (isSlack && thread.title) ? thread.title : (thread.subject || "(no subject)");
+    // Chat rows (Slack, Messages): title is the thread's root message (server-set `title`); a grey
+    // chip shows the channel/DM ("#rhel-pm" / "DM" / "Group DM"); the snippet is prefixed with the
+    // latest sender. Gmail rows are unchanged (subject as title, no chip, no sender prefix).
+    const isChat = bentoIsChatSource(thread.source) || thread.chip != null;
+    const titleText = (isChat && thread.title) ? thread.title : (thread.subject || "(no subject)");
     body.appendChild(el("span", "bento-thread__subject", titleText));
-    if (isSlack && thread.chip) {
+    if (isChat && thread.chip) {
       body.appendChild(el("span", "bento-thread__chip", thread.chip));
     }
     if (thread.snippet) {
       body.appendChild(el("span", "bento-thread__sep", " – "));
-      const snip = (isSlack && thread.from_name)
+      const snip = (isChat && thread.from_name)
         ? thread.from_name + ": " + thread.snippet
         : thread.snippet;
       body.appendChild(el("span", "bento-thread__snippet", snip));
@@ -2982,16 +3012,17 @@
     const name = (m.from_name || "").trim();
     const addr = (m.from_address || "").trim();
     nameRow.appendChild(el("span", "bento-msg__name", name || addr || "(unknown sender)"));
-    // Slack has no email addresses; from_address is only ever the internal "self" marker there, so
-    // never render it as an address (it would show "<self>" on Scott's own messages).
-    if (addr && name && m.source !== "slack") {
+    // Chat sources have no email addresses; from_address is only ever the internal "self" marker (or
+    // a phone number for Messages), so never render it as an address (it would show "<self>" on
+    // Scott's own messages).
+    if (addr && name && !bentoIsChatSource(m.source)) {
       nameRow.appendChild(el("span", "bento-msg__addr", "<" + addr + ">"));
     }
     idblock.appendChild(nameRow);
 
-    // "to me ▾" — toggles the From/To/Date/Subject detail rows. Email only: Slack has no recipients,
-    // so the line is meaningless there and is dropped.
-    if (m.source !== "slack") {
+    // "to me ▾" — toggles the From/To/Date/Subject detail rows. Email only: chat sources have no
+    // email recipients, so the line is meaningless there and is dropped.
+    if (!bentoIsChatSource(m.source)) {
       const meta = el("button", "bento-msg__meta");
       meta.type = "button";
       meta.setAttribute("aria-expanded", "false");
@@ -3019,8 +3050,8 @@
         meta.setAttribute("aria-expanded", String(open));
       });
     } else if (m.to) {
-      // Slack group chats and DMs DO have recipients — who else is in the conversation. Show them on a
-      // "to …" line like Gmail's (so a group DM where only one person wrote still shows the others).
+      // Chat group chats and DMs DO have participants — who else is in the conversation. Show them on
+      // a "to …" line like Gmail's (so a group DM where only one person wrote still shows the others).
       idblock.appendChild(el("div", "bento-msg__to", "to " + m.to));
     }
 
@@ -3034,8 +3065,8 @@
         if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
       }));
     right.appendChild(cardIcon(svgIcon("react"), "React (coming soon)")); // inert
-    // Slack is read-only: no per-message Reply from Bento.
-    if (m.source !== "slack") {
+    // Chat sources are read-only: no per-message Reply from Bento.
+    if (!bentoIsChatSource(m.source)) {
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (currentThread) openEditor("reply", currentThread.thread_id);
       }));
@@ -3172,19 +3203,22 @@
         renderDetailLabelsBar(); renderDetailBody();
       }, { anchor: anchor });
     }
-    // Slack is a READ-ONLY mirror: no reply/forward, no email-only actions (spam, print,
-    // mark-unread). But Move-to is label+archive, both of which Slack supports, so it appears for
-    // every source alongside Bento-local Archive, Snooze + Label, plus a link out to Slack.
-    const isSlack = !!(currentThread && (currentThread.source === "slack" ||
-      (currentThread.messages || []).some(function (m) { return m && m.source === "slack"; })));
-    if (isSlack) {
+    // Chat is a READ-ONLY mirror: no reply/forward, no email-only actions (spam, print,
+    // mark-unread). But Move-to is label+archive, both of which chat supports, so it appears for
+    // every source alongside Bento-local Archive, Snooze + Label, plus (Slack only) a link out.
+    const isChat = !!(currentThread && (bentoIsChatSource(currentThread.source) ||
+      (currentThread.messages || []).some(function (m) { return m && bentoIsChatSource(m.source); })));
+    if (isChat) {
       left.appendChild(act("archive", "Archive", function () {
         if (tid) { doThreadAction("archive", [tid]); exitThread(); }
       }));
       left.appendChild(act("snooze", "Snooze", function () { if (tid) openSnoozePicker([tid]); }));
       left.appendChild(act("move", "Move to", function () { if (tid) doMoveTo([tid]); }));
       left.appendChild(act("label", "Labels", openLabels));
-      const pl = (currentThread.messages || [])
+      // Only Slack has a web permalink to open; Messages has none, so no link out there.
+      const isSlack = currentThread.source === "slack" ||
+        (currentThread.messages || []).some(function (m) { return m && m.source === "slack"; });
+      const pl = isSlack && (currentThread.messages || [])
         .map(function (m) { return m && m.permalink; }).find(Boolean);
       if (pl) {
         left.appendChild(act("openNew", "Open in Slack", function () {
@@ -3302,21 +3336,21 @@
     }
 
     // One card per message, oldest first (newest at the bottom). For email, only the newest stays
-    // expanded. For Slack, a conversation reads like a chat log — expand EVERY message so the whole
-    // history within the window is visible top-to-bottom.
+    // expanded. For chat (Slack, Messages), a conversation reads like a chat log — expand EVERY
+    // message so the whole history within the window is visible top-to-bottom.
     const summaryMode = viewMode === "summary";
-    const isSlackThread = messages.some(function (m) { return m && m.source === "slack"; });
+    const isChatThread = messages.some(function (m) { return m && bentoIsChatSource(m.source); });
     const participants = currentThread.participants || [];
-    if (isSlackThread && participants.length) {
+    if (isChatThread && participants.length) {
       detailContent.appendChild(el("p", "bento-participants", participants.join(", ")));
     }
     const lastIndex = messages.length - 1;
     messages.forEach(function (m, i) {
-      detailContent.appendChild(renderMessageCard(m, isSlackThread || i === lastIndex, summaryMode));
+      detailContent.appendChild(renderMessageCard(m, isChatThread || i === lastIndex, summaryMode));
     });
 
-    // Slack is read-only: no Reply / Reply all / Forward from Bento.
-    if (!isSlackThread) detailContent.appendChild(bottomReplyPills());
+    // Chat is read-only: no Reply / Reply all / Forward from Bento.
+    if (!isChatThread) detailContent.appendChild(bottomReplyPills());
   }
 
   // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its
@@ -3448,10 +3482,11 @@
   // Opening a Gmail conversation marks it read, like Gmail itself. Fire the existing read action
   // (it mirrors to Gmail through the extension and flips Bento's unread at once, so the badge stays
   // dropped after the next nav refresh) and drop the unread indicators immediately -- no undo toast,
-  // because opening isn't a destructive action. Slack has no read state, so it's left untouched.
+  // because opening isn't a destructive action. Chat (Slack, Messages) has no read state Bento can
+  // mirror, so it's left untouched.
   function markGmailThreadReadOnOpen(threadId) {
     const t = allThreads.find(function (x) { return x.thread_id === threadId; });
-    if (!t || t.source === "slack" || !t.unread) return;
+    if (!t || bentoIsChatSource(t.source) || !t.unread) return;
     t.unread = false;
     const acct = (nav.accounts || []).find(function (a) { return a.address === t.account; });
     if (acct && Number(acct.unread) > 0) acct.unread = Number(acct.unread) - 1;
@@ -3619,7 +3654,7 @@
       currentThread = threadDetail;
 
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
-      detailTitle.textContent = threadDetail.source === "slack" ? slackUnescape(title) : title;
+      detailTitle.textContent = bentoIsChatSource(threadDetail.source) ? slackUnescape(title) : title;
 
       // Subtitle: From / date, drawn from the first message when available.
       const first = (threadDetail.messages && threadDetail.messages[0]) || {};
@@ -3744,14 +3779,18 @@
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
-    const slack = d.source === "slack";
-    // Slack posts into the open thread via the Slack tab; recipient/subject fields don't apply.
-    editorStatus.textContent = slack
+    // Chat (Slack, Messages) has no email recipient/subject fields. Bento never opens the editor for
+    // a read-only Messages thread, but hide the fields for any chat draft defensively.
+    const chat = bentoIsChatSource(d.source);
+    // Slack posts into the open thread via the Slack tab; Messages is read-only and never sends.
+    editorStatus.textContent = d.source === "slack"
       ? "Open this Slack thread in your Slack tab, then Send."
-      : "";
-    editorTo.closest(".bento-editor__row").hidden = slack;
-    editorCc.closest(".bento-editor__row").hidden = slack;
-    editorSubject.closest(".bento-editor__row").hidden = slack;
+      : d.source === "messages"
+        ? "Messages is read-only — you can't send texts from Bento."
+        : "";
+    editorTo.closest(".bento-editor__row").hidden = chat;
+    editorCc.closest(".bento-editor__row").hidden = chat;
+    editorSubject.closest(".bento-editor__row").hidden = chat;
   }
 
   async function openEditor(kind, threadId) {
@@ -3838,6 +3877,12 @@
   // THE send action: save, arm a one-time token, then post it to the single send path.
   async function sendEditor() {
     if (!currentDraft) return;
+    // Messages is a read-only mirror: Bento never sends a text. Nothing opens the editor for a
+    // Messages thread, so this only ever guards a stray draft, but refuse it outright.
+    if (currentDraft.source === "messages") {
+      showToast("Messages is read-only — you can't send texts from Bento.", "danger");
+      return;
+    }
     if (!editorTo.value.trim() && editorFrom.value && currentDraft.source !== "slack") {
       showToast("Add a recipient first.", "danger");
       return;
@@ -4748,10 +4793,6 @@
     return dot;
   }
 
-  function accountKindLabel(kind) {
-    return kind === "slack" ? "Slack" : "Gmail";
-  }
-
   // Human summary of an account's lookback override: null = inherit, 0 = all mail, N = N days.
   function lookbackSummary(lookbackDays) {
     if (lookbackDays == null) return "Lookback: default";
@@ -4771,7 +4812,7 @@
     const body = el("div", "bento-account-row__body");
     body.appendChild(el("div", "bento-account-row__title", account.display_name || account.address));
     const meta = el("div", "bento-account-row__meta");
-    meta.appendChild(el("span", "bento-account-row__kind-text", accountKindLabel(account.kind)));
+    meta.appendChild(el("span", "bento-account-row__kind-text", bentoAccountKindLabel(account.kind)));
     meta.appendChild(el("span", "bento-account-row__dot-sep", "·"));
     meta.appendChild(el("span", null, lookbackSummary(account.lookback_days)));
     // Last check-in is global (the extension reports one check-in, not per account), shown here
@@ -4836,7 +4877,7 @@
         const body = el("div", "bento-account-row__body");
         body.appendChild(el("div", "bento-account-row__title", a.display_name || a.address));
         const meta = el("div", "bento-account-row__meta");
-        meta.appendChild(el("span", "bento-account-row__kind-text", accountKindLabel(a.kind)));
+        meta.appendChild(el("span", "bento-account-row__kind-text", bentoAccountKindLabel(a.kind)));
         meta.appendChild(el("span", "bento-account-row__dot-sep", "·"));
         meta.appendChild(el("span", null, a.address));
         body.appendChild(meta);
@@ -5016,10 +5057,10 @@
     tabCtl.appendChild(tabSel);
     tabField.appendChild(tabCtl);
     tabSet.appendChild(tabField);
-    // Effective current value: the saved override, else the kind default (slack=original, else summary).
+    // Effective current value: the saved override, else the kind default (chat=original, else summary).
     tabSel.value = (account.default_tab === "summary" || account.default_tab === "original")
       ? account.default_tab
-      : (account.kind === "slack" ? "original" : "summary");
+      : (bentoIsChatSource(account.kind) ? "original" : "summary");
     tabSel.addEventListener("change", function () {
       patchAccount(account.id, { default_tab: tabSel.value })
         .then(function () {
@@ -5346,7 +5387,7 @@
         line.appendChild(accountObjDot(a));
         line.appendChild(el("span", "bento-connectors__name", a.display_name || a.address));
         line.appendChild(el("span", "bento-account-row__dot-sep", "·"));
-        line.appendChild(el("span", null, accountKindLabel(a.kind)));
+        line.appendChild(el("span", null, bentoAccountKindLabel(a.kind)));
         line.appendChild(el("span", "bento-account-row__dot-sep", "·"));
         line.appendChild(el("span", null, a.enabled ? "on" : "off"));
         line.appendChild(el("span", "bento-account-row__dot-sep", "·"));
