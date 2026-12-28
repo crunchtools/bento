@@ -84,6 +84,59 @@ def test_thread_not_found(app: BentoApp) -> None:
     assert app.handle("GET", "/api/threads/nope", None, b"").status == 404
 
 
+def _ingest_long_thread(app: BentoApp, n: int) -> str:
+    """Ingest ``n`` messages into one Gmail thread and return its id (oldest-first: m0 is the root)."""
+    _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": f"m{i}",
+                "body_text": f"body {i}",
+                "source_thread_id": "LONG",
+            }
+            for i in range(n)
+        ],
+    )
+    threads = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)["threads"]
+    return next(t["thread_id"] for t in threads if t["message_count"] == n)
+
+
+def test_thread_endpoint_pages_newest_then_older(app: BentoApp) -> None:
+    # Page at the floor (10) over 25 messages, so the thread loads in three pages.
+    app._store.update_settings({"thread_page_size": 10})
+    tid = _ingest_long_thread(app, 25)
+
+    first = json.loads(app.handle("GET", f"/api/threads/{tid}", None, b"").body)
+    assert [m["subject"] for m in first["messages"]] == [f"m{i}" for i in range(15, 25)]
+    assert first["message_count"] == 25
+    assert first["older_cursor"]
+
+    older = json.loads(app.handle("GET", f"/api/threads/{tid}?before={first['older_cursor']}", None, b"").body)
+    assert [m["subject"] for m in older["messages"]] == [f"m{i}" for i in range(5, 15)]
+    assert older["older_cursor"]
+
+    last = json.loads(app.handle("GET", f"/api/threads/{tid}?before={older['older_cursor']}", None, b"").body)
+    assert [m["subject"] for m in last["messages"]] == [f"m{i}" for i in range(5)]
+    assert last["older_cursor"] == ""  # reached the start of the thread
+
+
+def test_thread_endpoint_limit_param_overrides_page_size(app: BentoApp) -> None:
+    tid = _ingest_long_thread(app, 5)
+    detail = json.loads(app.handle("GET", f"/api/threads/{tid}?limit=10", None, b"").body)
+    assert [m["subject"] for m in detail["messages"]] == ["m0", "m1", "m2", "m3", "m4"]
+    assert detail["older_cursor"] == ""
+
+
+def test_thread_page_size_setting_is_clamped(app: BentoApp) -> None:
+    # A value below the floor is raised to the minimum, so a stray 1 can't page one message at a time.
+    app._store.update_settings({"thread_page_size": 1})
+    tid = _ingest_long_thread(app, 12)
+    detail = json.loads(app.handle("GET", f"/api/threads/{tid}", None, b"").body)
+    assert len(detail["messages"]) == webserver._THREAD_PAGE_MIN
+
+
 def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
     # The UI builder codes against a `timestamp` field (ISO-8601 UTC) on each thread row
     # and each message in the detail. A Slack ts flows through to both.
@@ -1180,6 +1233,35 @@ def test_sync_reset_seeds_the_cache_with_the_inbox(app: BentoApp) -> None:
     assert [d["thread_id"] for d in data["details"]] == [tid]
     assert data["details"][0]["messages"][0]["body_text"] == "hello"
     assert data["tombstones"]["threads"] == []
+
+
+def test_sync_delta_caches_only_the_newest_page(app: BentoApp) -> None:
+    # The offline cache must not hold a whole long thread: the sync feed's cached detail carries just
+    # the newest page, with the full count and an older cursor so "Load older" can page the rest live.
+    app._store.update_settings({"thread_page_size": 10})
+    _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": f"m{i}",
+                "body_text": f"body {i}",
+                "source_thread_id": "LONG",
+            }
+            for i in range(25)
+        ],
+    )
+    store = app._store
+    mids = {
+        str(r["message_id"])
+        for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", ("gmail:LONG",))
+    }
+    store.set_inbox_truth("you@example.com", "gmail", mids, floor=_FLOOR)
+    detail = next(d for d in _sync(app)["details"] if d["thread_id"] == "gmail:LONG")
+    assert detail["message_count"] == 25
+    assert len(detail["messages"]) == 10  # only the newest page is cached
+    assert detail["older_cursor"]  # with a cursor to page the rest live
 
 
 def test_sync_cursor_progresses_and_only_returns_new_changes(app: BentoApp) -> None:

@@ -1232,6 +1232,14 @@ body { margin: 0; }
 .bento-msg__icon .bento-icon { font-size: 1rem; line-height: 1; }
 
 /* Message cards. */
+/* "Load older" control at the top of a paged thread: centred above the oldest loaded message. */
+.bento-load-older {
+  display: flex;
+  justify-content: center;
+  padding-block: 0.5rem 0.75rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+}
+
 .bento-msg {
   border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
   padding-block: 0.75rem;

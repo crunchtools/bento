@@ -3363,6 +3363,76 @@ if (typeof module !== "undefined" && module.exports) {
   // with its full header, chips and reply pills; only the card BODY differs. In Summary mode each
   // card shows a summary of THAT message (renderSummaryBody), falling back to the verbatim body
   // when none exists yet; in Original mode each shows the real body (renderMessageBody).
+  // The "Load older" control at the top of a paged thread. Shows how many older messages remain
+  // (total minus what's loaded) when the count is known, and fetches the next older page on click.
+  function loadOlderControl() {
+    const wrap = el("div", "bento-load-older");
+    const btn = el("button", "pf-v6-c-button pf-m-link");
+    btn.type = "button";
+    setLoadOlderLabel(btn);
+    btn.addEventListener("click", function () { loadOlderMessages(btn, wrap); });
+    wrap.appendChild(btn);
+    return wrap;
+  }
+
+  function setLoadOlderLabel(btn) {
+    const total = currentThread && currentThread.message_count;
+    const loaded = (currentThread && currentThread.messages && currentThread.messages.length) || 0;
+    const remaining = typeof total === "number" && total > loaded ? total - loaded : 0;
+    btn.textContent = "";
+    btn.appendChild(el("span", "pf-v6-c-button__text",
+      remaining ? "Load older messages (" + remaining + ")" : "Load older messages"));
+  }
+
+  // Fetch the page of messages just older than the ones on screen and insert them above the existing
+  // cards, WITHOUT re-rendering the cards already on screen — so paging a long thread stays linear and
+  // the reader's expanded cards and scroll position are kept. Guarded against a stale response: a view
+  // generation (threadLoadSeq, bumped on every open/close) and the cursor identity both have to still
+  // match, so leaving and reopening the thread, or a double click, can't prepend a page twice.
+  function loadOlderMessages(btn, control) {
+    if (!currentThread || !currentThread.older_cursor) return;
+    const threadId = currentThread.thread_id;
+    const cursor = currentThread.older_cursor;
+    const seq = threadLoadSeq;
+    btn.disabled = true;
+    btn.textContent = "";
+    btn.appendChild(el("span", "pf-v6-c-button__text", "Loading…"));
+    const prevHeight = detailContent.scrollHeight;
+    const prevTop = detailContent.scrollTop;
+    getJSON("/api/threads/" + encodeURIComponent(threadId) + "?before=" + encodeURIComponent(cursor))
+      .then(function (res) {
+        // Drop a response from a view since left/reopened, or whose cursor has already advanced.
+        if (seq !== threadLoadSeq || !currentThread || currentThread.thread_id !== threadId) return;
+        if (currentThread.older_cursor !== cursor) return;
+        const older = (res && res.messages) || [];
+        currentThread.messages = older.concat(currentThread.messages || []);
+        currentThread.older_cursor = (res && res.older_cursor) || "";
+        if (typeof (res && res.message_count) === "number") currentThread.message_count = res.message_count;
+        // Render only the new cards (older ones collapsed) and splice them in above the first existing
+        // card; the existing cards keep their DOM, expanded state and iframes untouched.
+        const summaryMode = viewMode === "summary";
+        const frag = document.createDocumentFragment();
+        older.forEach(function (m) { frag.appendChild(renderMessageCard(m, false, summaryMode)); });
+        detailContent.insertBefore(frag, detailContent.querySelector(".bento-msg"));
+        // Keep the reader anchored on the same message; drop or relabel the control.
+        detailContent.scrollTop = detailContent.scrollHeight - prevHeight + prevTop;
+        if (currentThread.older_cursor) {
+          btn.disabled = false;
+          setLoadOlderLabel(btn);
+        } else {
+          control.remove();
+        }
+      })
+      .catch(function (err) {
+        console.warn("Bento: load older messages failed", err);
+        if (seq === threadLoadSeq && currentThread && currentThread.thread_id === threadId) {
+          btn.disabled = false;
+          setLoadOlderLabel(btn);
+        }
+        showToast("Couldn't load older messages.", "danger");
+      });
+  }
+
   function renderDetailBody() {
     detailContent.textContent = "";
     detailFrames = [];
@@ -3379,6 +3449,9 @@ if (typeof module !== "undefined" && module.exports) {
     // channel/DM members ride each message's "to …" header line, so there is no separate participants
     // row above the thread. (A chat-log view that expands the whole history is later work, bento#48.)
     const summaryMode = viewMode === "summary";
+    // Long threads load the newest page; a "Load older" control at the top pages the rest in on
+    // demand (older messages collapsed, like Gmail), keeping the reader's scroll position put.
+    if (currentThread.older_cursor) detailContent.appendChild(loadOlderControl());
     const lastIndex = messages.length - 1;
     messages.forEach(function (m, i) {
       detailContent.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
@@ -4727,6 +4800,22 @@ if (typeof module !== "undefined" && module.exports) {
     });
     settingsForm.appendChild(syncSet);
 
+    // --- Reading (thread page size) ---
+    const readSet = el("fieldset", "bento-fieldset");
+    readSet.appendChild(el("legend", null, "Reading"));
+    readSet.appendChild(el("p", "bento-field__hint",
+      "How many of a conversation's newest messages a thread loads at once. A \"Load older\" control "
+        + "at the top pages the rest in on demand, so a very long thread opens fast."));
+    const pageSizeRaw = s.thread_page_size;
+    const pageSize = textField(
+      "set-thread-page-size", "Messages per page",
+      pageSizeRaw != null && pageSizeRaw > 0 ? pageSizeRaw : 50, "number"
+    );
+    pageSize.input.min = "10";
+    pageSize.input.max = "500";
+    readSet.appendChild(pageSize.field);
+    settingsForm.appendChild(readSet);
+
     // --- Browser extension ---
     const extSet = el("fieldset", "bento-fieldset");
     extSet.appendChild(el("legend", null, "Browser extension"));
@@ -4800,6 +4889,9 @@ if (typeof module !== "undefined" && module.exports) {
         const days = parseInt(windowDays.input.value, 10);
         if (!isNaN(days) && days >= 1) body.sync_window_days = days;
       }
+      const size = parseInt(pageSize.input.value, 10);
+      // Clamp to the server's bounds so a stray value can't load a whole giant thread or page one at a time.
+      if (!isNaN(size)) body.thread_page_size = Math.max(10, Math.min(size, 500));
       saveSettings(body, status, save);
     };
   }
