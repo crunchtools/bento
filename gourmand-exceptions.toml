@@ -622,35 +622,35 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "commitPendingAction"
 justification = "a sendBeacon failure is logged at warning and the code falls through to a keepalive fetch -- the catch triggers the fallback, it does not swallow the action."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "seedActionFailures"
 justification = "best-effort seed of the action-failure cursor at startup; a transient fetch failure is logged and self-heals on the next poll tick."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "pollActionFailures"
 justification = "best-effort background poll of the action-failure feed; a transient failure is logged at warning and retried on the next tick."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "seedSendFailures"
 justification = "best-effort seed of the send-failure cursor at startup; a transient fetch failure is logged and self-heals on the next poll tick."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV004-redundant_error_handling"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "pollSendFailures"
 justification = "best-effort background poll of the send-failure feed; a transient failure is logged at warning and retried on the next tick."
 classification = "by_design"
@@ -826,21 +826,21 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "setCursor"
 justification = "Moves the keyboard row cursor and updates the DOM highlight (8 lines); a named step, clearer than inlining into the one-line moveCursor."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "seedActionFailures"
 justification = "Named startup seed of the action-failure cursor; paired with pollActionFailures, clearer kept as a named step."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "web/static/app-shell.js"
+path = "web/static/app-actions.js"
 pattern = "seedSendFailures"
 justification = "Named startup seed of the send-failure cursor; paired with pollSendFailures."
 classification = "by_design"
@@ -1229,7 +1229,6 @@ pattern = "applyActions"
 justification = "The BENTO_APPLY_ACTIONS batch entry point: the not-ready gate (hold the whole batch) plus the serial per-action loop. Named and called from the one onMessage listener; keeping the batch orchestration a named function separates it from the message plumbing, as the Gmail path keeps applyForAccount separate."
 classification = "by_design"
 
-
 # -- a2773 web split: helpers whose callers now span files; the per-file single-use
 #    check can no longer see the cross-file callers --
 [[exceptions]]
@@ -1238,3 +1237,4 @@ path = "web/static/app-helpers.js"
 pattern = "postJSON2"
 justification = "shared HTTP helper called from postJSON (same file) and from the draft-save path in app-compose.js; it only looks single-use because the a2773 split moved the second caller to another file. Gourmand's single-use check is per-file and cannot see it."
 classification = "gourmand_bug"
+
