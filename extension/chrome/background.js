@@ -46,6 +46,11 @@ const BADGE_ERR_COLOR = "#C92A2A";
 
 const GMAIL_MATCH = "https://mail.google.com/*";
 const SLACK_MATCH = "https://app.slack.com/*";
+// Messages is a DOM source like Slack. It is poked to scrape and reported for tab health, but it is
+// NEVER reloaded, orphan-swept or focused: the Messages web client allows one active web session, so
+// reloading its tab would risk evicting Scott's pairing (issue #46). So MESSAGES_MATCH joins the
+// scrape-poke query only, never reloadMailTabs or the orphan sweep.
+const MESSAGES_MATCH = "https://messages.google.com/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
@@ -798,12 +803,18 @@ function showBadge(badgeText, color) {
 // toolbar action and the periodic alarm. (The phone-refresh wake no longer goes
 // through here: each content script holds its own long-poll and scrapes itself.)
 function requestScrape(manual) {
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH] }, function (tabs) {
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH] }, function (tabs) {
     for (let i = 0; i < tabs.length; i++) {
       const tab = tabs[i];
-      const files = /app\.slack\.com/.test(tab.url || "")
-        ? ["common.js", "slack-content.js"]
-        : ["common.js", "content.js"];
+      const url = tab.url || "";
+      let files;
+      if (/app\.slack\.com/.test(url)) {
+        files = ["common.js", "slack-content.js"];
+      } else if (/messages\.google\.com/.test(url)) {
+        files = ["common.js", "messages-content.js"];
+      } else {
+        files = ["common.js", "content.js"];
+      }
       chrome.tabs.sendMessage(
         tab.id,
         { type: "BENTO_SCRAPE_NOW", manual: manual },

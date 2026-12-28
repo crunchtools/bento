@@ -1,0 +1,199 @@
+"use strict";
+
+// Unit tests for the pure (DOM-free) exports of messages-content.js. The content script's browser
+// wiring (the IIFE) is skipped under node (no window), so only the module-scope helpers and row
+// builders run here. The implementation is the source of truth. Mirrors tests/js/content.test.js.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  hash,
+  convIdFromHref,
+  parseWhen,
+  listRow,
+  messageRow,
+  collect,
+  MESSAGES_ACCOUNT,
+} = require("../../extension/chrome/messages-content.js");
+
+// A fixed "now" for every time-sensitive assertion: Mon Dec 28 2026, 12:00 local.
+const NOW = new Date(2026, 11, 28, 12, 0);
+
+test("hash: stable for the same input, different for different inputs, base36", () => {
+  assert.equal(hash("hello"), hash("hello")); // stable
+  assert.notEqual(hash("hello"), hash("world")); // different inputs differ
+  assert.match(hash("hello"), /^[0-9a-z]+$/); // short base36 string
+  assert.ok(hash("hello").length > 0);
+});
+
+test("hash: NEVER contains a colon (the server splits ids at the first colon)", () => {
+  // Try a range of inputs, including ones whose char codes could be mistaken for punctuation.
+  for (const s of ["", "a", "::::", "a:b:c", "12/25/24", "a long sentence with spaces", "\x1f\x1f"]) {
+    assert.ok(!hash(s).includes(":"), `hash(${JSON.stringify(s)}) contained a colon`);
+  }
+});
+
+test("convIdFromHref: extracts <id> from a full conversations URL", () => {
+  assert.equal(convIdFromHref("https://messages.google.com/web/conversations/abc123"), "abc123");
+});
+
+test("convIdFromHref: extracts <id> from a bare path and stops at ?/#", () => {
+  assert.equal(convIdFromHref("/web/conversations/xyz789"), "xyz789");
+  assert.equal(convIdFromHref("/conversations/qq11?foo=1"), "qq11");
+  assert.equal(convIdFromHref("/conversations/qq11#frag"), "qq11");
+});
+
+test("convIdFromHref: returns '' when there is no match", () => {
+  assert.equal(convIdFromHref("https://messages.google.com/web/"), "");
+  assert.equal(convIdFromHref(""), "");
+  assert.equal(convIdFromHref(undefined), "");
+});
+
+test("parseWhen: a numeric M/D/YY and M/D/YYYY parse to local-midnight epoch seconds", () => {
+  const exp2 = Math.floor(new Date(2024, 11, 25).getTime() / 1000);
+  const r2 = parseWhen("12/25/24", NOW);
+  assert.equal(r2, exp2);
+  assert.ok(Number.isInteger(r2) && r2 > 0);
+
+  const exp4 = Math.floor(new Date(2024, 11, 25).getTime() / 1000);
+  assert.equal(parseWhen("12/25/2024", NOW), exp4);
+});
+
+test("parseWhen: a clock time resolves to that time today relative to nowDate", () => {
+  const exp12 = Math.floor(new Date(2026, 11, 28, 14, 47).getTime() / 1000);
+  assert.equal(parseWhen("2:47 PM", NOW), exp12); // PM shifts to 24h
+  assert.equal(parseWhen("14:47", NOW), exp12); // 24h form same instant
+  // AM stays before noon.
+  assert.equal(parseWhen("9:05 AM", NOW), Math.floor(new Date(2026, 11, 28, 9, 5).getTime() / 1000));
+});
+
+test("parseWhen: weekday, Yesterday, and 'Mon D' parse to a positive integer in the past", () => {
+  const nowSec = Math.floor(NOW.getTime() / 1000);
+  for (const txt of ["Mon", "Fri", "Yesterday", "Dec 25"]) {
+    const r = parseWhen(txt, NOW);
+    assert.ok(Number.isInteger(r) && r > 0, `${txt} should be a positive integer`);
+    assert.ok(r < nowSec, `${txt} should be in the past relative to nowDate`);
+  }
+  // Yesterday is exactly local-midnight the day before.
+  assert.equal(parseWhen("Yesterday", NOW), Math.floor(new Date(2026, 11, 27).getTime() / 1000));
+});
+
+test("parseWhen: empty and drifting relative forms return null", () => {
+  assert.equal(parseWhen("", NOW), null);
+  assert.equal(parseWhen("2 min ago", NOW), null);
+  assert.equal(parseWhen("now", NOW), null);
+  assert.equal(parseWhen("just now", NOW), null);
+  assert.equal(parseWhen("garbage", NOW), null);
+});
+
+test("listRow: returns null without a cid", () => {
+  assert.equal(listRow({ cid: "", name: "A", snippet: "hi" }, NOW), null);
+  assert.equal(listRow({ name: "A", snippet: "hi" }, NOW), null);
+});
+
+test("listRow: shape, chip, unread, and a colon-free 'L' id", () => {
+  const row = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", group: false, unread: true, whenText: "" }, NOW);
+  assert.equal(row.source, "messages");
+  assert.equal(row.source_thread_id, "c1");
+  assert.equal(row.from_address, ""); // a list preview has no reliable sender
+  assert.equal(row.chip, "DM");
+  assert.equal(row.unread, true);
+  assert.ok(row.source_message_id.startsWith("L"));
+  assert.ok(!row.source_message_id.includes(":"));
+  assert.ok(row.subject.length > 0);
+
+  // group flag flips the chip.
+  assert.equal(listRow({ cid: "c1", group: true, snippet: "x" }, NOW).chip, "Group DM");
+});
+
+test("listRow: ts present for an absolute whenText, absent for a drifting/empty one", () => {
+  const abs = listRow({ cid: "c1", snippet: "hi", whenText: "12/25/24" }, NOW);
+  assert.equal(typeof abs.ts, "number");
+
+  const drift = listRow({ cid: "c1", snippet: "hi", whenText: "2 min ago" }, NOW);
+  assert.equal(drift.ts, undefined);
+
+  const empty = listRow({ cid: "c1", snippet: "hi", whenText: "" }, NOW);
+  assert.equal(empty.ts, undefined);
+});
+
+test("messageRow: returns null for an empty body or empty cid", () => {
+  assert.equal(messageRow({ cid: "c1", body: "" }, NOW), null);
+  assert.equal(messageRow({ cid: "", body: "hey" }, NOW), null);
+});
+
+test("messageRow: outgoing is self/me, incoming carries the conv name", () => {
+  const out = messageRow({ cid: "c1", body: "hey", outgoing: true, convName: "Bob", rawId: "r1" }, NOW);
+  assert.equal(out.from_address, "self");
+  assert.equal(out.from_name, "me");
+
+  const inc = messageRow({ cid: "c1", body: "hey", outgoing: false, convName: "Bob", rawId: "r1" }, NOW);
+  assert.equal(inc.from_address, "");
+  assert.equal(inc.from_name, "Bob");
+});
+
+test("messageRow: chip reflects group, id starts 'M' and carries no colon", () => {
+  const dm = messageRow({ cid: "c1", body: "hey", rawId: "r1", group: false }, NOW);
+  assert.equal(dm.chip, "DM");
+  assert.ok(dm.source_message_id.startsWith("M"));
+  assert.ok(!dm.source_message_id.includes(":"));
+
+  const grp = messageRow({ cid: "c1", body: "hey", rawId: "r1", group: true }, NOW);
+  assert.equal(grp.chip, "Group DM");
+});
+
+test("messageRow: id is stable for the same inputs and differs by rawId", () => {
+  const a1 = messageRow({ cid: "c1", body: "hey", rawId: "r1" }, NOW);
+  const a2 = messageRow({ cid: "c1", body: "hey", rawId: "r1" }, NOW);
+  const b = messageRow({ cid: "c1", body: "hey", rawId: "r2" }, NOW);
+  assert.equal(a1.source_message_id, a2.source_message_id); // stable
+  assert.notEqual(a1.source_message_id, b.source_message_id); // different rawId -> different id
+});
+
+test("MESSAGES_ACCOUNT is the single fixed 'messages' account", () => {
+  assert.equal(MESSAGES_ACCOUNT, "messages");
+});
+
+// The resurrection-safety contract for the list-row id (gatehouse a2760).
+test("listRow id: a drifting RELATIVE time label keeps the same id (no false resurrection)", () => {
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2 min ago" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "5 min ago" }, NOW);
+  // relative labels parse to null, so neither contributes to the id -> stable across the drift
+  assert.equal(a.source_message_id, b.source_message_id);
+});
+
+test("listRow id: a changed snippet changes the id (a new message resurfaces)", () => {
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2:47 PM" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "running late", whenText: "2:47 PM" }, NOW);
+  assert.notEqual(a.source_message_id, b.source_message_id);
+});
+
+test("listRow id: a repeated identical text at a new ABSOLUTE time changes the id", () => {
+  // Two "ok" replies, same sender+snippet, different clock times -> different id, so the second
+  // resurfaces an archived conversation (the parsed absolute time is the discriminator).
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:47 PM" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:48 PM" }, NOW);
+  assert.notEqual(a.source_message_id, b.source_message_id);
+});
+
+test("collect: pushes good rows, counts the throwers, and never aborts the scrape", () => {
+  const out = [];
+  const fails = collect(
+    4,
+    (i) => {
+      if (i === 1) throw new Error("malformed row");
+      if (i === 2) return null; // skipped (e.g. a tombstone)
+      return { i: i };
+    },
+    (row) => out.push(row)
+  );
+  assert.equal(fails, 1); // only index 1 threw
+  assert.deepEqual(out, [{ i: 0 }, { i: 3 }]); // continued past the throw and the null
+});
+
+test("collect: no items means no rows and no failures", () => {
+  const out = [];
+  assert.equal(collect(0, () => ({}), (r) => out.push(r)), 0);
+  assert.equal(out.length, 0);
+});

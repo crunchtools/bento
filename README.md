@@ -127,14 +127,19 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
 ```
 
 - **A PatternFly inbox** at `/`, a phone-first From/Subject list over a local
-  **SQLite (+FTS5)** store, each row marked by its source (Gmail or Slack). Each message's
-  raw source is kept as its canonical **`.eml`** — the base unit the spec names — so a
-  re-read makes no model call.
-- **A browser extension collects Gmail and Slack in the browser**, automatically. Download
-  it from `/extension/`, load it unpacked, and open Gmail and/or Slack. It reads the tabs
-  you already have open using your browser's own session and posts only the message fields
-  to `127.0.0.1:8765`; **no session cookie or token is ever pulled into a file**
-  (constitution A3/P1, spec §6.1). The server composes the stored `.eml` from them.
+  **SQLite (+FTS5)** store, each row marked by its source (Gmail, Slack or Messages). Each
+  message's raw source is kept as its canonical **`.eml`** — the base unit the spec names —
+  so a re-read makes no model call.
+- **A browser extension collects Gmail, Slack and Messages in the browser**, automatically.
+  Download it from `/extension/`, load it unpacked, and open Gmail, Slack and/or
+  [Google Messages for web](https://messages.google.com/web). It reads the tabs you already
+  have open using your browser's own session and posts only the message fields to
+  `127.0.0.1:8765`; **no session cookie or token is ever pulled into a file** (constitution
+  A3/P1, spec §6.1). The server composes the stored `.eml` from them. **Messages is
+  read-only**: your SMS/RCS conversations come into Bento one card per contact or group, but
+  Bento never sends a text, never changes Messages, and never opens or reloads that tab (it
+  has one web session); text and phone numbers never reach a log, and text summaries use the
+  personal model only. See `specs/002-google-messages/`.
 - **Sync is automatic and three-layered.** The extension sends new mail the moment it
   appears on the page, re-checks every few minutes as a fallback, and — so a phone with no
   extension can still pull — the web client's **Refresh** asks the container for a sync,
@@ -142,8 +147,8 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   says "Updated just now" or "No browser connected — last synced HH:MM", so you always know
   whether the latest actually arrived.
 - **An MCP server** at `POST /mcp` (Streamable-HTTP JSON-RPC). Its read-only
-  `list_threads` and `get_thread` tools let an agent read Bento instead of paging Gmail or
-  Slack; `get_thread` returns captured text by default and the raw `.eml` on `raw=true`.
+  `list_threads` and `get_thread` tools let an agent read Bento instead of paging Gmail,
+  Slack or Messages; `get_thread` returns captured text by default and the raw `.eml` on `raw=true`.
 - **Configuration stays on the host** (O1): the store lives in the `/data` volume, and
   `--host`/`--port`/`--db` (or `[server]` in `bento.toml`, or `$BENTO_*`) tune it. A
   direct `bento serve` binds **loopback**; the image sets `BENTO_HOST=0.0.0.0` so the
@@ -160,10 +165,10 @@ podman cp bento:/data/bento.db bento-backup.db   # or: podman volume export bent
 ```
 
 Restore with `podman cp bento-backup.db bento:/data/bento.db` (or `podman volume import`)
-before the server opens the store. Everything in the store was collected from Gmail and
-Slack and can also simply be re-scraped.
+before the server opens the store. Everything in the store was collected from Gmail,
+Slack and Messages and can also simply be re-scraped.
 
-This slice collects Gmail and Slack, summarises threads, and drafts replies you
+This slice collects Gmail, Slack and Messages, summarises threads, and drafts replies you
 review before anything is sent; Firefox support and RPM packaging are later phases
 of the spec.
 

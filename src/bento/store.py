@@ -307,7 +307,7 @@ CREATE TABLE IF NOT EXISTS inbox_brief_group (
 CREATE TABLE IF NOT EXISTS drafts (
     id              INTEGER PRIMARY KEY,
     account         TEXT NOT NULL DEFAULT '',   -- the From account (an enabled account's address)
-    source          TEXT NOT NULL DEFAULT 'gmail',  -- gmail | slack
+    source          TEXT NOT NULL DEFAULT 'gmail',  -- gmail | slack | messages
     kind            TEXT NOT NULL DEFAULT 'compose',  -- reply | reply_all | forward | compose
     thread_id       TEXT NOT NULL DEFAULT '',   -- Bento thread replied to ('' for a fresh compose)
     gmail_thread_id TEXT NOT NULL DEFAULT '',   -- for opening/threading in Gmail
@@ -408,7 +408,7 @@ ACCOUNT_COLORS: tuple[str, ...] = (
 #: The settings object served when nothing is stored yet, and the shape every stored
 #: object is merged onto so an old row still gains any later-added default key.
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "sources": {"gmail": True, "slack": True},
+    "sources": {"gmail": True, "slack": True, "messages": True},
     # Defaults that work out of the box against a mounted Vertex ADC. The project is never baked into
     # this public repo: an empty project here falls back in summarize's Vertex client to
     # $ANTHROPIC_VERTEX_PROJECT_ID (the standard ADC project var), or the operator pins it in settings.
@@ -501,11 +501,11 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        -- Scott (from_address='self'); if every message is his, fall back to the latest.
        (SELECT c.subject FROM messages c WHERE c.thread_id = m.thread_id
            ORDER BY
-             CASE WHEN m.source = 'slack' AND m.chip NOT LIKE '#%' AND c.from_address = 'self'
+             CASE WHEN m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%' AND c.from_address = 'self'
                   THEN 1 ELSE 0 END ASC,
-             CASE WHEN m.source = 'slack' AND m.chip NOT LIKE '#%'
+             CASE WHEN m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%'
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
-             CASE WHEN NOT (m.source = 'slack' AND m.chip NOT LIKE '#%')
+             CASE WHEN NOT (m.source IN ('slack', 'messages') AND m.chip NOT LIKE '#%')
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END ASC,
              c.rowid ASC LIMIT 1) AS title,
        (SELECT COUNT(*) FROM messages c WHERE c.thread_id = m.thread_id) AS message_count,
@@ -566,7 +566,7 @@ def _slack_cid_from_permalink(permalink: str) -> str:
 def parse_search_query(q: str) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915 -- search-query parser: one branch per supported operator
     """Parse a Gmail-style query into an FTS match string plus structured filters. Operators:
     from:/to:/subject: (text, FTS column-scoped), label: (path substring), is:unread|read|starred,
-    in:inbox|anywhere, has:attachment, before:/after: (YYYY/MM/DD), account:redhat|personal|slack,
+    in:inbox|anywhere, has:attachment, before:/after: (YYYY/MM/DD), account:redhat|personal|slack|messages,
     and "quoted phrases". An unknown operator is treated as plain text (Gmail's behaviour)."""
     fts_parts: list[str] = []
     out: dict[str, Any] = {
@@ -627,7 +627,7 @@ def parse_search_query(q: str) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR091
             continue
         if op == "account":
             v = val.lower()
-            if v in ("redhat", "personal", "slack"):
+            if v in ("redhat", "personal", "slack", "messages"):
                 out["account_scope"] = v
             else:
                 fts_parts.append(_fts_phrase(val))
@@ -1506,7 +1506,7 @@ class Store:
             _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
         )
 
-    def upsert_messages(
+    def upsert_messages(  # noqa: C901, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
         self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
     ) -> tuple[int, set[str], int]:
         """Store (or replace) each message. Returns ``(count stored, set of thread ids touched,
@@ -1531,7 +1531,7 @@ class Store:
                     "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count"
+                    " expected_count, received_at"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -1607,6 +1607,12 @@ class Store:
                 else:
                     inbox_reason = str(existing["inbox_reason"])
                     inbox_changed_at = str(existing["inbox_changed_at"])
+                # Messages has no machine ts, so its archive guard falls back to received_at; keep an
+                # existing messages row's received_at STABLE so a no-op re-scrape can't churn it past
+                # an archive stamp and resurrect an archived conversation (a2760).
+                row_received_at = received_at
+                if existing is not None and message.source == "messages":
+                    row_received_at = str(existing["received_at"]) or received_at
                 self._conn.execute(
                     """
                     INSERT INTO messages (
@@ -1647,7 +1653,7 @@ class Store:
                         body_text,
                         body_html,
                         eml,
-                        received_at,
+                        row_received_at,
                         ts_utc,
                         in_inbox,
                         inbox_reason,
@@ -2709,7 +2715,7 @@ class Store:
             # Archive guard. Slack: Bento-local archive -- re-add only rows never archived or newer than
             # their conversation's archive stamp, so a new message resurrects the conversation. Gmail:
             # never resurrect a row the user archived/trashed in Bento (inbox_reason 'user:…').
-            if source == "slack":
+            if source in ("slack", "messages"):
                 archive_guard = " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at)"
             else:
                 # Also skip a thread archived or trashed in the last 10 minutes: Gmail's search lags a
@@ -3089,7 +3095,7 @@ class Store:
                 upserts = self._rows_to_threadrows(up_rows)
         return upserts, tombstones, next_cursor
 
-    def search_threads(  # noqa: C901, PLR0912 -- search_threads assembles SQL across independent filter facets
+    def search_threads(  # noqa: C901, PLR0912, PLR0915 -- search_threads assembles SQL across independent filter facets
         self, q: str, accounts: list[str] | None = None, limit: int = 100, offset: int = 0
     ) -> list[ThreadRow]:
         """Full-text + operator search across ALL stored mail (every account and source), returned
@@ -3120,6 +3126,8 @@ class Store:
         scope = parsed["account_scope"]
         if scope == "slack":
             clauses += " AND m.source = 'slack'"
+        elif scope == "messages":
+            clauses += " AND m.source = 'messages'"
         elif scope in ("redhat", "personal"):
             with self._lock:
                 arows = self._conn.execute("SELECT address, kind FROM accounts").fetchall()
@@ -3228,8 +3236,10 @@ class Store:
         # Title, matching the list row (_THREAD_ROW_SELECT): Gmail and Slack CHANNELS use the root
         # (earliest, rows[0]); Slack DM / Group DM (chip not '#…') use the other party's latest line.
         latest = rows[-1]
-        is_slack_dm = str(latest["source"]) == "slack" and not str(latest["chip"]).startswith("#")
-        if is_slack_dm:
+        # Messages (SMS/RCS) renders exactly like a Slack DM/Group DM: no subject, the other party's
+        # latest line as the title, DM-style header. A text conversation's chip is never '#…'.
+        is_dm_style = str(latest["source"]) in ("slack", "messages") and not str(latest["chip"]).startswith("#")
+        if is_dm_style:
             title = next(
                 (str(r["subject"]) for r in reversed(rows) if str(r["from_address"]) != "self"),
                 str(latest["subject"]),
@@ -3238,7 +3248,7 @@ class Store:
             # Gmail: the thread's subject -- the root's, or the first message that carries one.
             title = next((str(r["subject"]) for r in rows if str(r["subject"]).strip()), str(rows[0]["subject"]))
         participants: tuple[str, ...] = ()
-        if str(latest["source"]) == "slack":
+        if str(latest["source"]) in ("slack", "messages"):
             # Slack: the conversation (channel, or who the DM is with) then its line, so the header
             # says where this is, plus everyone who posted.
             participants = tuple(
@@ -3342,8 +3352,9 @@ class Store:
             color = ACCOUNT_COLORS[int(count) % len(ACCOUNT_COLORS)]
             display = (display_name or "").strip() or (address.split("@")[0] if "@" in address else address)
             resolved_kind = kind if kind in KNOWN_SOURCES else DEFAULT_SOURCE
-            # Slack workspaces default to a 14-day lookback; Gmail inherits the global default (NULL).
-            lookback = SLACK_DEFAULT_LOOKBACK_DAYS if resolved_kind == "slack" else None
+            # Slack workspaces and the Messages account default to a 14-day lookback; Gmail inherits
+            # the global default (NULL).
+            lookback = SLACK_DEFAULT_LOOKBACK_DAYS if resolved_kind in ("slack", "messages") else None
             self._conn.execute(
                 "INSERT INTO accounts (kind, address, display_name, color, enabled, lookback_days, status)"
                 " VALUES (?,?,?,?,0,?,'pending')",
@@ -4199,10 +4210,10 @@ class Store:
                     "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
                     [(f"user:{action}", now, mid) for mid in message_ids],
                 )
-                # Slack has no server-side archive, so archive is Bento-local: stamp archived_at now,
-                # and the Slack inbox-truth keeps the conversation out until a message newer than this
-                # arrives (see set_inbox_truth). Snapshot the prior value for rollback.
-                if source == "slack":
+                # Slack and Messages have no server-side archive Bento mirrors in step 2, so archive is
+                # Bento-local: stamp archived_at now, and their inbox-truth keeps the conversation out
+                # until a message newer than this arrives (see set_inbox_truth). Snapshot for rollback.
+                if source in ("slack", "messages"):
                     undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
                     self._conn.executemany(
                         "UPDATE messages SET archived_at = ? WHERE message_id = ?",
