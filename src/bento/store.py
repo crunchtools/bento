@@ -4543,22 +4543,88 @@ class Store:
 
     def label_own_mail_sent(self, account: str) -> int:
         """Put every Gmail message the account itself sent in its Sent folder: Gmail's Sent is mail
-        from the account's own address (drafts are not stored as messages). Add-only, since sent mail
-        stays sent. Returns how many messages gained it."""
+        from the account's own address. A Gmail DRAFT is also from the account's own address but is
+        not sent mail, so a message carrying the reserved Drafts label (set by the drafts sweep) is
+        excluded -- a draft belongs in Drafts, never Sent. Add-only, since sent mail stays sent.
+        Returns how many messages gained it."""
         if "@" not in account:
             return 0  # no address to match: a blank sender must not read as the account's own
         with self._lock:
             label_id = self._label_id_locked("Sent")
             if label_id is None:
                 return 0
+            drafts_id = self._label_id_locked("Drafts")
             added = self._conn.execute(
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
                 " SELECT message_id, ? FROM messages"
-                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?)",
-                (label_id, account, account),
+                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?)"
+                " AND message_id NOT IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
+                (label_id, account, account, drafts_id if drafts_id is not None else -1),
             ).rowcount
             self._conn.commit()
         return added
+
+    def set_drafts_truth(
+        self,
+        account: str,
+        source: str,
+        seen_ids: set[str],
+        floor: str | None = None,
+    ) -> tuple[int, int]:
+        """Authoritative membership of the reserved Drafts folder from a COMPLETE #search/in:draft
+        page-through. The seen ids ARE that account's current Gmail drafts: within the window
+        ``floor``, link exactly those rows to the Drafts label and unlink every OTHER in-window row
+        of this account from it -- a draft sent or discarded in Gmail leaves the folder on the next
+        sweep. Drafts is a reserved folder label pre-registered with a gmail source, so (unlike
+        set_label_truth, which refuses reserved paths) this owns it directly. An EMPTY confirmed set
+        clears the folder (every draft gone). A draft that slipped into Sent (its own address) is
+        pulled out of Sent as it is claimed here, so a message is never in both. Returns
+        (added, removed). The caller gates on complete:true; floor is required."""
+        if not floor:
+            return (0, 0)
+        label_id = self.label_id_by_path("Drafts")
+        if label_id is None:
+            return (0, 0)
+        seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
+        with self._lock:
+            self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _drafts_truth (mid TEXT PRIMARY KEY)")
+            self._conn.execute("DELETE FROM _drafts_truth")
+            if seen:
+                self._conn.executemany("INSERT OR IGNORE INTO _drafts_truth (mid) VALUES (?)", [(m,) for m in seen])
+            added = self._conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                " SELECT m.message_id, ? FROM messages m"
+                " WHERE m.account = ? AND m.source = ?"
+                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                " AND m.message_id IN (SELECT mid FROM _drafts_truth)",
+                [label_id, account, source, floor],
+            ).rowcount
+            removed = self._conn.execute(
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                " SELECT m.message_id FROM messages m"
+                " WHERE m.account = ? AND m.source = ?"
+                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                " AND m.message_id NOT IN (SELECT mid FROM _drafts_truth))",
+                [label_id, account, source, floor],
+            ).rowcount
+            # A draft that reached Sent (both are from the account's own address) is pulled out of
+            # Sent for exactly the ids claimed here, so Drafts and Sent never both hold a draft.
+            # Scoped through ``messages`` by account, source and window exactly like the add/remove
+            # above: the request's ids alone must never reach another account's rows, so an id that
+            # is not this account's in-window gmail mail is ignored, not acted on.
+            sent_id = self._label_id_locked("Sent")
+            if sent_id is not None and seen:
+                self._conn.execute(
+                    "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                    " SELECT m.message_id FROM messages m"
+                    " WHERE m.account = ? AND m.source = ?"
+                    " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                    " AND m.message_id IN (SELECT mid FROM _drafts_truth))",
+                    (sent_id, account, source, floor),
+                )
+            self._conn.execute("DELETE FROM _drafts_truth")
+            self._conn.commit()
+        return (added, removed)
 
     def apply_gmail_user_labels(self, account: str, labels_by_message: dict[str, list[str]]) -> int:
         """Gmail's labels flowing back into Bento. ``labels_by_message`` maps a Gmail message id to

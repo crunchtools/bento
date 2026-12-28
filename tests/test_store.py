@@ -1224,6 +1224,127 @@ def test_mail_the_account_sent_lands_in_its_sent_folder(store: Store) -> None:
     assert [r["subject"] for r in sent] == ["Mine"]
 
 
+_DRAFTS_FLOOR = "2000-01-01T00:00:00+00:00"
+
+
+def _labelled(store: Store, path: str) -> list[str]:
+    """The subjects carrying the reserved label at ``path``, for a folder assertion."""
+    rows = store._conn.execute(
+        "SELECT m.subject FROM messages m JOIN message_labels ml ON ml.message_id = m.message_id"
+        " JOIN labels l ON l.id = ml.label_id WHERE l.path = ? ORDER BY m.subject",
+        (path,),
+    ).fetchall()
+    return [r["subject"] for r in rows]
+
+
+def test_drafts_truth_fills_the_drafts_folder_and_keeps_them_out_of_sent(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    # A draft and a genuinely sent message, both from the account's own address, plus a draft the
+    # account later discarded in Gmail (still in Bento until the truth pass drops it).
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="you@example.com",
+                subject="Draft one",
+                source_message_id="d1",
+                source_thread_id="d1",
+            ),
+            IngestMessage(
+                source="gmail",
+                from_address="you@example.com",
+                subject="Really sent",
+                source_message_id="s1",
+                source_thread_id="s1",
+            ),
+            IngestMessage(
+                source="gmail",
+                from_address="you@example.com",
+                subject="Discarded",
+                source_message_id="d2",
+                source_thread_id="d2",
+            ),
+        ],
+    )
+    # A complete in:draft read: d1 and d2 are the account's drafts right now.
+    assert store.set_drafts_truth("you@example.com", "gmail", {"d1", "d2"}, floor=_DRAFTS_FLOOR) == (2, 0)
+    assert _labelled(store, "Drafts") == ["Discarded", "Draft one"]
+    # The own-mail sweep puts sent mail in Sent but never a draft (it carries the Drafts label).
+    assert store.label_own_mail_sent("you@example.com") == 1
+    assert _labelled(store, "Sent") == ["Really sent"]
+    # The next sweep: d2 was discarded in Gmail, so a complete read lists only d1 -> d2 leaves Drafts.
+    assert store.set_drafts_truth("you@example.com", "gmail", {"d1"}, floor=_DRAFTS_FLOOR) == (0, 1)
+    assert _labelled(store, "Drafts") == ["Draft one"]
+
+
+def test_set_drafts_truth_pulls_a_draft_back_out_of_sent(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    # A draft that reached Sent before the drafts sweep ran (e.g. an older row, or a race): the
+    # complete drafts read claims it and strips Sent, so it is never in both folders.
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="you@example.com",
+                subject="Draft",
+                source_message_id="d1",
+                source_thread_id="d1",
+            )
+        ],
+    )
+    assert store.label_own_mail_sent("you@example.com") == 1  # wrongly in Sent first
+    assert _labelled(store, "Sent") == ["Draft"]
+    store.set_drafts_truth("you@example.com", "gmail", {"d1"}, floor=_DRAFTS_FLOOR)
+    assert _labelled(store, "Drafts") == ["Draft"]
+    assert _labelled(store, "Sent") == []
+
+
+def test_set_drafts_truth_never_strips_another_accounts_sent(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    # One account's genuinely sent message, labelled Sent.
+    store.upsert_messages(
+        "ann@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="ann@example.com",
+                subject="Ann sent",
+                source_message_id="a1",
+                source_thread_id="a1",
+            )
+        ],
+    )
+    assert store.label_own_mail_sent("ann@example.com") == 1
+    # Another account's drafts read that (maliciously or by a bug) names Ann's message id must NOT
+    # pull Ann's message out of Sent: the Sent deletion is scoped to the requesting account.
+    store.set_drafts_truth("you@example.com", "gmail", {"a1"}, floor=_DRAFTS_FLOOR)
+    assert _labelled(store, "Sent") == ["Ann sent"]
+
+
+def test_set_drafts_truth_is_a_noop_without_a_floor(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="you@example.com",
+                subject="Draft",
+                source_message_id="d1",
+                source_thread_id="d1",
+            )
+        ],
+    )
+    assert store.set_drafts_truth("you@example.com", "gmail", {"d1"}, floor=None) == (0, 0)
+    assert _labelled(store, "Drafts") == []
+
+
 def test_a_trash_gmail_dropped_is_sent_again_then_given_back(store: Store) -> None:
     # Gmail took the trash (200) but never applied it: complete inbox passes keep listing the thread.
     # Bento sends it again until ACTION_MAX_ATTEMPTS tries since Casey's change, then lets Gmail win.

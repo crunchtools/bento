@@ -47,6 +47,8 @@ const SLACK_MATCH = "https://app.slack.com/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
+// Drafts mirror read-only into Bento's Drafts folder; a full, complete read is the truth for it.
+const DRAFTS_TRUTH_PATH = "/api/drafts-truth";
 // Label ids: the few labels to learn on a full read, and where the learned ids go.
 const GMAIL_LABELS_TO_LEARN_PATH = "/api/gmail-labels/to-learn";
 const GMAIL_LABEL_IDS_PATH = "/api/gmail-labels/ids";
@@ -216,14 +218,17 @@ async function postInbox(account, read, full) {
 }
 
 // Hand Bento rows from a read. ``labelTruth``: a full inbox read's rows carry Gmail's labels as the
-// truth Bento maps into its own labels; a sent read's rows only add messages.
-async function postRows(account, rows, labelTruth) {
+// truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a
+// batch as draft mail so the server files it in Drafts rather than Sent (defaults false, so every
+// existing caller is unchanged).
+async function postRows(account, rows, labelTruth, drafts) {
   for (let i = 0; i < rows.length; i += INGEST_CHUNK) {
     await bentoFetch(INGEST_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ account: account, account_name: "", source: "gmail",
-        messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: "", gmail_label_truth: labelTruth })
+        messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: "", gmail_label_truth: labelTruth,
+        drafts: drafts === true })
     });
   }
 }
@@ -262,6 +267,29 @@ async function syncInboxes(full) {
         workerDiag("gmail-sent", { account: account, ok: sent.ok === true, error: sent.error || "",
           messages: Array.isArray(sent.rows) ? sent.rows.length : 0 });
         if (sent.ok) await postRows(account, sent.rows, false);
+        // Draft mail, mirrored read-only into Bento's Drafts folder (one more list request). The diag
+        // is content-free: the parser's id-shape tally is FLATTENED into top-level integer keys
+        // ("shape_<prefix>") so the server's /api/diag logger prints the prefixes -- it reduces a
+        // nested object to just a length, so a nested shapes object would be invisible.
+        const drafts = await readListInTab(tabId, "BENTO_READ_DRAFTS", cutoffMs);
+        const draftDiag = { account: account, ok: drafts.ok === true, error: drafts.error || "",
+          messages: Array.isArray(drafts.rows) ? drafts.rows.length : 0, complete: drafts.complete === true };
+        Object.keys(drafts.shapes || {}).forEach((prefix) => {
+          draftDiag["shape_" + prefix] = drafts.shapes[prefix];
+        });
+        workerDiag("gmail-drafts", draftDiag);
+        if (drafts.ok) {
+          // drafts=true tells the server this batch is drafts, so it files them in Drafts not Sent.
+          await postRows(account, drafts.rows, false, true);
+          // Drafts truth: a complete read is the whole Drafts folder, so the server sets exactly
+          // these in and drops what Gmail no longer has (mirrors postInbox's inbox-truth POST).
+          await bentoFetch(DRAFTS_TRUTH_PATH, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ account: account, source: "gmail", ids: drafts.ids,
+              complete: drafts.complete === true })
+          });
+        }
       }
     }
   } catch (err) {

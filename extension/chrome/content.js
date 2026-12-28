@@ -1038,6 +1038,52 @@
     });
   }
 
+  // Read this account's Gmail drafts (in:draft) since cutoffMs in one list request, parsed by the
+  // draft-tolerant path (msg-a: ids, thread-less compose drafts), to mirror into Bento's read-only
+  // Drafts folder. Rows match readGmailList's shape but every draft is unread:false, and a thread-less
+  // compose draft falls its thread back to its own message hex so it is its own single-message thread
+  // (never dropped for lack of a thread). Returns {ok, error, rows, ids, complete, shapes}: ids (legacy
+  // hex) for the drafts truth, shapes the parser's content-free id-shape tally passed straight through.
+  function readGmailDrafts(cutoffMs) {
+    var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
+    var query = "in:draft" + (afterSec ? " after:" + afterSec : "");
+    return gm("list", { query: query, count: INBOX_LIST_MAX, parse: "drafts" }).then(function (resp) {
+      if (resp.status !== 200 || !Array.isArray(resp.threads)) {
+        return { ok: false, error: resp.error || "Gmail answered " + resp.status };
+      }
+      var rows = [];
+      var ids = [];
+      resp.threads.forEach(function (t) {
+        t.messages.forEach(function (m) {
+          var hex = decimalToHex(m.id);
+          if (!hex) return;
+          // A thread-less compose draft is its own single-message thread; fall the thread back to the
+          // message's own hex rather than drop the draft for lack of a thread.
+          var threadHex = (t.thread && decimalToHex(t.thread)) || hex;
+          ids.push(hex);
+          rows.push({
+            source: "gmail",
+            source_message_id: hex,
+            source_thread_id: threadHex,
+            from_name: m.name,
+            from_address: m.email,
+            subject: t.subject,
+            unread: false,
+            // Gmail's user labels on this message, by internal id; Bento maps the ids it knows.
+            gmail_user_label_ids: m.labels.filter(function (l) { return /^\^x_/.test(l); }),
+            ts: m.ts ? m.ts / 1000 : null,
+            snippet: m.snippet,
+            body_text: "",
+            body_html: "",
+            eml: ""
+          });
+        });
+      });
+      return { ok: true, error: "", rows: rows, ids: ids,
+        complete: resp.threads.length < INBOX_LIST_MAX, shapes: resp.shapes || {} };
+    });
+  }
+
   // --- Sending a Gmail draft through Gmail's own compose, in this already-open tab -------------
   //
   // A Gmail web send can't be replayed (its commit carries a token Gmail's own script mints), so Bento
@@ -1270,6 +1316,15 @@
     if (message.type === "BENTO_READ_INBOX" || message.type === "BENTO_READ_SENT") {
       var folderQuery = message.type === "BENTO_READ_SENT" ? "in:sent" : "in:inbox";
       readGmailList(folderQuery, typeof message.cutoffMs === "number" ? message.cutoffMs : 0).then(function (r) {
+        r.account = currentAccountAddress();
+        sendResponse(r);
+      }, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_READ_DRAFTS") {
+      readGmailDrafts(typeof message.cutoffMs === "number" ? message.cutoffMs : 0).then(function (r) {
         r.account = currentAccountAddress();
         sendResponse(r);
       }, function (err) {

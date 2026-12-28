@@ -98,40 +98,98 @@
     return typeof value === "string" && value.indexOf(prefix) === 0 ? value.slice(prefix.length) : "";
   }
 
-  // A thread entry is [subject, snippet, ts, "thread-f:<id>", [message, ...], ...]; a message is
-  // ["msg-f:<id>", [1, email, name], ..., ts at 6, ..., snippet at 9, labels at 10].
+  // Build one parsed thread row from an itemlist node. A thread entry is [subject, snippet, ts,
+  // "thread-f:<id>", [message, ...], ...]; a message is ["msg-f:<id>", [1, email, name], ..., ts at 6,
+  // ..., snippet at 9, labels at 10]. ``msgId`` pulls each message's decimal id -- normal mail strips
+  // "msg-f:", drafts accept "msg-a:" too -- so parseThreads and parseDrafts share this one builder and
+  // differ only in how they walk and gate the tree. A message whose id does not parse is dropped.
+  function threadRow(node, thread, msgId) {
+    return {
+      thread: thread,
+      subject: typeof node[0] === "string" ? node[0] : "",
+      snippet: typeof node[1] === "string" ? node[1] : "",
+      ts: typeof node[2] === "number" ? node[2] : 0,
+      messages: node[4].map(function (m) {
+        var from = Array.isArray(m[1]) ? m[1] : [];
+        return {
+          id: msgId(m[0]),
+          email: typeof from[1] === "string" ? from[1] : "",
+          name: typeof from[2] === "string" ? from[2] : "",
+          ts: typeof m[6] === "number" ? m[6] : 0,
+          snippet: typeof m[9] === "string" ? m[9] : "",
+          labels: Array.isArray(m[10]) ? m[10].filter(function (l) { return typeof l === "string"; }) : []
+        };
+      }).filter(function (m) { return m.id; })
+    };
+  }
+
+  function msgFId(value) { return idOf(value, "msg-f:"); }
+
+  // Normal mail: a node with a "thread-f:" thread id and a "msg-f:" first message is a thread.
   function parseThreads(root) {
     var out = [];
     var seen = {};
     (function walk(node) {
       if (!Array.isArray(node)) return;
       var thread = idOf(node[3], "thread-f:");
-      if (thread && Array.isArray(node[4]) && Array.isArray(node[4][0]) && idOf(node[4][0][0], "msg-f:")) {
+      if (thread && Array.isArray(node[4]) && Array.isArray(node[4][0]) && msgFId(node[4][0][0])) {
         if (!seen[thread]) {
           seen[thread] = true;
-          out.push({
-            thread: thread,
-            subject: typeof node[0] === "string" ? node[0] : "",
-            snippet: typeof node[1] === "string" ? node[1] : "",
-            ts: typeof node[2] === "number" ? node[2] : 0,
-            messages: node[4].map(function (m) {
-              var from = Array.isArray(m[1]) ? m[1] : [];
-              return {
-                id: idOf(m[0], "msg-f:"),
-                email: typeof from[1] === "string" ? from[1] : "",
-                name: typeof from[2] === "string" ? from[2] : "",
-                ts: typeof m[6] === "number" ? m[6] : 0,
-                snippet: typeof m[9] === "string" ? m[9] : "",
-                labels: Array.isArray(m[10]) ? m[10].filter(function (l) { return typeof l === "string"; }) : []
-              };
-            }).filter(function (m) { return m.id; })
-          });
+          out.push(threadRow(node, thread, msgFId));
         }
         return;
       }
       node.forEach(walk);
     })(root);
     return out;
+  }
+
+  // Strip "msg-f:" or "msg-a:" off a draft message id and keep the decimal remainder. Draft message
+  // ids do not all use "msg-f:" the way normal mail does (a draft may be "msg-a:<id>"), so accept
+  // either; "" for anything that matches neither (that message is then dropped).
+  function draftMsgId(value) {
+    return idOf(value, "msg-f:") || idOf(value, "msg-a:");
+  }
+
+  // Classify an id slot into a short, CONTENT-FREE prefix token for the shapes tally: the part up to
+  // and including the first ":" of a "prefix:..." string, "(bare)" for a non-empty string with no
+  // ":", "(none)" for anything absent or non-string. Carries a prefix only, never any id body.
+  function shapeToken(value) {
+    if (typeof value !== "string" || !value) return "(none)";
+    var colon = value.indexOf(":");
+    return colon >= 0 ? value.slice(0, colon + 1) : "(bare)";
+  }
+
+  // Draft-aware parse, kept separate from parseThreads so the normal path is untouched. Walks the
+  // same itemlist tree but tolerates Gmail's draft id shapes, which differ from normal mail and are
+  // not fully known: a message id may be "msg-a:" rather than "msg-f:", and a brand-new compose draft
+  // may carry NO "thread-f:" thread id. Returns {threads, shapes}: threads has parseThreads' row
+  // shape (thread "" when the node has no thread-f: id, so the content script falls it back to the
+  // message id); shapes is a content-free tally of the id prefixes seen in node[3] and node[4][*][0]
+  // of each candidate node, so the server can log what draft id shapes Gmail really uses without any
+  // subject, snippet, address, name or raw id leaking out.
+  function parseDrafts(root) {
+    var out = [];
+    var shapes = {};
+    var seen = {};
+    function tally(token) { shapes[token] = (shapes[token] || 0) + 1; }
+    (function walk(node) {
+      if (!Array.isArray(node)) return;
+      if (Array.isArray(node[4]) && Array.isArray(node[4][0]) && draftMsgId(node[4][0][0])) {
+        // Content-free id-shape tally over this candidate node's thread and message id slots.
+        tally(shapeToken(node[3]));
+        node[4].forEach(function (m) { tally(shapeToken(Array.isArray(m) ? m[0] : null)); });
+        var thread = idOf(node[3], "thread-f:");
+        var key = thread || draftMsgId(node[4][0][0]);
+        if (!seen[key]) {
+          seen[key] = true;
+          out.push(threadRow(node, thread, draftMsgId));
+        }
+        return;
+      }
+      node.forEach(walk);
+    })(root);
+    return { threads: out, shapes: shapes };
   }
 
   // One handler per request kind; each resolves the reply's fields.
@@ -204,6 +262,12 @@
         null, null, null, [now, null, null, 738]], null, [0, 5, null, null, 1, 1, 1]];
       return post("bv", payload).then(function (resp) {
         if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed" };
+        // Draft mode (req.parse === "drafts") uses the draft-tolerant parse and also returns a
+        // content-free id-shape tally; every other caller keeps the normal threads parse unchanged.
+        if (req.parse === "drafts") {
+          var drafts = parseDrafts(JSON.parse(resp.text));
+          return { status: 200, threads: drafts.threads, shapes: drafts.shapes };
+        }
         return { status: 200, threads: parseThreads(JSON.parse(resp.text)) };
       });
     },

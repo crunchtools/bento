@@ -764,6 +764,20 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "parseThreads"
+justification = "parseThreads and parseDrafts are the two deliberate parse entry points HANDLERS.list dispatches to (normal mail vs the draft-tolerant path), each called once from that one handler -- the same dispatch-target pattern EV010 exempts for _get/_post. The draft parser is kept separate from parseThreads by design (a2744) so the normal path is untouched; they share the one row builder (threadRow) and differ only in how they walk and gate the tree."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "parseDrafts"
+justification = "The draft-aware parse entry point, dispatched from HANDLERS.list when req.parse is 'drafts'; tolerates draft id shapes (msg-a:, thread-less compose drafts) and emits a content-free id-shape tally. Kept separate from parseThreads by design (a2744); a single-call dispatch target, not an extraction to dodge a length gate."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "extension/chrome/slack-api.js"
 pattern = "maybeBackfill"
 justification = "Named throttled trigger for the Slack web-API backfill, same deliberate pattern as the background alarm triggers."
@@ -1042,6 +1056,20 @@ check = "CH012-copy_paste_detection"
 path = "src/bento/store.py"
 pattern = "set_category_truth"
 justification = "Mirror of set_inbox_truth/set_label_truth for the category namespace; kept parallel deliberately (see set_inbox_truth) rather than merged behind a kind flag."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "set_label_truth"
+justification = "Mirror of set_inbox_truth/set_category_truth for the user-label namespace; kept parallel deliberately (see set_inbox_truth). With the fourth setter added (set_drafts_truth, a2744) the detector's cluster anchor can land on this one too."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store.py"
+pattern = "set_drafts_truth"
+justification = "The fourth mirror truth-setter (a2744), owning the reserved Drafts folder from a complete in:draft read. Same deliberate parallel shape as set_inbox_truth/set_category_truth/set_label_truth but a different namespace and reserved label; merging the family behind a kind flag that branches every SQL statement reads worse than the flat setters. The detector's 4-function cluster anchor now lands on this one."
 classification = "by_design"
 
 [[exceptions]]

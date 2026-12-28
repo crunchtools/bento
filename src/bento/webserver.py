@@ -114,6 +114,7 @@ _GATED_EXT_PATHS: frozenset[str] = frozenset(
         "/api/inbox-truth",
         "/api/category-truth",
         "/api/label-truth",
+        "/api/drafts-truth",
         "/api/diag",
         "/api/actions/pending",
         "/api/actions/pending-accounts",
@@ -1526,6 +1527,7 @@ class BentoApp:
             "/api/inbox-truth": self._inbox_truth,
             "/api/category-truth": self._category_truth,
             "/api/label-truth": self._label_truth,
+            "/api/drafts-truth": self._drafts_truth,
             "/api/actions": self._actions_submit,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,
@@ -1813,7 +1815,9 @@ class BentoApp:
         self._ingest_source_labels(account, raw_messages, messages, exclude_label=_folded_view_label(view))
         if payload.get("gmail_label_truth") is True and default_source == "gmail":
             self._ingest_gmail_user_labels(account, raw_messages, messages)
-        if stored and default_source == "gmail":
+        # A drafts batch (the in:draft sweep) is the account's own mail but NOT sent mail, so it must
+        # not be swept into Sent here; the Drafts label is owned by the drafts-truth pass instead.
+        if stored and default_source == "gmail" and payload.get("drafts") is not True:
             self._store.label_own_mail_sent(account)
         # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the
         # rendered list, so any view-based inference is unsafe. Membership (in and out) is owned only
@@ -1985,6 +1989,36 @@ class BentoApp:
             removed,
             len(ids),
         )
+        return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _drafts_truth(self, origin: str | None, body: bytes) -> Response:
+        """Authoritative membership of the Drafts folder from a COMPLETE #search/in:draft page-through.
+        The seen ids ARE that account's current Gmail drafts: link exactly those rows (in window) to
+        the reserved Drafts label and unlink the rest, so a draft sent or discarded in Gmail leaves
+        the folder. An EMPTY set is accepted when complete (no drafts left); an incomplete sweep is
+        rejected rather than half-applied, so a truncated read can never empty the folder."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        raw_account = parsed.get("account")
+        account = raw_account if isinstance(raw_account, str) else ""
+        raw_ids = parsed.get("ids")
+        ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
+        complete = parsed.get("complete") is True
+        if not account:
+            return _json(400, {"error": "account is required"}, origin)
+        if not complete:
+            reason = parsed.get("reason")
+            log.info(
+                "drafts-truth rejected for %s: sweep not complete (%d ids, reason=%s)",
+                account,
+                len(ids),
+                reason if isinstance(reason, str) and reason else "?",
+            )
+            return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+        seen = {f"gmail:{i}" for i in ids}
+        added, removed = self._store.set_drafts_truth(account, "gmail", seen, floor=self._window_since_for(account))
+        log.info("drafts-truth %s: +%d, -%d, from a %d-id sweep", account, added, removed, len(ids))
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
 
     # ---- actions (archive/delete/read/unread/star) --------------------------
