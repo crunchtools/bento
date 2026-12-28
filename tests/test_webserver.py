@@ -833,6 +833,61 @@ def test_sends_report_failure_returns_to_draft(app: BentoApp) -> None:
     assert (draft["state"], draft["result"]) == ("draft", "body did not land in the compose")
 
 
+def _folder_thread_ids(app: BentoApp, folder: str) -> list[str]:
+    body = app.handle("GET", f"/api/threads?folder={folder}&account=you@example.com", None, b"").body
+    return [t["thread_id"] for t in json.loads(body)["threads"]]
+
+
+def test_draft_sweep_fills_drafts_folder_and_stays_out_of_sent(app: BentoApp) -> None:
+    # The drafts batch carries drafts:true, so ingest must NOT sweep it into Sent (own address).
+    draft_row = {
+        "source": "gmail",
+        "source_message_id": "d1",
+        "source_thread_id": "d1",
+        "from_address": "you@example.com",
+        "subject": "A draft",
+    }
+    body = json.dumps({"account": "you@example.com", "messages": [draft_row], "drafts": True}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    assert _folder_thread_ids(app, "sent") == []  # own-mail-sent sweep skipped for a drafts batch
+    # A complete in:draft read: the server links exactly d1 to the Drafts folder.
+    truth = json.dumps({"account": "you@example.com", "source": "gmail", "ids": ["d1"], "complete": True}).encode()
+    applied = json.loads(app.handle("POST", "/api/drafts-truth", None, truth).body)
+    assert (applied["applied"], applied["added"], applied["removed"]) == (True, 1, 0)
+    assert _folder_thread_ids(app, "drafts") == ["gmail:d1"]
+    # A later ordinary ingest from the same address runs the own-mail-sent sweep: the real send lands
+    # in Sent, but the draft is excluded because it carries the Drafts label.
+    sent_row = {
+        "source": "gmail",
+        "source_message_id": "s1",
+        "source_thread_id": "s1",
+        "from_address": "you@example.com",
+        "subject": "A real send",
+    }
+    assert (
+        app.handle(
+            "POST", "/api/ingest", None, json.dumps({"account": "you@example.com", "messages": [sent_row]}).encode()
+        ).status
+        == 200
+    )
+    assert _folder_thread_ids(app, "sent") == ["gmail:s1"]
+    assert _folder_thread_ids(app, "drafts") == ["gmail:d1"]
+
+
+def test_drafts_truth_rejects_an_incomplete_sweep(app: BentoApp) -> None:
+    # A truncated read must never empty the folder: it is rejected, not half-applied.
+    r = app.handle(
+        "POST",
+        "/api/drafts-truth",
+        None,
+        json.dumps({"account": "you@example.com", "ids": [], "complete": False}).encode(),
+    )
+    assert json.loads(r.body) == {"applied": False, "skipped": "sweep incomplete"}
+    assert (
+        app.handle("POST", "/api/drafts-truth", None, json.dumps({"ids": [], "complete": True}).encode()).status == 400
+    )
+
+
 def test_full_read_gmail_labels_reach_bento_and_learned_ids_are_stored(app: BentoApp) -> None:
     store = app._store
     label = store.find_or_create_source_label(SourceLabel("gmail", "Orders", "Orders", "Orders"), "you@example.com")
