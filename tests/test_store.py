@@ -2904,6 +2904,20 @@ def test_messages_mirror_probe_scrubs_an_off_allowlist_verb(store: Store) -> Non
     assert recent["probe"]["verb"] == ""  # scrubbed: only archive/read/unread survive
 
 
+def test_messages_mirror_log_is_capped_at_40_per_account(store: Store) -> None:
+    # Every queued action re-probes each cycle and adds a log row, so in a long dry-run the log must not
+    # grow without bound. record_messages_mirror_dryrun keeps only the newest 40 rows per account.
+    _enable_messages_mirror(store, dry_run=True)
+    tid = _messages_conv(store, "capconv")
+    action = store.perform_action("archive", tid)
+    for _ in range(55):
+        store.record_messages_mirror_dryrun(action["id"], {"found": True, "allowed": True, "verb": "archive"})
+    count = store._conn.execute(
+        "SELECT COUNT(*) AS n FROM messages_mirror_log WHERE account = ?", ("messages",)
+    ).fetchone()["n"]
+    assert count == 40
+
+
 def test_backfill_messages_mirror_requeues_only_local_messages_actions(store: Store) -> None:
     # Actions applied in Bento while the mirror was OFF sit 'local'; turning it on mirrors them once.
     archive_tid = _messages_conv(store, "cA")

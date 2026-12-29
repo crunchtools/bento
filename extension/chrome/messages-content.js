@@ -562,12 +562,34 @@ function bentoMsgProbeDiag(d) {
   if (o.verb === "archive") diag.probeArchive = true;
   else if (o.verb === "read") diag.probeRead = true;
   else if (o.verb === "unread") diag.probeUnread = true;
+  else if (o.absent) diag.probeAbsent = true;
   else if (o.found && !o.allowed) diag.probeRefused = true;
   var r = String(o.role || "").toLowerCase();
   if (r) {
     diag[r === "button" ? "roleButton" : r === "menuitem" ? "roleMenuitem" : r === "link" || r === "a" ? "roleLink" : "roleOther"] = true;
   }
   return diag;
+}
+
+// Map a per-action outcome from the drive reason, so applyOne's one settle point is pure and testable.
+// "absent": conversation not in the list even after scrolling -- it was archived out of view, so the
+//   archive/trash/read goal is already met; COMPLETES as a no-op ({ok:true}) in both modes, never re-probed
+//   or rolled back. (Its one false positive: a conversation below the bounded scroll in a very long inbox.)
+// "timeout": the per-action cap fired on a hung menu -- transient, so HELD (retry:true), never burned.
+// "driver": the real result r -- dry-run returns a content-free probe that keeps the action queued; live, an
+//   allowed click is ok and a refused/missing/failed control is a retryable miss the server rolls back.
+// Pure (DOM-free), for node tests.
+function bentoMsgApplyResult(id, reason, r, dryRun) {
+  if (reason === "absent") return { id: id, ok: true, noop: true, error: "" };
+  if (reason === "timeout") return { id: id, ok: false, retry: true, error: "apply timed out" };
+  var d = r || {};
+  if (dryRun) {
+    return { id: id, ok: false, dry_run: true, probe: { found: !!d.found, allowed: !!d.allowed, verb: d.verb || "", role: d.role || "", label_hash: bentoMsgHash(d.label || "") } };
+  }
+  if (d.clicked === "clicked") return { id: id, ok: true, error: "" };
+  if (d.found && !d.allowed) return { id: id, ok: false, error: "Messages control not on allow-list" };
+  if (d.clicked === "click-failed") return { id: id, ok: false, error: "Messages control click failed" };
+  return { id: id, ok: false, error: "Messages control not found" };
 }
 
 (function () {
@@ -1175,12 +1197,14 @@ function bentoMsgProbeDiag(d) {
   // The driver result for a conversation with no control to drive (absent, or the per-action timeout fired).
   var MESSAGES_NO_CONTROL = { found: false, allowed: false, verb: "", role: "", label: "", clicked: null };
 
-  // Apply one action, resolving a privacy-safe result (never message content or a number). In DRY-RUN
-  // nothing is actuated: the driver (or an absent conversation) yields a probe, we send ONE content-free
-  // diag and reply {id, ok:false, dry_run:true, probe} -- a probe is not an outcome, so the server keeps
-  // the action queued. Live: a conversation absent from the (virtualised) list even after scrolling, or a
-  // refused/missing/failed control, is a miss the server retries then rolls back; an allowed click is ok.
-  // ALWAYS resolves (a per-action timeout backs the DOM path), so the batch never hangs.
+  // Apply one action, resolving a privacy-safe result (never message content or a number). In DRY-RUN a
+  // located, drivable conversation yields a probe: we send ONE content-free diag and reply {id, ok:false,
+  // dry_run:true, probe} -- a probe is not an outcome, so the server keeps the action queued. A conversation
+  // ABSENT from the (virtualised) list even after scrolling was archived out of view, so the mirror goal is
+  // already met: it completes as a no-op ({ok:true}) in both modes rather than re-probing forever. Live: a
+  // refused/missing/failed control is a miss the server retries then rolls back; an allowed click is ok. A
+  // per-action timeout backs the DOM path and is HELD (retry), so a hung menu never strands or burns the
+  // action. ALWAYS resolves, so the batch never hangs.
   function applyOne(a) {
     var convId = a.messages_thread_id || "";
     var kind = bentoMsgActionKind(a.action);
@@ -1188,34 +1212,35 @@ function bentoMsgProbeDiag(d) {
     if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
     return new Promise(function (resolve) {
       var settled = false;
-      // Map a driver result to the per-action outcome and settle ONCE. ``absent`` is the conversation
-      // having no control to drive (not in the list, or the timeout fired). Dry-run always reports the
-      // content-free probe diag here, so every action reports exactly once.
-      function finish(r, absent) {
+      // Settle ONCE, from one of three reasons. "driver": the drive result r (dry-run sends the content-free
+      // probe diag; live maps the click outcome). "absent": the conversation was not located even after
+      // scrolling -- send a probeAbsent diag and complete as a no-op. "timeout": the per-action cap fired --
+      // held, no diag (there is nothing to probe). bentoMsgApplyResult is the pure mapper; this adds only the
+      // diag side effect so every action still reports exactly once.
+      function finish(reason, r) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (dryRun) {
+        if (dryRun && reason === "driver") {
           chrome.runtime.sendMessage(
             { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
             function () { void chrome.runtime.lastError; }
           );
-          resolve({ id: a.id, ok: false, dry_run: true, probe: { found: !!r.found, allowed: !!r.allowed, verb: r.verb || "", role: r.role || "", label_hash: bentoMsgHash(r.label || "") } });
-          return;
+        } else if (dryRun && reason === "absent") {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ absent: true, host: location.host }) },
+            function () { void chrome.runtime.lastError; }
+          );
         }
-        if (absent) { resolve({ id: a.id, ok: false, error: "conversation not in the rendered list" }); return; }
-        if (r.clicked === "clicked") { resolve({ id: a.id, ok: true, error: "" }); return; }
-        if (r.found && !r.allowed) { resolve({ id: a.id, ok: false, error: "Messages control not on allow-list" }); return; }
-        if (r.clicked === "click-failed") { resolve({ id: a.id, ok: false, error: "Messages control click failed" }); return; }
-        resolve({ id: a.id, ok: false, error: "Messages control not found" });
+        resolve(bentoMsgApplyResult(a.id, reason, r, dryRun));
       }
-      var timer = setTimeout(function () { finish(MESSAGES_NO_CONTROL, true); }, APPLY_ONE_TIMEOUT_MS);
-      // Find the conversation, scrolling the virtualised list for an off-screen one; an absent conversation
-      // drives nothing, so dry-run (found:false probe) and live (a miss) share finish's one path.
+      var timer = setTimeout(function () { finish("timeout", MESSAGES_NO_CONTROL); }, APPLY_ONE_TIMEOUT_MS);
+      // Find the conversation, scrolling the virtualised list for an off-screen one. A conversation absent
+      // from the list drives nothing: it was archived out of view, so the mirror goal is already met.
       locateConv(convId, function (item) {
-        if (!item) { finish(MESSAGES_NO_CONTROL, true); return; }
+        if (!item) { finish("absent", MESSAGES_NO_CONTROL); return; }
         (kind === "archive" ? driveArchive(item, dryRun) : driveRead(item, a.action === "read", dryRun))
-          .then(function (r) { finish(r, false); });
+          .then(function (r) { finish("driver", r); });
       });
     });
   }
@@ -1285,6 +1310,7 @@ if (typeof module !== "undefined" && module.exports) {
     actionKind: bentoMsgActionKind,
     driveDecision: bentoMsgDriveDecision,
     probeDiag: bentoMsgProbeDiag,
+    applyResult: bentoMsgApplyResult,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }

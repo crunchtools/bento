@@ -30,6 +30,7 @@ const {
   actionKind,
   driveDecision,
   probeDiag,
+  applyResult,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -406,6 +407,54 @@ test("probeDiag: CONTENT-FREE -- scalars + key names only, never conversation te
   // No conversation text ever leaks: the raw label is never a value anywhere in the object.
   const withLabel = probeDiag({ found: true, allowed: false, verb: "", role: "menuitem", host: "h" });
   assert.ok(!Object.values(withLabel).includes("Delete")); // a destructive label never appears
+});
+
+test("probeDiag: an ABSENT conversation gets its own probeAbsent key, no verb/refused/role", () => {
+  const diag = probeDiag({ absent: true, host: "h" });
+  assert.equal(diag.found, 0);
+  assert.equal(diag.allowed, 0);
+  assert.equal(diag.probeAbsent, true);
+  assert.equal("probeArchive" in diag, false);
+  assert.equal("probeRefused" in diag, false);
+  assert.equal("roleButton" in diag, false);
+});
+
+// ---- the per-action outcome mapper (what the server sees for each action) ----
+
+test("applyResult absent: completes as a no-op (ok:true) in BOTH dry-run and live, never a miss", () => {
+  // The three live-run misses: a conversation archived out of view. The mirror goal is already met, so it
+  // completes (complete_action ok) rather than re-probing (dry-run) or rolling back (live) forever.
+  for (const dry of [true, false]) {
+    const r = applyResult(7, "absent", null, dry);
+    assert.deepEqual(r, { id: 7, ok: true, noop: true, error: "" });
+    assert.equal("dry_run" in r, false); // must NOT re-queue as a dry-run probe
+    assert.equal("retry" in r, false); // must NOT hold -- it is terminal
+  }
+});
+
+test("applyResult timeout: HELD (retry:true), never ok, so a hung menu is re-tried not burned", () => {
+  for (const dry of [true, false]) {
+    const r = applyResult(7, "timeout", null, dry);
+    assert.equal(r.id, 7);
+    assert.equal(r.ok, false);
+    assert.equal(r.retry, true);
+    assert.equal("dry_run" in r, false); // retry branch, not the dry-run probe branch
+  }
+});
+
+test("applyResult driver dry-run: a content-free probe that keeps the action queued", () => {
+  const r = applyResult(7, "driver", { found: true, allowed: true, verb: "archive", role: "menuitem", label: "Archive" }, true);
+  assert.equal(r.ok, false);
+  assert.equal(r.dry_run, true);
+  assert.deepEqual(r.probe, { found: true, allowed: true, verb: "archive", role: "menuitem", label_hash: hash("Archive") });
+  assert.equal("noop" in r, false);
+});
+
+test("applyResult driver live: clicked is ok, refused/mismatch/missing are misses", () => {
+  assert.deepEqual(applyResult(7, "driver", { clicked: "clicked" }, false), { id: 7, ok: true, error: "" });
+  assert.equal(applyResult(7, "driver", { found: true, allowed: false }, false).error, "Messages control not on allow-list");
+  assert.equal(applyResult(7, "driver", { clicked: "click-failed", found: true, allowed: true }, false).error, "Messages control click failed");
+  assert.equal(applyResult(7, "driver", { found: false }, false).error, "Messages control not found");
 });
 
 // ---- the inbox-truth removal floor (deleted conversations drop out; virtualised ones never do) ----
