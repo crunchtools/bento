@@ -241,3 +241,71 @@ test("inboxCategories: empty, missing, or malformed input is safe and never thro
   assert.deepEqual(out.categories.promotions, []); // no hex -> not added to a category
   assert.deepEqual(out.categoryShapes, { "^smartlabel_promo": 1 }); // but still tallied
 });
+
+const { gmailScrapeCounts } = require("../../extension/chrome/content.js");
+
+// --- gmailScrapeCounts: make silently dropped Gmail rows visible -------------------------------
+// Gmail's list scrape used to `continue` past rows with no subject+sender and past rows that threw,
+// with no count -- so selector/parse drift that quietly dropped mail was invisible. gmailScrapeCounts
+// folds one content-free outcome token per row looked at into the seen/parsed/skipped tally the
+// gmail-id-recovery diag now carries. It mirrors the chat scrapers' "failures" counter.
+
+test("gmailScrapeCounts: counts rows seen, parsed, and skipped by coarse reason", () => {
+  // A scrape that kept three rows, dropped two for no subject+sender, and one that threw.
+  const counts = gmailScrapeCounts([
+    "parsed", "parsed",
+    "no_subject_or_sender",
+    "parsed",
+    "malformed_row",
+    "no_subject_or_sender",
+  ]);
+  assert.deepEqual(counts, {
+    seen: 6,
+    parsed: 3,
+    skipped: 3,
+    skipped_no_subject_or_sender: 2,
+    skipped_malformed_row: 1,
+  });
+  // seen == parsed + skipped, always: no row is both kept and dropped or neither.
+  assert.equal(counts.seen, counts.parsed + counts.skipped);
+});
+
+test("gmailScrapeCounts: an all-good scrape reports zero skipped", () => {
+  const counts = gmailScrapeCounts(["parsed", "parsed", "parsed"]);
+  assert.equal(counts.seen, 3);
+  assert.equal(counts.parsed, 3);
+  assert.equal(counts.skipped, 0);
+  assert.equal(counts.skipped_no_subject_or_sender, 0);
+  assert.equal(counts.skipped_malformed_row, 0);
+});
+
+test("gmailScrapeCounts: a drop with an unrecognised reason still counts as skipped", () => {
+  // Drift that invents a new skip reason must still move the total `skipped`, even without a named
+  // bucket, so the signal is never lost.
+  const counts = gmailScrapeCounts(["parsed", "unparseable_id"]);
+  assert.equal(counts.seen, 2);
+  assert.equal(counts.parsed, 1);
+  assert.equal(counts.skipped, 1);
+  assert.equal(counts.skipped_no_subject_or_sender, 0);
+  assert.equal(counts.skipped_malformed_row, 0);
+});
+
+test("gmailScrapeCounts: the tally is counts-only -- no content can leak into the diag", () => {
+  // Even if a caller were to pass a subject or address as an "outcome", the result is numbers only:
+  // the function never echoes its input, so no name, address, id or message text can ride into the diag.
+  const counts = gmailScrapeCounts(["parsed", "sensitive@example.com", "Re: secret subject"]);
+  assert.deepEqual(Object.keys(counts).sort(), [
+    "parsed", "seen", "skipped", "skipped_malformed_row", "skipped_no_subject_or_sender",
+  ]);
+  Object.values(counts).forEach(function (v) { assert.equal(typeof v, "number"); });
+  assert.equal(counts.seen, 3);
+  assert.equal(counts.skipped, 2); // the two unknown tokens counted as skipped, not stored
+});
+
+test("gmailScrapeCounts: empty, missing, or non-array input is safe and never throws", () => {
+  const zero = { seen: 0, parsed: 0, skipped: 0, skipped_no_subject_or_sender: 0, skipped_malformed_row: 0 };
+  assert.deepEqual(gmailScrapeCounts([]), zero);
+  assert.deepEqual(gmailScrapeCounts(undefined), zero);
+  assert.deepEqual(gmailScrapeCounts(null), zero);
+  assert.deepEqual(gmailScrapeCounts("not-an-array"), zero);
+});

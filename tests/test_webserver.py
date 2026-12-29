@@ -958,6 +958,37 @@ def test_dismissed_account_is_not_reprompted(app: BentoApp) -> None:
     assert [a["address"] for a in listing["accounts"]] == ["you@example.com"]
 
 
+def test_enabling_a_disabled_account_queues_a_scoped_full_sweep(app: BentoApp) -> None:
+    # Enabling a previously-disabled account should populate it at once: a one-time full sweep,
+    # scoped to that account's address, is queued and the parked long-poll is poked.
+    _approve_account(app, "gmail", "second@example.com")
+    account_id = app._store.get_account("second@example.com").id
+    app._store.update_account(account_id, enabled=False)
+    app._sweep_requested = None
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"enabled": True}).encode())
+    assert r.status == 200
+    assert app._sweep_requested == {"full": True, "account": "second@example.com"}
+
+
+def test_approving_a_pending_account_queues_a_scoped_full_sweep(app: BentoApp) -> None:
+    # Approving (pending -> approved + enabled) a detected account likewise queues its first sweep.
+    _ingest_as(app, "new@example.com")
+    pending = _accounts(app)["pending"][0]
+    app._sweep_requested = None
+    r = app.handle("PATCH", f"/api/accounts/{pending['id']}", None, json.dumps({"status": "approved"}).encode())
+    assert r.status == 200
+    assert app._sweep_requested == {"full": True, "account": "new@example.com"}
+
+
+def test_cosmetic_edit_of_an_enabled_account_queues_no_sweep(app: BentoApp) -> None:
+    # A non-transition edit (colour/lookback) on an already-active account must NOT queue a sweep.
+    account_id = app._store.get_account("you@example.com").id
+    app._sweep_requested = None
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"color": "#abcdef"}).encode())
+    assert r.status == 200
+    assert app._sweep_requested is None
+
+
 def test_account_status_patch_rejects_pending(app: BentoApp) -> None:
     account_id = _accounts(app)["accounts"][0]["id"]
     r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"status": "pending"}).encode())

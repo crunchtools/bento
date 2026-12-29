@@ -16,6 +16,8 @@ from ._helpers import (
 )
 
 if TYPE_CHECKING:
+    from bento.store import Account
+
     from ._protocol import AppProtocol
 
     _Base = AppProtocol
@@ -93,7 +95,20 @@ class SettingsMixin(_Base):
         account = self._store.update_account(account_id, **fields)
         if account is None:
             return _json(404, {"error": "no such account"}, origin)
+        self._sweep_on_enable(current, account)
         return _json(200, _account_json(account, settings), origin)
+
+    def _sweep_on_enable(self, before: Account, after: Account) -> None:
+        """Queue a one-time full sweep when an account first becomes active (enabled and approved),
+        so first-enabling it -- or approving a newly detected one -- populates its mail at once rather
+        than waiting for the next scheduled sweep. A cosmetic edit of an already-active account, or any
+        change that leaves it inactive, queues nothing."""
+        became_active = (
+            after.enabled and after.status == "approved" and not (before.enabled and before.status == "approved")
+        )
+        if became_active:
+            self._sweep_requested = {"full": True, "account": after.address}
+            self._sync.poke()
 
     def _settings_update(self, origin: str | None, body: bytes) -> Response:
         parsed = _json_object_body(body, origin)

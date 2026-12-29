@@ -498,7 +498,10 @@
       starred ? "Starred" : "Star", function () {
         if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
       }));
-    right.appendChild(cardIcon(svgIcon("react"), "React (coming soon)")); // inert
+    // React only for chat sources; email has no reactions, so the button is hidden for Gmail (#10).
+    if (bentoIsChatSource(m.source)) {
+      right.appendChild(cardIcon(svgIcon("react"), "React (coming soon)")); // inert
+    }
     // Reply only where the source can send (Gmail, Slack); a read-only text source shows none.
     if (bentoSourceCanSend(m.source)) {
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
@@ -598,6 +601,13 @@
       mi.type = "button";
       mi.appendChild(svgIcon(it.icon));
       mi.appendChild(el("span", "bento-overflow__label", it.label));
+      // Capability contract (#10): an inert item (no fn) is greyed with its reason on the narrow-screen
+      // overflow path too, matching the inline toolbar -- never shown as a live item that eats the click.
+      if (!it.fn) {
+        mi.disabled = true;
+        mi.title = it.label + " — not available";
+        mi.setAttribute("aria-label", it.label + " — not available");
+      }
       mi.addEventListener("click", function (e) {
         e.stopPropagation();
         closeMenu();
@@ -633,6 +643,14 @@
     const tid = currentThread && currentThread.thread_id;
     function act(icon, label, fn, cls) {
       const b = cardIcon(svgIcon(icon), label, fn);
+      // Capability contract (#10): an inert action (fn == null) is shown greyed with a reason, not as
+      // a live button that silently swallows the click. PatternFly styles [disabled] as greyed, so the
+      // title/aria-label carry the "why" on hover and to screen readers.
+      if (!fn) {
+        b.disabled = true;
+        b.title = label + " — not available";
+        b.setAttribute("aria-label", label + " — not available");
+      }
       if (cls) b.classList.add(cls);
       return b;
     }
@@ -986,4 +1004,12 @@
       body: JSON.stringify({ action: "read", thread_ids: [threadId] }),
     }).catch(function (err) { console.warn("Bento: summarize-on-open failed", err); /* a later sweep reconciles; opening never toasts */ });
   }
+
+// Test-only surface (node). In the browser this is a classic script sharing one global scope with the
+// other app-*.js parts; under node the thread renderers are exported so tests/js can give them a tiny
+// fake DOM and assert on the nodes they build (the capability-contract gating in #10). The browser
+// never sees this -- `module` is undefined there, same guard as app.js / app-helpers.js.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { renderMessageCard, messageToolbar };
+}
 
