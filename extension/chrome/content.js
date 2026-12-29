@@ -168,6 +168,15 @@ function bentoGmailCountOutcome(counts, outcome) {
   return counts;
 }
 
+// Did the body Bento typed actually reach the editor? An empty body always "lands"; otherwise its
+// first chunk must appear in what the editor now shows. Pure and exported for node:test; shared by
+// the insert (to pick a fallback) and fillCompose (to report the failure).
+function bentoBodyLanded(body, got) {
+  var want = (body || "").trim();
+  if (!want) return true;
+  return (got || "").indexOf(want.slice(0, 24)) >= 0;
+}
+
 // The Gmail system-label edits each mirrored action makes -- one source of truth the content script
 // and tests share. ^i inbox, ^k trash, ^s spam, ^u unread, ^t starred, ^t_z snoozed; Report spam adds
 // ^s and drops the thread from the inbox, same shape as trash.
@@ -1414,17 +1423,29 @@ var BENTO_ACTION_LABELS = {
 
   // Put text at the START of Gmail's contenteditable body, firing the events Gmail listens for. Never
   // select-all: a forward's body holds the forwarded message, and a compose may hold a signature.
+  //
+  // A collapsed caret must sit INSIDE the editor's content, not at the element boundary: focus()
+  // alone leaves no usable caret, so the insert went nowhere ("body did not land"). Try execCommand
+  // insertText (which can return true yet change nothing), then a beforeinput insertText, then a
+  // direct DOM insert -- each verified, so a path that claimed success but changed nothing falls through.
   function setEditableText(el, text) {
     el.focus();
     var range = document.createRange();
-    range.setStart(el, 0);
+    range.selectNodeContents(el);
     range.collapse(true);
     var selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    if (!document.execCommand("insertText", false, text)) {
+    var landed = document.execCommand("insertText", false, text);
+    function got() { return el.innerText || el.textContent || ""; }
+    if (!landed || !bentoBodyLanded(text, got())) {
+      el.dispatchEvent(new InputEvent("beforeinput", {
+        bubbles: true, cancelable: true, inputType: "insertText", data: text
+      }));
+    }
+    if (!bentoBodyLanded(text, got())) {
       el.insertBefore(document.createTextNode(text), el.firstChild);
-      el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
     }
   }
 
@@ -1534,7 +1555,7 @@ var BENTO_ACTION_LABELS = {
         setEditableText(bodyEl, body);
         return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(function () {
           var got = bodyEl.innerText || bodyEl.textContent || "";
-          return body.trim() && got.indexOf(body.trim().slice(0, 24)) < 0 ? "body did not land in the compose" : "";
+          return bentoBodyLanded(body, got) ? "" : "body did not land in the compose";
         });
       });
     });
@@ -1667,6 +1688,7 @@ if (typeof module !== "undefined" && module.exports) {
     confirmChange: bentoConfirmChange,
     gmailScrapeCounts: bentoGmailScrapeCounts,
     gmailCountOutcome: bentoGmailCountOutcome,
+    bodyLanded: bentoBodyLanded,
     actionLabels: BENTO_ACTION_LABELS
   };
 }

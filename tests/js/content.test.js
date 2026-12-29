@@ -337,3 +337,27 @@ test("gmailCountOutcome: folds a row in place and returns the same object (no pe
     seen: 2, parsed: 1, skipped: 1, skipped_no_subject_or_sender: 1, skipped_malformed_row: 0,
   });
 });
+
+const { bodyLanded } = require("../../extension/chrome/content.js");
+
+// --- bodyLanded: the "did the typed body reach the compose" check -----------------------------
+// The live bug (a2809): a reply reported "body did not land in the compose" because the insert left
+// no caret in the editor. The insert now tries three paths and uses this check to pick a fallback;
+// fillCompose uses the same check to report the failure, so both agree on what "landed" means.
+test("bodyLanded: an empty or whitespace body always counts as landed (nothing to type)", () => {
+  assert.equal(bodyLanded("", "whatever Gmail shows"), true);
+  assert.equal(bodyLanded("   \n ", ""), true);
+  assert.equal(bodyLanded(undefined, ""), true);
+});
+
+test("bodyLanded: true only when the body's first chunk appears in what the editor shows", () => {
+  assert.equal(bodyLanded("Hello Scott, here is the update", "Hello Scott, here is the update\n> quoted"), true);
+  assert.equal(bodyLanded("Hello Scott, here is the update", ""), false);
+  assert.equal(bodyLanded("Hello Scott, here is the update", "> quoted original only"), false);
+});
+
+test("bodyLanded: matches on the leading 24 chars, tolerating editor reflow of the tail", () => {
+  const body = "This is the first sentence and then a lot more text that Gmail may rewrap.";
+  assert.equal(bodyLanded(body, "This is the first senten"), true, "first 24 chars present");
+  assert.equal(bodyLanded(body, "This is the first se"), false, "truncated before 24 chars");
+});
