@@ -662,17 +662,26 @@ function bentoMsgProbeDiag(d) {
   // a removal pass would wrongly sweep them; return false then. Best-effort DOM: no scrollable ancestor
   // means the whole list fits undrawn-off, which is itself safe (everything is drawn).
   var LIST_SCROLL_TOP_SLOP = 4;
-  function listTopDrawn() {
+
+  // The conversation list's scrollable ancestor (the element that actually scrolls the virtualised rows),
+  // or null when the list fits without scrolling. Walks up from the first drawn row to the nearest element
+  // whose content overflows. Used to read the scroll position (listTopDrawn) and to drive it when hunting a
+  // conversation that is virtualised off-screen (locateConv).
+  function listScrollEl() {
     var first = document.querySelector("mws-conversation-list-item");
-    if (!first) return false;
-    var el = first.parentElement;
+    var el = first && first.parentElement;
     while (el && el !== document.body) {
-      if ((el.scrollHeight || 0) - (el.clientHeight || 0) > LIST_SCROLL_TOP_SLOP) {
-        return (el.scrollTop || 0) <= LIST_SCROLL_TOP_SLOP;
-      }
+      if ((el.scrollHeight || 0) - (el.clientHeight || 0) > LIST_SCROLL_TOP_SLOP) return el;
       el = el.parentElement;
     }
-    return true;
+    return null;
+  }
+
+  function listTopDrawn() {
+    if (!document.querySelector("mws-conversation-list-item")) return false;
+    var el = listScrollEl();
+    // No scrollable ancestor means the whole list fits undrawn-off, which is itself safe (all drawn).
+    return !el || (el.scrollTop || 0) <= LIST_SCROLL_TOP_SLOP;
   }
 
   // One row per conversation from the rendered list. Also records each drawn row's time and pinned flag
@@ -978,6 +987,39 @@ function bentoMsgProbeDiag(d) {
     return null;
   }
 
+  // How far to hunt a conversation that is not in the first screen of rendered rows. The web client
+  // virtualises the list, so an archive/read for an older conversation (the common case when enabling the
+  // mirror backfills months of filing) is not drawn until the list is scrolled near it.
+  var LIST_SCROLL_STEPS = 12;
+  var LIST_SCROLL_WAIT_MS = 180;
+
+  // Locate a conversation's list item, scrolling the virtualised list to bring it into the rendered set if
+  // it is not already drawn. Calls ``cb(item)`` with the element, or ``cb(null)`` once the list has been
+  // scrolled to the bottom (or the step budget is spent) without it appearing -- so a conversation that is
+  // genuinely gone resolves a miss rather than hanging the batch. Read-only: it scrolls and re-queries,
+  // never clicks.
+  function locateConv(convId, cb) {
+    var hit = itemForConv(convId);
+    if (hit) { cb(hit); return; }
+    var scroller = listScrollEl();
+    if (!scroller) { cb(null); return; }
+    var steps = 0;
+    var lastTop = -1;
+    (function step() {
+      scroller.scrollTop = (scroller.scrollTop || 0) + Math.max((scroller.clientHeight || 0) - 40, 120);
+      setTimeout(function () {
+        var found = itemForConv(convId);
+        if (found) { cb(found); return; }
+        var top = scroller.scrollTop || 0;
+        steps += 1;
+        // Stop at the step budget, or when the list can scroll no further (top stopped moving = bottom).
+        if (steps >= LIST_SCROLL_STEPS || top === lastTop) { cb(null); return; }
+        lastTop = top;
+        step();
+      }, LIST_SCROLL_WAIT_MS);
+    })();
+  }
+
   // The Archive control's label, matched as a WHOLE word and never "Unarchive" -- otherwise an archive
   // action could click the web client's Unarchive control and reverse the conversation while reporting
   // success. ``\barchive\b`` already excludes "unarchive" (no word boundary before its 'a'); the
@@ -1125,37 +1167,56 @@ function bentoMsgProbeDiag(d) {
     });
   }
 
+  // A per-action hard cap. Each action -- find the conversation (scrolling the virtualised list for it),
+  // open the menu, probe or click -- must report within this, so a never-opening menu or a list that never
+  // settles can never strand the action in 'sent' with no outcome. Kept well under the worker's whole-batch
+  // timeout so, across a batch, the sum of caps still finishes before the worker gives up.
+  var APPLY_ONE_TIMEOUT_MS = 6 * 1000;
+  // The driver result for a conversation with no control to drive (absent, or the per-action timeout fired).
+  var MESSAGES_NO_CONTROL = { found: false, allowed: false, verb: "", role: "", label: "", clicked: null };
+
   // Apply one action, resolving a privacy-safe result (never message content or a number). In DRY-RUN
   // nothing is actuated: the driver (or an absent conversation) yields a probe, we send ONE content-free
   // diag and reply {id, ok:false, dry_run:true, probe} -- a probe is not an outcome, so the server keeps
-  // the action queued. Live: a conversation absent from the (virtualised) list, or a refused/missing/
-  // failed control, is a miss the server retries then rolls back; an allow-listed click is ok:true.
+  // the action queued. Live: a conversation absent from the (virtualised) list even after scrolling, or a
+  // refused/missing/failed control, is a miss the server retries then rolls back; an allowed click is ok.
+  // ALWAYS resolves (a per-action timeout backs the DOM path), so the batch never hangs.
   function applyOne(a) {
     var convId = a.messages_thread_id || "";
     var kind = bentoMsgActionKind(a.action);
     var dryRun = a.messages_mirror_dry_run === true;
     if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
-    var item = itemForConv(convId);
-    // An absent conversation has no control to drive: resolve a found:false result so dry-run and live
-    // share the one branch below.
-    var driver = !item
-      ? Promise.resolve({ found: false, allowed: false, verb: "", role: "", label: "", clicked: null })
-      : kind === "archive"
-        ? driveArchive(item, dryRun)
-        : driveRead(item, a.action === "read", dryRun);
-    return driver.then(function (r) {
-      if (dryRun) {
-        chrome.runtime.sendMessage(
-          { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
-          function () { void chrome.runtime.lastError; }
-        );
-        return { id: a.id, ok: false, dry_run: true, probe: { found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, label_hash: bentoMsgHash(r.label || "") } };
+    return new Promise(function (resolve) {
+      var settled = false;
+      // Map a driver result to the per-action outcome and settle ONCE. ``absent`` is the conversation
+      // having no control to drive (not in the list, or the timeout fired). Dry-run always reports the
+      // content-free probe diag here, so every action reports exactly once.
+      function finish(r, absent) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (dryRun) {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
+            function () { void chrome.runtime.lastError; }
+          );
+          resolve({ id: a.id, ok: false, dry_run: true, probe: { found: !!r.found, allowed: !!r.allowed, verb: r.verb || "", role: r.role || "", label_hash: bentoMsgHash(r.label || "") } });
+          return;
+        }
+        if (absent) { resolve({ id: a.id, ok: false, error: "conversation not in the rendered list" }); return; }
+        if (r.clicked === "clicked") { resolve({ id: a.id, ok: true, error: "" }); return; }
+        if (r.found && !r.allowed) { resolve({ id: a.id, ok: false, error: "Messages control not on allow-list" }); return; }
+        if (r.clicked === "click-failed") { resolve({ id: a.id, ok: false, error: "Messages control click failed" }); return; }
+        resolve({ id: a.id, ok: false, error: "Messages control not found" });
       }
-      if (!item) return { id: a.id, ok: false, error: "conversation not in the rendered list" };
-      if (r.clicked === "clicked") return { id: a.id, ok: true, error: "" };
-      if (r.found && !r.allowed) return { id: a.id, ok: false, error: "Messages control not on allow-list" };
-      if (r.clicked === "click-failed") return { id: a.id, ok: false, error: "Messages control click failed" };
-      return { id: a.id, ok: false, error: "Messages control not found" };
+      var timer = setTimeout(function () { finish(MESSAGES_NO_CONTROL, true); }, APPLY_ONE_TIMEOUT_MS);
+      // Find the conversation, scrolling the virtualised list for an off-screen one; an absent conversation
+      // drives nothing, so dry-run (found:false probe) and live (a miss) share finish's one path.
+      locateConv(convId, function (item) {
+        if (!item) { finish(MESSAGES_NO_CONTROL, true); return; }
+        (kind === "archive" ? driveArchive(item, dryRun) : driveRead(item, a.action === "read", dryRun))
+          .then(function (r) { finish(r, false); });
+      });
     });
   }
 
@@ -1185,9 +1246,13 @@ function bentoMsgProbeDiag(d) {
       return true;
     }
     if (message.type !== "BENTO_APPLY_ACTIONS") return undefined;
-    applyActions(message.actions).then(function (results) {
-      try { sendResponse({ results: results }); } catch (e) { void e; }
-    });
+    // Always answer: on the happy path with the per-action results, and even if the batch throws with a
+    // retry:true result per action so the worker holds them (queued) rather than the worker timing out and
+    // the actions stranding in 'sent'. A silent batch is the one failure the mirror must never have.
+    applyActions(message.actions).then(
+      function (results) { try { sendResponse({ results: results }); } catch (e) { void e; } },
+      function () { try { sendResponse({ results: bentoMsgNotReadyResults(Array.isArray(message.actions) ? message.actions : []) }); } catch (e) { void e; } }
+    );
     return true; // keep the message channel open for the async reply
   });
 

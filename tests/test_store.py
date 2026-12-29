@@ -2943,3 +2943,27 @@ def test_backfill_messages_mirror_leaves_non_mirrorable_and_unlocatable_local(st
     }
     assert states["star"] == "local"
     assert states["archive"] == "local"  # the derived-id archive stayed local
+
+
+def test_messages_action_handed_out_with_no_report_is_held_not_failed(store: Store) -> None:
+    # A Messages mirror action handed out but never reported (a dropped tab reply, a probe that never
+    # finished) is a transport miss, not a refusal: past the report timeout it is HELD back to 'queued'
+    # with its attempts untouched, rather than spending a terminal try toward failed-and-rolled-back.
+    from bento.store import ACTION_REPORT_TIMEOUT
+
+    _enable_messages_mirror(store, dry_run=True)
+    tid = _messages_conv(store, "convHold")
+    action = store.perform_action("archive", tid)
+    [entry] = store.pending_actions("messages")  # hands it out: state -> 'sent'
+    assert entry["id"] == action["id"]
+    stale = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (stale, action["id"]))
+
+    store.accounts_with_pending_actions()  # triggers the stale-'sent' reclaim
+    [(state, attempts, retries, retry_after)] = store._conn.execute(
+        "SELECT state, attempts, retries, retry_after FROM actions WHERE id = ?", (action["id"],)
+    ).fetchall()
+    assert state == "queued"  # held back to the queue, not failed
+    assert attempts == 0  # a hold spends no terminal try
+    assert retries == 1  # it spends a (forgiving) retry instead
+    assert retry_after != ""  # with a backoff, so it retries a little later rather than immediately

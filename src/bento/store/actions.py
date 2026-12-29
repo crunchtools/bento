@@ -948,10 +948,16 @@ class ActionsMixin(_Base):
         cutoff = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT).isoformat()
         with self._lock:
             unreported = self._conn.execute(
-                "SELECT id FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
+                "SELECT id, account FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
             ).fetchall()
         for row in unreported:
-            self.complete_action(int(row["id"]), ok=False, error="no report from the extension")
+            # A Messages mirror action handed out but never reported is a transport/timing miss (a dropped
+            # tab reply, a probe that never finished), not a refusal: hold it back to 'queued' with a
+            # backoff so it retries, rather than spending a terminal try toward failed-and-rolled-back.
+            if str(row["account"]) == "messages":
+                self.hold_action_not_ready(int(row["id"]))
+            else:
+                self.complete_action(int(row["id"]), ok=False, error="no report from the extension")
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
