@@ -20,6 +20,10 @@
     );
   }
 
+  function isArchivedView() {
+    return selection.kind === "folder" && selection.folder === "archived";
+  }
+
   // Mirror an applied action in the loaded threads so the list reacts before the server replies.
   function applyActionLocally(verb, ids) {
     const set = new Set(ids);
@@ -30,6 +34,12 @@
       const inTrashView = selection.kind === "folder" && selection.folder === "trash";
       const removeFromView = verb === "trash" ? !inTrashView : isInboxView();
       if (removeFromView) {
+        allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
+      }
+    } else if (verb === "unarchive") {
+      // "Move to Inbox": the thread leaves the Archived view (it's going back to the inbox). Symmetric to how
+      // archive drops it from the inbox view (a2795).
+      if (isArchivedView()) {
         allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
       }
     } else if (verb === "read" || verb === "unread") {
@@ -46,7 +56,7 @@
   function actionToast(verb, n) {
     const noun = n === 1 ? "conversation" : "conversations";
     const label = {
-      archive: "Archived", trash: "Moved to Trash", read: "Marked read",
+      archive: "Archived", unarchive: "Moved to Inbox", trash: "Moved to Trash", read: "Marked read",
       unread: "Marked unread", star: "Starred", unstar: "Unstarred", delete: "Deleted",
       spam: "Reported as spam", mute: "Muted", unmute: "Unmuted",
     }[verb] || "Done";

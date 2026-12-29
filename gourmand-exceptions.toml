@@ -1593,3 +1593,10 @@ path = "extension/chrome/messenger-content.js"
 pattern = "bentoMsgrNamesAgree"
 justification = "Pure predicate matching two conversation names tolerant of sidebar truncation. Exported and unit-tested; now called only from bentoMsgrProveOpenThread after the old inline agree-guard was replaced by that tested helper (a2795 Sev1). A tested named predicate, not over-decomposition."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "driveUnarchive"
+justification = "The unarchive driver: a named counterpart to driveRowAction for the one verb whose target has no Chats-list row (an archived chat), so it opens the conversation by URL and clicks the Move-to-Inbox control. A deliberate per-verb driver parallel to driveRowAction, selected in the apply dispatch; inlining it into the reduce chain would conflate two distinct drive strategies."
+classification = "by_design"

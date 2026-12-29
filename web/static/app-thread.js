@@ -814,8 +814,16 @@
     // Labels and Move-to apply Bento's Gmail-backed labels/folders; Messenger has neither, so both are greyed
     // with a reason on a Messenger thread rather than offering the Gmail label picker (a2795 M23a).
     const orgReason = threadSource === "messenger" ? "Messenger has no labels or folders" : "";
+    // "Move to Inbox" (unarchive) shows only in the Archived view, and only for the chat sources whose archive
+    // Bento owns locally (the store refuses unarchive elsewhere). It puts the thread back in the inbox and, for
+    // Messenger, unarchives it there too (a2795 Unarchive).
+    const canUnarchive = isArchivedView()
+      && (threadSource === "slack" || threadSource === "messages" || threadSource === "messenger");
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
+      ...(canUnarchive ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {
+        if (tid) { doThreadAction("unarchive", [tid]); exitThread(); }
+      } }] : []),
       { icon: "spam", label: "Report spam", reason: spamCtl.reason,
         fn: spamCtl.active ? function () {
           if (!tid) return;

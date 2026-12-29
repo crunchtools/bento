@@ -79,6 +79,50 @@ def test_archive_queues_for_the_extension_when_the_mirror_is_on(store: Store) ->
     assert entry["gmail_thread_ids"] == []  # not a Gmail action
 
 
+def _inbox_and_archived(store: Store, cid: str) -> tuple[int, str]:
+    row = store._conn.execute(
+        "SELECT in_inbox, archived_at FROM messages WHERE thread_id = ? LIMIT 1", (f"messenger:{cid}",)
+    ).fetchone()
+    return int(row["in_inbox"]), str(row["archived_at"] or "")
+
+
+def test_unarchive_restores_the_inbox_and_clears_the_archive_stamp(store: Store) -> None:
+    # "Move to Inbox" undoes a chat-source archive: back in the inbox AND archived_at cleared, or the next
+    # inbox-truth sweep (which honours archived_at) would drop it straight back out.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    store.perform_action("archive", f"messenger:{_CID}")
+    in_inbox, archived = _inbox_and_archived(store, _CID)
+    assert in_inbox == 0 and archived != ""  # archived: out of the inbox, stamped
+    assert store.perform_action("unarchive", f"messenger:{_CID}") is not None
+    in_inbox, archived = _inbox_and_archived(store, _CID)
+    assert in_inbox == 1 and archived == ""  # back in the inbox, stamp cleared
+
+
+def test_unarchive_queues_for_the_extension_when_the_mirror_is_on(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    store.perform_action("archive", f"messenger:{_CID}")
+    summary = store.perform_action("unarchive", f"messenger:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert pending[-1]["action"] == "unarchive"
+    assert pending[-1]["dry_run"] is True  # dry-run until confirmed live, like the other Messenger mirrors
+
+
+def test_unarchive_is_refused_off_the_chat_sources(store: Store) -> None:
+    # Gmail's inbox membership is owned by its own label state, so Bento refuses a local unarchive there.
+    _, threads, _ = store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail", source_message_id="g1", from_address="a@b.com", subject="hi", source_thread_id="G1"
+            )
+        ],
+    )
+    assert store.perform_action("unarchive", next(iter(threads))) is None
+
+
 def test_mark_unread_queues_but_read_has_no_messenger_control(store: Store) -> None:
     _enable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])

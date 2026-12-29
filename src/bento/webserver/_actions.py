@@ -241,7 +241,19 @@ class ActionsMixin(_Base):
                 done += 1
         return _json(200, {"recorded": done}, origin)
 
-    _ACTION_NAMES = ("archive", "trash", "read", "unread", "star", "unstar", "mute", "unmute", "delete", "spam")
+    _ACTION_NAMES = (
+        "archive",
+        "unarchive",
+        "trash",
+        "read",
+        "unread",
+        "star",
+        "unstar",
+        "mute",
+        "unmute",
+        "delete",
+        "spam",
+    )
 
     def _actions_submit(self, origin: str | None, body: bytes) -> Response:
         """Apply an action to one or more threads in Bento and queue it for the extension."""

@@ -41,6 +41,7 @@ class ActionsMixin(_Base):
 
     _ACTIONS: tuple[str, ...] = (
         "archive",
+        "unarchive",
         "trash",
         "read",
         "unread",
@@ -64,9 +65,17 @@ class ActionsMixin(_Base):
     #: irreversible "Delete chat" and rides dry-run until Scott confirms it live, behind a Bento confirm.
     #: "spam" rides here too: on Messenger a spam report is driven via the row menu (and only on an e2ee
     #: chat -- perform_action refuses a non-e2ee Messenger one), likewise dry-run until confirmed live.
-    _MESSENGER_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "unread", "mute", "unmute", "delete", "spam")
+    _MESSENGER_MIRROR_ACTIONS: tuple[str, ...] = (
+        "archive",
+        "unarchive",
+        "unread",
+        "mute",
+        "unmute",
+        "delete",
+        "spam",
+    )
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
+    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912, PLR0915 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...)
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
@@ -97,6 +106,11 @@ class ActionsMixin(_Base):
             if (action in ("mute", "unmute", "delete") and source != "messenger") or (
                 action == "spam" and source == "messenger" and not int(rows[0]["e2ee"])
             ):
+                return None
+            # Unarchive ("Move to Inbox") undoes a Bento-local archive, which only slack/messages/messenger
+            # stamp with archived_at; Gmail's inbox membership is owned by its own label state, so an unarchive
+            # there would be reverted by the next Gmail inbox-truth sweep. Refuse it off those chat sources.
+            if action == "unarchive" and source not in ("slack", "messages", "messenger"):
                 return None
             message_ids = [str(r["message_id"]) for r in rows]
             undo: dict[str, Any] = {}
@@ -129,6 +143,18 @@ class ActionsMixin(_Base):
                         removed_actions[path] = got
                 if removed_actions:
                     undo["removed_action_labels"] = removed_actions
+            if action == "unarchive":
+                # "Move to Inbox": the inverse of a chat-source archive. Put the thread back in the inbox and
+                # clear the archived_at stamp, or set_inbox_truth's archive guard would drop it straight back
+                # out. Snapshot both for rollback. (No label changes: archive cleared the triage labels, and
+                # unarchive does not presume to restore them.)
+                undo["in_inbox"] = {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
+                undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
+                self._conn.executemany(
+                    "UPDATE messages SET in_inbox = 1, archived_at = '', inbox_reason = ?,"
+                    " inbox_changed_at = ? WHERE message_id = ?",
+                    [("user:unarchive", now, mid) for mid in message_ids],
+                )
             if action == "trash":
                 undo["removed_trash"] = self._add_label_to_messages_locked("Trash", message_ids)
             if action == "spam":

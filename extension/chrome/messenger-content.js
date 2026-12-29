@@ -882,7 +882,7 @@ function bentoMsgrBackfill(env, maxConvs) {
 
 // The Messenger row-menu control for a write action: the regex the menu item's label must match (so a verb
 // never actuates the wrong control), an optional exclude, a numeric diag ``code`` (0 archive, 1 unread, 2
-// mute, 3 unmute, 4 delete, 5 spam -- diag strings redact to lengths), and the follow-up dialog buttons a
+// mute, 3 unmute, 4 delete, 5 spam, 6 unarchive -- diag strings redact to lengths), and the follow-up dialog buttons a
 // real (non-dry) action must click: ``confirm`` for a single one, ``steps`` for a sequence. null when
 // Messenger offers no control for the verb; "read" has none (read follows opening). "Delete chat"'s
 // ``confirm`` is Messenger's "can't be undone" dialog button; "spam"'s ``steps`` are the "Report spam"
@@ -891,6 +891,10 @@ function bentoMsgrBackfill(env, maxConvs) {
 function bentoMsgrActionControl(action) {
   if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
   if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1 };
+  // Unarchive ("Move to Inbox", code 6): an archived chat has NO Chats-list row, so it's driven by
+  // driveUnarchive (open by URL, then click this control), not driveRowAction. LIVE LABEL UNVERIFIED --
+  // Prime confirms it in QA, as with the others.
+  if (action === "unarchive") return { label: /^\s*(move to inbox|unarchive)\b/i, exclude: null, code: 6 };
   // Mute opens a duration picker; choose "Until I turn it back on" so it stays muted until Scott unmutes
   // (a2795 M21). dry-run stops at the "Mute notifications" menu item and never opens the picker. Unmute is the
   // same item toggled to "Unmute notifications" and takes no duration.
@@ -1833,6 +1837,31 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
+  // Open a conversation directly by its URL, for when its row is NOT in the Chats list (archived, or filtered
+  // out) so openConvRow can't find it (a2795 bug 1). We click a synthesized same-origin link so Messenger's
+  // own SPA router routes to it IN-PAGE (no reload), trying the plain path then the e2ee path; a chat is one or
+  // the other and Messenger redirects a plain /t/ for an e2ee chat, so this reaches both. Here the URL is
+  // authoritative -- WE navigated to this exact cid, unlike the backfill's address-bar-ahead race -- so
+  // settleOpen (openConvId === cid AND the conversation's own log rendered) is proof enough without a list row.
+  function openConvByUrl(cid) {
+    function nav(path) {
+      var a = document.createElement("a");
+      a.href = path;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      try { a.click(); } catch (e) { void e; }
+      if (a.remove) a.remove();
+      return settleOpen(cid);
+    }
+    return nav("/t/" + cid + "/").then(function (ok) {
+      if (ok && openConvId() === cid) { harvest(); return true; }
+      return nav("/e2ee/t/" + cid + "/").then(function (ok2) {
+        if (ok2 && openConvId() === cid) { harvest(); return true; }
+        return false;
+      });
+    });
+  }
+
   // Return Scott to the conversation that was open when the sweep began (or leave the list view when none
   // was). Clicks only that conversation's row.
   function restoreConv(cid) {
@@ -2011,6 +2040,22 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
+  // Unarchive ("Move to Inbox"): the archived chat has no Chats-list row, so driveRowAction can't reach it.
+  // Open the conversation by URL (which also unarchives it on send, but a pure Move-to-Inbox must not send),
+  // then click its own "Move to inbox"/"Unarchive" control. Returns the same code legend as driveRowAction:
+  // 0 clicked, 1 dry-run found, 2 control-not-found, 3 could-not-open (hold/retry), 4 click-failed. LIVE
+  // CONTROL UNVERIFIED -- Prime confirms the label and where it renders in QA (a2795 Unarchive).
+  function driveUnarchive(cid, control, dryRun) {
+    return openConvByUrl(cid).then(function (opened) {
+      if (!opened) return 3; // couldn't open the conversation -> hold and retry
+      var main = q(document, '[role="main"]') || document;
+      var ctl = controlMatching(main, control.label, control.exclude);
+      if (!ctl) return 2;
+      if (dryRun) return 1; // found + label-checked, but DON'T click
+      return clickControl(ctl) ? 0 : 4;
+    });
+  }
+
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
   // messenger_thread_id, a verb and a dry_run flag. Serialise them (each opens the one row menu, so parallel
   // would fight over it); not ready (no list) -> hold everything (retry). One counts-only diag per action.
@@ -2037,7 +2082,12 @@ function bentoMsgrReactionItem(menu, emoji) {
           out.push({ id: act.id, ok: ok, retry: retry, error: error });
         }
         if (!act.messenger_thread_id || !control) { report(5, false, false, "unsupported messenger action"); return undefined; }
-        return driveRowAction(act.messenger_thread_id, control, !!act.dry_run).then(function (result) {
+        // Unarchive drives the open conversation (archived chats have no list row); every other verb drives the
+        // Chats-list row menu.
+        var drive = act.action === "unarchive"
+          ? driveUnarchive(act.messenger_thread_id, control, !!act.dry_run)
+          : driveRowAction(act.messenger_thread_id, control, !!act.dry_run);
+        return drive.then(function (result) {
           var ok = result === 0 || result === 1; // a dry-run that FOUND the control counts as handled
           // Hold (retry), don't fail: a row not rendered (3), and on a DRY-RUN a control not found (2) -- the
           // menu may just not have opened yet; a dry-run must never be burned by a transient miss (#17).
@@ -2092,7 +2142,13 @@ function bentoMsgrReactionItem(menu, emoji) {
   function withOpenConversation(cid, act, onNoOpen) {
     if (provenOpenConvId() === cid) return Promise.resolve(act(cid));
     return openConvRow(cid).then(function (ok) {
-      return ok && provenOpenConvId() === cid ? act(cid) : onNoOpen();
+      if (ok && provenOpenConvId() === cid) return act(cid);
+      // The row isn't in the Chats list (archived / filtered): open the conversation by its URL and act. The
+      // send then lands and, per Messenger, unarchives the chat (M14) -- so this covers replying to, and
+      // composing into, an archived conversation (a2795 bug 1).
+      return openConvByUrl(cid).then(function (urlOk) {
+        return urlOk ? act(cid) : onNoOpen();
+      });
     });
   }
 

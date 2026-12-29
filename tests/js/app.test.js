@@ -212,6 +212,7 @@ global.addAvatarPhoto = (av) => av;
 global.labelChipRow = () => global.el("div");
 global.formatDetailDate = () => "";
 global.parseDate = () => null;
+global.isArchivedView = () => false; // the toolbar reads this to decide whether to offer Move to Inbox
 global.allThreads = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
@@ -256,6 +257,19 @@ test("thread toolbar (Messenger non-e2ee): Report spam is greyed with the encryp
   );
   assert.ok(spams.length >= 2, "Report spam is greyed on both the inline and overflow paths");
   assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
+});
+
+test("thread toolbar (archived chat): Move to Inbox shows for a chat source, not for Gmail", () => {
+  global.isArchivedView = () => true;
+  try {
+    global.currentThread = { thread_id: "messenger:t9", source: "messenger", account: "", messages: [{ source: "messenger" }] };
+    assert.ok(buttonNamed(messageToolbar(), "Move to Inbox"), "a chat source in the archived view offers Move to Inbox");
+    // Gmail inbox membership is owned by Gmail's own label state, so Bento offers no local unarchive there.
+    global.currentThread = { thread_id: "gmail:g9", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
+    assert.equal(buttonNamed(messageToolbar(), "Move to Inbox"), undefined, "Gmail archive has no Bento-local Move to Inbox");
+  } finally {
+    global.isArchivedView = () => false;
+  }
 });
 
 test("thread toolbar (Messenger e2ee): Report spam is a real, enabled action", () => {
