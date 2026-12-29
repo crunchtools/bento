@@ -259,6 +259,23 @@ def test_react_rolls_the_local_pill_back_when_the_mirror_fails(store: Store) -> 
     assert detail is not None and all(r["emoji"] != "❤" for r in detail.messages[0].reactions)
 
 
+def test_a_failed_messenger_mirror_action_surfaces_in_the_failures_feed(store: Store) -> None:
+    # M19: a Messenger mirror action the extension couldn't actuate (here a mute whose control wasn't found)
+    # must reach the SAME /api/actions/failures feed a Gmail refusal does, so the UI can tell Scott it didn't
+    # go through rather than leaving the optimistic "Muted" toast standing. The feed is source-agnostic.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    summary = store.perform_action("mute", f"messenger:{_CID}")
+    assert summary is not None and summary["state"] == "queued"
+    out = None
+    for _ in range(10):
+        out = store.complete_action(summary["id"], ok=False, error="messenger control not actuated")
+        if out is not None and out["state"] == "failed":
+            break
+    assert out is not None and out["state"] == "failed"
+    assert any(f["action"] == "mute" for f in store.failed_actions_since(0))
+
+
 def test_react_stays_local_when_the_mirror_is_off(store: Store) -> None:
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     summary = store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "❤")

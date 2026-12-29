@@ -690,6 +690,12 @@ class InboxMixin(_Base):
                 "   AS self_addr,"
                 " (SELECT l.from_name FROM messages l WHERE l.thread_id = m.thread_id"
                 "    AND l.message_id LIKE 'messenger:L%' AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
+                # The conversation's own header name, carried on every bubble's to_line (what get_thread uses
+                # as the title) -- this is the GROUP name for a group, and the only name a group has (its
+                # members are participants, not the title), so without it named groups were dropped (a2795 M03).
+                " (SELECT c.to_line FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'messenger'"
+                "    AND TRIM(c.to_line) <> '' AND LOWER(TRIM(c.to_line)) <> 'me'"
+                "    ORDER BY c.rowid DESC LIMIT 1) AS conv_name,"
                 " (SELECT o.from_name FROM messages o WHERE o.thread_id = m.thread_id"
                 "    AND o.from_address <> 'self' AND o.message_id NOT LIKE 'messenger:L%'"
                 "    AND TRIM(o.from_name) <> '' ORDER BY o.rowid DESC LIMIT 1) AS other_name"
@@ -706,7 +712,13 @@ class InboxMixin(_Base):
             if is_self:
                 name = f"{self_name or 'You'} (you)"
             else:
-                name = str(row["lname"] or "").strip() or str(row["other_name"] or "").strip()
+                # Name priority: the Chats-list L-row name, then the conversation's own header name (the group
+                # title for a group), then the other party. Never a preview/body.
+                name = (
+                    str(row["lname"] or "").strip()
+                    or str(row["conv_name"] or "").strip()
+                    or str(row["other_name"] or "").strip()
+                )
                 if name.casefold() == "me":
                     continue
             if not name or name in seen:

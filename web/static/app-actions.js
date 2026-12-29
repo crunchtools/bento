@@ -377,7 +377,9 @@
     } catch (err) { console.warn("Bento: seeding action failures failed", err); }
   }
 
-  // Poll for actions Gmail refused (server already rolled Bento back); toast and refresh.
+  // Poll for actions the source refused (server already rolled Bento back); toast and refresh. Covers Gmail
+  // AND the Messenger/Messages mirror (a mute/archive/… the extension couldn't actuate), so the wording is
+  // source-neutral -- the failure must surface whatever the source (a2795 M19).
   async function pollActionFailures() {
     try {
       const res = await getJSON("/api/actions/failures?since=" + actionFailureSince);
@@ -386,7 +388,7 @@
       if (failures.length) {
         const n = failures.length;
         showToast(
-          "Gmail refused " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
+          "Couldn't apply " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
           "danger"
         );
         loadThreads();
