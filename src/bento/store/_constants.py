@@ -33,14 +33,15 @@ CATEGORY_LABEL_PATHS: dict[str, str] = {
     "forums": "Category/Forums",
     "purchases": "Category/Purchases",
 }
-#: The non-Primary categories, in Gmail's tab order. Primary is the remainder (inbox mail carrying
-#: none of these), so it is never swept or stored as a label -- it is derived.
+#: The non-Primary inbox TABS, in Gmail's tab order. A thread is off the Primary tab when a message of
+#: it carries one of these AND it carries no explicit Primary marker. Purchases is deliberately NOT
+#: here: Gmail has no Purchases tab and shows a purchase on Primary (it carries the personal marker
+#: too), so a Category/Purchases label is stored for search but never moves a thread off Primary.
 NON_PRIMARY_CATEGORY_TOKENS: tuple[str, ...] = (
     "social",
     "promotions",
     "updates",
     "forums",
-    "purchases",
 )
 #: The reserved category label paths.
 CATEGORY_PATHS: tuple[str, ...] = tuple(CATEGORY_LABEL_PATHS.values())

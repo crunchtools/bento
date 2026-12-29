@@ -25,6 +25,7 @@ from ._constants import (
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
     CATEGORY_LABEL_PATHS,
+    CATEGORY_PATHS,
     NON_PRIMARY_CATEGORY_TOKENS,
     RESERVED_LABEL_PATHS,
 )
@@ -281,12 +282,12 @@ class InboxMixin(_Base):
                     [now, account, source, floor],
                 ).rowcount
             # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels
-            # (@Action/@Waiting/@Read/@FYI, his inbox-only rule) and the non-primary inbox categories
-            # (Promotions/Social/Updates/Forums/Purchases, the inbox tabs). category-truth only (un)links
-            # in-inbox rows, and the sweep re-scrapes just a thread's latest row, so a stale category
-            # stranded on an older, now-out-of-inbox message would otherwise keep the whole thread on the
-            # wrong tab even after Gmail moved it to Primary (a2800).
-            strip_paths = (*ACTION_LABEL_PATHS, *(CATEGORY_LABEL_PATHS[t] for t in NON_PRIMARY_CATEGORY_TOKENS))
+            # (@Action/@Waiting/@Read/@FYI, his inbox-only rule) and every inbox category (the tabs,
+            # Primary and Purchases included). category-truth only (un)links in-inbox rows, and the sweep
+            # re-scrapes just a thread's latest row, so a stale category stranded on an older, now-out-of-
+            # inbox message would otherwise keep the whole thread on the wrong tab even after Gmail moved
+            # it (a2800).
+            strip_paths = (*ACTION_LABEL_PATHS, *CATEGORY_PATHS)
             strip_ph = ",".join("?" for _ in strip_paths)
             self._conn.execute(
                 "DELETE FROM message_labels WHERE label_id IN"  # noqa: S608 -- bound values
@@ -398,32 +399,44 @@ class InboxMixin(_Base):
         return (added, removed)
 
     def count_primary_unread(self, account: str, source: str = "gmail", since: str | None = None) -> int:
-        """Gmail's Inbox nav badge: unread CONVERSATIONS in Primary. Primary is inbox mail carrying
-        none of the non-primary category labels, so a thread counts when it is in the inbox, within
-        the window, has an unread message, and is not in any non-primary category."""
-        non_primary = [CATEGORY_LABEL_PATHS[t] for t in NON_PRIMARY_CATEGORY_TOKENS]
-        ids = [lid for lid in (self.label_id_by_path(p) for p in non_primary) if lid is not None]
+        """Gmail's Inbox nav badge: unread CONVERSATIONS in Primary. A thread is on Primary when it
+        carries the explicit Category/Primary marker OR carries none of the non-primary TAB categories
+        (Gmail shows a message under every tab it is marked for, so a Primary-marked thread counts even
+        if it is also on another tab). It counts when it is in the inbox, within the window, has an
+        unread message, is not snoozed, and meets that Primary rule."""
+        tab_paths = [CATEGORY_LABEL_PATHS[t] for t in NON_PRIMARY_CATEGORY_TOKENS]
+        tab_ids = [lid for lid in (self.label_id_by_path(p) for p in tab_paths) if lid is not None]
+        primary_id = self.label_id_by_path(CATEGORY_LABEL_PATHS["primary"])
         with self._lock:
             params: list[object] = [account, source]
             clause = ""
             if since:
                 clause = " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
                 params.append(since)
-            not_in = ""
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                not_in = (
-                    " AND m.thread_id NOT IN ("  # noqa: S608 -- bound values
-                    " SELECT DISTINCT m2.thread_id FROM messages m2"
+            primary_clause = ""
+            if tab_ids:
+                tab_ph = ",".join("?" for _ in tab_ids)
+                carries_tab = (
+                    "m.thread_id IN (SELECT DISTINCT m2.thread_id FROM messages m2"  # noqa: S608 -- bound values
                     " JOIN message_labels ml ON ml.message_id = m2.message_id"
-                    f" WHERE m2.account = ? AND ml.label_id IN ({placeholders}))"
+                    f" WHERE m2.account = ? AND ml.label_id IN ({tab_ph}))"
                 )
-                params.append(account)
-                params.extend(ids)
+                if primary_id is not None:
+                    # On Primary = carries the explicit Primary marker, OR carries no tab category.
+                    primary_clause = (
+                        " AND (m.thread_id IN (SELECT DISTINCT m3.thread_id FROM messages m3"  # noqa: S608 -- bound values
+                        " JOIN message_labels ml3 ON ml3.message_id = m3.message_id"
+                        " WHERE m3.account = ? AND ml3.label_id = ?)"
+                        f" OR NOT ({carries_tab}))"
+                    )
+                    params.extend([account, primary_id, account, *tab_ids])
+                else:
+                    primary_clause = f" AND NOT ({carries_tab})"
+                    params.extend([account, *tab_ids])
             row = self._conn.execute(
                 "SELECT COUNT(DISTINCT m.thread_id) FROM messages m"  # noqa: S608
                 " WHERE m.account = ? AND m.source = ? AND m.in_inbox = 1 AND m.unread = 1"
-                f" AND m.thread_id NOT IN {_SNOOZED_NOW}" + clause + not_in,
+                f" AND m.thread_id NOT IN {_SNOOZED_NOW}" + clause + primary_clause,
                 params,
             ).fetchone()
         return int(row[0]) if row else 0

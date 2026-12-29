@@ -297,8 +297,8 @@ class SyncMixin(_Base):
         page-through, confirmed by the search box. The seen ids ARE that category's inbox mail: link
         exactly those inbox rows (in window) to the category label and unlink the rest. An EMPTY set
         is legitimate here (an empty category) as long as complete is true, so it is applied; an
-        incomplete sweep is rejected rather than half-applied. Primary is never stored -- it is the
-        inbox remainder, derived in the nav/UI."""
+        incomplete sweep is rejected rather than half-applied. Primary is swept and stored like any
+        other category now (a message carries its personal marker alongside others), not derived."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -312,8 +312,6 @@ class SyncMixin(_Base):
         label_path = CATEGORY_LABEL_PATHS.get(category.lower())
         if not account or not label_path:
             return _json(400, {"error": "account and a known category are required"}, origin)
-        if category.lower() == "primary":
-            return _json(200, {"applied": False, "skipped": "primary is derived"}, origin)
         if not complete:
             reason = parsed.get("reason")
             log.info(

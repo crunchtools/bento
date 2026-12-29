@@ -91,14 +91,16 @@ function bentoWhoamiReply(account, state) {
   return { account: account, session: !!(state && state.session === true) };
 }
 
-// Gmail's internal web-sync label ids (the ^-prefixed strings in a message's label list, m[10])
-// that mark an inbox category, mapped to the #category token the server knows (store.py
-// CATEGORY_LABEL_PATHS). Gmail has used two families over the years -- the current ^smartlabel_*
-// ids and the older ^sq_ig_i_* ids -- so both are matched: a vocabulary shift must not silently drop
-// the tabs again (which is exactly what the move off the #category DOM scrape did). Primary
-// (^..._personal) is the inbox remainder and is deliberately absent -- the server derives it and
-// rejects a "primary" truth post. The exact live strings are confirmed by the categoryShapes diag.
+// Gmail's internal web-sync label ids (the ^-prefixed strings in a message's label list, m[10]) that
+// mark an inbox category, mapped to the #category token the server knows (store.py CATEGORY_LABEL_PATHS).
+// Both families are matched -- the current ^smartlabel_* and the older ^sq_ig_i_* -- so a vocabulary
+// shift can't silently drop the tabs. Primary (^..._personal) is mapped and swept like the rest now: a
+// message can carry a personal marker AND another category, and Gmail lists it under every matching tab,
+// so Primary isn't the "no other category" remainder. The categoryShapes diag confirms the live strings
+// (the ^..._purchases ids are a best guess until it does; an unmapped id just never lands a category).
 var BENTO_CATEGORY_SYNC_LABELS = {
+  "^smartlabel_personal": "primary",
+  "^sq_ig_i_personal": "primary",
   "^smartlabel_promo": "promotions",
   "^sq_ig_i_promo": "promotions",
   "^smartlabel_social": "social",
@@ -106,31 +108,36 @@ var BENTO_CATEGORY_SYNC_LABELS = {
   "^smartlabel_notification": "updates",
   "^sq_ig_i_notification": "updates",
   "^smartlabel_group": "forums",
-  "^sq_ig_i_group": "forums"
+  "^sq_ig_i_group": "forums",
+  "^smartlabel_purchases": "purchases",
+  "^sq_ig_i_purchases": "purchases"
 };
 
 // Label strings that look like a category marker, for the content-free categoryShapes confirmation
 // tally (not the mapping): the two known families plus any id carrying a category word, so an
 // unrecognised scheme still shows up in the diag log rather than vanishing. Label ids only.
-var BENTO_CATEGORY_HINT_RE = /^\^(smartlabel|sq_ig)|promo|social|notif|group|forum|updat|person|categ/i;
+var BENTO_CATEGORY_HINT_RE = /^\^(smartlabel|sq_ig)|promo|social|notif|group|forum|updat|person|purchas|receipt|categ/i;
 
 // Categorise one inbox read for the per-category truth and the content-free confirmation diag.
 // ``cells`` is the read's messages as {hex, labels}. Returns {categories, categoryShapes}: categories
-// ({token: [hex...]}) carries every non-primary category (empty when it has no mail) so a complete
-// read clears a category Gmail emptied, not just adds to a full one; categoryShapes tallies each
-// category-looking label id seen (ids only, never content) so the live strings are confirmed, and a
-// label from an unrecognised family is still tallied even though it maps to no category. A message
-// sits in at most one non-primary category; label order breaks a tie, and Primary is never emitted
-// (the server derives it as the inbox remainder). Pure and exported for node:test.
+// ({token: [hex...]}) carries every category including primary (empty when it has no mail) so a
+// complete read clears a category Gmail emptied, not just adds to a full one; categoryShapes tallies
+// each category-looking label id seen (ids only, never content) so the live strings are confirmed, and
+// a label from an unrecognised family is still tallied even though it maps to no category. A message
+// sits in EVERY category its labels mark (Gmail lists one message under every matching tab, so a
+// personal+notification receipt is in both primary and updates). Pure and exported for node:test.
 function bentoInboxCategories(cells) {
-  var categories = { promotions: [], social: [], updates: [], forums: [] };
+  var categories = { primary: [], social: [], promotions: [], updates: [], forums: [], purchases: [] };
   var categoryShapes = {};
   (Array.isArray(cells) ? cells : []).forEach(function (cell) {
     var labels = cell && Array.isArray(cell.labels) ? cell.labels : [];
-    var token = "";
-    for (var i = 0; i < labels.length && !token; i++) token = BENTO_CATEGORY_SYNC_LABELS[labels[i]] || "";
-    if (token && categories[token] && cell.hex) categories[token].push(cell.hex);
+    var seen = {};
     labels.forEach(function (l) {
+      var token = BENTO_CATEGORY_SYNC_LABELS[l] || "";
+      if (token && categories[token] && cell.hex && !seen[token]) {
+        seen[token] = true;
+        categories[token].push(cell.hex);
+      }
       if (BENTO_CATEGORY_HINT_RE.test(l)) categoryShapes[l] = (categoryShapes[l] || 0) + 1;
     });
   });
