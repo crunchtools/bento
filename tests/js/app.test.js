@@ -33,27 +33,27 @@ test("accountKindLabel: each known kind has its own label, unknown falls back to
   assert.equal(accountKindLabel(undefined), "Gmail");
 });
 
-test("selfInitial: name source uses his sent-Gmail name (Scott McCarty -> S)", () => {
-  // The name/address are his identity from sent Gmail (server-resolved), not an account label.
-  assert.equal(selfInitial("name", "", "Scott McCarty", "scott.mccarty@gmail.com"), "S");
-  assert.equal(selfInitial(undefined, "", "Scott McCarty", "scott.mccarty@gmail.com"), "S"); // name is the default
-  assert.equal(selfInitial("name", "", "  @scott ", ""), "S"); // leading non-alphanumerics stripped, cased
+test("selfInitial: name source uses the sent-Gmail identity name (Sam Rivera -> S)", () => {
+  // The name/address are the identity from sent Gmail (server-resolved), not an account label.
+  assert.equal(selfInitial("name", "", "Sam Rivera", "sam.rivera@example.com"), "S");
+  assert.equal(selfInitial(undefined, "", "Sam Rivera", "sam.rivera@example.com"), "S"); // name is the default
+  assert.equal(selfInitial("name", "", "  @sam ", ""), "S"); // leading non-alphanumerics stripped, cased
 });
 
-test("selfInitial: username source uses the address local part, not the display name", () => {
-  assert.equal(selfInitial("username", "", "Scott McCarty", "smccarty@redhat.com"), "S");
-  assert.equal(selfInitial("username", "", "Scott McCarty", "fatherlinux@example.com"), "F");
+test("selfInitial: username source uses the address local part, not the identity name", () => {
+  assert.equal(selfInitial("username", "", "Sam Rivera", "sam.rivera@example.com"), "S");
+  assert.equal(selfInitial("username", "", "Sam Rivera", "quinn.lee@example.com"), "Q"); // username != name
   assert.equal(selfInitial("username", "", "", "handle"), "H"); // no @ -> the whole string
 });
 
 test("selfInitial: manual source uses the typed letter, uppercased; blank falls back to the name", () => {
-  assert.equal(selfInitial("manual", "b", "Scott McCarty", "smccarty@redhat.com"), "B");
-  assert.equal(selfInitial("manual", "  z ", "Scott McCarty", "smccarty@redhat.com"), "Z");
-  assert.equal(selfInitial("manual", "", "Scott McCarty", "smccarty@redhat.com"), "S"); // blank -> name
+  assert.equal(selfInitial("manual", "b", "Sam Rivera", "sam.rivera@example.com"), "B");
+  assert.equal(selfInitial("manual", "  z ", "Sam Rivera", "sam.rivera@example.com"), "Z");
+  assert.equal(selfInitial("manual", "", "Sam Rivera", "sam.rivera@example.com"), "S"); // blank -> name
 });
 
-test("selfInitial: name falls back to the username when there is no display name", () => {
-  assert.equal(selfInitial("name", "", "", "smccarty@redhat.com"), "S");
+test("selfInitial: name falls back to the username when there is no identity name", () => {
+  assert.equal(selfInitial("name", "", "", "sam.rivera@example.com"), "S");
   assert.equal(selfInitial("name", "", "", ""), "?"); // nothing usable
 });
 

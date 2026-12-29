@@ -2658,29 +2658,30 @@ def test_draft_send_token_is_one_time(store: Store) -> None:
 
 
 def test_self_identity_reads_sent_gmail_name_not_account_labels(store: Store) -> None:
-    # Scott's real account set: labels like "Personal Gmail", never his name. The avatar must not read
-    # these -- "Personal Gmail" would resolve to "P". His name lives on his sent Gmail's from_name.
-    store.upsert_account("messenger", "messenger:fatherlinux", "Facebook Messenger")
-    store.upsert_account("gmail", "scott.mccarty@gmail.com", "Personal Gmail")
-    store.upsert_account("gmail", "smccarty@redhat.com", "Red Hat Gmail")
-    store.upsert_account("slack", "T0REDHAT", "Red Hat Slack")
+    # The real account set is five accounts whose display_names are LABELS ("Personal Gmail"), never a
+    # person. The avatar must not read those -- "Personal Gmail" would resolve to "P". The name lives on
+    # the sent Gmail's from_name.
+    store.upsert_account("messenger", "messenger:selfid", "Facebook Messenger")
+    store.upsert_account("gmail", "sam.rivera@example.com", "Personal Gmail")
+    store.upsert_account("gmail", "sam@example.net", "Work Gmail")
+    store.upsert_account("slack", "T0WORKSPACE", "Work Slack")
     store.upsert_account("messages", "messages:self", "SMS Messages")
 
-    # A couple of messages he sent from his personal Gmail carry his human name.
+    # A couple of messages sent from the personal Gmail carry the human name.
     store.upsert_messages(
-        "scott.mccarty@gmail.com",
+        "sam.rivera@example.com",
         [
             IngestMessage(
                 source="gmail",
-                from_address="scott.mccarty@gmail.com",
-                from_name="Scott McCarty",
+                from_address="sam.rivera@example.com",
+                from_name="Sam Rivera",
                 subject="a",
                 source_thread_id="T1",
             ),
             IngestMessage(
                 source="gmail",
-                from_address="scott.mccarty@gmail.com",
-                from_name="Scott McCarty",
+                from_address="sam.rivera@example.com",
+                from_name="Sam Rivera",
                 subject="b",
                 source_thread_id="T2",
             ),
@@ -2688,36 +2689,45 @@ def test_self_identity_reads_sent_gmail_name_not_account_labels(store: Store) ->
     )
 
     ident = store.self_identity()
-    assert ident["name"] == "Scott McCarty"  # from his sent Gmail -> the default "name" source yields "S"
-    assert ident["address"] == "scott.mccarty@gmail.com"
+    assert ident["name"] == "Sam Rivera"  # from the sent Gmail -> the default "name" source yields "S"
+    assert ident["address"] == "sam.rivera@example.com"
 
 
 def test_self_identity_falls_back_to_a_gmail_address_without_sent_name(store: Store) -> None:
     # No sent Gmail yet: no human name, but the "username" source and the name-fallback still resolve
-    # off a Gmail account address (local part "smccarty" -> "S").
-    store.upsert_account("messenger", "messenger:fatherlinux", "Facebook Messenger")
-    store.upsert_account("gmail", "smccarty@redhat.com", "Red Hat Gmail")
+    # off a Gmail account address (local part "sam" -> "S").
+    store.upsert_account("messenger", "messenger:selfid", "Facebook Messenger")
+    store.upsert_account("gmail", "sam@example.net", "Work Gmail")
 
     ident = store.self_identity()
     assert ident["name"] == ""
-    assert ident["address"] == "smccarty@redhat.com"
+    assert ident["address"] == "sam@example.net"
 
 
-def test_self_identity_ignores_mail_not_sent_from_his_own_accounts(store: Store) -> None:
-    # A message FROM someone else (not one of his Gmail account addresses) never supplies his name.
-    store.upsert_account("gmail", "smccarty@redhat.com", "Red Hat Gmail")
+def test_self_identity_empty_without_any_gmail_account(store: Store) -> None:
+    # No Gmail account at all: nothing to resolve from, so both fields are empty (the final fallback).
+    store.upsert_account("messenger", "messenger:selfid", "Facebook Messenger")
+    store.upsert_account("slack", "T0WORKSPACE", "Work Slack")
+
+    ident = store.self_identity()
+    assert ident == {"name": "", "address": ""}
+
+
+def test_self_identity_ignores_mail_not_sent_from_own_accounts(store: Store) -> None:
+    # A message FROM someone else (not one of the Gmail account addresses) never supplies the name.
+    store.upsert_account("gmail", "sam@example.net", "Work Gmail")
     store.upsert_messages(
-        "smccarty@redhat.com",
+        "sam@example.net",
         [
             IngestMessage(
                 source="gmail",
-                from_address="colleague@redhat.com",
-                from_name="A Colleague",
+                from_address="coworker@example.net",
+                from_name="Pat Quinn",
                 subject="hi",
                 source_thread_id="T1",
             )
         ],
     )
     ident = store.self_identity()
-    assert ident["name"] == ""  # the colleague's name is not his
-    assert ident["address"] == "smccarty@redhat.com"  # falls back to his Gmail account
+    assert ident["name"] == ""  # the coworker's name is not the account owner's
+    assert ident["address"] == "sam@example.net"  # falls back to the Gmail account

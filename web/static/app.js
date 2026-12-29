@@ -50,18 +50,19 @@ function bentoAccountKindLabel(kind) {
 }
 
 // The uppercase initial for Scott's OWN message avatars, by the self_avatar setting. `source` is
-// "name" (from the account display name; the default, so "Scott McCarty" -> "S"), "username" (from the
-// account address's local part), or "manual" (the typed `letter`). A blank manual letter falls back to
-// the name. Returns a single uppercase character ("?" when nothing usable is given). Pure and DOM-free
-// so tests can cover it.
-function bentoSelfInitial(source, letter, displayName, address) {
+// "name" (his name from his sent-Gmail identity -- NOT an account display_name, which is an account
+// label like "Personal Gmail"; the default, so his name -> "S"), "username" (from the account address's
+// local part), or "manual" (the typed `letter`). A blank manual letter falls back to the name. `identityName`
+// and `address` are his identity (see Store.self_identity). Returns a single uppercase character ("?"
+// when nothing usable is given). Pure and DOM-free so tests can cover it.
+function bentoSelfInitial(source, letter, identityName, address) {
   if (source === "manual") {
     const typed = String(letter == null ? "" : letter).trim();
     if (typed) return typed.charAt(0).toUpperCase();
     // blank manual letter -> fall back to the name
   }
   const addr = String(address == null ? "" : address).trim();
-  const name = String(displayName == null ? "" : displayName).trim();
+  const name = String(identityName == null ? "" : identityName).trim();
   const basis = source === "username"
     ? (addr.split("@")[0] || addr)
     : (name || addr.split("@")[0] || addr);

@@ -617,14 +617,14 @@ def test_accounts_self_identity_from_sent_gmail(app: BentoApp) -> None:
             webserver.IngestMessage(
                 source="gmail",
                 from_address="you@example.com",
-                from_name="Scott McCarty",
+                from_name="Sam Rivera",
                 subject="x",
                 source_thread_id="t1",
             )
         ],
     )
     after = json.loads(app.handle("GET", "/api/accounts", None, b"").body)
-    assert after["self"] == {"name": "Scott McCarty", "address": "you@example.com"}
+    assert after["self"] == {"name": "Sam Rivera", "address": "you@example.com"}
 
 
 def test_settings_post_rejects_bad_self_avatar(app: BentoApp) -> None:
