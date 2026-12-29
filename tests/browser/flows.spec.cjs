@@ -353,6 +353,18 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
 });
 
+// a2807: Compose offers the Messages account in the From picker, but greyed out with a reason -- you
+// can't send a text from Bento, so it must be unselectable, never a From that only fails on Send
+// (Scott's rule: unsupported is greyed out, never broken).
+test("flow 9b: Compose greys out the read-only Messages account in the From picker", async ({ page }) => {
+  await openList(page);
+  await page.locator("#compose-btn").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  const readOnlyOpt = page.locator("#editor-from option", { hasText: /read-only, can't send/i });
+  await expect(readOnlyOpt).toHaveCount(1);  // the Messages account is listed...
+  await expect(readOnlyOpt).toBeDisabled();  // ...but greyed out, so a compose can't be sent from it
+});
+
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
 // reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
 // members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)

@@ -2699,6 +2699,21 @@ def test_snoozed_until_many_matches_per_thread(store: Store) -> None:
 # ---- draft arm -> send one-time token --------------------------------------
 
 
+def test_create_draft_keeps_the_accounts_own_source(store: Store) -> None:
+    # a2807: a Messages (or Messenger) compose must keep its own source, not be stamped 'gmail'.
+    # Coercing every non-slack source to gmail sent Messages drafts down the Gmail/Slack path and the
+    # extension refused them with a misleading "different Slack workspace" error.
+    def src(source: str) -> str:
+        return store.create_draft(account="a", source=source, kind="compose", body="hi")["source"]
+
+    assert src("messages") == "messages"
+    assert src("messenger") == "messenger"
+    assert src("slack") == "slack"
+    assert src("gmail") == "gmail"
+    # An unknown source still falls back to gmail rather than storing a source no sender can route.
+    assert src("bogus") == "gmail"
+
+
 def test_draft_arm_then_send_with_correct_token_queues(store: Store) -> None:
     draft = store.create_draft(account="you@example.com", source="gmail", kind="compose", body="Hello")
     token = store.arm_draft(draft["id"])
