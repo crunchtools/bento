@@ -274,7 +274,30 @@ class SyncMixin(_Base):
         )
         return _json(200, {"applied": True, "removed": result.get("removed", 0)}, origin)
 
-    def _inbox_truth(self, origin: str | None, body: bytes) -> Response:
+    def _messenger_requests_reconcile(
+        self, account: str, raw_classes: dict[object, object], complete: bool, origin: str | None
+    ) -> Response:
+        """Set the message-request class of each conversation a /requests/ walk saw, and (on a complete both-tab
+        walk) clear the flag on any thread no longer in Messenger's Requests (a2795 M22). Logs counts/ids only."""
+        seen = {
+            f"messenger:{k}": v
+            for k, v in raw_classes.items()
+            if isinstance(k, str) and isinstance(v, str) and v in ("request", "spam")
+        }
+        result = self._store.reconcile_messenger_requests(account, seen, complete)
+        raw_cleared = result.get("cleared")
+        cleared = raw_cleared if isinstance(raw_cleared, list) else []
+        log.info(
+            "messenger requests reconcile %s: set %s, cleared %d (complete=%s): %s",
+            account,
+            result.get("set"),
+            len(cleared),
+            complete,
+            ", ".join(cleared),
+        )
+        return _json(200, {"applied": True, "set": result.get("set", 0), "cleared": len(cleared)}, origin)
+
+    def _inbox_truth(self, origin: str | None, body: bytes) -> Response:  # noqa: C901, PLR0911 -- one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, messenger inbox sweep, messenger requests reconcile), each an early return
         """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
         confirms the rendered search really is in:inbox, pages to the window edge, and posts every
         source_message_id it saw -- that set IS the inbox across every category. The server sets
@@ -306,6 +329,12 @@ class SyncMixin(_Base):
         authoritative = [t for t in raw_auth if isinstance(t, str)] if isinstance(raw_auth, list) else None
         if authoritative and source == "messenger":
             return self._messenger_inbox_sweep(account, authoritative, origin)
+        # Messenger M22: a /requests/ walk posts the class of each conversation it saw ({cid: 'request'|'spam'}).
+        # The server sets those classes and, on a COMPLETE both-tab walk, clears the flag on any thread no longer
+        # in Messenger's Requests, so a stale request/spam flag can't strand a conversation in that view.
+        raw_rc = parsed.get("request_classes")
+        if isinstance(raw_rc, dict) and source == "messenger":
+            return self._messenger_requests_reconcile(account, raw_rc, complete, origin)
         if removals:
             guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
             if guard is not None:

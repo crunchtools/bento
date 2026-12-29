@@ -569,9 +569,13 @@ def test_message_requests_stay_out_of_the_inbox_and_counts_but_list_under_reques
     assert [r.thread_id for r in inbox] == ["messenger:100"]  # only the ordinary one
     # Unread counts ignore the request/spam threads even though both are unread.
     assert store.count_threads(inbox_only=True) == 1
+    # M22 placement: "You may know" requests list under Requests; spam requests list under Spam (Prime).
     reqs = store.list_threads(source="messenger", view="requests")
-    assert {r.thread_id for r in reqs} == {"messenger:200", "messenger:300"}
-    assert {r.request for r in reqs} == {"request", "spam"}
+    assert [r.thread_id for r in reqs] == ["messenger:200"]
+    assert reqs[0].request == "request"
+    spam = store.list_threads(source="messenger", view="spam")
+    assert [r.thread_id for r in spam] == ["messenger:300"]
+    assert spam[0].request == "spam"
 
 
 def test_request_flag_is_sticky_across_a_flagless_rescrape(store: Store) -> None:

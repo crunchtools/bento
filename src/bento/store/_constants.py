@@ -168,8 +168,11 @@ _LATEST_ROW = (
 )
 _IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
 _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
-#: Threads a Messenger message-request/spam classification keeps out of the inbox and the unread counts.
+#: Threads a Messenger message-request/spam classification keeps out of the inbox and the unread counts
+#: (both kinds hidden from the inbox). The two kinds split across views: "You may know" requests show in the
+#: Requests folder, spam requests in the Spam folder (Prime's placement decision, a2795 M22).
 _REQUEST_THREADS = "(SELECT thread_id FROM messages WHERE request != '')"
+_YMK_REQUEST_THREADS = "(SELECT thread_id FROM messages WHERE request = 'request')"
 _NOT_REQUEST = f"m.thread_id NOT IN {_REQUEST_THREADS}"
 #: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message, not snoozed, not a request).
 _VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} AND {_NOT_REQUEST} THEN 1 ELSE 0 END)"

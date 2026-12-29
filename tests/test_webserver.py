@@ -1115,6 +1115,132 @@ def test_messenger_requests_folder_lists_flagged_threads_and_the_inbox_hides_the
     assert requests[0]["request"] == "request"
 
 
+def test_messenger_spam_request_shows_in_the_spam_folder_not_requests(app: BentoApp) -> None:
+    # M22 placement: a spam message-request (request='spam') goes to the Spam folder, not Requests, and is
+    # hidden from the inbox like any request (Prime's decision).
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M7_a", source_thread_id="7", from_name="Ann"
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="hi",
+                source_message_id="M6_b",
+                source_thread_id="6",
+                from_name="You-may-know",
+                request="request",
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="buy now",
+                source_message_id="M5_c",
+                source_thread_id="5",
+                from_name="Spammer",
+                request="spam",
+            ),
+        ],
+    )
+    store.set_inbox_truth("messenger", "messenger", {"M7_a", "M6_b", "M5_c"}, floor="2020-01-01T00:00:00")
+
+    def folder(name: str) -> list[str]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return [t["thread_id"] for t in json.loads(body)["threads"]]
+
+    assert folder("inbox") == ["messenger:7"]  # both requests hidden
+    assert folder("requests") == ["messenger:6"]  # only "You may know", not spam
+    assert folder("spam") == ["messenger:5"]  # the spam-request surfaces here
+
+
+def test_messenger_requests_reconcile_sets_classes_and_clears_stale_flags(app: BentoApp) -> None:
+    # M22: a complete /requests/ walk posts each seen conversation's class; the server sets those and clears the
+    # flag on any thread no longer in Messenger's Requests, so a stale flag can't strand a conversation.
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger",
+                subject="a",
+                source_message_id="Ma",
+                source_thread_id="a",
+                from_name="A",
+                request="request",
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="b",
+                source_message_id="Mb",
+                source_thread_id="b",
+                from_name="B",
+                request="request",
+            ),
+            webserver.IngestMessage(
+                source="messenger", subject="c", source_message_id="Mc", source_thread_id="c", from_name="C"
+            ),
+        ],
+    )
+    # Walk saw A (now on the Spam tab) and C (a new You-may-know request); it did NOT see B -> B left Requests.
+    payload = json.dumps(
+        {
+            "account": "messenger",
+            "source": "messenger",
+            "complete": True,
+            "request_classes": {"a": "spam", "c": "request"},
+        }
+    )
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, payload.encode()).body)
+    assert resp["applied"] is True
+    assert resp["cleared"] == 1  # B
+
+    def folder(name: str) -> list[str]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return [t["thread_id"] for t in json.loads(body)["threads"]]
+
+    assert folder("requests") == ["messenger:c"]  # C set to a You-may-know request
+    assert folder("spam") == ["messenger:a"]  # A moved to the Spam tab
+    # B's stale flag is cleared, so it is no longer stranded in either request view.
+    assert "messenger:b" not in folder("requests")
+    assert "messenger:b" not in folder("spam")
+
+
+def test_messenger_requests_reconcile_partial_walk_sets_but_never_clears(app: BentoApp) -> None:
+    # A partial walk (complete=false) must only set classes, never clear -- a half-rendered walk can't strand or
+    # un-strand anything.
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger",
+                subject="d",
+                source_message_id="Md",
+                source_thread_id="d",
+                from_name="D",
+                request="request",
+            ),
+        ],
+    )
+    payload = json.dumps(
+        {
+            "account": "messenger",
+            "source": "messenger",
+            "complete": False,
+            "request_classes": {},
+        }
+    )
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, payload.encode()).body)
+    assert resp["applied"] is True
+    assert resp["cleared"] == 0  # nothing cleared on a partial walk
+    body = app.handle("GET", "/api/threads?account=messenger&folder=requests", None, b"").body
+    assert [t["thread_id"] for t in json.loads(body)["threads"]] == ["messenger:d"]  # D still flagged
+
+
 def test_messenger_react_endpoint_queues_the_reaction(app: BentoApp) -> None:
     store = app._store
     store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})

@@ -690,6 +690,13 @@ function bentoMsgrRequestClass(tabLabel) {
   return "";
 }
 
+// A row whose preview is a group SYSTEM line ("<name> left the group") is group activity, never a message
+// request -- Messenger surfaces these in a group's own feed, not as someone asking to reach you. Skip it so a
+// stray group row in the Requests grid is not misfiled as a request (a2795 M22, Prime live-QE). Pure.
+function bentoMsgrIsLeftGroupRow(snippet) {
+  return /\bleft the group\b/i.test(snippet || "");
+}
+
 // One message in the OPEN conversation. Null for an empty body (image-only messages are out of
 // scope). The sender comes from the bubble's own accessible label ("At <time>, <sender>: <text>"), so a
 // GROUP message is attributed to the member who sent it, not the group's name (a2795): ``f.sender`` is
@@ -1198,11 +1205,29 @@ function bentoMsgrReactionItem(menu, emoji) {
   // message requests surface in Bento (under the Requests filter, out of the inbox). The active tab
   // classifies them; rows link /requests/t/<id>/ or /e2ee/requests/t/<id>/. They go into ``messages`` but
   // NOT inboxIds -- a request is never inbox membership. Opportunistic (no navigation): only what's drawn.
+  // The class ('request'/'spam') of the selected Requests sub-tab, read from the tablist that actually holds
+  // the "You may know" / "Spam" tabs -- NOT a document-wide [role=tab][aria-selected] read, which could pick up
+  // an unrelated selected tab (the left nav, an inbox category) and stamp every grid row with the wrong class
+  // (the M22 "left the group" misclassification). "" when no requests tablist is found (a2795 M22, Prime live-QE).
+  function activeRequestsClass() {
+    var tablists = document.querySelectorAll('[role="tablist"]');
+    for (var i = 0; i < tablists.length; i++) {
+      var tabs = tablists[i].querySelectorAll('[role="tab"]');
+      var isRequestsTablist = false;
+      var selectedCls = "";
+      for (var j = 0; j < tabs.length; j++) {
+        if (bentoMsgrRequestClass(text(tabs[j]))) isRequestsTablist = true;
+        if (attr(tabs[j], "aria-selected") === "true") selectedCls = bentoMsgrRequestClass(text(tabs[j]));
+      }
+      if (isRequestsTablist && selectedCls) return selectedCls;
+    }
+    return "";
+  }
+
   function scrapeRequests(messages) {
     var grid = q(document, '[role="grid"][aria-label="Requests"]');
     if (!grid || !grid.querySelectorAll) return 0;
-    var tab = q(document, '[role="tab"][aria-selected="true"]');
-    var cls = bentoMsgrRequestClass(tab ? text(tab) : "");
+    var cls = activeRequestsClass();
     if (!cls) return 0;
     var anchors = grid.querySelectorAll('a[href*="/requests/t/"]');
     return bentoMsgrCollect(
@@ -1214,10 +1239,13 @@ function bentoMsgrReactionItem(menu, emoji) {
         var spans = spanTextsOf(row);
         var wt = whenText(row, spans);
         var name = rowName(row, link, wt);
+        var snippet = bentoMsgrPickText(spans, name, wt);
+        // A "<name> left the group" row is group activity, not a request -- never file it as one.
+        if (bentoMsgrIsLeftGroupRow(snippet)) return null;
         return bentoMsgrListRow({
           cid: bentoMsgrConvIdFromHref(attr(link, "href")),
           name: name,
-          snippet: bentoMsgrPickText(spans, name, wt),
+          snippet: snippet,
           group: rowGroup(row),
           whenText: wt,
           request: cls,
@@ -2596,6 +2624,7 @@ if (typeof module !== "undefined" && module.exports) {
     isPending: bentoMsgrIsPending,
     REACTIONS: MESSENGER_REACTIONS,
     requestClass: bentoMsgrRequestClass,
+    isLeftGroupRow: bentoMsgrIsLeftGroupRow,
     MESSENGER_ACCOUNT: MESSENGER_ACCOUNT
   };
 }

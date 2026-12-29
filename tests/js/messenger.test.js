@@ -49,6 +49,7 @@ const {
   isPending,
   REACTIONS,
   requestClass,
+  isLeftGroupRow,
   MESSENGER_ACCOUNT,
 } = require("../../extension/chrome/messenger-content.js");
 
@@ -1163,6 +1164,14 @@ test("requestClass: the Requests tab name classifies a row, unknown tabs don't m
   assert.equal(requestClass("Chats"), ""); // a non-requests tab never classifies
   assert.equal(requestClass(""), "");
   assert.equal(requestClass(undefined), "");
+});
+
+test("isLeftGroupRow: a group 'left the group' system line is never a request (M22)", () => {
+  assert.equal(isLeftGroupRow("Alex left the group"), true);
+  assert.equal(isLeftGroupRow("You left the group."), true);
+  assert.equal(isLeftGroupRow("Hey, are we still on for the group dinner?"), false); // ordinary message
+  assert.equal(isLeftGroupRow(""), false);
+  assert.equal(isLeftGroupRow(undefined), false);
 });
 
 test("listRow: a message-request row carries its request class onto the stored row", () => {

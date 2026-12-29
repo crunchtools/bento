@@ -94,7 +94,11 @@ class ThreadsMixin(_Base):
             )
         else:
             folder = _str_param(query, "folder", "allinboxes")
-            if folder in FOLDER_LABEL_PATHS:
+            if folder == "spam":
+                # The Spam folder lists Gmail spam (the reserved Spam label) AND Messenger spam message-requests
+                # (request = 'spam', which carry no label), so a spam-request is visible, not stranded (a2795 M22).
+                rows = self._store.list_threads(limit, since=since, accounts=accounts, view="spam")
+            elif folder in FOLDER_LABEL_PATHS:
                 # A system folder (Starred/Sent/...): list via its reserved label, or empty
                 # until the sweep has backed it.
                 label_id = self._store.label_id_by_path(FOLDER_LABEL_PATHS[folder])

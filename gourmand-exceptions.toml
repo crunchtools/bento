@@ -1593,3 +1593,25 @@ path = "extension/chrome/messenger-content.js"
 pattern = "bentoMsgrNamesAgree"
 justification = "Pure predicate matching two conversation names tolerant of sidebar truncation. Exported and unit-tested; now called only from bentoMsgrProveOpenThread after the old inline agree-guard was replaced by that tested helper (a2795 Sev1). A tested named predicate, not over-decomposition."
 classification = "by_design"
+
+# ---- a2795 M22 Messenger requests reconcile (Spam-view placement) ----
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_requests"
+justification = "reconcile_messenger_requests: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter (the seen thread ids and the victim ids are passed as bound lists). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_requests"
+justification = "reconcile_messenger_requests: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the cleared ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface. The only interpolation is the ?-placeholder count."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver/_sync.py"
+pattern = "_inbox_truth"
+justification = "_inbox_truth: ruff-required suppression(s) — one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, the Messenger inbox sweep, the Messenger requests reconcile), each a clean early return; the branch/complexity count is inherent to that dispatch. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"

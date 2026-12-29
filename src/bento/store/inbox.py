@@ -26,6 +26,7 @@ from ._constants import (
     _THREAD_PAGE_NEWEST_SQL,
     _THREAD_ROW_SELECT,
     _VISIBLE_THREAD,
+    _YMK_REQUEST_THREADS,
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
     CATEGORY_LABEL_PATHS,
@@ -250,6 +251,48 @@ class InboxMixin(_Base):
             )
             self._conn.commit()
         return victims
+
+    def reconcile_messenger_requests(self, account: str, seen: dict[str, str], complete: bool) -> dict[str, object]:
+        """Authoritative Messenger message-request reconcile (a2795 M22). ``seen`` maps each conversation's
+        full thread id (``messenger:<cid>``) that a /requests/ walk found to its class ('request' for "You may
+        know", 'spam' for the Spam tab). Set each seen thread's request class (correcting a row that moved
+        between the two tabs), and -- only on a COMPLETE both-tab walk -- CLEAR the request flag on any
+        Messenger thread still flagged but no longer in Messenger's Requests (accepted into Chats, or declined),
+        so a stale flag can't strand a conversation in the Requests/Spam view forever. A partial walk
+        (``complete`` false) only sets, never clears. Returns {set, cleared:[thread ids]}."""
+        set_count = 0
+        with self._lock:
+            for thread_id, cls in seen.items():
+                if cls not in ("request", "spam"):
+                    continue
+                cur = self._conn.execute(
+                    "UPDATE messages SET request = ? WHERE account = ? AND source = 'messenger'"
+                    " AND thread_id = ? AND request IS NOT ?",
+                    (cls, account, thread_id, cls),
+                )
+                set_count += cur.rowcount
+            cleared: list[str] = []
+            if complete:
+                keep = sorted(seen)
+                placeholders = ",".join("?" for _ in keep) if keep else "''"
+                cleared = [
+                    str(r["thread_id"])
+                    for r in self._conn.execute(
+                        "SELECT DISTINCT thread_id FROM messages"  # noqa: S608 -- fixed fragments, bound values
+                        " WHERE account = ? AND source = 'messenger' AND request != ''"
+                        f" AND thread_id NOT IN ({placeholders})",
+                        [account, *keep],
+                    ).fetchall()
+                ]
+                if cleared:
+                    vph = ",".join("?" for _ in cleared)
+                    self._conn.execute(
+                        "UPDATE messages SET request = ''"  # noqa: S608 -- fixed fragment, bound values
+                        f" WHERE account = ? AND source = 'messenger' AND thread_id IN ({vph})",
+                        [account, *cleared],
+                    )
+            self._conn.commit()
+        return {"set": set_count, "cleared": cleared}
 
     def _set_messenger_sweep_state(
         self, account: str, high_water: int, candidate_count: int, candidate_at: str
@@ -648,8 +691,9 @@ class InboxMixin(_Base):
             clauses += " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
             params.extend(accounts)
         if view == "requests":
-            # The Messenger Requests folder: the "You may know" + Spam threads, which the inbox hides.
-            clauses += f" AND m.thread_id IN {_REQUEST_THREADS}"
+            # The Messenger Requests folder: the "You may know" message requests only. Spam requests go to the
+            # Spam folder instead (Prime's placement, a2795 M22); both kinds are hidden from the inbox.
+            clauses += f" AND m.thread_id IN {_YMK_REQUEST_THREADS}"
         if inbox_only:
             clauses += " AND m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
             clauses += f" AND m.thread_id NOT IN {_SNOOZED_NOW}"
@@ -665,6 +709,18 @@ class InboxMixin(_Base):
                 " JOIN message_labels ml ON ml.message_id = c.message_id"
                 " JOIN labels l ON l.id = ml.label_id"
                 " WHERE l.path IN ('Trash', 'Spam') AND c.message_id NOT LIKE 'messenger:L%')"
+            )
+        if view == "spam":
+            # The Spam folder: anything with the reserved Spam label on a REAL message (never a Messenger
+            # 'messenger:L…' summary row -- a stale L-row label would otherwise strand the thread), OR a
+            # Messenger spam message-request (request = 'spam'), which has no label (a2795 M22, Prime's
+            # placement). Gmail spam rides the label arm; a Messenger spam-request rides the request arm.
+            clauses += (
+                " AND (m.thread_id IN (SELECT c.thread_id FROM messages c"
+                " JOIN message_labels ml ON ml.message_id = c.message_id"
+                " JOIN labels l ON l.id = ml.label_id"
+                " WHERE l.path = 'Spam' AND c.message_id NOT LIKE 'messenger:L%')"
+                " OR m.thread_id IN (SELECT thread_id FROM messages WHERE request = 'spam'))"
             )
         if label_id is not None:
             clauses += (
