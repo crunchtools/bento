@@ -24,7 +24,7 @@ from bento.store import Store
 _PAST_TS = 1_700_000_000.0  # a stable past time (not the churning received_at)
 _FUTURE_TS = 4_000_000_000.0  # newer than any archive stamp this test can take
 _FLOOR = "2000-01-01T00:00:00+00:00"  # older than both, so the truth window includes them
-_GMAIL = "scott@example.com"
+_GMAIL = "jordan@example.com"
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def _gmail(mid: str, *, from_address: str, to: str, unread: bool = False) -> Ing
         source="gmail",
         source_message_id=mid,
         source_thread_id="t_" + mid,
-        from_name="Scott",
+        from_name="Jordan",
         from_address=from_address,
         to=to,
         subject="note to self",
