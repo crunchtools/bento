@@ -299,6 +299,29 @@ def seed(db_path: str) -> None:
         },
     )
 
+    # A Slack CHANNEL post with no single recipient (a2793): its to_line is empty, so recipientHint
+    # returns "" and the card shows NO "to …" line at all -- the old "to …" placeholder was the bug
+    # Scott saw on channel posts and texts. Dated old so it sorts to the bottom, out of the paging
+    # flows' way; found by its unique "Channelpost" token via search.
+    _insert_message(
+        st,
+        {
+            "message_id": "slack:chan0",
+            "thread_id": "slack:Cchannel",
+            "source": "slack",
+            "account": "slack",
+            "unread": 0,
+            "from_name": "Priya",
+            "from_address": "",
+            "subject": "Channelpost deploy is green, nice work",
+            "chip": "#general",
+            "to_line": "",  # a channel post names no single recipient -> no "to …" line
+            "permalink": "https://slack.example.com/archives/Cchannel/p1797000000000100",
+            "label_ids": [],
+            "ts": "2026-11-15T09:00:00+00:00",
+        },
+    )
+
     # A single long Gmail conversation (55 messages) so the thread view's paging is exercised: the
     # detail loads the newest page (50) with a "Load older" control, and one click brings the rest in.
     # Dated well before the other threads so it sorts to the bottom of the list, leaving the inbox
@@ -325,7 +348,8 @@ def seed(db_path: str) -> None:
     c.commit()
     print(
         f"seeded 52 gmail + 1 long gmail thread ({LONG_THREAD_MESSAGES} msgs) + 1 slack DM (2 msgs)"
-        f" + 1 messages DM (2 msgs) + 1 messages photo + 1 solo slack DM + 1 solo messages DM;"
+        f" + 1 messages DM (2 msgs) + 1 messages photo + 1 solo slack DM + 1 solo messages DM"
+        f" + 1 slack channel post (no recipient);"
         f" @Action id {act_id} Acme id {acme}"
     )
 

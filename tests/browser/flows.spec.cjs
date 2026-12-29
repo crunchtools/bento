@@ -294,9 +294,10 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   await expect(page.locator("#detail-view")).toContainText(/running late|no worries, see you then/i);
 
   // Email-shaped, like Gmail: a "to …" header line naming the text's contact (not the fallback "to …"),
-  // and NO separate participants row.
-  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").first()).toBeVisible();
-  await expect(page.locator("#detail-content .bento-msg__to").first()).toHaveText("to Jordan");
+  // and NO separate participants row. Asserted on the newest card, which opens expanded — earlier cards
+  // collapse and hide their "to" line (a2793).
+  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").last()).toBeVisible();
+  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Jordan");
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
   // Read-only: no bottom reply pills and no per-message Reply control.
@@ -317,21 +318,24 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
   await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
 
   // Same header shape as Gmail: a "to …" line naming the DM member (not the fallback "to …"), and no
-  // separate participants row.
-  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").first()).toBeVisible();
-  await expect(page.locator("#detail-content .bento-msg__to").first()).toHaveText("to Rhenshal");
+  // separate participants row. Asserted on the newest card, which opens expanded — earlier cards
+  // collapse and hide their "to" line (a2793).
+  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").last()).toBeVisible();
+  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Rhenshal");
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
   // Slack can send: bottom reply pills (Reply only — no Reply all / Forward) and a per-message Reply.
   await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(1);
   await expect(page.locator("#detail-view .bento-replypills .pf-v6-c-button__text", { hasText: /Reply/ }))
     .toHaveCount(1); // exactly one pill: Reply, not Reply all / Forward
-  await expect(page.locator('#detail-view [aria-label="Reply"]').first()).toBeVisible();
+  // The per-message Reply lives on the newest card, which opens expanded — earlier cards collapse and
+  // hide their action icons (a2793).
+  await expect(page.locator('#detail-view [aria-label="Reply"]').last()).toBeVisible();
 
   // Clicking Reply opens the Slack reply editor, not a plain email compose: the status line tells Scott
   // the reply posts into his Slack tab, and the email-only To field is hidden. This exercises the new
   // Slack reply path (openEditor → a Slack draft), which did not exist before this change.
-  await page.locator('#detail-view [aria-label="Reply"]').first().click();
+  await page.locator('#detail-view [aria-label="Reply"]').last().click();
   await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
   await expect(page.locator("#editor-status")).toContainText(/Slack/i);
   await expect(page.locator("#editor-to")).toBeHidden(); // no email recipient field for Slack (row hidden)
@@ -373,6 +377,68 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
     // The only presentation difference: the reply box, by send capability.
     await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(o.canSend ? 1 : 0);
   }
+});
+
+// a2793: a multi-message thread reads like Gmail -- earlier cards collapse to a single line (avatar,
+// sender, date, snippet), the newest opens expanded with its "to …" line and action icons. Clicking a
+// collapsed card expands it. A card with no recipient shows no "to …" line at all (the old "to …"
+// placeholder was the bug Scott saw on channel posts and texts).
+test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no 'to' line", async ({ page }) => {
+  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  const cards = page.locator("#detail-content .bento-msg");
+  await expect.poll(() => cards.count()).toBe(2);
+  const oldest = cards.first(); // "ping on the thing" -- collapses
+  const newest = cards.last();  // "on it, sending"   -- opens expanded
+
+  // The newest card is expanded: its "to …" line and its action icons show, its preview is hidden.
+  await expect(newest).toHaveClass(/is-open/);
+  await expect(newest.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
+  await expect(newest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
+  await expect(newest.locator(".bento-msg__preview")).toBeHidden();
+
+  // The oldest card is collapsed: just the snippet line shows; the "to …" line and the action icons
+  // are hidden, while the avatar, sender and date stay.
+  await expect(oldest).toHaveClass(/is-collapsed/);
+  await expect(oldest.locator(".bento-msg__preview")).toBeVisible();
+  await expect(oldest.locator(".bento-msg__meta")).toBeHidden();
+  await expect(oldest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeHidden();
+  await expect(oldest.locator(".bento-msg__avatar")).toBeVisible();
+  await expect(oldest.locator(".bento-msg__name")).toBeVisible();
+
+  // Clicking the collapsed card's head expands it: its "to …" line and icons appear, preview goes away.
+  await oldest.locator(".bento-msg__head").click();
+  await expect(oldest).toHaveClass(/is-open/);
+  await expect(oldest.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
+  await expect(oldest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
+  await expect(oldest.locator(".bento-msg__preview")).toBeHidden();
+
+  // A recipient-less card (a Slack channel post, recipientHint → "") renders no "to …" line at all,
+  // not even expanded -- never the old "to …" placeholder. Back to the list first (we are in the
+  // detail view), then find the channel post by its unique token.
+  await openList(page);
+  await page.fill("#search-input", "Channelpost");
+  await page.press("#search-input", "Enter");
+  const chanRow = page.locator("li.bento-thread").filter({ hasText: /Channelpost|Priya/i }).first();
+  await expect(chanRow).toBeVisible();
+  await chanRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const chanCard = page.locator("#detail-content .bento-msg").last();
+  await expect(chanCard).toHaveClass(/is-open/); // single message -> opens expanded
+  await expect(chanCard.locator(".bento-msg__to")).toHaveCount(0); // no "to …" line rendered
+});
+
+// a2793: the same collapse behaviour holds at phone width (~400px), where .bento-msg__right wraps to
+// its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded.
+test("flow 17: collapsed cards hold at mobile width", async ({ page }) => {
+  await page.setViewportSize({ width: 400, height: 844 });
+  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  const cards = page.locator("#detail-content .bento-msg");
+  await expect.poll(() => cards.count()).toBe(2);
+  await expect(cards.last()).toHaveClass(/is-open/);
+  await expect(cards.last().locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
+  await expect(cards.first()).toHaveClass(/is-collapsed/);
+  await expect(cards.first().locator(".bento-msg__meta")).toBeHidden();
+  await expect(cards.first().locator('[aria-label="Star"], [aria-label="Starred"]')).toBeHidden();
 });
 
 // The keyboard shortcuts follow the same capability rule as the buttons (a2769). Reply (r) opens the

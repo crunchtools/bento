@@ -1293,11 +1293,19 @@ body { margin: 0; }
 .bento-msg__preview {
   font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #6a6e73);
   margin-block-start: 0.2rem; cursor: pointer;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  /* Gmail-style one- to two-line snippet: clamp to two lines with a trailing ellipsis. */
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden;
 }
-/* Collapsed earlier messages hide their full body; the newest (is-open) shows it. */
+/* A collapsed earlier message reads as one Gmail-style card: avatar, sender, date and the snippet
+   only. Its full body, its "to …" toggle and detail block, and its action icons (star/react/reply/
+   more) are all hidden; the newest message (is-open) shows the lot. The date (.bento-msg__time) and
+   the sender stay visible in both states. */
 .bento-msg.is-open .bento-msg__preview { display: none; }
 .bento-msg.is-collapsed .bento-msg__bodywrap { display: none; }
+.bento-msg.is-collapsed .bento-msg__meta,
+.bento-msg.is-collapsed .bento-msg__metadetail,
+.bento-msg.is-collapsed .bento-msg__icon { display: none; }
 
 /* The sandboxed iframe holding untrusted email HTML. Auto-sized by JS; capped reading column. */
 .bento-message__frame {
