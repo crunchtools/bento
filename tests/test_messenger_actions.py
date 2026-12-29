@@ -134,6 +134,52 @@ def test_duplicate_queued_messenger_action_collapses_into_the_one_in_flight(stor
     assert _queued_count(store, "unarchive") == 1  # still exactly one queued, no duplicate
 
 
+def _pending_by_action(store: Store) -> dict[str, dict]:
+    return {p["action"]: p for p in store.pending_actions(MESSENGER_ACCOUNT)}
+
+
+def test_confirm_live_arms_a_single_messenger_delete_without_flipping_the_global_dry_run(store: Store) -> None:
+    # M24: an explicit "Delete chat" confirm runs THIS mirror live even while the global mirror is still in
+    # dry-run; every other queued action keeps probing, and the global flag is untouched (a2795, Prime live-QE).
+    _enable(store)  # mirror on, global dry_run = True
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", e2ee=True)])
+    assert store.perform_action("delete", f"messenger:{_CID}", confirm_live=True) is not None
+    assert store.perform_action("mute", f"messenger:{_CID}") is not None  # a normal, un-armed mirror
+    pend = _pending_by_action(store)
+    assert pend["delete"]["dry_run"] is False  # armed: live despite the global dry_run
+    assert pend["mute"]["dry_run"] is True  # everything else still probes
+    assert store.get_settings()["messenger_mirror"]["dry_run"] is True  # global flag never flipped
+
+
+def test_confirm_live_arms_a_messenger_spam_report(store: Store) -> None:
+    # M25: the same arm for "Report spam" on an e2ee chat.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", e2ee=True)])
+    assert store.perform_action("spam", f"messenger:{_CID}", confirm_live=True) is not None
+    assert _pending_by_action(store)["spam"]["dry_run"] is False
+
+
+def test_confirm_live_is_ignored_for_a_non_destructive_verb(store: Store) -> None:
+    # The arm only lifts dry-run for the irreversible delete/spam; a confirm_live on an archive is ignored.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", e2ee=True)])
+    assert store.perform_action("archive", f"messenger:{_CID}", confirm_live=True) is not None
+    assert _pending_by_action(store)["archive"]["dry_run"] is True
+
+
+def test_re_confirming_arms_an_already_queued_delete(store: Store) -> None:
+    # A probe delete already queued, then a live confirm: the collapse upgrades the in-flight action to live
+    # rather than swallowing the confirm.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", e2ee=True)])
+    first = store.perform_action("delete", f"messenger:{_CID}")  # queued, un-armed (probe)
+    assert first is not None
+    second = store.perform_action("delete", f"messenger:{_CID}", confirm_live=True)
+    assert second is not None and second["id"] == first["id"]  # collapsed into the in-flight one
+    assert _queued_count(store, "delete") == 1
+    assert _pending_by_action(store)["delete"]["dry_run"] is False  # ...and upgraded to live
+
+
 def test_unarchive_is_refused_off_the_chat_sources(store: Store) -> None:
     # Gmail's inbox membership is owned by its own label state, so Bento refuses a local unarchive there.
     _, threads, _ = store.upsert_messages(

@@ -98,7 +98,11 @@
     const p = pendingAction;
     pendingAction = null;
     if (p.timer) clearTimeout(p.timer);
-    const body = JSON.stringify({ action: p.verb, thread_ids: p.threadIds });
+    // confirm_live arms an irreversible Messenger mirror (Delete chat / Report spam) to run live for this one
+    // action despite the global dry-run; it rides only when the toolbar's confirm dialog was cleared (a2795).
+    const payload = { action: p.verb, thread_ids: p.threadIds };
+    if (p.confirmLive) payload.confirm_live = true;
+    const body = JSON.stringify(payload);
     if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
       try {
         // sendBeacon returns false when the agent refused to queue it (payload/queue limits);
@@ -176,6 +180,7 @@
     pendingAction = {
       verb: verb, threadIds: ids, snapshot: snapshot, timer: timer,
       onUndoExtra: opts.onUndoExtra || null,
+      confirmLive: !!opts.confirmLive,
     };
     // "Archived N conversations · Undo" — the toast lingers through the undo window.
     showToast(opts.toastText || actionToast(verb, ids.length), "success",

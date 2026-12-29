@@ -172,7 +172,13 @@ function makeNode(tag) {
     remove() {},
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
-    addEventListener() {},
+    addEventListener(type, fn) { (this._listeners || (this._listeners = {}))[type] = fn; },
+    // Fire the latest click handler so a test can exercise a toolbar button's behaviour (the arming of a live
+    // Delete/Report-spam confirm), not just its label/disabled state.
+    click() {
+      const fn = this._listeners && this._listeners.click;
+      if (fn) fn({ stopPropagation() {}, preventDefault() {}, currentTarget: this, target: this });
+    },
   };
 }
 function walkNodes(node, out) {
@@ -284,6 +290,57 @@ test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason",
     (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
   );
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
+});
+
+// M24/M25: clearing the Messenger "Delete chat" / "Report spam" confirm must ARM that one action to run
+// live (confirmLive -> confirm_live in the POST), so it lifts the global dry-run for just that chat.
+function withArmingStubs(run) {
+  const saved = {
+    appSettings: global.appSettings, doThreadAction: global.doThreadAction,
+    exitThread: global.exitThread, confirm: global.window.confirm, currentThread: global.currentThread,
+  };
+  const calls = [];
+  global.doThreadAction = function (verb, ids, value, opts) { calls.push({ verb: verb, ids: ids, opts: opts || {} }); };
+  global.exitThread = function () { return null; }; // closing the thread view is irrelevant to the assertion
+  global.window.confirm = function () { return true; }; // the operator clears the confirm dialog
+  try { run(calls); } finally {
+    global.appSettings = saved.appSettings; global.doThreadAction = saved.doThreadAction;
+    global.exitThread = saved.exitThread; global.window.confirm = saved.confirm; global.currentThread = saved.currentThread;
+  }
+}
+
+test("thread toolbar (Messenger): a confirmed Delete chat arms the action to run live", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } }; // mirror on -> the real "Delete chat"
+    global.currentThread = { thread_id: "messenger:t5", source: "messenger", account: "", e2ee: true, messages: [{ source: "messenger" }] };
+    buttonNamed(messageToolbar(), "Delete chat").click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].verb, "delete");
+    assert.deepEqual(calls[0].ids, ["messenger:t5"]);
+    assert.equal(calls[0].opts.confirmLive, true); // armed
+  });
+});
+
+test("thread toolbar (Messenger e2ee): a confirmed Report spam arms the action to run live", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } };
+    global.currentThread = { thread_id: "messenger:t6", source: "messenger", account: "", e2ee: true, messages: [{ source: "messenger" }] };
+    buttonNamed(messageToolbar(), "Report spam").click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].verb, "spam");
+    assert.equal(calls[0].opts.confirmLive, true); // armed
+  });
+});
+
+test("thread toolbar (Gmail): Delete is Bento-local trash and is never armed live", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } };
+    global.currentThread = { thread_id: "gmail:g5", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
+    buttonNamed(messageToolbar(), "Delete").click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].verb, "trash");
+    assert.equal(calls[0].opts.confirmLive, false); // a reversible local trash, not an armed live mirror
+  });
 });
 
 test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {

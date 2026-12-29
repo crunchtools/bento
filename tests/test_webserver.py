@@ -1159,6 +1159,31 @@ def test_spam_report_action_is_accepted_only_for_an_e2ee_messenger_chat(app: Ben
     assert pending["dry_run"] is True
 
 
+def test_confirm_live_arms_one_chosen_chat_but_never_a_bulk_action(app: BentoApp) -> None:
+    # The explicit per-chat confirm lifts dry-run for a single chosen Delete/Report-spam; a confirm_live on a
+    # multi-thread submit is ignored (a bulk action never carries one), so those stay in dry-run (a2795 M24/M25).
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="a", source_message_id="M81_a", source_thread_id="81", e2ee=True
+            ),
+            webserver.IngestMessage(
+                source="messenger", subject="b", source_message_id="M82_b", source_thread_id="82", e2ee=True
+            ),
+        ],
+    )
+    bulk = json.dumps({"action": "spam", "thread_ids": ["messenger:81", "messenger:82"], "confirm_live": True})
+    assert json.loads(app.handle("POST", "/api/actions", None, bulk.encode()).body)["applied"] == 2
+    assert all(p["dry_run"] is True for p in store.pending_actions("messenger"))  # bulk confirm ignored
+    one = json.dumps({"action": "delete", "thread_ids": ["messenger:81"], "confirm_live": True})
+    assert json.loads(app.handle("POST", "/api/actions", None, one.encode()).body)["applied"] == 1
+    armed = {p["action"]: p for p in store.pending_actions("messenger")}
+    assert armed["delete"]["dry_run"] is False  # the single chosen chat is armed live
+
+
 def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
     # The extension reports retry=true when the account's Gmail tab is not ready: the batch was never
     # attempted, so the action is held pending (not failed/rolled back) and applies once the tab is up.

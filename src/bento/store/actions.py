@@ -75,11 +75,20 @@ class ActionsMixin(_Base):
         "spam",
     )
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
+    def perform_action(  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
+        self, action: str, thread_id: str, actor: str = "web", confirm_live: bool = False
+    ) -> dict[str, Any] | None:
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
-        label and drops the thread from the inbox; it never deletes a message."""
+        label and drops the thread from the inbox; it never deletes a message.
+
+        ``confirm_live`` ARMS one irreversible Messenger mirror -- "Delete chat" or "Report
+        spam" -- to run live for this one action even while the global messenger_mirror.dry_run
+        is still on (every other queued action keeps probing). It is the server side of the
+        web toolbar's explicit confirm dialog, honoured ONLY for delete/spam on a Messenger
+        thread with the mirror enabled; ignored for any other verb or source. It never touches
+        the global flag, so arming one chat's delete does not take the whole mirror live."""
         if action not in self._ACTIONS:
             return None
         # Read the mirror flags BEFORE the lock (get_settings takes it; the lock is not reentrant). Both
@@ -205,17 +214,32 @@ class ActionsMixin(_Base):
                 and self._messenger_thread_id(thread_id) is not None
             ):
                 state = "queued"
+            # Arm this one irreversible Messenger mirror (Delete chat / Report spam) to go live despite the
+            # global dry_run, when the web toolbar's confirm was cleared. Rides in undo (read back in
+            # pending_actions); never flips the global flag (a2795 M24/M25, Prime live-QE).
+            armed_live = confirm_live and state == "queued" and source == "messenger" and action in ("delete", "spam")
+            if armed_live:
+                undo["armed_live"] = True
             # Collapse a duplicate queued Messenger mirror action on the same thread+verb into the one already
             # in flight: a second unarchive/mute/... while one is pending would otherwise each drive the tab
             # (unarchive re-navigates it to /archived/ forever). The local effect above already re-applied
             # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE).
             if state == "queued" and source == "messenger":
                 dup = self._conn.execute(
-                    "SELECT id FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
+                    "SELECT id, undo FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
                     " ORDER BY id DESC LIMIT 1",
                     (thread_id, action),
                 ).fetchone()
                 if dup is not None:
+                    # A fresh confirm upgrades the in-flight delete/spam to live, so re-confirming an already
+                    # queued one still arms it rather than being silently swallowed by the collapse.
+                    if armed_live:
+                        dup_undo = json.loads(dup["undo"] or "{}")
+                        dup_undo["armed_live"] = True
+                        self._conn.execute(
+                            "UPDATE actions SET undo = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(dup_undo), now, int(dup["id"])),
+                        )
                     self._conn.commit()
                     return {
                         "id": int(dup["id"]),
@@ -567,7 +591,9 @@ class ActionsMixin(_Base):
             if msgr_tid is not None:
                 entry["source"] = "messenger"
                 entry["messenger_thread_id"] = msgr_tid
-                entry["dry_run"] = messenger_dry_run
+                # An armed Delete chat / Report spam (undo.armed_live, set by an explicit web confirm) rides
+                # LIVE even while the global mirror is still in dry-run; everything else obeys the flag.
+                entry["dry_run"] = messenger_dry_run and not bool(undo.get("armed_live"))
                 # A react names the target message and emoji (stashed in undo at queue time) so the
                 # extension can find the bubble and pick the reaction.
                 if entry["action"] == "react":

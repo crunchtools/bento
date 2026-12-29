@@ -789,7 +789,8 @@
     left.appendChild(act("delete", del.label, function () {
       if (!tid) return;
       if (del.confirm && typeof window.confirm === "function" && !window.confirm(del.confirm)) return;
-      doThreadAction(del.verb, [tid]); exitThread();
+      // A cleared confirm on the Messenger "Delete chat" arms this one mirror to run live (M24).
+      doThreadAction(del.verb, [tid], undefined, { confirmLive: !!del.confirm }); exitThread();
     }));
     left.appendChild(act("unread", "Mark unread", function () {
       if (tid) { doThreadAction("unread", [tid]); exitThread(); }
@@ -828,7 +829,8 @@
         fn: spamCtl.active ? function () {
           if (!tid) return;
           if (spamCtl.confirm && typeof window.confirm === "function" && !window.confirm(spamCtl.confirm)) return;
-          doThreadAction("spam", [tid]); exitThread();
+          // A cleared confirm on the Messenger e2ee "Report spam" arms this one mirror to run live (M25).
+          doThreadAction("spam", [tid], undefined, { confirmLive: !!spamCtl.confirm }); exitThread();
         } : null },
       // Mute: a Messenger-only control (the store queues mute/unmute only for Messenger, dry-run first).
       // Greyed with its reason on every other source, and on the Messenger self-chat (whose row menu has

@@ -265,10 +265,14 @@ class ActionsMixin(_Base):
         if action not in self._ACTION_NAMES or not isinstance(raw_ids, list):
             return _json(400, {"error": "action and thread_ids are required"}, origin)
         thread_ids = [t for t in raw_ids if isinstance(t, str)]
+        # An explicit per-chat confirm (the "Delete chat" / "Report spam" dialog) arms that one Messenger
+        # mirror to run live without flipping the global dry_run. Honoured only for a single chosen thread --
+        # a bulk action never carries one -- and only ever for delete/spam on Messenger inside the store.
+        confirm_live = bool(parsed.get("confirm_live")) and len(thread_ids) == 1
         results = [
             summary
             for tid in thread_ids
-            if (summary := self._store.perform_action(action, tid, actor="web")) is not None
+            if (summary := self._store.perform_action(action, tid, actor="web", confirm_live=confirm_live)) is not None
         ]
         # If anything was queued for Gmail, nudge the parked extension long-poll so a background
         # tab drains it promptly instead of waiting for the next poll.
