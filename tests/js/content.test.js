@@ -182,21 +182,35 @@ test("inboxCategories: groups each message's hex under its category, across both
     { hex: "a5", labels: [] },                           // no labels -> uncategorised
     { hex: "a6", labels: ["^smartlabel_notification"] }, // Updates
     { hex: "a7", labels: ["^smartlabel_group"] },        // Forums
-    { hex: "a8", labels: ["^i", "^u", "^smartlabel_personal"] }, // Primary marker -> not emitted
+    { hex: "a8", labels: ["^i", "^u", "^smartlabel_personal"] }, // Primary marker -> primary
     { hex: "a9", labels: ["^x_42"] },                    // a user label is not a category
   ]);
   assert.deepEqual(out.categories, {
-    promotions: ["a1", "a4"],
+    primary: ["a8"],
     social: ["a2"],
+    promotions: ["a1", "a4"],
     updates: ["a6"],
     forums: ["a7"],
+    purchases: [],
   });
 });
 
-test("inboxCategories: a message sits in at most one category, decided by label order", () => {
-  const out = inboxCategories([{ hex: "a1", labels: ["^smartlabel_social", "^smartlabel_promo"] }]);
+test("inboxCategories: a message sits in EVERY category its labels mark (Gmail multi-tabs one message)", () => {
+  // Gmail marks one message both personal and notification (a receipt alert in Primary) and lists it
+  // under both tabs, so it lands in both primary and updates.
+  const out = inboxCategories([
+    { hex: "a1", labels: ["^smartlabel_social", "^smartlabel_promo"] },
+    { hex: "a2", labels: ["^smartlabel_personal", "^smartlabel_notification"] },
+  ]);
   assert.deepEqual(out.categories.social, ["a1"]);
-  assert.deepEqual(out.categories.promotions, []);
+  assert.deepEqual(out.categories.promotions, ["a1"]);
+  assert.deepEqual(out.categories.primary, ["a2"]);
+  assert.deepEqual(out.categories.updates, ["a2"]);
+});
+
+test("inboxCategories: a purchase marker lands under purchases", () => {
+  const out = inboxCategories([{ hex: "a1", labels: ["^smartlabel_purchases"] }]);
+  assert.deepEqual(out.categories.purchases, ["a1"]);
 });
 
 test("inboxCategories: categoryShapes tallies every category-looking id, even an unknown family", () => {
@@ -213,12 +227,13 @@ test("inboxCategories: categoryShapes tallies every category-looking id, even an
     "^smartlabel_newfangled": 1,
   });
   // ...while an unmapped id adds no category membership.
-  assert.deepEqual(out.categories, { promotions: ["a1", "a2"], social: ["a3"], updates: [], forums: [] });
+  assert.deepEqual(out.categories,
+    { primary: [], social: ["a3"], promotions: ["a1", "a2"], updates: [], forums: [], purchases: [] });
 });
 
 test("inboxCategories: empty, missing, or malformed input is safe and never throws", () => {
   assert.deepEqual(inboxCategories([]).categories,
-    { promotions: [], social: [], updates: [], forums: [] });
+    { primary: [], social: [], promotions: [], updates: [], forums: [], purchases: [] });
   assert.deepEqual(inboxCategories([]).categoryShapes, {});
   assert.deepEqual(inboxCategories(undefined).categoryShapes, {});
   // A cell missing hex or labels is skipped, not a crash.

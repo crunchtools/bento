@@ -61,9 +61,10 @@ const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
 // Each non-primary inbox category's authoritative membership, derived from the same full inbox read.
 const CATEGORY_TRUTH_PATH = "/api/category-truth";
-// The categories Bento owns as tabs. Primary is omitted: the server derives it as the inbox
-// remainder and rejects a "primary" truth post.
-const INBOX_CATEGORIES = ["promotions", "social", "updates", "forums"];
+// Every inbox category swept from the full read, Primary included: Gmail labels a message with its
+// personal marker as well as any other category, and lists one message under every matching tab, so
+// Primary is swept and posted like the rest rather than derived as the "no other category" remainder.
+const INBOX_CATEGORIES = ["primary", "promotions", "social", "updates", "forums", "purchases"];
 // Drafts mirror read-only into Bento's Drafts folder; a full, complete read is the truth for it.
 const DRAFTS_TRUTH_PATH = "/api/drafts-truth";
 // Label ids: the few labels to learn on a full read, and where the learned ids go.

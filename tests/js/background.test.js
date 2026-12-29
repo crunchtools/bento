@@ -104,19 +104,20 @@ function categoryTruthCalls(calls) {
   return calls.filter((c) => c.path.endsWith("/api/category-truth")).map((c) => c.body);
 }
 
-test("postInbox: a full, complete, non-empty read posts each non-primary category's truth", async () => {
+test("postInbox: a full, complete, non-empty read posts each category's truth", async () => {
   const calls = [];
   const worker = loadWorkerRecording(calls);
   const read = {
     ok: true, complete: true,
     ids: ["a1", "a2", "a3"],
     rows: [{ source_message_id: "a1" }, { source_message_id: "a2" }, { source_message_id: "a3" }],
-    categories: { promotions: ["a1"], social: ["a2"], updates: [], forums: [] },
+    categories: { primary: ["a3"], promotions: ["a1"], social: ["a2"], updates: [], forums: [], purchases: [] },
   };
   await worker.postInbox("you@example.com", read, true);
   const cats = categoryTruthCalls(calls);
-  // One post per category Bento owns, Primary never among them.
-  assert.deepEqual(cats.map((b) => b.category), ["promotions", "social", "updates", "forums"]);
+  // One post per category Bento owns -- Primary and Purchases now included (swept like the rest).
+  assert.deepEqual(cats.map((b) => b.category),
+    ["primary", "promotions", "social", "updates", "forums", "purchases"]);
   for (const b of cats) {
     assert.equal(b.account, "you@example.com");
     assert.equal(b.source, "gmail");

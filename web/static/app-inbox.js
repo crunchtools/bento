@@ -363,10 +363,16 @@
     });
     return present;
   }
+  // The non-primary category tokens that are actual Gmail tabs. Primary and Purchases are not in here:
+  // Primary is the tab a thread falls to, and Purchases has no tab in Gmail (a purchase shows on
+  // Primary), so neither pulls a thread off Primary.
+  const TAB_CATEGORIES = ["social", "promotions", "updates", "forums"];
   function categoryMatches(t, token) {
     const cats = threadCategories(t);
-    // Primary = inbox mail with none of the other categories; a named tab = carries that one.
-    return token === "primary" ? cats.length === 0 : cats.indexOf(token) >= 0;
+    // A named tab = the thread carries that token. Primary = it carries the explicit primary marker OR
+    // none of the tab categories (uncategorised, or purchase-only, mail falls to Primary like Gmail).
+    if (token !== "primary") return cats.indexOf(token) >= 0;
+    return cats.indexOf("primary") >= 0 || !cats.some(function (c) { return TAB_CATEGORIES.indexOf(c) >= 0; });
   }
 
   function renderCategoryTabs(present) {

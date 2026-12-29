@@ -1495,7 +1495,7 @@ def test_category_truth_empty_complete_clears_a_category(app: BentoApp) -> None:
     assert _categories_by_thread(app)["gmail:TP"] == []
 
 
-def test_category_truth_rejects_incomplete_and_primary(app: BentoApp) -> None:
+def test_category_truth_rejects_incomplete(app: BentoApp) -> None:
     app._store.update_settings({"sync_window_days": 3650})
     _ingest(
         app,
@@ -1517,13 +1517,92 @@ def test_category_truth_rejects_incomplete_and_primary(app: BentoApp) -> None:
     )
     assert out["applied"] is False
     assert _categories_by_thread(app)["gmail:TP"] == []
-    # Primary is derived (the inbox remainder), never stored.
-    out = _post(
+
+
+def test_primary_is_swept_like_any_other_category(app: BentoApp) -> None:
+    # Primary is no longer the "no other category" remainder: Gmail marks a message with its personal
+    # label alongside others and lists it under every matching tab, so a complete primary read is
+    # accepted and stored, and a thread marked both Primary and Updates surfaces on both tabs (a2800).
+    app._store.update_settings({"sync_window_days": 3650})
+    _ingest(
+        app,
+        [
+            {
+                "from_address": "alerts@linode.example",
+                "subject": "Linode alert",
+                "source_thread_id": "TLIN",
+                "source_message_id": "mlin",
+                "unread": True,
+            }
+        ],
+    )
+    _post(app, "/api/inbox-truth", {"account": "you@example.com", "ids": ["mlin"], "complete": True})
+    # Gmail marks this one message Primary AND Updates (a receipt-style alert in Primary).
+    pri = _post(
         app,
         "/api/category-truth",
-        {"account": "you@example.com", "category": "primary", "ids": ["mp"], "complete": True},
+        {"account": "you@example.com", "category": "primary", "ids": ["mlin"], "complete": True},
     )
-    assert out["applied"] is False
+    upd = _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "updates", "ids": ["mlin"], "complete": True},
+    )
+    assert pri["applied"] is True
+    assert upd["applied"] is True
+    # The thread surfaces under both tabs...
+    assert sorted(_categories_by_thread(app)["gmail:TLIN"]) == ["primary", "updates"]
+    # ...and, carrying the explicit Primary marker, it still counts in Primary despite the Updates tab.
+    assert app._store.count_primary_unread("you@example.com") == 1
+
+
+def test_primary_excludes_tab_categories_but_not_purchases(app: BentoApp) -> None:
+    # The Primary badge counts: uncategorised mail and purchase mail (Purchases is no Gmail tab, so it
+    # does not pull a thread off Primary), but NOT a thread whose only category is a real tab (a2800).
+    app._store.update_settings({"sync_window_days": 3650})
+    _ingest(
+        app,
+        [
+            {
+                "from_address": "a@x.example",
+                "subject": "plain",
+                "source_thread_id": "TU",
+                "source_message_id": "mu",
+                "unread": True,
+            },
+            {
+                "from_address": "shop@x.example",
+                "subject": "sale",
+                "source_thread_id": "TP",
+                "source_message_id": "mp",
+                "unread": True,
+            },
+            {
+                "from_address": "store@x.example",
+                "subject": "receipt",
+                "source_thread_id": "TR",
+                "source_message_id": "mr",
+                "unread": True,
+            },
+        ],
+    )
+    _post(app, "/api/inbox-truth", {"account": "you@example.com", "ids": ["mu", "mp", "mr"], "complete": True})
+    _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "updates", "ids": ["mp"], "complete": True},
+    )
+    _post(
+        app,
+        "/api/category-truth",
+        {"account": "you@example.com", "category": "purchases", "ids": ["mr"], "complete": True},
+    )
+    cats = _categories_by_thread(app)
+    assert cats["gmail:TU"] == []  # uncategorised -> Primary
+    assert cats["gmail:TP"] == ["updates"]  # a real tab -> off Primary
+    assert cats["gmail:TR"] == ["purchases"]  # purchases has no tab
+    # Primary counts the uncategorised and the purchase thread, but not the Updates-only one.
+    assert app._store.count_primary_unread("you@example.com") == 2
 
 
 # ---- Messages inbox-truth: a deleted conversation drops out, a virtualised one never does ----------
