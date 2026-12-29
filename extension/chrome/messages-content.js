@@ -1176,7 +1176,15 @@ function bentoMsgProbeDiag(d) {
   }
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-    if (!message || message.type !== "BENTO_APPLY_ACTIONS") return undefined;
+    if (!message) return undefined;
+    // Liveness ping: the worker uses it to tell THIS freshly-injected content script from a stale one
+    // left in a tab opened before the extension reloaded (that older build has no handler for this type,
+    // so it never answers and the worker routes the apply batch to a tab that does). Touches no DOM.
+    if (message.type === "BENTO_PING") {
+      try { sendResponse({ ok: true, source: MESSAGES_ACCOUNT }); } catch (e) { void e; }
+      return true;
+    }
+    if (message.type !== "BENTO_APPLY_ACTIONS") return undefined;
     applyActions(message.actions).then(function (results) {
       try { sendResponse({ results: results }); } catch (e) { void e; }
     });

@@ -155,3 +155,78 @@ test("postInbox: an empty full read never posts category truth (a failed scrape 
   await worker.postInbox("you@example.com", read, true);
   assert.deepEqual(categoryTruthCalls(calls), []);
 });
+
+// A worker whose Google Messages tabs answer (or do not) per tab id, so the ping-first routing and the
+// transport-miss hold can be exercised. ``answers[tabId]`` is a function(message)->response for a tab
+// that holds a live content script, or the string "no-listener" (also the default for an unlisted tab)
+// for a stale or absent one: it sets chrome.runtime.lastError and replies undefined, exactly as
+// chrome.tabs.sendMessage does when nothing receives.
+function loadMessagesWorker(tabs, answers) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    tabs: {
+      query: (filter, callback) => {
+        callback(filter.url === "https://messages.google.com/*" ? tabs : []);
+      },
+      sendMessage: (tabId, message, callback) => {
+        const a = answers[tabId];
+        if (a === undefined || a === "no-listener") {
+          chrome.runtime.lastError = { message: "Could not establish connection." };
+          callback(undefined);
+          chrome.runtime.lastError = undefined;
+          return;
+        }
+        callback(a(message));
+      },
+      reload: noop,
+    },
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch: noop });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return context;
+}
+
+const PING = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { results: [] });
+
+test("findAnsweringMessagesTab: skips a stale tab that never answers and picks the live one", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }, { id: 2 }], { 1: "no-listener", 2: PING });
+  assert.equal(await worker.findAnsweringMessagesTab(), 2);
+});
+
+test("findAnsweringMessagesTab: undefined when no Messages tab answers (all stale or closed)", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { 1: "no-listener" });
+  assert.equal(await worker.findAnsweringMessagesTab(), undefined);
+});
+
+test("findAnsweringMessagesTab: a discarded tab is never pinged or used", async () => {
+  const worker = loadMessagesWorker([{ id: 1, discarded: true }], {
+    1: () => { throw new Error("a discarded tab must not be messaged"); },
+  });
+  assert.equal(await worker.findAnsweringMessagesTab(), undefined);
+});
+
+// Results objects are built in the vm realm, so bring them across before a strict structural compare.
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+test("sendApply holds (retry:true), never fails, when the Messages tab has no listener", async () => {
+  const worker = loadMessagesWorker([], {});
+  const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }], true);
+  assert.deepEqual(plain(results), [
+    { id: 10, ok: false, retry: true, error: "no response from tab" },
+    { id: 11, ok: false, retry: true, error: "no response from tab" },
+  ]);
+});
+
+test("sendApply still fails (no retry) for Gmail on no response, so Bento rolls back", async () => {
+  const worker = loadMessagesWorker([], {});
+  const results = await worker.sendApply(99, [{ id: 10 }], false);
+  assert.deepEqual(plain(results), [{ id: 10, ok: false, error: "no response from tab" }]);
+});
