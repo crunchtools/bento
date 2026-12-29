@@ -591,6 +591,52 @@ def test_settings_post_cors_for_extension_origin(app: BentoApp) -> None:
     assert r.extra_headers["Access-Control-Allow-Origin"] == "chrome-extension://abc"
 
 
+def test_settings_self_avatar_persists(app: BentoApp) -> None:
+    # The self-avatar choice (the initial on Scott's own cards) deep-merges and persists like any other.
+    body = json.dumps({"self_avatar": {"source": "manual", "letter": "Z"}}).encode()
+    r = app.handle("POST", "/api/settings", None, body)
+    assert r.status == 200
+    assert json.loads(r.body)["self_avatar"] == {"source": "manual", "letter": "Z"}
+    again = json.loads(app.handle("GET", "/api/settings", None, b"").body)
+    assert again["self_avatar"] == {"source": "manual", "letter": "Z"}
+
+
+def test_settings_self_avatar_default_is_name(app: BentoApp) -> None:
+    data = json.loads(app.handle("GET", "/api/settings", None, b"").body)
+    assert data["self_avatar"] == {"source": "name", "letter": ""}
+
+
+def test_accounts_self_identity_from_sent_gmail(app: BentoApp) -> None:
+    # /api/accounts carries `self` (name + address) for the own-message avatar initial. The name comes
+    # from his sent Gmail's from_name, never an account display_name (an account label).
+    before = json.loads(app.handle("GET", "/api/accounts", None, b"").body)
+    assert before["self"] == {"name": "", "address": "you@example.com"}  # no sent name yet
+    app._store.upsert_messages(
+        "you@example.com",
+        [
+            webserver.IngestMessage(
+                source="gmail",
+                from_address="you@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="t1",
+            )
+        ],
+    )
+    after = json.loads(app.handle("GET", "/api/accounts", None, b"").body)
+    assert after["self"] == {"name": "Scott McCarty", "address": "you@example.com"}
+
+
+def test_settings_post_rejects_bad_self_avatar(app: BentoApp) -> None:
+    bad_bodies = [
+        json.dumps({"self_avatar": "nope"}).encode(),
+        json.dumps({"self_avatar": {"source": "handle"}}).encode(),  # not a known source
+        json.dumps({"self_avatar": {"letter": 1}}).encode(),  # letter must be a string
+    ]
+    for body in bad_bodies:
+        assert app.handle("POST", "/api/settings", None, body).status == 400
+
+
 # ---- labels ----------------------------------------------------------------
 
 

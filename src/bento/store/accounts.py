@@ -162,6 +162,36 @@ class AccountsMixin(_Base):
             ).fetchall()
         return [str(row["address"]) for row in rows]
 
+    def self_identity(self) -> dict[str, str]:
+        """Scott's own name and address, read from his SENT Gmail: the most common ``from_name`` /
+        ``from_address`` among Gmail messages he sent from one of his own Gmail account addresses.
+        The web app uses this for the initial on his own-message avatars, because an account's
+        ``display_name`` is an account LABEL ("Personal Gmail"), never a person's name. ``name`` is ""
+        when he has no sent Gmail with a name yet; ``address`` then falls back to a Gmail account
+        address so the "username" source and the name-fallback still resolve."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT from_name AS name, from_address AS addr, COUNT(*) AS n FROM messages"
+                " WHERE source = 'gmail'"
+                "   AND from_address IN (SELECT address FROM accounts WHERE kind = 'gmail')"
+                " GROUP BY from_name, from_address ORDER BY n DESC, from_name DESC"
+            ).fetchall()
+        # Prefer the most common own-sent sender that actually carries a human name.
+        for row in rows:
+            name = str(row["name"] or "").strip()
+            if name:
+                return {"name": name, "address": str(row["addr"] or "").strip()}
+        # No sent name anywhere: the most common own-sent address, else any Gmail account address.
+        for row in rows:
+            addr = str(row["addr"] or "").strip()
+            if addr:
+                return {"name": "", "address": addr}
+        with self._lock:
+            acct = self._conn.execute(
+                "SELECT address FROM accounts WHERE kind = 'gmail' ORDER BY id LIMIT 1"
+            ).fetchone()
+        return {"name": "", "address": str(acct["address"]).strip() if acct else ""}
+
     def message_counts_by_account(self) -> dict[str, int]:
         """Messages Bento holds per account address, so deleting an account can say what it removes."""
         with self._lock:

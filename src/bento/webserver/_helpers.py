@@ -285,6 +285,15 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
     allowlist = partial.get("openrouter_accounts")
     if allowlist is not None and (not isinstance(allowlist, list) or not all(isinstance(a, str) for a in allowlist)):
         return "openrouter_accounts must be a list of account address strings"
+    self_avatar = partial.get("self_avatar")
+    if self_avatar is not None:
+        if not isinstance(self_avatar, dict):
+            return "self_avatar must be an object"
+        source = self_avatar.get("source")
+        if source is not None and source not in ("name", "username", "manual"):
+            return "self_avatar.source must be 'name', 'username' or 'manual'"
+        if "letter" in self_avatar and not isinstance(self_avatar["letter"], str):
+            return "self_avatar.letter must be a string"
     return None
 
 

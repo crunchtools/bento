@@ -42,7 +42,9 @@ class SettingsMixin(_Base):
             row["message_count"] = stored.get(a.address, 0)
             accounts.append(row)
         pending = [_account_json(a, settings) for a in self._store.list_accounts(status="pending")]
-        return _json(200, {"accounts": accounts, "pending": pending})
+        # ``self``: Scott's own name/address (from his sent Gmail), for the initial on his own-message
+        # avatars -- account display names are account labels, not his name.
+        return _json(200, {"accounts": accounts, "pending": pending, "self": self._store.self_identity()})
 
     def _account_delete(self, raw_id: str, origin: str | None) -> Response:
         """Delete an account and everything Bento holds for it (Gmail and Slack are untouched).

@@ -49,10 +49,52 @@ function bentoAccountKindLabel(kind) {
   return "Gmail";
 }
 
+// The uppercase initial for Scott's OWN message avatars, by the self_avatar setting. `source` is
+// "name" (from the account display name; the default, so "Scott McCarty" -> "S"), "username" (from the
+// account address's local part), or "manual" (the typed `letter`). A blank manual letter falls back to
+// the name. Returns a single uppercase character ("?" when nothing usable is given). Pure and DOM-free
+// so tests can cover it.
+function bentoSelfInitial(source, letter, displayName, address) {
+  if (source === "manual") {
+    const typed = String(letter == null ? "" : letter).trim();
+    if (typed) return typed.charAt(0).toUpperCase();
+    // blank manual letter -> fall back to the name
+  }
+  const addr = String(address == null ? "" : address).trim();
+  const name = String(displayName == null ? "" : displayName).trim();
+  const basis = source === "username"
+    ? (addr.split("@")[0] || addr)
+    : (name || addr.split("@")[0] || addr);
+  return (basis.replace(/^[^A-Za-z0-9]+/, "").charAt(0) || "?").toUpperCase();
+}
+
+// The avatar initial's text colour for a #rrggbb background, picked so it stays readable: compare the
+// WCAG contrast of near-black vs white text against the background and take the higher. A white account
+// colour (Messenger) thus gets dark text instead of the old invisible white-on-white. A non-hex
+// background returns white (the per-sender hues are all dark enough). Pure and DOM-free so tests can
+// cover it.
+function bentoAvatarTextColor(bg) {
+  const hex = typeof bg === "string" ? bg.trim() : "";
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return "#fff";
+  function lum(h) {
+    const chans = [h.slice(1, 3), h.slice(3, 5), h.slice(5, 7)].map(function (p) {
+      const c = parseInt(p, 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2];
+  }
+  const L = lum(hex);
+  const contrastWhite = 1.05 / (L + 0.05);
+  const contrastDark = (L + 0.05) / (lum("#1f1f1f") + 0.05);
+  return contrastDark > contrastWhite ? "#1f1f1f" : "#fff";
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isChatSource: bentoIsChatSource,
     sourceCanSend: bentoSourceCanSend,
     accountKindLabel: bentoAccountKindLabel,
+    selfInitial: bentoSelfInitial,
+    avatarTextColor: bentoAvatarTextColor,
   };
 }

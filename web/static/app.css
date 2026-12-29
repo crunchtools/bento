@@ -1254,6 +1254,10 @@ body { margin: 0; }
 /* Profile-photo overlay: the coloured initial stays underneath as the fallback, the photo covers it
    when it loads (and is removed on error, revealing the initial again). Applies in list and detail. */
 .bento-avatar, .bento-msg__avatar { position: relative; overflow: hidden; }
+/* Settings → Your avatar: the live preview pairs the resolved initial (on a sample disc) with a line
+   saying which source produced it. The swatch forces inline-flex so it shows on desktop too. */
+.bento-self-avatar-preview { display: flex; align-items: center; gap: 0.6rem; margin-block-start: 0.5rem; }
+.bento-self-avatar-preview__swatch { display: inline-flex !important; flex: 0 0 auto; }
 .bento-avatar__img {
   position: absolute; inset: 0; inline-size: 100%; block-size: 100%;
   object-fit: cover; border-radius: inherit;
