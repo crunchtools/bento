@@ -84,6 +84,11 @@ class AppBase(_Base):
         self._ext_current_version = ""
         self._ext_current_checkin = None
         self._ext_current_checkin_mono = 0.0
+        # Per-process id of the shipped web shell, computed once on first /sw.js request (re-derived
+        # only if the cheap stat signature below changes). Keys the service worker's cache name so a
+        # new deploy (new shell) always invalidates the old cache.
+        self._build_id = None
+        self._build_sig = None
 
     def handle(self, method: str, target: str, origin: str | None, body: bytes) -> Response:
         """Route one request to a response. Never raises; a bad request is a 4xx body."""
@@ -172,6 +177,11 @@ class AppBase(_Base):
     def _get(self, path: str, query: dict[str, list[str]]) -> Response:
         exact: dict[str, Callable[[], Response]] = {
             "/": self._index,
+            # The service worker must be reachable at the root so its scope is the whole app; the
+            # client registers "/sw.js". /static/sw.js resolves to the same handler so neither path
+            # serves the raw, un-versioned file.
+            "/sw.js": self._service_worker,
+            "/static/sw.js": self._service_worker,
             "/favicon.ico": self._favicon,
             "/healthz": self._health,
             "/api/status": self._status,

@@ -54,6 +54,8 @@ class _AppState:
     _ext_current_version: str
     _ext_current_checkin: str | None
     _ext_current_checkin_mono: float
+    _build_id: str | None
+    _build_sig: tuple[int, int, int] | None
 
 
 class _AppMethods(Protocol):
@@ -84,6 +86,12 @@ class _AppMethods(Protocol):
     def _sync_wait(self, query: dict[str, list[str]]) -> Response: ...
 
     def _served_ext_version(self) -> str: ...
+
+    def _service_worker(self) -> Response: ...
+
+    def _shell_build_id(self) -> str: ...
+
+    def _shell_signature(self) -> tuple[int, int, int]: ...
 
     def _api_version(self) -> Response: ...
 

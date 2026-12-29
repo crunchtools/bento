@@ -167,7 +167,7 @@ test("syncNow: the next poll sends the advanced cursor back as ?since", async ()
   assert.equal(fetchFn.calls[1], "/api/sync?since=cur-1");
 });
 
-test("syncNow: a reset WITH a fresh cursor wipes the cache, then applies the delta", async () => {
+test("syncNow: a reset WITH a fresh cursor wipes the cache, then re-seeds the inbox from the payload", async () => {
   const idb = makeFakeIDB();
   const fetchFn = makeStubFetch([{
     cursor: "cur-new",
@@ -180,11 +180,25 @@ test("syncNow: a reset WITH a fresh cursor wipes the cache, then applies the del
 
   await cache.syncNow();
 
-  // The old thread 1 is gone (wiped); the list store was cleared and not
-  // re-seeded (brand-new threads aren't inserted into a view by a delta).
+  // The old thread 1 is gone (wiped). The reset carries the whole inbox, so the
+  // All-inboxes list is re-seeded from it -- that is what lets a cold cache show
+  // the inbox offline right after the first online load, not only on a return visit.
   assert.equal(await cache.getDetail("1"), null);
-  assert.equal(await cache.getList({ kind: "allinboxes" }), null);
+  const list = await cache.getList({ kind: "allinboxes" });
+  assert.deepEqual(list.map(function (t) { return t.thread_id; }), ["9"]);
   assert.equal((idb._handle._stores().meta.get("sync_cursor")).v, "cur-new");
+});
+
+test("syncNow: a reset with no threads clears the inbox list rather than keeping a stale one", async () => {
+  const idb = makeFakeIDB();
+  const fetchFn = makeStubFetch([{ cursor: "cur-new", reset: true, threads: [] }]);
+  await freshCache(idb, fetchFn);
+  await cache.putList({ kind: "allinboxes" }, [{ thread_id: "1" }]);
+
+  await cache.syncNow();
+
+  // Nothing to seed: the cleared list stays cleared, so no stale thread survives a reset.
+  assert.equal(await cache.getList({ kind: "allinboxes" }), null);
 });
 
 test("syncNow: a reset WITHOUT a cursor is ignored (never loop on reset forever)", async () => {

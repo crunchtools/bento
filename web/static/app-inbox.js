@@ -869,6 +869,11 @@
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
+      // Offline (or the service is briefly unreachable): if we already painted a cached list for this
+      // view, keep it on screen rather than wiping it to an error. The freshness line still tells the
+      // reader the data may be stale, and /api was never served from cache, so nothing here is faked.
+      // Only when there was nothing to show do we clear and surface the error.
+      if (painted) return;
       allThreads = [];
       inboxRoot.textContent = "";
       showError("Couldn't reach the Bento service.");
