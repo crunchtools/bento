@@ -114,14 +114,27 @@
     return false;
   }
 
-  function wrapEmailHtml(html, allowImages) {
+  function wrapEmailHtml(html, allowImages, dark) {
+    // Dark mode recolors the email like Gmail's app, in pure CSS (the sandbox runs no scripts):
+    // invert the whole document (light bg -> dark, dark text -> light) with hue-rotate(180deg) to
+    // keep hues recognisable, then re-invert image-only carriers so photos and logos keep their
+    // colors. We do NOT re-invert background-image/`background=` elements: re-inverting a whole
+    // element also un-inverts its own text, which would leave a cell with a background showing dark,
+    // unreadable text -- losing the bg image's colors but keeping text readable is the right trade.
+    // The iframe element's own backdrop is darkened in app.css (.pf-v6-theme-dark); the body default
+    // color #151515 inverts to near-white so uncolored text stays readable.
+    const darkStyle = dark
+      ? "html{color-scheme:dark;filter:invert(1) hue-rotate(180deg);}" +
+        "img,picture,video,svg image{filter:invert(1) hue-rotate(180deg);}"
+      : "";
     const style =
       "<style>html,body{margin:0;padding:0;}" +
       "body{font:14px/1.5 Arial,Helvetica,sans-serif;color:#151515;" +
       "word-wrap:break-word;overflow-wrap:break-word;}" +
       "img{max-width:100%;height:auto;}" +
       "table{max-width:100%;}" +
-      "*{max-width:100%;box-sizing:border-box;}</style>";
+      "*{max-width:100%;box-sizing:border-box;}" +
+      darkStyle + "</style>";
     // Content-Security-Policy inside the srcdoc is the real image gate (defence-in-depth with the
     // script-free sandbox): remote images and trackers are refused unless Scott chose "Show images"
     // for this sender. Inline images (data:, cid:) always load; scripts are 'none' regardless.
@@ -202,7 +215,8 @@
       iframe.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
       iframe.setAttribute("title", "Message content");
       iframe.setAttribute("scrolling", "no");
-      iframe.srcdoc = wrapEmailHtml(html, allowImages);
+      const dark = document.documentElement.classList.contains("pf-v6-theme-dark");
+      iframe.srcdoc = wrapEmailHtml(html, allowImages, dark);
       iframe.addEventListener("load", function () { measureFrame(iframe); });
       host.appendChild(iframe);
       detailFrames.push(iframe);

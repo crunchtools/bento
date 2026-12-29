@@ -1304,6 +1304,11 @@ body { margin: 0; }
   inline-size: 100%; max-inline-size: 1000px; border: none;
   display: block; min-block-size: 2rem; background: #fff;
 }
+/* Dark mode: the email is recolored inside the srcdoc (wrapEmailHtml), so the card itself must be
+   dark too -- transparent email backgrounds show this surface instead of a white flash. */
+.pf-v6-theme-dark .bento-message__frame {
+  background: var(--pf-t--global--background--color--primary--default, #1b1d21);
+}
 
 /* Bottom reply pills. */
 .bento-replypills { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-block-start: 1rem; }
