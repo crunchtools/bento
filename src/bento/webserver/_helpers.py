@@ -29,7 +29,9 @@ from ._constants import (
     _AVATAR_FETCH_TIMEOUT,
     _AVATAR_MAX_BYTES,
     _AVATAR_TTL,
+    _COMPRESSIBLE_TYPES,
     _SYSTEM_FOLDER_VIEW_LABELS,
+    GZIP_MIN_BYTES,
 )
 
 
@@ -51,6 +53,54 @@ def _version_lt(a: str, b: str) -> bool:
     ta += (0,) * (width - len(ta))
     tb += (0,) * (width - len(tb))
     return ta < tb
+
+
+def _accepts_gzip(accept_encoding: str | None) -> bool:
+    """Whether a client's Accept-Encoding header asks for gzip (and has not disabled it with q=0)."""
+    for part in (accept_encoding or "").split(","):
+        token = part.strip().lower()
+        if not token:
+            continue
+        coding, _, params = token.partition(";")
+        if coding.strip() not in ("gzip", "*"):
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            name, _, value = param.strip().partition("=")
+            if name.strip() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+def _is_compressible(content_type: str, body_len: int) -> bool:
+    """Whether a response of this content type and size is worth gzipping."""
+    base = content_type.split(";", maxsplit=1)[0].strip().lower()
+    return base in _COMPRESSIBLE_TYPES and body_len >= GZIP_MIN_BYTES
+
+
+def _merge_vary(existing: str | None, token: str) -> str:
+    """Add ``token`` to a Vary header, keeping any values already there (case-insensitive, no dup)."""
+    values = [v.strip() for v in (existing or "").split(",") if v.strip()]
+    if not any(v.lower() == token.lower() for v in values):
+        values.append(token)
+    return ", ".join(values)
+
+
+def _static_cache_control(rel: str) -> str:
+    """Cache policy for a /static/<rel> asset. Vendored, version-stable assets (the PatternFly
+    bundle and everything under assets/ -- fonts, icons, logos) are safe to cache for a year and
+    never revalidate: a dependency bump ships a new container and a new service-worker precache.
+    Bento's own HTML/JS/CSS changes every release and is NOT fingerprinted, so it must revalidate
+    (no-cache) to avoid serving a stale shell after a deploy."""
+    normalized = rel.lstrip("/")
+    if normalized == "patternfly.min.css" or normalized.startswith("assets/"):
+        return "public, max-age=31536000, immutable"
+    return "no-cache"
 
 
 @dataclass

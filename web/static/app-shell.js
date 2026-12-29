@@ -585,21 +585,31 @@
   (async function init() {
     // Open the local cache first so the loads below can paint from it instantly.
     if (bentoCache) await bentoCache.init();
-    await seedActionFailures();
-    await seedSendFailures();
-    // Load the free-form settings once so client prefs (inbox-brief per device, theme mirror) are
-    // known before the first render -- the brief gate must decide BEFORE loadThreads calls /api/brief.
-    try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
-    await loadFolders();
-    await loadLabels();
     // Reload / deep-link: restore the list selection + page the hash names BEFORE loading, so the
     // first load fetches the right view at the right page (not always All inboxes, page 1).
     const route = hashState();
-    if (route.view) { selection = route.view; renderSidebar(); }
+    if (route.view) selection = route.view;
+    // Paint the last-known inbox from the device's local cache BEFORE any network round-trip, so a
+    // returning or hard-refreshed phone shows its mail at once instead of a blank screen while the
+    // network answers. A cold cache paints nothing here; loadThreads then shows "Loading…" and the
+    // fresh fetch fills the list.
+    await paintCachedThreads(route.view ? route.page : 0);
+    // The fast loads the inbox and its controls need come first: settings (so the brief gate can
+    // decide before loadThreads calls /api/brief) and labels (the label picker renders its rows from
+    // them), then the authoritative inbox. /api/folders -- the sidebar, which can take most of a
+    // second -- and the failure-toast seeds are deferred below so they never gate the inbox or the
+    // label picker. loadThreads repaints from cache and then refreshes; delta sync patches live.
+    try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
+    await loadLabels();
     await loadThreads(route.view ? route.page : 0);
-    // Then open whatever thread the hash names (after the list is loaded, so the stepper's "N of M"
-    // and prev/next have allThreads to work with).
+    // The sidebar (slow) and then the thread the hash names, after the list is loaded so the
+    // stepper's "N of M" and prev/next have allThreads to work with.
+    await loadFolders();
+    if (route.view) renderSidebar();
     applyRoute();
+    // Seed the failure toasts (not inbox-critical, so after the inbox is live).
+    await seedActionFailures();
+    await seedSendFailures();
     // Start delta sync: poll GET /api/sync?since=<cursor> and patch changes in place.
     if (bentoCache) bentoCache.startDeltaSync(onCacheDelta);
     // Watch for actions Gmail refused (rollback) and sends that failed, as toasts.

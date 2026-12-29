@@ -305,6 +305,32 @@ def test_static_traversal_is_blocked(app: BentoApp) -> None:
     assert app.handle("GET", "/static/../../etc/passwd", None, b"").status in (403, 404)
 
 
+def test_index_is_no_cache(app: BentoApp) -> None:
+    r = app.handle("GET", "/", None, b"")
+    assert r.extra_headers["Cache-Control"] == "no-cache"
+
+
+def test_app_js_is_no_cache(app: BentoApp) -> None:
+    # Bento's own code is not fingerprinted, so it must revalidate after a deploy.
+    r = app.handle("GET", "/static/app.js", None, b"")
+    assert r.extra_headers["Cache-Control"] == "no-cache"
+
+
+def test_vendored_asset_is_immutable(app: BentoApp) -> None:
+    # Vendored, version-stable assets (fonts under assets/, the PatternFly bundle) can cache for a year.
+    fonts = app._web_dir / "assets" / "fonts"
+    fonts.mkdir(parents=True)
+    (fonts / "x.woff2").write_bytes(b"\x00\x01\x02\x03")
+    r = app.handle("GET", "/static/assets/fonts/x.woff2", None, b"")
+    assert r.status == 200
+    assert r.extra_headers["Cache-Control"] == "public, max-age=31536000, immutable"
+
+    (app._web_dir / "patternfly.min.css").write_text("body{}", encoding="utf-8")
+    r = app.handle("GET", "/static/patternfly.min.css", None, b"")
+    assert r.status == 200
+    assert r.extra_headers["Cache-Control"] == "public, max-age=31536000, immutable"
+
+
 def test_extension_zip(app: BentoApp) -> None:
     r = app.handle("GET", "/extension/bento-chrome.zip", None, b"")
     assert r.status == 200
@@ -1552,3 +1578,38 @@ def test_messages_inbox_truth_with_pins_sweeps_the_deleted_but_never_the_pin(app
     assert inbox["messages:mdel"] == 0  # deleted, newer than the floor, absent -> swept out
     assert inbox["messages:mpin"] == 1  # pinned above the floor but always seen -> never removed
     assert inbox["messages:mkeep"] == 1  # below the floor -> untouched
+
+
+# ---- gzip / cache pure helpers --------------------------------------------------------------
+
+
+def test_accepts_gzip() -> None:
+    from bento.webserver._helpers import _accepts_gzip
+
+    assert _accepts_gzip("gzip") is True
+    assert _accepts_gzip("gzip, deflate") is True
+    assert _accepts_gzip("*") is True
+    assert _accepts_gzip("") is False
+    assert _accepts_gzip(None) is False
+    assert _accepts_gzip("identity") is False
+    assert _accepts_gzip("gzip;q=0") is False
+    assert _accepts_gzip("deflate") is False
+
+
+def test_is_compressible() -> None:
+    from bento.webserver._helpers import _is_compressible
+
+    assert _is_compressible("application/json", 2000) is True
+    assert _is_compressible("text/html; charset=utf-8", 2000) is True
+    assert _is_compressible("image/png", 2000) is False
+    assert _is_compressible("application/json", 10) is False  # below the threshold
+
+
+def test_merge_vary() -> None:
+    from bento.webserver._helpers import _merge_vary
+
+    assert _merge_vary("", "Accept-Encoding") == "Accept-Encoding"
+    assert _merge_vary(None, "Accept-Encoding") == "Accept-Encoding"
+    assert _merge_vary("Origin", "Accept-Encoding") == "Origin, Accept-Encoding"
+    assert _merge_vary("Accept-Encoding", "Accept-Encoding") == "Accept-Encoding"
+    assert _merge_vary("accept-encoding", "Accept-Encoding") == "accept-encoding"  # case-insensitive, no dup

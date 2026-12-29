@@ -131,6 +131,28 @@ _CONTENT_TYPES = {
     ".ico": "image/x-icon",
 }
 
+# Responses at or above this size, with a compressible content type, are gzipped when the
+# client sends Accept-Encoding: gzip. Below it the header overhead and CPU are not worth it
+# (roughly one TCP segment).
+GZIP_MIN_BYTES = 1400
+
+# Content types worth gzipping. Text and JSON compress well; already-compressed bytes
+# (woff2 fonts, png/jpeg, zip) are left alone -- re-compressing them only burns CPU.
+_COMPRESSIBLE_TYPES = frozenset(
+    {
+        "text/html",
+        "text/css",
+        "text/plain",
+        "text/javascript",
+        "text/xml",
+        "application/json",
+        "application/javascript",
+        "application/manifest+json",
+        "application/xml",
+        "image/svg+xml",
+    }
+)
+
 # The long-poll runs in the content scripts of the open Gmail, Slack and Messages tabs, so its
 # requests carry the page's origin, not the extension's: without a grant for those origins Chrome
 # hides every answer from the script, and the server's poke (sync, sweep, reload) never reaches the

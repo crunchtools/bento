@@ -797,6 +797,21 @@
     }
   }
 
+  // Paint the cached list for the current selection instantly, with no network. Returns true when
+  // it actually painted rows. ``seq`` (optional) ties the paint to a loadThreads call: if a newer
+  // load started during the async cache read, we no-op so a slow view can't clobber a newer one.
+  // getList swallows and logs its own failures (returning null), so a cache fault just means false.
+  async function paintCachedThreads(targetPage, seq) {
+    if (!bentoCache) return false;
+    const cachedList = await bentoCache.getList(selection);
+    if (typeof seq === "number" && seq !== loadSeq) return false;
+    if (!cachedList || !cachedList.length) return false;
+    allThreads = cachedList;
+    pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
+    applyCurrentView();
+    return true;
+  }
+
   async function loadThreads(targetPage) {
     // Loading a nav view always exits server-search mode (a nav click clears the search box too).
     searchMode = false;
@@ -804,8 +819,19 @@
     cursorIndex = -1;
     alertSection.hidden = true;
     alertSection.textContent = "";
-    inboxRoot.textContent = "";
-    inboxRoot.appendChild(el("div", "bento-status", "Loading…"));
+    // Guard against out-of-order resolves: if Scott clicks All Mail then Inbox, the slower
+    // All-Mail fetch must not overwrite the inbox once it finally lands. Each call takes a
+    // token; a stale token (a newer load started) bails without touching state or the DOM.
+    const seq = ++loadSeq;
+    // Stale-while-revalidate: paint the cached list for this view instantly (no network), then
+    // fetch fresh below and re-render. Only show the "Loading…" placeholder when the cache has
+    // nothing for this view, so a warm cache never flashes a blank list under the reader.
+    const painted = await paintCachedThreads(targetPage, seq);
+    if (seq !== loadSeq) return;
+    if (!painted) {
+      inboxRoot.textContent = "";
+      inboxRoot.appendChild(el("div", "bento-status", "Loading…"));
+    }
     // A unified label (account "", with a path) shows the FULL cross-source history via the dedicated
     // endpoint -- every Gmail + Slack conversation ever carrying it, not just the sync window -- because
     // Scott wants "all the comms I've had with <customer> over time".
@@ -826,22 +852,6 @@
         "&folder=" + encodeURIComponent(selection.folder);
     }
     // kind === "allinboxes": no account/folder params -> server unions enabled inboxes.
-    // Guard against out-of-order resolves: if Scott clicks All Mail then Inbox, the slower
-    // All-Mail fetch must not overwrite the inbox once it finally lands. Each call takes a
-    // token; a stale token (a newer load started) bails without touching state or the DOM.
-    const seq = ++loadSeq;
-    // Stale-while-revalidate: paint the cached list for this view instantly (no
-    // network), then fetch fresh below and re-render. A cold cache just skips this.
-    if (bentoCache) {
-      // Instant list paint from cache. getList swallows and logs its own failures
-      // (returning null), so a cache fault just falls through to the network load.
-      const cachedList = await bentoCache.getList(selection);
-      if (seq === loadSeq && cachedList && cachedList.length) {
-        allThreads = cachedList;
-        pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
-        applyCurrentView();
-      }
-    }
     try {
       const payload = await getJSON(url);
       if (seq !== loadSeq) return;
