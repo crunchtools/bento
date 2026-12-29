@@ -74,19 +74,18 @@ async function openList(page) {
   // cached paint -- so a flow that then reads freshly-written state (e.g. the label picker reopening to
   // confirm an applied label) races the refresh and, on a loaded host, loses. Wait for the list fetch
   // itself to land so every flow drives the authoritative list. Armed before navigating so the request
-  // the load fires is the one awaited; the `.catch` keeps a cold start (no such fetch) from hanging.
-  const listLoaded = page
-    .waitForResponse(
-      (r) => new URL(r.url()).pathname === "/api/threads" && r.request().method() === "GET",
-      { timeout: 30_000 },
-    )
-    .catch(() => {});
+  // the load fires is the one awaited; a cold start and every reload both fire this GET, so the wait is
+  // NOT swallowed -- if the refresh never lands the flow must fail loudly, not proceed on a stale paint.
+  const listLoaded = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/threads" && r.request().method() === "GET",
+    { timeout: 30_000 },
+  );
   await page.goto("/static/index.html", { waitUntil: "domcontentloaded" });
+  await listLoaded;
   // Auto-waiting assertion (inherits the config's generous expect timeout) rather than a tighter
   // fixed waitForSelector: the inbox's first paint waits on the server, which is slower on a loaded
   // fleet host, so a shorter hard deadline here was a flake source.
   await expect(page.locator("li.bento-thread").first()).toBeVisible();
-  await listLoaded;
   // Wait for the range label to actually paint a total before any flow reads it;
   // otherwise total() returns -1 and a `t0 - 1` target can never be reached.
   await expect.poll(() => total(page)).toBeGreaterThan(0);
