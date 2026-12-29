@@ -601,12 +601,13 @@
       mi.type = "button";
       mi.appendChild(svgIcon(it.icon));
       mi.appendChild(el("span", "bento-overflow__label", it.label));
-      // Capability contract (#10): an inert item (no fn) is greyed with its reason on the narrow-screen
-      // overflow path too, matching the inline toolbar -- never shown as a live item that eats the click.
+      // Capability contract (#10): an inert item (no fn) is greyed with its SPECIFIC reason on the
+      // narrow-screen overflow path too, matching the inline toolbar -- never a live item that eats the click.
       if (!it.fn) {
+        const why = it.label + " — " + (it.reason || "not available");
         mi.disabled = true;
-        mi.title = it.label + " — not available";
-        mi.setAttribute("aria-label", it.label + " — not available");
+        mi.title = why;
+        mi.setAttribute("aria-label", why);
       }
       mi.addEventListener("click", function (e) {
         e.stopPropagation();
@@ -641,15 +642,16 @@
     back.addEventListener("click", function () { exitThread(); });
     left.appendChild(back);
     const tid = currentThread && currentThread.thread_id;
-    function act(icon, label, fn, cls) {
+    function act(icon, label, fn, cls, reason) {
       const b = cardIcon(svgIcon(icon), label, fn);
-      // Capability contract (#10): an inert action (fn == null) is shown greyed with a reason, not as
-      // a live button that silently swallows the click. PatternFly styles [disabled] as greyed, so the
-      // title/aria-label carry the "why" on hover and to screen readers.
+      // Capability contract (#10): an inert action (fn == null) is shown greyed with a SPECIFIC reason,
+      // never as a live button that silently swallows the click. PatternFly styles [disabled] as greyed,
+      // so the title/aria-label carry the "why" on hover and to screen readers.
       if (!fn) {
+        const why = label + " — " + (reason || "not available");
         b.disabled = true;
-        b.title = label + " — not available";
-        b.setAttribute("aria-label", label + " — not available");
+        b.title = why;
+        b.setAttribute("aria-label", why);
       }
       if (cls) b.classList.add(cls);
       return b;
@@ -668,6 +670,10 @@
       (currentThread.messages || []).some(function (m) { return m && m.source === "slack"; }))
       ? (currentThread.messages || []).map(function (m) { return m && m.permalink; }).find(Boolean)
       : null;
+    // The thread's source decides which actions are real: spam and Open-in-Gmail are Gmail (email) only.
+    const threadSource = (currentThread && (currentThread.source
+      || (currentThread.messages || []).map(function (m) { return m && m.source; }).find(Boolean))) || "gmail";
+    const isGmailThread = !bentoIsChatSource(threadSource);
     // Primary actions: always visible, even on the narrowest phone (Gmail-app style).
     left.appendChild(act("archive", "Archive", function () {
       if (tid) { doThreadAction("archive", [tid]); exitThread(); }
@@ -680,14 +686,19 @@
     }));
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
-      { icon: "spam", label: "Report spam", fn: null },
+      // Report spam is a real Gmail action (mirrors ^s / drops ^i); for a chat source it is greyed
+      // with the reason, since only Gmail mail can be reported as spam.
+      { icon: "spam", label: "Report spam",
+        fn: isGmailThread ? function () { if (tid) { doThreadAction("spam", [tid]); exitThread(); } } : null,
+        reason: "only Gmail mail can be reported as spam" },
       { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
-      { icon: "tasks", label: "Add to tasks", fn: null },
+      // Add to tasks is not built yet: greyed with the specific reason, not a bare "not available".
+      { icon: "tasks", label: "Add to tasks", fn: null, reason: "Gmail Tasks isn't connected to Bento" },
       { icon: "move", label: "Move to", fn: function () { if (tid) doMoveTo([tid]); } },
       { icon: "label", label: "Labels", fn: openLabels }
     ];
     secondary.forEach(function (it) {
-      left.appendChild(act(it.icon, it.label, it.fn, "bento-mtoolbar__secondary"));
+      left.appendChild(act(it.icon, it.label, it.fn, "bento-mtoolbar__secondary", it.reason));
     });
     left.appendChild(overflowMenu(secondary));
     toolbar.appendChild(left);
@@ -705,11 +716,18 @@
       right.appendChild(next);
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
-    // Open-in-new: inert for mail (no per-thread web URL), but a real link out for Slack threads.
-    right.appendChild(slackPermalink
-      ? act("openNew", "Open in Slack", function () { window.open(slackPermalink, "_blank", "noopener"); },
-        "bento-mtoolbar__secondary")
-      : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary"));
+    // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens its web permalink; a read-only
+    // chat source (Messages/Messenger) has no web link, so it is greyed with that reason.
+    const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";
+    right.appendChild(
+      slackPermalink
+        ? act("openNew", "Open in Slack", function () { window.open(slackPermalink, "_blank", "noopener"); },
+          "bento-mtoolbar__secondary")
+        : gmailUrl
+          ? act("openNew", "Open in Gmail", function () { window.open(gmailUrl, "_blank", "noopener"); },
+            "bento-mtoolbar__secondary")
+          : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary", "this source has no web link")
+    );
     toolbar.appendChild(right);
     return toolbar;
   }
@@ -1005,11 +1023,23 @@
     }).catch(function (err) { console.warn("Bento: summarize-on-open failed", err); /* a later sweep reconciles; opening never toasts */ });
   }
 
+// The deep link that opens a Gmail thread in Gmail itself. authuser=<address> selects the right
+// mailbox regardless of its /u/<n> index, and the thread is addressed by its Gmail id (our thread_id
+// minus the "gmail:" prefix) under #all. Returns "" when there is no usable id.
+function gmailThreadUrl(thread) {
+  if (!thread) return "";
+  const id = String(thread.thread_id || "").replace(/^gmail:/, "");
+  if (!id) return "";
+  const acct = thread.account;
+  const query = acct ? ("?authuser=" + encodeURIComponent(acct)) : "";
+  return "https://mail.google.com/mail/u/0/" + query + "#all/" + id;
+}
+
 // Test-only surface (node). In the browser this is a classic script sharing one global scope with the
 // other app-*.js parts; under node the thread renderers are exported so tests/js can give them a tiny
 // fake DOM and assert on the nodes they build (the capability-contract gating in #10). The browser
 // never sees this -- `module` is undefined there, same guard as app.js / app-helpers.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { renderMessageCard, messageToolbar };
+  module.exports = { renderMessageCard, messageToolbar, gmailThreadUrl };
 }
 

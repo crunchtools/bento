@@ -1464,6 +1464,59 @@ def test_archived_view_is_out_of_the_inbox_and_not_trash(store: Store) -> None:
     assert kept
 
 
+def test_spam_drops_from_inbox_adds_the_spam_label_and_rolls_back(store: Store) -> None:
+    from bento.eml import IngestMessage
+
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="a@example.com",
+                subject="Kept",
+                source_message_id="a1",
+                source_thread_id="ta",
+            ),
+            IngestMessage(
+                source="gmail",
+                from_address="b@example.com",
+                subject="Spammy",
+                source_message_id="b1",
+                source_thread_id="tb",
+            ),
+        ],
+    )
+    # Put both in the inbox so the drop is observable.
+    store._conn.execute("UPDATE messages SET in_inbox = 1")
+    store._conn.commit()
+    spammy = store._conn.execute("SELECT thread_id FROM messages WHERE subject = 'Spammy'").fetchone()["thread_id"]
+
+    def spam_label_rows() -> int:
+        return store._conn.execute(
+            "SELECT COUNT(*) FROM message_labels ml JOIN labels l ON l.id = ml.label_id"
+            " JOIN messages m ON m.message_id = ml.message_id WHERE l.path = 'Spam' AND m.thread_id = ?",
+            (spammy,),
+        ).fetchone()[0]
+
+    summary = store.perform_action("spam", spammy)
+    assert summary is not None and summary["action"] == "spam"
+    # The reported thread leaves the inbox and carries the reserved Spam folder label.
+    assert [t.subject for t in store.list_threads(inbox_only=True, accounts=["you@example.com"])] == ["Kept"]
+    assert spam_label_rows() >= 1
+
+    # Gmail refusing it to the end rolls it fully back: inbox membership restored, Spam label removed.
+    from bento.store import ACTION_MAX_ATTEMPTS
+
+    [aid] = [r["id"] for r in store._conn.execute("SELECT id FROM actions WHERE action = 'spam'")]
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(aid, ok=False)
+    assert sorted(t.subject for t in store.list_threads(inbox_only=True, accounts=["you@example.com"])) == [
+        "Kept",
+        "Spammy",
+    ]
+    assert spam_label_rows() == 0
+
+
 def test_mail_the_account_sent_lands_in_its_sent_folder(store: Store) -> None:
     from bento.eml import IngestMessage
 

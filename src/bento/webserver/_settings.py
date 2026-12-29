@@ -102,13 +102,19 @@ class SettingsMixin(_Base):
         """Queue a one-time full sweep when an account first becomes active (enabled and approved),
         so first-enabling it -- or approving a newly detected one -- populates its mail at once rather
         than waiting for the next scheduled sweep. A cosmetic edit of an already-active account, or any
-        change that leaves it inactive, queues nothing."""
+        change that leaves it inactive, queues nothing. The sweep slot holds one request consumed on
+        the next long-poll, so a sweep already waiting there is not dropped: if it is for a different
+        account (or already all-accounts, ``account == ""``), widen to a full all-account sweep that
+        covers both rather than narrowing it to this one."""
         became_active = (
             after.enabled and after.status == "approved" and not (before.enabled and before.status == "approved")
         )
-        if became_active:
-            self._sweep_requested = {"full": True, "account": after.address}
-            self._sync.poke()
+        if not became_active:
+            return
+        pending = self._sweep_requested
+        account = after.address if (pending is None or pending.get("account") == after.address) else ""
+        self._sweep_requested = {"full": True, "account": account}
+        self._sync.poke()
 
     def _settings_update(self, origin: str | None, body: bytes) -> Response:
         parsed = _json_object_body(body, origin)

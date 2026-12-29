@@ -135,7 +135,7 @@ global.parseDate = () => null;
 global.allThreads = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
-const { renderMessageCard, messageToolbar } = require("../../web/static/app-thread.js");
+const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
@@ -147,31 +147,43 @@ test("thread card: the React button is shown for a chat message (Slack)", () => 
   assert.ok(buttonNamed(card, "React (coming soon)"), "the Slack card should render the react icon");
 });
 
-test("thread toolbar: inert Gmail actions are disabled with a '— not available' reason; real actions stay enabled", () => {
-  global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
+test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
+  global.currentThread = { thread_id: "gmail:abc", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
   const toolbar = messageToolbar();
 
-  const spam = buttonNamed(toolbar, "Report spam — not available");
-  const tasks = buttonNamed(toolbar, "Add to tasks — not available");
-  assert.ok(spam && spam.disabled, "Report spam is a disabled button");
-  assert.match(spam.getAttribute("aria-label"), / — not available$/);
-  assert.match(spam.title, / — not available$/);
-  assert.ok(tasks && tasks.disabled, "Add to tasks is a disabled button");
+  // Report spam is a real Gmail action now -- enabled, not greyed.
+  const spam = buttonNamed(toolbar, "Report spam");
+  assert.ok(spam && !spam.disabled, "Report spam is an enabled action for Gmail");
+  // Open in Gmail is a real link-out.
+  const openGmail = buttonNamed(toolbar, "Open in Gmail");
+  assert.ok(openGmail && !openGmail.disabled, "Open in Gmail is an enabled action for Gmail");
+  // Add to tasks stays greyed, but with the SPECIFIC reason, not a bare "not available".
+  const tasks = buttonNamed(toolbar, "Add to tasks — Gmail Tasks isn't connected to Bento");
+  assert.ok(tasks && tasks.disabled, "Add to tasks is disabled with its specific reason");
+  assert.doesNotMatch(tasks.title, /— not available$/, "the reason is specific, not the generic fallback");
 
   const archive = buttonNamed(toolbar, "Archive");
-  const snooze = buttonNamed(toolbar, "Snooze");
   assert.ok(archive && !archive.disabled, "Archive stays enabled");
-  assert.ok(snooze && !snooze.disabled, "Snooze stays enabled");
 });
 
-test("thread toolbar: inert actions are greyed on the overflow (⋮) path too, not just inline", () => {
-  global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
+test("thread toolbar (chat): Report spam is greyed with a specific reason, on inline and overflow paths", () => {
+  global.currentThread = { thread_id: "messenger:t1", source: "messenger", account: "", messages: [{ source: "messenger" }] };
   const toolbar = messageToolbar();
-  // "Report spam" renders twice -- the inline secondary button and the narrow-screen overflow item --
-  // and BOTH must be disabled with the reason, so the gap isn't left open on mobile.
+  // Only Gmail mail can be reported as spam, so a chat source greys it -- with that reason -- on both
+  // the inline secondary button and the narrow-screen overflow item.
   const spams = allButtons(toolbar).filter(
-    (b) => b.getAttribute("aria-label") === "Report spam — not available" || b.title === "Report spam — not available"
+    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
   );
-  assert.ok(spams.length >= 2, "Report spam appears on both the inline and overflow paths");
-  assert.ok(spams.every((b) => b.disabled), "every inert Report spam button is disabled");
+  assert.ok(spams.length >= 2, "Report spam is greyed on both the inline and overflow paths");
+  assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
+});
+
+test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {
+  assert.equal(
+    gmailThreadUrl({ thread_id: "gmail:18f0abc", account: "me@x.com" }),
+    "https://mail.google.com/mail/u/0/?authuser=me%40x.com#all/18f0abc"
+  );
+  // No account -> no authuser query; no id -> no link.
+  assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
+  assert.equal(gmailThreadUrl({ thread_id: "" }), "");
 });
