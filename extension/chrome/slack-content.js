@@ -373,7 +373,7 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
         function () { void chrome.runtime.lastError; }
       );
     } catch (e) {
-      void e;
+      void e; // fire-and-forget emit, like reportDiag/postEmailAvatars; a miss self-heals next scrape
     }
   }
 
