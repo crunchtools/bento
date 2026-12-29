@@ -308,8 +308,9 @@ def _backfill_chat_to_line(source: str, chip: str, from_address: str, from_name:
     """The recipient line for ONE chat row the migration found stored empty, Gmail-style and matching
     what the collectors now send. A Slack channel is its "#channel" chip. Otherwise the recipients are
     the thread's other parties minus this row's own author: a SENT row (Scott's own) names them
-    directly; a RECEIVED row appends "me" (so a 1:1 reads "me" and a group reads "them…, me"). Falls
-    back to the chip when the thread revealed no other name, so no row is ever left blank."""
+    directly; a RECEIVED row appends "me" (so a 1:1 reads "me" and a group reads "them…, me"). A sent
+    row whose thread revealed no other name falls back to the chip, then to "me", so no row is ever
+    left blank -- the invariant the migration exists to guarantee."""
     if source not in _CHAT_SOURCES:
         return ""
     chip = chip.strip()
@@ -317,7 +318,7 @@ def _backfill_chat_to_line(source: str, chip: str, from_address: str, from_name:
         return chip
     recipients = [name for name in others if name != from_name.strip()]
     if from_address == "self":
-        return ", ".join(recipients) if recipients else chip
+        return ", ".join(recipients) or chip or "me"
     recipients.append("me")
     return ", ".join(recipients)
 

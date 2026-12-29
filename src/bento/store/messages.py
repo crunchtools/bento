@@ -20,6 +20,7 @@ from ._constants import (
     _SLACK_TO_HANDLE_RE,
 )
 from ._rows import (
+    _CHAT_SOURCES,
     _backfill_chat_to_line,
     _derive_chat_to_line,
     _expected_count,
@@ -740,22 +741,29 @@ class MessagesMixin(_Base):
         single row cannot see). Updates the row and its FTS index. Idempotent and self-limiting: a
         filled row no longer matches. Returns how many rows were filled. Caller is Store.__init__,
         outside the init lock; takes its own lock."""
+        # The chat sources as a parameter list, so the one constant (_CHAT_SOURCES) drives the SQL too.
+        chat_in = ", ".join("?" * len(_CHAT_SOURCES))
         with self._lock:
             empties = self._conn.execute(
-                "SELECT message_id, source, thread_id, from_address, from_name, chip FROM messages"
-                " WHERE source IN ('slack', 'messages', 'messenger') AND TRIM(COALESCE(to_line, '')) = ''"
+                "SELECT message_id, source, thread_id, from_address, from_name, chip FROM messages"  # noqa: S608 — IN list is '?' placeholders; all values are params
+                f" WHERE source IN ({chat_in}) AND TRIM(COALESCE(to_line, '')) = ''",
+                _CHAT_SOURCES,
             ).fetchall()
             if not empties:
                 return 0
-            # The other parties of each affected thread, resolved once from ALL its rows, so an own
-            # (self) row can be named even when its own line is the empty one.
-            others_by_thread: dict[str, list[str]] = {}
-            for thread_id in {str(row["thread_id"]) for row in empties}:
-                rows = self._conn.execute(
-                    "SELECT from_name, from_address, to_line FROM messages WHERE thread_id = ?",
-                    (thread_id,),
-                ).fetchall()
-                others_by_thread[thread_id] = _thread_other_parties(rows)
+            # Every row of each affected thread, in ONE query (no per-thread N+1), so an own (self) row
+            # can be named from the thread's other participants even when its own line is the empty one.
+            thread_rows = self._conn.execute(
+                "SELECT thread_id, from_name, from_address, to_line FROM messages"  # noqa: S608 — IN lists are '?' placeholders; all values are params
+                f" WHERE source IN ({chat_in}) AND thread_id IN ("
+                f"   SELECT thread_id FROM messages WHERE source IN ({chat_in})"
+                "    AND TRIM(COALESCE(to_line, '')) = '')",
+                (*_CHAT_SOURCES, *_CHAT_SOURCES),
+            ).fetchall()
+            grouped: dict[str, list[sqlite3.Row]] = {}
+            for row in thread_rows:
+                grouped.setdefault(str(row["thread_id"]), []).append(row)
+            others_by_thread = {tid: _thread_other_parties(rows) for tid, rows in grouped.items()}
             filled = 0
             for row in empties:
                 to_line = _backfill_chat_to_line(

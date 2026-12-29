@@ -219,6 +219,14 @@ def test_backfill_is_idempotent_and_leaves_no_empty_chat_row(store: Store) -> No
     assert empty == 0
 
 
+def test_backfill_never_leaves_a_self_row_blank_without_a_chip(store: Store) -> None:
+    # Pathological: Scott's own Slack line whose conversation type was unknown (so no chip) and whose
+    # thread reveals no other party. The migration must still fill it, never leave a bare "to …".
+    store.upsert_messages("", [_slack("s1", chip="", from_name="me", from_address="self", to="")])
+    store.backfill_chat_to_lines()
+    assert _tos(store, "slack:C1") == ["me"]
+
+
 def test_backfill_leaves_a_resolved_to_line_untouched(store: Store) -> None:
     store.upsert_messages("", [_slack("s1", chip="DM", to="Max Placeholder, me")])
     assert store.backfill_chat_to_lines() == 0  # the row is already filled; nothing to do
