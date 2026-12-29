@@ -397,7 +397,7 @@ function bentoMsgRow(f, nowDate) {
   if (!cid) return null;
   var row = {
     source: "messages",
-    source_message_id: f.prefix + cid + "_" + bentoMsgHash(f.idSeed),
+    source_message_id: f.prefix + cid + "_" + (f.weakId ? "~" : "") + bentoMsgHash(f.idSeed),
     source_thread_id: cid,
     from_name: f.from_name,
     from_address: f.from_address,
@@ -469,7 +469,10 @@ function bentoMsgMessageRow(f, nowDate) {
     prefix: "M",
     // The wrapper's msg-id is a stable identity (Google Messages exposes it and it does not drift), so a
     // re-scrape updates the row in place. Fall back to index+body only for a bubble that somehow has none.
+    // That fallback is not unique across conversations, so it is marked weak ("~"): the server's
+    // one-bubble-one-conversation check must not read a shared "ok" as a misfiled message.
     idSeed: f.rawId ? f.rawId : (String(f.index || 0) + "\x1f" + body),
+    weakId: !f.rawId,
     from_name: f.outgoing ? "me" : (f.sender || f.convName || ""),
     from_address: f.outgoing ? "self" : "",
     // An outgoing bubble is from "me", so the conversation name is the recipient; an incoming bubble is

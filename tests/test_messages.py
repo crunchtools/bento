@@ -473,3 +473,51 @@ def test_list_preview_supersede_spares_bubbles_and_other_conversations(store: St
     other = store.get_thread("messages:cid_other")
     assert other is not None
     assert [m.message_id for m in other.messages] == ["messages:Lother_preview"]  # untouched
+
+
+# ---- one bubble belongs to one conversation (a2819) --------------------------
+
+_OTHER = "cid_other_9"  # an underscore in the conversation id must not confuse the suffix split
+
+
+def test_a_batch_carrying_another_conversations_bubble_is_refused_whole(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_aaa")])
+    stored, threads, new = store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_OTHER}_bbb", source_thread_id=_OTHER)],
+    )
+    assert (stored, threads, new) == (0, set(), 0)
+    assert store.get_thread(f"messages:{_OTHER}") is None
+    assert store.get_thread(f"messages:{_CID}") is not None
+
+
+def test_a_refused_conversation_does_not_block_the_rest_of_the_batch(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_aaa")])
+    _, threads, new = store.upsert_messages(
+        MESSAGES_ACCOUNT, [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_CID}_ccc")]
+    )
+    assert (threads, new) == ({f"messages:{_CID}"}, 1)
+
+
+def test_rescraping_a_conversation_and_weak_ids_are_not_refused(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_CID}_~ok")])
+    _, threads, _ = store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_OTHER}_~ok", source_thread_id=_OTHER)],
+    )
+    assert threads == {f"messages:{_OTHER}"}
+
+
+def test_the_list_row_sender_follows_the_latest_line_both_ways(store: Store) -> None:
+    def sender() -> tuple[str, str]:
+        detail = store.get_thread(f"messages:{_CID}")
+        assert detail is not None
+        return detail.messages[0].from_name, detail.messages[0].from_address
+
+    theirs = _text(f"L{_CID}_x", from_name="Alex, Sam", from_address="", to="me")
+    mine = _text(f"L{_CID}_x", from_name="me", from_address="self", to="Alex, Sam")
+    store.upsert_messages(MESSAGES_ACCOUNT, [theirs])
+    store.upsert_messages(MESSAGES_ACCOUNT, [mine])
+    assert sender() == ("me", "self")
+    store.upsert_messages(MESSAGES_ACCOUNT, [theirs])
+    assert sender() == ("Alex, Sam", "")

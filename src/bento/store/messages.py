@@ -164,6 +164,17 @@ class MessagesMixin(_Base):
         # ``from_name_sourced`` -- that is authoritative and always wins; a DOM scrape (which reads
         # whatever Slack rendered, a handle or a real name) only FILLS an empty name. So the two passes
         # can never flip a sender between "Lee Sample" and "lsample" on successive runs.
+        # A Google Messages list row ("L…") is ONE row per conversation, rewritten as its latest line
+        # changes, so its sender must follow that line: keeping the first sender ever seen credited
+        # Scott's own reply to the contact, and an incoming line to Scott (a2819).
+        if message.source == "messages" and (message.source_message_id or "").startswith("L") and projected.from_name:
+            return (
+                projected.from_name,
+                projected.from_address,
+                projected.to,
+                _keep(projected.date, existing, "date_raw"),
+                _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
+            )
         if message.from_name_sourced and projected.from_name:
             from_name = projected.from_name
         elif message.source != "gmail" and existing is not None and str(existing["from_name"]):
@@ -178,6 +189,41 @@ class MessagesMixin(_Base):
             _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
         )
 
+    def _misfiled_messages_threads_locked(self, account: str, messages: list[IngestMessage]) -> set[str]:
+        """The Google Messages threads in this batch whose bubbles already belong to a DIFFERENT stored
+        conversation (a2819). A bubble id is ``messages:M<conversation>_<suffix>`` and the suffix hashes
+        the page's own message id, so one suffix belongs to one conversation forever; seeing it under a
+        second one means the scrape read one chat's bubbles as another's. The caller refuses such a
+        thread whole, because good and misfiled rows arrive together. Whole ids are never compared: they
+        embed the conversation, so they cannot collide. A ``~`` suffix marks a bubble the page gave no
+        id, whose hash is not unique across conversations, so it proves nothing. Logs a count only."""
+        bubbles: list[tuple[str, str]] = []
+        for message in messages:
+            if message.source != "messages" or not message.source_thread_id:
+                continue
+            prefix = f"messages:M{message.source_thread_id}_"
+            message_id = derive_message_id(account, message)
+            suffix = message_id.removeprefix(prefix)
+            if suffix != message_id and suffix and not suffix.startswith("~"):
+                bubbles.append((f"messages:{message.source_thread_id}", suffix))
+        if not bubbles:
+            return set()
+        self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _messages_bubbles (tid TEXT, suffix TEXT)")
+        self._conn.execute("DELETE FROM _messages_bubbles")
+        self._conn.executemany("INSERT INTO _messages_bubbles (tid, suffix) VALUES (?, ?)", bubbles)
+        # "messages:M<cid>_" is two characters longer than the thread id "messages:<cid>", so the stored
+        # suffix starts at length + 3. Splitting on "_" would be wrong: a conversation id may contain one.
+        rows = self._conn.execute(
+            "SELECT i.tid AS tid, COUNT(*) AS n FROM _messages_bubbles i JOIN messages m"
+            " ON substr(m.message_id, length(m.thread_id) + 3) = i.suffix"
+            " WHERE m.source = 'messages' AND m.message_id LIKE 'messages:M%' AND m.thread_id != i.tid"
+            " GROUP BY i.tid"
+        ).fetchall()
+        self._conn.execute("DELETE FROM _messages_bubbles")
+        for row in rows:
+            log.warning("messages ingest refused for one thread: %d bubble(s) belong to another", int(row["n"]))
+        return {str(row["tid"]) for row in rows}
+
     def upsert_messages(  # noqa: C901, PLR0912, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
         self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
     ) -> tuple[int, set[str], int]:
@@ -189,9 +235,14 @@ class MessagesMixin(_Base):
         threads: set[str] = set()
         new_count = 0
         with self._lock:
+            misfiled = self._misfiled_messages_threads_locked(account, messages)
+            stored = 0
             for message in messages:
                 message_id = derive_message_id(account, message)
                 thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
+                if thread_id in misfiled:
+                    continue
+                stored += 1
                 threads.add(thread_id)
                 projected = _project(message)
                 # A re-scrape can arrive thinner than what we already hold (e.g. the
@@ -406,7 +457,7 @@ class MessagesMixin(_Base):
             # so there is nothing to clear thread-wide here.
             self._wake_snoozes_locked(threads)
             self._conn.commit()
-        return len(messages), threads, new_count
+        return stored, threads, new_count
 
     # --- Body backfill ---------------------------------------------------------------
     #
