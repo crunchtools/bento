@@ -237,16 +237,26 @@ class InboxMixin(_Base):
             self._conn.executemany("INSERT OR IGNORE INTO _inbox_truth (mid) VALUES (?)", [(m,) for m in seen])
             # Archive guard. Slack / Messages / Messenger: Bento-local archive -- re-add only rows never
             # archived or newer than their conversation's archive stamp, so a new message resurrects the
-            # conversation. Gmail: never resurrect a row the user archived/trashed in Bento (inbox_reason
-            # 'user:…').
+            # conversation. Gmail: don't resurrect a row the user archived/trashed in Bento (inbox_reason
+            # 'user:…') WHILE Bento is still trying to make that archive stick in Gmail.
             if source in ("slack", "messages", "messenger"):
                 archive_guard = " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at)"
             else:
-                # Also skip a thread archived or trashed in the last 10 minutes: Gmail's search lags a
-                # change by seconds, so a read right after it still lists the thread, and a message of
-                # it Bento had not seen yet arrives as a new row with no 'user:' reason to stop it.
+                # Gmail: a 'user:%' row is normally kept out so a truth pass never undoes Scott's own
+                # archive. But a confirmed, complete in:inbox pass IS Gmail's inbox truth: once that
+                # archive is older than the lag window AND no archive/trash action is still in flight for
+                # the thread (Bento has given up making it stick, or Gmail accepted it and silently kept
+                # the thread), a thread Gmail KEEPS listing has beaten Bento's stale archive -- let Gmail
+                # win and re-add it (a2800). The trailing 10-minute guard still holds for same-change lag:
+                # Gmail's search lags a change by seconds, and a message of a just-archived thread Bento
+                # had not seen yet arrives as a new row with no 'user:' reason to stop it.
                 archive_guard = (
-                    " AND (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%')"
+                    " AND ("
+                    " (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%')"
+                    " OR (inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')"
+                    " AND thread_id NOT IN (SELECT thread_id FROM actions"
+                    " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent')))"
+                    " )"
                     " AND thread_id NOT IN (SELECT thread_id FROM actions"
                     " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent', 'done')"
                     " AND created_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
@@ -270,17 +280,20 @@ class InboxMixin(_Base):
                     " AND message_id NOT IN (SELECT mid FROM _inbox_truth)",
                     [now, account, source, floor],
                 ).rowcount
-            # Enforce Scott's rule that the four action labels are inbox-only: a message that is not in
-            # the inbox (archived in Gmail, learned here) cannot carry @Action/@Waiting/@Read/@FYI. The
-            # sweep only re-scrapes a thread's latest row, so action labels stranded on archived/older
-            # messages would otherwise never clear -- this strips them for every non-inbox row, any age.
-            action_ph = ",".join("?" for _ in ACTION_LABEL_PATHS)
+            # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels
+            # (@Action/@Waiting/@Read/@FYI, his inbox-only rule) and the non-primary inbox categories
+            # (Promotions/Social/Updates/Forums/Purchases, the inbox tabs). category-truth only (un)links
+            # in-inbox rows, and the sweep re-scrapes just a thread's latest row, so a stale category
+            # stranded on an older, now-out-of-inbox message would otherwise keep the whole thread on the
+            # wrong tab even after Gmail moved it to Primary (a2800).
+            strip_paths = (*ACTION_LABEL_PATHS, *(CATEGORY_LABEL_PATHS[t] for t in NON_PRIMARY_CATEGORY_TOKENS))
+            strip_ph = ",".join("?" for _ in strip_paths)
             self._conn.execute(
                 "DELETE FROM message_labels WHERE label_id IN"  # noqa: S608 -- bound values
-                f" (SELECT id FROM labels WHERE path IN ({action_ph}))"
+                f" (SELECT id FROM labels WHERE path IN ({strip_ph}))"
                 " AND message_id IN (SELECT message_id FROM messages"
                 " WHERE account = ? AND source = ? AND in_inbox = 0)",
-                (*ACTION_LABEL_PATHS, account, source),
+                (*strip_paths, account, source),
             )
             self._conn.execute("DELETE FROM _inbox_truth")
             self._conn.commit()

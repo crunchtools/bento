@@ -1362,6 +1362,77 @@ def test_inbox_read_lagging_a_trash_does_not_bring_the_thread_back(store: Store)
     assert added == 0
 
 
+def _age_bento_archive(store: Store) -> None:
+    """Push every Bento archive/trash stamp and its action well past the 10-minute lag window, so a
+    complete pass reads them as settled rather than same-change lag."""
+    store._conn.execute(
+        "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
+    )
+    store._conn.execute(
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+    )
+    store._conn.commit()
+
+
+def test_stale_bento_archive_yields_to_gmail_inbox_truth(store: Store) -> None:
+    # Scott archived in Bento; Gmail accepted it (ok) but kept the thread in the inbox. A confirmed,
+    # complete in:inbox pass that still lists it, once the archive is past the lag window and no
+    # archive action is in flight, is Gmail's truth: let Gmail win and put the thread back (a2800).
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")
+    [act] = store.pending_actions("worker@example.com")
+    store.complete_action(act["id"], ok=True)
+
+    # Within the lag window the archive is respected: the pass must not resurrect it.
+    added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
+    assert added == 0
+    [(in_inbox, reason)] = store._conn.execute("SELECT in_inbox, inbox_reason FROM messages").fetchall()
+    assert (in_inbox, reason) == (0, "user:archive")
+
+    # Past the window, with the archive settled and nothing in flight, Gmail's listing wins.
+    _age_bento_archive(store)
+    added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
+    assert added == 1
+    [(in_inbox, reason)] = store._conn.execute("SELECT in_inbox, inbox_reason FROM messages").fetchall()
+    assert (in_inbox, reason) == (1, "inbox-truth")
+
+
+def test_gmail_truth_does_not_resurrect_while_an_archive_is_in_flight(store: Store) -> None:
+    # The archive is still queued for Gmail (Bento has not given up making it stick). Even past the lag
+    # window, a listing pass must leave it archived rather than fight the pending action.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")  # leaves a 'queued' archive action
+    store._conn.execute("UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
+    assert added == 0
+    [(in_inbox,)] = store._conn.execute("SELECT in_inbox FROM messages").fetchall()
+    assert in_inbox == 0
+
+
+def test_stale_category_on_an_out_of_inbox_message_clears_the_tab(store: Store) -> None:
+    # An older message of the thread sat in Updates; a newer one arrives and is in Primary, so the older
+    # one leaves the inbox. category-truth only (un)links in-inbox rows, so the stale Updates label on the
+    # out-of-inbox older message would strand the whole thread on the Updates tab. The inbox-truth pass
+    # strips inbox-only labels (actions AND categories) from non-inbox rows, so the tab follows Gmail (a2800).
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
+    store.set_category_truth("worker@example.com", "gmail", "Category/Updates", {"m1"}, floor="2000-01-01")
+    assert "Category/Updates" in [lbl.path for lbl in store.labels_for_thread(f"gmail:{_THREAD_HEX}")]
+
+    # A newer reply arrives; the complete read lists it (Primary) and no longer lists m1.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m3", _EML_MSG3)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m3"}, floor="2000-01-01", remove=True)
+    store.set_category_truth("worker@example.com", "gmail", "Category/Updates", set(), floor="2000-01-01")
+
+    # m3 is in the inbox, m1 is not, and the thread carries no non-primary category: it is Primary now.
+    membership = dict(store._conn.execute("SELECT message_id, in_inbox FROM messages").fetchall())
+    assert membership == {"gmail:m1": 0, "gmail:m3": 1}
+    assert "Category/Updates" not in [lbl.path for lbl in store.labels_for_thread(f"gmail:{_THREAD_HEX}")]
+
+
 def test_archived_view_is_out_of_the_inbox_and_not_trash(store: Store) -> None:
     from bento.eml import IngestMessage
 
