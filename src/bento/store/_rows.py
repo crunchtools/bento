@@ -242,43 +242,33 @@ def _name_column(rows: list[Any]) -> tuple[str, ...]:
     return _chat_name_column(rows, senders)
 
 
-def _dedupe_by_contact(names: list[str]) -> list[str]:
-    """Collapse one contact listed twice, keeping the fuller name. The sender column shortens a
-    display name to its first token (see ``_first_name``), so the same person can arrive once as a
-    bare "Mike" and once as the full "Mike Panetta" off the recipient line -- the short token is that
-    contact rendered short, so drop it and keep the full name. A single-token name is dropped only
-    when some OTHER, multi-word name's first word matches it (case-insensitive); two distinct
-    multi-word names that share a first name ("Mike Jones", "Mike Panetta") are different people and
-    both stay, as does a lone "me". Order is otherwise preserved (a2807)."""
-    fulls = [name for name in names if len(name.split()) > 1]
-    kept: list[str] = []
-    for name in names:
-        if len(name.split()) == 1 and any(full.split()[0].casefold() == name.casefold() for full in fulls):
-            continue
-        kept.append(name)
-    return kept
-
-
 def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
-    """Chat (Slack / Messages), like Gmail: the other party -- the DM contact or group members
-    from each line's recipients, or the channel chip when only Scott posted -- then "me" when
-    Scott took part. ``senders`` is the deduped oldest-first sender list from ``_name_column``."""
+    """Chat (Slack / Messages / Messenger), like Gmail: the other party -- the DM contact or group
+    members from each line's full sender name and recipients, or the channel chip when only Scott
+    posted -- then "me" when Scott took part. Names are kept in FULL (the sender column elsewhere
+    shortens to a first name; a contact that arrives both as a sender and on a recipient line would
+    otherwise read twice, e.g. "Mike, Mike Panetta") and deduped by exact name, oldest-first, so a
+    distinct one-word contact is never folded onto an unrelated fuller name (a2807). ``senders`` is
+    read only to tell whether Scott is in the thread and as the last-ditch fallback."""
     chat_rows = [row for row in rows if _is_chat(row)]
-    # The other parties, oldest-first: every non-"me" name on any line's recipients (to_line),
-    # deduped. The lists are tiny, so a membership check beats a side set.
-    others: list[str] = []
+    people: list[str] = []
+
+    def add(name: str) -> None:
+        name = name.strip()
+        if name and name != "me" and name not in people:
+            people.append(name)
+
     for row in chat_rows:
-        for raw in str(row["to_line"] or "").split(","):
-            recipient = raw.strip()
-            if recipient and recipient != "me" and recipient not in others:
-                others.append(recipient)
+        # Scott's own line: his account address, or the chat "self" marker.
+        is_me = str(row["from_address"]) == "self" or (
+            bool(row["from_address"]) and row["from_address"] == row["account"]
+        )
+        if not is_me:
+            add(str(row["from_name"] or ""))
+        for recipient in str(row["to_line"] or "").split(","):
+            add(recipient)
     # A channel only Scott posted in has no recipient to name it, so its chip stands in.
     channel = next((str(row["chip"]) for row in chat_rows if str(row["chip"] or "").startswith("#")), "")
-    people = [who for who in senders if who != "me"]
-    people.extend(name for name in others if name not in people)
-    # One contact can land twice -- short from the sender column, full from the to_line -- so fold
-    # the duplicate onto the fuller name before "me" is appended.
-    people = _dedupe_by_contact(people)
     if not people and channel:
         people.append(channel)
     if "me" in senders:
