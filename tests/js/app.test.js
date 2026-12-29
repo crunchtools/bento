@@ -147,6 +147,40 @@ test("thread card: the React button is shown for a chat message (Slack)", () => 
   assert.ok(buttonNamed(card, "React (coming soon)"), "the Slack card should render the react icon");
 });
 
+function nodesWithClass(root, cls) {
+  return walkNodes(root).filter((n) => String(n.className || "").split(/\s+/).indexOf(cls) !== -1);
+}
+
+test("thread card: the email-style \"to …\" recipient line is hidden on a Messages (text) bubble", () => {
+  global.currentThread = { thread_id: "messages:t1", source: "messages", account: "", messages: [{ source: "messages" }] };
+  const card = renderMessageCard(
+    { source: "messages", from_name: "Bob", recipients: { to: [{ name: "Scott", address: "+15551234567" }] } },
+    true, false
+  );
+  assert.equal(nodesWithClass(card, "bento-msg__meta").length, 0, "Messages bubbles omit the meta/recipient button");
+  assert.equal(nodesWithClass(card, "bento-msg__to").length, 0, "Messages bubbles omit the \"to …\" line");
+});
+
+test("thread card: Slack keeps the \"to …\" recipient line (the shared email-shaped presentation, a2769)", () => {
+  // Only Google Messages drops the line; Slack and Gmail keep it, so Slack's "to <DM member>" stays.
+  global.currentThread = { thread_id: "slack:t1", source: "slack", account: "", messages: [{ source: "slack" }] };
+  const card = renderMessageCard(
+    { source: "slack", from_name: "Bob", recipients: { to: [{ name: "Rhenshal", address: "U123" }] } },
+    true, false
+  );
+  assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "Slack bubbles keep the \"to …\" line");
+});
+
+test("thread card: the email-style \"to …\" recipient line still renders on a Gmail bubble with a recipient", () => {
+  global.currentThread = { thread_id: "gmail:t1", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
+  const card = renderMessageCard(
+    { source: "gmail", from_name: "Alice", from_address: "a@example.com", recipients: { to: [{ name: "Scott", address: "scott@x.com" }] } },
+    true, false
+  );
+  assert.equal(nodesWithClass(card, "bento-msg__meta").length, 1, "email bubbles keep the meta/recipient button");
+  assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "email bubbles keep the \"to …\" line");
+});
+
 test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
   global.currentThread = { thread_id: "gmail:abc", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
   const toolbar = messageToolbar();

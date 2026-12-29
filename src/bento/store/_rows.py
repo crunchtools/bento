@@ -242,6 +242,23 @@ def _name_column(rows: list[Any]) -> tuple[str, ...]:
     return _chat_name_column(rows, senders)
 
 
+def _dedupe_by_contact(names: list[str]) -> list[str]:
+    """Collapse one contact listed twice, keeping the fuller name. The sender column shortens a
+    display name to its first token (see ``_first_name``), so the same person can arrive once as a
+    bare "Mike" and once as the full "Mike Panetta" off the recipient line -- the short token is that
+    contact rendered short, so drop it and keep the full name. A single-token name is dropped only
+    when some OTHER, multi-word name's first word matches it (case-insensitive); two distinct
+    multi-word names that share a first name ("Mike Jones", "Mike Panetta") are different people and
+    both stay, as does a lone "me". Order is otherwise preserved (a2807)."""
+    fulls = [name for name in names if len(name.split()) > 1]
+    kept: list[str] = []
+    for name in names:
+        if len(name.split()) == 1 and any(full.split()[0].casefold() == name.casefold() for full in fulls):
+            continue
+        kept.append(name)
+    return kept
+
+
 def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
     """Chat (Slack / Messages), like Gmail: the other party -- the DM contact or group members
     from each line's recipients, or the channel chip when only Scott posted -- then "me" when
@@ -259,6 +276,9 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
     channel = next((str(row["chip"]) for row in chat_rows if str(row["chip"] or "").startswith("#")), "")
     people = [who for who in senders if who != "me"]
     people.extend(name for name in others if name not in people)
+    # One contact can land twice -- short from the sender column, full from the to_line -- so fold
+    # the duplicate onto the fuller name before "me" is appended.
+    people = _dedupe_by_contact(people)
     if not people and channel:
         people.append(channel)
     if "me" in senders:
