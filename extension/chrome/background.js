@@ -616,11 +616,21 @@ async function drainMessengerActions(address) {
   for (const action of actions) {
     const cid = messengerCidOf(action.thread_id);
     const isReact = action.action === "react";
-    // Unarchive drives the /archived/ list, so it does NOT need a tab showing this conversation or holding its
-    // row (an archived chat has neither) -- any answering Messenger tab can navigate there (a2795 bug 1).
-    const tabId = action.action === "unarchive"
-      ? (pickMessengerTab(tabs, cid, isReact) ?? (tabs[0] && tabs[0].tabId))
-      : pickMessengerTab(tabs, cid, isReact);
+    // Unarchive navigates the whole tab to /archived/, so it does NOT need a tab showing this conversation or
+    // holding its row (an archived chat has neither). Prefer a tab NOT sitting in an open conversation (so we
+    // don't yank Scott's live chat out from under him), then any tab with a grid, then any answering tab.
+    let tabId;
+    if (action.action === "unarchive") {
+      // Prefer a tab NOT in an open conversation (navigating it to /archived/ never yanks Scott's live chat);
+      // only fall back to a conversation tab when nothing else will do.
+      const pick = tabs.find((t) => !t.openCid && t.hasGrid)
+        || tabs.find((t) => !t.openCid)
+        || tabs.find((t) => t.hasGrid)
+        || tabs[0];
+      tabId = pick && pick.tabId;
+    } else {
+      tabId = pickMessengerTab(tabs, cid, isReact);
+    }
     if (tabId === undefined) {
       // No open tab shows this conversation -> hold it (retry), never fail. Numeric-only diag.
       workerDiag("messenger-route", { step: "no-tab", react: isReact ? 1 : 0, tabCount: tabs.length });
@@ -935,14 +945,11 @@ function runSlackBackfill() {
 // Send one chat draft through an open tab's composer (Slack or Messenger): best-effort, verifies, fails
 // safe. Posts ``msgType`` to the first matching tab, injecting ``injectFiles`` and retrying once if the
 // content script isn't there. The content script verifies the thread and the composer-cleared postcondition.
-function sendChatDraft(match, msgType, injectFiles, draft) {
+function sendChatDraft(match, msgType, injectFiles, draft, tabIdOverride) {
   return new Promise((resolve) => {
-    chrome.tabs.query({ url: match }, (tabs) => {
-      if (chrome.runtime.lastError || !tabs || !tabs.length) {
-        resolve({ ok: false, error: "no open tab" });
-        return;
-      }
-      const tabId = tabs[0].id;
+    // Messenger routes the send to a chosen tab (one SHOWING the conversation, or whose Chats grid holds its
+    // row -- never one parked on /archived/ or /requests/, which have no Chats grid); Slack keeps the first tab.
+    function withTab(tabId) {
       chrome.tabs.sendMessage(tabId, { type: msgType, draft: draft }, (resp) => {
         if (chrome.runtime.lastError || !resp) {
           // Inject and retry once.
@@ -963,6 +970,17 @@ function sendChatDraft(match, msgType, injectFiles, draft) {
         }
         resolve({ ok: !!resp.ok, error: resp.error || "" });
       });
+    }
+    if (tabIdOverride !== undefined && tabIdOverride !== null) {
+      withTab(tabIdOverride);
+      return;
+    }
+    chrome.tabs.query({ url: match }, (tabs) => {
+      if (chrome.runtime.lastError || !tabs || !tabs.length) {
+        resolve({ ok: false, error: "no open tab" });
+        return;
+      }
+      withTab(tabs[0].id);
     });
   });
 }
@@ -1022,7 +1040,20 @@ async function drainSends() {
         if (gmailTabs.has(address)) {
           r = await sendGmailInTab(gmailTabs.get(address), draft);
         } else if (address === MESSENGER_ACCOUNT) {
-          r = await sendChatDraft(MESSENGER_MATCH, "BENTO_SEND_MESSENGER", ["common.js", "messenger-content.js"], draft);
+          // Route the send to a tab that can reach the conversation: one already showing it, else one whose
+          // Chats grid holds its row, else any tab with a Chats grid. A tab parked on /archived/ or /requests/
+          // has no Chats grid, so it is never chosen. A brand-new message (no cid) just needs a Chats grid.
+          // No usable tab -> HOLD (retry), never send into the wrong view (a2795 M03, Prime live-QE).
+          const cid = messengerCidOf(draft.thread_id);
+          const mtabs = await probeMessengerTabs();
+          const tabId = cid
+            ? pickMessengerTab(mtabs, cid, true)
+            : (mtabs.find((t) => t.hasGrid) || {}).tabId;
+          if (tabId === undefined) {
+            r = { ok: false, retry: true, error: "waiting for a Messenger tab on the Chats list" };
+          } else {
+            r = await sendChatDraft(MESSENGER_MATCH, "BENTO_SEND_MESSENGER", ["common.js", "messenger-content.js"], draft, tabId);
+          }
         } else {
           r = await sendChatDraft(SLACK_MATCH, "BENTO_SEND_SLACK", ["common.js", "slack-content.js"], draft);
         }

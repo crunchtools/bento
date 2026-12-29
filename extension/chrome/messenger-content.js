@@ -1603,6 +1603,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var BACKFILL_SETTLE_MS = 200;   // poll interval while a conversation opens
   var BACKFILL_OPEN_TICKS = 15;   // ~3s cap waiting for a conversation's articles to render
   var BACKFILL_SCROLL_HOPS = 25;  // scroll the list up to this many pages hunting a row that isn't rendered
+  var ARCHIVED_READY_TICKS = 40;  // wait up to ~8s (x BACKFILL_SETTLE_MS) for /archived/ to route and render
   var BACKFILL_WATCHDOG_MS = 60 * 1000; // a sweep still "busy" past this is presumed hung; reset it
   var walkingBack = false;
   var actionBusy = false;         // an apply/react is running in this tab; the backfill pauses so it can't navigate away (#17)
@@ -1862,16 +1863,34 @@ function bentoMsgrReactionItem(menu, emoji) {
     }
     return null;
   }
-  // Go to /archived/ (if not already there) and scroll its list until this conversation's row renders; resolve
-  // the anchor or null. Bounded, like scrollRowIntoView.
+  // The Archived list's own scroller ([role=grid][aria-label="Archived chats"]), never the stale Chats grid.
+  function archivedScroller() {
+    return nearestScroller(q(document, '[role="grid"][aria-label="Archived chats"]'));
+  }
+  // The Archived view has actually ROUTED and rendered: the URL is /archived/ AND its grid (or a row link) is
+  // present. navTo kicks an async SPA route, so we must wait for this before searching (a2795, Prime live-QE).
+  function archivedViewReady() {
+    return location.pathname.indexOf("/archived") === 0
+      && !!(q(document, '[role="grid"][aria-label="Archived chats"]') || archivedRowAnchor(""));
+  }
+  // Go to /archived/ (if not already there), WAIT for it to render, then scroll ITS list until this
+  // conversation's row appears; resolve the anchor or null. Bounded.
   function waitArchivedRow(cid) {
     if (location.pathname.indexOf("/archived") !== 0) navTo("/archived/");
     return new Promise(function (resolve) {
       var hops = 0;
+      var ready = 0;
       (function reach() {
+        // First wait for the SPA to route to /archived/ and paint its grid -- searching the old Chats DOM in
+        // the same tick (before the route lands) always missed and resolved null -> code 3 (Prime live-QE).
+        if (!archivedViewReady()) {
+          if (++ready >= ARCHIVED_READY_TICKS) { resolve(null); return; }
+          setTimeout(reach, BACKFILL_SETTLE_MS);
+          return;
+        }
         var a = archivedRowAnchor(cid);
         if (a) { resolve(a); return; }
-        var el = chatListScroller();
+        var el = archivedScroller();
         if (hops >= BACKFILL_SCROLL_HOPS || (el && el.scrollTop + el.clientHeight >= el.scrollHeight)) {
           resolve(null); return;
         }
@@ -1883,11 +1902,16 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
   // Drive the archived row's menu. ``control.label`` is the item to click ("Unarchive chat"); ``control.exclude``
   // guards it off "Delete chat". REAL pointer clicks -- these buttons ignore a synthetic .click(). Codes match
-  // driveRowAction: 0 clicked, 1 dry-run found, 2 not found, 3 could-not-open-list (hold/retry), 4 click-failed.
+  // driveRowAction: 0 clicked, 1 dry-run found, 2 not found, 3 could-not-reach-list (hold/retry), 4 click-failed.
+  // IDEMPOTENT: if the archived list rendered but this chat has no row, it is already unarchived -> report done,
+  // never retry, so a duplicate/stale unarchive can't loop forever re-navigating tabs (a2795, Prime live-QE).
+  // Restores the tab to where it was afterwards, so it is never stranded on /archived/ (which strips the Chats
+  // grid other actions need).
   function driveUnarchive(cid, control, dryRun) {
+    var startPath = location.pathname + location.search;
     return waitArchivedRow(cid).then(function (a) {
       var row = a && a.closest ? a.closest('[role="row"]') : null;
-      if (!row) return location.pathname.indexOf("/archived") === 0 ? 2 : 3;
+      if (!row) return archivedViewReady() ? (dryRun ? 1 : 0) : 3; // row absent on a rendered list = already done
       try {
         ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
           row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
@@ -1906,6 +1930,11 @@ function bentoMsgrReactionItem(menu, emoji) {
           }, APPLY_MENU_SETTLE_MS);
         }, APPLY_MENU_SETTLE_MS);
       });
+    }).then(function (code) {
+      if (location.pathname.indexOf("/archived") === 0 && startPath.indexOf("/archived") !== 0) {
+        navTo(startPath || "/"); // don't leave the tab parked on /archived/
+      }
+      return code;
     });
   }
 
@@ -2035,6 +2064,51 @@ function bentoMsgrReactionItem(menu, emoji) {
     try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (e) { void e; }
   }
 
+  // First VISIBLE clickable control matching `re` -- controlMatching ignores visibility, so the Mute dialog's
+  // hidden twin of its "Next" button (aria-label, no text, display:none, and so no client rects) could shadow
+  // the one Scott can see. Filter to elements with layout boxes (a2795 M21, Prime live-QE).
+  function dialogButtonTarget(container, re, excludeRe) {
+    return controlMatching(container, re, excludeRe, function (el) {
+      try { return !!(el && el.getClientRects && el.getClientRects().length); } catch (e) { void e; return false; }
+    });
+  }
+
+  // The Mute dialog's duration choice ("Until I turn it back on") is an <input type=radio> labeled by sibling
+  // text, which controlMatching (buttons/menuitems/links only) can never find. Match the radio by its label --
+  // a <label for=id>, an enclosing <label>, or its row text -- and return the label/row to click, which
+  // actuates the radio more reliably than the bare input (a2795 M21, Prime live-QE). Also covers role=radio.
+  function dialogRadioTarget(container, re) {
+    if (!container || !container.querySelectorAll) return null;
+    var cands = container.querySelectorAll('input[type="radio"],[role="radio"],[role="menuitemradio"]');
+    for (var i = 0; i < cands.length; i++) {
+      var el = cands[i];
+      var lbl = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+      if (!lbl && el.id && typeof CSS !== "undefined" && CSS.escape) {
+        var forLbl = q(container, 'label[for="' + CSS.escape(el.id) + '"]');
+        if (forLbl) lbl = (forLbl.textContent || "").trim();
+      }
+      if (!lbl && el.closest) {
+        var wrap = el.closest("label");
+        if (wrap) lbl = (wrap.textContent || "").trim();
+      }
+      if (!lbl && el.closest) {
+        var rowEl = el.closest('li,[role="row"],div');
+        if (rowEl) lbl = (rowEl.innerText || rowEl.textContent || "").trim();
+      }
+      if (re.test(lbl)) return (el.closest && el.closest("label")) || el;
+    }
+    return null;
+  }
+
+  // Synthetic Escape does NOT dismiss the Mute dialog (a2795 M21, Prime live-QE): a failed walk would leave it
+  // open in Scott's tab. Click the dialog's own Close/Cancel; fall back to Escape for menus.
+  function closeDialog() {
+    var dlg = q(document, '[role="dialog"]');
+    var closeBtn = dlg ? dialogButtonTarget(dlg, /^\s*(close|cancel)\s*$/i) : null;
+    if (closeBtn && realClick(closeBtn)) return;
+    closeMenu();
+  }
+
   // Click a SEQUENCE of dialog buttons in order (the "Report spam" flow's Other -> Spam -> Submit),
   // each in the current [role=dialog] after a settle, resolving 0 once all land or 6 the moment one is
   // missing (the flow changed shape -- stop rather than click a wrong button). Only ever reached with
@@ -2049,10 +2123,11 @@ function bentoMsgrReactionItem(menu, emoji) {
         var menus = document.querySelectorAll('[role="menu"]');
         container = menus.length ? menus[menus.length - 1] : null;
       }
-      var btn = container ? controlMatching(container, steps[i]) : null;
-      // REAL pointer clicks: the Mute dialog's radios and its Next/Mute buttons ignore a synthetic .click()
-      // (a2795 M21, Prime live-QE).
-      if (!btn || !realClick(btn)) { closeMenu(); resolve(6); return; }
+      // A step is a visible button (Next, Mute) OR a radio by its label ("Until I turn it back on"). Prefer a
+      // button; fall back to the radio matcher. REAL pointer clicks: the Mute dialog's radios and Next/Mute
+      // buttons ignore a synthetic .click() (a2795 M21, Prime live-QE).
+      var btn = container ? (dialogButtonTarget(container, steps[i]) || dialogRadioTarget(container, steps[i])) : null;
+      if (!btn || !realClick(btn)) { closeDialog(); resolve(6); return; }
       walkDialogSteps(steps, i + 1, resolve);
     }, APPLY_MENU_SETTLE_MS);
   }
@@ -2143,7 +2218,9 @@ function bentoMsgrReactionItem(menu, emoji) {
           // complete path and fail fast with a clear reason, even on a dry-run, rather than holding ~20x behind a
           // false "tab wasn't ready" that costs a QA cycle each time (a2795, Prime QA).
           var retry = result === 3;
-          var err = result === 2 ? "control not found: " + act.action : "messenger control not actuated";
+          var err = result === 2 ? "control not found: " + act.action
+            : result === 3 ? (act.action === "unarchive" ? "couldn't reach the archived list" : "messenger row not rendered")
+            : "messenger control not actuated";
           report(result, ok, retry, ok ? "" : err);
         });
       });

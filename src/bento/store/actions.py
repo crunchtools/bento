@@ -75,7 +75,7 @@ class ActionsMixin(_Base):
         "spam",
     )
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912, PLR0915 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...)
+    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
@@ -205,6 +205,26 @@ class ActionsMixin(_Base):
                 and self._messenger_thread_id(thread_id) is not None
             ):
                 state = "queued"
+            # Collapse a duplicate queued Messenger mirror action on the same thread+verb into the one already
+            # in flight: a second unarchive/mute/... while one is pending would otherwise each drive the tab
+            # (unarchive re-navigates it to /archived/ forever). The local effect above already re-applied
+            # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE).
+            if state == "queued" and source == "messenger":
+                dup = self._conn.execute(
+                    "SELECT id FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
+                    " ORDER BY id DESC LIMIT 1",
+                    (thread_id, action),
+                ).fetchone()
+                if dup is not None:
+                    self._conn.commit()
+                    return {
+                        "id": int(dup["id"]),
+                        "action": action,
+                        "thread_id": thread_id,
+                        "account": account,
+                        "gmail_thread_ids": gmail_thread_ids,
+                        "state": "queued",
+                    }
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
                 " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",

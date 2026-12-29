@@ -110,6 +110,30 @@ def test_unarchive_queues_for_the_extension_when_the_mirror_is_on(store: Store) 
     assert pending[-1]["dry_run"] is True  # dry-run until confirmed live, like the other Messenger mirrors
 
 
+def _queued_count(store: Store, action: str) -> int:
+    row = store._conn.execute(
+        "SELECT COUNT(*) AS n FROM actions WHERE action = ? AND state IN ('queued', 'sent')", (action,)
+    ).fetchone()
+    return int(row["n"])
+
+
+def test_duplicate_queued_messenger_action_collapses_into_the_one_in_flight(store: Store) -> None:
+    # A second unarchive (or mute, archive, ...) on the same thread while one is still pending must not queue a
+    # second mirror -- each would drive the tab (unarchive re-navigates it to /archived/ forever). The dup is
+    # collapsed into the id already in flight (a2795, Prime live-QE: harmful 439 retry-loop).
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    store.perform_action("archive", f"messenger:{_CID}")
+    first = store.perform_action("unarchive", f"messenger:{_CID}")
+    assert first is not None and first["state"] == "queued"
+    assert _queued_count(store, "unarchive") == 1
+    second = store.perform_action("unarchive", f"messenger:{_CID}")
+    assert second is not None
+    assert second["id"] == first["id"]  # merged into the in-flight action, not a new one
+    assert second["state"] == "queued"
+    assert _queued_count(store, "unarchive") == 1  # still exactly one queued, no duplicate
+
+
 def test_unarchive_is_refused_off_the_chat_sources(store: Store) -> None:
     # Gmail's inbox membership is owned by its own label state, so Bento refuses a local unarchive there.
     _, threads, _ = store.upsert_messages(
