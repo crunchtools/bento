@@ -319,3 +319,54 @@ test("Messages apply survives one action whose probe throws and keeps draining t
   assert.equal(byId[1].dry_run, true); // the others probed normally
   assert.equal(byId[3].dry_run, true);
 });
+
+// A worker with no Gmail tabs and one Slack tab, recording which message types the Slack tab is sent.
+// Lets us assert whether syncInboxes pokes the read-only Slack web-API backfill (BENTO_SLACK_BACKFILL).
+// The Slack DOM scrape only sees the open conversation, so a sweep that skipped the backfill left Slack
+// refreshing solely on its own 30-min alarm -- a manual Resync (syncInboxes(true)) never reached it.
+function loadSweepWorker(slackSent) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const SLACK_MATCH = "https://app.slack.com/*";
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
+    scripting: { executeScript: (_opts, cb) => cb && cb() },
+    storage: {
+      local: { get: noop, set: () => Promise.resolve() },
+      session: { get: () => Promise.resolve({}), set: () => Promise.resolve() },
+    },
+    tabs: {
+      // Only the Slack-match query returns a tab; every Gmail / startup query gets nothing, so the
+      // Gmail sweep does nothing and only the Slack backfill poke is observable.
+      query: (filter, cb) => cb(filter && filter.url === SLACK_MATCH ? [{ id: 99 }] : []),
+      sendMessage: (tabId, message, cb) => {
+        if (message && message.type) slackSent.push(message.type);
+        if (cb) cb();
+      },
+      reload: noop,
+    },
+  };
+  const fetch = () => Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({}) });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return context;
+}
+
+test("syncInboxes(true): a full sweep pokes the Slack web-API backfill", async () => {
+  const slackSent = [];
+  const worker = loadSweepWorker(slackSent);
+  await worker.syncInboxes(true);
+  assert.ok(slackSent.includes("BENTO_SLACK_BACKFILL"), "a full sweep must poke the Slack backfill");
+});
+
+test("syncInboxes(false): a quick sweep leaves Slack alone", async () => {
+  const slackSent = [];
+  const worker = loadSweepWorker(slackSent);
+  await worker.syncInboxes(false);
+  assert.ok(!slackSent.includes("BENTO_SLACK_BACKFILL"), "a quick sweep must not poke the Slack backfill");
+});

@@ -213,6 +213,22 @@ def test_slack_reply_draft_names_its_conversation_for_the_send_guard(app: BentoA
     assert thread["slack_channel"] == "1735241234.001200"
 
 
+def test_slack_reply_draft_on_a_derived_thread_has_no_conversation(app: BentoApp) -> None:
+    # A derived/placeholder thread ("slack:derived:…") is Bento-synthesised, not a real Slack channel
+    # or ts, so there is nothing to post a reply into: slack_channel must stay empty (the guard then
+    # falls back to the workspace match rather than claiming a conversation).
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_slack_thread(app, "derived:abc123")
+    draft = json.loads(
+        app.handle(
+            "POST", "/api/drafts", None, json.dumps({"kind": "reply", "thread_id": "slack:derived:abc123"}).encode()
+        ).body
+    )
+    assert draft["source"] == "slack"
+    assert draft["slack_channel"] == ""
+
+
 def test_gmail_reply_draft_has_no_slack_channel(app: BentoApp) -> None:
     # The guard is Slack-only: a non-Slack reply never carries a slack_channel.
     _approve_account(app, "gmail", "you@example.com")
