@@ -396,8 +396,9 @@
   function renderSidebar() {
     folderList.textContent = "";
     folderList.appendChild(allInboxesNavItem());
-    // Archived, Spam and Trash across every account and platform, right under All inboxes.
-    [["archived", "Archived"], ["spam", "Spam"], ["trash", "Trash"]].forEach(function (pair) {
+    // Archived, Spam and Trash across every account and platform, right under All inboxes. Requests is
+    // the Messenger message-request folder ("You may know" + Spam), which the inbox and counts hide.
+    [["archived", "Archived"], ["requests", "Requests"], ["spam", "Spam"], ["trash", "Trash"]].forEach(function (pair) {
       const item = el("li", "pf-v6-c-nav__item");
       item.setAttribute("role", "listitem");
       const link = el("button", "pf-v6-c-nav__link");

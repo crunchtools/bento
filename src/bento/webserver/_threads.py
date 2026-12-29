@@ -112,6 +112,11 @@ class ThreadsMixin(_Base):
                     )
                 elif folder == "archived":
                     rows = self._store.list_threads(limit, since=since, accounts=accounts, view="archived")
+                elif folder == "requests":
+                    # The Messenger message-request folder ("You may know" + Spam), kept out of the inbox.
+                    rows = self._store.list_threads(
+                        limit, source="messenger", since=since, accounts=accounts, view="requests"
+                    )
                 else:
                     rows = self._store.list_threads(limit, inbox_only=inbox_only, since=since, accounts=accounts)
         return _json(
@@ -160,6 +165,12 @@ class ThreadsMixin(_Base):
             # Representative sender's avatar URL ('' = coloured initial). The UI loads it via
             # /api/avatar (Bento-cached bytes), never Slack's CDN directly.
             "avatar_url": row.avatar_url,
+            # Messenger message-request class: '' ordinary, 'request' ("You may know"), 'spam'. Drives
+            # the Requests folder and keeps the thread out of the main inbox.
+            "request": row.request,
+            # Whether this is an e2ee Messenger chat: the web greys "Report spam" off a non-e2ee thread
+            # (Messenger only takes a spam report on encrypted chats).
+            "e2ee": row.e2ee,
             "labels": [_chip_json(label) for label in thread_labels if label.path not in RESERVED_LABEL_PATHS],
             "categories": [
                 CATEGORY_PATH_TOKENS[label.path] for label in thread_labels if label.path in CATEGORY_PATH_TOKENS
@@ -219,6 +230,9 @@ class ThreadsMixin(_Base):
             # back as ``before=`` to load the next older page.
             "message_count": detail.message_count,
             "older_cursor": detail.older_cursor,
+            # Whether this open thread is an e2ee Messenger chat: the toolbar greys "Report spam" off a
+            # non-e2ee chat (matching the list row), so currentThread must carry it (a2795 live-QE #8).
+            "e2ee": detail.e2ee,
             "messages": [
                 {
                     "message_id": m.message_id,
@@ -236,6 +250,8 @@ class ThreadsMixin(_Base):
                     "body_html": m.body_html,
                     "eml": m.eml,
                     "reactions": list(m.reactions),
+                    # The quoted message this one replies to (Messenger), for the small quote above the reply.
+                    "reply_to": m.reply_to,
                     "permalink": m.permalink,
                     "avatar_url": m.avatar_url,
                     # Per-message summary for the Summary tab (summary of THIS message, "" until the

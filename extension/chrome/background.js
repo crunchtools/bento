@@ -481,8 +481,10 @@ let draining = false;
 // Apply one chunk of actions in the tab and POST the per-action outcome to the server. A report network
 // error is swallowed: the actions stay 'sent' and the next drain re-reports after the server's reclaim
 // window, so a dropped report is never a lost action.
-async function applyAndReport(tabId, chunk, holdOnNoResponse) {
-  const results = await sendApply(tabId, chunk, holdOnNoResponse);
+// POST per-action outcomes to the server. Best-effort: a dropped report leaves the actions 'sent' and the
+// next drain re-reports them after the server's reclaim window, so there is nothing to recover here. Shared
+// by the row-menu apply path and the Messenger react path, which send differently but report the same way.
+async function reportActionResults(results) {
   try {
     await bentoFetch(ACTIONS_REPORT_PATH, {
       method: "POST",
@@ -490,10 +492,12 @@ async function applyAndReport(tabId, chunk, holdOnNoResponse) {
       body: JSON.stringify({ results: results })
     });
   } catch (err) {
-    // Best-effort: a dropped report leaves the actions 'sent' and the next drain re-reports them after the
-    // server's reclaim window, so there is nothing to recover here.
     void err;
   }
+}
+
+async function applyAndReport(tabId, chunk, holdOnNoResponse) {
+  await reportActionResults(await sendApply(tabId, chunk, holdOnNoResponse));
 }
 
 // Apply the queued actions for one account inside its open tab, then report the per-action outcome to the
@@ -515,11 +519,155 @@ async function applyForAccount(tabId, address, holdOnNoResponse = false) {
     return;
   }
   if (!actions.length) return;
+  // A react is a message-level Messenger write with its own content-script handler, so each goes out on
+  // BENTO_REACT_MESSENGER and is reported on its own; the row-menu actions (archive/unread/mute/delete/spam)
+  // ride BENTO_APPLY_ACTIONS. Only Messenger queues reacts, so for Gmail/Messages this split is a no-op.
+  const reacts = actions.filter((a) => a.action === "react");
+  const rest = actions.filter((a) => a.action !== "react");
+  for (const react of reacts) await reportActionResults(await sendReact(tabId, react));
+  if (!rest.length) return;
   if (holdOnNoResponse) {
-    for (const action of actions) await applyAndReport(tabId, [action], true);
+    // The Messages mirror applies and reports ONE action at a time (each probe can take seconds; a whole-
+    // batch timeout would strand the lot in 'sent'). A transport miss comes back retry:true, held not failed.
+    for (const action of rest) await applyAndReport(tabId, [action], true);
     return;
   }
-  await applyAndReport(tabId, actions, false);
+  // Gmail, and the Messenger row-menu actions: one whole-batch apply-and-report.
+  await applyAndReport(tabId, rest, false);
+}
+
+// The conversation id out of a Messenger thread_id ("messenger:<cid>" -> "<cid>").
+function messengerCidOf(threadId) {
+  const tid = String(threadId || "");
+  return tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : tid;
+}
+
+// Probe every open, non-discarded messenger.com tab ONCE: which conversation it currently shows and which
+// conversation rows its Chats grid holds. A stale pre-reload content script (no BENTO_MSGR_PROBE handler)
+// never answers, so it is skipped -- exactly as the Messages ping does. Returns
+// [{tabId, openCid, rowCids:Set, hasGrid}]; used to route each queued action to a tab that can actually see
+// its conversation instead of the first tab found, which might be parked on /requests/ (a2795 live-QE #12).
+async function probeMessengerTabs() {
+  const tabs = await new Promise((resolve) => {
+    chrome.tabs.query({ url: MESSENGER_MATCH }, (found) => {
+      resolve(chrome.runtime.lastError ? [] : (found || []).filter((tab) => !tab.discarded));
+    });
+  });
+  const out = [];
+  for (const tab of tabs) {
+    const probe = await new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => { if (!done) { done = true; resolve(null); } }, PING_TIMEOUT_MS);
+      chrome.tabs.sendMessage(tab.id, { type: "BENTO_MSGR_PROBE" }, (resp) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(chrome.runtime.lastError || !resp || !resp.ok ? null : resp);
+      });
+    });
+    if (probe) {
+      out.push({
+        tabId: tab.id,
+        openCid: probe.openCid || "",
+        rowCids: new Set(Array.isArray(probe.rowCids) ? probe.rowCids : []),
+        hasGrid: !!probe.hasGrid,
+      });
+    }
+  }
+  return out;
+}
+
+// Pick the tabId that can drive an action against conversation ``cid``, or undefined when none can. A react
+// targets a message bubble, so a tab already SHOWING the conversation is ideal (its bubbles are rendered);
+// failing that, any tab whose Chats grid holds the row. The row may be virtualized out of the ~21-row window,
+// so finally any tab WITH a Chats grid will do -- the content script scrolls the list to surface the row
+// (a2795 live-QE #16). Only a tab with no grid at all (e.g. parked on /requests/) is unusable; when none has
+// a grid we return undefined and the caller holds the action rather than failing it.
+function pickMessengerTab(tabs, cid, isReact) {
+  if (isReact) {
+    const showing = tabs.find((t) => t.openCid === cid);
+    if (showing) return showing.tabId;
+  }
+  const withRow = tabs.find((t) => t.rowCids.has(cid));
+  if (withRow) return withRow.tabId;
+  const withGrid = tabs.find((t) => t.hasGrid);
+  return withGrid ? withGrid.tabId : undefined;
+}
+
+// Drain the Messenger account's queued actions, routing EACH to a tab that can see its conversation (not the
+// first messenger.com tab found). A conversation no open tab shows is HELD (retry:true), never failed -- the
+// tab may just be on a different view, and a dry-run must never be burned by routing (a2795 live-QE #12). A
+// react goes out on its own handler; the row-menu actions ride BENTO_APPLY_ACTIONS, one at a time.
+async function drainMessengerActions(address) {
+  let actions = [];
+  try {
+    const res = await bentoFetch(ACTIONS_PENDING_PATH + "?account=" + encodeURIComponent(address));
+    if (!res.ok) return;
+    const payload = await res.json();
+    actions = Array.isArray(payload.actions) ? payload.actions : [];
+  } catch (err) {
+    return;
+  }
+  if (!actions.length) return;
+  const tabs = await probeMessengerTabs();
+  for (const action of actions) {
+    const cid = messengerCidOf(action.thread_id);
+    const isReact = action.action === "react";
+    const tabId = pickMessengerTab(tabs, cid, isReact);
+    if (tabId === undefined) {
+      // No open tab shows this conversation -> hold it (retry), never fail. Numeric-only diag.
+      workerDiag("messenger-route", { step: "no-tab", react: isReact ? 1 : 0, tabCount: tabs.length });
+      await reportActionResults([
+        { id: action.id, ok: false, retry: true, error: "no open Messenger tab shows this conversation" },
+      ]);
+      continue;
+    }
+    // Which tab was chosen, so a wrong-tab route is visible without logging any content (a2795 live-QE #16b).
+    const pickedIdx = tabs.findIndex((t) => t.tabId === tabId);
+    const chosen = tabs[pickedIdx];
+    workerDiag("messenger-route", {
+      step: "picked", react: isReact ? 1 : 0, tabIndex: pickedIdx, tabCount: tabs.length,
+      hasGrid: chosen && chosen.hasGrid ? 1 : 0, rowFound: chosen && chosen.rowCids.has(cid) ? 1 : 0,
+    });
+    if (isReact) {
+      await reportActionResults(await sendReact(tabId, action));
+    } else {
+      // Hold on a transport miss (like the Messages mirror): a dry-run or a reload race must not fail-and-
+      // roll-back a Messenger write on a dropped reply.
+      await applyAndReport(tabId, [action], true);
+    }
+  }
+}
+
+// Ask the Messenger tab to react to one message; resolve a single per-action result. A missing tab or
+// timeout resolves as failed (no retry: a react never double-fires). dry_run rides through so the content
+// script finds and verifies the emoji without clicking.
+function sendReact(tabId, action) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      resolve([{ id: action.id, ok: false, error: "react timed out" }]);
+    }, ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS);
+    const react = {
+      thread_id: action.thread_id,
+      source_message_id: action.source_message_id,
+      emoji: action.emoji,
+      dry_run: action.dry_run,
+      remove: action.remove,
+    };
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_REACT_MESSENGER", react: react }, (resp) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (chrome.runtime.lastError || !resp) {
+        resolve([{ id: action.id, ok: false, error: "no response from tab" }]);
+        return;
+      }
+      resolve([{ id: action.id, ok: !!resp.ok, error: resp.error || "" }]);
+    });
+  });
 }
 
 // Ask the tab's content script to apply the actions; resolve its per-action results. A transport miss
@@ -585,12 +733,9 @@ async function drainActions() {
   if (!accounts.length) return;
   draining = true;
   try {
-    // Gmail accounts drain in their own signed-in Gmail tabs; the Messages account (step 3) drains in
-    // the open Messages tab. An account whose tab isn't open is simply skipped -- its actions stay
-    // queued (held), never fetched, so a closed tab never fails them (the hold contract).
-    // Messenger is read-only: the server never queues a messenger action (its mirror is Messages-only),
-    // so it should never reach pending-accounts -- filter it out defensively so a stray one is never
-    // routed to a tab as though it were a Gmail account.
+    // Gmail accounts drain in their own signed-in Gmail tabs; the Messages and Messenger accounts drain
+    // in the tab Scott already has open. An account whose tab isn't open is simply skipped -- its actions
+    // stay queued (held), never fetched, so a closed tab never fails them (the hold contract).
     const gmailAccounts = accounts.filter((a) => a !== MESSAGES_ACCOUNT && a !== MESSENGER_ACCOUNT);
     if (gmailAccounts.length) {
       const tabs = await openGmailTabs();
@@ -607,6 +752,12 @@ async function drainActions() {
       // hold too, so the mirror -- and a dry-run above all -- is never failed by a dropped reply.
       const msgTab = await findAnsweringMessagesTab();
       if (msgTab !== undefined) await applyForAccount(msgTab, MESSAGES_ACCOUNT, true);
+    }
+    if (accounts.includes(MESSENGER_ACCOUNT)) {
+      // Route each Messenger action to a tab that can SEE its conversation; a tab parked on /requests/ (or
+      // any tab not holding the row) can't drive the row menu or open the thread, so routing per-action --
+      // not one tab for the whole batch -- is what makes the writes land (a2795 live-QE #12).
+      await drainMessengerActions(MESSENGER_ACCOUNT);
     }
   } catch (err) {
     console.warn("Bento: action drain failed", err);
@@ -774,34 +925,33 @@ function runSlackBackfill() {
   });
 }
 
-// Send one Slack draft through an open Slack tab's composer (best-effort, verifies, fails safe).
-function sendSlackDraft(draft) {
+// Send one chat draft through an open tab's composer (Slack or Messenger): best-effort, verifies, fails
+// safe. Posts ``msgType`` to the first matching tab, injecting ``injectFiles`` and retrying once if the
+// content script isn't there. The content script verifies the thread and the composer-cleared postcondition.
+function sendChatDraft(match, msgType, injectFiles, draft) {
   return new Promise((resolve) => {
-    chrome.tabs.query({ url: SLACK_MATCH }, (tabs) => {
+    chrome.tabs.query({ url: match }, (tabs) => {
       if (chrome.runtime.lastError || !tabs || !tabs.length) {
-        resolve({ ok: false, error: "no open Slack tab" });
+        resolve({ ok: false, error: "no open tab" });
         return;
       }
       const tabId = tabs[0].id;
-      chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (resp) => {
+      chrome.tabs.sendMessage(tabId, { type: msgType, draft: draft }, (resp) => {
         if (chrome.runtime.lastError || !resp) {
           // Inject and retry once.
-          chrome.scripting.executeScript(
-            { target: { tabId: tabId }, files: ["common.js", "slack-content.js"] },
-            () => {
-              if (chrome.runtime.lastError) {
-                resolve({ ok: false, error: "Slack tab unreachable" });
+          chrome.scripting.executeScript({ target: { tabId: tabId }, files: injectFiles }, () => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: "chat tab unreachable" });
+              return;
+            }
+            chrome.tabs.sendMessage(tabId, { type: msgType, draft: draft }, (r2) => {
+              if (chrome.runtime.lastError || !r2) {
+                resolve({ ok: false, error: "no response from chat tab" });
                 return;
               }
-              chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (r2) => {
-                if (chrome.runtime.lastError || !r2) {
-                  resolve({ ok: false, error: "no response from Slack tab" });
-                  return;
-                }
-                resolve({ ok: !!r2.ok, error: r2.error || "" });
-              });
-            }
-          );
+              resolve({ ok: !!r2.ok, error: r2.error || "" });
+            });
+          });
           return;
         }
         resolve({ ok: !!resp.ok, error: resp.error || "" });
@@ -861,9 +1011,14 @@ async function drainSends() {
       if (!sends.length) continue;
       const results = [];
       for (const draft of sends) {
-        const r = gmailTabs.has(address)
-          ? await sendGmailInTab(gmailTabs.get(address), draft)
-          : await sendSlackDraft(draft);
+        let r;
+        if (gmailTabs.has(address)) {
+          r = await sendGmailInTab(gmailTabs.get(address), draft);
+        } else if (address === MESSENGER_ACCOUNT) {
+          r = await sendChatDraft(MESSENGER_MATCH, "BENTO_SEND_MESSENGER", ["common.js", "messenger-content.js"], draft);
+        } else {
+          r = await sendChatDraft(SLACK_MATCH, "BENTO_SEND_SLACK", ["common.js", "slack-content.js"], draft);
+        }
         results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
       }
       try {
@@ -1062,6 +1217,31 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     return false;
   }
   sendResponse({ ok: true });
+  return false;
+});
+
+// Messenger backfill lease: only ONE Messenger tab may run the conversation-list backfill at a time, so
+// several open tabs don't open the same chats in parallel (and a stale tab running old code, which never
+// claims, can never hold or block it). The claimant tab is granted the lease; it stays its until the TTL
+// lapses with no renewal (the tab closed or went idle), after which the next claimant takes over. Purely
+// in-memory in the worker; counts-only, carries no conversation data.
+let msgrBackfillLease = null; // { tabId, at }
+const MSGR_BACKFILL_LEASE_MS = 10 * 60 * 1000;
+
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_MSGR_BACKFILL_CLAIM") return undefined;
+  const tabId = sender && sender.tab ? sender.tab.id : undefined;
+  const now = Date.now();
+  const heldByOther =
+    msgrBackfillLease !== null &&
+    msgrBackfillLease.tabId !== tabId &&
+    now - msgrBackfillLease.at < MSGR_BACKFILL_LEASE_MS;
+  if (heldByOther) {
+    sendResponse({ granted: false });
+  } else {
+    msgrBackfillLease = { tabId: tabId, at: now };
+    sendResponse({ granted: true });
+  }
   return false;
 });
 

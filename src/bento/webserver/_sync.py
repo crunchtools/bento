@@ -69,7 +69,10 @@ class SyncMixin(_Base):
         # Hand off a queued sweep command (one-shot): the content script relays it to the worker.
         sweep = self._sweep_requested
         self._sweep_requested = None
-        return _json(200, {"sync": requested, "reload": reload_needed, "sweep": sweep})
+        return _json(
+            200,
+            {"sync": requested, "reload": reload_needed, "sweep": sweep, "boot_id": self._boot_id},
+        )
 
     def _window_since(self) -> str | None:
         """The global sync-window cutoff as an ISO timestamp, or None for "all mail". Reads

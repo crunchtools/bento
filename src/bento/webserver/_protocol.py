@@ -56,6 +56,7 @@ class _AppState:
     _ext_current_checkin_mono: float
     _build_id: str | None
     _build_sig: tuple[int, int, int] | None
+    _boot_id: str
 
 
 class _AppMethods(Protocol):
@@ -231,6 +232,8 @@ class _AppMethods(Protocol):
     def _drafts_truth(self, origin: str | None, body: bytes) -> Response: ...
 
     def _actions_submit(self, origin: str | None, body: bytes) -> Response: ...
+
+    def _messenger_react(self, origin: str | None, body: bytes) -> Response: ...
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response: ...
 

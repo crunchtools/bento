@@ -66,6 +66,12 @@ class ThreadRow:
     reactions: tuple[dict[str, object], ...] = ()
     #: The representative (latest) message sender's avatar URL; '' falls back to a coloured initial.
     avatar_url: str = ""
+    #: Messenger message-request class: '' ordinary, 'request' ("You may know"), 'spam' (Spam tab). A
+    #: non-'' thread is kept out of the main inbox and the unread counts and shows only under Requests.
+    request: str = ""
+    #: Whether this is an end-to-end-encrypted Messenger conversation. Messenger takes a spam REPORT
+    #: only on an e2ee chat, so the web greys "Report spam" off a non-e2ee thread. False for non-Messenger.
+    e2ee: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,9 @@ class StoredMessage:
     #: Photos on this message as ``({"id","mime"}, ...)`` refs into the media table (Messages step 3);
     #: ``()`` when none. The API turns each into a ``/api/media?id=`` url the reader renders.
     photos: tuple[dict[str, str], ...] = ()
+    #: The text of the message this one replies to (Messenger quoted bubble), so the reader shows a small
+    #: quote above it; "" when not a reply.
+    reply_to: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,10 @@ class ThreadDetail:
     #: "Load older" cursor: pass it back as ``before=`` to fetch the page just older than the oldest
     #: message carried here. "" when this detail already reaches the start of the thread.
     older_cursor: str = ""
+    #: True when this is an end-to-end-encrypted Messenger chat (any of its messages carries the sticky
+    #: e2ee flag). The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload
+    #: must carry this the way the list row does. False for every non-Messenger thread.
+    e2ee: bool = False
 
 
 @dataclass(frozen=True)
@@ -508,6 +521,7 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         summary=str(row["summary"]) if "summary" in row.keys() and row["summary"] else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         attachments=attachment_note(eml),
         photos=_photos_refs(str(row["photos"])) if "photos" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
 
 

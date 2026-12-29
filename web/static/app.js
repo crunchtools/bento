@@ -33,12 +33,102 @@ function bentoIsChatSource(sourceOrKind) {
   return sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger";
 }
 
-// Whether Bento can send into a source. The only real capability split in the thread view: Gmail and
-// Slack take a reply/draft (Slack posts it into the thread via the Slack tab), while Google Messages
-// and Facebook Messenger are read-only mirrors Bento never texts into. Everything presentational is
-// identical regardless.
+// Whether Bento can send into a source. The capability split in the thread view: Gmail and Slack take a
+// reply/draft, and Facebook Messenger takes a reply too (typed into its Lexical composer via the open tab,
+// the same sends channel as Slack). Google Messages stays a read-only mirror Bento never texts into.
+// Everything presentational is identical regardless.
 function bentoSourceCanSend(sourceOrKind) {
-  return sourceOrKind !== "messages" && sourceOrKind !== "messenger";
+  return sourceOrKind !== "messages";
+}
+
+// The thread toolbar's delete control for a source. Only when the Messenger mirror is ON can Bento really
+// delete the chat on Messenger (irreversible, via the extension), so only then does it read "Delete chat",
+// use the "delete" verb, and ask an explicit confirm. Otherwise -- any other source, or Messenger with the
+// mirror off -- Delete is Bento-local trash: reversible (the undo toast is enough), plain label, no confirm.
+// Gating the scary confirm on the mirror keeps it honest: it never promises a Messenger delete Bento can't do.
+function bentoDeleteControl(sourceOrKind, messengerMirrorOn) {
+  if (sourceOrKind === "messenger" && messengerMirrorOn) {
+    return { label: "Delete chat", verb: "delete", confirm: "Delete this chat on Messenger? This can't be undone." };
+  }
+  return { label: "Delete", verb: "trash", confirm: "" };
+}
+
+// The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
+// the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
+// is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
+// other chat source (Slack, Messages) cannot report spam at all, so it is greyed with that reason. Greying
+// (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
+function bentoReportSpamControl(source, e2ee) {
+  if (source === "messenger") {
+    return e2ee
+      ? { active: true, verb: "spam", confirm: "Report this chat to Messenger as spam? This can't be undone." }
+      : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
+  }
+  if (source === "slack" || source === "messages") {
+    return { active: false, reason: "only Gmail mail can be reported as spam" };
+  }
+  return { active: true, verb: "spam", confirm: "" }; // Gmail (and any mail source): a normal spam report
+}
+
+// The messenger.com URL for an open Messenger thread, or "" for any other source. The thread_id is
+// "messenger:<cid>"; the link is /e2ee/t/<cid>/ for an encrypted chat (so Messenger opens it in the e2ee
+// surface) and /t/<cid>/ otherwise. Drives the toolbar's "Open in Messenger" (a2795 live-QE #4). Pure.
+function bentoMessengerThreadUrl(thread) {
+  if (!thread || thread.source !== "messenger") return "";
+  var tid = String(thread.thread_id || "");
+  var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : tid;
+  if (!cid) return "";
+  return thread.e2ee
+    ? "https://www.messenger.com/e2ee/t/" + cid + "/"
+    : "https://www.messenger.com/t/" + cid + "/";
+}
+
+// Which optimistic "pending" chat sends still need showing: the ones whose text has NOT yet turned up as a
+// real harvested message in the thread. After Scott sends a Messenger/Slack reply Bento shows it at once as a
+// pending bubble; once the extension harvests the real bubble (same body) the pending one is reconciled away
+// (a2795 live-QE #1/#14). Matches on normalised body text. Pure and DOM-free for tests.
+function bentoPendingToShow(pending, serverMessages) {
+  function norm(s) { return String(s || "").replace(/\s+/g, " ").trim().toLowerCase(); }
+  const have = Object.create(null);
+  (serverMessages || []).forEach(function (m) {
+    const body = norm(m && m.body_text);
+    if (body) have[body] = true;
+  });
+  return (pending || []).filter(function (p) { return p && !have[norm(p.body)]; });
+}
+
+// Add Scott's just-picked reaction to a message's reactions list optimistically: a new {emoji, count:1} when
+// that emoji isn't already shown, else unchanged (never a duplicate, and we never bump a count we can't see).
+// The harvested bubble's reactions reconcile it on the next refresh (a2795 live-QE #18). Pure; returns a new
+// list, never mutating the input.
+function bentoAddReaction(reactions, emoji) {
+  const list = Array.isArray(reactions) ? reactions.slice() : [];
+  if (!emoji) return list;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].emoji === emoji) return list; // already shown -> no-op
+  }
+  list.push({ emoji: emoji, count: 1 });
+  return list;
+}
+
+// Drop Scott's just-un-picked reaction from a message's reactions list optimistically: the {emoji,...} entry
+// for that emoji is removed, anything else is kept in order. Unknown emoji -> unchanged. The harvested bubble's
+// reactions reconcile it on the next refresh, and a failed removal POST rolls it back (batch 10). Pure; returns
+// a new list, never mutating the input.
+function bentoRemoveReaction(reactions, emoji) {
+  const list = Array.isArray(reactions) ? reactions.slice() : [];
+  if (!emoji) return list;
+  return list.filter(function (r) { return !(r && r.emoji === emoji); });
+}
+
+// Whether Scott himself reacted with ``emoji`` on a message -- true ONLY when that emoji's entry carries the
+// own-reaction ``mine`` flag the store stamps, NOT merely because an aggregate pill for it exists. Clicking a
+// scraped aggregate reaction (someone else's) must ADD his, never queue a removal of a shared pill; only his
+// own reaction toggles off (gatehouse r5089059478). Pure; the extension still re-checks Messenger's own
+// checked state before it clicks, so this is the optimistic guess.
+function bentoReactionIsMine(reactions, emoji) {
+  if (!emoji || !Array.isArray(reactions)) return false;
+  return reactions.some(function (r) { return r && r.emoji === emoji && r.mine; });
 }
 
 // The human label for an account kind, shown in Settings and the connectors list.
@@ -95,6 +185,13 @@ if (typeof module !== "undefined" && module.exports) {
     isChatSource: bentoIsChatSource,
     sourceCanSend: bentoSourceCanSend,
     accountKindLabel: bentoAccountKindLabel,
+    deleteControl: bentoDeleteControl,
+    reportSpamControl: bentoReportSpamControl,
+    messengerThreadUrl: bentoMessengerThreadUrl,
+    pendingToShow: bentoPendingToShow,
+    addReaction: bentoAddReaction,
+    removeReaction: bentoRemoveReaction,
+    reactionIsMine: bentoReactionIsMine,
     selfInitial: bentoSelfInitial,
     avatarTextColor: bentoAvatarTextColor,
   };

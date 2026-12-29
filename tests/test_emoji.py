@@ -104,3 +104,33 @@ def test_reactions_to_list_empty_and_malformed() -> None:
     assert emoji.reactions_to_list("") == []
     assert emoji.reactions_to_list("not json") == []
     assert emoji.reactions_to_list('{"not": "a list"}') == []
+
+
+# ---- apply_own_reaction (local-first react/unreact, batch 11) ---------------------------------
+
+
+def test_apply_own_reaction_add_marks_it_scotts_own() -> None:
+    assert json.loads(emoji.apply_own_reaction("", "👍", remove=False)) == [{"emoji": "👍", "count": 1, "mine": True}]
+    # Adding an emoji already shown bumps the count and claims it.
+    base = json.dumps([{"emoji": "👍", "count": 1}])
+    assert json.loads(emoji.apply_own_reaction(base, "👍", remove=False)) == [{"emoji": "👍", "count": 2, "mine": True}]
+
+
+def test_apply_own_reaction_remove_drops_or_decrements() -> None:
+    # The only reaction removed -> the pill goes away entirely.
+    assert emoji.apply_own_reaction('[{"emoji": "👍", "count": 1}]', "👍", remove=True) == ""
+    # A shared count decrements and drops Scott's own-claim.
+    assert json.loads(emoji.apply_own_reaction('[{"emoji": "👍", "count": 2}]', "👍", remove=True)) == [
+        {"emoji": "👍", "count": 1}
+    ]
+    # Removing an emoji that isn't there leaves the set untouched.
+    assert json.loads(emoji.apply_own_reaction('[{"emoji": "❤", "count": 1}]', "👍", remove=True)) == [
+        {"emoji": "❤", "count": 1}
+    ]
+
+
+def test_apply_own_reaction_never_raises_on_junk() -> None:
+    assert emoji.apply_own_reaction("not json", "👍", remove=False) == json.dumps(
+        [{"emoji": "👍", "count": 1, "mine": True}], ensure_ascii=False, separators=(",", ":")
+    )
+    assert emoji.apply_own_reaction("", "", remove=False) == ""

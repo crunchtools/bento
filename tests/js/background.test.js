@@ -319,3 +319,41 @@ test("Messages apply survives one action whose probe throws and keeps draining t
   assert.equal(byId[1].dry_run, true); // the others probed normally
   assert.equal(byId[3].dry_run, true);
 });
+
+test("messengerCidOf: strips the messenger: prefix, leaves a bare id untouched", () => {
+  const worker = loadWorker([], {});
+  assert.equal(worker.messengerCidOf("messenger:123"), "123");
+  assert.equal(worker.messengerCidOf("123"), "123");
+  assert.equal(worker.messengerCidOf(""), "");
+  assert.equal(worker.messengerCidOf(null), "");
+});
+
+test("pickMessengerTab: a react prefers the tab already showing the thread, then any tab holding its row", () => {
+  const worker = loadWorker([], {});
+  const tabs = [
+    { tabId: 10, openCid: "", rowCids: new Set(["aaa"]), hasGrid: true },      // a /requests/-style tab w/o the row
+    { tabId: 11, openCid: "bbb", rowCids: new Set(["bbb", "ccc"]), hasGrid: true }, // shows bbb
+    { tabId: 12, openCid: "", rowCids: new Set(["bbb", "ddd"]), hasGrid: true },    // holds bbb's row, not open
+  ];
+  // react on bbb -> the tab SHOWING bbb wins (its bubbles are rendered).
+  assert.equal(worker.pickMessengerTab(tabs, "bbb", true), 11);
+  // react on ddd -> no tab shows it, but tab 12 holds its row, so the content script can open it there.
+  assert.equal(worker.pickMessengerTab(tabs, "ddd", true), 12);
+  // react on a conversation no tab shows or holds -> fall back to the first tab WITH a grid, which scrolls
+  // the virtualized list to surface the row (#16).
+  assert.equal(worker.pickMessengerTab(tabs, "zzz", true), 10);
+});
+
+test("pickMessengerTab: a row action prefers the row, else any grid tab (it scrolls it in); no grid -> hold", () => {
+  const worker = loadWorker([], {});
+  const tabs = [
+    { tabId: 20, openCid: "other", rowCids: new Set(["aaa"]), hasGrid: true },
+    { tabId: 21, openCid: "", rowCids: new Set(["bbb"]), hasGrid: true },
+  ];
+  assert.equal(worker.pickMessengerTab(tabs, "aaa", false), 20); // the tab holding aaa's row
+  // bbb's row is in tab 21; but even a cid NO tab currently holds falls back to a grid tab (virtualized out).
+  assert.equal(worker.pickMessengerTab(tabs, "ccc", false), 20); // first grid tab scrolls to find ccc
+  // Only when NO tab has a grid at all (every messenger.com tab is on /requests/) do we hold.
+  const noGrid = [{ tabId: 30, openCid: "", rowCids: new Set([]), hasGrid: false }];
+  assert.equal(worker.pickMessengerTab(noGrid, "ccc", false), undefined);
+});

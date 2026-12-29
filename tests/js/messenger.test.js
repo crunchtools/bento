@@ -12,17 +12,77 @@ const assert = require("node:assert/strict");
 const {
   hash,
   convIdFromHref,
+  hrefIsE2ee,
   parseWhen,
+  parseAge,
+  tsOf,
+  parseAriaLabel,
+  parseConvHeader,
+  namesAgree,
+  proveOpenThread,
+  hrefIsNavTrap,
+  logName,
+  composerLanded,
+  isPlaceholderName,
+  sanitizeNameList,
+  parseDay,
+  parseAriaTime,
+  isTimeLabel,
+  pickText,
+  cleanName,
+  subjectOf,
+  toSnippet,
   removalFloor,
   removalPass,
   scrapeDiag,
-  firstLineOf,
-  toSnippet,
   listRow,
   messageRow,
   collect,
+  walkBack,
+  listWalk,
+  backfill,
+  actionControl,
+  reactionItem,
+  parseReactions,
+  isPending,
+  REACTIONS,
+  requestClass,
   MESSENGER_ACCOUNT,
 } = require("../../extension/chrome/messenger-content.js");
+
+// A fake VIRTUALIZED log for the walk-back: each scrollUp()+settle() grows scrollHeight by `perPage`
+// until `pagesAvailable` older pages are exhausted (after which scrollHeight is flat -> top of history).
+// The article COUNT stays fixed (older bubbles recycle out), so progress is read from scrollHeight; every
+// step calls harvest(). `oldest` is the oldest visible epoch, decremented each page so a floor can stop it.
+function fakeLog(opts) {
+  opts = opts || {};
+  var s = {
+    top: opts.startTop === undefined ? 500 : opts.startTop,
+    height: opts.startHeight === undefined ? 1000 : opts.startHeight,
+    pagesLeft: opts.pagesAvailable === undefined ? 3 : opts.pagesAvailable,
+    focused: !!opts.focused,
+    hasC: opts.hasContainer !== false,
+    harvests: 0,
+    oldest: opts.oldest === undefined ? null : opts.oldest,
+  };
+  var per = opts.perPage === undefined ? 500 : opts.perPage;
+  var olderPerPage = opts.olderPerPage === undefined ? 0 : opts.olderPerPage; // seconds the oldest moves back per page
+  var env = {
+    hasContainer: function () { return s.hasC; },
+    focused: function () { return s.focused; },
+    scrollTop: function () { return s.top; },
+    scrollHeight: function () { return s.height; },
+    oldestEpoch: function () { return s.oldest; },
+    scrollUp: function () { s.top = 0; },
+    restore: function (t) { s.top = t; },
+    harvest: function () { s.harvests += 1; },
+    settle: function () {
+      if (s.pagesLeft > 0) { s.height += per; s.pagesLeft -= 1; if (s.oldest !== null) s.oldest -= olderPerPage; }
+      return Promise.resolve();
+    },
+  };
+  return { state: s, env: env };
+}
 
 // A fixed "now" for every time-sensitive assertion: Mon Dec 28 2026, 12:00 local.
 const NOW = new Date(2026, 11, 28, 12, 0);
@@ -55,6 +115,21 @@ test("convIdFromHref: stops at ?/#/trailing slash", () => {
   assert.equal(convIdFromHref("/t/qq11?foo=1"), "qq11");
   assert.equal(convIdFromHref("/t/qq11#frag"), "qq11");
   assert.equal(convIdFromHref("/t/qq11/"), "qq11");
+});
+
+test("hrefIsE2ee: true for an /e2ee/ path, false for a plain /t/ chat or empty", () => {
+  assert.equal(hrefIsE2ee("https://www.messenger.com/e2ee/t/9988776655"), true);
+  assert.equal(hrefIsE2ee("/e2ee/requests/t/abc123/"), true);
+  assert.equal(hrefIsE2ee("https://www.messenger.com/t/1234567890/"), false);
+  assert.equal(hrefIsE2ee("/t/alice.vanity"), false);
+  assert.equal(hrefIsE2ee(""), false);
+  assert.equal(hrefIsE2ee(undefined), false);
+});
+
+test("listRow: carries e2ee only for an encrypted conversation", () => {
+  assert.equal(listRow({ cid: "c1", snippet: "hi", e2ee: true }, NOW).e2ee, true);
+  // A plain chat omits the flag rather than sending a falsey one.
+  assert.equal("e2ee" in listRow({ cid: "c1", snippet: "hi" }, NOW), false);
 });
 
 test("convIdFromHref: returns '' when there is no match", () => {
@@ -103,20 +178,6 @@ test("parseWhen: empty and drifting relative forms return null", () => {
 
 // ---- the content helpers (firstLineOf / toSnippet) ---------------------------------------------
 
-test("firstLineOf: the first non-blank line, whitespace-collapsed", () => {
-  assert.equal(firstLineOf("hello world"), "hello world");
-  assert.equal(firstLineOf("\n\n  first \n second"), "first"); // skips leading blanks, collapses spaces
-  assert.equal(firstLineOf("   line one\nline two"), "line one");
-  assert.equal(firstLineOf(""), "");
-  assert.equal(firstLineOf("   \n  \n"), ""); // all blank -> ""
-  assert.equal(firstLineOf(undefined), "");
-});
-
-test("firstLineOf: a very long first line is truncated", () => {
-  const long = "x".repeat(500);
-  assert.equal(firstLineOf(long).length, 200);
-});
-
 test("toSnippet: whitespace-collapsed and length-capped", () => {
   assert.equal(toSnippet("  hi   there \n you "), "hi there you");
   assert.equal(toSnippet(""), "");
@@ -153,12 +214,7 @@ test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the sto
   assert.equal(own.snippet, "see you soon");   // prefix stripped from snippet
   assert.equal(own.body_text, "see you soon"); // and body_text
   assert.equal(own.subject, "see you soon");   // and subject
-  assert.equal(own.to, "Alice");               // a "You:" row is from me, sent TO the contact
-
-  // The id is seeded on the RAW name + UNSTRIPPED snippet (what it was before this fix), so an
-  // already-stored row upserts in place. Proof: it is NOT the id the stripped text would mint.
-  const stripped = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "" }, NOW);
-  assert.notEqual(own.source_message_id, stripped.source_message_id);
+  assert.equal(own.to, "Alice");               // the conversation name rides the to-line
 });
 
 test("listRow: a non-'You:' preview keeps the contact as sender and is untouched", () => {
@@ -166,7 +222,7 @@ test("listRow: a non-'You:' preview keeps the contact as sender and is untouched
   assert.equal(row.from_name, "Alice");
   assert.equal(row.from_address, "");
   assert.equal(row.snippet, "see you soon");
-  assert.equal(row.to, "me"); // an incoming preview is from the contact, sent TO me
+  assert.equal(row.to, "Alice"); // the conversation name rides the to-line (both directions)
 
   // "You" not immediately followed by a colon + whitespace must never trigger the rule.
   const youish = listRow({ cid: "c1", name: "Bob", snippet: "You should see this", whenText: "" }, NOW);
@@ -175,14 +231,14 @@ test("listRow: a non-'You:' preview keeps the contact as sender and is untouched
   assert.equal(youish.snippet, "You should see this");
 });
 
-test("listRow: to names the other party for both directions", () => {
+test("listRow: the to-line carries the conversation name for both directions", () => {
   const own = listRow({ cid: "c1", name: "Alice", snippet: "You: see you soon", whenText: "2:47 PM" }, NOW);
   assert.equal(own.from_name, "me");
-  assert.equal(own.to, "Alice"); // self row -> the OTHER party is the recipient
+  assert.equal(own.to, "Alice");
 
   const inc = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "2:47 PM" }, NOW);
   assert.equal(inc.from_name, "Alice");
-  assert.equal(inc.to, "me"); // incoming row -> sent to me; the contact is the sender
+  assert.equal(inc.to, "Alice");
 });
 
 test("listRow: ts present for an absolute whenText, absent for a drifting/empty one", () => {
@@ -204,18 +260,24 @@ test("listRow id: a drifting RELATIVE time label keeps the same id (no false res
   assert.equal(a.source_message_id, b.source_message_id);
 });
 
-test("listRow id: a changed snippet changes the id (a new message resurfaces)", () => {
+test("listRow id: the id is the conversation id, stable across snippet and time changes", () => {
+  // One row per conversation, updated in place: a new preview or a new time keeps the SAME id (the
+  // inbox-truth pass, not the id, owns resurrection). a2795 / Dolza-4 Messages parity.
   const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2:47 PM" }, NOW);
-  const b = listRow({ cid: "c1", name: "Alex", snippet: "running late", whenText: "2:47 PM" }, NOW);
-  assert.notEqual(a.source_message_id, b.source_message_id);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "running late", whenText: "3:10 PM" }, NOW);
+  assert.equal(a.source_message_id, b.source_message_id);
+  const other = listRow({ cid: "c2", name: "Alex", snippet: "see you", whenText: "2:47 PM" }, NOW);
+  assert.notEqual(a.source_message_id, other.source_message_id); // a different conversation is a different row
 });
 
-test("listRow id: a repeated identical text at a new ABSOLUTE time changes the id", () => {
-  // Two "ok" replies, same sender+snippet, different clock times -> different id, so the second
-  // resurfaces an archived conversation (the parsed absolute time is the discriminator).
-  const a = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:47 PM" }, NOW);
-  const b = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:48 PM" }, NOW);
-  assert.notEqual(a.source_message_id, b.source_message_id);
+test("listRow id: re-scraped on two different days keeps the same id (no weekday/Yesterday drift)", () => {
+  const day1 = new Date(2026, 11, 28, 12, 0);
+  const day2 = new Date(2026, 11, 31, 9, 0);
+  // the label resolves to a different absolute day as time passes, but the conversation-id-only seed
+  // means the row never mints a new id and never resurrects an archived conversation.
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "Yesterday" }, day1);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "Monday" }, day2);
+  assert.equal(a.source_message_id, b.source_message_id);
 });
 
 // ---- message rows (open conversation) ----------------------------------------------------------
@@ -223,6 +285,23 @@ test("listRow id: a repeated identical text at a new ABSOLUTE time changes the i
 test("messageRow: returns null for an empty body or empty cid", () => {
   assert.equal(messageRow({ cid: "c1", body: "" }, NOW), null);
   assert.equal(messageRow({ cid: "", body: "hey" }, NOW), null);
+});
+
+test("messageRow: a full bubble read flags reactions_read and always carries reactions, even empty (batch 11)", () => {
+  // A harvested bubble with no badge sends reactions_read:true + reactions:"" so the server clears a removed
+  // reaction, rather than preserving the stale stored value.
+  const bare = messageRow({ cid: "c1", body: "hey", rawId: "r1" }, NOW);
+  assert.equal(bare.reactions_read, true);
+  assert.equal(bare.reactions, "");
+  const withReact = messageRow({ cid: "c1", body: "hey", rawId: "r1", reactions: '[{"emoji":"👍","count":1}]' }, NOW);
+  assert.equal(withReact.reactions_read, true);
+  assert.equal(withReact.reactions, '[{"emoji":"👍","count":1}]');
+});
+
+test("listRow: a summary row never sets reactions_read and omits an empty reactions (batch 11)", () => {
+  const row = listRow({ cid: "c1", snippet: "hi" }, NOW);
+  assert.equal("reactions_read" in row, false);
+  assert.equal("reactions" in row, false);
 });
 
 test("messageRow: outgoing is self/me, incoming carries the conv name", () => {
@@ -236,12 +315,12 @@ test("messageRow: outgoing is self/me, incoming carries the conv name", () => {
   assert.equal(inc.from_name, "Bob");
 });
 
-test("messageRow: an outgoing bubble names the contact as recipient, incoming carries none", () => {
+test("messageRow: every bubble carries the conversation name on its to-line", () => {
   const out = messageRow({ cid: "c1", body: "hey", outgoing: true, convName: "Bob", rawId: "r1" }, NOW);
-  assert.equal(out.to, "Bob"); // from me -> sent to the contact
+  assert.equal(out.to, "Bob");
 
   const inc = messageRow({ cid: "c1", body: "hi", outgoing: false, convName: "Bob", rawId: "r2" }, NOW);
-  assert.equal(inc.to, ""); // from the contact (from_name) -> no to-line needed
+  assert.equal(inc.to, "Bob"); // the server titles the thread from this; carried both directions
 });
 
 test("messageRow: chip reflects group, id starts 'M' and carries no colon", () => {
@@ -260,6 +339,32 @@ test("messageRow: id is stable for the same inputs and differs by rawId", () => 
   const b = messageRow({ cid: "c1", body: "hey", rawId: "r2" }, NOW);
   assert.equal(a1.source_message_id, a2.source_message_id); // stable
   assert.notEqual(a1.source_message_id, b.source_message_id); // different rawId -> different id
+});
+
+test("messageRow: a bubble with no rawId keys on body+ts, not its drawn position (batch 13)", () => {
+  // A just-sent bubble has no data-message-id until the send settles; keying its id on the drifting index
+  // minted a second row as the thread grew. With no rawId the id now depends on body + ts, so the same
+  // pending bubble read at different positions keeps ONE id, and two sends differ by their ts.
+  const p1 = messageRow({ cid: "c1", body: "hello there", index: 3, ts: 1700000000 }, NOW);
+  const p2 = messageRow({ cid: "c1", body: "hello there", index: 9, ts: 1700000000 }, NOW); // later position
+  assert.equal(p1.source_message_id, p2.source_message_id); // position no longer drifts the id
+  const later = messageRow({ cid: "c1", body: "hello there", index: 3, ts: 1700000099 }, NOW);
+  assert.notEqual(p1.source_message_id, later.source_message_id); // a different send (ts) is a different id
+  // A fallback (no rawId) id is marked "_~" so the server collapses only a pending/sent twin; a real id isn't.
+  assert.ok(p1.source_message_id.indexOf("_~") !== -1, "a no-rawId bubble id carries the _~ fallback marker");
+  const real = messageRow({ cid: "c1", body: "hello there", rawId: "mid.$real", ts: 1700000000 }, NOW);
+  assert.equal(real.source_message_id.indexOf("_~"), -1, "a real-id bubble carries no fallback marker");
+});
+
+test("isPending: an outgoing bubble still sending is skipped; a settled one and any incoming are not (batch 15)", () => {
+  // Pending (skip): outgoing with no stable id, aria-busy, or a "Sending" status.
+  assert.equal(isPending(true, "", false, ""), true); // no id yet
+  assert.equal(isPending(true, "mid.$abc", true, ""), true); // aria-busy
+  assert.equal(isPending(true, "mid.$abc", false, "Sending"), true); // sending status
+  // Settled (harvest): outgoing with a real id and a sent/seen status.
+  assert.equal(isPending(true, "mid.$abc", false, "Sent · Seen 10:30 AM"), false);
+  // Incoming is never pending-outbound, even without an id.
+  assert.equal(isPending(false, "", false, "Sending"), false);
 });
 
 test("MESSENGER_ACCOUNT is the single fixed 'messenger' account", () => {
@@ -427,4 +532,643 @@ test("scrapeDiag: a SKIPPED pass names the reason in ONE camelCase boolean key, 
   assert.equal(diagFor({ floor: null, reason: "no-time" }).removalSkipNoTime, true);
   assert.equal(diagFor({ floor: null, reason: "truncated" }).removalSkipTruncated, true);
   assert.equal(diagFor({ floor: null, reason: "empty" }).removalSkipEmpty, true);
+});
+
+// a2795: the five Messenger list/thread parsing bugs. Each block below covers one bug.
+
+// bug 1: the compact relative age ("1w","5d","1h") becomes a real timestamp.
+
+test("parseAge: compact ages convert to a rounded past epoch; coarse by unit", () => {
+  // minutes/hours round to the top of the unit; days/weeks/years to local midnight.
+  assert.equal(parseAge("2m", NOW), Math.floor(new Date(2026, 11, 28, 11, 58).getTime() / 1000));
+  assert.equal(parseAge("1h", NOW), Math.floor(new Date(2026, 11, 28, 11, 0).getTime() / 1000));
+  assert.equal(parseAge("22h", NOW), Math.floor(new Date(2026, 11, 27, 14, 0).getTime() / 1000));
+  assert.equal(parseAge("5d", NOW), Math.floor(new Date(2026, 11, 23).getTime() / 1000));
+  assert.equal(parseAge("1w", NOW), Math.floor(new Date(2026, 11, 21).getTime() / 1000));
+  assert.equal(parseAge("1y", NOW), Math.floor(new Date(2025, 11, 28).getTime() / 1000));
+});
+
+test("parseAge: empty, spelled-out, 'now' and unrecognised forms return null", () => {
+  assert.equal(parseAge("", NOW), null);
+  assert.equal(parseAge("now", NOW), null);
+  assert.equal(parseAge("just now", NOW), null);
+  assert.equal(parseAge("2 min ago", NOW), null); // spelled-out, not the compact form
+  assert.equal(parseAge("garbage", NOW), null);
+  assert.equal(parseAge("2:47 PM", NOW), null); // an absolute time is parseWhen's job, not parseAge's
+});
+
+test("tsOf: an absolute time wins; else the compact age; else null", () => {
+  assert.equal(tsOf("2:47 PM", NOW), parseWhen("2:47 PM", NOW)); // open-thread exact time
+  assert.equal(tsOf("1w", NOW), parseAge("1w", NOW)); // list age
+  assert.equal(tsOf("garbage", NOW), null);
+});
+
+test("listRow: a compact relative age now yields a ts (the fix for all-rows-at-scrape-time)", () => {
+  const row = listRow({ cid: "c1", snippet: "hey", whenText: "1w" }, NOW);
+  assert.equal(typeof row.ts, "number");
+  assert.equal(row.ts, parseAge("1w", NOW));
+});
+
+// ---- bug 4: rows sort newest first (ts drives the server's ORDER BY) --------------------------
+
+test("listRow: a newer age carries a larger ts than an older one (newest-first ordering)", () => {
+  const recent = listRow({ cid: "a", snippet: "x", whenText: "1h" }, NOW).ts;
+  const mid = listRow({ cid: "b", snippet: "x", whenText: "5d" }, NOW).ts;
+  const old = listRow({ cid: "c", snippet: "x", whenText: "1w" }, NOW).ts;
+  assert.ok(recent > mid && mid > old, "1h > 5d > 1w by ts");
+});
+
+// The resurrection contract still holds: the drifting age is NOT in the id, only in the ts.
+test("listRow id: a drifting compact age keeps the same id while its ts updates", () => {
+  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "1w" }, NOW);
+  const b = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2w" }, NOW);
+  assert.equal(a.source_message_id, b.source_message_id); // same id -> no false resurrection
+  assert.notEqual(a.ts, b.ts); // but the ordering ts moved
+});
+
+// ---- bug 2: the snippet is the real preview, never the name+age --------------------------------
+
+test("isTimeLabel: true for any bare time/age, false for real text", () => {
+  for (const t of ["1w", "5d", "22h", "1h", "2m", "1y", "now", "just now", "2:47 PM", "Dec 25", "Mon"]) {
+    assert.equal(isTimeLabel(t, NOW), true, `${t} is a time label`);
+  }
+  for (const t of ["see you soon", "Full Name", "ok", "", "9 minutes of fame"]) {
+    assert.equal(isTimeLabel(t, NOW), false, `${t} is not a time label`);
+  }
+});
+
+test("pickText: drops the name and the age, keeps the real preview", () => {
+  // the exact a2795 symptom: the only extra span was "Full Name: 1w" -> no preview, returns ""
+  assert.equal(pickText(["Full Name: 1w"], "Full Name", "1w", NOW), "");
+  // a real preview span survives alongside the name and age spans
+  assert.equal(pickText(["Full Name", "see you soon", "1w"], "Full Name", "1w", NOW), "see you soon");
+  // a preview that itself contains a colon is untouched when it is not the name
+  assert.equal(pickText(["Alice: let's ride"], "MOTO Riders", "5d", NOW), "Alice: let's ride");
+  // nothing but a name and a time -> "" (no bogus snippet)
+  assert.equal(pickText(["Full Name", "1w"], "Full Name", "1w", NOW), "");
+});
+
+// ---- bug 3: the full conversation name, groups not truncated -----------------------------------
+
+test("cleanName: keeps the whole name (groups not truncated) and strips a trailing age", () => {
+  assert.equal(cleanName("MOTO, Trip Planning, Riders", "5d"), "MOTO, Trip Planning, Riders");
+  assert.equal(cleanName("Nathan Rodriguez", "1w"), "Nathan Rodriguez");
+  assert.equal(cleanName("Nathan Rodriguez 1w", "1w"), "Nathan Rodriguez"); // trailing age tag removed
+  assert.equal(cleanName("Michael Ellek — 9m", "9m"), "Michael Ellek"); // the title's age suffix removed
+});
+
+test("listRow: stores the full group name (the builder sanitises it too, no truncation)", () => {
+  const grp = listRow({ cid: "c1", name: "MOTO, Trip Planning, Riders", snippet: "who's in?", whenText: "5d" }, NOW);
+  assert.equal(grp.from_name, "MOTO, Trip Planning, Riders"); // not cut to "MOTO"
+  const tagged = listRow({ cid: "c1", name: "Nathan Rodriguez 1w", snippet: "hey", whenText: "1w" }, NOW);
+  assert.equal(tagged.from_name, "Nathan Rodriguez"); // trailing age stripped at the builder
+});
+
+// ---- bug 5: no phantom messages from the per-message timestamp; title has no age suffix --------
+
+test("messageRow: a bubble whose whole body is a time/age label is NOT a message", () => {
+  for (const age of ["3m", "5m", "8m", "9m", "1w", "2:47 PM"]) {
+    assert.equal(messageRow({ cid: "c1", body: age, rawId: "r" + age }, NOW), null, `${age} is not a message`);
+  }
+  // real text still becomes a row
+  assert.ok(messageRow({ cid: "c1", body: "on my way", rawId: "r1" }, NOW));
+});
+
+test("subjectOf: an age-only latest line never becomes the title (no '— 9m' suffix)", () => {
+  assert.equal(subjectOf("9m", "Michael Ellek", NOW), "Michael Ellek");
+  assert.equal(subjectOf("", "Michael Ellek", NOW), "Michael Ellek");
+  assert.equal(subjectOf("on my way", "Michael Ellek", NOW), "on my way");
+});
+
+test("messageRow: the title falls back to the contact when the body is real but the subject empties", () => {
+  const row = messageRow({ cid: "c1", body: "see you", convName: "Michael Ellek", rawId: "r1" }, NOW);
+  assert.equal(row.subject, "see you"); // real text drives the subject
+});
+
+// ---- a2795 vibe: the open-thread reads each bubble's "At <time>, <sender>: <text>" aria-label ----
+
+test("parseAriaLabel: splits time, sender and text from the accessible label", () => {
+  assert.deepEqual(parseAriaLabel("At 10:00 PM, You: on my way"),
+    { timeText: "10:00 PM", sender: "You", text: "on my way" });
+  assert.deepEqual(parseAriaLabel("At 3:15 PM, Tom Baker: see you there"),
+    { timeText: "3:15 PM", sender: "Tom Baker", text: "see you there" });
+  // a full date carrying its OWN commas (both after the day and after the year) stays with the time:
+  // the meridiem anchors the time boundary, not the commas (Prime's live DOM, a2795)
+  assert.deepEqual(parseAriaLabel("At June 8, 2026, 1:31 PM, Nathan Rodriguez: hey there"),
+    { timeText: "June 8, 2026, 1:31 PM", sender: "Nathan Rodriguez", text: "hey there" });
+  assert.deepEqual(parseAriaLabel("At December 21, 2026, 2:15 PM, Tom: hi"),
+    { timeText: "December 21, 2026, 2:15 PM", sender: "Tom", text: "hi" });
+  // text that itself contains ": " is kept whole
+  assert.deepEqual(parseAriaLabel("At 9:00 AM, Tom: re: the plan"),
+    { timeText: "9:00 AM", sender: "Tom", text: "re: the plan" });
+  // a multi-line body preserves its newlines (only spaces/tabs collapse)
+  assert.deepEqual(parseAriaLabel("At 9:00 AM, Tom: line one\nline two"),
+    { timeText: "9:00 AM", sender: "Tom", text: "line one\nline two" });
+});
+
+test("parseConvHeader: the header control names the thread and flags a group vs a DM", () => {
+  assert.deepEqual(parseConvHeader("Conversation titled MOTO, Trip Planning, Riders"),
+    { group: true, name: "MOTO, Trip Planning, Riders" }); // group: name is the whole group title
+  assert.deepEqual(parseConvHeader("Conversation information about Nathan Rodriguez"),
+    { group: false, name: "Nathan Rodriguez" }); // DM: the contact's name
+  // anything else, or an empty name, is not the header control
+  assert.equal(parseConvHeader("Conversation titled "), null);
+  assert.equal(parseConvHeader("Group options"), null);
+  assert.equal(parseConvHeader(""), null);
+});
+
+test("parseConvHeader: an UNNAMED group uses the DM 'about' prefix but names multiple members -> group", () => {
+  // a2795 QE: an unnamed group reads "Conversation information about Kurt, Rich, Uzoma" -- same prefix as a
+  // 1:1 DM, but comma-separated members. A comma marks the group; a single name stays a DM.
+  assert.deepEqual(parseConvHeader("Conversation information about Kurt, Rich, Uzoma"),
+    { group: true, name: "Kurt, Rich, Uzoma" });
+  assert.deepEqual(parseConvHeader("Conversation information about Michael Gorman"),
+    { group: false, name: "Michael Gorman" });
+  // the "a participant" placeholder is stripped from the stored name on both header forms
+  assert.deepEqual(parseConvHeader("Conversation information about a participant, Denise, me"),
+    { group: true, name: "Denise, me" });
+});
+
+test("namesAgree: same conversation despite truncation; disagreement is real; empty never matches", () => {
+  assert.equal(namesAgree("Denise Bowman", "Denise Bowman"), true);
+  assert.equal(namesAgree("Kurt, Rich, Uzoma, Chuck", "Kurt, Rich, Uzoma, Ch"), true); // sidebar truncation
+  assert.equal(namesAgree("Denise Bowman", "Michael Gorman"), false); // a real mid-navigation disagreement
+  assert.equal(namesAgree("", "Denise"), false);
+  assert.equal(namesAgree("Denise", ""), false);
+});
+
+test("hrefIsNavTrap: the left-rail nav links that also carry a thread id are excluded", () => {
+  // From Scott's live DOM (a2795 Sev1): these all carry aria-current + a thread id but are NOT the chat row.
+  assert.equal(hrefIsNavTrap("/t/2037897640481096/?focus_target=1"), true); // the "Chats" nav link
+  assert.equal(hrefIsNavTrap("/marketplace/t/123/"), true);
+  assert.equal(hrefIsNavTrap("/requests/t/123/"), true);
+  assert.equal(hrefIsNavTrap("/archived/t/123/"), true);
+  assert.equal(hrefIsNavTrap("/c/somecommunity/t/123/"), true);
+  assert.equal(hrefIsNavTrap("/t/2037897640481096/"), false); // a real chat row
+  assert.equal(hrefIsNavTrap("/e2ee/t/2037897640481096/"), false); // the self-chat row (e2ee)
+});
+
+test("logName: the message-log label names the conversation the pane is showing", () => {
+  assert.equal(logName("Messages in conversation with Scott McCarty"), "Scott McCarty");
+  assert.equal(logName("Messages in conversation titled MOTO FOOLS CHAT!"), "MOTO FOOLS CHAT!");
+  assert.equal(logName("Chats"), ""); // not a conversation-log label
+});
+
+test("proveOpenThread: proven when the log and the active row name the same conversation", () => {
+  // The self-chat: the active row is Scott's own chat and the log says it is showing that same conversation.
+  assert.equal(proveOpenThread({ currentCid: "S", rowName: "Scott McCarty", logName: "Scott McCarty" }), "S");
+});
+
+test("proveOpenThread: a URL-switched-but-DOM-stale pane proves nothing (harvest zero)", () => {
+  // The active row is now the group, but the log still shows the previous self-chat (the pane lags) -> the
+  // names disagree -> harvest nothing, so the self-chat's bubbles can never land under the group (a2795 Sev1).
+  assert.equal(proveOpenThread({ currentCid: "G", rowName: "MOTO FOOLS CHAT!", logName: "Scott McCarty" }), "");
+});
+
+test("proveOpenThread: nothing is proven without a current row, a row name, or a log name", () => {
+  assert.equal(proveOpenThread({ currentCid: "", rowName: "Scott McCarty", logName: "Scott McCarty" }), "");
+  assert.equal(proveOpenThread({ currentCid: "S", rowName: "", logName: "Scott McCarty" }), "");
+  assert.equal(proveOpenThread({ currentCid: "S", rowName: "Scott McCarty", logName: "" }), "");
+});
+
+test("isPlaceholderName / sanitizeNameList: 'a participant' is never a real name", () => {
+  assert.equal(isPlaceholderName("a participant"), true);
+  assert.equal(isPlaceholderName(" A Participant "), true);
+  assert.equal(isPlaceholderName("Denise"), false);
+  assert.equal(sanitizeNameList("a participant, Denise, me"), "Denise, me");
+  assert.equal(sanitizeNameList("Michael Gorman"), "Michael Gorman"); // a single plain name passes through
+  assert.equal(sanitizeNameList("a participant"), ""); // nothing real left
+});
+
+test("tsOf / parseAriaTime: never yield an epoch-zero (or earlier) time (a2795 system-notice guard)", () => {
+  // Messenger stamps the e2ee "messages are secured" notice with the epoch-zero date; it must never become a
+  // stored timestamp. A pre-epoch date resolves to null, not a negative/zero ts.
+  assert.equal(parseAriaTime("Dec 31, 1969, 7:00 PM", NOW), null);
+  assert.equal(tsOf("Dec 31, 1969", NOW), null);
+  // a normal recent time is unaffected
+  assert.ok(parseAriaTime("2:47 PM", NOW) > 0);
+});
+
+test("the header control drives the chip end to end: DM fixture vs group (live-confirmed)", () => {
+  // Prime's live DM DOM: [role=main] holds one "Conversation information about <contact>" header and no
+  // "titled" header, so parseConvHeader resolves a DM -> the stored row carries the plain "DM" chip.
+  const dm = parseConvHeader("Conversation information about Michael Ellek");
+  assert.deepEqual(dm, { group: false, name: "Michael Ellek" });
+  const dmRow = messageRow(
+    { cid: "c1", body: "on my way", sender: "Michael Ellek", convName: dm.name, group: dm.group, rawId: "mid.$1" }, NOW);
+  assert.equal(dmRow.chip, "DM");
+  assert.equal(dmRow.from_name, "Michael Ellek");
+  // the group counterpart: a "titled" header makes it a Group DM, with the group name as the title
+  const grp = parseConvHeader("Conversation titled MOTO, Trip Planning, Riders");
+  const grpRow = messageRow(
+    { cid: "c2", body: "who's in?", sender: "Tom", convName: grp.name, group: grp.group, rawId: "mid.$2" }, NOW);
+  assert.equal(grpRow.chip, "Group DM");
+  assert.equal(grpRow.subject, "who's in?"); // the message text titles the row, not the group name
+});
+
+test("parseAriaLabel: a meridiem-less weekday label falls back to the ': '/', ' split", () => {
+  assert.deepEqual(parseAriaLabel("At Monday, Tom: see you"),
+    { timeText: "Monday", sender: "Tom", text: "see you" });
+});
+
+test("parseAriaLabel: null when the label is not the 'At …, …: …' shape", () => {
+  assert.equal(parseAriaLabel(""), null);
+  assert.equal(parseAriaLabel("Message sent"), null);        // not "At "
+  assert.equal(parseAriaLabel("At 10:00 PM You on my way"), null); // no ": " head/text boundary
+  assert.equal(parseAriaLabel("At 10:00 PM: hi"), null);     // no ", " time/sender boundary
+});
+
+test("parseDay: 'Mon D, YYYY' and the parseWhen forms resolve to a day epoch", () => {
+  assert.equal(parseDay("Dec 20, 2026", NOW), Math.floor(new Date(2026, 11, 20).getTime() / 1000));
+  assert.equal(parseDay("Dec 20 2026", NOW), Math.floor(new Date(2026, 11, 20).getTime() / 1000));
+  assert.equal(parseDay("12/20/26", NOW), parseWhen("12/20/26", NOW));
+  assert.equal(parseDay("garbage", NOW), null);
+});
+
+test("parseAriaTime: the clock is always kept -- never collapsed to midnight (a2795)", () => {
+  // bare clock -> TODAY at that exact hour and minute (NOW is Mon Dec 28 2026 12:00)
+  assert.equal(parseAriaTime("10:00 PM", NOW), Math.floor(new Date(2026, 11, 28, 22, 0).getTime() / 1000));
+  assert.equal(parseAriaTime("9:30 AM", NOW), Math.floor(new Date(2026, 11, 28, 9, 30).getTime() / 1000));
+  assert.equal(parseAriaTime("2:15 PM", NOW), Math.floor(new Date(2026, 11, 28, 14, 15).getTime() / 1000));
+  // weekday + clock -> that weekday, at the clock time (NOT midnight: the old prefix match dropped it)
+  assert.equal(parseAriaTime("Monday 3:00 PM", NOW), Math.floor(new Date(2026, 11, 21, 15, 0).getTime() / 1000));
+  // "Month D, YYYY, h:mm PM" with the date's own commas -> that date, at the clock time
+  assert.equal(
+    parseAriaTime("December 21, 2026, 2:15 PM", NOW),
+    Math.floor(new Date(2026, 11, 21, 14, 15).getTime() / 1000),
+  );
+  // the minute is preserved, never zeroed
+  assert.equal(new Date(parseAriaTime("4:45 PM", NOW) * 1000).getMinutes(), 45);
+  // a bare age/garbage still resolve as before
+  assert.equal(parseAriaTime("1w", NOW), parseAge("1w", NOW));
+  assert.equal(parseAriaTime("garbage", NOW), null);
+});
+
+test("parseWhen: a bare weekday is midnight, but a weekday with a trailing clock is not matched here", () => {
+  assert.equal(parseWhen("Mon", NOW), Math.floor(new Date(2026, 11, 21).getTime() / 1000)); // bare weekday
+  assert.equal(parseWhen("Monday 3:00 PM", NOW), null); // not a bare weekday -> parseAriaTime handles it
+});
+
+test("messageRow: the per-message sender drives from_name; 'You' marks Scott's own", () => {
+  // an incoming GROUP bubble is attributed to the MEMBER who sent it, not the group's name
+  const member = messageRow(
+    { cid: "c1", body: "who's in?", sender: "Tom Baker", convName: "MOTO Riders", group: true, rawId: "mid.$1" }, NOW);
+  assert.equal(member.from_name, "Tom Baker");
+  assert.equal(member.from_address, "");
+  assert.equal(member.subject, "who's in?"); // the subject is still the message text, not the member
+  // "You" is Scott's own send: self/me, and the conversation is the recipient
+  const mine = messageRow(
+    { cid: "c1", body: "on my way", sender: "You", convName: "MOTO Riders", group: true, rawId: "mid.$2" }, NOW);
+  assert.equal(mine.from_name, "me");
+  assert.equal(mine.from_address, "self");
+  assert.equal(mine.to, "MOTO Riders");
+});
+
+test("messageRow: a pre-parsed ts wins over the raw displayed time", () => {
+  const fixed = 1_700_000_000;
+  const row = messageRow({ cid: "c1", body: "hi", sender: "Tom", rawId: "r1", whenText: "garbage", ts: fixed }, NOW);
+  assert.equal(row.ts, fixed); // the label parse (ts) beats re-parsing whenText
+});
+
+test("messageRow: the real data-message-id is the id seed (stable across scrapes)", () => {
+  const a = messageRow({ cid: "c1", body: "hey", sender: "Tom", rawId: "mid.$abc" }, NOW);
+  const b = messageRow({ cid: "c1", body: "hey EDITED", sender: "Tom", rawId: "mid.$abc" }, NOW);
+  assert.equal(a.source_message_id, b.source_message_id); // same mid -> same row, even if the text changed
+});
+
+// ---- a2802: bounded history walk-back (virtualized log) ----------------------------------------
+
+test("walkBack: harvests every step and stops at the top when scrollHeight goes flat", async () => {
+  const f = fakeLog({ pagesAvailable: 3, perPage: 500, startTop: 500 });
+  const r = await walkBack(f.env, { maxSteps: 20 });
+  // 3 pages grow scrollHeight, then 4 flat steps confirm the top -> 7 steps
+  assert.equal(r.steps, 7);
+  assert.equal(r.harvested, 8);     // one harvest before the first scroll, then one per step
+  assert.equal(f.state.harvests, 8);
+  assert.equal(r.restored, true);
+  assert.equal(f.state.top, 500);   // the view is put back exactly where Scott left it
+});
+
+test("walkBack: never scrolls more than maxSteps, still restores", async () => {
+  const f = fakeLog({ pagesAvailable: 100, perPage: 500, startTop: 300 });
+  const r = await walkBack(f.env, { maxSteps: 5 });
+  assert.equal(r.steps, 5);         // capped
+  assert.equal(r.harvested, 6);
+  assert.equal(r.restored, true);
+  assert.equal(f.state.top, 300);
+});
+
+test("walkBack: stops once the oldest visible message is older than the floor", async () => {
+  // oldest starts at 1000 and moves back 100/page; with floor 750 the pass stops when it reaches 700
+  const f = fakeLog({ pagesAvailable: 100, perPage: 500, oldest: 1000, olderPerPage: 100 });
+  const r = await walkBack(f.env, { maxSteps: 20, floorEpoch: 750 });
+  assert.equal(r.steps, 3);         // 1000 -> 900 -> 800 -> 700, then 700 < 750 -> stop
+  assert.equal(r.restored, true);
+});
+
+test("walkBack: does nothing while Scott is viewing the tab, or with no log", async () => {
+  const viewing = fakeLog({ focused: true });
+  const r1 = await walkBack(viewing.env, { maxSteps: 20 });
+  assert.deepEqual(r1, { steps: 0, harvested: 0, restored: false });
+  assert.equal(viewing.state.harvests, 0); // never harvested
+
+  const none = fakeLog({ hasContainer: false });
+  const r2 = await walkBack(none.env, { maxSteps: 20 });
+  assert.deepEqual(r2, { steps: 0, harvested: 0, restored: false });
+});
+
+// ---- a2795: conversation-list enumeration + backfill -------------------------------------------
+
+// A fake VIRTUALIZED chat list for the list walk: each scrollDown()+settle() grows scrollHeight and
+// reveals a fresh window of `perWindow` rows (older ones recycle out) until `rowsTotal` is exhausted.
+function fakeChatList(opts) {
+  opts = opts || {};
+  var total = opts.rowsTotal === undefined ? 9 : opts.rowsTotal;
+  var all = [];
+  for (var i = 0; i < total; i++) all.push({ cid: "c" + i, unread: opts.unread ? opts.unread.indexOf("c" + i) >= 0 : false });
+  var per = opts.perWindow === undefined ? 3 : opts.perWindow;
+  var s = {
+    all: all, per: per, offset: 0,
+    top: opts.startTop === undefined ? 0 : opts.startTop,
+    height: 1000,
+    focused: !!opts.focused,
+    hasC: opts.hasContainer !== false,
+    harvests: 0,
+  };
+  var env = {
+    hasContainer: function () { return s.hasC; },
+    focused: function () { return s.focused; },
+    scrollTop: function () { return s.top; },
+    scrollHeight: function () { return s.height; },
+    restore: function (t) { s.top = t; },
+    scrollDown: function () { s.top += 400; },
+    harvest: function () { s.harvests += 1; },
+    visibleConvs: function () { return s.all.slice(s.offset, s.offset + s.per); },
+    settle: function () {
+      if (s.offset + s.per < s.all.length) { s.offset += s.per; s.height += 500; }
+      return Promise.resolve();
+    },
+  };
+  return { state: s, env: env };
+}
+
+test("listWalk: scrolls the virtualized list and enumerates every conversation once", async () => {
+  const f = fakeChatList({ rowsTotal: 9, perWindow: 3 });
+  const r = await listWalk(f.env, 20);
+  assert.deepEqual(r.convs.map((c) => c.cid), ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]);
+  assert.equal(r.restored, true);
+  assert.equal(f.state.top, 0); // list scroll position restored
+  assert.ok(f.state.harvests > 0); // harvested rows while scrolling
+});
+
+test("listWalk: carries each conversation's unread flag and does nothing while Scott views", async () => {
+  const f = fakeChatList({ rowsTotal: 6, perWindow: 3, unread: ["c1", "c4"] });
+  const r = await listWalk(f.env, 20);
+  const unread = r.convs.filter((c) => c.unread).map((c) => c.cid);
+  assert.deepEqual(unread, ["c1", "c4"]);
+
+  const viewing = fakeChatList({ focused: true });
+  const r2 = await listWalk(viewing.env, 20);
+  assert.deepEqual(r2, { convs: [], steps: 0, restored: false });
+});
+
+// A fake backfill driver: enumerate() yields a fixed [{cid, unread}]; openConv records opens; walkBack
+// counts; restore records the cid returned to.
+function fakeBackfill(opts) {
+  opts = opts || {};
+  var s = {
+    convs: opts.convs || [{ cid: "c1", unread: false }, { cid: "c2", unread: false }, { cid: "c3", unread: false }],
+    start: opts.start === undefined ? "c0" : opts.start,
+    current: opts.start === undefined ? "c0" : opts.start,
+    focused: !!opts.focused,
+    done: Object.create(null),
+    opened: [],
+    walks: 0,
+    restoredTo: null,
+    focusAfter: opts.focusAfter === undefined ? -1 : opts.focusAfter,
+  };
+  var env = {
+    focused: function () { return s.focused; },
+    currentCid: function () { return s.current; },
+    enumerate: function () { return Promise.resolve(s.convs.slice()); },
+    done: function (cid) { return !!s.done[cid]; },
+    markDone: function (cid) { s.done[cid] = true; },
+    openConv: function (cid) {
+      s.opened.push(cid);
+      s.current = cid;
+      if (s.focusAfter >= 0 && s.opened.length >= s.focusAfter) s.focused = true;
+      return Promise.resolve(true);
+    },
+    walkBack: function () { s.walks++; return Promise.resolve({ steps: 0, harvested: 0, restored: false }); },
+    restore: function (cid) { s.restoredTo = cid; return Promise.resolve(!!cid); },
+  };
+  return { state: s, env: env };
+}
+
+test("backfill: opens every readable conversation, walks each, returns to where Scott was", async () => {
+  const f = fakeBackfill({
+    convs: [{ cid: "c1", unread: false }, { cid: "c2", unread: false }, { cid: "c3", unread: false }],
+    start: "c0",
+  });
+  const r = await backfill(f.env, 25);
+  assert.deepEqual(f.state.opened, ["c1", "c2", "c3"]);
+  assert.equal(f.state.walks, 3);
+  assert.equal(r.opened, 3);
+  assert.equal(r.skippedUnread, 0);
+  assert.equal(f.state.restoredTo, "c0");
+  assert.equal(r.restored, true);
+});
+
+test("backfill: NEVER opens an unread conversation (opening marks it read)", async () => {
+  const f = fakeBackfill({
+    convs: [{ cid: "c1", unread: true }, { cid: "c2", unread: false }, { cid: "c3", unread: true }],
+    start: "",
+  });
+  const r = await backfill(f.env, 25);
+  assert.deepEqual(f.state.opened, ["c2"]); // only the read one
+  assert.equal(r.opened, 1);
+  assert.equal(r.skippedUnread, 2);
+});
+
+test("backfill: caps the opened count and skips conversations already done this session", async () => {
+  const f = fakeBackfill({
+    convs: [{ cid: "c1", unread: false }, { cid: "c2", unread: false }, { cid: "c3", unread: false }],
+    start: "",
+  });
+  f.state.done["c1"] = true; // already backfilled earlier this session
+  const r = await backfill(f.env, 1); // cap OPENED at 1
+  assert.deepEqual(f.state.opened, ["c2"]); // c1 skipped (done), c2 opened, cap reached
+  assert.equal(r.opened, 1);
+  assert.equal(f.state.restoredTo, ""); // no conversation was open -> restore is a no-op on ""
+  assert.equal(r.restored, false);
+});
+
+test("backfill: does nothing while Scott is viewing, and stops the moment he returns", async () => {
+  const viewing = fakeBackfill({ focused: true });
+  const r1 = await backfill(viewing.env, 25);
+  assert.deepEqual(r1, { opened: 0, skippedUnread: 0, restored: false });
+  assert.deepEqual(viewing.state.opened, []);
+
+  const returns = fakeBackfill({
+    convs: [{ cid: "c1", unread: false }, { cid: "c2", unread: false }, { cid: "c3", unread: false }],
+    start: "c9",
+    focusAfter: 1,
+  });
+  const r2 = await backfill(returns.env, 25);
+  assert.deepEqual(returns.state.opened, ["c1"]);
+  assert.equal(r2.opened, 1);
+  assert.equal(returns.state.restoredTo, "c9");
+});
+
+// ---- a2795: write channel (row-menu actions) ---------------------------------------------------
+
+test("actionControl: archive matches 'Archive chat' but never 'Unarchive'", () => {
+  const c = actionControl("archive");
+  assert.ok(c.label.test("Archive chat"));
+  assert.ok(!c.label.test("Unarchive chat")); // the label regex is anchored, so Unarchive never matches
+  assert.ok(c.exclude.test("Unarchive")); // and the exclude is a belt-and-braces guard
+  assert.equal(c.code, 0); // numeric diag code (diag strings redact to lengths)
+});
+
+test("actionControl: mark-unread and mute map to their row-menu labels", () => {
+  assert.ok(actionControl("unread").label.test("Mark as unread"));
+  assert.ok(!actionControl("unread").label.test("Mark as read"));
+  assert.equal(actionControl("unread").code, 1);
+  assert.ok(actionControl("mute").label.test("Mute notifications"));
+  assert.ok(!actionControl("mute").label.test("Unmute notifications")); // mute never matches Unmute
+  assert.ok(actionControl("mute").exclude.test("Unmute notifications"));
+  assert.equal(actionControl("mute").code, 2);
+  assert.ok(actionControl("unmute").label.test("Unmute notifications"));
+  assert.equal(actionControl("unmute").code, 3);
+});
+
+test("actionControl: delete matches 'Delete chat' and carries the confirm-dialog button regex", () => {
+  const c = actionControl("delete");
+  assert.ok(c.label.test("Delete chat"));
+  assert.ok(!c.label.test("Delete message")); // anchored: only the chat-level control, never a message one
+  assert.equal(c.code, 4);
+  assert.ok(c.confirm.test("Delete")); // the "can't be undone" dialog's confirm button
+  assert.ok(!c.confirm.test("Delete chat")); // ...but not the menu item, so the confirm scope stays distinct
+});
+
+test("actionControl: spam matches 'Report' and carries the Other -> Spam -> Submit step sequence", () => {
+  const c = actionControl("spam");
+  assert.ok(c.label.test("Report")); // the row-menu entry that opens the report flow
+  assert.ok(c.exclude.test("Unreport"));
+  assert.equal(c.code, 5);
+  assert.equal(c.confirm, undefined); // it uses a multi-step sequence, not a single confirm
+  assert.equal(c.steps.length, 3);
+  assert.ok(c.steps[0].test("Other"));
+  assert.ok(c.steps[1].test("Spam"));
+  assert.ok(c.steps[2].test("Submit") && c.steps[2].test("Report")); // the final button reads either
+});
+
+test("actionControl: a verb Messenger has no control for (read, star, trash) is null", () => {
+  for (const verb of ["read", "star", "trash", "unstar", "nonsense"]) {
+    assert.equal(actionControl(verb), null);
+  }
+});
+
+// A fake "Messages reactions" menu: each item is a [role=menuitemradio] with an inner <img alt> and an
+// aria-checked. Mirrors the live DOM Prime mapped (the items carry no aria-label of their own).
+function fakeReactionsMenu(items) {
+  const nodes = items.map(function (it) {
+    const img = it.alt == null ? null : { getAttribute: (a) => (a === "alt" ? it.alt : null) };
+    return {
+      querySelector: (sel) => (sel === "img[alt]" ? img : null),
+      getAttribute: (a) => (a === "aria-checked" ? (it.checked ? "true" : "false") : null),
+    };
+  });
+  return { querySelectorAll: (sel) => (sel === '[role="menuitemradio"]' ? nodes : []) };
+}
+
+test("REACTIONS: the six quick reactions, heart is the bare U+2764 with no variation selector", () => {
+  assert.deepEqual(REACTIONS, ["❤", "😆", "😮", "😢", "😡", "👍"]);
+  assert.equal(REACTIONS[0], "❤"); // no trailing ️ -- the live <img alt> carries no VS16
+});
+
+test("reactionItem: matches an emoji by its img alt and reports whether Scott already reacted", () => {
+  const menu = fakeReactionsMenu([
+    { alt: "❤", checked: false }, { alt: "😆", checked: true }, { alt: "👍", checked: false },
+  ]);
+  const thumb = reactionItem(menu, "👍");
+  assert.ok(thumb && thumb.item);
+  assert.equal(thumb.checked, false);
+  assert.equal(reactionItem(menu, "❤").checked, false); // bare heart matches
+  assert.equal(reactionItem(menu, "😆").checked, true); // already reacted -> a react must not click it
+  assert.equal(reactionItem(menu, "😮"), null); // not offered in this menu
+});
+
+test("reactionItem: a null menu or missing emoji is null, never a throw", () => {
+  assert.equal(reactionItem(null, "👍"), null);
+  assert.equal(reactionItem(fakeReactionsMenu([{ alt: "👍", checked: false }]), ""), null);
+});
+
+test("requestClass: the Requests tab name classifies a row, unknown tabs don't misfile", () => {
+  assert.equal(requestClass("Spam"), "spam");
+  assert.equal(requestClass("You may know"), "request");
+  assert.equal(requestClass("YOU MAY KNOW"), "request"); // case-insensitive
+  assert.equal(requestClass("Chats"), ""); // a non-requests tab never classifies
+  assert.equal(requestClass(""), "");
+  assert.equal(requestClass(undefined), "");
+});
+
+test("listRow: a message-request row carries its request class onto the stored row", () => {
+  const spam = listRow({ cid: "500", name: "Stranger", snippet: "hi", request: "spam" });
+  assert.equal(spam.request, "spam");
+  assert.equal(spam.source_thread_id, "500");
+  // An ordinary list row omits request (so a flagless re-scrape never clobbers a stored flag).
+  const plain = listRow({ cid: "501", name: "Tom", snippet: "hey" });
+  assert.equal(plain.request, undefined);
+});
+
+// ---- Prime's coarse diag: counts-only open-thread bubble stats ---------------------------------
+
+test("scrapeDiag: open-thread bubble counts ride through, content-free", () => {
+  const diag = scrapeDiag({
+    conversations: 5, rows: 7, unread: 2, failures: 0,
+    removal: { floor: null, reason: "empty" },
+    bubbles: { seen: 6, withMid: 5, text: 4, timed: 3, distinctSenders: 2, skippedNoText: 1, skippedTimeOnly: 1 },
+    open: 1, host: "h", now: NOW,
+  });
+  assert.equal(diag.bubblesSeen, 6);
+  assert.equal(diag.bubblesWithMid, 5);
+  assert.equal(diag.bubblesText, 4);
+  assert.equal(diag.bubblesTimed, 3);
+  assert.equal(diag.bubblesDistinctSenders, 2);
+  assert.equal(diag.bubblesSkippedNoText, 1);
+  assert.equal(diag.bubblesSkippedTimeOnly, 1);
+});
+
+test("scrapeDiag: no bubble counts when no conversation is open", () => {
+  const diag = scrapeDiag({
+    conversations: 5, rows: 5, unread: 0, failures: 0,
+    removal: { floor: null, reason: "empty" }, open: 0, host: "h", now: NOW,
+  });
+  assert.equal("bubblesSeen" in diag, false);
+});
+
+test("composerLanded: tolerant of the Lexical editor reshaping the inserted text (a2795 #1)", () => {
+  // Exact match lands.
+  assert.equal(composerLanded("", "Hello there team", "Hello there team"), true);
+  // Lexical sprinkled zero-width marks and re-spaced it: still lands (normalisation + prefix match).
+  assert.equal(composerLanded("", "Hello​  there\nteam", "Hello there team"), true);
+  // Composer shorter than the body (Lexical trimmed/truncated the view) but it grew from empty -> landed.
+  assert.equal(composerLanded("", "Hi", "Hi everyone, running late"), true);
+  // Empty composer after the insert attempt -> did NOT land.
+  assert.equal(composerLanded("", "", "Hello there"), false);
+  // The composer already had unrelated leftover text and nothing matching the body went in -> not landed.
+  assert.equal(composerLanded("draft leftover", "draft leftover", "Totally different message"), false);
+});
+
+test("parseReactions: harvests the known quick reactions from a badge, ignores body emoji noise (a2795 #18)", () => {
+  // A single 👍 reaction badge.
+  assert.equal(parseReactions("👍"), JSON.stringify([{ emoji: "👍", count: 1 }]));
+  // A heart badge (bare U+2764, as Messenger's menu uses) even when rendered with a VS16 selector.
+  assert.equal(parseReactions("❤️"), JSON.stringify([{ emoji: "❤", count: 1 }]));
+  // Two distinct reactions, deduped and in the known order.
+  assert.equal(parseReactions("reacted 😆 👍 👍"), JSON.stringify([{ emoji: "😆", count: 1 }, { emoji: "👍", count: 1 }]));
+  // No known reaction -> "".
+  assert.equal(parseReactions("See who reacted"), "");
+  assert.equal(parseReactions(""), "");
 });

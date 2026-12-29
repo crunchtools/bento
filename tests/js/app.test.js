@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -17,11 +17,88 @@ test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknow
   assert.equal(isChatSource("Slack"), false); // exact token only
 });
 
-test("sourceCanSend: Gmail and Slack can send; Messages and Messenger are read-only", () => {
+test("sourceCanSend: Gmail, Slack and Messenger can send; Messages is read-only", () => {
   assert.equal(sourceCanSend("gmail"), true);
   assert.equal(sourceCanSend("slack"), true); // Slack posts a reply into the thread
-  assert.equal(sourceCanSend("messages"), false); // texts are read-only in Bento
-  assert.equal(sourceCanSend("messenger"), false); // Messenger is a read-only mirror too
+  assert.equal(sourceCanSend("messenger"), true); // Messenger replies via its Lexical composer
+  assert.equal(sourceCanSend("messages"), false); // Google Messages stays read-only in Bento
+});
+
+test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, confirmed); else trash", () => {
+  const m = deleteControl("messenger", true);
+  assert.equal(m.label, "Delete chat");
+  assert.equal(m.verb, "delete");
+  assert.ok(m.confirm.length > 0); // an explicit confirm for the irreversible Messenger delete
+  // Messenger with the mirror OFF can only trash locally, so no scary confirm that Bento can't honour.
+  assert.deepEqual(deleteControl("messenger", false), { label: "Delete", verb: "trash", confirm: "" });
+  for (const src of ["gmail", "slack", "messages", "", undefined]) {
+    const c = deleteControl(src, true); // mirror flag is irrelevant off Messenger
+    assert.equal(c.label, "Delete");
+    assert.equal(c.verb, "trash"); // Bento-local trash, reversible via the undo toast
+    assert.equal(c.confirm, ""); // no confirm needed
+  }
+});
+
+test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ a reason otherwise", () => {
+  // Messenger e2ee: live, behind a confirm before the outbound report.
+  const enc = reportSpamControl("messenger", true);
+  assert.equal(enc.active, true);
+  assert.equal(enc.verb, "spam");
+  assert.ok(enc.confirm.length > 0);
+  // Messenger non-e2ee: greyed with the encrypted-only reason, never hidden.
+  const plain = reportSpamControl("messenger", false);
+  assert.equal(plain.active, false);
+  assert.ok(/encrypted/i.test(plain.reason));
+  // Other chat sources cannot report spam at all: greyed with that reason.
+  for (const src of ["slack", "messages"]) {
+    const c = reportSpamControl(src, true);
+    assert.equal(c.active, false);
+    assert.ok(/Gmail/i.test(c.reason));
+  }
+  // Gmail (and any mail source): a normal, live spam report with no extra confirm.
+  for (const src of ["gmail", "", undefined]) {
+    const c = reportSpamControl(src, false);
+    assert.equal(c.active, true);
+    assert.equal(c.verb, "spam");
+    assert.equal(c.confirm, "");
+  }
+});
+
+test("messengerThreadUrl: e2ee vs plain messenger.com link; empty for any other source", () => {
+  // e2ee chat -> the /e2ee/t/ surface; the cid is the thread_id without the "messenger:" prefix.
+  assert.equal(
+    messengerThreadUrl({ source: "messenger", thread_id: "messenger:123", e2ee: true }),
+    "https://www.messenger.com/e2ee/t/123/"
+  );
+  // plain chat -> /t/.
+  assert.equal(
+    messengerThreadUrl({ source: "messenger", thread_id: "messenger:456", e2ee: false }),
+    "https://www.messenger.com/t/456/"
+  );
+  // Non-Messenger sources have no Messenger link.
+  for (const src of ["gmail", "slack", "messages"]) {
+    assert.equal(messengerThreadUrl({ source: src, thread_id: "x:1", e2ee: true }), "");
+  }
+  // Defensive: a missing thread, or a Messenger row with no cid, yields "".
+  assert.equal(messengerThreadUrl(null), "");
+  assert.equal(messengerThreadUrl({ source: "messenger", thread_id: "messenger:" }), "");
+});
+
+test("pendingToShow: keeps an optimistic send until its text is harvested, then reconciles it away", () => {
+  const pending = [
+    { id: "pending:1", body: "see you at 8" },
+    { id: "pending:2", body: "Running late!" },
+  ];
+  const server = [
+    { body_text: "hello" },
+    { body_text: "  SEE you  at 8 " }, // the harvested bubble for pending:1 (whitespace/case differ)
+  ];
+  const still = pendingToShow(pending, server);
+  assert.deepEqual(still.map((p) => p.id), ["pending:2"]); // pending:1 reconciled, pending:2 not yet
+  // Nothing harvested yet -> both still shown.
+  assert.equal(pendingToShow(pending, []).length, 2);
+  // Defensive: empty/absent inputs.
+  assert.deepEqual(pendingToShow(null, null), []);
 });
 
 test("accountKindLabel: each known kind has its own label, unknown falls back to Gmail", () => {
@@ -124,6 +201,9 @@ global.el = function (tag, className, text) { const n = makeNode(tag); if (class
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
+global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
+global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)
+global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
 global.isOwnMessage = () => false;
@@ -166,16 +246,30 @@ test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Ad
   assert.ok(archive && !archive.disabled, "Archive stays enabled");
 });
 
-test("thread toolbar (chat): Report spam is greyed with a specific reason, on inline and overflow paths", () => {
-  global.currentThread = { thread_id: "messenger:t1", source: "messenger", account: "", messages: [{ source: "messenger" }] };
+test("thread toolbar (Messenger non-e2ee): Report spam is greyed with the encrypted-only reason, both paths", () => {
+  global.currentThread = { thread_id: "messenger:t1", source: "messenger", account: "", e2ee: false, messages: [{ source: "messenger" }] };
   const toolbar = messageToolbar();
-  // Only Gmail mail can be reported as spam, so a chat source greys it -- with that reason -- on both
-  // the inline secondary button and the narrow-screen overflow item.
+  // A non-e2ee Messenger chat can't be reported, so it greys with ITS reason on both the inline secondary
+  // button and the narrow-screen overflow item -- never hidden.
   const spams = allButtons(toolbar).filter(
-    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
+    (b) => b.getAttribute("aria-label") === "Report spam — Messenger only takes spam reports on encrypted chats"
   );
   assert.ok(spams.length >= 2, "Report spam is greyed on both the inline and overflow paths");
   assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
+});
+
+test("thread toolbar (Messenger e2ee): Report spam is a real, enabled action", () => {
+  global.currentThread = { thread_id: "messenger:t2", source: "messenger", account: "", e2ee: true, messages: [{ source: "messenger" }] };
+  const spam = buttonNamed(messageToolbar(), "Report spam");
+  assert.ok(spam && !spam.disabled, "Report spam is enabled for an e2ee Messenger chat");
+});
+
+test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason", () => {
+  global.currentThread = { thread_id: "slack:c1", source: "slack", account: "", messages: [{ source: "slack" }] };
+  const spams = allButtons(messageToolbar()).filter(
+    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
+  );
+  assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
 });
 
 test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {
@@ -186,4 +280,36 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   // No account -> no authuser query; no id -> no link.
   assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
+});
+
+test("addReaction: adds a new reaction optimistically, never duplicates, never mutates the input (a2795 #18)", () => {
+  const base = [{ emoji: "👍", count: 2 }];
+  const added = addReaction(base, "❤");
+  assert.deepEqual(added, [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1 }]);
+  assert.deepEqual(base, [{ emoji: "👍", count: 2 }]); // input untouched
+  // Already shown -> unchanged (no duplicate, no count bump we can't see).
+  assert.deepEqual(addReaction(base, "👍"), [{ emoji: "👍", count: 2 }]);
+  // Defensive: no list / no emoji.
+  assert.deepEqual(addReaction(null, "👍"), [{ emoji: "👍", count: 1 }]);
+  assert.deepEqual(addReaction([{ emoji: "😮", count: 1 }], ""), [{ emoji: "😮", count: 1 }]);
+});
+
+test("removeReaction: drops the un-picked reaction optimistically, keeps the rest, never mutates (batch 10)", () => {
+  const base = [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1 }];
+  const removed = removeReaction(base, "👍");
+  assert.deepEqual(removed, [{ emoji: "❤", count: 1 }]);
+  assert.deepEqual(base, [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1 }]); // input untouched
+  // Not present -> unchanged; no list / no emoji is safe.
+  assert.deepEqual(removeReaction(base, "😮"), [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1 }]);
+  assert.deepEqual(removeReaction(null, "👍"), []);
+  assert.deepEqual(removeReaction(base, ""), [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1 }]);
+});
+
+test("reactionIsMine: only an own-flagged reaction is a removal; a scraped aggregate pill is not (batch 12)", () => {
+  // Clicking an emoji Scott himself reacted with (mine) toggles off; clicking someone else's aggregate adds.
+  assert.equal(reactionIsMine([{ emoji: "👍", count: 1, mine: true }], "👍"), true);
+  assert.equal(reactionIsMine([{ emoji: "👍", count: 3 }], "👍"), false); // aggregate, not his -> add, not remove
+  assert.equal(reactionIsMine([{ emoji: "❤", count: 1, mine: true }], "👍"), false); // different emoji
+  assert.equal(reactionIsMine(null, "👍"), false);
+  assert.equal(reactionIsMine([{ emoji: "👍", count: 1, mine: true }], ""), false);
 });

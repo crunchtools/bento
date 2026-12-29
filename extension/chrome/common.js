@@ -62,6 +62,23 @@
     return root ? root.querySelector(sel) : null;
   }
 
+  // First clickable control under `root` whose accessible label (aria-label,
+  // title, or text) matches `re` and not `excludeRe` (optional), else null.
+  // Both chat content scripts use it to find the app's OWN row/menu controls by
+  // label before actuating one -- never to synthesise a control it doesn't offer.
+  function controlMatching(root, re, excludeRe) {
+    if (!root || !root.querySelectorAll) return null;
+    var els = root.querySelectorAll(
+      "button,[role='menuitem'],[role='menuitemcheckbox'],[role='button'],a"
+    );
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var label = (el.getAttribute("aria-label") || el.getAttribute("title") || el.textContent || "").trim();
+      if (re.test(label) && !(excludeRe && excludeRe.test(label))) return el;
+    }
+    return null;
+  }
+
   // Content-based fingerprint so we only forward new or changed rows.
   function rowSignature(source, msg) {
     return [
@@ -83,6 +100,10 @@
     var debounceTimer = null;
     var observer = null;
     var stopped = false;
+    // The server's per-process id from the last long-poll. When it changes, the server has restarted --
+    // which a DB wipe or restore always entails -- so a full re-send reconciles our view with its (the
+    // de-dup cache below would otherwise keep suppressing rows the server lost). null until first seen.
+    var bootId = null;
 
     // An orphaned content script -- one left in a Gmail/Slack tab that was open across an extension
     // update -- loses its connection to the (now replaced) service worker. chrome.runtime.id throws
@@ -233,6 +254,15 @@
         })
         .then(function (data) {
           if (data === null) return; // outdated (426): stopped, do not re-poll
+          // Server restart detection: on a changed boot id (a wipe/restore/restart), re-send every
+          // scraped row once, bypassing the de-dup cache, so a server that lost rows repopulates on its
+          // own instead of waiting for a manual tab reload. The first sighting just records the id.
+          if (data && data.boot_id) {
+            if (bootId !== null && bootId !== data.boot_id) {
+              syncNow(false, true, true); // forceAll: ignore the "already sent" cache, reconcile the lot
+            }
+            bootId = data.boot_id;
+          }
           if (data && data.sync) {
             syncNow(false);
             // A Bento Refresh also kicks the worker to run a quick add-only inbox-truth pass, so new
@@ -295,6 +325,7 @@
     text: text,
     attr: attr,
     q: q,
+    controlMatching: controlMatching,
     start: start
   };
 })();

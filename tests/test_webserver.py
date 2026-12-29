@@ -267,11 +267,29 @@ def test_long_poll_answers_are_readable_from_the_mail_pages(app: BentoApp) -> No
     assert gmail.extra_headers["Access-Control-Allow-Origin"] == "https://mail.google.com"
     handled = app.handle("POST", "/api/sync/handled", "https://app.slack.com", b"")
     assert handled.extra_headers["Access-Control-Allow-Origin"] == "https://app.slack.com"
+    # Messenger runs the same long-poll from www.messenger.com; without this grant its /api/sync/wait
+    # was CORS-blocked ("Failed to fetch" every 29s) and the server's pokes never reached the extension.
+    app._drain_on_connect = True
+    messenger = app.handle("GET", "/api/sync/wait", "https://www.messenger.com", b"")
+    assert messenger.extra_headers["Access-Control-Allow-Origin"] == "https://www.messenger.com"
     ingest = _ingest(app, [], "https://mail.google.com")
     assert "Access-Control-Allow-Origin" not in ingest.extra_headers
     app._drain_on_connect = True
     evil = app.handle("GET", "/api/sync/wait", "https://evil.example.com", b"")
     assert "Access-Control-Allow-Origin" not in evil.extra_headers
+
+
+def test_long_poll_returns_a_stable_boot_id(app: BentoApp) -> None:
+    # The long-poll carries a per-process boot id so a content script can tell when the server restarted
+    # (a wipe/restore always restarts it) and resync. It is non-empty and stable across polls of one
+    # process; a fresh app (a "restart") gets a different one.
+    app._drain_on_connect = True
+    first = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert first["boot_id"]
+    app._drain_on_connect = True
+    again = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert again["boot_id"] == first["boot_id"]  # same process -> same id
+    assert isinstance(first["boot_id"], str) and len(first["boot_id"]) >= 8
 
 
 def test_ingest_rejects_bad_json(app: BentoApp) -> None:
@@ -462,6 +480,7 @@ def test_status_endpoint(app: BentoApp) -> None:
     assert data["connected"] is False
     assert data["items"] == 0
     assert data["last_sync"] is None
+    assert data["msgr_contamination"] == 0  # a2795 Sev1: the cross-thread contamination counter for Nagios
 
 
 def test_sync_reports_no_browser_connected(app: BentoApp) -> None:
@@ -1062,6 +1081,81 @@ def test_actions_report_stores_relabel_label_ids(app: BentoApp) -> None:
     assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
     cached = store._conn.execute("SELECT gmail_label_id FROM label_sources WHERE account = 'you@example.com'")
     assert cached.fetchone()["gmail_label_id"] == "^x_7"
+
+
+def test_messenger_requests_folder_lists_flagged_threads_and_the_inbox_hides_them(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M9_a", source_thread_id="9", from_name="Tom"
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="hi",
+                source_message_id="M8_b",
+                source_thread_id="8",
+                from_name="Stranger",
+                request="request",
+            ),
+        ],
+    )
+    store.set_inbox_truth("messenger", "messenger", {"M9_a", "M8_b"}, floor="2020-01-01T00:00:00")
+
+    def folder(name: str) -> list[dict[str, object]]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return json.loads(body)["threads"]
+
+    assert [t["thread_id"] for t in folder("inbox")] == ["messenger:9"]  # the request thread is hidden
+    requests = folder("requests")
+    assert [t["thread_id"] for t in requests] == ["messenger:8"]
+    assert requests[0]["request"] == "request"
+
+
+def test_messenger_react_endpoint_queues_the_reaction(app: BentoApp) -> None:
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M55_m1", source_thread_id="55", from_name="Tom"
+            )
+        ],
+    )
+    # An emoji Messenger does not offer is a 400, never queued.
+    bad = json.dumps({"thread_id": "messenger:55", "source_message_id": "M55_m1", "emoji": "🤯"})
+    assert app.handle("POST", "/api/messenger/react", None, bad.encode()).status == 400
+    good = json.dumps({"thread_id": "messenger:55", "source_message_id": "M55_m1", "emoji": "👍"})
+    assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
+    [pending] = store.pending_actions("messenger")
+    assert pending["action"] == "react"
+    assert pending["emoji"] == "👍"
+    assert pending["source_message_id"] == "M55_m1"
+
+
+def test_spam_report_action_is_accepted_only_for_an_e2ee_messenger_chat(app: BentoApp) -> None:
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="e", source_message_id="M71_a", source_thread_id="71", e2ee=True
+            ),
+            webserver.IngestMessage(source="messenger", subject="p", source_message_id="M72_b", source_thread_id="72"),
+        ],
+    )
+    # The non-e2ee thread is refused (applied 0); the e2ee one queues a dry-run spam report.
+    plain = json.dumps({"action": "spam", "thread_ids": ["messenger:72"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, plain.encode()).body)["applied"] == 0
+    enc = json.dumps({"action": "spam", "thread_ids": ["messenger:71"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, enc.encode()).body)["applied"] == 1
+    [pending] = store.pending_actions("messenger")
+    assert pending["action"] == "spam"
+    assert pending["dry_run"] is True
 
 
 def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:

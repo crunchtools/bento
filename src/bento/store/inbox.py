@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -13,7 +14,9 @@ from bento.emoji import reactions_to_list
 from ._constants import (
     _IN_INBOX,
     _LATEST_ROW,
+    _NOT_REQUEST,
     _NOT_SNOOZED,
+    _REQUEST_THREADS,
     _SLACK_TITLE_LINE_CHARS,
     _SNOOZED_NOW,
     _THREAD_META_SQL,
@@ -47,6 +50,46 @@ else:
     _Base = object
 
 
+def _fold_messenger_participants(names: Iterable[str], conv: str) -> tuple[str, ...]:
+    """Messenger names a sender by first name in a bubble ("Michael") but by full name in the
+    conversation title ("Michael Ellek"), so the raw distinct set doubles them up and a blank sender
+    leaves an empty entry. Keep first-seen order and drop blanks; drop a name that is exactly the
+    conversation title (the summary L-row and any title-as-sender echo); collapse a first name into a
+    fuller name of ANOTHER participant, so a group's "Michael, Michael Ellek" becomes "Michael Ellek".
+
+    A first name that is only an echo of the conversation TITLE ("tripartite" for "tripartite talks")
+    is the group name, not a person, so it drops too -- EXCEPT when it is the sole other party, which
+    is how a DM looks: its contact only ever appears first-name ("Jordan" under the title "Jordan
+    Lake"), and folding that away would leave just "me". So the title-echo drop never empties the
+    other-party set. "me" is never folded or dropped."""
+    title = conv.strip()
+    ordered = [n for n in dict.fromkeys(x.strip() for x in names if x.strip()) if n == "me" or n != title]
+    kept = [p for p in ordered if p == "me" or not any(o not in ("me", p) and o.startswith(p + " ") for o in ordered)]
+    echoes = [p for p in kept if p != "me" and title.startswith(p + " ")]
+    others = [p for p in kept if p != "me"]
+    if echoes and len(others) > len(echoes):
+        kept = [p for p in kept if p == "me" or p not in echoes]
+    return tuple(kept)
+
+
+def _messenger_title_and_participants(rows: Sequence[Any]) -> tuple[str, tuple[str, ...]]:
+    """A Messenger thread's (conversation name, participants). The name is the header/conversation name
+    carried on every bubble's to_line -- the title, never a participant. The participants are the distinct
+    senders, first names folded into their fuller form, with the conversation name dropped. Used for both
+    the thread header and the inbox name column; the 'messenger:L…' summary row (whose from_name is the
+    conversation name) is excluded by that same drop. Rows are oldest-first."""
+    conv = next((str(r["to_line"]).strip() for r in reversed(rows) if str(r["to_line"]).strip()), "")
+    participants = _fold_messenger_participants(
+        (
+            "me" if str(r["from_address"]) == "self" else str(r["from_name"])
+            for r in rows
+            if (str(r["from_address"]) == "self" or str(r["from_name"]).strip()) and str(r["from_name"]).strip() != conv
+        ),
+        conv,
+    )
+    return conv, participants
+
+
 class InboxMixin(_Base):
     """Inbox truth and reading: inbox/category/label reconciliation, listing, search, sync, and detail."""
 
@@ -54,6 +97,20 @@ class InboxMixin(_Base):
         """How many messages the store holds (for the health check)."""
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()
+        return int(row["n"])
+
+    def count_contaminated_suffixes(self) -> int:
+        """How many Messenger bubble suffixes are stored under more than one thread (a2795 Sev1). A bubble id is
+        ``messenger:M<thread>_<suffix>`` and the suffix belongs to exactly one thread forever; any suffix seen
+        under two thread_ids is cross-thread contamination. 0 means clean -- this backs a Nagios check that
+        alarms at > 0. List rows (``messenger:L...``) carry no suffix and are excluded."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM ("
+                " SELECT substr(message_id, instr(message_id, '_') + 1) AS suffix FROM messages"
+                " WHERE message_id LIKE 'messenger:M%' AND instr(message_id, '_') > 0"
+                " GROUP BY suffix HAVING COUNT(DISTINCT thread_id) > 1)"
+            ).fetchone()
         return int(row["n"])
 
     def latest_ingest_time(self) -> str | None:
@@ -88,6 +145,7 @@ class InboxMixin(_Base):
         if inbox_only:
             where.append("thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)")
             where.append(f"thread_id NOT IN {_SNOOZED_NOW}")
+            where.append(f"thread_id NOT IN {_REQUEST_THREADS}")  # requests stay out of the counts
         if since:
             where.append("COALESCE(NULLIF(ts_utc, ''), received_at) >= ?")
             params.append(since)
@@ -481,9 +539,13 @@ class InboxMixin(_Base):
         if accounts is not None:
             clauses += " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
             params.extend(accounts)
+        if view == "requests":
+            # The Messenger Requests folder: the "You may know" + Spam threads, which the inbox hides.
+            clauses += f" AND m.thread_id IN {_REQUEST_THREADS}"
         if inbox_only:
             clauses += " AND m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
             clauses += f" AND m.thread_id NOT IN {_SNOOZED_NOW}"
+            clauses += f" AND {_NOT_REQUEST}"  # a message request is never in the main inbox
         if view == "archived":
             clauses += " AND m.thread_id NOT IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
             clauses += f" AND m.thread_id NOT IN {_SNOOZED_NOW}"
@@ -533,6 +595,8 @@ class InboxMixin(_Base):
                 participants=participants.get(str(row["thread_id"]), ()),
                 reactions=tuple(reactions_to_list(str(row["reactions"]))),
                 avatar_url=str(row["avatar_url"] or ""),
+                request=str(row["request"] or ""),
+                e2ee=bool(row["e2ee"]),
             )
             for row in rows
         ]
@@ -770,7 +834,16 @@ class InboxMixin(_Base):
         by_thread: dict[str, list[Any]] = {tid: [] for tid in ids}
         for row in rows:
             by_thread[str(row["thread_id"])].append(row)
-        return {tid: _name_column(by_thread[tid]) for tid in ids}
+        out: dict[str, tuple[str, ...]] = {}
+        for tid in ids:
+            tid_rows = by_thread[tid]
+            # Messenger folds first names into full names and drops the conversation name (which the
+            # generic name column would otherwise show, since the 'messenger:L…' row's sender IS it).
+            if tid_rows and str(tid_rows[0]["source"]) == "messenger":
+                out[tid] = _messenger_title_and_participants(tid_rows)[1]
+            else:
+                out[tid] = _name_column(tid_rows)
+        return out
 
     def get_thread(self, thread_id: str, *, limit: int | None = None, before: str | None = None) -> ThreadDetail | None:
         """A thread's messages oldest-first, or None if it is not stored.
@@ -789,8 +862,21 @@ class InboxMixin(_Base):
             meta_rows = self._conn.execute(_THREAD_META_SQL, (thread_id,)).fetchall()
             if not meta_rows:
                 return None
+            # e2ee is a conversation property, read over EVERY row for the thread -- including the messenger:L
+            # summary row that _THREAD_META_SQL's preview-hidden filter drops, which is where an /e2ee/t/ chat
+            # records its encryption when its bubbles predate the flag (a2795 live-QE #8).
+            thread_e2ee = bool(
+                self._conn.execute("SELECT MAX(e2ee) FROM messages WHERE thread_id = ?", (thread_id,)).fetchone()[0]
+            )
             page_rows, older_cursor = self._thread_page_rows(thread_id, limit, before)
         rows = meta_rows  # title/participants/summary/account all read the whole-thread metadata
+        # Messenger: a conversation's list-summary row (message_id 'messenger:L…') is the inbox-list
+        # preview and the membership anchor, never a message in the thread. When the thread has real
+        # bubbles ('messenger:M…'), drop the summary from BOTH the cards and the metadata so it does not
+        # double-render and does not leak the group name into the participants/title (a2795).
+        if any(str(r["message_id"]).startswith("messenger:M") for r in rows):
+            rows = [r for r in rows if not str(r["message_id"]).startswith("messenger:L")]
+            page_rows = [r for r in page_rows if not str(r["message_id"]).startswith("messenger:L")]
         messages = [_row_to_stored_message(row) for row in page_rows]
         summary = next((r["summary"] for r in rows if r["summary"]), None)
         # Title, matching the list row (_THREAD_ROW_SELECT): Gmail and Slack CHANNELS use the root
@@ -831,6 +917,13 @@ class InboxMixin(_Base):
             if len(line) > _SLACK_TITLE_LINE_CHARS:
                 line = line[:_SLACK_TITLE_LINE_CHARS].rstrip() + "…"
             title = " — ".join(part for part in (chip, line) if part)
+        # Messenger override: the title is the conversation/header name carried on every bubble's to_line
+        # (not the chip-folded member list or the latest message line), and the participants are the
+        # distinct senders only -- deduped by identity and NEVER the group name itself (a2795).
+        if str(latest["source"]) == "messenger":
+            conv, participants = _messenger_title_and_participants(rows)
+            if conv:
+                title = conv
         return ThreadDetail(
             thread_id=thread_id,
             source=rows[-1]["source"],
@@ -842,6 +935,9 @@ class InboxMixin(_Base):
             participants=participants,
             message_count=len(rows),
             older_cursor=older_cursor,
+            # Sticky e2ee for the toolbar's "Report spam" gate: read over EVERY row for the thread (see the
+            # thread_e2ee query above), so an /e2ee/t/ chat whose bubbles predate the flag is still e2ee.
+            e2ee=thread_e2ee,
         )
 
     def _thread_page_rows(self, thread_id: str, limit: int | None, before: str | None) -> tuple[list[sqlite3.Row], str]:

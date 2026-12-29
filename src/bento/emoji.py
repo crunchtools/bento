@@ -580,3 +580,37 @@ def reactions_to_list(stored: str) -> list[dict[str, object]]:
     except (ValueError, TypeError):
         return []
     return parsed if isinstance(parsed, list) else []
+
+
+def apply_own_reaction(stored: str, emoji: str, remove: bool) -> str:
+    """Apply Scott's own add or removal of ``emoji`` to a stored reactions JSON string, local-first: the
+    pill changes in Bento the instant he clicks, before the Messenger mirror confirms (batch 11). On add,
+    bump that emoji's count (or append it at count 1) and mark the entry his own (``mine``); on remove,
+    decrement it and drop the entry at zero. A missing emoji on remove, or a malformed store, leaves the set
+    unchanged. Returns the new compact JSON ("" when empty). Pure; the harvested bubble reconciles it later."""
+    emoji = (emoji or "").strip()
+    out: list[dict[str, object]] = []
+    found = False
+    for item in reactions_to_list(stored):
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if emoji and entry.get("emoji") == emoji:
+            found = True
+            raw_count = entry.get("count", 1)
+            try:
+                count = int(raw_count) if isinstance(raw_count, (int, str)) else 1
+            except (ValueError, TypeError):
+                count = 1
+            if remove:
+                if count - 1 <= 0:
+                    continue  # that was the only one -> drop the pill
+                entry["count"] = count - 1
+                entry.pop("mine", None)
+            else:
+                entry["count"] = count + 1
+                entry["mine"] = True
+        out.append(entry)
+    if emoji and not remove and not found:
+        out.append({"emoji": emoji, "count": 1, "mine": True})
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else ""

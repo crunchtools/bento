@@ -1,0 +1,439 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Messenger write mirror (a2795): archive / mark-unread queued for the extension, behind a flag.
+
+Modelled on the Messages mirror. Both default OFF, so a Messenger archive/mark-unread stays Bento-local
+like Slack until Scott/Prime turn the mirror on; even then it rides in dry-run (the extension finds and
+label-checks the conversation's row control but does not click) until dry_run is turned off.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from bento.eml import IngestMessage
+from bento.models import MESSENGER_ACCOUNT
+from bento.store import Store
+
+_CID = "7700441122"
+_PAST_TS = 1_700_000_000.0
+
+
+@pytest.fixture
+def store() -> Store:
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+def _bubble(
+    mid: str,
+    *,
+    unread: bool = False,
+    own: bool = False,
+    cid: str = _CID,
+    request: str = "",
+    e2ee: bool = False,
+) -> IngestMessage:
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"M{cid}_{mid}",
+        source_thread_id=cid,
+        from_name="me" if own else "Tom",
+        from_address="self" if own else "",
+        to="weekend crew",
+        chip="Group DM",
+        subject="hey",
+        unread=unread,
+        request=request,
+        e2ee=e2ee,
+        ts=_PAST_TS,
+    )
+
+
+def _enable(store: Store, *, dry_run: bool = True) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": dry_run}})
+
+
+def test_archive_stays_bento_local_when_the_mirror_is_off(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    summary = store.perform_action("archive", f"messenger:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "local"  # Bento's own archive applied; nothing queued for Messenger
+    assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
+
+
+def test_archive_queues_for_the_extension_when_the_mirror_is_on(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    summary = store.perform_action("archive", f"messenger:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    assert MESSENGER_ACCOUNT in store.accounts_with_pending_actions()
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert len(pending) == 1
+    entry = pending[0]
+    assert entry["action"] == "archive"
+    assert entry["source"] == "messenger"
+    assert entry["messenger_thread_id"] == _CID  # the conversation id, no "messenger:" prefix
+    assert entry["dry_run"] is True  # dry-run by default until confirmed live
+    assert entry["gmail_thread_ids"] == []  # not a Gmail action
+
+
+def test_mark_unread_queues_but_read_has_no_messenger_control(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    # Messenger has "Mark as unread" but no "Mark as read": read follows opening the chat.
+    assert store.perform_action("unread", f"messenger:{_CID}")["state"] == "queued"
+    assert store.perform_action("read", f"messenger:{_CID}")["state"] == "local"
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert [e["action"] for e in pending] == ["unread"]
+
+
+def test_trash_and_star_are_never_mirrored_to_messenger(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    for verb in ("trash", "star"):
+        assert store.perform_action(verb, f"messenger:{_CID}")["state"] == "local"
+    assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
+
+
+def test_mute_queues_for_messenger_but_is_unsupported_elsewhere(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    assert store.perform_action("mute", f"messenger:{_CID}")["state"] == "queued"
+    assert store.pending_actions(MESSENGER_ACCOUNT)[0]["action"] == "mute"
+    # Mute exists only on Messenger; a Slack (or any non-Messenger) thread has no such control.
+    store.upsert_messages(
+        "team",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="chan",
+                from_name="x",
+                subject="hi",
+                ts=_PAST_TS,
+            )
+        ],
+    )
+    assert store.perform_action("mute", "slack:chan") is None
+
+
+def test_dry_run_off_tells_the_extension_to_click(store: Store) -> None:
+    _enable(store, dry_run=False)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    store.perform_action("archive", f"messenger:{_CID}")
+    assert store.pending_actions(MESSENGER_ACCOUNT)[0]["dry_run"] is False
+
+
+def test_delete_chat_queues_messenger_only_and_leaves_the_inbox_locally(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    summary = store.perform_action("delete", f"messenger:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert [e["action"] for e in pending] == ["delete"]
+    assert pending[0]["messenger_thread_id"] == _CID
+    assert pending[0]["dry_run"] is True  # the irreversible delete rides dry-run until confirmed live
+    # Locally the chat has left the inbox (reversible), like archive -- the destructive part is the mirror.
+    assert store.list_threads(inbox_only=True) == []
+
+
+def test_delete_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    assert store.perform_action("delete", f"messenger:{_CID}")["state"] == "local"
+    assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
+
+
+def test_react_queues_the_emoji_for_the_target_message_when_the_mirror_is_on(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    smid = f"M{_CID}_m1"
+    summary = store.queue_messenger_react(f"messenger:{_CID}", smid, "👍")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    assert summary["emoji"] == "👍"
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert len(pending) == 1
+    assert pending[0]["action"] == "react"
+    assert pending[0]["messenger_thread_id"] == _CID
+    assert pending[0]["source_message_id"] == smid
+    assert pending[0]["emoji"] == "👍"
+    assert pending[0]["dry_run"] is True
+    assert pending[0]["remove"] is False  # a plain react is an add, not an un-react
+
+
+def test_react_remove_queues_an_unreact_the_extension_can_read_back(store: Store) -> None:
+    # Batch 10: toggling Scott's own reaction off queues a react carrying remove=True, which the extension
+    # reads back off the pending action to click the checked emoji off instead of adding it.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    smid = f"M{_CID}_m1"
+    summary = store.queue_messenger_react(f"messenger:{_CID}", smid, "👍", remove=True)
+    assert summary is not None
+    assert summary["remove"] is True
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert len(pending) == 1
+    assert pending[0]["action"] == "react"
+    assert pending[0]["emoji"] == "👍"
+    assert pending[0]["remove"] is True
+
+
+def test_react_writes_the_pill_locally_at_once(store: Store) -> None:
+    # Batch 11 item 1: queuing a react/unreact changes the stored pill immediately (local-first), before the
+    # mirror confirms, and marks it Scott's own -- so a page reload shows his pick, not the old state.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    smid = f"M{_CID}_m1"
+    store.queue_messenger_react(f"messenger:{_CID}", smid, "👍")
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None
+    assert any(r["emoji"] == "👍" and r.get("mine") for r in detail.messages[0].reactions)
+    # Toggling it off drops the pill locally at once too.
+    store.queue_messenger_react(f"messenger:{_CID}", smid, "👍", remove=True)
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None
+    assert all(r["emoji"] != "👍" for r in detail.messages[0].reactions)
+
+
+def test_react_rolls_the_local_pill_back_when_the_mirror_fails(store: Store) -> None:
+    # A mirror failure (result 10 / any ok:false) restores the pre-queue reactions via the undo snapshot.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    smid = f"M{_CID}_m1"
+    summary = store.queue_messenger_react(f"messenger:{_CID}", smid, "❤")
+    assert summary is not None and summary["state"] == "queued"
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None and any(r["emoji"] == "❤" for r in detail.messages[0].reactions)
+    out = None
+    for _ in range(10):
+        out = store.complete_action(summary["id"], ok=False, error="reaction still shown after removal")
+        if out is not None and out["state"] == "failed":
+            break
+    assert out is not None and out["state"] == "failed"
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None and all(r["emoji"] != "❤" for r in detail.messages[0].reactions)
+
+
+def test_react_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    summary = store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "❤")
+    assert summary is not None
+    assert summary["state"] == "local"
+    assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
+
+
+def test_react_rejects_an_unsupported_emoji_or_a_non_messenger_thread(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    assert store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "🤯") is None  # not an offered reaction
+    store.upsert_messages(
+        "team",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="chan",
+                from_name="x",
+                subject="hi",
+                ts=_PAST_TS,
+            )
+        ],
+    )
+    assert store.queue_messenger_react("slack:chan", "s1", "👍") is None  # reactions are a Messenger write
+
+
+def test_react_will_not_cross_threads(store: Store) -> None:
+    # Security (r5089327077): a bubble id only reacts within its own thread. A request naming another
+    # thread's id is refused outright -- it never reaches, or rewrites, the row that owns that id.
+    _enable(store)
+    other = "9900112233"
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1"), _bubble("x1", cid=other)])
+    smid = f"M{_CID}_m1"
+    assert store.queue_messenger_react(f"messenger:{other}", smid, "👍") is None
+    detail = store.get_thread(f"messenger:{_CID}")
+    assert detail is not None
+    assert all(r["emoji"] != "👍" for r in detail.messages[0].reactions)
+
+
+def test_delete_is_unsupported_on_a_non_messenger_thread(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(
+        "team",
+        [
+            IngestMessage(
+                source="slack",
+                source_message_id="s1",
+                source_thread_id="chan",
+                from_name="x",
+                subject="hi",
+                ts=_PAST_TS,
+            )
+        ],
+    )
+    # "Delete chat" is a Messenger-only control; a Slack thread has no such thing.
+    assert store.perform_action("delete", "slack:chan") is None
+
+
+def test_spam_report_queues_only_for_an_e2ee_chat_and_leaves_the_inbox_locally(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", e2ee=True)])
+    summary = store.perform_action("spam", f"messenger:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    pending = store.pending_actions(MESSENGER_ACCOUNT)
+    assert [e["action"] for e in pending] == ["spam"]
+    assert pending[0]["messenger_thread_id"] == _CID
+    assert pending[0]["dry_run"] is True  # the outbound report rides dry-run until confirmed live
+    # Locally the reported chat has left the inbox (reversible), like archive.
+    assert store.list_threads(inbox_only=True) == []
+
+
+def test_a_messenger_hold_names_the_messenger_tab_not_the_gmail_tab(store: Store) -> None:
+    # The hold handler is shared by every mirror; a Messenger (not Gmail) tab-not-ready hold must say so
+    # (a2795 live-QE #12). Queue a real Messenger action, then hold it and read the surfaced result.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    queued = store.perform_action("archive", f"messenger:{_CID}")
+    assert queued is not None
+    action_id = store.pending_actions(MESSENGER_ACCOUNT)[0]["id"]
+    held = store.hold_action_not_ready(action_id)
+    assert held is not None and held["state"] == "queued"
+    result = store._conn.execute("SELECT result FROM actions WHERE id = ?", (action_id,)).fetchone()["result"]
+    assert "Messenger tab" in result
+    assert "Gmail" not in result
+
+
+def test_clean_cross_thread_contamination_drops_shared_rows_once(store: Store) -> None:
+    # The fixture already ran the one-shot at init (and set user_version=1); reset the gate so the repair
+    # runs on the rows we seed here.
+    store._conn.execute("PRAGMA user_version = 0")
+    store.upsert_messages(
+        MESSENGER_ACCOUNT,
+        [
+            # The SAME (body, ts) under two different threads: the contamination residue.
+            IngestMessage(
+                source="messenger",
+                source_message_id="MA",
+                source_thread_id="100",
+                body_text="see you at 8",
+                ts=_PAST_TS,
+            ),
+            IngestMessage(
+                source="messenger",
+                source_message_id="MB",
+                source_thread_id="200",
+                body_text="see you at 8",
+                ts=_PAST_TS,
+            ),
+            # A unique line in its own thread: must survive.
+            IngestMessage(
+                source="messenger", source_message_id="MC", source_thread_id="300", body_text="unique line", ts=_PAST_TS
+            ),
+        ],
+    )
+    assert store.clean_cross_thread_contamination() == 2
+    rows = store._conn.execute("SELECT message_id FROM messages WHERE source='messenger'")
+    assert {str(r["message_id"]) for r in rows} == {"messenger:MC"}
+    # Gated: a second run is a no-op even though another identical pair could legitimately arrive later.
+    assert store.clean_cross_thread_contamination() == 0
+    assert int(store._conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+
+
+def test_bento_set_unread_is_sticky_until_the_mirror_confirms(store: Store) -> None:
+    # #6: marking a Messenger chat unread in Bento must not revert to read on the next scrape (which still
+    # sees Messenger's read state until the mirror lands). Sticky while the 'unread' action is queued/sent;
+    # once it is confirmed done, the scrape governs again.
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])  # read by default
+    mid = f"messenger:M{_CID}_m1"
+    assert store.perform_action("unread", f"messenger:{_CID}")["state"] == "queued"  # local unread + mirror
+    # A re-scrape reads the chat as READ (the mirror hasn't applied yet) -> the Bento-set unread sticks.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    assert int(store._conn.execute("SELECT unread FROM messages WHERE message_id = ?", (mid,)).fetchone()[0]) == 1
+    # Once the mirror action is confirmed done, a scrape that reads it as read governs again.
+    store._conn.execute("UPDATE actions SET state = 'done' WHERE action = 'unread'")
+    store._conn.commit()
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    assert int(store._conn.execute("SELECT unread FROM messages WHERE message_id = ?", (mid,)).fetchone()[0]) == 0
+
+
+def test_clean_placeholder_sender_rows_drops_a_participant_bubbles_once(store: Store) -> None:
+    # The fixture's init already ran the one-shot (user_version is at 2); reset to 1 (contamination done, this
+    # repair's gate still open) so it runs on the rows we seed.
+    store._conn.execute("PRAGMA user_version = 1")
+    store.upsert_messages(
+        MESSENGER_ACCOUNT,
+        [
+            IngestMessage(
+                source="messenger",
+                source_message_id="Msys",
+                source_thread_id="100",
+                from_name="a participant",
+                body_text="Now messages are secured",
+                ts=_PAST_TS,
+            ),
+            IngestMessage(
+                source="messenger",
+                source_message_id="Mreal",
+                source_thread_id="100",
+                from_name="Michael Gorman",
+                body_text="see you then",
+                ts=_PAST_TS,
+            ),
+        ],
+    )
+    assert store.clean_placeholder_sender_rows() == 1
+    rows = store._conn.execute("SELECT message_id FROM messages WHERE source='messenger'")
+    assert {str(r["message_id"]) for r in rows} == {"messenger:Mreal"}  # the real sender survives
+    assert store.clean_placeholder_sender_rows() == 0  # gated: a second run is a no-op
+    assert int(store._conn.execute("PRAGMA user_version").fetchone()[0]) == 2
+
+
+def test_spam_report_is_refused_on_a_non_e2ee_messenger_thread(store: Store) -> None:
+    # Spam is a general action (Gmail reports spam too), but on MESSENGER it is e2ee-only: a plain /t/ chat
+    # is refused at the store, matching the web's grey-out. (Non-Messenger sources are gated in the UI, not
+    # here -- the store applies the generic Spam-label behaviour for them.)
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])  # a plain /t/ Messenger chat, not e2ee
+    assert store.perform_action("spam", f"messenger:{_CID}") is None
+
+
+def test_message_requests_stay_out_of_the_inbox_and_counts_but_list_under_requests(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", cid="100")])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("r1", cid="200", request="request", unread=True)])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("s1", cid="300", request="spam", unread=True)])
+    # All three are "in the inbox" by membership; the request/spam flag is the ONLY thing that should
+    # keep the latter two out of the inbox view and the counts.
+    store.set_inbox_truth(
+        MESSENGER_ACCOUNT, "messenger", {"M100_m1", "M200_r1", "M300_s1"}, floor="2020-01-01T00:00:00"
+    )
+    inbox = store.list_threads(inbox_only=True)
+    assert [r.thread_id for r in inbox] == ["messenger:100"]  # only the ordinary one
+    # Unread counts ignore the request/spam threads even though both are unread.
+    assert store.count_threads(inbox_only=True) == 1
+    reqs = store.list_threads(source="messenger", view="requests")
+    assert {r.thread_id for r in reqs} == {"messenger:200", "messenger:300"}
+    assert {r.request for r in reqs} == {"request", "spam"}
+
+
+def test_request_flag_is_sticky_across_a_flagless_rescrape(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("r1", cid="200", request="request")])
+    # The open-thread scrape re-ingests the same message with no request field; the flag must persist.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("r1", cid="200")])
+    store.set_inbox_truth(MESSENGER_ACCOUNT, "messenger", {"M200_r1"}, floor="2020-01-01T00:00:00")
+    reqs = store.list_threads(source="messenger", view="requests")
+    assert [r.thread_id for r in reqs] == ["messenger:200"]
+    assert store.list_threads(inbox_only=True) == []  # still kept out of the inbox despite membership
+
+
+def test_e2ee_flag_surfaces_on_the_thread_row_and_is_sticky(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", cid="100", e2ee=True)])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m2", cid="200")])  # a plain /t/ chat
+    store.set_inbox_truth(MESSENGER_ACCOUNT, "messenger", {"M100_m1", "M200_m2"}, floor="2020-01-01T00:00:00")
+    by_thread = {r.thread_id: r.e2ee for r in store.list_threads(inbox_only=True)}
+    assert by_thread == {"messenger:100": True, "messenger:200": False}
+    # A later flagless re-scrape (the open thread, a body backfill) must not un-encrypt the chat.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", cid="100")])
+    still = {r.thread_id: r.e2ee for r in store.list_threads(inbox_only=True)}
+    assert still["messenger:100"] is True

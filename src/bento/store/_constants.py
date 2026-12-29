@@ -168,8 +168,11 @@ _LATEST_ROW = (
 )
 _IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
 _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
-#: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message and not snoozed).
-_VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)"
+#: Threads a Messenger message-request/spam classification keeps out of the inbox and the unread counts.
+_REQUEST_THREADS = "(SELECT thread_id FROM messages WHERE request != '')"
+_NOT_REQUEST = f"m.thread_id NOT IN {_REQUEST_THREADS}"
+#: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message, not snoozed, not a request).
+_VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} AND {_NOT_REQUEST} THEN 1 ELSE 0 END)"
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
@@ -177,10 +180,16 @@ _VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)
 # row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound.
 _THREAD_ROW_SELECT = """
 SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
-       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.avatar_url,
+       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.avatar_url, m.request, m.e2ee,
        -- The list timestamp: the latest message, or the time a snooze woke the thread if that is
-       -- later, so a woken thread returns to the top of the inbox as Gmail does.
-       MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at),
+       -- later, so a woken thread returns to the top of the inbox as Gmail does. For a Messenger thread
+       -- that has real bubbles, order by the newest BUBBLE's precise ts (messenger:M…), not the coarse
+       -- relative-age ts on its list-summary row (messenger:L…, timed only from "5d"/"1w"), which sorts
+       -- slightly off; fall back to the row's own ts when there are no bubbles (a chat never opened). #11.
+       MAX(COALESCE(
+               (SELECT MAX(COALESCE(NULLIF(b.ts_utc, ''), b.received_at)) FROM messages b
+                WHERE b.thread_id = m.thread_id AND b.message_id LIKE 'messenger:M%'),
+               COALESCE(NULLIF(m.ts_utc, ''), m.received_at)),
            COALESCE((SELECT s.until FROM snoozes s WHERE s.thread_id = m.thread_id
                      AND s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')) AS timestamp,
        -- Row title. Gmail AND Slack CHANNELS: the thread's EARLIEST (root) message -- Scott's
@@ -344,7 +353,7 @@ _THREAD_META_SQL = (
 _THREAD_PAGE_ALL_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "avatar_url, chip, photos, reply_to, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
@@ -352,7 +361,7 @@ _THREAD_PAGE_ALL_SQL = (
 _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "avatar_url, chip, photos, reply_to, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
@@ -360,7 +369,7 @@ _THREAD_PAGE_NEWEST_SQL = (
 _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "avatar_url, chip, photos, reply_to, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"

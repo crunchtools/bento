@@ -1,0 +1,557 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Messenger thread rendering (a2795 full-enablement).
+
+Two defects Scott saw on live group threads, fixed here:
+
+* a conversation's list-summary row ("messenger:L…") double-rendered as a message card beside the real
+  bubbles ("messenger:M…"), and even showed a reaction-preview ("X reacted to a message") as a message;
+* the thread title read the chip-folded, comma-split, duplicated member list and the latest preview line
+  ("Group DM: Rich, Uzoma, Chuck, Rich … — Uzoma: <preview>"), and the group's own name leaked in as a
+  participant.
+
+A list row is now the conversation's summary only: when the thread has real bubbles it is dropped from
+the cards and the metadata, so the title is the conversation/header name (carried on every bubble's
+to-line) and the participants are the distinct senders, deduped, never the group name.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from bento.eml import IngestMessage
+from bento.store import Store
+
+_PAST_TS = 1_700_000_000.0
+
+
+@pytest.fixture
+def store() -> Store:
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+def _bubble(
+    mid: str,
+    *,
+    cid: str,
+    conv: str,
+    from_name: str,
+    own: bool = False,
+    subject: str = "hi",
+    ts: float = _PAST_TS,
+) -> IngestMessage:
+    """One open-thread bubble ("messenger:M…"): the conversation name rides the to-line both ways."""
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"M{cid}_{mid}",
+        source_thread_id=cid,
+        from_name="me" if own else from_name,
+        from_address="self" if own else "",
+        to=conv,
+        chip="Group DM",
+        subject=subject,
+        ts=ts,
+    )
+
+
+def _summary(cid: str, *, conv: str, subject: str, from_name: str, ts: float = _PAST_TS) -> IngestMessage:
+    """The conversation's list-summary row ("messenger:L…") -- a preview, never a real message."""
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"L{cid}",
+        source_thread_id=cid,
+        from_name=from_name,
+        from_address="",
+        to=conv,
+        chip="Group DM",
+        subject=subject,
+        ts=ts,
+    )
+
+
+def test_named_group_titles_from_the_header_name_not_the_preview(store: Store) -> None:
+    cid = "1001"
+    store.upsert_messages(
+        "",
+        [
+            _summary(cid, conv="tripartite talks", from_name="tripartite talks", subject="Tom: still, the film"),
+            _bubble("m1", cid=cid, conv="tripartite talks", from_name="Tom", subject="still, the film"),
+            _bubble(
+                "m2", cid=cid, conv="tripartite talks", from_name="Tom", own=True, subject="They're definitely weird"
+            ),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None
+    # the title is the header name, not "Group DM: … — <preview>"
+    assert detail.title == "tripartite talks"
+    # participants are the distinct senders, never the group name itself
+    assert detail.participants == ("Tom", "me")
+    # the list-summary row is gone from the cards: only the two real bubbles remain
+    assert len(detail.messages) == 2
+    assert all(not m.message_id.startswith("messenger:L") for m in detail.messages)
+
+
+def test_unnamed_group_titles_from_its_member_list_name_and_drops_reaction_preview(store: Store) -> None:
+    cid = "1708853733082144"
+    conv = "Uzoma, Chuck, Rich"
+    store.upsert_messages(
+        "",
+        [
+            # a reaction-preview summary row that must NEVER become a message card
+            _summary(cid, conv=conv, from_name=conv, subject="Uzoma reacted to a message"),
+            _bubble("m1", cid=cid, conv=conv, from_name="Uzoma", subject="Rubio has the votes"),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None
+    assert detail.title == conv  # the member-list name is the header name
+    assert detail.participants == ("Uzoma",)  # deduped senders, no group name, no comma-split dupes
+    assert len(detail.messages) == 1  # the reaction-preview summary is not a card
+    assert detail.messages[0].message_id == f"messenger:M{cid}_m1"
+
+
+def test_group_participants_fold_first_names_into_full_names_and_drop_blanks(store: Store) -> None:
+    # A bubble names the sender by first name ("Michael"); the title names them in full
+    # ("Michael Ellek"). The raw distinct set used to show both, plus an empty entry for a blank
+    # sender -- "Michael, Michael Ellek", "Uzoma,, Uzoma, …". Fold and drop the blanks.
+    cid = "3003"
+    conv = "weekend crew"
+    store.upsert_messages(
+        "",
+        [
+            _summary(cid, conv=conv, from_name=conv, subject="Michael: lunch?"),
+            _bubble("m1", cid=cid, conv=conv, from_name="Michael"),
+            _bubble("m2", cid=cid, conv=conv, from_name="Michael Ellek"),
+            _bubble("m3", cid=cid, conv=conv, from_name="Andrew Holland"),
+            _bubble("m4", cid=cid, conv=conv, from_name="Andrew"),
+            _bubble("m5", cid=cid, conv=conv, from_name="   "),  # a blank sender -> no empty entry
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None
+    assert detail.participants == ("Michael Ellek", "Andrew Holland")
+    assert "" not in detail.participants
+
+
+def test_dm_participants_keep_the_contact_even_when_only_the_first_name_shows(store: Store) -> None:
+    # A DM's contact only ever appears first-name ("Jordan") in bubbles; the full name "Jordan Lake"
+    # is only the title. Folding "Jordan" into that title would leave just "me" and lose the other
+    # party, so a title-echo that is the SOLE other party is kept. The header still shows the title.
+    cid = "4004"
+    conv = "Jordan Lake"
+    store.upsert_messages(
+        "",
+        [
+            _summary(cid, conv=conv, from_name=conv, subject="Jordan: hey"),
+            _bubble("m1", cid=cid, conv=conv, from_name="Jordan"),
+            _bubble("m2", cid=cid, conv=conv, from_name="Jordan", own=True),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None
+    assert detail.title == conv
+    assert detail.participants == ("Jordan", "me")
+
+
+def test_inbox_list_row_participants_fold_and_drop_the_conversation_name(store: Store) -> None:
+    # The inbox name column used the generic path, which showed the L-row's sender (the conversation
+    # name) and the un-folded first names: "Tom, Kirk, tripartite, tripartite talks, me". Fold there too.
+    cid = "5005"
+    conv = "tripartite talks"
+    store.upsert_messages(
+        "",
+        [
+            _summary(cid, conv=conv, from_name=conv, subject="Tom: hi"),
+            _bubble("m1", cid=cid, conv=conv, from_name="Tom"),
+            _bubble("m2", cid=cid, conv=conv, from_name="Kirk"),
+            _bubble("m3", cid=cid, conv=conv, from_name="tripartite"),  # folds into "tripartite talks"
+            _bubble("m4", cid=cid, conv=conv, from_name="Tom", own=True),
+        ],
+    )
+    row = store.list_threads()[0]
+    assert row.participants == ("Tom", "Kirk", "me")  # no conversation name, no first-name echo
+
+
+def test_summary_row_is_kept_as_the_card_when_the_thread_has_no_bubbles(store: Store) -> None:
+    cid = "2002"
+    store.upsert_messages(
+        "",
+        [
+            _summary(cid, conv="Jordan Lake", from_name="Jordan Lake", subject="see you tomorrow"),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None
+    # never opened -> the summary row is all we have, so it IS the single card, titled by its name
+    assert len(detail.messages) == 1
+    assert detail.title == "Jordan Lake"
+
+
+def test_thread_detail_carries_the_sticky_e2ee_flag_for_the_toolbar(store: Store) -> None:
+    # The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload (what the web's
+    # currentThread is built from) must carry e2ee the way the list row does (a2795 live-QE #8). Any one
+    # e2ee-flagged bubble marks the whole conversation e2ee.
+    enc = IngestMessage(
+        source="messenger",
+        source_message_id="Menc_1",
+        source_thread_id="900",
+        from_name="Tom",
+        to="Tom",
+        chip="DM",
+        subject="hi",
+        e2ee=True,
+        ts=_PAST_TS,
+    )
+    plain = IngestMessage(
+        source="messenger",
+        source_message_id="Mplain_1",
+        source_thread_id="901",
+        from_name="Tom",
+        to="Tom",
+        chip="DM",
+        subject="hi",
+        ts=_PAST_TS,
+    )
+    store.upsert_messages("", [enc, plain])
+    enc_detail = store.get_thread("messenger:900")
+    plain_detail = store.get_thread("messenger:901")
+    assert enc_detail is not None and enc_detail.e2ee is True
+    assert plain_detail is not None and plain_detail.e2ee is False
+
+
+def test_thread_detail_e2ee_comes_from_the_list_row_when_the_bubbles_predate_the_flag(store: Store) -> None:
+    # The live-QE #8 recheck: an /e2ee/t/ chat whose real bubbles were harvested BEFORE the e2ee flag existed
+    # (so they are e2ee=0) still has its encryption recorded on the list-summary row (messenger:L…, from the
+    # /e2ee/t/ link). get_thread drops the L row from the cards when real bubbles exist, so e2ee must be read
+    # over the WHOLE thread (incl L) -- else spam greys on an encrypted chat.
+    cid = "950"
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(  # the list-summary row, carrying e2ee from the /e2ee/t/ link
+                source="messenger",
+                source_message_id=f"L{cid}",
+                source_thread_id=cid,
+                from_name="Tom",
+                to="Tom",
+                chip="DM",
+                subject="hi",
+                e2ee=True,
+                ts=_PAST_TS,
+            ),
+            IngestMessage(  # a real bubble harvested before the flag existed -> e2ee=0
+                source="messenger",
+                source_message_id=f"M{cid}_1",
+                source_thread_id=cid,
+                from_name="Tom",
+                to="Tom",
+                chip="DM",
+                subject="hi",
+                body_text="hey",
+                ts=_PAST_TS,
+            ),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None
+    # The L summary row is dropped from the cards (a real bubble exists), but e2ee is still True for the chat.
+    assert all(not m.message_id.startswith("messenger:L") for m in detail.messages)
+    assert detail.e2ee is True
+
+
+def test_thread_detail_carries_harvested_bubble_reactions(store: Store) -> None:
+    # #18: a bubble's harvested reaction badge (stored as the reactions JSON) must surface on the thread
+    # detail so the reader can render the pills.
+    cid = "960"
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="messenger",
+                source_message_id=f"M{cid}_1",
+                source_thread_id=cid,
+                from_name="Tom",
+                to="Tom",
+                chip="DM",
+                subject="hi",
+                body_text="hey",
+                reactions='[{"emoji": "\U0001f44d", "count": 1}]',
+                ts=_PAST_TS,
+            ),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None and len(detail.messages) == 1
+    assert list(detail.messages[0].reactions) == [{"emoji": "\U0001f44d", "count": 1}]
+
+
+def test_ingest_refuses_a_batch_whose_bubbles_belong_to_another_thread(store: Store) -> None:
+    # Batch 12: a fast tab-navigation harvest can read chat A's bubbles while the URL already names chat B,
+    # submitting A's bubbles under B's thread id. The server refuses the WHOLE batch for B -- its good and
+    # contaminated rows arrive together -- because one of B's bubble ids already belongs to A. Zero rows land
+    # in B, and A is untouched.
+    a, b = "100", "200"
+    store.upsert_messages("", [_bubble("x1", cid=a, conv="Alice", from_name="Alice")])
+    contaminated = IngestMessage(  # A's bubble id, now stamped under B (the contamination)
+        source="messenger",
+        source_message_id=f"M{a}_x1",
+        source_thread_id=b,
+        from_name="Alice",
+        to="Bob",
+        chip="DM",
+        subject="hi",
+        ts=_PAST_TS,
+    )
+    good_b = _bubble("y1", cid=b, conv="Bob", from_name="Bob")  # a genuine B bubble in the same batch
+    store.upsert_messages("", [contaminated, good_b])
+    detail_b = store.get_thread(f"messenger:{b}")
+    assert detail_b is None or len(detail_b.messages) == 0  # nothing landed under B
+    detail_a = store.get_thread(f"messenger:{a}")
+    assert detail_a is not None and len(detail_a.messages) == 1  # A untouched
+
+
+def test_ingest_refuses_a_reprefixed_bubble_suffix_from_another_thread(store: Store) -> None:
+    # Sev1 a2795 -- the real failure the batch-12 backstop missed. A bubble's SUFFIX (its data-message-id hash)
+    # is thread-independent, so a contaminated harvest re-prefixes the SAME suffix under the wrong thread:
+    # "M<self>_dup" is stored again as "M<group>_dup". Comparing whole message_ids never collides (194 rows got
+    # through that way); comparing the suffix does. The real thread holds it first, so the re-prefixed copy and
+    # its whole batch are refused, and the group stays clean.
+    real, group = "2037897640481096", "9348360808521488"
+    store.upsert_messages("", [_bubble("dup", cid=real, conv="Scott McCarty", from_name="me", own=True)])
+    reprefixed = _bubble("dup", cid=group, conv="MOTO FOOLS", from_name="me", own=True)  # same suffix, wrong thread
+    good = _bubble("g1", cid=group, conv="MOTO FOOLS", from_name="Tom")  # a genuine group bubble in the batch
+    store.upsert_messages("", [reprefixed, good])
+    detail_group = store.get_thread(f"messenger:{group}")
+    assert detail_group is None or len(detail_group.messages) == 0  # whole batch refused; nothing under the group
+    detail_real = store.get_thread(f"messenger:{real}")
+    assert detail_real is not None and len(detail_real.messages) == 1  # the real thread untouched
+    assert store.count_contaminated_suffixes() == 0  # no suffix left under two threads
+
+
+def test_count_contaminated_suffixes_flags_a_suffix_under_two_threads(store: Store) -> None:
+    # The Nagios monitor (a2795 Sev1): a bubble suffix stored under two threads is contamination. Clean after a
+    # normal ingest; simulate the legacy state the backstop now prevents (write the duplicate row directly) and
+    # confirm the count reflects it, so the > 0 alarm fires.
+    store.upsert_messages("", [_bubble("dup", cid="100", conv="Alice", from_name="Alice")])
+    assert store.count_contaminated_suffixes() == 0
+    with store._lock:
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, eml, received_at)"
+            " VALUES ('messenger:M200_dup', 'messenger:200', 'messenger', '', '2020-01-01')"
+        )
+        store._conn.commit()
+    assert store.count_contaminated_suffixes() == 1
+
+
+def test_messenger_self_chat_marks_own_lines_as_addressed_to_me(store: Store) -> None:
+    # Batch 12: a message Scott sends to himself must read "to me" so is_self_addressed (bento#84) lands it in
+    # the inbox. The self-chat is detected by IDENTITY -- no other participant AND named like him -- so a
+    # contact who merely shares his name is never caught.
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    store.upsert_messages(
+        "scott@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="scott@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="G1",
+            ),
+        ],
+    )
+    assert store.self_identity()["name"] == "Scott McCarty"
+
+    selfcid = "2037897640481096"  # his self-chat: every message is his own, named like him
+    store.upsert_messages(
+        "",
+        [
+            _bubble("s1", cid=selfcid, conv="Scott McCarty", from_name="me", own=True),
+            _bubble("s2", cid=selfcid, conv="Scott McCarty", from_name="me", own=True),
+        ],
+    )
+    own = store._conn.execute(
+        "SELECT to_line, in_inbox, unread FROM messages WHERE thread_id = ? AND from_address = 'self'",
+        (f"messenger:{selfcid}",),
+    ).fetchall()
+    assert own and all(str(r["to_line"]) == "me" for r in own)
+    # Batch 13: self-addressed at INSERT, so it lands in the inbox, unread -- not left out at in_inbox=0.
+    assert all(int(r["in_inbox"]) == 1 for r in own)
+    assert all(int(r["unread"]) == 1 for r in own)
+
+    dmcid = "9999"  # a DM with a namesake contact: the contact has spoken, so it is NOT the self-chat
+    store.upsert_messages(
+        "",
+        [
+            _bubble("d1", cid=dmcid, conv="Scott McCarty", from_name="Scott McCarty", own=False),
+            _bubble("d2", cid=dmcid, conv="Scott McCarty", from_name="me", own=True),
+        ],
+    )
+    own_dm = store._conn.execute(
+        "SELECT to_line, in_inbox FROM messages WHERE thread_id = ? AND from_address = 'self'",
+        (f"messenger:{dmcid}",),
+    ).fetchall()
+    assert own_dm and all(str(r["to_line"]) != "me" for r in own_dm)  # never marked, never force-inboxed
+    assert all(int(r["in_inbox"]) == 0 for r in own_dm)
+
+
+def test_self_chat_archived_then_re_ingested_is_not_dragged_back_into_the_inbox(store: Store) -> None:
+    # Batch 13 "once": a self-chat lands in the inbox when it first becomes self-addressed, but after Scott
+    # archives it a re-ingest (recipient already "me") must NOT force it back in.
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    store.upsert_messages(
+        "scott@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="scott@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="G1",
+            )
+        ],
+    )
+    cid = "2037897640481096"
+    tid = f"messenger:{cid}"
+    store.upsert_messages("", [_bubble("s1", cid=cid, conv="Scott McCarty", from_name="me", own=True)])
+    assert int(store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = ?", (tid,)).fetchone()[0]) == 1
+    store._conn.execute("UPDATE messages SET in_inbox = 0 WHERE thread_id = ?", (tid,))  # Scott archives it
+    store._conn.commit()
+    store.upsert_messages("", [_bubble("s1", cid=cid, conv="Scott McCarty", from_name="me", own=True)])  # re-harvest
+    assert int(store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = ?", (tid,)).fetchone()[0]) == 0
+
+
+def _msgr_bubble(cid: str, sid: str, body: str, ts: float = _PAST_TS) -> IngestMessage:
+    return IngestMessage(
+        source="messenger",
+        source_message_id=sid,
+        source_thread_id=cid,
+        from_name="me",
+        from_address="self",
+        to="Bob",
+        chip="DM",
+        subject="hi",
+        body_text=body,
+        ts=ts,
+    )
+
+
+def test_a_just_sent_bubble_pending_twin_is_collapsed(store: Store) -> None:
+    # Batch 13/14: a pending render (no data-message-id -> a fallback "_~" id) and the real sent bubble hash to
+    # different ids, storing the one message twice (same sender + body + ts). The real bubble collapses the
+    # pending twin so the message shows once.
+    cid = "555"
+    tid = f"messenger:{cid}"
+    store.upsert_messages("", [_msgr_bubble(cid, f"M{cid}_~pend", "hello there")])  # pending: fallback id
+    store.upsert_messages("", [_msgr_bubble(cid, f"M{cid}_real", "hello there")])  # real: data-message-id
+    rows = store._conn.execute(
+        "SELECT message_id FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:M%'", (tid,)
+    ).fetchall()
+    assert [str(r["message_id"]) for r in rows] == [f"messenger:M{cid}_real"]  # only the real bubble survives
+
+
+def test_two_genuine_identical_messages_in_one_minute_both_survive(store: Store) -> None:
+    # Batch 14: Messenger ts is minute-resolution, so two real "ok"s a minute apart share body + ts. Both carry
+    # real data-message-ids (no "_~"), so neither is a pending twin -- both must survive, never merged to one.
+    cid = "556"
+    tid = f"messenger:{cid}"
+    store.upsert_messages("", [_msgr_bubble(cid, f"M{cid}_realA", "ok")])
+    store.upsert_messages("", [_msgr_bubble(cid, f"M{cid}_realB", "ok")])  # same body + ts, a second real send
+    rows = store._conn.execute(
+        "SELECT message_id FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:M%' ORDER BY message_id",
+        (tid,),
+    ).fetchall()
+    assert [str(r["message_id"]) for r in rows] == [f"messenger:M{cid}_realA", f"messenger:M{cid}_realB"]
+
+
+def test_backstop_collapses_a_pending_twin_whose_ts_drifted_a_minute(store: Store) -> None:
+    # Batch 15: the pending render can stamp the previous minute, so its ts differs from the settled bubble's.
+    # The backstop still collapses the pending ("_~") twin when the two were first seen within ~5s and their ts
+    # are within a minute -- keeping the real bubble.
+    cid = "557"
+    tid = f"messenger:{cid}"
+    store.upsert_messages("", [_msgr_bubble(cid, f"M{cid}_~pend", "later today", ts=_PAST_TS)])  # pending, 18:20
+    store.upsert_messages("", [_msgr_bubble(cid, f"M{cid}_real", "later today", ts=_PAST_TS + 60)])  # real, 18:21
+    rows = store._conn.execute(
+        "SELECT message_id FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:M%'", (tid,)
+    ).fetchall()
+    assert [str(r["message_id"]) for r in rows] == [f"messenger:M{cid}_real"]  # only the real bubble survives
+
+
+def test_a_full_bubble_harvest_clears_a_reaction_that_was_removed(store: Store) -> None:
+    # Batch 11 item 2: once a reaction is removed on Messenger, the open-thread harvest re-reads the bubble
+    # with no badge (reactions_read=True, reactions="") and that authoritatively clears the stored pill -- it
+    # no longer sticks and reappears on reload. A thinner scrape (reactions_read unset) still preserves it.
+    cid = "961"
+
+    def bubble(reactions: str, reactions_read: bool) -> IngestMessage:
+        return IngestMessage(
+            source="messenger",
+            source_message_id=f"M{cid}_1",
+            source_thread_id=cid,
+            from_name="Tom",
+            to="Tom",
+            chip="DM",
+            subject="hi",
+            body_text="hey",
+            reactions=reactions,
+            reactions_read=reactions_read,
+            ts=_PAST_TS,
+        )
+
+    store.upsert_messages("", [bubble('[{"emoji": "\U0001f44d", "count": 1}]', reactions_read=True)])
+    # A flagless re-scrape with no reactions preserves the stored pill (it never looked).
+    store.upsert_messages("", [bubble("", reactions_read=False)])
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None and list(detail.messages[0].reactions) == [{"emoji": "\U0001f44d", "count": 1}]
+    # A full bubble read with no reactions clears it.
+    store.upsert_messages("", [bubble("", reactions_read=True)])
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None and list(detail.messages[0].reactions) == []
+
+
+def test_thread_detail_carries_the_reply_to_quote(store: Store) -> None:
+    # #19: a bubble that replies to another carries the quoted text, surfaced on the detail for the reader's
+    # small quote above the reply; a flagless re-scrape (body backfill) must not wipe it (sticky).
+    cid = "970"
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="messenger",
+                source_message_id=f"M{cid}_1",
+                source_thread_id=cid,
+                from_name="me",
+                from_address="self",
+                to="Tom",
+                chip="DM",
+                subject="hi",
+                body_text="haha agreed",
+                reply_to="the original boomer take",
+                ts=_PAST_TS,
+            ),
+        ],
+    )
+    # A later flagless re-ingest of the same bubble (no reply_to) must not lose the quote.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="messenger",
+                source_message_id=f"M{cid}_1",
+                source_thread_id=cid,
+                from_name="me",
+                from_address="self",
+                to="Tom",
+                chip="DM",
+                subject="hi",
+                body_text="haha agreed",
+                ts=_PAST_TS,
+            ),
+        ],
+    )
+    detail = store.get_thread(f"messenger:{cid}")
+    assert detail is not None and len(detail.messages) == 1
+    assert detail.messages[0].reply_to == "the original boomer take"

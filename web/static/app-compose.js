@@ -37,16 +37,17 @@
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
-    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Bento never opens the
-    // editor for a read-only Messages/Messenger thread, but hide the fields for any chat draft defensively.
+    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Messenger replies use the
+    // inline chat composer; Slack still uses this overlay. Either way the email fields are hidden for any chat
+    // draft defensively.
     const chat = bentoIsChatSource(d.source);
-    // Slack posts into the open thread via the Slack tab; Messages and Messenger are read-only and never send.
+    // Slack and Messenger post into the open tab's conversation; Messages alone is read-only and never sends.
     editorStatus.textContent = d.source === "slack"
       ? "Open this Slack thread in your Slack tab, then Send."
-      : d.source === "messages"
-        ? "Messages is read-only — you can't send texts from Bento."
-        : d.source === "messenger"
-          ? "Messenger is read-only — you can't send messages from Bento."
+      : d.source === "messenger"
+        ? "Sent through your open Messenger tab."
+        : d.source === "messages"
+          ? "Messages is read-only — you can't send texts from Bento."
           : "";
     editorTo.closest(".bento-editor__row").hidden = chat;
     editorCc.closest(".bento-editor__row").hidden = chat;
@@ -166,6 +167,17 @@
     } finally {
       editorSend.disabled = false;
     }
+  }
+
+  // Send a chat reply (Messenger/Slack) straight through the draft pipeline, no overlay: create the reply
+  // draft for the thread (the server prefills the account/recipient), set its body, arm a one-time token and
+  // post it to the single send path. Used by the inline chat composer (a2795 live-QE #14); rejects on any
+  // failure so the caller can mark its optimistic pending bubble failed.
+  async function sendChatReply(threadId, body) {
+    const d = await postJSON("/api/drafts", { kind: "reply", thread_id: threadId || "" });
+    await postJSON2("PATCH", "/api/drafts/" + d.id, { account: d.account, body: body });
+    const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
+    await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
   }
 
   async function discardEditor() {

@@ -241,7 +241,7 @@ class ActionsMixin(_Base):
                 done += 1
         return _json(200, {"recorded": done}, origin)
 
-    _ACTION_NAMES = ("archive", "trash", "spam", "read", "unread", "star", "unstar")
+    _ACTION_NAMES = ("archive", "trash", "read", "unread", "star", "unstar", "mute", "unmute", "delete", "spam")
 
     def _actions_submit(self, origin: str | None, body: bytes) -> Response:
         """Apply an action to one or more threads in Bento and queue it for the extension."""
@@ -264,6 +264,25 @@ class ActionsMixin(_Base):
             self._sync.poke()
         log.info("action %s applied to %d thread(s)", action, len(results))
         return _json(200, {"applied": len(results), "actions": results}, origin)
+
+    def _messenger_react(self, origin: str | None, body: bytes) -> Response:
+        """Queue an emoji reaction to one Messenger message and nudge the extension. Message-level, so it
+        takes a single thread_id + source_message_id + emoji rather than the thread-list action shape."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        thread_id = parsed.get("thread_id")
+        source_message_id = parsed.get("source_message_id")
+        emoji = parsed.get("emoji")
+        remove = bool(parsed.get("remove"))  # a removal un-reacts Scott's own emoji (batch 10); default add
+        if not (isinstance(thread_id, str) and isinstance(source_message_id, str) and isinstance(emoji, str)):
+            return _json(400, {"error": "thread_id, source_message_id and emoji are required"}, origin)
+        summary = self._store.queue_messenger_react(thread_id, source_message_id, emoji, actor="web", remove=remove)
+        if summary is None:
+            return _json(400, {"error": "not a Messenger message, or an unsupported reaction"}, origin)
+        if summary["state"] == "queued":
+            self._sync.poke()
+        return _json(200, {"reacted": summary}, origin)
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response:
         """The extension pulls the queued actions for one account (marked 'sent' as handed out)."""

@@ -75,6 +75,18 @@ CREATE TABLE IF NOT EXISTS messages (
     -- worklist instead of being re-requested every cycle forever (the empty-body retry loop). Added
     -- by migration.
     , body_misses INTEGER NOT NULL DEFAULT 0
+    -- Messenger message-request classification: '' for an ordinary conversation, 'request' for one in
+    -- the "You may know" requests folder, 'spam' for the Spam tab. A non-'' value keeps the thread out of
+    -- the main inbox and the unread counts; it surfaces only under the Messenger Requests filter. Added by
+    -- migration.
+    , request TEXT NOT NULL DEFAULT ''
+    -- 1 when this is an end-to-end-encrypted Messenger conversation (its links are /e2ee/t/<id>).
+    -- Messenger only takes a spam REPORT on e2ee chats, so the UI greys "Report spam" off e2ee and the
+    -- server refuses the action; '0' for every other source and for non-e2ee Messenger. Added by migration.
+    , e2ee INTEGER NOT NULL DEFAULT 0
+    -- The text of the message this one is a reply to (Messenger "You replied to …" / a quoted bubble), so the
+    -- reader can show a small quote above the reply. '' when the message is not a reply. Added by migration.
+    , reply_to TEXT NOT NULL DEFAULT ''
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a

@@ -763,6 +763,48 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "driveRowAction"
+justification = "The one named DOM driver for a Messenger write: hovers a conversation row, opens its 'More options' menu, label-checks the item and clicks it (or, on dry_run, verifies without clicking). Called from the BENTO_APPLY_ACTIONS listener's serialise loop; kept separate so the batch/transport logic stays readable and the nested-timeout DOM flow does not breach the complexity gate -- the same single-driver pattern as messages-content.js driveArchive/driveRead."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrParseReactions"
+justification = "Pure parser of a reaction badge's accessible text into the stored reactions JSON, keeping only the six known quick reactions. Exported and unit-tested (so the emoji-scan is covered under node) and called from the DOM-bound articleReactions; a tested named helper, not over-decomposition -- same pattern as reactionItem/actionControl."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrIsPending"
+justification = "Pure rule deciding whether a still-sending outgoing bubble must be skipped this harvest (no stable id / aria-busy / 'Sending' status), so a pending render is never stored beside the settled bubble (batch 15). Exported and unit-tested under node; called from the DOM-bound articlePending, which only gathers the live signals. A tested named helper, same pattern as parseReactions/reactionItem."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrActionControl"
+justification = "The verb->control lookup table (label regex + exclude + diag code) that IS the write-safety check -- a verb must match its control's label before any click. Pure and exported for node tests so those regexes are covered; called once from the apply listener. A tested named table, not over-decomposition."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "openConvRow"
+justification = "The shared 'open a conversation by clicking its list row' operation (scroll the virtualized list to surface the row, click it, settle, harvest). It has two real users: it is passed as env.openConv into the pure bentoMsgrBackfill walker AND called by withOpenConversation (the react/reply path). gourmand counts only the direct call and misses the callback reference, so it reads as single-use. A deliberate shared callback, not a reflexive extraction -- the scroll-to-find step it builds on (scrollRowIntoView) is itself shared with driveRowAction."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messenger-content.js"
+pattern = "sendMessengerReply"
+justification = "sendMessengerReply (open the conversation, type into the composer, press Enter) and reactToMessage (open the conversation, open a message's reaction menu, click the emoji) are two different Messenger writes that share only the skeleton every such write has: parse the conversation id, guard, then run a timed DOM interaction with the conversation open. The genuinely shared part -- open-then-act -- is already factored into withOpenConversation; the rest (the Lexical composer vs a reactions menu) is distinct logic the detector matches structurally. Merging them would couple replying to reacting."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "extension/chrome/content.js"
 pattern = "sweepOneCategory"
 justification = "One named step of the category sweep; inlining its 12 lines into the recursive `next` driver would obscure the loop."
@@ -978,6 +1020,13 @@ check = "CH012-copy_paste_detection"
 path = "src/bento/store/inbox.py"
 pattern = "sync_delta"
 justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "get_thread"
+justification = "The detector matched get_thread against messages.py's _collapse_messenger_bubble_twins on the lock-free thread-scoped-SELECT-then-iterate-rows skeleton, not on any shared logic: one builds a thread's ThreadDetail, the other collapses a pending/sent bubble twin. Coincidental shape, the same hub-reader pairing already noted for sync_delta/get_thread; merging them would read worse than two focused functions."
 classification = "by_design"
 
 [[exceptions]]
@@ -1486,4 +1535,40 @@ check = "CH012-copy_paste_detection"
 path = "extension/chrome/messages-content.js"
 pattern = "postInboxTruth"
 justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
+classification = "by_design"
+
+# ---- a2795 Sev1: cross-thread contamination fix -- tested identity helpers ----
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrProveOpenThread"
+justification = "Pure rule proving which conversation the rendered pane shows, from DOM facts alone and never the URL -- the core of the cross-thread misfiling fix (a2795 Sev1). Exported and unit-tested under node (stale-pane -> harvests nothing); called from the DOM-bound proveOpen closure in scrapeOpen, which only gathers the live signals. A tested named helper, same pattern as bentoMsgrIsPending/parseReactions."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "domActiveConvRow"
+justification = "The one named DOM read of the active conversation's sidebar row (the aria-current /t/ link inside a role=gridcell, nav traps excluded), kept separate from location so thread identity comes from the rendered page (a2795 Sev1). Called from the proveOpen closure; a named DOM step feeding the tested pure rule, not over-decomposition."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrHrefIsNavTrap"
+justification = "Pure predicate excluding Messenger's left-rail nav links that also carry aria-current + a thread id (Chats/Marketplace/Requests/Archive/community), from Scott's live DOM (a2795 Sev1). Exported and unit-tested so the trap list is covered under node; called from the DOM-bound domActiveConvRow. A tested named predicate, not over-decomposition."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrLogName"
+justification = "Pure parser of the message log's conversation-name label ('Messages in conversation with/titled <Name>') -- the pane-rendered proof matched against the active row in bentoMsgrProveOpenThread (a2795 Sev1). Exported and unit-tested; called from the proveOpen closure. A tested named parser, same pattern as parseConvHeader."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrNamesAgree"
+justification = "Pure predicate matching two conversation names tolerant of sidebar truncation. Exported and unit-tested; now called only from bentoMsgrProveOpenThread after the old inline agree-guard was replaced by that tested helper (a2795 Sev1). A tested named predicate, not over-decomposition."
 classification = "by_design"
