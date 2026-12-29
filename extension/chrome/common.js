@@ -109,10 +109,7 @@ if (typeof module !== "undefined" && module.exports) {
   // title, or text) matches `re` and not `excludeRe` (optional), else null.
   // Both chat content scripts use it to find the app's OWN row/menu controls by
   // label before actuating one -- never to synthesise a control it doesn't offer.
-  // `filter` (optional) must also return truthy for the element -- Messenger's Mute
-  // dialog renders a hidden twin of its Next button, so the caller filters by
-  // on-screen visibility to skip it (a2795).
-  function controlMatching(root, re, excludeRe, filter) {
+  function controlMatching(root, re, excludeRe) {
     if (!root || !root.querySelectorAll) return null;
     var els = root.querySelectorAll(
       "button,[role='menuitem'],[role='menuitemcheckbox'],[role='button'],a"
@@ -120,7 +117,7 @@ if (typeof module !== "undefined" && module.exports) {
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       var label = (el.getAttribute("aria-label") || el.getAttribute("title") || el.textContent || "").trim();
-      if (re.test(label) && !(excludeRe && excludeRe.test(label)) && (!filter || filter(el))) return el;
+      if (re.test(label) && !(excludeRe && excludeRe.test(label))) return el;
     }
     return null;
   }

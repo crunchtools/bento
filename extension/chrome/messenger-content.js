@@ -2069,6 +2069,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
   var NEW_CHAT_POLL_MS = 150;      // M03: the "Start a new message" opener navigates to /new -- poll for the field
   var NEW_CHAT_FIELD_WAIT_MS = 4000; // give up on the New-message recipient field after this long
+  var DIALOG_STEP_TRIES = 6;       // M21: poll ~6 x APPLY_MENU_SETTLE_MS for a mute step's control to render
 
   function clickControl(el) {
     try { el.click(); return true; } catch (e) { void e; return false; }
@@ -2092,49 +2093,34 @@ function bentoMsgrReactionItem(menu, emoji) {
     try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (e) { void e; }
   }
 
-  // First VISIBLE clickable control matching `re` -- controlMatching ignores visibility, so the Mute dialog's
-  // hidden twin of its "Next" button (aria-label, no text, display:none, and so no client rects) could shadow
-  // the one Scott can see. Filter to elements with layout boxes (a2795 M21, Prime live-QE).
-  function dialogButtonTarget(container, re, excludeRe) {
-    return controlMatching(container, re, excludeRe, function (el) {
-      try { return !!(el && el.getClientRects && el.getClientRects().length); } catch (e) { void e; return false; }
-    });
-  }
-
-  // The Mute dialog's duration choice ("Until I turn it back on") is an <input type=radio> labeled by sibling
-  // text, which controlMatching (buttons/menuitems/links only) can never find. Match the radio by its label --
-  // a <label for=id>, an enclosing <label>, or its row text -- and return the label/row to click, which
-  // actuates the radio more reliably than the bare input (a2795 M21, Prime live-QE). Also covers role=radio.
-  function dialogRadioTarget(container, re) {
+  // The LAST VISIBLE dialog control (button OR radio) matching `re`, resolving its label the way Messenger's
+  // Mute dialog actually hangs it (a2795 M21, Prime live-QE):
+  //  - radios are <input type=radio> with NO enclosing label and no aria-label; each names itself through
+  //    aria-labelledby -> an element id whose textContent is the option text ("Until I turn it back on");
+  //  - both mute steps live in the SAME [role=dialog] at once (step 1's controls stay, hidden, after Next),
+  //    and every button renders twice (an aria-label-only copy and a text copy). Taking the LAST match that
+  //    has layout boxes picks the step-2, on-screen control over a step-1 or hidden-twin shadow.
+  function dialogStepTarget(container, re) {
     if (!container || !container.querySelectorAll) return null;
-    var cands = container.querySelectorAll('input[type="radio"],[role="radio"],[role="menuitemradio"]');
-    for (var i = 0; i < cands.length; i++) {
-      var el = cands[i];
-      var lbl = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
-      if (!lbl && el.id && typeof CSS !== "undefined" && CSS.escape) {
-        var forLbl = q(container, 'label[for="' + CSS.escape(el.id) + '"]');
-        if (forLbl) lbl = (forLbl.textContent || "").trim();
+    var els = container.querySelectorAll(
+      "button,[role='button'],[role='menuitem'],[role='menuitemcheckbox']," +
+      "input[type='radio'],[role='radio'],[role='menuitemradio'],a"
+    );
+    var found = null;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var lbl = (attr(el, "aria-label") || attr(el, "title") || "").trim();
+      if (!lbl) {
+        var ref = attr(el, "aria-labelledby");
+        var by = ref ? document.getElementById(ref) : null;
+        if (by) lbl = (by.textContent || "").trim();
       }
-      if (!lbl && el.closest) {
-        var wrap = el.closest("label");
-        if (wrap) lbl = (wrap.textContent || "").trim();
-      }
-      if (!lbl && el.closest) {
-        var rowEl = el.closest('li,[role="row"],div');
-        if (rowEl) lbl = (rowEl.innerText || rowEl.textContent || "").trim();
-      }
-      if (re.test(lbl)) return (el.closest && el.closest("label")) || el;
+      if (!lbl) lbl = (el.textContent || "").trim();
+      var shown = false;
+      try { shown = !!(el.getClientRects && el.getClientRects().length); } catch (e) { void e; }
+      if (shown && re.test(lbl)) found = el; // keep the LAST visible match (step 2 appends after step 1)
     }
-    return null;
-  }
-
-  // Synthetic Escape does NOT dismiss the Mute dialog (a2795 M21, Prime live-QE): a failed walk would leave it
-  // open in Scott's tab. Click the dialog's own Close/Cancel; fall back to Escape for menus.
-  function closeDialog() {
-    var dlg = q(document, '[role="dialog"]');
-    var closeBtn = dlg ? dialogButtonTarget(dlg, /^\s*(close|cancel)\s*$/i) : null;
-    if (closeBtn && realClick(closeBtn)) return;
-    closeMenu();
+    return found;
   }
 
   // Click a SEQUENCE of dialog buttons in order (the "Report spam" flow's Other -> Spam -> Submit),
@@ -2143,21 +2129,31 @@ function bentoMsgrReactionItem(menu, emoji) {
   // dry_run off, so every click here is a real, Scott-initiated outbound report.
   function walkDialogSteps(steps, i, resolve) {
     if (i >= steps.length) { resolve(0); return; }
-    setTimeout(function () {
-      // A follow-up step can live in a dialog (Report spam's reason/submit) OR a submenu (Mute's duration
-      // picker, "Until I turn it back on"). Prefer a dialog; else take the freshest open menu (a2795 M21).
+    // A step's control (Mute's "Until I turn it back on" radio, the Next/Mute buttons) can take a beat to render
+    // -- step 2 only appends after Next -- so poll a few times before giving up rather than failing on the gap.
+    var tries = 0;
+    function tryStep() {
+      // A follow-up step can live in a dialog (Report spam's reason/submit, Mute's two steps) OR a submenu;
+      // prefer a dialog, else take the freshest open menu (a2795 M21).
       var container = q(document, '[role="dialog"]');
       if (!container) {
         var menus = document.querySelectorAll('[role="menu"]');
         container = menus.length ? menus[menus.length - 1] : null;
       }
-      // A step is a visible button (Next, Mute) OR a radio by its label ("Until I turn it back on"). Prefer a
-      // button; fall back to the radio matcher. REAL pointer clicks: the Mute dialog's radios and Next/Mute
-      // buttons ignore a synthetic .click() (a2795 M21, Prime live-QE).
-      var btn = container ? (dialogButtonTarget(container, steps[i]) || dialogRadioTarget(container, steps[i])) : null;
-      if (!btn || !realClick(btn)) { closeDialog(); resolve(6); return; }
-      walkDialogSteps(steps, i + 1, resolve);
-    }, APPLY_MENU_SETTLE_MS);
+      // REAL pointer clicks: the Mute dialog's radios and Next/Mute buttons ignore a synthetic .click().
+      var btn = container ? dialogStepTarget(container, steps[i]) : null;
+      if (btn && realClick(btn)) { walkDialogSteps(steps, i + 1, resolve); return; }
+      if (++tries >= DIALOG_STEP_TRIES) {
+        // Dismiss the dialog so a failed walk doesn't strand it open: click its own Close/Cancel (synthetic
+        // Escape does NOT dismiss the Mute dialog -- a2795 M21), else fall back to Escape for a plain menu.
+        var closeBtn = container ? dialogStepTarget(container, /^\s*(close|cancel)\s*$/i) : null;
+        if (!(closeBtn && realClick(closeBtn))) closeMenu();
+        resolve(6);
+        return;
+      }
+      setTimeout(tryStep, APPLY_MENU_SETTLE_MS);
+    }
+    setTimeout(tryStep, APPLY_MENU_SETTLE_MS);
   }
 
   // Drive one conversation's row-menu action, resolving a result CODE: 0 clicked, 1 found-not-clicked
