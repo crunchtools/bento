@@ -266,6 +266,28 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
     return tuple(people) if people else tuple(senders)
 
 
+def is_self_addressed(source: str, from_address: str, account: str, to_line: str) -> bool:
+    """Whether a message is one Scott sent only to himself -- a chat note-to-self / self-DM, or mail to
+    his own address with no other recipient. Such a message makes its thread an inbox thread, and each
+    new one re-surfaces that thread unread like a received message (a2813). A message to anyone else,
+    even one Scott sent, is NOT self-addressed and keeps today's sent-only behaviour.
+
+    Chat (Slack / Messages / Messenger): Scott's own line is marked ``from_address='self'`` and a
+    self-conversation names him ("me") as its only recipient -- the collectors emit that for a DM / chat
+    whose single party is Scott, which is what tells a note-to-self apart from a send to a contact whose
+    name is not resolved yet. Gmail: from his own mailbox address, to that same address and no one else."""
+    recipients = [part.strip().casefold() for part in (to_line or "").split(",") if part.strip()]
+    if source in _CHAT_SOURCES:
+        return from_address == "self" and recipients == ["me"]
+    acct = (account or "").strip().casefold()
+    if not acct or (from_address or "").strip().casefold() != acct:
+        return False
+    # Every recipient is his own address, in either header form ("addr" or "Name <addr>"). Matched as a
+    # whole token, never a substring, so a different address that merely ends in his (notscott@…) is not
+    # mistaken for him.
+    return bool(recipients) and all(r == acct or r.endswith("<" + acct + ">") for r in recipients)
+
+
 def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str) -> str:
     """Fill a chat row's recipient ("to") line when the collector left it empty, so the reader names
     who the message went to instead of rendering a bare "to …". A Slack channel post is named by its

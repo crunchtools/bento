@@ -654,6 +654,22 @@
     var uids = (members && members.uids) || [];
     var handles = (members && members.handles) || [];
     if (!uids.length && !handles.length) return "";
+    // A SELF-DM -- an `im` whose only member is Scott himself -- has no OTHER party to name: it is a
+    // note-to-self. Emit "me" so the server (is_self_addressed) marks it self-addressed and keeps its
+    // thread in the inbox, resurfacing it unread -- the QE/QA path. Guarded on selfId being known, no
+    // handle present, and EVERY known member being Scott (so a 1:1 DM, which carries the other party, and
+    // a group DM, which carries handles or other uids, never match). This runs BEFORE the lone-member
+    // backfill below, which would otherwise append selfId and mask a self-DM as an empty "to" line.
+    if (selfId && !handles.length && uids.length) {
+      var onlyMe = true;
+      var sawMe = false;
+      for (var k = 0; k < uids.length; k++) {
+        if (!uids[k]) continue;
+        if (uids[k] === selfId) sawMe = true;
+        else { onlyMe = false; break; }
+      }
+      if (onlyMe && sawMe) return "me";
+    }
     if (!handles.length && uids.length === 1 && selfId && uids[0] !== selfId) uids = uids.concat([selfId]);
     var names = [];
     var hasMe = false;

@@ -19,6 +19,7 @@ const {
   ariaSender,
   ariaOutgoing,
   isTimeLabel,
+  isSelfConversation,
   removalFloor,
   removalPass,
   scrapeDiag,
@@ -228,6 +229,37 @@ test("messageRow: an outgoing bubble names the contact as recipient, incoming ca
 
   const inc = messageRow({ cid: "c1", body: "hi", outgoing: false, convName: "Bob", rawId: "r2" }, NOW);
   assert.equal(inc.to, ""); // from the contact (from_name) -> no to-line needed
+});
+
+// A note-to-self conversation (Google Messages names the self-thread "You") must emit `to: "me"` so the
+// server marks it self-addressed and keeps it in the inbox; an ordinary contact chat must NOT (a2813).
+test("isSelfConversation: only the self-thread name 'You' matches", () => {
+  assert.equal(isSelfConversation("You"), true);
+  assert.equal(isSelfConversation(" you "), true); // trimmed, case-insensitive
+  assert.equal(isSelfConversation("Alice"), false);
+  assert.equal(isSelfConversation("You and Alice"), false); // a real group name is not the self-thread
+  assert.equal(isSelfConversation(""), false);
+});
+
+test("listRow: a self-thread ('You') self preview is addressed to 'me', a contact's is not", () => {
+  const self = listRow({ cid: "c1", name: "You", snippet: "You: note to self", whenText: "2:47 PM" }, NOW);
+  assert.equal(self.from_address, "self");
+  assert.equal(self.to, "me"); // self-thread -> recipient is me, not the "You" conversation name
+
+  // An ordinary outgoing preview to a contact keeps today's behaviour: the recipient is the contact.
+  const contact = listRow({ cid: "c2", name: "Alice", snippet: "You: see you soon", whenText: "2:47 PM" }, NOW);
+  assert.equal(contact.from_address, "self");
+  assert.equal(contact.to, "Alice");
+});
+
+test("messageRow: an outgoing bubble in a self-thread ('You') is addressed to 'me'", () => {
+  const self = messageRow({ cid: "c1", body: "note to self", outgoing: true, convName: "You", rawId: "r1" }, NOW);
+  assert.equal(self.from_address, "self");
+  assert.equal(self.to, "me"); // self-thread -> recipient is me
+
+  // An ordinary outgoing bubble to a contact is unchanged: the recipient is the contact's name.
+  const contact = messageRow({ cid: "c2", body: "hey", outgoing: true, convName: "Bob", rawId: "r2" }, NOW);
+  assert.equal(contact.to, "Bob");
 });
 
 test("messageRow: chip reflects group, id starts 'M' and carries no colon", () => {
