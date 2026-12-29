@@ -2,8 +2,9 @@
 """A message Scott sends only to himself lands in the inbox, on every source (a2813).
 
 Self-to-self is Bento's main QE/QA path (Claude in Chrome tests by messaging Scott), so a Slack
-self-DM, a Messenger note-to-self, a Google Messages text to his own number, and a Gmail message to
-his own address must each surface in the inbox and resurface unread like a received one. Membership is
+self-DM, a Google Messages text to his own number, and a Gmail message to his own address must each
+surface in the inbox and resurface unread like a received one. (Messenger shares the same server path;
+its collector-side self-chat detection lands with a2795, so it is not exercised here.) Membership is
 otherwise owned by the per-source inbox-truth sweep; a self thread is the exception, in the inbox on
 its own identity. An ordinary SENT message to someone else keeps today's behaviour (out of the inbox).
 
@@ -17,7 +18,7 @@ from __future__ import annotations
 import pytest
 
 from bento.eml import IngestMessage
-from bento.models import MESSAGES_ACCOUNT, MESSENGER_ACCOUNT
+from bento.models import MESSAGES_ACCOUNT
 from bento.store import Store
 
 _PAST_TS = 1_700_000_000.0  # a stable past time (not the churning received_at)
@@ -91,7 +92,6 @@ def _row(store: Store, source: str) -> dict:
     [
         ("slack", "", "D069ERURM7S", "DM"),  # a Slack self-DM (the live case from the brief)
         ("messages", MESSAGES_ACCOUNT, "cid_self", "DM"),  # a Google Messages text to his own number
-        ("messenger", MESSENGER_ACCOUNT, "self_chat", "DM"),  # a Messenger note-to-self
     ],
 )
 def test_chat_self_message_lands_in_inbox_unread(store: Store, source, account, thread, chip) -> None:
@@ -114,7 +114,6 @@ def test_gmail_self_message_lands_in_inbox_unread(store: Store) -> None:
     [
         ("slack", "", "D_contact"),
         ("messages", MESSAGES_ACCOUNT, "cid_contact"),
-        ("messenger", MESSENGER_ACCOUNT, "contact_chat"),
     ],
 )
 def test_chat_sent_to_a_contact_stays_out_of_the_inbox(store: Store, source, account, thread) -> None:
@@ -136,7 +135,6 @@ def test_gmail_sent_to_someone_else_stays_out_of_the_inbox(store: Store) -> None
     [
         ("slack", "", "D069ERURM7S"),
         ("messages", MESSAGES_ACCOUNT, "cid_self"),
-        ("messenger", MESSENGER_ACCOUNT, "self_chat"),
     ],
 )
 def test_full_truth_sweep_never_sweeps_a_self_thread_out(store: Store, source, account, thread) -> None:

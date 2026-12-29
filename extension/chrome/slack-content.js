@@ -4,11 +4,28 @@
 // Reads the open conversation's rendered messages from the DOM; sends nothing
 // but message fields, never cookies or tokens.
 
+// The recipient ("to") line for a message in the open Slack conversation, as the DOM scrape sees it.
+// A DM with YOURSELF (a note-to-self) has no other party: Slack titles that conversation with your OWN
+// name and appends "(you)". Scott's own line in it is addressed to himself, so its recipient is "me" --
+// the one signal the server (is_self_addressed) reads to keep a note-to-self in the inbox and resurface
+// it unread (the QE/QA path, the same signal slack-api.js's toLineFor emits for the API paths). Returns
+// "me" for a self-DM, else "": a DM with someone else is titled with THAT person, so it never matches
+// and keeps today's behaviour (the server backfills its "to" line from resolved members). Pure and
+// exported for node:test, because the live DOM scrape path has no other way to be checked.
+function bentoSlackSelfDmTo(convType, channelName, selfName) {
+  if (convType !== "dm") return "";
+  var raw = String(channelName || "").trim();
+  if (/\(you\)\s*$/i.test(raw)) return "me"; // Slack's explicit self-marker, independent of the name read
+  var me = String(selfName || "").trim();
+  return me && raw === me ? "me" : "";
+}
+
 (function () {
   "use strict";
 
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoSlackStarted) return;
+  // Needs common.js; guard against double-start on re-injection. ``typeof window`` so node:test can
+  // require this file for the pure helpers above without the browser wiring running.
+  if (typeof window === "undefined" || !window.Bento || window.__bentoSlackStarted) return;
   window.__bentoSlackStarted = true;
 
   var Bento = window.Bento;
@@ -288,6 +305,10 @@
     // channel thread stays grouped by its root, a standalone channel message stands alone.
     var convId = conversationId();
     var convType = conversationType(convId);
+    // A DM with yourself: every line in it is Scott's own, addressed to "me". Computed once per scrape
+    // from the conversation title so every row of a self-DM carries the self signal, not just the one
+    // row whose sender name the DOM happened to render (grouped follow-ons omit it). See the helper.
+    var selfDmTo = bentoSlackSelfDmTo(convType, channelName, loggedInUserName());
     // Conversation chip (the row descriptor, matching slack-api.js): "#channel" for a channel, "DM"
     // for a 1:1, "Group DM" for an mpim. The row TITLE comes from the thread's root message text
     // (server-side), so the per-message subject stays the message's own first line.
@@ -364,8 +385,12 @@
           source_thread_id: threadId,
           from_name: fromName,
           // Best-effort "self" marker (so the server titles a DM by the other party); "" when the
-          // sender is unknown (follow-on) or isn't the logged-in user.
-          from_address: (fromName && fromName === loggedInUserName()) ? "self" : "",
+          // sender is unknown (follow-on) or isn't the logged-in user. In a self-DM EVERY line is
+          // Scott's own, so mark it self even on a follow-on the DOM left without a sender name.
+          from_address: (selfDmTo === "me" || (fromName && fromName === loggedInUserName())) ? "self" : "",
+          // Recipient line: "me" for a self-DM (the signal that keeps a note-to-self in the inbox),
+          // otherwise left for the web-API backfill / server to resolve from the conversation members.
+          to: selfDmTo,
           // Subject = this message's own first line (the ROW title is the thread root's, server-side).
           subject: firstLineOf(bodyText) || channelName || snippet,
           // Conversation descriptor chip ("#channel" / "DM" / "Group DM"); "" when type unknown.
@@ -515,3 +540,8 @@
 
   Bento.start("slack", scrapeSlack, enrichSlack);
 })();
+
+// Pure helpers for node:test (the browser wiring above is guarded off when there is no window).
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { selfDmTo: bentoSlackSelfDmTo };
+}

@@ -56,18 +56,6 @@ function bentoMsgrStripYouPrefix(snippet) {
   return (snippet || "").replace(/^You:\s+/, "");
 }
 
-// Whether a conversation is a NOTE-TO-SELF -- Scott messaging himself. Messenger marks the self-thread
-// in its name: it appends "(You)" to his own name ("Scott McCarty (You)"), and its built-in self-chat
-// is titled "Note to self". A self line there is addressed to himself, so its recipient reads "me" --
-// the signal is_self_addressed reads to keep the thread in the inbox and resurface it unread (the QE
-// path), apart from an ordinary send to a contact (recipient = the contact's name). UNVERIFIED on the
-// live client like every selector here: a missed label only loses the resurfacing, never corrupts a
-// real contact (which matches neither marker).
-function bentoMsgrIsSelfConversation(name) {
-  var n = String(name || "").trim();
-  return /\(you\)$/i.test(n) || /^note to self$/i.test(n);
-}
-
 function bentoMsgrFirstLineOf(body) {
   var lines = (body || "").split("\n");
   for (var i = 0; i < lines.length; i++) {
@@ -296,7 +284,6 @@ function bentoMsgrListRow(f, nowDate) {
   // strip the prefix from the stored text. Seed the id on the RAW name and UNSTRIPPED snippet so a
   // row already stored under the old shape upserts in place rather than duplicating.
   var own = bentoMsgrIsOwnPreview(snippet);
-  var selfConv = bentoMsgrIsSelfConversation(name);
   var idSeed = name + "\x1f" + snippet + "\x1f" + (parsed === null ? "" : String(parsed));
   var shown = own ? bentoMsgrStripYouPrefix(snippet) : snippet;
   return bentoMsgrRow({
@@ -308,10 +295,8 @@ function bentoMsgrListRow(f, nowDate) {
     // Always record who the conversation is with so the list and header can name the contact, never a
     // bare "me". A self ("You:") preview is from "me", so the OTHER party -- the conversation name --
     // is the recipient; an incoming preview is from the contact (from_name above), so it was sent TO
-    // "me". The web list derives the contact from either the sender or this to_line. EXCEPT a note-to-self
-    // thread (a "(You)" / "Note to self" title): Scott's own line there is addressed to himself, so the
-    // recipient is "me" -- the signal the server reads to keep a self-thread in the inbox.
-    to: own ? (selfConv ? "me" : name) : "me",
+    // "me". The web list derives the contact from either the sender or this to_line.
+    to: own ? name : "me",
     subject: bentoMsgrFirstLineOf(shown) || name,
     group: f.group,
     whenText: f.whenText,
@@ -334,10 +319,8 @@ function bentoMsgrMessageRow(f, nowDate) {
     from_address: f.outgoing ? "self" : "",
     // An outgoing bubble is from "me", so the conversation name is the recipient; an incoming bubble is
     // from the contact (from_name above) and needs no to-line. Keeps the header naming the contact even
-    // on a thread whose only stored rows are Scott's own sends. EXCEPT a note-to-self thread (a "(You)" /
-    // "Note to self" title): an outgoing bubble there is addressed to Scott himself, so its recipient is
-    // "me" -- the signal the server reads to keep a self-thread in the inbox and resurface it unread.
-    to: f.outgoing ? (bentoMsgrIsSelfConversation(f.convName) ? "me" : (f.convName || "")) : "",
+    // on a thread whose only stored rows are Scott's own sends.
+    to: f.outgoing ? (f.convName || "") : "",
     subject: bentoMsgrFirstLineOf(body) || f.convName || bentoMsgrToSnippet(body),
     group: f.group,
     whenText: f.whenText,
@@ -646,7 +629,6 @@ if (typeof module !== "undefined" && module.exports) {
     hash: bentoMsgrHash,
     convIdFromHref: bentoMsgrConvIdFromHref,
     parseWhen: bentoMsgrParseWhen,
-    isSelfConversation: bentoMsgrIsSelfConversation,
     removalFloor: bentoMsgrRemovalFloor,
     removalPass: bentoMsgrRemovalPass,
     scrapeDiag: bentoMsgrScrapeDiag,
