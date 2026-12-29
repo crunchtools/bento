@@ -70,6 +70,11 @@ class StoreBase(_Base):
         # message's id). Runs after the resync so expected_count is set and short threads are visible;
         # the backfill then fills each. Idempotent and self-limiting.
         self.ensure_first_message_rows()
+        # Fill the recipient ('to') line on chat rows stored before the collectors recorded one --
+        # Slack channel posts (shown by their #chip), group DMs whose members were unresolved, and
+        # older Messages/Messenger rows -- so the reader names who each message went to instead of
+        # 'to …'. Idempotent and self-limiting: a filled row no longer matches.
+        self.backfill_chat_to_lines()
 
     def _migrate(self) -> None:  # noqa: C901, PLR0912, PLR0915 -- schema migration: one guarded branch per additive column
         """Bring an existing db's schema up to date. ``CREATE TABLE IF NOT EXISTS`` never

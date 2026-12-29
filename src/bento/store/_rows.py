@@ -27,6 +27,10 @@ from bento.emoji import reactions_to_list
 
 from ._constants import _EMAIL_RE, ACTION_RETRY_BACKOFF_CAP
 
+#: The non-Gmail (chat) sources: a conversation of short messages rather than mail. They share the
+#: recipient-line rules below -- a Slack channel is named by its #chip, a received message reads "me".
+_CHAT_SOURCES = ("slack", "messages", "messenger")
+
 
 @dataclass(frozen=True)
 class ThreadRow:
@@ -213,7 +217,7 @@ def _first_name(from_name: str, from_address: str) -> str:
 
 def _is_chat(row: Any) -> bool:
     """Whether a message row is a Slack, Messages or Messenger (chat) line, not Gmail."""
-    return str(row["source"]) in ("slack", "messages", "messenger")
+    return str(row["source"]) in _CHAT_SOURCES
 
 
 def _name_column(rows: list[Any]) -> tuple[str, ...]:
@@ -260,6 +264,62 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
     if "me" in senders:
         people.append("me")
     return tuple(people) if people else tuple(senders)
+
+
+def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str) -> str:
+    """Fill a chat row's recipient ("to") line when the collector left it empty, so the reader names
+    who the message went to instead of rendering a bare "to …". A Slack channel post is named by its
+    "#channel" chip -- a channel is shown by its name, never a member list -- and an INCOMING text
+    (Messages / Messenger, a message NOT sent by Scott) is addressed to him, so it reads "me" exactly
+    as Gmail shows received mail. A Slack DM / group DM is left to the API backfill (and the one-off
+    migration), which resolve the real members; an outgoing row already carries its recipient. A
+    non-chat source, or a line already filled, is returned unchanged."""
+    if source not in _CHAT_SOURCES or to_line.strip():
+        return to_line
+    chip = chip.strip()
+    if chip.startswith("#"):
+        return chip
+    if source in ("messages", "messenger") and from_address != "self":
+        return "me"
+    return to_line
+
+
+def _thread_other_parties(rows: list[Any]) -> list[str]:
+    """The non-"me" participants of a chat thread, first-seen order, deduped: every sender who is not
+    Scott, plus every name already written on a row's recipient line (minus "me" and any "#channel"
+    chip). Used by the one-off to-line backfill to name an OWN (self) message's recipient, which only
+    a whole-thread view reveals."""
+    others: list[str] = []
+
+    def add(name: str) -> None:
+        name = name.strip()
+        if name and name != "me" and not name.startswith("#") and name not in others:
+            others.append(name)
+
+    for row in rows:
+        if str(row["from_address"] or "") != "self":
+            add(str(row["from_name"] or ""))
+        for part in str(row["to_line"] or "").split(","):
+            add(part)
+    return others
+
+
+def _backfill_chat_to_line(source: str, chip: str, from_address: str, from_name: str, others: list[str]) -> str:
+    """The recipient line for ONE chat row the migration found stored empty, Gmail-style and matching
+    what the collectors now send. A Slack channel is its "#channel" chip. Otherwise the recipients are
+    the thread's other parties minus this row's own author: a SENT row (Scott's own) names them
+    directly; a RECEIVED row appends "me" (so a 1:1 reads "me" and a group reads "them…, me"). Falls
+    back to the chip when the thread revealed no other name, so no row is ever left blank."""
+    if source not in _CHAT_SOURCES:
+        return ""
+    chip = chip.strip()
+    if chip.startswith("#"):
+        return chip
+    recipients = [name for name in others if name != from_name.strip()]
+    if from_address == "self":
+        return ", ".join(recipients) if recipients else chip
+    recipients.append("me")
+    return ", ".join(recipients)
 
 
 def _norm_account(account: str) -> str:
