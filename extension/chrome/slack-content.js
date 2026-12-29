@@ -20,6 +20,20 @@ function bentoSlackSelfDmTo(convType, channelName, selfName) {
   return me && raw === me ? "me" : "";
 }
 
+// The reply guard, pure so it can be unit-tested without a DOM. ``want`` is the draft's slack_channel:
+// a channel-thread ROOT TS ("1735241234.001200") or a CONVERSATION ID (C…/D…/G…). Returns an error
+// string when the open page does NOT match the draft -- so the caller keeps the draft rather than
+// posting into the wrong place -- or "" when it is safe to proceed. A ts must equal the open
+// thread-pane root ts; an id must equal the open conversation id. An empty ``want`` (an older draft
+// from before the server prefilled it) skips the check, relying on the workspace match.
+function bentoSlackThreadGuard(want, openRootTs, openConvId) {
+  if (!want) return "";
+  if (/^\d+\.\d+$/.test(want)) {
+    return openRootTs === want ? "" : "open the Slack thread before sending";
+  }
+  return openConvId === want ? "" : "open the Slack conversation before sending";
+}
+
 (function () {
   "use strict";
 
@@ -465,12 +479,12 @@ function bentoSlackSelfDmTo(convType, channelName, selfName) {
         resolve({ ok: false, error: "a different Slack workspace is open" });
         return;
       }
-      // The exact thread must be open, so we can never post into the wrong conversation.
-      var rootTs = currentThreadRootTs();
-      if (draft.slack_channel && (!rootTs || rootTs !== draft.slack_channel)) {
-        resolve({ ok: false, error: "open the Slack thread before sending" });
-        return;
-      }
+      // Refuse unless the open page matches the draft's conversation, so we can never post into the
+      // wrong place (see bentoSlackThreadGuard). A channel-thread reply matches the thread-pane root
+      // ts; a DM / group DM / standalone reply matches the open conversation id.
+      var guardErr = bentoSlackThreadGuard(
+        draft.slack_channel || "", currentThreadRootTs(), conversationId());
+      if (guardErr) { resolve({ ok: false, error: guardErr }); return; }
       var box = slackComposer();
       if (!box) { resolve({ ok: false, error: "Slack composer not found" }); return; }
       var body = draft.body || "";
@@ -543,5 +557,5 @@ function bentoSlackSelfDmTo(convType, channelName, selfName) {
 
 // Pure helpers for node:test (the browser wiring above is guarded off when there is no window).
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { selfDmTo: bentoSlackSelfDmTo };
+  module.exports = { selfDmTo: bentoSlackSelfDmTo, bentoSlackThreadGuard: bentoSlackThreadGuard };
 }

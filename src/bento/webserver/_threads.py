@@ -484,9 +484,23 @@ class ThreadsMixin(_Base):
         prefix = "gmail:"
         if thread_id.startswith(prefix) and not thread_id.startswith(prefix + "derived:"):
             gmail_tid = thread_id[len(prefix) :]
+        # The Slack conversation this reply belongs to, so the extension can refuse to post into the
+        # wrong place. A Slack thread_id is "slack:<source_thread_id>": a channel-thread reply carries
+        # the root ts (e.g. "1735241234.001200"), a DM/group-DM reply carries the channel id (C/D/G…).
+        # The extension guard matches the open thread-pane root (ts) or the open conversation (id). A
+        # derived/placeholder id ("slack:derived:…") is not a real conversation, so it stays empty.
+        slack_channel = ""
+        slack_prefix = "slack:"
+        if (
+            detail.source == "slack"
+            and thread_id.startswith(slack_prefix)
+            and not thread_id.startswith(slack_prefix + "derived:")
+        ):
+            slack_channel = thread_id[len(slack_prefix) :]
         fields: dict[str, str] = {
             "account": account,
             "gmail_thread_id": gmail_tid,
+            "slack_channel": slack_channel,
             "source": detail.source,
         }
         if kind in ("reply", "reply_all"):

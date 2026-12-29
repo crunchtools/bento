@@ -377,6 +377,12 @@ async function syncInboxes(full) {
         }
       }
     }
+    // A full sweep also refreshes Slack. syncInboxes only walks Gmail tabs, and the Slack DOM scrape
+    // sees just the open conversation, so the read-only web-API backfill (slack-api.js) is what keeps
+    // DMs, mentions and threads current. Without this, a user "Resync" (BENTO_TRIGGER_SWEEP ->
+    // syncInboxes(true)) never reached Slack -- it refreshed only on the independent 30-min alarm.
+    // Honours slack-api.js's own note: "The worker pokes the backfill ... at the end of the full sweep".
+    if (full) await runSlackBackfill();
   } catch (err) {
     // Report it where Scott's sync problems are read (the server's diag log); the next read retries.
     workerDiag("gmail-inbox", { full: full, ok: false, error: String(err) });

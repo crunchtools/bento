@@ -167,6 +167,72 @@ def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
     assert detail["messages"][0]["timestamp"] == "2023-11-14T22:13:20+00:00"
 
 
+def _ingest_slack_thread(app: BentoApp, source_thread_id: str) -> None:
+    body = json.dumps(
+        {
+            "account": "workspace",
+            "source": "slack",
+            "messages": [
+                {
+                    "source_message_id": f"m-{source_thread_id}",
+                    "subject": "hi",
+                    "source_thread_id": source_thread_id,
+                    "ts": 1_700_000_000,
+                },
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+
+def test_slack_reply_draft_names_its_conversation_for_the_send_guard(app: BentoApp) -> None:
+    # A Slack reply draft must carry slack_channel so the extension refuses to post into the wrong
+    # place: a DM / group DM / standalone reply carries the conversation id; a channel-thread reply
+    # carries the root ts. Either is the thread_id minus the "slack:" prefix.
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+
+    _ingest_slack_thread(app, "D0ABC123")
+    dm = json.loads(
+        app.handle(
+            "POST", "/api/drafts", None, json.dumps({"kind": "reply", "thread_id": "slack:D0ABC123"}).encode()
+        ).body
+    )
+    assert dm["source"] == "slack"
+    assert dm["slack_channel"] == "D0ABC123"
+
+    _ingest_slack_thread(app, "1735241234.001200")
+    thread = json.loads(
+        app.handle(
+            "POST",
+            "/api/drafts",
+            None,
+            json.dumps({"kind": "reply", "thread_id": "slack:1735241234.001200"}).encode(),
+        ).body
+    )
+    assert thread["slack_channel"] == "1735241234.001200"
+
+
+def test_gmail_reply_draft_has_no_slack_channel(app: BentoApp) -> None:
+    # The guard is Slack-only: a non-Slack reply never carries a slack_channel.
+    _approve_account(app, "gmail", "you@example.com")
+    app._store.update_settings({"sync_window_days": 0})
+    body = json.dumps(
+        {
+            "account": "you@example.com",
+            "source": "gmail",
+            "messages": [
+                {"source_message_id": "g1", "subject": "hi", "source_thread_id": "T1", "ts": 1_700_000_000},
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    draft = json.loads(
+        app.handle("POST", "/api/drafts", None, json.dumps({"kind": "reply", "thread_id": "gmail:T1"}).encode()).body
+    )
+    assert draft["slack_channel"] == ""
+
+
 def test_messages_photo_ingests_renders_a_url_and_serves_the_bytes(app: BentoApp) -> None:
     # A 1x1 PNG, base64 -- the bytes a content script captures from a rendered Messages image.
     png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
