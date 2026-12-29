@@ -272,10 +272,21 @@
         return null;
       }
       if (!delta || typeof delta !== "object") return null;
-      // A reset wipes the cache; the loads that follow rebuild it. It must carry a fresh
-      // cursor — without one we'd poll ?since= empty next tick and reset forever, so a
-      // reset with no cursor is ignored rather than looped on.
-      if (delta.reset && delta.cursor != null) await clear();
+      // A reset wipes the cache: it carries the whole inbox (upserts only), so the stale
+      // lists/details it replaces must go first. It must carry a fresh cursor — without one
+      // we'd poll ?since= empty next tick and reset forever, so a reset with no cursor is
+      // ignored rather than looped on.
+      if (delta.reset && delta.cursor != null) {
+        await clear();
+        // Seed the default All-inboxes list straight from the reset payload, so a cold cache is
+        // usable OFFLINE after the very first online load. Without this the clear above wipes the
+        // list loadThreads just cached and nothing rebuilds it until a later (warm-cursor) visit,
+        // which is why an offline reload showed an empty inbox. A per-view (folder/label) load
+        // still caches its own list on demand; the inbox is the one that must survive a cold start.
+        if (Array.isArray(delta.threads) && delta.threads.length) {
+          await putList({ kind: "allinboxes" }, delta.threads);
+        }
+      }
       await _applyToStores(delta);
       _cursor = nextCursor(delta, _cursor);
       await _persistCursor();

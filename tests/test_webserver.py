@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import ssl
 from pathlib import Path
 
@@ -329,6 +330,65 @@ def test_vendored_asset_is_immutable(app: BentoApp) -> None:
     r = app.handle("GET", "/static/patternfly.min.css", None, b"")
     assert r.status == 200
     assert r.extra_headers["Cache-Control"] == "public, max-age=31536000, immutable"
+
+
+_SW_SRC = 'const CACHE_VERSION = "bento-shell-__BENTO_BUILD__";\n'
+
+
+def _sw_cache_version(body: bytes) -> str:
+    m = re.search(r"bento-shell-[0-9a-f]{12}", body.decode("utf-8"))
+    assert m, body
+    return m.group(0)
+
+
+def test_service_worker_served_at_root_versioned_and_no_cache(app: BentoApp) -> None:
+    # The client registers "/sw.js"; it must resolve (nothing routed it before, so it 404'd and the
+    # offline shell never activated). Served no-cache so the browser revalidates the worker each load.
+    (app._web_dir / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+    r = app.handle("GET", "/sw.js", None, b"")
+    assert r.status == 200
+    assert r.content_type.startswith("text/javascript")
+    assert r.extra_headers["Cache-Control"] == "no-cache"
+    body = r.body.decode("utf-8")
+    assert "__BENTO_BUILD__" not in body  # the build id was substituted in
+    assert _sw_cache_version(r.body)
+
+
+def test_service_worker_also_served_under_static(app: BentoApp) -> None:
+    # /static/sw.js must get the same versioned, no-cache worker -- never the raw placeholder file.
+    (app._web_dir / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+    r = app.handle("GET", "/static/sw.js", None, b"")
+    assert r.status == 200
+    assert r.extra_headers["Cache-Control"] == "no-cache"
+    assert "__BENTO_BUILD__" not in r.body.decode("utf-8")
+
+
+def test_service_worker_missing_is_404(app: BentoApp) -> None:
+    # No sw.js in the web dir -> an honest 404, not a 200 with an empty body.
+    assert app.handle("GET", "/sw.js", None, b"").status == 404
+
+
+def test_cache_version_changes_when_shell_changes(tmp_path: Path) -> None:
+    """A deploy that changes the shell must change the worker's cache name, so the activate handler
+    drops the old cache and no stale shell can be pinned; an identical shell stays stable."""
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+
+    def version_for(name: str, app_js: str) -> str:
+        web = tmp_path / name
+        web.mkdir()
+        (web / "index.html").write_text("<html></html>", encoding="utf-8")
+        (web / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+        (web / "app.js").write_text(app_js, encoding="utf-8")
+        built = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="9.9.9")
+        return _sw_cache_version(built.handle("GET", "/sw.js", None, b"").body)
+
+    v1 = version_for("w1", "// build one")
+    v2 = version_for("w2", "// build two -- changed")
+    v1_again = version_for("w3", "// build one")
+    assert v1 != v2  # a changed shell yields a new cache name
+    assert v1 == v1_again  # an identical shell is stable (no needless churn)
 
 
 def test_extension_zip(app: BentoApp) -> None:

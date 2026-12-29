@@ -59,12 +59,18 @@ def _wait_healthz(port: int, timeout: float = 25.0) -> bool:
 
 
 @pytest.fixture(scope="module")
-def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, Path]]:
+def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, Path, Path]]:
     tmp = tmp_path_factory.mktemp("bento-test")
     db = tmp / "bento.db"
 
     # 1. Real-shape fixtures into a throwaway DB.
     subprocess.run([sys.executable, str(BROWSER_DIR / "seed.py"), str(db)], check=True)
+
+    # The repo tree is mounted read-only under `sdlc test`, so serve from a writable copy of the web
+    # shell. The offline "new deploy" flow mutates a file in this copy to prove the service worker
+    # picks up a fresh shell and drops the stale cache; the source tree must never be touched.
+    web_copy = tmp / "web"
+    shutil.copytree(WEB_DIR, web_copy)
 
     # 2. Start the server -- this is the "bento-test" the suite drives. Send its stdout/stderr to a
     # file, NOT an unread PIPE: the server logs a line per request, Chromium makes hundreds, and a
@@ -85,7 +91,7 @@ def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str
             "--db",
             str(db),
             "--web-dir",
-            str(WEB_DIR),
+            str(web_copy),
         ],
         stdout=log_fh,
         stderr=subprocess.STDOUT,
@@ -95,7 +101,7 @@ def bento_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str
         if not _wait_healthz(port):
             proc.terminate()
             pytest.fail(f"bento serve did not become healthy on port {port}:\n{_tail(log_path)}")
-        yield f"http://127.0.0.1:{port}", log_path
+        yield f"http://127.0.0.1:{port}", log_path, web_copy
     finally:
         proc.terminate()
         try:
@@ -117,8 +123,8 @@ def _run(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Completed
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False)
 
 
-def test_everyday_flows(bento_server: tuple[str, Path], tmp_path: Path) -> None:
-    base_url, log_path = bento_server
+def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) -> None:
+    base_url, log_path, web_copy = bento_server
     # The repo is mounted read-only under `sdlc test`, so install Node deps and extract
     # the browser in a writable copy of the harness rather than in the source tree.
     work = tmp_path / "browser"
@@ -137,6 +143,8 @@ def test_everyday_flows(bento_server: tuple[str, Path], tmp_path: Path) -> None:
     env = dict(os.environ)
     env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"  # we supply Chromium via @sparticuz, not the CDN
     env["BENTO_BASE_URL"] = base_url
+    # The offline "new deploy" flow writes a marker into the served web dir to force a fresh shell.
+    env["BENTO_WEB_DIR"] = str(web_copy)
 
     # Install the Node harness with `npm ci` only: it installs the exact versions the
     # committed package-lock.json pins and fails if the lockfile is stale, so the suite is

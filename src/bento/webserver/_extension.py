@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import zipfile
@@ -93,6 +94,62 @@ class ExtensionMixin(_Base):
             return ""
         version = manifest.get("version", "") if isinstance(manifest, dict) else ""
         return version if isinstance(version, str) else ""
+
+    def _service_worker(self) -> Response:
+        """Serve the service worker so it can control the whole app, offline.
+
+        The worker lives at ``/sw.js`` (not under ``/static/``) so its default scope is ``/`` and it
+        controls every page; no ``Service-Worker-Allowed`` header is needed. Its cache name carries a
+        per-build id (a hash of the shipped shell), injected here for the ``__BENTO_BUILD__``
+        placeholder: a new deploy changes the shell, which changes the id, which changes this file's
+        bytes, so the browser always sees an updated worker and drops the previous shell cache rather
+        than pinning a stale one. Served ``no-cache`` so the browser revalidates the worker itself on
+        every load instead of trusting a cached copy."""
+        resp = self._file(self._web_dir / "sw.js", "text/javascript; charset=utf-8")
+        if resp.status != 200:
+            return resp
+        body = resp.body.replace(b"__BENTO_BUILD__", self._shell_build_id().encode("ascii"))
+        return Response(200, body, "text/javascript; charset=utf-8", {"Cache-Control": "no-cache"})
+
+    def _shell_build_id(self) -> str:
+        """A short content hash of the shipped web shell -- every file under ``web_dir`` except the
+        worker itself. The worker's cache version is keyed on it, so any change to the shell across a
+        deploy forces a fresh cache and no stale shell survives a deploy. The worker is excluded
+        because the browser already detects changes to the worker's own bytes; hashing only the assets
+        is what closes the gap where the shell changes but the worker does not.
+
+        A container's files are immutable for the life of the process, so the full hash is computed
+        once and then reused -- but it is re-derived if a cheap stat signature of the tree (file count,
+        total size, newest mtime) ever changes, which never happens in production and keeps the
+        update-after-deploy path honestly testable without a per-request read of the whole shell."""
+        signature = self._shell_signature()
+        if self._build_id is None or self._build_sig != signature:
+            digest = hashlib.sha256()
+            root = self._web_dir
+            for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "sw.js"):
+                digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+                digest.update(b"\x00")
+                digest.update(path.read_bytes())
+                digest.update(b"\x00")
+            self._build_id = digest.hexdigest()[:12]
+            self._build_sig = signature
+        return self._build_id
+
+    def _shell_signature(self) -> tuple[int, int, int]:
+        """A cheap stat-only fingerprint of the shell tree -- (file count, total bytes, newest mtime
+        in ns) -- used to decide whether the cached build id is still current. Only stats are read,
+        never file bodies, so it is near-free to call on every request."""
+        count = 0
+        total = 0
+        newest = 0
+        for path in self._web_dir.rglob("*"):
+            if not path.is_file() or path.name == "sw.js":
+                continue
+            stat = path.stat()
+            count += 1
+            total += stat.st_size
+            newest = max(newest, stat.st_mtime_ns)
+        return (count, total, newest)
 
     def _api_version(self) -> Response:
         """The extension version the server is serving (from its bundled manifest). The extension

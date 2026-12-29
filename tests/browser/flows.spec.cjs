@@ -3,8 +3,29 @@
 // navigates fresh and discovers ids/rows dynamically, so a re-seed or a reorder of
 // the inbox does not break it. Ported from the throwaway flows19.js driver.
 const { test, expect } = require("@playwright/test");
+const fs = require("fs");
+const path = require("path");
 
 test.describe.configure({ mode: "serial" });
+
+// The shell caches the service worker owns, newest-first order unimportant. Used by the offline
+// flows to prove a cache exists after install and that a deploy swaps it for a fresh one.
+const shellCaches = (page) =>
+  page.evaluate(async () => (await caches.keys()).filter((k) => k.startsWith("bento-shell-")));
+
+// Resolve once the worker is active AND controlling this page: only then is the shell precached and
+// a subsequent navigation can be served from cache.
+async function waitForControllingWorker(page) {
+  await page.waitForFunction(
+    async () => {
+      if (!("serviceWorker" in navigator)) return false;
+      const reg = await navigator.serviceWorker.ready;
+      return !!(reg && reg.active && navigator.serviceWorker.controller);
+    },
+    null,
+    { timeout: 30_000 },
+  );
+}
 
 const rowCount = (page) => page.locator("li.bento-thread").count();
 const rangeText = (page) =>
@@ -701,4 +722,68 @@ test("flow 15: a long thread loads a page at a time with Load older", async ({ p
   await expect(sameCard).toHaveClass(/is-open/);
   const yAfter = (await sameCard.boundingBox()).y;
   expect(Math.abs(yAfter - yBefore)).toBeLessThan(4);
+});
+
+// --- Offline mode (service worker) -----------------------------------------
+// These prove the worker that /sw.js now serves actually works: an offline reload still paints,
+// and a new deploy is picked up on the next load instead of pinning a stale shell. Each test gets
+// a fresh browser context, so the worker, its caches and IndexedDB all start empty.
+
+test("flow offline: a reload with no network serves the cached shell and the inbox", async ({
+  page,
+  context,
+}) => {
+  await openList(page); // online: registers the worker, precaches the shell, fills IndexedDB
+  await waitForControllingWorker(page);
+  await expect.poll(() => shellCaches(page)).not.toHaveLength(0);
+  // Let the first delta sync land, so the cold cache is seeded and survives (see cache.js reset path).
+  await expect
+    .poll(() => page.evaluate(async () => {
+      const l = await window.BentoCache.getList({ kind: "allinboxes" });
+      return l ? l.length : 0;
+    }))
+    .toBeGreaterThan(0);
+
+  await context.setOffline(true);
+  try {
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator("#page")).toBeVisible(); // shell painted from the worker cache
+    // Inbox painted from IndexedDB (a2787's cache-first startup), with every /api call failing.
+    await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
+    expect(await rowCount(page)).toBeGreaterThan(0);
+  } finally {
+    await context.setOffline(false);
+  }
+});
+
+test("flow offline: a new deploy is picked up on the next load, dropping the stale shell", async ({
+  page,
+}) => {
+  const webDir = process.env.BENTO_WEB_DIR;
+  test.skip(!webDir, "BENTO_WEB_DIR not set — cannot simulate a deploy");
+
+  await openList(page);
+  await waitForControllingWorker(page);
+  const before = await shellCaches(page);
+  expect(before.length).toBeGreaterThan(0);
+
+  // Simulate a deploy: change the shipped shell. The server stamps the worker's cache name with a
+  // content hash of the shell, so this changes /sw.js's bytes. The marker is unreferenced, so it
+  // only moves the hash — it never joins the precache or the running app.
+  fs.writeFileSync(path.join(webDir, "__deploy_marker.js"), `// deploy ${Date.now()}\n`);
+
+  await page.reload({ waitUntil: "domcontentloaded" });
+  // The browser refetches the no-cache worker, sees new bytes, installs it, and its activate handler
+  // deletes every cache but the new one — so no stale shell is pinned across the deploy.
+  await expect
+    .poll(
+      async () => {
+        const now = await shellCaches(page);
+        return now.length === 1 && now[0] !== before[0];
+      },
+      { timeout: 30_000 },
+    )
+    .toBe(true);
+  // And the freshly cached shell still runs: the inbox paints after the swap.
+  await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
 });

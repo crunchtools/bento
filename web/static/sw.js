@@ -14,7 +14,12 @@
  */
 "use strict";
 
-const CACHE_VERSION = "bento-shell-v61";
+// The build id is substituted by the server (webserver/_extension.py) for the
+// __BENTO_BUILD__ placeholder: it is a content hash of the shipped shell, so every
+// deploy that changes the shell changes this name and the activate handler below drops
+// the previous cache. A raw copy of this file (served without substitution) still works
+// -- the literal placeholder is just a stable, if unversioned, cache name.
+const CACHE_VERSION = "bento-shell-__BENTO_BUILD__";
 
 // The app shell. Kept in sync by hand with index.html / app.css / the vendored
 // PatternFly fonts. /api/* is deliberately absent — it must stay network-only.
