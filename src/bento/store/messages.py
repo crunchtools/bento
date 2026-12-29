@@ -20,12 +20,16 @@ from ._constants import (
     _SLACK_TO_HANDLE_RE,
 )
 from ._rows import (
+    _CHAT_SOURCES,
+    _backfill_chat_to_line,
+    _derive_chat_to_line,
     _expected_count,
     _keep,
     _norm_account,
     _project,
     _Projected,
     _thread_hex_of,
+    _thread_other_parties,
     _ts_utc,
     derive_message_id,
 )
@@ -225,6 +229,11 @@ class MessagesMixin(_Base):
                     reactions = str(existing["reactions"])
                 # Conversation chip ('#channel'/'DM'/'Group DM'/''): preserve-on-empty like the rest.
                 chip = _keep(projected.chip, existing, "chip")
+                # Name the conversation on a chat row the collector left without a recipient: a Slack
+                # channel by its '#channel' chip (channels are shown by name, never a member list), a
+                # received text as 'me' like Gmail. A Slack DM/group DM is left for the API backfill and
+                # the one-off migration to name from resolved members. See _derive_chat_to_line.
+                to_line = _derive_chat_to_line(message.source, chip, from_address, to_line)
                 # Source permalink ('Open in Slack'): preserve-on-empty, so a reply re-scrape that
                 # carries none never blanks a permalink an earlier search match supplied.
                 permalink = _keep(projected.permalink, existing, "permalink")
@@ -722,6 +731,59 @@ class MessagesMixin(_Base):
         if updated:
             log.info("resync: re-derived identity/thread-size from source for %d of %d Gmail row(s)", updated, sourced)
         return {"sourced_rows": sourced, "updated_rows": updated}
+
+    def backfill_chat_to_lines(self) -> int:
+        """One-off: fill the recipient ('to') line on chat rows (Slack, Messages, Messenger) stored
+        before the collectors recorded one -- Slack channel posts (shown by their #chip), a group DM
+        whose members the API could not resolve, and older Messages/Messenger rows -- so the thread
+        header names who the message went to instead of a bare 'to …'. Derives each line the way ingest
+        now does, naming an OWN message's recipient from the whole thread's other participants (which a
+        single row cannot see). Updates the row and its FTS index. Idempotent and self-limiting: a
+        filled row no longer matches. Returns how many rows were filled. Caller is Store.__init__,
+        outside the init lock; takes its own lock."""
+        # The chat sources as a parameter list, so the one constant (_CHAT_SOURCES) drives the SQL too.
+        chat_in = ", ".join("?" * len(_CHAT_SOURCES))
+        with self._lock:
+            empties = self._conn.execute(
+                "SELECT message_id, source, thread_id, from_address, from_name, chip FROM messages"  # noqa: S608 — IN list is '?' placeholders; all values are params
+                f" WHERE source IN ({chat_in}) AND TRIM(COALESCE(to_line, '')) = ''",
+                _CHAT_SOURCES,
+            ).fetchall()
+            if not empties:
+                return 0
+            # Every row of each affected thread, in ONE query (no per-thread N+1), so an own (self) row
+            # can be named from the thread's other participants even when its own line is the empty one.
+            thread_rows = self._conn.execute(
+                "SELECT thread_id, from_name, from_address, to_line FROM messages"  # noqa: S608 — IN lists are '?' placeholders; all values are params
+                f" WHERE source IN ({chat_in}) AND thread_id IN ("
+                f"   SELECT thread_id FROM messages WHERE source IN ({chat_in})"
+                "    AND TRIM(COALESCE(to_line, '')) = '')",
+                (*_CHAT_SOURCES, *_CHAT_SOURCES),
+            ).fetchall()
+            grouped: dict[str, list[sqlite3.Row]] = {}
+            for row in thread_rows:
+                grouped.setdefault(str(row["thread_id"]), []).append(row)
+            others_by_thread = {tid: _thread_other_parties(rows) for tid, rows in grouped.items()}
+            filled = 0
+            for row in empties:
+                to_line = _backfill_chat_to_line(
+                    str(row["source"]),
+                    str(row["chip"]),
+                    str(row["from_address"]),
+                    str(row["from_name"]),
+                    others_by_thread.get(str(row["thread_id"]), []),
+                )
+                if not to_line:
+                    continue
+                mid = str(row["message_id"])
+                self._conn.execute("UPDATE messages SET to_line = ? WHERE message_id = ?", (to_line, mid))
+                if self._fts:
+                    self._conn.execute("UPDATE messages_fts SET to_line = ? WHERE message_id = ?", (to_line, mid))
+                filled += 1
+            self._conn.commit()
+        if filled:
+            log.info("backfill: filled the recipient line on %d chat row(s)", filled)
+        return filled
 
     def threads_needing_enumeration(self, account: str = "", limit: int = 20) -> list[dict[str, object]]:
         """Gmail threads whose stored source implies MORE messages than we hold rows for -- replies
