@@ -28,7 +28,7 @@ const {
   mediaId,
   notReadyResults,
   actionKind,
-  allowedVerb,
+  driveDecision,
   probeDiag,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
@@ -329,16 +329,40 @@ test("actionKind: archive drives archive, read/unread drive read, trash ARCHIVES
 
 // The allow-list is the hard guard: ONLY these three verbs may ever be actuated. Every destructive or
 // unrecognised label resolves to "" so a drifted selector can never click Delete, Block, Spam or Report.
-test("allowedVerb: only archive/read/unread pass; destructive and unknown labels return ''", () => {
-  assert.equal(allowedVerb("Archive"), "archive");
-  assert.equal(allowedVerb("Unarchive"), ""); // never mistake unarchive for archive
-  assert.equal(allowedVerb("Archive / Unarchive"), ""); // a mixed label is refused outright
-  assert.equal(allowedVerb("Mark as read"), "read");
-  assert.equal(allowedVerb("Mark as unread"), "unread"); // unread checked first, never read
-  assert.equal(allowedVerb("Delete"), "");
-  assert.equal(allowedVerb("Block & report spam"), "");
-  assert.equal(allowedVerb("Report spam"), "");
-  assert.equal(allowedVerb(""), "");
+test("driveDecision allow-list: only archive/read/unread verbs; destructive/combined/unknown labels -> ''", () => {
+  const verb = (label, expected) => driveDecision(label, "button", expected || "archive", false).verb;
+  assert.equal(verb("Archive"), "archive");
+  assert.equal(verb("Archive conversation"), "archive"); // a known safe noun variant is allowed
+  assert.equal(verb("  mark   as  read ", "read"), "read"); // normalised: trim + collapse whitespace + case
+  assert.equal(verb("Unarchive"), ""); // never mistake unarchive for archive
+  assert.equal(verb("Archive / Unarchive"), ""); // a mixed label is refused outright
+  assert.equal(verb("Mark as read", "read"), "read");
+  assert.equal(verb("Mark as unread", "unread"), "unread"); // unread checked first, never read
+  assert.equal(verb("Delete"), "");
+  assert.equal(verb("Block & report spam"), "");
+  assert.equal(verb("Report spam"), "");
+  assert.equal(verb(""), "");
+  // WHOLE-label match, not a substring: a combined/destructive control is refused even though it contains
+  // an allowed phrase (the security-hardening guard -- it must never authorize a click that deletes).
+  assert.equal(verb("Mark as read and delete", "read"), "");
+  assert.equal(verb("Delete and archive"), "");
+  assert.equal(verb("Archive and delete"), "");
+});
+
+test("driveDecision: clicks ONLY an allow-listed, expected verb in live mode -- never on dry-run/mismatch/refused", () => {
+  // allow-listed + expected + live -> click.
+  assert.deepEqual(driveDecision("Archive", "button", "archive", false), { allowed: true, verb: "archive", role: "button", click: true });
+  // same control, DRY-RUN -> probe only, never click.
+  assert.equal(driveDecision("Archive", "button", "archive", true).click, false);
+  // verb mismatch (an archive control when this driver expects read) -> refused, never click.
+  assert.deepEqual(driveDecision("Archive", "menuitem", "read", false), { allowed: false, verb: "archive", role: "menuitem", click: false });
+  // off-allow-list label (a destructive control a drifted selector found) -> verb "", refused, never click.
+  assert.deepEqual(driveDecision("Delete", "menuitem", "archive", false), { allowed: false, verb: "", role: "menuitem", click: false });
+  // combined label that merely contains "archive" -> refused, never click (the whole-label guard).
+  assert.equal(driveDecision("Delete and archive", "button", "archive", false).click, false);
+  // read/unread expected and matched -> click live, probe on dry-run.
+  assert.equal(driveDecision("Mark as read", "menuitem", "read", false).click, true);
+  assert.equal(driveDecision("Mark as unread", "menuitem", "unread", true).click, false);
 });
 
 test("probeDiag: CONTENT-FREE -- scalars + key names only, never conversation text", () => {

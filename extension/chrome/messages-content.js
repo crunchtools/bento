@@ -525,17 +525,24 @@ function bentoMsgActionKind(action) {
   return "";
 }
 
-// The ALLOW-LIST: the ONLY verbs that may ever be actuated in the web client, read from a control's
-// accessible label. Returns "archive" | "read" | "unread" | "". Unread is checked FIRST so "Mark as
-// unread" is never misread as read; archive excludes "unarchive". Anything else (delete, block, spam,
-// report, call, …) returns "" -- the guard that stops a drifted selector ever clicking a destructive
-// control. Pure (DOM-free), for node tests.
-function bentoMsgAllowedVerb(label) {
-  var s = String(label || "");
-  if (/\bmark as unread\b|\bmark unread\b/i.test(s)) return "unread";
-  if (/\bmark as read\b|\bmark read\b/i.test(s)) return "read";
-  if (/\barchive\b/i.test(s) && !/unarchive/i.test(s)) return "archive";
-  return "";
+// The pure safety decision for a located control, carrying the ALLOW-LIST. Returns {allowed, verb, role,
+// click}. ``verb`` is matched against the WHOLE normalised label (anchored ^...$), NOT a substring, so a
+// combined/destructive control ("Mark as read and delete", "Delete and archive") yields "" and is refused,
+// and "unarchive" never matches archive. ``click`` is true ONLY when the label is exactly the ``expected``
+// verb AND it is not a ``dryRun`` -- a refused control, a mismatched verb, or a dry-run probe is never
+// clicked. resolveDrive does the DOM; this is the clickable-or-not decision, pulled out to unit-test
+// without a browser. Pure (DOM-free), for node tests.
+function bentoMsgDriveDecision(label, role, expected, dryRun) {
+  var s = String(label || "").trim().replace(/\s+/g, " ").toLowerCase();
+  var verb = /^mark (as )?unread$/.test(s)
+    ? "unread"
+    : /^mark (as )?read$/.test(s)
+      ? "read"
+      : /^archive( conversation| chat)?$/.test(s)
+        ? "archive"
+        : "";
+  var allowed = verb === expected;
+  return { allowed: allowed, verb: verb, role: role, click: allowed && !dryRun };
 }
 
 // Build the CONTENT-FREE "messages-mirror-probe" diag for a dry-run. The server's /api/diag logger logs
@@ -1044,19 +1051,15 @@ function bentoMsgProbeDiag(d) {
     }
     var label = controlLabel(el);
     var role = controlRole(el);
-    var verb = bentoMsgAllowedVerb(label);
-    var allowed = verb === expected;
-    if (!allowed) {
+    var d = bentoMsgDriveDecision(label, role, expected, dryRun);
+    // Not clickable (off the allow-list, wrong verb, or a dry-run probe): close any opened menu and
+    // report WITHOUT clicking. Clickable (allow-listed, expected verb, live): click it.
+    if (!d.click) {
       if (menuOpened) pressEscape();
-      resolve({ found: true, allowed: false, verb: verb, role: role, label: label, clicked: null });
+      resolve({ found: true, allowed: d.allowed, verb: d.verb, role: role, label: label, clicked: null });
       return;
     }
-    if (dryRun) {
-      if (menuOpened) pressEscape();
-      resolve({ found: true, allowed: true, verb: verb, role: role, label: label, clicked: null });
-      return;
-    }
-    resolve({ found: true, allowed: true, verb: verb, role: role, label: label, clicked: clickControl(el) });
+    resolve({ found: true, allowed: true, verb: d.verb, role: role, label: label, clicked: clickControl(el) });
   }
 
   // Locate the conversation's own Archive control -- never its Unarchive control -- and resolve a
@@ -1103,29 +1106,33 @@ function bentoMsgProbeDiag(d) {
     });
   }
 
-  // Apply one action, resolving a privacy-safe result (never message content or a number). A conversation
-  // that isn't in the rendered list is a miss (the virtualised list may not hold it) reported ok:false so
-  // it retries then rolls back. In DRY-RUN nothing is actuated: the driver probes, we send a content-free
-  // diag and reply {id, ok:false, dry_run:true, probe:{...}} (the probe's only label is a hash). Live: the
-  // driver's structured result maps to {id, ok, error}, with a dedicated error when the allow-list guard
-  // refused a located control.
+  // Apply one action, resolving a privacy-safe result (never message content or a number). In DRY-RUN
+  // nothing is actuated: the driver (or an absent conversation) yields a probe, we send ONE content-free
+  // diag and reply {id, ok:false, dry_run:true, probe} -- a probe is not an outcome, so the server keeps
+  // the action queued. Live: a conversation absent from the (virtualised) list, or a refused/missing/
+  // failed control, is a miss the server retries then rolls back; an allow-listed click is ok:true.
   function applyOne(a) {
     var convId = a.messages_thread_id || "";
     var kind = bentoMsgActionKind(a.action);
+    var dryRun = a.messages_mirror_dry_run === true;
     if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
     var item = itemForConv(convId);
-    if (!item) return Promise.resolve({ id: a.id, ok: false, error: "conversation not in the rendered list" });
-    var dryRun = a.messages_mirror_dry_run === true;
-    var driver = kind === "archive" ? driveArchive(item, dryRun) : driveRead(item, a.action === "read", dryRun);
+    // An absent conversation has no control to drive: resolve a found:false result so dry-run and live
+    // share the one branch below.
+    var driver = !item
+      ? Promise.resolve({ found: false, allowed: false, verb: "", role: "", label: "", clicked: null })
+      : kind === "archive"
+        ? driveArchive(item, dryRun)
+        : driveRead(item, a.action === "read", dryRun);
     return driver.then(function (r) {
       if (dryRun) {
-        var probe = { found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, label_hash: bentoMsgHash(r.label || "") };
         chrome.runtime.sendMessage(
           { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
           function () { void chrome.runtime.lastError; }
         );
-        return { id: a.id, ok: false, dry_run: true, probe: probe };
+        return { id: a.id, ok: false, dry_run: true, probe: { found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, label_hash: bentoMsgHash(r.label || "") } };
       }
+      if (!item) return { id: a.id, ok: false, error: "conversation not in the rendered list" };
       if (r.clicked === "clicked") return { id: a.id, ok: true, error: "" };
       if (r.found && !r.allowed) return { id: a.id, ok: false, error: "Messages control not on allow-list" };
       if (r.clicked === "click-failed") return { id: a.id, ok: false, error: "Messages control click failed" };
@@ -1184,7 +1191,7 @@ if (typeof module !== "undefined" && module.exports) {
     mediaId: bentoMsgMediaId,
     notReadyResults: bentoMsgNotReadyResults,
     actionKind: bentoMsgActionKind,
-    allowedVerb: bentoMsgAllowedVerb,
+    driveDecision: bentoMsgDriveDecision,
     probeDiag: bentoMsgProbeDiag,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };

@@ -465,8 +465,14 @@ class ActionsMixin(_Base):
         return _json(200, {"recent": self._store.recent_label_mirror(account)})
 
     def _messages_mirror_recent(self, query: dict[str, list[str]]) -> Response:
-        """The recent Messages archive/read mirror dry-run probes for one account, for the Settings
-        panel: what the mirror would click (role + allow-listed label match) before real clicks are on."""
+        """The recent Messages archive/read mirror dry-run probes for one account, for the Settings panel:
+        what the mirror would click (role + allow-listed label match) before real clicks are on.
+
+        Request: ``?account=<address>`` (required). Missing -> 400 ``{"error": "account is required"}``.
+        Response 200: ``{"recent": [{"thread_id": str, "at": iso8601, "subject": str, "probe": {"found":
+        bool, "allowed": bool, "verb": "archive"|"read"|"unread"|"", "role": str, "label_hash": str}},
+        ...]}`` newest first (``recent`` is ``[]`` when there are none). The probe is content-free: no
+        conversation name, number or message text, only the control's role and a hash of its aria-label."""
         account = _str_param(query, "account", "")
         if not account:
             return _json(400, {"error": "account is required"})

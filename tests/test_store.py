@@ -2918,3 +2918,28 @@ def test_backfill_messages_mirror_requeues_only_local_messages_actions(store: St
 
     # Idempotent: a second enable/backfill finds nothing still 'local'.
     assert store.backfill_messages_mirror() == 0
+
+
+def test_backfill_messages_mirror_leaves_non_mirrorable_and_unlocatable_local(store: Store) -> None:
+    # The backfill re-queues ONLY mirrorable verbs on locatable Messages conversations. A star (not
+    # mirrored to Messages) and an action on a derived id (not locatable in the web client) must stay
+    # 'local' so enabling the mirror never surfaces them.
+    _enable_messages_mirror(store, dry_run=True)
+    starred = _messages_conv(store, "cStar")
+    store.perform_action("star", starred)  # star: not in the mirror set -> stays local
+    # An action on a derived Messages id (never locatable): inject it directly in state 'local'.
+    now = datetime.now(UTC).isoformat()
+    store._conn.execute(
+        "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, created_at, updated_at)"
+        " VALUES ('web', 'archive', 'messages:derived:zz', 'messages', '[]', '{}', 'local', ?, ?)",
+        (now, now),
+    )
+    store._conn.commit()
+
+    assert store.backfill_messages_mirror() == 0  # neither is eligible
+    states = {
+        str(r["action"]): str(r["state"])
+        for r in store._conn.execute("SELECT action, state FROM actions WHERE account = 'messages'")
+    }
+    assert states["star"] == "local"
+    assert states["archive"] == "local"  # the derived-id archive stayed local
