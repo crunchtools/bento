@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { planAfterPoll, RELOAD_SELF_DELAY_MS } = require("../../extension/chrome/common.js");
+const { planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS } = require("../../extension/chrome/common.js");
 
 test("planAfterPoll: a reload signal relays it, reloads the page, and stops polling", () => {
   // The fix: on reload we do NOT re-open the long-poll (that would orphan-die when the extension
@@ -26,6 +26,43 @@ test("planAfterPoll: reload wins even when a sync or sweep rides the same respon
     reloadPage: true,
     repoll: false,
   });
+});
+
+test("planAfterPoll: a reload signal on messages.google.com withholds the page reload (#46)", () => {
+  // The Messages web client allows one active web session; a page reload can evict Scott's pairing.
+  // So on messages.google.com the reload is relayed to the worker and polling stops, but the page is
+  // NEVER reloaded -- the worker re-injects common.js on the next scrape poke instead (a2816).
+  assert.deepEqual(planAfterPoll({ sync: false, reload: true }, "messages.google.com"), {
+    relayReload: true,
+    reloadPage: false,
+    repoll: false,
+  });
+  // Even when a sync/sweep rides the same reload response, the Messages tab still does not reload.
+  assert.deepEqual(
+    planAfterPoll({ sync: true, sweep: { full: true }, reload: true }, "messages.google.com"),
+    { relayReload: true, reloadPage: false, repoll: false }
+  );
+});
+
+test("planAfterPoll: a reload signal on any other host still reloads the page", () => {
+  // The #46 exception is Messages only: Gmail, Slack and Messenger must still self-reload so a fresh
+  // content script re-opens the long-poll after the extension restarts.
+  for (const host of ["mail.google.com", "app.slack.com", "www.messenger.com"]) {
+    assert.deepEqual(planAfterPoll({ reload: true }, host), {
+      relayReload: true,
+      reloadPage: true,
+      repoll: false,
+    });
+  }
+});
+
+test("isMessagesHost: true only for the Google Messages host", () => {
+  assert.equal(isMessagesHost("messages.google.com"), true);
+  assert.equal(isMessagesHost("mail.google.com"), false);
+  assert.equal(isMessagesHost("app.slack.com"), false);
+  assert.equal(isMessagesHost("www.messenger.com"), false);
+  assert.equal(isMessagesHost(""), false);
+  assert.equal(isMessagesHost(undefined), false);
 });
 
 test("planAfterPoll: an ordinary response just re-opens the poll, never reloads", () => {
