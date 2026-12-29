@@ -1077,6 +1077,21 @@ test("actionControl: mark-unread and mute map to their row-menu labels", () => {
   assert.equal(actionControl("mute").code, 2);
   assert.ok(actionControl("unmute").label.test("Unmute notifications"));
   assert.equal(actionControl("unmute").code, 3);
+  // Mute is a TWO-step dialog: keep the pre-checked radio -> Next -> "Until I turn it back on" -> Mute.
+  const muteSteps = actionControl("mute").steps;
+  assert.equal(muteSteps.length, 3);
+  assert.ok(muteSteps[0].test("Next"));
+  assert.ok(muteSteps[1].test("Until I turn it back on"));
+  assert.ok(muteSteps[2].test("Mute"));
+  assert.ok(!muteSteps[2].test("Mute message notifications")); // anchored: the confirm button, not a radio
+});
+
+test("actionControl: unarchive matches 'Unarchive chat' and never 'Delete chat'", () => {
+  const c = actionControl("unarchive");
+  assert.ok(c.label.test("Unarchive chat"));
+  assert.ok(!c.label.test("Delete chat"));
+  assert.ok(c.exclude.test("Delete chat")); // guarded off the archived menu's only other item
+  assert.equal(c.code, 6);
 });
 
 test("actionControl: delete matches 'Delete chat' and carries the confirm-dialog button regex", () => {

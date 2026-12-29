@@ -895,11 +895,16 @@ function bentoMsgrActionControl(action) {
   // driveUnarchive from the /archived/ list's row menu, not driveRowAction. The live item is exactly
   // "Unarchive chat"; exclude guards the regex off the menu's only other item, "Delete chat".
   if (action === "unarchive") return { label: /^\s*unarchive chat\s*$/i, exclude: /delete/i, code: 6 };
-  // Mute opens a duration picker; choose "Until I turn it back on" so it stays muted until Scott unmutes
-  // (a2795 M21). dry-run stops at the "Mute notifications" menu item and never opens the picker. Unmute is the
-  // same item toggled to "Unmute notifications" and takes no duration.
+  // Mute ("Mute notifications") opens a TWO-step dialog (a2795 M21, live DOM): step 1 "Mute conversation"
+  // (keep the pre-checked "Mute message notifications") -> Next; step 2 "Mute message notifications" -> pick
+  // "Until I turn it back on" (over the pre-checked "For 15 minutes") -> Mute. So it stays muted until Scott
+  // unmutes. dry-run stops at the "Mute notifications" menu item and never opens the dialog. Unmute is the same
+  // item toggled to "Unmute notifications" and takes no dialog.
   if (action === "mute") {
-    return { label: /^\s*mute\b/i, exclude: /unmute/i, code: 2, steps: [/^\s*until i turn it back on\s*$/i] };
+    return {
+      label: /^\s*mute\b/i, exclude: /unmute/i, code: 2,
+      steps: [/^\s*next\s*$/i, /^\s*until i turn it back on\s*$/i, /^\s*mute\s*$/i],
+    };
   }
   if (action === "unmute") return { label: /^\s*unmute\b/i, exclude: null, code: 3 };
   if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete\s*$/i };
@@ -2045,7 +2050,9 @@ function bentoMsgrReactionItem(menu, emoji) {
         container = menus.length ? menus[menus.length - 1] : null;
       }
       var btn = container ? controlMatching(container, steps[i]) : null;
-      if (!btn || !clickControl(btn)) { closeMenu(); resolve(6); return; }
+      // REAL pointer clicks: the Mute dialog's radios and its Next/Mute buttons ignore a synthetic .click()
+      // (a2795 M21, Prime live-QE).
+      if (!btn || !realClick(btn)) { closeMenu(); resolve(6); return; }
       walkDialogSteps(steps, i + 1, resolve);
     }, APPLY_MENU_SETTLE_MS);
   }
