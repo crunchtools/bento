@@ -48,7 +48,7 @@
     const label = {
       archive: "Archived", trash: "Moved to Trash", read: "Marked read",
       unread: "Marked unread", star: "Starred", unstar: "Unstarred", delete: "Deleted",
-      spam: "Reported as spam",
+      spam: "Reported as spam", mute: "Muted", unmute: "Unmuted",
     }[verb] || "Done";
     return label + " " + n + " " + noun;
   }

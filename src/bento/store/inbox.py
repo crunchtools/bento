@@ -672,6 +672,43 @@ class InboxMixin(_Base):
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
+    def messenger_recipients(self, limit: int = 500) -> list[dict[str, object]]:
+        """Known Messenger conversations for the compose picker (a2795 M03), each {name, thread_id, group,
+        self}. The name is the conversation's OWN name -- the L-summary row's from_name captured by the Chats
+        walk, or the other party's name -- NEVER a message preview or body (a DM thread's row title is its last
+        message text, which would leak message content into the picker). A thread with no resolvable name is
+        dropped; the self-chat appears once as "<name> (you)". Deduped by name."""
+        self_name = self.self_identity().get("name", "").strip()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT m.thread_id AS tid, MAX(m.chip) AS chip,"
+                " MAX(CASE WHEN m.from_address <> 'self' AND m.message_id NOT LIKE 'messenger:L%'"
+                "          THEN 1 ELSE 0 END) AS has_other,"
+                " (SELECT l.from_name FROM messages l WHERE l.thread_id = m.thread_id"
+                "    AND l.message_id LIKE 'messenger:L%' AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
+                " (SELECT o.from_name FROM messages o WHERE o.thread_id = m.thread_id"
+                "    AND o.from_address <> 'self' AND o.message_id NOT LIKE 'messenger:L%'"
+                "    AND TRIM(o.from_name) <> '' ORDER BY o.rowid DESC LIMIT 1) AS other_name"
+                " FROM messages m WHERE m.source = 'messenger' GROUP BY m.thread_id LIMIT ?",
+                (max(1, min(limit, 1000)),),
+            ).fetchall()
+        out: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for row in rows:
+            lname = str(row["lname"] or "").strip()
+            other = str(row["other_name"] or "").strip()
+            # Self-chat: no non-self bubble AND the conversation name is Scott's own (so a 1:1 he hasn't had a
+            # reply in yet, whose L name is the OTHER person, is not mistaken for it).
+            is_self = not int(row["has_other"]) and bool(self_name) and lname.casefold() == self_name.casefold()
+            name = f"{self_name} (you)" if is_self else (lname or other)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            out.append(
+                {"name": name, "thread_id": str(row["tid"]), "group": str(row["chip"]) == "Group DM", "self": is_self}
+            )
+        return out
+
     def _rows_to_threadrows(self, rows: list[sqlite3.Row]) -> list[ThreadRow]:
         """Map rows from ``_THREAD_ROW_SELECT`` to ThreadRows, resolving participants in one query.
         The caller holds the lock (``_participants_for`` reads the connection)."""
@@ -1022,10 +1059,19 @@ class InboxMixin(_Base):
         # Messenger override: the title is the conversation/header name carried on every bubble's to_line
         # (not the chip-folded member list or the latest message line), and the participants are the
         # distinct senders only -- deduped by identity and NEVER the group name itself (a2795).
+        self_chat = False
         if str(latest["source"]) == "messenger":
             conv, participants = _messenger_title_and_participants(rows)
             if conv:
                 title = conv
+            # Self-chat: no non-self bubble AND the conversation name is Scott's own -- so a 1:1 he hasn't
+            # had a reply in yet (whose name is the OTHER person) is not mistaken for it. self_identity()
+            # takes the lock, so this runs here, after the locked block above has released it.
+            has_other = any(
+                str(r["from_address"]) != "self" and not str(r["message_id"]).startswith("messenger:L") for r in rows
+            )
+            self_name = self.self_identity().get("name", "").strip()
+            self_chat = not has_other and bool(self_name) and conv.strip().casefold() == self_name.casefold()
         return ThreadDetail(
             thread_id=thread_id,
             source=rows[-1]["source"],
@@ -1040,6 +1086,7 @@ class InboxMixin(_Base):
             # Sticky e2ee for the toolbar's "Report spam" gate: read over EVERY row for the thread (see the
             # thread_e2ee query above), so an /e2ee/t/ chat whose bubbles predate the flag is still e2ee.
             e2ee=thread_e2ee,
+            self_chat=self_chat,
         )
 
     def _thread_page_rows(self, thread_id: str, limit: int | None, before: str | None) -> tuple[list[sqlite3.Row], str]:

@@ -800,6 +800,12 @@
     // flow, behind a confirm); greyed with a source-specific reason on a non-e2ee Messenger chat or any
     // other chat source, never hidden. bentoReportSpamControl owns the per-source decision.
     const spamCtl = bentoReportSpamControl(currentThread && currentThread.source, currentThread && currentThread.e2ee);
+    // Mute is Messenger-only, and off on Scott's self-chat (Messenger's self-chat row menu has no Mute).
+    const muteCtl = threadSource !== "messenger"
+      ? { active: false, reason: "Mute is a Messenger-only control" }
+      : (currentThread && currentThread.self_chat)
+        ? { active: false, reason: "Messenger has no Mute for your own self-chat" }
+        : { active: true, reason: "" };
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       { icon: "spam", label: "Report spam", reason: spamCtl.reason,
@@ -809,10 +815,11 @@
           doThreadAction("spam", [tid]); exitThread();
         } : null },
       // Mute: a Messenger-only control (the store queues mute/unmute only for Messenger, dry-run first).
-      // Greyed with its reason on every other source, never hidden (a2795 live-QE #3).
+      // Greyed with its reason on every other source, and on the Messenger self-chat (whose row menu has
+      // no Mute), never hidden (a2795 live-QE #3, M21/C05).
       { icon: "mute", label: "Mute",
-        fn: threadSource === "messenger" ? function () { if (tid) { doThreadAction("mute", [tid]); } } : null,
-        reason: threadSource === "messenger" ? "" : "Mute is a Messenger-only control" },
+        fn: muteCtl.active ? function () { if (tid) { doThreadAction("mute", [tid]); } } : null,
+        reason: muteCtl.reason },
       { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
       // Add to tasks is not built yet: greyed with the specific reason, not a bare "not available".
       { icon: "tasks", label: "Add to tasks", fn: null, reason: "Gmail Tasks isn't connected to Bento" },

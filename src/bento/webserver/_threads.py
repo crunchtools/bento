@@ -233,6 +233,9 @@ class ThreadsMixin(_Base):
             # Whether this open thread is an e2ee Messenger chat: the toolbar greys "Report spam" off a
             # non-e2ee chat (matching the list row), so currentThread must carry it (a2795 live-QE #8).
             "e2ee": detail.e2ee,
+            # Whether this is Scott's Messenger self-chat: the toolbar greys Mute off it (Messenger's
+            # self-chat row menu has no Mute), so currentThread must carry it (a2795 M21/C05).
+            "self_chat": detail.self_chat,
             "messages": [
                 {
                     "message_id": m.message_id,
@@ -488,19 +491,12 @@ class ThreadsMixin(_Base):
 
     def _messenger_recipients(self) -> Response:
         """Known Messenger conversations for the compose To-picker (a2795 M03): each as {name, thread_id,
-        group}. Picking one sends into that existing thread; a name with no match goes through Messenger's
-        own New-message search in the extension. Built from Bento's own threads, so it never leaks a search
-        to Messenger just to populate the list."""
-        rows = self._store.list_threads(source="messenger", limit=500)
-        seen: set[str] = set()
-        recipients: list[dict[str, object]] = []
-        for row in rows:
-            name = (row.title or "").strip()
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            recipients.append({"name": name, "thread_id": row.thread_id, "group": row.chip == "Group DM"})
-        return _json(200, {"recipients": recipients})
+        group, self}. Picking one sends into that existing thread; a name with no match goes through
+        Messenger's own New-message search in the extension. Built from Bento's own threads, so it never leaks
+        a search to Messenger just to populate the list. The name is the conversation's OWN name (the Chats
+        walk's L-summary row), never a message preview -- the store method owns that distinction (a DM thread's
+        title IS its last message, and offering those would list message bodies as recipients)."""
+        return _json(200, {"recipients": self._store.messenger_recipients(limit=500)})
 
     def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
         """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.

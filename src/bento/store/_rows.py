@@ -137,6 +137,10 @@ class ThreadDetail:
     #: e2ee flag). The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload
     #: must carry this the way the list row does. False for every non-Messenger thread.
     e2ee: bool = False
+    #: True when this is Scott's Messenger self-chat (his note-to-self conversation: no other sender, and
+    #: the conversation name is his own). Messenger's self-chat row menu offers no Mute, so the toolbar
+    #: greys Mute off it with a reason rather than queuing an action that can't be mirrored (a2795 M21/C05).
+    self_chat: bool = False
 
 
 @dataclass(frozen=True)

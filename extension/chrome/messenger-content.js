@@ -891,7 +891,12 @@ function bentoMsgrBackfill(env, maxConvs) {
 function bentoMsgrActionControl(action) {
   if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
   if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1 };
-  if (action === "mute") return { label: /^\s*mute\b/i, exclude: /unmute/i, code: 2 };
+  // Mute opens a duration picker; choose "Until I turn it back on" so it stays muted until Scott unmutes
+  // (a2795 M21). dry-run stops at the "Mute notifications" menu item and never opens the picker. Unmute is the
+  // same item toggled to "Unmute notifications" and takes no duration.
+  if (action === "mute") {
+    return { label: /^\s*mute\b/i, exclude: /unmute/i, code: 2, steps: [/^\s*until i turn it back on\s*$/i] };
+  }
   if (action === "unmute") return { label: /^\s*unmute\b/i, exclude: null, code: 3 };
   if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete\s*$/i };
   // Spam is a REPORT, offered only on an end-to-end-encrypted chat (the server refuses it on any other
@@ -1929,6 +1934,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   // mark it read) and never clicks by position. Not ready / row not rendered -> retry (the server holds).
   var APPLY_MENU_SETTLE_MS = 80;
   var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
+  var NEW_CHAT_POLL_MS = 150;      // M03: the "Start a new message" opener navigates to /new -- poll for the field
+  var NEW_CHAT_FIELD_WAIT_MS = 4000; // give up on the New-message recipient field after this long
 
   function clickControl(el) {
     try { el.click(); return true; } catch (e) { void e; return false; }
@@ -1945,8 +1952,14 @@ function bentoMsgrReactionItem(menu, emoji) {
   function walkDialogSteps(steps, i, resolve) {
     if (i >= steps.length) { resolve(0); return; }
     setTimeout(function () {
-      var dialog = q(document, '[role="dialog"]');
-      var btn = dialog ? controlMatching(dialog, steps[i]) : null;
+      // A follow-up step can live in a dialog (Report spam's reason/submit) OR a submenu (Mute's duration
+      // picker, "Until I turn it back on"). Prefer a dialog; else take the freshest open menu (a2795 M21).
+      var container = q(document, '[role="dialog"]');
+      if (!container) {
+        var menus = document.querySelectorAll('[role="menu"]');
+        container = menus.length ? menus[menus.length - 1] : null;
+      }
+      var btn = container ? controlMatching(container, steps[i]) : null;
       if (!btn || !clickControl(btn)) { closeMenu(); resolve(6); return; }
       walkDialogSteps(steps, i + 1, resolve);
     }, APPLY_MENU_SETTLE_MS);
@@ -2145,53 +2158,62 @@ function bentoMsgrReactionItem(menu, emoji) {
         }, 400);
       });
     }
-    // M03 new message: no existing conversation, only a recipient NAME. Open Messenger's New message, search by
-    // name, require EXACTLY ONE result whose name matches, open it, prove the opened pane is that person from
-    // the DOM, then type + send. Fail safe at every step -- never message a near or wrong match, and never type
-    // before the identity is proven. The exact search DOM is confirmed against the live page during QA.
+    // M03 new message: no existing conversation, only a recipient NAME. Live New-message DOM (confirmed in
+    // a2795 QA): the opener is a div[role=button] "Start a new message" that navigates to /new; the recipient
+    // field is input[role=combobox][type=search] aria-label "Send message to"; results are a [role=listbox]
+    // ("N suggested searches") of [role=option]s, each aria-labelled with the person's own name. Require
+    // EXACTLY ONE option whose aria-label matches the recipient; refuse on 0 or 2+ (never message a near or
+    // wrong match). The exact option label IS the identity proof, so we never type before it matches. On any
+    // failure after the composer opens, abort via the "Delete message draft" button so no draft is left behind.
     function composeNewChat() {
-      var opener = controlMatching(document, /^\s*new message\s*$/i);
+      var want = recipient.replace(/\s+/g, " ").trim().toLowerCase();
+      if (!want) return Promise.resolve({ ok: false, error: "no recipient name to start a new Messenger chat" });
+      var opener = controlMatching(document, /^\s*start a new message\s*$/i);
       if (!opener || !clickControl(opener)) {
         return Promise.resolve({ ok: false, error: "could not open Messenger New message" });
       }
+      function abortDraft() {
+        var del = controlMatching(document, /^\s*delete message draft\s*$/i);
+        if (del) clickControl(del);
+      }
+      function fail(resolve, error) { abortDraft(); resolve({ ok: false, error: error }); }
+      function newChatField() {
+        return q(document, 'input[role="combobox"][type="search"][aria-label="Send message to"]')
+          || q(document, 'input[role="combobox"][aria-label="Send message to"]');
+      }
       return new Promise(function (resolve) {
-        setTimeout(function () {
-          var field = q(document, '[role="dialog"] [contenteditable="true"]')
-            || q(document, '[role="dialog"] input[type="text"]')
-            || q(document, 'input[aria-label^="To" i]');
-          if (!field) { resolve({ ok: false, error: "Messenger recipient search not found" }); return; }
-          if (typeof field.value === "string") {
-            field.focus();
-            field.value = recipient;
-            field.dispatchEvent(new Event("input", { bubbles: true }));
-          } else {
-            field.focus();
-            selectComposerContents(field);
-            try { document.execCommand("insertText", false, recipient); } catch (e) { void e; }
+        var waited = 0;
+        (function awaitField() {
+          var field = newChatField();
+          if (!field) {
+            waited += NEW_CHAT_POLL_MS;
+            if (waited >= NEW_CHAT_FIELD_WAIT_MS) { fail(resolve, "Messenger recipient search not found"); return; }
+            setTimeout(awaitField, NEW_CHAT_POLL_MS);
+            return;
           }
+          field.focus();
+          field.value = recipient;
+          field.dispatchEvent(new Event("input", { bubbles: true }));
           setTimeout(function () {
-            var want = recipient.replace(/\s+/g, " ").trim().toLowerCase();
-            var opts = document.querySelectorAll('[role="dialog"] [role="option"], [role="dialog"] [role="listitem"]');
+            var box = q(document, '[role="listbox"]');
+            var opts = box ? box.querySelectorAll('[role="option"]') : [];
             var matches = [];
             for (var i = 0; i < opts.length; i++) {
-              var nm = (text(opts[i]) || "").replace(/\s+/g, " ").trim().toLowerCase();
-              if (nm === want || nm.indexOf(want + " ") === 0) matches.push(opts[i]);
+              var label = (attr(opts[i], "aria-label") || "").replace(/\s+/g, " ").trim().toLowerCase();
+              if (label === want) matches.push(opts[i]);
             }
             if (matches.length !== 1 || !clickControl(matches[0])) {
-              resolve({ ok: false, error: "no single exact Messenger match for the recipient" });
+              fail(resolve, "no single exact Messenger match for the recipient");
               return;
             }
             setTimeout(function () {
-              var logEl = document.querySelector('[aria-label^="Messages in conversation "]');
-              var proven = bentoMsgrLogName(logEl ? attr(logEl, "aria-label") : "").replace(/\s+/g, " ").trim().toLowerCase();
-              if (!proven || (proven !== want && proven.indexOf(want) !== 0)) {
-                resolve({ ok: false, error: "could not prove the opened chat is the recipient" });
-                return;
-              }
-              typeAndSend().then(resolve);
+              typeAndSend().then(function (r) {
+                if (!r || !r.ok) abortDraft();
+                resolve(r);
+              }, function () { fail(resolve, "could not send the new Messenger chat"); });
             }, APPLY_MENU_SETTLE_MS);
           }, LIST_WALK_SETTLE_MS);
-        }, APPLY_MENU_SETTLE_MS);
+        })();
       });
     }
     if (!cid) return composeNewChat();

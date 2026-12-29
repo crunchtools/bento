@@ -2925,6 +2925,92 @@ def test_self_identity_ignores_mail_not_sent_from_own_accounts(store: Store) -> 
     assert ident["address"] == "sam@example.net"  # falls back to the Gmail account
 
 
+def _insert_messenger_row(
+    store: Store, mid: str, tid: str, addr: str, *, fname: str, subject: str, to_line: str = ""
+) -> None:
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+        " to_line, eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','messenger',?,?,?,?,'{}',"
+        "'2026-12-20','2026-12-20T00:00:00+00:00',1)",
+        (mid, tid, addr, fname, subject, to_line),
+    )
+    store._conn.commit()
+
+
+def test_messenger_recipients_names_the_conversation_not_message_text(store: Store) -> None:
+    # a2795 M03: the compose picker's names come from each conversation's OWN name (the Chats-list
+    # L-summary row's from_name, or the other party's from_name), NEVER a message preview -- a DM thread's
+    # title IS its last message, so offering titles would list message BODIES as recipients. The self-chat
+    # shows once, labelled "(you)".
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    store.upsert_account("messenger", "messenger", "Facebook Messenger")
+    # Scott's own name (from sent Gmail) for the self-chat "(you)" label.
+    store.upsert_messages(
+        "scott@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="scott@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="T1",
+            )
+        ],
+    )
+    # A real 1:1: the other party's bubble carries the conversation name in from_name; subject is the body.
+    _insert_messenger_row(store, "messenger:Ma1", "messenger:a1", "friend", fname="Alice Smith", subject="hi there")
+    # A thread with NO real name: from_name empty, only message text in the subject. Dropped, body never leaked.
+    _insert_messenger_row(store, "messenger:Mb2", "messenger:b2", "friend", fname="", subject="still on for lunch?")
+    # The self-chat: an L-summary row whose from_name is Scott's own name, and only self bubbles.
+    _insert_messenger_row(store, "messenger:Lc3", "messenger:c3", "self", fname="Scott McCarty", subject="note")
+    _insert_messenger_row(store, "messenger:Mc3", "messenger:c3", "self", fname="Scott McCarty", subject="milk")
+
+    recips = store.messenger_recipients()
+    by_name = {str(r["name"]): r for r in recips}
+    assert by_name["Alice Smith"]["thread_id"] == "messenger:a1"
+    # The nameless thread is not offered, and its message body never appears as a recipient name.
+    assert "messenger:b2" not in {r["thread_id"] for r in recips}
+    assert "still on for lunch?" not in by_name
+    # The self-chat is offered exactly once, labelled "(you)", mapped to its own thread.
+    assert by_name["Scott McCarty (you)"]["thread_id"] == "messenger:c3"
+    assert by_name["Scott McCarty (you)"]["self"] is True
+
+
+def test_get_thread_marks_the_messenger_self_chat(store: Store) -> None:
+    # a2795 M21/C05: the thread detail flags Scott's Messenger self-chat so the toolbar can grey Mute off it
+    # (Messenger's self-chat row menu has no Mute). A 1:1 with another person is NOT a self-chat.
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    store.upsert_account("messenger", "messenger", "Facebook Messenger")
+    store.upsert_messages(
+        "scott@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="scott@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="T1",
+            )
+        ],
+    )
+    # The self-chat's bubbles carry Scott's own name as the conversation name (to_line); the 1:1's bubbles
+    # carry the other party's name.
+    _insert_messenger_row(
+        store, "messenger:Lself", "messenger:self", "self", fname="Scott McCarty", subject="n", to_line="Scott McCarty"
+    )
+    _insert_messenger_row(
+        store, "messenger:Mself", "messenger:self", "self", fname="Scott McCarty", subject="m", to_line="Scott McCarty"
+    )
+    _insert_messenger_row(
+        store, "messenger:Moth", "messenger:oth", "friend", fname="Alice Smith", subject="hi", to_line="Alice Smith"
+    )
+
+    self_detail = store.get_thread("messenger:self")
+    other_detail = store.get_thread("messenger:oth")
+    assert self_detail is not None and self_detail.self_chat is True
+    assert other_detail is not None and other_detail.self_chat is False
+
+
 # ---- Messages archive/read mirror: dry-run, trash->archive, backfill (a2789) ----
 
 

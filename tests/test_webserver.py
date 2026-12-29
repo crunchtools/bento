@@ -1254,14 +1254,15 @@ def test_inbox_truth_authoritative_threads_sweeps_absent_messenger_threads(app: 
 
 
 def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
-    # M03 compose picker: the recipients endpoint lists known Messenger conversations by name from Bento's own
-    # threads, so the picker never has to leak a search to Messenger just to populate itself.
+    # M03 compose picker: the recipients endpoint lists known Messenger conversations by their OWN name --
+    # the other party's from_name, NOT a message preview (subject here is message text, and must not show
+    # up as a recipient) -- so the picker never has to leak a search to Messenger just to populate itself.
     store = app._store
     for cid, name in (("a1", "Alice Smith"), ("b2", "Bob Jones")):
         store._conn.execute(
-            "INSERT INTO messages (message_id, thread_id, source, account, from_address, subject, eml,"
-            " received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','me','friend',?,'{}','2026-12-20',"
-            "'2026-12-20T00:00:00+00:00',1)",
+            "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+            " eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','me','friend',?,'last message text',"
+            "'{}','2026-12-20','2026-12-20T00:00:00+00:00',1)",
             (f"messenger:M{cid}", f"messenger:{cid}", name),
         )
     store._conn.commit()
@@ -1269,6 +1270,7 @@ def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
     by_name = {r["name"]: r for r in data["recipients"]}
     assert "Alice Smith" in by_name
     assert by_name["Alice Smith"]["thread_id"] == "messenger:a1"
+    assert "last message text" not in by_name  # the message preview is never offered as a recipient
 
 
 def test_messenger_compose_can_target_an_existing_thread(app: BentoApp) -> None:
