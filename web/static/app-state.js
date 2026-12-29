@@ -79,6 +79,9 @@
   // The nav, Gmail "All inboxes" style: an all-inboxes view plus one section per enabled
   // account, each with its folders and its own label list. Served by /api/folders.
   let nav = { all_inboxes: { id: "allinboxes", label: "All inboxes", count: 0 }, accounts: [] };
+  // Scott's own identity (name + address from his sent Gmail), loaded from /api/accounts, for the
+  // initial on his own-message avatars. Account display names are account labels, not his name.
+  let selfIdent = { name: "", address: "" };
   let labels = []; // flat list from /api/labels, for the label picker
   const labelsById = new Map(); // id -> label object (union across accounts, for titles)
   const expandedLabels = new Set(); // ids of labels whose children are shown

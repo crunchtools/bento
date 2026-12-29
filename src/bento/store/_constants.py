@@ -143,6 +143,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # control paging the rest in on demand (so a 2,000-message conversation never loads whole). Global;
     # the web client reads it and the thread endpoint defaults to it. See _THREAD_PAGE_* for the bounds.
     "thread_page_size": 50,
+    # The initial shown on Scott's OWN message avatars (his sent Gmail, his Slack/Messages/Messenger
+    # posts). "source": where the letter comes from -- "name" (his name, the default, so "Scott McCarty"
+    # -> "S"), "username" (his mail address's local part), or "manual" (the single "letter" he types).
+    # His name/address come from his sent Gmail (see Store.self_identity), NOT an account display_name
+    # (which is an account label like "Personal Gmail"), so the letter is the same on every source. The
+    # web app picks the letter's colour from each account colour's luminance at render so it stays
+    # readable (Messenger's white account included).
+    "self_avatar": {"source": "name", "letter": ""},
 }
 
 #: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.

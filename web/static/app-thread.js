@@ -387,11 +387,22 @@
   // stable colour hashed from their identity (account colours excluded), while Scott's own messages
   // take the account colour — so a conversation reads as a dialogue, not one flat colour.
   function messageAvatar(m) {
-    const who = (m.from_name || m.from_address || "?").trim();
-    const initial = (who.replace(/^[^A-Za-z0-9]+/, "")[0] || "?").toUpperCase();
-    const av = el("span", "bento-avatar bento-msg__avatar", initial);
     const account = m.account || (currentThread && currentThread.account) || "";
-    av.style.backgroundColor = senderColor(m, account);
+    const bg = senderColor(m, account);
+    // Scott's own cards take the configured self-avatar initial (his name/username, or a manual letter),
+    // the same letter on every source; every other sender keeps their own first letter.
+    let initial;
+    if (isOwnMessage(m, account)) {
+      initial = selfInitial();
+    } else {
+      const who = (m.from_name || m.from_address || "?").trim();
+      initial = (who.replace(/^[^A-Za-z0-9]+/, "")[0] || "?").toUpperCase();
+    }
+    const av = el("span", "bento-avatar bento-msg__avatar", initial);
+    av.style.backgroundColor = bg;
+    // Pick dark/light text from the background's luminance so the initial stays readable on any account
+    // colour -- a white Messenger account no longer shows a blank disc.
+    av.style.color = bentoAvatarTextColor(bg);
     av.setAttribute("aria-hidden", "true");
     return addAvatarPhoto(av, m.avatar_url);
   }

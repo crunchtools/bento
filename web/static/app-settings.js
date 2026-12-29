@@ -152,6 +152,92 @@
     return { wrap: wrap, input: input };
   }
 
+  // Settings → Your avatar: the initial shown on your OWN message cards, and where it comes from.
+  // Three sources — your name, your account username, or a letter you type — mirrored to the server so
+  // every device agrees. A live preview shows the letter and which source produced it. The letter's
+  // colour is picked from each account's colour at render, so it stays readable even on a white account
+  // (Messenger).
+  function selfAvatarFieldset() {
+    const set = el("fieldset", "bento-fieldset");
+    set.appendChild(el("legend", null, "Your avatar"));
+    set.appendChild(el("p", "bento-field__hint",
+      "The letter on your own message cards. Pick where it comes from; its colour adjusts to stay "
+        + "readable on any account colour."));
+    const status = el("p", "bento-settings__status");
+    status.setAttribute("aria-live", "polite");
+
+    const cfg = (appSettings && appSettings.self_avatar) || {};
+    const current = (cfg.source === "username" || cfg.source === "manual") ? cfg.source : "name";
+    const id = selfIdent || {};
+
+    // The manual letter, enabled only when "A letter I choose" is selected.
+    const letter = textField("set-self-avatar-letter", "Your letter", cfg.letter || "", "text");
+    letter.input.maxLength = 1;
+    letter.input.disabled = current !== "manual";
+
+    // Live preview: the resolved initial on a swatch, plus the source it came from.
+    const preview = el("div", "bento-self-avatar-preview");
+    const swatch = el("span", "bento-avatar bento-msg__avatar bento-self-avatar-preview__swatch");
+    const previewText = el("span", "bento-field__hint");
+    preview.appendChild(swatch);
+    preview.appendChild(previewText);
+    function refreshPreview(source) {
+      const typed = (letter.input.value || "").trim();
+      const initial = bentoSelfInitial(source, typed, id.name, id.address);
+      swatch.textContent = initial;
+      // A fixed mid-blue just to show the contrast pick; the real card uses the account colour.
+      swatch.style.backgroundColor = "#0066cc";
+      swatch.style.color = bentoAvatarTextColor("#0066cc");
+      let from;
+      if (source === "manual") from = typed ? "the letter you chose" : "your name (no letter typed yet)";
+      else if (source === "username") from = "your username" + (id.address ? " (" + id.address.split("@")[0] + ")" : "");
+      else from = "your name" + (id.name ? " (" + id.name + ")" : "");
+      previewText.textContent = "Shows “" + initial + "” — from " + from + ".";
+    }
+
+    function save(source) {
+      const body = { source: source };
+      if (source === "manual") body.letter = (letter.input.value || "").trim().slice(0, 1);
+      patchSettings({ self_avatar: body }, status);
+    }
+
+    const group = el("div", "bento-theme-choices");
+    const radios = [];
+    [["name", "My name"], ["username", "My username"], ["manual", "A letter I choose"]].forEach(function (pair) {
+      const row = el("label", "bento-setting-row");
+      const input = document.createElement("input");
+      input.type = "radio";
+      input.name = "bento-self-avatar-source";
+      input.value = pair[0];
+      input.className = "bento-setting-row__cb";
+      input.checked = current === pair[0];
+      radios.push(input);
+      input.addEventListener("change", function () {
+        if (!input.checked) return;
+        letter.input.disabled = pair[0] !== "manual";
+        refreshPreview(pair[0]);
+        save(pair[0]);
+      });
+      row.appendChild(input);
+      row.appendChild(el("span", "bento-setting-row__label", pair[1]));
+      group.appendChild(row);
+    });
+    set.appendChild(group);
+    set.appendChild(letter.field);
+    set.appendChild(preview);
+    function selectedSource() {
+      for (let i = 0; i < radios.length; i++) if (radios[i].checked) return radios[i].value;
+      return "name";
+    }
+    letter.input.addEventListener("input", function () { refreshPreview(selectedSource()); });
+    letter.input.addEventListener("change", function () {
+      if (!letter.input.disabled) save("manual");
+    });
+    refreshPreview(current);
+    set.appendChild(status);
+    return set;
+  }
+
   function renderSettingsForm(settings) {
     settingsForm.textContent = "";
     const s = settings || {};
@@ -183,6 +269,9 @@
 
     // --- Appearance (theme) ---
     settingsForm.appendChild(appearanceFieldset());
+
+    // --- Your avatar (the initial on your own message cards) ---
+    settingsForm.appendChild(selfAvatarFieldset());
 
     // --- Newsletter memory: the Bento-wide default MCP memory server ---
     const memSet = el("fieldset", "bento-fieldset");

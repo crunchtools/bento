@@ -2655,3 +2655,79 @@ def test_draft_send_token_is_one_time(store: Store) -> None:
     replay = store.send_draft(draft["id"], token)
     assert replay == {"refused": "missing or invalid send token"}  # token was cleared on first send
     assert store.get_draft(draft["id"])["state"] == "draft"
+
+
+def test_self_identity_reads_sent_gmail_name_not_account_labels(store: Store) -> None:
+    # The real account set is five accounts whose display_names are LABELS ("Personal Gmail"), never a
+    # person. The avatar must not read those -- "Personal Gmail" would resolve to "P". The name lives on
+    # the sent Gmail's from_name.
+    store.upsert_account("messenger", "messenger:selfid", "Facebook Messenger")
+    store.upsert_account("gmail", "sam.rivera@example.com", "Personal Gmail")
+    store.upsert_account("gmail", "sam@example.net", "Work Gmail")
+    store.upsert_account("slack", "T0WORKSPACE", "Work Slack")
+    store.upsert_account("messages", "messages:self", "SMS Messages")
+
+    # A couple of messages sent from the personal Gmail carry the human name.
+    store.upsert_messages(
+        "sam.rivera@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="sam.rivera@example.com",
+                from_name="Sam Rivera",
+                subject="a",
+                source_thread_id="T1",
+            ),
+            IngestMessage(
+                source="gmail",
+                from_address="sam.rivera@example.com",
+                from_name="Sam Rivera",
+                subject="b",
+                source_thread_id="T2",
+            ),
+        ],
+    )
+
+    ident = store.self_identity()
+    assert ident["name"] == "Sam Rivera"  # from the sent Gmail -> the default "name" source yields "S"
+    assert ident["address"] == "sam.rivera@example.com"
+
+
+def test_self_identity_falls_back_to_a_gmail_address_without_sent_name(store: Store) -> None:
+    # No sent Gmail yet: no human name, but the "username" source and the name-fallback still resolve
+    # off a Gmail account address (local part "sam" -> "S").
+    store.upsert_account("messenger", "messenger:selfid", "Facebook Messenger")
+    store.upsert_account("gmail", "sam@example.net", "Work Gmail")
+
+    ident = store.self_identity()
+    assert ident["name"] == ""
+    assert ident["address"] == "sam@example.net"
+
+
+def test_self_identity_empty_without_any_gmail_account(store: Store) -> None:
+    # No Gmail account at all: nothing to resolve from, so both fields are empty (the final fallback).
+    store.upsert_account("messenger", "messenger:selfid", "Facebook Messenger")
+    store.upsert_account("slack", "T0WORKSPACE", "Work Slack")
+
+    ident = store.self_identity()
+    assert ident == {"name": "", "address": ""}
+
+
+def test_self_identity_ignores_mail_not_sent_from_own_accounts(store: Store) -> None:
+    # A message FROM someone else (not one of the Gmail account addresses) never supplies the name.
+    store.upsert_account("gmail", "sam@example.net", "Work Gmail")
+    store.upsert_messages(
+        "sam@example.net",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="coworker@example.net",
+                from_name="Pat Quinn",
+                subject="hi",
+                source_thread_id="T1",
+            )
+        ],
+    )
+    ident = store.self_identity()
+    assert ident["name"] == ""  # the coworker's name is not the account owner's
+    assert ident["address"] == "sam@example.net"  # falls back to the Gmail account

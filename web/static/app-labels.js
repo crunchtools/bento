@@ -147,6 +147,16 @@
     return pal[_hashStr(key) % pal.length];
   }
 
+  // The initial on Scott's OWN message avatars, the SAME letter on every source. It reads his identity
+  // (selfIdent: name + address from his sent Gmail, loaded from /api/accounts) rather than any account's
+  // display_name, which is an account label ("Personal Gmail"), not his name. Defaults to the name
+  // source (his sent-Gmail name -> "S").
+  function selfInitial() {
+    const cfg = (appSettings && appSettings.self_avatar) || {};
+    const id = selfIdent || {};
+    return bentoSelfInitial(cfg.source, cfg.letter, id.name, id.address);
+  }
+
   // The reading tab a conversation should OPEN on, from its account's saved preference: Gmail defaults
   // to Summary, chat (Slack, Messages) to Original (summaries read poorly for chat). Switching tabs in
   // the open pane is per-view and never changes this.

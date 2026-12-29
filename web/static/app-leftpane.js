@@ -453,6 +453,7 @@
     // if /api/accounts is unavailable, accountDefaultTab falls back by account kind.
     try {
       const acctPayload = await getJSON("/api/accounts");
+      selfIdent = (acctPayload && acctPayload.self) || { name: "", address: "" };
       accountTabs = {};
       accountAi = {};
       ((acctPayload && acctPayload.accounts) || []).forEach(function (a) {
