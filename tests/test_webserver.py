@@ -7,6 +7,7 @@ import copy
 import json
 import re
 import ssl
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -267,11 +268,29 @@ def test_long_poll_answers_are_readable_from_the_mail_pages(app: BentoApp) -> No
     assert gmail.extra_headers["Access-Control-Allow-Origin"] == "https://mail.google.com"
     handled = app.handle("POST", "/api/sync/handled", "https://app.slack.com", b"")
     assert handled.extra_headers["Access-Control-Allow-Origin"] == "https://app.slack.com"
+    # Messenger runs the same long-poll from www.messenger.com; without this grant its /api/sync/wait
+    # was CORS-blocked ("Failed to fetch" every 29s) and the server's pokes never reached the extension.
+    app._drain_on_connect = True
+    messenger = app.handle("GET", "/api/sync/wait", "https://www.messenger.com", b"")
+    assert messenger.extra_headers["Access-Control-Allow-Origin"] == "https://www.messenger.com"
     ingest = _ingest(app, [], "https://mail.google.com")
     assert "Access-Control-Allow-Origin" not in ingest.extra_headers
     app._drain_on_connect = True
     evil = app.handle("GET", "/api/sync/wait", "https://evil.example.com", b"")
     assert "Access-Control-Allow-Origin" not in evil.extra_headers
+
+
+def test_long_poll_returns_a_stable_boot_id(app: BentoApp) -> None:
+    # The long-poll carries a per-process boot id so a content script can tell when the server restarted
+    # (a wipe/restore always restarts it) and resync. It is non-empty and stable across polls of one
+    # process; a fresh app (a "restart") gets a different one.
+    app._drain_on_connect = True
+    first = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert first["boot_id"]
+    app._drain_on_connect = True
+    again = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert again["boot_id"] == first["boot_id"]  # same process -> same id
+    assert isinstance(first["boot_id"], str) and len(first["boot_id"]) >= 8
 
 
 def test_ingest_rejects_bad_json(app: BentoApp) -> None:
@@ -462,6 +481,7 @@ def test_status_endpoint(app: BentoApp) -> None:
     assert data["connected"] is False
     assert data["items"] == 0
     assert data["last_sync"] is None
+    assert data["msgr_contamination"] == 0  # a2795 Sev1: the cross-thread contamination counter for Nagios
 
 
 def test_sync_reports_no_browser_connected(app: BentoApp) -> None:
@@ -1064,6 +1084,81 @@ def test_actions_report_stores_relabel_label_ids(app: BentoApp) -> None:
     assert cached.fetchone()["gmail_label_id"] == "^x_7"
 
 
+def test_messenger_requests_folder_lists_flagged_threads_and_the_inbox_hides_them(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M9_a", source_thread_id="9", from_name="Tom"
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="hi",
+                source_message_id="M8_b",
+                source_thread_id="8",
+                from_name="Stranger",
+                request="request",
+            ),
+        ],
+    )
+    store.set_inbox_truth("messenger", "messenger", {"M9_a", "M8_b"}, floor="2020-01-01T00:00:00")
+
+    def folder(name: str) -> list[dict[str, object]]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return json.loads(body)["threads"]
+
+    assert [t["thread_id"] for t in folder("inbox")] == ["messenger:9"]  # the request thread is hidden
+    requests = folder("requests")
+    assert [t["thread_id"] for t in requests] == ["messenger:8"]
+    assert requests[0]["request"] == "request"
+
+
+def test_messenger_react_endpoint_queues_the_reaction(app: BentoApp) -> None:
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M55_m1", source_thread_id="55", from_name="Tom"
+            )
+        ],
+    )
+    # An emoji Messenger does not offer is a 400, never queued.
+    bad = json.dumps({"thread_id": "messenger:55", "source_message_id": "M55_m1", "emoji": "🤯"})
+    assert app.handle("POST", "/api/messenger/react", None, bad.encode()).status == 400
+    good = json.dumps({"thread_id": "messenger:55", "source_message_id": "M55_m1", "emoji": "👍"})
+    assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
+    [pending] = store.pending_actions("messenger")
+    assert pending["action"] == "react"
+    assert pending["emoji"] == "👍"
+    assert pending["source_message_id"] == "M55_m1"
+
+
+def test_spam_report_action_is_accepted_only_for_an_e2ee_messenger_chat(app: BentoApp) -> None:
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="e", source_message_id="M71_a", source_thread_id="71", e2ee=True
+            ),
+            webserver.IngestMessage(source="messenger", subject="p", source_message_id="M72_b", source_thread_id="72"),
+        ],
+    )
+    # The non-e2ee thread is refused (applied 0); the e2ee one queues a dry-run spam report.
+    plain = json.dumps({"action": "spam", "thread_ids": ["messenger:72"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, plain.encode()).body)["applied"] == 0
+    enc = json.dumps({"action": "spam", "thread_ids": ["messenger:71"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, enc.encode()).body)["applied"] == 1
+    [pending] = store.pending_actions("messenger")
+    assert pending["action"] == "spam"
+    assert pending["dry_run"] is True
+
+
 def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
     # The extension reports retry=true when the account's Gmail tab is not ready: the batch was never
     # attempted, so the action is held pending (not failed/rolled back) and applies once the tab is up.
@@ -1129,6 +1224,90 @@ def test_drafts_list_shows_what_needs_scott_and_a_waiting_send_can_be_stopped(ap
     stopped = json.loads(app.handle("POST", f"/api/drafts/{draft_id}/unqueue", None, b"").body)
     assert (stopped["state"], stopped["result"]) == ("draft", "")
     assert app.handle("POST", "/api/drafts/999/unqueue", None, b"").status == 404
+
+
+def test_inbox_truth_authoritative_threads_sweeps_absent_messenger_threads(app: BentoApp) -> None:
+    # A complete Chats-list walk posts its conversation-id set; the server drops any in-inbox Messenger
+    # thread it did not see (a2795 A01). Rows are aged so no recency guard fires.
+    store = app._store
+    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    for cid in ("keep", "gone"):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+            " VALUES (?,?,'messenger','me','{}',?,?,1)",
+            (f"messenger:M{cid}_x", f"messenger:{cid}", old, old),
+        )
+    store._conn.commit()
+    body = json.dumps({"account": "me", "source": "messenger", "authoritative_threads": ["keep"]}).encode()
+    first = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert first["applied"] is False  # first walk is only a candidate (A01 first-walk gap)
+    # Age the candidate past the confirm gap so a second agreeing walk sweeps.
+    store._conn.execute(
+        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
+    )
+    store._conn.commit()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
+    # M03 compose picker: the recipients endpoint lists known Messenger conversations by name from Bento's own
+    # threads, so the picker never has to leak a search to Messenger just to populate itself.
+    store = app._store
+    for cid, name in (("a1", "Alice Smith"), ("b2", "Bob Jones")):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, from_address, subject, eml,"
+            " received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','me','friend',?,'{}','2026-12-20',"
+            "'2026-12-20T00:00:00+00:00',1)",
+            (f"messenger:M{cid}", f"messenger:{cid}", name),
+        )
+    store._conn.commit()
+    data = json.loads(app.handle("GET", "/api/messenger/recipients", None, b"").body)
+    by_name = {r["name"]: r for r in data["recipients"]}
+    assert "Alice Smith" in by_name
+    assert by_name["Alice Smith"]["thread_id"] == "messenger:a1"
+
+
+def test_messenger_compose_can_target_an_existing_thread(app: BentoApp) -> None:
+    # M03: a Messenger compose's source and chosen conversation are PATCHable, so it sends INTO that thread.
+    draft = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
+    patch = json.dumps(
+        {"account": "messenger", "source": "messenger", "thread_id": "messenger:999", "to": "Alice", "body": "hi"}
+    ).encode()
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, patch)
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    [pending] = app._store.pending_sends("messenger")
+    assert pending["source"] == "messenger"
+    assert pending["thread_id"] == "messenger:999"
+    assert pending["to"] == "Alice"
+
+
+def test_reply_draft_to_a_messenger_thread_is_not_stored_as_gmail(app: BentoApp) -> None:
+    # A reply to a Messenger thread that has no stored detail yet (only a list-summary row, so prefill finds
+    # nothing) must still carry source 'messenger' from its thread-id prefix, so it routes out the Messenger
+    # send path rather than Gmail (a2795 C01).
+    body = json.dumps({"kind": "reply", "thread_id": "messenger:12345"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert draft["source"] == "messenger"
+
+
+def test_messenger_reply_draft_carries_the_target_bubble_to_the_extension(app: BentoApp) -> None:
+    # M04 direct reply: a reply draft keeps reply_to_message_id through create -> PATCH -> pending_sends, so the
+    # extension can drive Messenger's own Reply on that exact bubble.
+    body = json.dumps({"kind": "reply", "thread_id": "messenger:555"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert draft["reply_to_message_id"] == ""
+    patch = json.dumps({"account": "messenger", "body": "on it", "reply_to_message_id": "M555_ab12"}).encode()
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, patch)
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    [pending] = app._store.pending_sends("messenger")
+    assert pending["reply_to_message_id"] == "M555_ab12"
+    assert pending["source"] == "messenger"
 
 
 def test_sends_report_failure_returns_to_draft(app: BentoApp) -> None:

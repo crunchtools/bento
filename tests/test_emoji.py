@@ -104,3 +104,71 @@ def test_reactions_to_list_empty_and_malformed() -> None:
     assert emoji.reactions_to_list("") == []
     assert emoji.reactions_to_list("not json") == []
     assert emoji.reactions_to_list('{"not": "a list"}') == []
+
+
+# ---- apply_own_reaction (local-first react/unreact, batch 11) ---------------------------------
+
+
+def test_apply_own_reaction_add_marks_it_scotts_own() -> None:
+    assert json.loads(emoji.apply_own_reaction("", "👍", remove=False)) == [{"emoji": "👍", "count": 1, "mine": True}]
+    # Adding an emoji already shown bumps the count and claims it.
+    base = json.dumps([{"emoji": "👍", "count": 1}])
+    assert json.loads(emoji.apply_own_reaction(base, "👍", remove=False)) == [{"emoji": "👍", "count": 2, "mine": True}]
+
+
+def test_apply_own_reaction_remove_drops_or_decrements() -> None:
+    # The only reaction removed -> the pill goes away entirely.
+    assert emoji.apply_own_reaction('[{"emoji": "👍", "count": 1}]', "👍", remove=True) == ""
+    # A shared count decrements and drops Scott's own-claim.
+    assert json.loads(emoji.apply_own_reaction('[{"emoji": "👍", "count": 2}]', "👍", remove=True)) == [
+        {"emoji": "👍", "count": 1}
+    ]
+    # Removing an emoji that isn't there leaves the set untouched.
+    assert json.loads(emoji.apply_own_reaction('[{"emoji": "❤", "count": 1}]', "👍", remove=True)) == [
+        {"emoji": "❤", "count": 1}
+    ]
+
+
+def test_apply_own_reaction_add_replaces_my_previous_reaction() -> None:
+    # Messenger allows one reaction per person per message: a new one REPLACES the old (a2795 C02). When
+    # Scott owned 😆 alone, reacting 👍 drops 😆 and leaves only his 👍.
+    base = json.dumps([{"emoji": "😆", "count": 1, "mine": True}])
+    assert json.loads(emoji.apply_own_reaction(base, "👍", remove=False)) == [{"emoji": "👍", "count": 1, "mine": True}]
+    # When others also had his previous emoji, it decrements and keeps the pill (minus his claim).
+    shared = json.dumps([{"emoji": "😆", "count": 2, "mine": True}])
+    assert json.loads(emoji.apply_own_reaction(shared, "👍", remove=False)) == [
+        {"emoji": "😆", "count": 1},
+        {"emoji": "👍", "count": 1, "mine": True},
+    ]
+    # Re-adding the emoji he already owns is a no-op, not a double-count.
+    mine = json.dumps([{"emoji": "👍", "count": 1, "mine": True}])
+    assert json.loads(emoji.apply_own_reaction(mine, "👍", remove=False)) == [{"emoji": "👍", "count": 1, "mine": True}]
+
+
+def test_apply_own_reaction_never_raises_on_junk() -> None:
+    assert emoji.apply_own_reaction("not json", "👍", remove=False) == json.dumps(
+        [{"emoji": "👍", "count": 1, "mine": True}], ensure_ascii=False, separators=(",", ":")
+    )
+    assert emoji.apply_own_reaction("", "", remove=False) == ""
+
+
+# ---- preserve_own_reactions (carry the 'mine' flag across a scrape overwrite, a2795 C02) ----------
+
+
+def test_preserve_own_reactions_carries_the_mine_flag_onto_the_scrape() -> None:
+    # A full harvest reports only aggregate counts; Scott's own 👍 must stay flagged his, or the picker
+    # re-adds instead of removing (r5090156736 / C02).
+    scraped = '[{"emoji": "👍", "count": 3}, {"emoji": "❤", "count": 1}]'
+    existing = '[{"emoji": "👍", "count": 2, "mine": true}]'
+    assert json.loads(emoji.preserve_own_reactions(scraped, existing)) == [
+        {"emoji": "👍", "count": 3, "mine": True},
+        {"emoji": "❤", "count": 1},
+    ]
+
+
+def test_preserve_own_reactions_lets_an_authoritative_clear_win() -> None:
+    # He cleared 👍 on Messenger, so the scrape no longer has it -- it stays gone, not resurrected.
+    heart_only = '[{"emoji": "❤", "count": 1}]'
+    assert emoji.preserve_own_reactions(heart_only, '[{"emoji": "👍", "count": 1, "mine": true}]') == heart_only
+    # Nothing owned before -> the scrape is returned unchanged.
+    assert emoji.preserve_own_reactions('[{"emoji": "👍", "count": 1}]', "") == '[{"emoji": "👍", "count": 1}]'

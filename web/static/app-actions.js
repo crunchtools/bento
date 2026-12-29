@@ -23,8 +23,10 @@
   // Mirror an applied action in the loaded threads so the list reacts before the server replies.
   function applyActionLocally(verb, ids) {
     const set = new Set(ids);
-    if (verb === "archive" || verb === "trash") {
-      // Archive drops it from the inbox views; trash drops it from every view but Trash.
+    if (verb === "archive" || verb === "trash" || verb === "delete" || verb === "spam") {
+      // Archive (and Messenger's Delete chat / Report spam) drops it from the inbox views; trash drops it
+      // from every view but Trash. Delete/spam leave the inbox locally like archive -- the outbound part is
+      // the mirror.
       const inTrashView = selection.kind === "folder" && selection.folder === "trash";
       const removeFromView = verb === "trash" ? !inTrashView : isInboxView();
       if (removeFromView) {
@@ -45,7 +47,8 @@
     const noun = n === 1 ? "conversation" : "conversations";
     const label = {
       archive: "Archived", trash: "Moved to Trash", read: "Marked read",
-      unread: "Marked unread", star: "Starred", unstar: "Unstarred",
+      unread: "Marked unread", star: "Starred", unstar: "Unstarred", delete: "Deleted",
+      spam: "Reported as spam",
     }[verb] || "Done";
     return label + " " + n + " " + noun;
   }

@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from bento.eml import IngestMessage, html_to_text, parse_date_utc, parse_eml
-from bento.emoji import demojize_to_unicode, normalize_reactions
+from bento.emoji import demojize_to_unicode, normalize_reactions, preserve_own_reactions
 
 from ._constants import (
     _BODY_COLLISION_LIMIT,
@@ -36,6 +36,23 @@ from ._rows import (
 )
 
 log = logging.getLogger("bento.store")
+
+
+def _ts_seconds(value: str) -> float | None:
+    """A timestamp string as epoch seconds, or None when empty/unparseable. Accepts an ISO-8601 string
+    (received_at, and ISO ts_utc) or a bare epoch-float string, so twin timestamps compare either way."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -188,10 +205,109 @@ class MessagesMixin(_Base):
         received_at = datetime.now(UTC).isoformat()
         threads: set[str] = set()
         new_count = 0
+        # Scott's own profile name (from his sent Gmail), read before the lock since self_identity() takes it.
+        # Only needed to mark his Messenger self-chat; skip the GROUP BY when the batch has no Messenger rows.
+        self_name = (
+            self.self_identity().get("name", "").strip() if any(m.source == "messenger" for m in messages) else ""
+        )
+        # Messenger threads carrying a real (non-summary) bubble from someone OTHER than Scott in this batch, so
+        # the self-chat detection never fires on a DM that merely shares his name. The L summary row (a list
+        # scrape preview) is not a participant, so it is excluded.
+        batch_nonself: set[str] = set()
+        if self_name:
+            for m in messages:
+                if m.source != "messenger" or m.from_address == "self" or (m.source_message_id or "").startswith("L"):
+                    continue
+                batch_nonself.add(
+                    f"messenger:{m.source_thread_id}" if m.source_thread_id else derive_message_id(account, m)
+                )
         with self._lock:
+            # Cross-thread contamination backstop (a2795 Sev1): a fast chat-switch harvest can stamp one chat's
+            # bubbles with another thread's id. A bubble id is messenger:M<thread>_<suffix>; the suffix (a hash of
+            # the bubble's data-message-id, thread-INDEPENDENT) gets re-prefixed under the wrong thread, so whole
+            # message_ids never collide (the bug that let 194 rows through) -- compare the SUFFIX, which belongs to
+            # exactly one thread forever. Refuse the WHOLE batch of any thread whose incoming bubble suffix already
+            # belongs to a DIFFERENT stored thread (good and contaminated rows arrive together). One JOIN over a
+            # temp table, not a SELECT per message. M bubbles only (L rows have no suffix). Log the ids, never text.
+            refused_threads: set[str] = set()
+            collisions: dict[str, list[str]] = {}
+            msgr_bubbles: list[tuple[str, str, str]] = []  # (message_id, thread_id, suffix) for incoming M bubbles
+            msgr_tids: set[str] = set()  # every Messenger thread id this batch touches
+            for m in messages:
+                if m.source != "messenger":
+                    continue
+                mid = derive_message_id(account, m)
+                tid = f"messenger:{m.source_thread_id}" if m.source_thread_id else mid
+                msgr_tids.add(tid)
+                if mid.startswith("messenger:M") and "_" in mid:
+                    msgr_bubbles.append((mid, tid, mid.split("_", 1)[1]))
+            if msgr_bubbles:
+                self._conn.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _ingest_bubbles (message_id TEXT, tid TEXT, suffix TEXT)"
+                )
+                self._conn.execute("DELETE FROM _ingest_bubbles")
+                self._conn.executemany(
+                    "INSERT INTO _ingest_bubbles (message_id, tid, suffix) VALUES (?, ?, ?)", msgr_bubbles
+                )
+                for row in self._conn.execute(
+                    "SELECT i.tid AS tid, i.message_id AS message_id, m.message_id AS stored_id"
+                    " FROM _ingest_bubbles i JOIN messages m"
+                    " ON substr(m.message_id, instr(m.message_id, '_') + 1) = i.suffix"
+                    " AND m.message_id LIKE 'messenger:M%' AND instr(m.message_id, '_') > 0"
+                    " WHERE m.thread_id != i.tid"
+                ):
+                    refused_threads.add(str(row["tid"]))
+                    collisions.setdefault(str(row["tid"]), []).append(
+                        str(row["message_id"]) + " vs " + str(row["stored_id"])
+                    )
+                self._conn.execute("DELETE FROM _ingest_bubbles")
+            for tid in sorted(refused_threads):
+                ids = collisions[tid]
+                log.warning(
+                    "ingest refused for thread %s: %d bubble suffix(es) already stored under another thread: %s",
+                    tid,
+                    len(ids),
+                    ",".join(sorted(ids)),
+                )
+            # Two batch-level precomputes over the batch's Messenger threads, each one JOIN over a temp table of
+            # thread ids rather than a SELECT per message:
+            #   stored_nonself_threads -- threads already holding a non-self participant (a real bubble from
+            #     someone OTHER than Scott); with batch_nonself it drives self-chat detection below.
+            #   fallback_stored_threads -- threads already holding a pending fallback bubble ("_~"); with the
+            #     batch's own fallback bubbles it decides whether twin collapse can do anything at all.
+            # A twin collapse can only ever merge a pending/sent pair where one side is a fallback id, so in a
+            # steady-state re-harvest (every bubble a real id, no pending twin) collapse is skipped outright.
+            stored_nonself_threads: set[str] = set()
+            fallback_stored_threads: set[str] = set()
+            fallback_threads: set[str] = set()  # threads with a fallback bubble arriving in THIS batch
+            for m in messages:
+                if m.source == "messenger" and m.from_address == "self" and "_~" in derive_message_id(account, m):
+                    fallback_threads.add(
+                        f"messenger:{m.source_thread_id}" if m.source_thread_id else derive_message_id(account, m)
+                    )
+            if msgr_tids:
+                tids_sorted = sorted(msgr_tids)
+                self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _ingest_tids (tid TEXT)")
+                self._conn.execute("DELETE FROM _ingest_tids")
+                self._conn.executemany("INSERT INTO _ingest_tids (tid) VALUES (?)", [(t,) for t in tids_sorted])
+                if self_name:
+                    for row in self._conn.execute(
+                        "SELECT DISTINCT t.tid AS tid FROM _ingest_tids t JOIN messages m ON m.thread_id = t.tid"
+                        " WHERE m.from_address != 'self' AND m.message_id NOT LIKE 'messenger:L%'"
+                    ):
+                        stored_nonself_threads.add(str(row["tid"]))
+                for row in self._conn.execute(
+                    "SELECT DISTINCT t.tid AS tid FROM _ingest_tids t JOIN messages m ON m.thread_id = t.tid"
+                    " WHERE m.message_id LIKE 'messenger:M%' AND instr(m.message_id, '_~') > 0"
+                ):
+                    fallback_stored_threads.add(str(row["tid"]))
+                self._conn.execute("DELETE FROM _ingest_tids")
+            twinnable_threads = fallback_threads | fallback_stored_threads
             for message in messages:
                 message_id = derive_message_id(account, message)
                 thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
+                if thread_id in refused_threads:
+                    continue  # this thread's batch collides with another thread's bubbles -> drop it whole
                 threads.add(thread_id)
                 projected = _project(message)
                 # A re-scrape can arrive thinner than what we already hold (e.g. the
@@ -203,7 +319,7 @@ class MessagesMixin(_Base):
                     "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox, unread,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count, received_at, photos"
+                    " expected_count, received_at, photos, request, e2ee, reply_to"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -223,11 +339,18 @@ class MessagesMixin(_Base):
                 snippet = demojize_to_unicode(_keep(message.snippet, existing, "snippet"))
                 body_text = demojize_to_unicode(_keep(projected.body_text, existing, "body_text"))
                 body_html = _keep(projected.body_html, existing, "body_html")
-                # Reactions: canonicalise + demojize what the scrape/source carried; preserve the
-                # stored set when a thinner re-scrape brought none, like the other fields.
+                # Reactions: canonicalise + demojize what the scrape/source carried. A full bubble harvest
+                # (reactions_read) is authoritative -- no reactions means Scott took them off, so clear a stale
+                # stored value. A thinner re-scrape that never inspected the reaction area preserves the stored
+                # set, like the other fields (batch 11).
                 reactions = normalize_reactions(projected.reactions)
-                if not reactions and existing is not None:
+                if not reactions and existing is not None and not message.reactions_read:
                     reactions = str(existing["reactions"])
+                elif reactions and existing is not None:
+                    # A scrape reports only aggregate counts, no ownership. Carry Scott's own 'mine' flag across
+                    # from the stored set so an overwrite doesn't forget his reaction (a2795 C02 / r5090156736);
+                    # an emoji gone from the scrape still clears (the authoritative read wins).
+                    reactions = preserve_own_reactions(reactions, str(existing["reactions"]))
                 # Conversation chip ('#channel'/'DM'/'Group DM'/''): preserve-on-empty like the rest.
                 chip = _keep(projected.chip, existing, "chip")
                 # Name the conversation on a chat row the collector left without a recipient: a Slack
@@ -235,6 +358,22 @@ class MessagesMixin(_Base):
                 # received text as 'me' like Gmail. A Slack DM/group DM is left for the API backfill and
                 # the one-off migration to name from resolved members. See _derive_chat_to_line.
                 to_line = _derive_chat_to_line(message.source, chip, from_address, to_line)
+                # Messenger self-chat (batch 13): a message Scott sends to himself is self-addressed -- its
+                # recipient reads "me" and, by his product rule, it lands in the inbox. Decide this AT INSERT
+                # (so a brand-new row is self-addressed when it is written, which #84's at-insert check needs),
+                # by IDENTITY never name alone: his own line, in a thread named like him, with NO other
+                # participant in this batch or already stored (a namesake contact would have sent a non-self
+                # bubble). Then force the recipient to "me".
+                self_addressed = (
+                    message.source == "messenger"
+                    and from_address == "self"
+                    and bool(self_name)
+                    and to_line.strip().casefold() == self_name.casefold()
+                    and thread_id not in batch_nonself
+                    and thread_id not in stored_nonself_threads
+                )
+                if self_addressed:
+                    to_line = "me"
                 # Source permalink ('Open in Slack'): preserve-on-empty, so a reply re-scrape that
                 # carries none never blanks a permalink an earlier search match supplied.
                 permalink = _keep(projected.permalink, existing, "permalink")
@@ -282,11 +421,24 @@ class MessagesMixin(_Base):
                 # ignored. Membership (1s and 0s) is otherwise owned solely by the #search/in:inbox
                 # truth sweep via set_inbox_truth(), which pages the complete inbox and sets it at once.
                 in_inbox = int(existing["in_inbox"]) if existing is not None else (1 if self_msg else 0)
+                # A self-addressed Messenger line goes INTO the inbox (Scott's rule) -- the one exception to
+                # "a scrape never sets in_inbox" for an EXISTING row: when it first becomes self-addressed (its
+                # recipient transitions to "me" on a later scrape), surface it ONCE; after that the truth sweep
+                # and his own archive govern, so re-ingest can't drag an archived self-chat back (batch 13). A
+                # brand-new self row is already handled by the self_msg default above (a2813).
+                became_self_addressed = self_addressed and (existing is None or str(existing["to_line"]) != "me")
+                if became_self_addressed:
+                    in_inbox = 1
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
                 if prev_inbox is None or prev_inbox != in_inbox:
-                    inbox_reason = "self-note" if (existing is None and self_msg) else reason
+                    if existing is None and self_msg:
+                        inbox_reason = "self-note"  # a2813: a brand-new self message
+                    elif became_self_addressed:
+                        inbox_reason = "self-addressed"  # batch 13: an existing row that just became self-addressed
+                    else:
+                        inbox_reason = reason
                     inbox_changed_at = received_at
                 else:
                     inbox_reason = str(existing["inbox_reason"])
@@ -311,14 +463,25 @@ class MessagesMixin(_Base):
                 photos_json = self._store_photos_locked(message.photos)
                 if not photos_json and existing is not None:
                     photos_json = str(existing["photos"] or "")
+                # The request flag is sticky: a later scrape that doesn't know it (the open thread, the
+                # body backfill) sends '' and must not wipe the folder classification set by the
+                # requests-grid scrape.
+                request = message.request or (str(existing["request"] or "") if existing is not None else "")
+                # e2ee is sticky and latches on: once any scrape of a conversation saw an /e2ee/t/ link,
+                # the thread stays e2ee even on a later scrape (a body backfill, an action report) that
+                # didn't carry the flag -- the encryption of a chat does not come and go per message.
+                e2ee = 1 if (message.e2ee or (existing is not None and int(existing["e2ee"]))) else 0
+                # reply_to is sticky like request: a body backfill that doesn't carry it must not wipe the
+                # quoted-reply reference the open-thread harvest captured.
+                reply_to = message.reply_to or (str(existing["reply_to"] or "") if existing is not None else "")
                 self._conn.execute(
                     """
                     INSERT INTO messages (
                         message_id, thread_id, source, account, from_name, from_address,
                         to_line, subject, date_raw, snippet, body_text, body_html,
                         eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
-                        reactions, chip, permalink, avatar_url, expected_count, photos
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        reactions, chip, permalink, avatar_url, expected_count, photos, request, e2ee, reply_to
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET
                         thread_id=excluded.thread_id, source=excluded.source,
                         account=excluded.account,
@@ -330,13 +493,28 @@ class MessagesMixin(_Base):
                         ts_utc=excluded.ts_utc, in_inbox=excluded.in_inbox,
                         inbox_reason=excluded.inbox_reason,
                         inbox_changed_at=excluded.inbox_changed_at,
-                        unread=excluded.unread,
+                        -- Unread normally follows the scrape (excluded.unread). But a Messenger unread that
+                        -- Scott set in Bento stays sticky until its mirror action is CONFIRMED done: while an
+                        -- 'unread' action for this thread is still queued/sent, a scrape that reads the chat
+                        -- as read (Messenger hasn't applied the mirror yet) must not revert it; once the
+                        -- action completes the scrape governs again (a2795 live-QE #6).
+                        unread=CASE
+                            WHEN excluded.unread = 1 THEN 1
+                            WHEN excluded.source = 'messenger' AND EXISTS (
+                                SELECT 1 FROM actions a WHERE a.thread_id = excluded.thread_id
+                                AND a.action = 'unread' AND a.state IN ('queued', 'sent')
+                            ) THEN unread
+                            ELSE excluded.unread
+                        END,
                         reactions=excluded.reactions,
                         chip=excluded.chip,
                         permalink=excluded.permalink,
                         avatar_url=excluded.avatar_url,
                         expected_count=MAX(expected_count, excluded.expected_count),
-                        photos=excluded.photos
+                        photos=excluded.photos,
+                        request=excluded.request,
+                        e2ee=excluded.e2ee,
+                        reply_to=excluded.reply_to
                     """,
                     (
                         message_id,
@@ -357,13 +535,17 @@ class MessagesMixin(_Base):
                         in_inbox,
                         inbox_reason,
                         inbox_changed_at,
-                        unread,
+                        1 if became_self_addressed else unread,
+
                         reactions,
                         chip,
                         permalink,
                         avatar_url,
                         expected_count,
                         photos_json,
+                        request,
+                        e2ee,
+                        reply_to,
                     ),
                 )
                 if self._fts:
@@ -396,11 +578,14 @@ class MessagesMixin(_Base):
                         ).fetchall()
                     ]
                     for stale_id in stale_ids:
-                        self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (stale_id,))
-                        if self._fts:
-                            self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (stale_id,))
-                        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (stale_id,))
+                        self._delete_message_rows_locked(stale_id)
                 self._collapse_derived_duplicates(message, account, from_address, subject)
+                # Only when this thread actually carries a fallback bubble (this batch or already stored) can a
+                # pending/sent twin exist to collapse; skip the candidate lookup for every other bubble.
+                if thread_id in twinnable_threads:
+                    self._collapse_messenger_bubble_twins(
+                        thread_id, (message_id, from_name, from_address, body_text, ts_utc, row_received_at)
+                    )
             # Summaries are PER MESSAGE now: a new message in a thread carries no summary of its own
             # (the worker picks it up), and its siblings' summaries still describe their own bodies,
             # so there is nothing to clear thread-wide here.
@@ -969,6 +1154,14 @@ class MessagesMixin(_Base):
             ).fetchone()[0]
         return {"total": int(total), "with_body": int(with_body), "needing": int(needing), "stuck": int(stuck)}
 
+    def _delete_message_rows_locked(self, message_id: str) -> None:
+        """Delete one message and its dependent rows (labels, and the FTS index when enabled). The caller
+        holds the lock and will commit. The single place the message/label/FTS delete-triple lives."""
+        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (message_id,))
+        self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (message_id,))
+        if self._fts:
+            self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+
     def _collapse_derived_duplicates(
         self, message: IngestMessage, account: str, from_address: str, subject: str
     ) -> None:
@@ -993,11 +1186,56 @@ class MessagesMixin(_Base):
         for twin in twins:
             if _norm_account(str(twin["account"])) != norm:
                 continue
-            twin_id = str(twin["message_id"])
-            self._conn.execute("DELETE FROM messages WHERE message_id = ?", (twin_id,))
-            self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (twin_id,))
-            if self._fts:
-                self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (twin_id,))
+            self._delete_message_rows_locked(str(twin["message_id"]))
+
+    def _collapse_messenger_bubble_twins(self, thread_id: str, incoming: tuple[str, str, str, str, str, str]) -> None:
+        """Remove a just-sent Messenger bubble's PENDING twin -- a BACKSTOP to the extension skipping a still-
+        sending bubble (batch 13/14/15). An outgoing bubble's optimistic render (no ``data-message-id`` -- a
+        FALLBACK id marked "_~") and the real sent bubble hash to DIFFERENT ids, storing the one message twice.
+        Collapse ONLY a true pending/sent pair: SAME thread, sender and body, at least one side a fallback id,
+        and the timestamps either equal OR within a minute when the two were first seen within ~5s (the pending
+        render can stamp the previous minute). Two real-id bubbles are never merged, so two genuine identical
+        messages both survive. Runs ONLY for Scott's own (outgoing) bubbles -- a pending/sent twin only exists
+        for a message he sends; an incoming bubble arrives already settled -- so the lookup is skipped for the
+        many incoming/group messages rather than per bubble. ``incoming`` is (message_id, from_name,
+        from_address, body_text, ts_utc, received_at) for the row just upserted. The caller holds the lock."""
+        message_id, from_name, from_address, body_text, ts_utc, received_at = incoming
+        if from_address != "self" or not message_id.startswith("messenger:M") or not body_text.strip():
+            return
+        incoming_ts = _ts_seconds(ts_utc)
+        incoming_seen = _ts_seconds(received_at)
+        candidates = self._conn.execute(
+            "SELECT message_id, ts_utc, received_at FROM messages WHERE thread_id = ? AND message_id LIKE"
+            " 'messenger:M%' AND message_id != ? AND from_name = ? AND from_address = ? AND body_text = ?",
+            (thread_id, message_id, from_name, from_address, body_text),
+        ).fetchall()
+
+        def is_twin(twin_id: str, twin_ts: str, twin_seen: str) -> bool:
+            if "_~" not in message_id and "_~" not in twin_id:
+                return False  # two real-id bubbles are never merged
+            a, b = incoming_ts, _ts_seconds(twin_ts)
+            if a is None or b is None:
+                return a == b  # no parseable ts on either side -> only an exact (both-missing) match
+            if a == b:
+                return True
+            seen_a, seen_b = incoming_seen, _ts_seconds(twin_seen)
+            close = seen_a is not None and seen_b is not None and abs(seen_a - seen_b) <= 5
+            return close and abs(a - b) <= 60  # pending render can fall in the previous minute
+
+        twin_ids = [
+            str(c["message_id"])
+            for c in candidates
+            if is_twin(str(c["message_id"]), str(c["ts_utc"]), str(c["received_at"]))
+        ]
+        # If this incoming bubble is the pending one and a real-id twin already represents the message, drop the
+        # just-inserted pending copy instead -- the real bubble wins.
+        if "_~" in message_id and any("_~" not in tid for tid in twin_ids):
+            self._delete_message_rows_locked(message_id)
+            return
+        # Otherwise drop any PENDING (fallback-id) twin this bubble supersedes; never a real-id twin.
+        for tid in twin_ids:
+            if "_~" in tid:
+                self._delete_message_rows_locked(tid)
 
     # --- Summaries and the Inbox brief ------------------------------------------------
 

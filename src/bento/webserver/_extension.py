@@ -82,6 +82,9 @@ class ExtensionMixin(_Base):
                 "connected": self._ext_connected(),
                 "last_sync": self._last_sync(snapshot.last_sync),
                 "items": self._store.count_messages(),
+                # Count of Messenger bubble suffixes stored under more than one thread (a2795 Sev1). A Nagios
+                # check reads this and alarms at > 0; 0 means no cross-thread contamination.
+                "msgr_contamination": self._store.count_contaminated_suffixes(),
             },
         )
 

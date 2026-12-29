@@ -85,6 +85,11 @@ MESSAGES_ACCOUNT = "messages"
 # The scraper (messenger-content.js) hard-codes this same account id.
 MESSENGER_ACCOUNT = "messenger"
 
+# The six quick reactions Messenger's "Messages reactions" menu offers, as the bare emoji its <img alt>
+# carries (the heart is U+2764 with NO variation selector-16). A react is accepted only for one of these,
+# so a bad emoji never queues. Kept in step with messenger-content.js MESSENGER_REACTIONS.
+MESSENGER_REACTIONS: tuple[str, ...] = ("❤", "😆", "😮", "😢", "😡", "👍")
+
 
 def personal_accounts(settings: dict[str, Any]) -> set[str]:
     """The allowlist of OpenRouter (personal) accounts, lower-cased. ``settings['openrouter_accounts']``

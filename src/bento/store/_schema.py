@@ -75,6 +75,18 @@ CREATE TABLE IF NOT EXISTS messages (
     -- worklist instead of being re-requested every cycle forever (the empty-body retry loop). Added
     -- by migration.
     , body_misses INTEGER NOT NULL DEFAULT 0
+    -- Messenger message-request classification: '' for an ordinary conversation, 'request' for one in
+    -- the "You may know" requests folder, 'spam' for the Spam tab. A non-'' value keeps the thread out of
+    -- the main inbox and the unread counts; it surfaces only under the Messenger Requests filter. Added by
+    -- migration.
+    , request TEXT NOT NULL DEFAULT ''
+    -- 1 when this is an end-to-end-encrypted Messenger conversation (its links are /e2ee/t/<id>).
+    -- Messenger only takes a spam REPORT on e2ee chats, so the UI greys "Report spam" off e2ee and the
+    -- server refuses the action; '0' for every other source and for non-e2ee Messenger. Added by migration.
+    , e2ee INTEGER NOT NULL DEFAULT 0
+    -- The text of the message this one is a reply to (Messenger "You replied to …" / a quoted bubble), so the
+    -- reader can show a small quote above the reply. '' when the message is not a reply. Added by migration.
+    , reply_to TEXT NOT NULL DEFAULT ''
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a
@@ -306,6 +318,10 @@ CREATE TABLE IF NOT EXISTS drafts (
     cc_addr         TEXT NOT NULL DEFAULT '',
     subject         TEXT NOT NULL DEFAULT '',
     body            TEXT NOT NULL DEFAULT '',
+    -- The source_message_id of the specific bubble a chat reply targets (Messenger "Reply to" a bubble,
+    -- a2795 M04); '' for a plain reply into the thread. The extension drives Messenger's own Reply on that
+    -- bubble so the sent message quotes it. Added to existing dbs by the migration.
+    reply_to_message_id TEXT NOT NULL DEFAULT '',
     state           TEXT NOT NULL DEFAULT 'draft',  -- draft | queued | sending | sent | failed
     send_token      TEXT NOT NULL DEFAULT '',   -- one-time arm token; send_draft requires it
     result          TEXT NOT NULL DEFAULT '',   -- error detail when a send fails
@@ -313,6 +329,19 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
+-- The high-water mark of the largest authoritative Messenger Chats-list walk ever accepted, per account
+-- (a2795 A01). The server refuses an inbox sweep from a walk whose count is below this minus a margin -- a
+-- shrunk/stalled/partial walk, including one from a second tab that only saw a fraction of the list -- so a
+-- complete walk's bar is remembered across tabs and reloads, which a per-tab in-memory counter could not do.
+CREATE TABLE IF NOT EXISTS messenger_sweep_state (
+    account    TEXT PRIMARY KEY,
+    high_water INTEGER NOT NULL DEFAULT 0,
+    -- Before a bar exists, the first complete walk is only a CANDIDATE (count + when): the first sweep waits
+    -- for a SECOND complete walk >= 10 minutes later that agrees within the margin, so a half-rendered first
+    -- walk is never trusted on its own (a2795 A01 first-walk gap). Cleared once the bar is set.
+    candidate_count INTEGER NOT NULL DEFAULT 0,
+    candidate_at    TEXT NOT NULL DEFAULT ''
+);
 """
 
 _FTS_SCHEMA = """

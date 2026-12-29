@@ -29,11 +29,14 @@ class DraftsMixin(_Base):
     _DRAFT_KINDS: tuple[str, ...] = ("reply", "reply_all", "forward", "compose")
     _DRAFT_FIELDS: tuple[str, ...] = (
         "account",
+        "source",
+        "thread_id",
         "to_addr",
         "cc_addr",
         "subject",
         "body",
         "slack_channel",
+        "reply_to_message_id",
     )
 
     def create_draft(  # noqa: PLR0913, PLR0917 -- create_draft carries the full compose/reply field set
@@ -48,17 +51,20 @@ class DraftsMixin(_Base):
         cc_addr: str = "",
         subject: str = "",
         body: str = "",
+        reply_to_message_id: str = "",
     ) -> dict[str, Any]:
-        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to
-        gmail unless 'slack'."""
+        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to one of the
+        known sources, defaulting to gmail -- a Messenger/Messages reply must keep its own source so it
+        routes out the right send path rather than being filed (and sent) as gmail (a2795 C01)."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
-        source = "slack" if source == "slack" else "gmail"
+        source = source if source in ("gmail", "slack", "messages", "messenger") else "gmail"
         now = datetime.now(UTC).isoformat()
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
-                " slack_channel, to_addr, cc_addr, subject, body, state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " slack_channel, to_addr, cc_addr, subject, body, reply_to_message_id,"
+                " state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
                     account,
                     source,
@@ -70,6 +76,7 @@ class DraftsMixin(_Base):
                     cc_addr,
                     subject,
                     body,
+                    reply_to_message_id,
                     now,
                     now,
                 ),
@@ -272,6 +279,7 @@ class DraftsMixin(_Base):
             "cc": str(row["cc_addr"]),
             "subject": str(row["subject"]),
             "body": str(row["body"]),
+            "reply_to_message_id": str(row["reply_to_message_id"]),
             "state": str(row["state"]),
             "result": str(row["result"]),
             "updated_at": str(row["updated_at"]),

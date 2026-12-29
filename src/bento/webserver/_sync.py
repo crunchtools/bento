@@ -69,7 +69,10 @@ class SyncMixin(_Base):
         # Hand off a queued sweep command (one-shot): the content script relays it to the worker.
         sweep = self._sweep_requested
         self._sweep_requested = None
-        return _json(200, {"sync": requested, "reload": reload_needed, "sweep": sweep})
+        return _json(
+            200,
+            {"sync": requested, "reload": reload_needed, "sweep": sweep, "boot_id": self._boot_id},
+        )
 
     def _window_since(self) -> str | None:
         """The global sync-window cutoff as an ISO timestamp, or None for "all mail". Reads
@@ -230,6 +233,47 @@ class SyncMixin(_Base):
         log.info("reconcile refused: disabled pending the in:inbox search-truth path")
         return _json(200, {"archived": 0, "skipped": "reconcile disabled pending search-truth path"}, origin)
 
+    def _inbox_truth_full_pass_guard(
+        self, complete: bool, ids: list[str], account: str, origin: str | None
+    ) -> Response | None:
+        """Reject a FULL inbox-truth pass (the caller gates on removals) that is unsafe to apply, or None to
+        proceed. A truncated or unconfirmed sweep is never half-applied, and an empty id set on a full pass
+        is refused rather than risking emptying the inbox (an empty list is indistinguishable from a failed
+        scrape; Prime re-pulls truth if the inbox is really empty)."""
+        if not complete:
+            log.info("inbox-truth rejected for %s: sweep not complete", account)
+            return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+        if not ids:
+            log.info("inbox-truth rejected for %s: empty id set", account)
+            return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
+        return None
+
+    def _messenger_inbox_sweep(self, account: str, authoritative: list[str], origin: str | None) -> Response:
+        """Drop any in-inbox Messenger thread absent from a COMPLETE Chats-list walk (a2795 A01). The store
+        guards the sweep on a per-account high-water mark (refuse a walk below the largest accepted minus a
+        margin, so a shrunk/stalled/second-tab partial walk can't drive it) AND on unread / recent-row /
+        recent-action, and logs the swept ids only (a conversation id is opaque, never message content)."""
+        result = self._store.messenger_sweep_if_authoritative(account, {f"messenger:{c}" for c in authoritative})
+        if not result.get("applied"):
+            log.info(
+                "messenger inbox sweep %s refused: a %d-conversation walk is below the high-water mark %s",
+                account,
+                len(authoritative),
+                result.get("high_water"),
+            )
+            return _json(200, {"applied": False, "skipped": result.get("skipped", "")}, origin)
+        raw_swept = result.get("swept")
+        swept = raw_swept if isinstance(raw_swept, list) else []
+        log.info(
+            "messenger inbox sweep %s: dropped %d thread(s) absent from a %d-conversation walk (high-water %s): %s",
+            account,
+            len(swept),
+            len(authoritative),
+            result.get("high_water"),
+            ", ".join(swept),
+        )
+        return _json(200, {"applied": True, "removed": result.get("removed", 0)}, origin)
+
     def _inbox_truth(self, origin: str | None, body: bytes) -> Response:
         """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
         confirms the rendered search really is in:inbox, pages to the window edge, and posts every
@@ -255,16 +299,17 @@ class SyncMixin(_Base):
         removals = parsed.get("removals") is not False
         if not account:
             return _json(400, {"error": "account is required"}, origin)
+        # Messenger A01: a COMPLETE Chats-list walk posts its whole conversation-id set so the server can
+        # drop inbox threads Messenger no longer lists (archived / message-requests). ids carries nothing on
+        # this post, so handle it before the id-based Gmail/Slack path below.
+        raw_auth = parsed.get("authoritative_threads")
+        authoritative = [t for t in raw_auth if isinstance(t, str)] if isinstance(raw_auth, list) else None
+        if authoritative and source == "messenger":
+            return self._messenger_inbox_sweep(account, authoritative, origin)
         if removals:
-            if not complete:
-                log.info("inbox-truth rejected for %s: sweep not complete", account)
-                return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
-            if not ids:
-                # A confirmed, complete in:inbox sweep that saw nothing means an empty inbox is
-                # possible, but an empty id list is indistinguishable from a failed scrape -- refuse
-                # rather than risk emptying the inbox. Prime re-pulls truth if it is really empty.
-                log.info("inbox-truth rejected for %s: empty id set", account)
-                return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
+            guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
+            if guard is not None:
+                return guard
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from bento.eml import IngestMessage
-from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, derive_message_id
+from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, ThreadRow, derive_message_id
 
 
 @pytest.fixture
@@ -1410,6 +1410,145 @@ def test_gmail_truth_does_not_resurrect_while_an_archive_is_in_flight(store: Sto
     assert added == 0
     [(in_inbox,)] = store._conn.execute("SELECT in_inbox FROM messages").fetchall()
     assert in_inbox == 0
+
+
+def _messenger_inbox_row(
+    store: Store, cid: str, *, unread: bool = False, ts: datetime | None = None, account: str = "me"
+) -> None:
+    """Insert one in-inbox Messenger bubble for thread ``messenger:<cid>`` (a2795 A01 tests)."""
+    received = (ts or datetime.now(UTC)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc,"
+        " in_inbox, unread) VALUES (?,?,'messenger',?,'{}',?,?,1,?)",
+        (f"messenger:M{cid}_x", f"messenger:{cid}", account, received, received, 1 if unread else 0),
+    )
+    store._conn.commit()
+
+
+def test_reconcile_messenger_inbox_sweeps_threads_absent_from_the_walk(store: Store) -> None:
+    # A complete Chats-list walk saw "keep" but not "gone": "gone" was archived / moved to requests, so it
+    # leaves Bento's inbox while "keep" stays (a2795 A01).
+    old = datetime.now(UTC) - timedelta(days=30)
+    _messenger_inbox_row(store, "keep", ts=old)
+    _messenger_inbox_row(store, "gone", ts=old)
+    swept = store.reconcile_messenger_inbox("me", {"messenger:keep"})
+    assert swept == ["messenger:gone"]
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_reconcile_messenger_inbox_guards_unread_recent_row_and_recent_action(store: Store) -> None:
+    # None of these three are in the walk, yet each is protected: unread, a row drawn in the last ten
+    # minutes, or an action taken in the last ten minutes. A momentary gap must not sweep a live thread.
+    old = datetime.now(UTC) - timedelta(days=30)
+    now = datetime.now(UTC).isoformat()
+    _messenger_inbox_row(store, "unread", unread=True, ts=old)
+    _messenger_inbox_row(store, "recent", ts=datetime.now(UTC))
+    _messenger_inbox_row(store, "acted", ts=old)
+    store._conn.execute(
+        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at)"
+        " VALUES ('archive', 'messenger:acted', 'me', 'queued', ?, ?)",
+        (now, now),
+    )
+    store._conn.commit()
+    assert store.reconcile_messenger_inbox("me", {"messenger:other"}) == []
+    assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
+
+
+def test_messenger_sweep_high_water_refuses_a_shrunk_walk(store: Store) -> None:
+    # The A01 guard bug: two walks a minute apart (144 then 56) both swept because the high-water count was a
+    # per-tab in-memory counter, so a second tab's partial walk compared against its own 0. The high-water now
+    # lives in the store: a later 56-walk is below 144-5 and is refused (a2795 A01).
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(200):
+        _messenger_inbox_row(store, f"c{i}", ts=old)
+    # Establish the bar at 144 via two agreeing walks (confirm_gap_min=0 skips the install wait here).
+    store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    r1 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    assert r1["applied"] is True
+    assert r1["high_water"] == 144
+    assert r1["removed"] == 56  # c144..c199 dropped; c0..c143 kept
+    r2 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(56)})
+    assert r2["applied"] is False
+    assert r2["removed"] == 0
+    assert r2["high_water"] == 144  # the bar is unchanged by a refused walk
+    # A walk within the margin is accepted and raises the bar.
+    r3 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(160)})
+    assert r3["applied"] is True
+    assert r3["high_water"] == 160
+
+
+def test_messenger_sweep_waits_for_two_agreeing_walks_before_the_first_sweep(store: Store) -> None:
+    # First-walk gap (a2795 A01): with no bar yet, a single complete walk must NOT sweep -- a half-rendered
+    # first walk would otherwise be trusted. The first walk only records a candidate; the sweep waits for a
+    # second complete walk >= 10 minutes later that agrees within the margin.
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(60):
+        _messenger_inbox_row(store, f"c{i}", ts=old)
+    seen = {f"messenger:c{i}" for i in range(50)}
+    r1 = store.messenger_sweep_if_authoritative("me", seen)
+    assert r1["applied"] is False  # recorded as a candidate, nothing swept
+    r2 = store.messenger_sweep_if_authoritative("me", seen)
+    assert r2["applied"] is False  # a second walk too soon is still refused
+    assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
+    # Age the candidate past the confirm gap; a second agreeing walk now sweeps and sets the bar.
+    store._conn.execute(
+        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
+    )
+    store._conn.commit()
+    r3 = store.messenger_sweep_if_authoritative("me", seen)
+    assert r3["applied"] is True
+    assert r3["high_water"] == 50
+    assert r3["removed"] == 10  # c50..c59 dropped
+
+
+def _messenger_row_full(store: Store, cid: str, mid: str, *, date_raw: str, ts_iso: str, account: str = "me") -> None:
+    """Insert one in-inbox Messenger row with a specific date_raw + ts (a2795 M15 sort tests)."""
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, date_raw, in_inbox)"
+        " VALUES (?,?,'messenger',?,'{}',?,?,?,1)",
+        (f"messenger:{mid}", f"messenger:{cid}", account, ts_iso, ts_iso, date_raw),
+    )
+    store._conn.commit()
+
+
+def _one_thread(store: Store, thread_id: str) -> ThreadRow:
+    [row] = [r for r in store.list_threads(source="messenger") if r.thread_id == thread_id]
+    return row
+
+
+def test_thread_sort_ignores_a_coarse_list_time_over_a_precise_bubble(store: Store) -> None:
+    # M15: a coarse "1w" L row (a local-midnight placeholder) must not override a precise bubble whose time
+    # falls inside that window. The thread sorts and shows by the bubble's real time, not the coarse one.
+    _messenger_row_full(store, "t1", "Lt1", date_raw="1w", ts_iso="2026-12-22T05:00:00+00:00")
+    _messenger_row_full(
+        store, "t1", "Mt1_a", date_raw="December 17, 2026, 11:54 PM", ts_iso="2026-12-18T04:54:00+00:00"
+    )
+    assert _one_thread(store, "messenger:t1").timestamp == "2026-12-18T04:54:00+00:00"
+
+
+def test_thread_sort_keeps_a_coarse_list_time_when_there_is_no_bubble(store: Store) -> None:
+    # A never-opened, preview-only thread (coarse L, no bubble) still uses the coarse time to place it.
+    _messenger_row_full(store, "t2", "Lt2", date_raw="1w", ts_iso="2026-12-22T05:00:00+00:00")
+    assert _one_thread(store, "messenger:t2").timestamp == "2026-12-22T05:00:00+00:00"
+
+
+def test_thread_sort_lets_a_precise_list_time_win(store: Store) -> None:
+    # A precise "5m" L preview newer than every bubble still bumps the thread to the top (A05 preserved).
+    _messenger_row_full(
+        store, "t3", "Mt3_a", date_raw="December 17, 2026, 11:54 PM", ts_iso="2026-12-18T04:54:00+00:00"
+    )
+    _messenger_row_full(store, "t3", "Lt3", date_raw="5m", ts_iso="2026-12-29T20:00:00+00:00")
+    assert _one_thread(store, "messenger:t3").timestamp == "2026-12-29T20:00:00+00:00"
+
+
+def test_reconcile_messenger_inbox_empty_set_is_a_no_op(store: Store) -> None:
+    # An empty authoritative set must never empty the inbox (a failed/short walk is refused upstream, but
+    # the store guards it too).
+    _messenger_inbox_row(store, "keep")
+    assert store.reconcile_messenger_inbox("me", set()) == []
+    assert [v for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall()] == [1]
 
 
 def test_stale_category_on_an_out_of_inbox_message_clears_the_tab(store: Store) -> None:

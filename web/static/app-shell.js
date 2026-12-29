@@ -160,10 +160,13 @@
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
       detailTitle.textContent = bentoIsChatSource(threadDetail.source) ? slackUnescape(title) : title;
 
-      // Subtitle: From / date, drawn from the first message when available.
-      const first = (threadDetail.messages && threadDetail.messages[0]) || {};
-      const who = (first.from_name || first.from_address || "").trim();
-      const when = formatDetailDate(first.timestamp, first.date);
+      // Subtitle: who last spoke and when, drawn from the NEWEST message (messages are oldest-first, so
+      // the last one) to match the list row -- the header had used messages[0], the oldest, and so showed
+      // a months-old date on an active thread (a2795 UI).
+      const msgs = threadDetail.messages || [];
+      const latest = msgs[msgs.length - 1] || {};
+      const who = (latest.from_name || latest.from_address || "").trim();
+      const when = formatDetailDate(latest.timestamp, latest.date);
       const parts = [];
       if (who) parts.push(who);
       if (when) parts.push(when);
@@ -295,11 +298,19 @@
     if (e.key !== "Escape") return;
     if (overlayStack.length === 0) return;
     e.preventDefault();
-    const top = overlayStack[overlayStack.length - 1].overlay;
+    // Close the top-most overlay -- but a modal dialog (settings, account detail, editor, drafts, label
+    // picker) owns Escape until it is dismissed, so never skip past one to exit the thread and strand the
+    // dialog open behind the inbox (a2795 UI). Prefer the top-most NON-detail overlay when one is open.
+    let target = overlayStack[overlayStack.length - 1].overlay;
+    if (target === detailView) {
+      for (let i = overlayStack.length - 1; i >= 0; i--) {
+        if (overlayStack[i].overlay !== detailView) { target = overlayStack[i].overlay; break; }
+      }
+    }
     // Closing the detail must go through the router (so the #thread/<id> hash clears and
     // browser-back stays consistent); other overlays (picker/settings) close directly.
-    if (top === detailView) { exitThread(); return; }
-    closeOverlay(top);
+    if (target === detailView) { exitThread(); return; }
+    closeOverlay(target);
   }
 
   // --- Sync status (freshness) --------------------------------------------
@@ -489,7 +500,9 @@
   [editorTo, editorCc, editorSubject, editorBody].forEach(function (elm) {
     elm.addEventListener("input", scheduleEditorSave);
   });
-  editorFrom.addEventListener("change", scheduleEditorSave);
+  // On a NEW message, changing From re-derives the mode (Messenger compose gets a contact picker, M03);
+  // onEditorFromChange schedules the save itself, so it replaces the plain save for the From control.
+  editorFrom.addEventListener("change", onEditorFromChange);
 
   pickerCreateForm.addEventListener("submit", function (e) {
     e.preventDefault();

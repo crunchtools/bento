@@ -17,16 +17,23 @@
 //   conversation list : a[href^="/t/"] / a[href*="/e2ee/t/"]  (one link per conversation)
 //                       row     = the link's nearest [role="row"]/[role="gridcell"] ancestor, else the link
 //                       id      = the "/t/<id>" (or "/e2ee/t/<id>") path segment
-//                       name    = the row's aria-label, else its first dir="auto" span
-//                       snippet = the row's LAST dir="auto" span (the message preview)
+//                       name    = the row's aria-label WHOLE (the conversation title; never comma-split,
+//                                 which truncated group names), else its first non-time dir="auto" span
+//                       snippet = the dir="auto" span holding the preview -- the name span and the time
+//                                 span are excluded (bentoMsgrPickText), not "the last span" which was
+//                                 the name+time and gave "Full Name: 1w"
 //                       unread  = aria-label contains "unread", or [data-testid*="unread"]
 //                       group   = 2+ avatar <img> in the row (a group thread stacks faces)
-//                       time    = the row's <abbr>/time text, best-effort (see parseWhen)
+//                       time    = the row's <abbr>/<time>, else a dir="auto" span that reads as a bare
+//                                 age ("1w") -- Messenger renders the list age as a plain span, not <abbr>
 //   open conversation : [role="main"] [role="row"]  (one row per message)
-//                       text    = the row's dir="auto" text span(s)
+//                       text    = the dir="auto" span holding the message text -- the per-message
+//                                 timestamp span and the sender-name span are excluded (bentoMsgrPickText);
+//                                 reading the timestamp span AS the body made phantom "3m"/"9m" messages
 //                       self    = the row aligns to the end / aria-label names the sender as you
 //                                 ("You sent"/"You:"); best-effort, see scrapeOpen
-//                       time    = an <abbr>/time text near the row (TEXT only; parsed best-effort)
+//                       time    = an <abbr>/<time>, else a bare-age dir="auto" span (TEXT only; parsed
+//                                 best-effort by parseWhen/parseAge)
 //
 // The pure helpers and row builders below sit at module scope (no DOM), so they are unit-testable
 // under node exactly like messages-content.js; the IIFE does the DOM reading and calls them.
@@ -39,6 +46,16 @@ var MESSENGER_SNIPPET_LEN = 200;
 // provider, fail-closed (a Messenger chat is private data, never a work/Vertex model).
 var MESSENGER_ACCOUNT = "messenger";
 var MESSENGER_ACCOUNT_NAME = "Messenger";
+
+// Messenger's own UI chrome that the row walk can mistake for a conversation name -- the "Chats"
+// section heading sat above the list and was stored as a sender with no body (a2795 live). A row whose
+// name is one of these is page furniture, not a conversation, and is dropped. Lower-cased for compare.
+var MESSENGER_UI_CHROME = { chats: true };
+function bentoMsgrIsUiChrome(name) {
+  // Drop a "· 1 unread" (or "· 3 messages") badge the header carries, then compare the bare label.
+  var n = (name || "").replace(/\s+/g, " ").trim().toLowerCase().replace(/\s*·.*$/, "").trim();
+  return !!MESSENGER_UI_CHROME[n];
+}
 
 function bentoMsgrToSnippet(body) {
   var one = (body || "").replace(/\s+/g, " ").trim();
@@ -56,14 +73,6 @@ function bentoMsgrStripYouPrefix(snippet) {
   return (snippet || "").replace(/^You:\s+/, "");
 }
 
-function bentoMsgrFirstLineOf(body) {
-  var lines = (body || "").split("\n");
-  for (var i = 0; i < lines.length; i++) {
-    var ln = lines[i].replace(/\s+/g, " ").trim();
-    if (ln) return ln.length > MESSENGER_SNIPPET_LEN ? ln.slice(0, MESSENGER_SNIPPET_LEN) : ln;
-  }
-  return "";
-}
 
 // A short, stable, COLON-FREE hash. source_message_id must carry no colon: the server's
 // set_inbox_truth splits an id at its first colon to match message_id, so a colon would misalign it.
@@ -79,6 +88,13 @@ function bentoMsgrHash(s) {
 function bentoMsgrConvIdFromHref(href) {
   var m = (href || "").match(/\/t\/([^/?#]+)/);
   return m ? m[1] : "";
+}
+
+// Whether a Messenger href is an end-to-end-encrypted conversation: its path is "/e2ee/t/<id>" (or
+// "/e2ee/requests/t/<id>") rather than "/t/<id>". Messenger takes a spam REPORT only on an e2ee chat,
+// so this flag gates the report action and the web's grey-out. "" or a plain /t/ href reads as false.
+function bentoMsgrHrefIsE2ee(href) {
+  return (href || "").indexOf("/e2ee/") !== -1;
 }
 
 // Parse the rendered time text to epoch SECONDS, best-effort and STABLE for a given text (the client
@@ -119,7 +135,9 @@ function bentoMsgrParseWhen(s, nowDate) {
     }
   }
   var days = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-  var wd = days.indexOf(t.slice(0, 3).toLowerCase());
+  // A BARE weekday word only ("Mon".."Wednesday") -- never "Monday 3:00 PM", whose clock the caller
+  // (bentoMsgrParseAriaTime) peels off first; matching the prefix here would drop the time to midnight.
+  var wd = /^[a-z]+$/i.test(t) && t.length <= 9 ? days.indexOf(t.slice(0, 3).toLowerCase()) : -1;
   if (wd >= 0) { // a weekday this week, at most 6 days back
     var back = (now.getDay() - wd + 7) % 7;
     if (back === 0) back = 7;
@@ -131,6 +149,317 @@ function bentoMsgrParseWhen(s, nowDate) {
     return Math.floor(y2.getTime() / 1000);
   }
   return null; // relative/unrecognised -> server falls back to received_at
+}
+
+/**
+ * A COMPACT relative-age label ("1w"/"5d"/"22h"/"1h"/"2m"/"1y") resolved to epoch SECONDS as of
+ * ``nowDate``, or null. Messenger's list renders the time only as such an age and exposes no machine
+ * timestamp, so without this every row ordered at the scrape moment. The instant is ROUNDED to the
+ * label's coarseness the way bentoMsgrRemovalFloor rounds (minutes/hours to the top of the unit,
+ * days/weeks/years to local midnight), so it is stable across the window the label is shown. Units:
+ * m=minutes, h=hours, d=days, w=weeks, y=years; Messenger shows an absolute date beyond that, which
+ * bentoMsgrParseWhen handles. null for empty, "now", a spelled-out "2 min ago", or anything else.
+ * NEVER feeds a message id (the age drifts); only row.ts, so an age ticking over keeps the id stable
+ * (no false resurrection) while its ordering position updates. ``nowDate`` is injectable for tests.
+ */
+function bentoMsgrParseAge(s, nowDate) {
+  var t = (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (!t) return null;
+  var m = t.match(/^(\d+)\s*([mhdwy])$/); // compact "<n><unit>", nothing else (so "2 min ago" is out)
+  if (!m) return null;
+  var n = parseInt(m[1], 10);
+  var unit = m[2];
+  var d = new Date((nowDate || new Date()).getTime());
+  if (unit === "m") {
+    d.setMinutes(d.getMinutes() - n, 0, 0); // back n minutes, floored to the whole minute
+  } else if (unit === "h") {
+    d.setHours(d.getHours() - n, 0, 0, 0); // back n hours, floored to the top of the hour
+  } else if (unit === "d") {
+    d.setDate(d.getDate() - n);
+    d.setHours(0, 0, 0, 0); // back n local days, floored to local midnight (DST-safe like the floor)
+  } else if (unit === "w") {
+    d.setDate(d.getDate() - n * 7);
+    d.setHours(0, 0, 0, 0); // back n weeks, floored to local midnight
+  } else {
+    d.setFullYear(d.getFullYear() - n);
+    d.setHours(0, 0, 0, 0); // back n years, floored to local midnight
+  }
+  return Math.floor(d.getTime() / 1000);
+}
+
+// A row's ts: the parsed ABSOLUTE time (open-thread bubbles, "2:47 PM"/"Dec 25") when present, else the
+// parsed compact relative AGE (list rows, "1w"/"5d"). null when neither parses. The one place both time
+// shapes become a ts, so list rows order by their age and thread bubbles by their exact time (a2795).
+function bentoMsgrTs(whenText, nowDate) {
+  var abs = bentoMsgrParseWhen(whenText || "", nowDate);
+  var ts = abs !== null ? abs : bentoMsgrParseAge(whenText || "", nowDate);
+  // Never yield epoch 0 (or earlier): Messenger stamps its e2ee system notice with the epoch-zero date
+  // ("Wed Dec 31 7:00 PM", "57 years ago"), which must never become a stored timestamp (a2795 QE).
+  return ts !== null && ts > 0 ? ts : null;
+}
+
+// Parse a Messenger article's accessible label, "At <time>, <sender>: <text>", into {timeText, sender,
+// text}, or null. The open thread exposes each bubble's time, sender and text in this one label (a2795
+// live DOM map). An older message's time carries a full date whose OWN commas ("At June 8, YYYY, 1:31
+// PM, Name: …") would fool a naive "At (.+?), (.+?): " split, so the primary parse ANCHORS on the
+// meridiem: the time runs to the first " AM"/" PM", then ", " ends it and ": " ends the sender; the text
+// (may span newlines) is the rest. A meridiem-less weekday label falls back to the first ": "/last ", "
+// split. "You" marks Scott's own; newlines in the text are preserved (only spaces/tabs collapse). Pure.
+function bentoMsgrParseAriaLabel(label) {
+  var s = (label || "").replace(/\r/g, "").replace(/[ \t]+/g, " ").trim();
+  if (s.indexOf("At ") !== 0) return null;
+  var m = s.match(/^At (.+? [AP]M), (.+?): ([\s\S]*)$/);
+  if (m) {
+    var mSender = m[2].trim();
+    if (!mSender) return null;
+    return { timeText: m[1].trim(), sender: mSender, text: m[3].trim() };
+  }
+  // Fallback: a time with no meridiem (24h locale) or a bare weekday. First ": " ends the head, last
+  // ", " splits time from sender.
+  var body = s.slice(3);
+  var ci = body.indexOf(": ");
+  if (ci < 0) return null;
+  var head = body.slice(0, ci);
+  var li = head.lastIndexOf(", ");
+  if (li < 0) return null;
+  var sender = head.slice(li + 2).trim();
+  if (!sender) return null;
+  return { timeText: head.slice(0, li).trim(), sender: sender, text: body.slice(ci + 2).trim() };
+}
+
+// The open thread's header-control aria-label names the conversation AND says whether it is a group:
+// "Conversation titled <group name>" for a group, "Conversation information about <contact>" for a 1:1
+// DM (Prime's live DOM, a2795). Returns {group, name}, or null for any other label. This is the one
+// reliable conversation-level group signal: the per-message h4 heading fires in DMs too, and counting
+// distinct senders misses a group in which only one other person has spoken in the drawn window. Pure.
+function bentoMsgrParseConvHeader(label) {
+  var s = (label || "").replace(/\s+/g, " ").trim();
+  var titled = "Conversation titled ";
+  var about = "Conversation information about ";
+  if (s.indexOf(titled) === 0) {
+    var gn = bentoMsgrSanitizeNameList(s.slice(titled.length));
+    return gn ? { group: true, name: gn } : null; // a named group
+  }
+  if (s.indexOf(about) === 0) {
+    var raw = s.slice(about.length).trim();
+    // An UNNAMED group uses the SAME "information about" prefix as a 1:1 DM, but names MULTIPLE members
+    // (comma-separated: "Kurt, Rich, Uzoma, …"); a 1:1 names one person. So a comma in the "about" name is
+    // the group signal that the prefix alone misses -- the a2795 QE "group badged DM" bug. The stand-in
+    // "a participant" (Messenger's label for a member it won't name) is stripped from the stored name.
+    var isGroup = raw.indexOf(",") >= 0;
+    var dn = bentoMsgrSanitizeNameList(raw);
+    return dn ? { group: isGroup, name: dn } : null;
+  }
+  return null;
+}
+
+// Messenger's stand-in label for a member whose real name it won't surface (and the sender it stamps on
+// system notices like the e2ee "messages are secured" line). It is NOT a real person, so it must never be
+// stored as a sender or shown in a participant list (a2795 QE). Case-insensitive.
+function bentoMsgrIsPlaceholderName(name) {
+  return /^\s*a participant\s*$/i.test(name || "");
+}
+
+// A comma-separated conversation/member name with the "a participant" stand-in tokens dropped and blanks
+// squeezed, so a group title or participant line never carries it. A single plain name passes through. Pure.
+function bentoMsgrSanitizeNameList(name) {
+  return (name || "")
+    .split(",")
+    .map(function (part) { return part.trim(); })
+    .filter(function (part) { return part && !bentoMsgrIsPlaceholderName(part); })
+    .join(", ")
+    .trim();
+}
+
+// A link that carries aria-current + a thread id but is NOT a conversation's sidebar row: Messenger's left-rail
+// nav (Chats/Marketplace/Requests/Archive) and community thread links all embed a /t/<id> and mark themselves
+// current (a2795 Sev1, from Scott's live DOM). Exclude a focus_target query and the marketplace/requests/
+// archived/community path segments; the "Chats" aria-label and the role=gridcell test are applied at the DOM read.
+function bentoMsgrHrefIsNavTrap(href) {
+  var h = String(href || "");
+  return /[?&]focus_target=/.test(h) || /\/(marketplace|requests|archived)\//.test(h) || /\/c\/[^/]+\/t\//.test(h);
+}
+
+// Whether an anchor is a real chat-LIST row and not a left-rail decoy (a2795 C04): a /t/ or /e2ee/t/ link
+// that is not a nav trap, not the "Chats" rail link, and sits inside a role=gridcell. The traps carry a
+// conversation's id but live OUTSIDE the gridcell, and while that chat is open they come earlier in the DOM,
+// so without this the open chat's row collapsed onto a trap (no [role=row]) and every row action on it held.
+// ``inGridcell`` is the DOM read (a.closest('[role="gridcell"]')); the rest is pure.
+function bentoMsgrIsChatListAnchor(href, ariaLabel, inGridcell) {
+  var h = String(href || "");
+  if (h.indexOf("/t/") === -1 || bentoMsgrHrefIsNavTrap(h)) return false;
+  if (/^\s*chats\s*$/i.test(String(ariaLabel || ""))) return false;
+  return !!inGridcell;
+}
+
+// The conversation name the message log says it is showing: "Messages in conversation with <Name>" (1:1) or
+// "...titled <Name>" (group). The log is pane content, so this is the pane-rendered proof of identity; "" when
+// the label is not a conversation-log label.
+function bentoMsgrLogName(label) {
+  var m = /messages in conversation (?:with|titled) (.+)$/i.exec(String(label || "").replace(/\s+/g, " ").trim());
+  return m ? m[1].trim() : "";
+}
+
+// Prove which conversation the RENDERED pane shows, from the DOM -- NEVER the URL. On a chat switch the URL leads
+// the pane, so a harvest in that window reads the PREVIOUS chat's bubbles; stamping them with the URL's thread is
+// how self-chat messages landed under a group (a2795 Sev1). ``facts`` (from the live DOM): currentCid (the active
+// sidebar row's conversation id -- the gridcell link marked current, nav traps excluded), rowName (that row's
+// leading name) and logName (the message log's own conversation name). Proven only when the log and the active row
+// name the SAME conversation. The match is EXACT normalized equality -- so "Ann" never proves "Anna" (finding
+// r5090524136) -- except a sidebar row visibly truncated with an ellipsis may match the full log name by prefix.
+// Otherwise the pane is mid-switch -- return "" so the caller harvests nothing.
+function bentoMsgrProveOpenThread(facts) {
+  var f = facts || {};
+  var cid = f.currentCid || "";
+  if (!cid || !f.rowName || !f.logName) return "";
+  var log = String(f.logName).replace(/\s+/g, " ").trim().toLowerCase();
+  var rawRow = String(f.rowName).replace(/\s+/g, " ").trim();
+  var truncated = /(?:…|\.\.\.)$/.test(rawRow);
+  var row = rawRow.replace(/(?:…|\.\.\.)$/, "").trim().toLowerCase();
+  if (!log || !row) return "";
+  if (log === row) return cid;
+  return truncated && log.indexOf(row) === 0 ? cid : "";
+}
+
+// Does a conversation-list element mark the chat UNREAD? Messenger's "Unread message:" label is a leaf DIV inside
+// a SPAN whose own text is "Unread message: <preview>", so the old exact-span match never fired (a2795). Accept a
+// LEAF element (no child elements) whose trimmed text is exactly "Unread message:", or a SPAN whose text starts
+// with it. ``tag`` lowercased, ``t`` the trimmed text, ``isLeaf`` whether the element has no child elements. Pure.
+function bentoMsgrIsUnreadLabel(tag, t, isLeaf) {
+  if (!t) return false;
+  if (isLeaf && t === "Unread message:") return true;
+  return tag === "span" && t.indexOf("Unread message:") === 0;
+}
+
+// Normalise composer text for the send landed/cleared checks: strip the zero-width marks Lexical sprinkles
+// in, collapse whitespace, lowercase. Pure.
+function bentoMsgrNormText(s) {
+  return String(s || "").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+// Whether the reply body LANDED in the composer, tolerant of the Lexical editor. An exact-substring check on
+// innerText false-negatived a send that DID post (Lexical splits the body across spans and reshapes its
+// whitespace), so accept when the composer now holds the body (a 12-char prefix match either way) OR simply
+// grew from empty to non-empty -- execCommand insertText reliably lands the text even when Lexical reshapes
+// it (a2795 live-QE #1). ``before``/``got`` are the composer text before and after the insert. Pure.
+function bentoMsgrComposerLanded(before, got, body) {
+  var g = bentoMsgrNormText(got);
+  if (!g) return false;
+  var want = bentoMsgrNormText(body);
+  var prefix = want.slice(0, 12);
+  return g.indexOf(prefix) !== -1 || want.indexOf(g) !== -1 || !bentoMsgrNormText(before);
+}
+
+// A day label ("Mon"/"Monday", "Dec 20", "Dec 20, YYYY", "12/20/26") to epoch SECONDS, or null. Extends
+// bentoMsgrParseWhen with the "Mon D, YYYY" form the thread uses for older messages. Pure.
+var BENTO_MSGR_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+function bentoMsgrParseDay(s, nowDate) {
+  var t = (s || "").replace(/,/g, " ").replace(/\s+/g, " ").trim(); // "Dec 20, YYYY" -> "Dec 20 YYYY"
+  var mdy = t.match(/^([A-Za-z]{3,})\s+(\d{1,2})\s+(\d{4})$/); // "Mon D YYYY"
+  if (mdy) {
+    var mi = BENTO_MSGR_MONTHS.indexOf(mdy[1].slice(0, 3).toLowerCase());
+    if (mi >= 0) {
+      var d = new Date(parseInt(mdy[3], 10), mi, parseInt(mdy[2], 10));
+      return isNaN(d.getTime()) ? null : Math.floor(d.getTime() / 1000);
+    }
+  }
+  return bentoMsgrParseWhen(t, nowDate); // "Dec 20", weekday (first 3 letters), "12/20/26", clock
+}
+
+// The aria-label time to epoch SECONDS: a bare clock/date/weekday/age, else a "<day> <clock>" combined
+// form ("Monday 3:00 PM", "Dec 20, YYYY 3:00 PM") -- the day sets the date, the clock the time of day.
+// null when unrecognised. Pure; ``nowDate`` injectable.
+function bentoMsgrParseAriaTime(s, nowDate) {
+  var t = (s || "").replace(/\s+/g, " ").trim();
+  if (!t) return null;
+  // Honor a trailing CLOCK first. A bare clock ("10:00 PM") is today at that time; a "<day> <clock>"
+  // ("Monday 3:00 PM", "Dec D, YYYY, 2:15 PM") sets the day from the day-part and the time from the
+  // clock. This MUST precede bentoMsgrTs: its weekday/date branches match "Monday 3:00 PM" by its prefix
+  // and drop the clock, collapsing every dated message to local midnight (a2795).
+  var clk = t.match(/^(.*?)(\d{1,2}:\d{2}\s*(?:AM|PM)?)$/i);
+  if (clk) {
+    var clockTs = bentoMsgrParseWhen(clk[2].trim(), nowDate);
+    if (clockTs !== null) {
+      var dayPart = clk[1].replace(/,\s*$/, "").trim(); // "Dec D, YYYY," -> "Dec D, YYYY"
+      if (!dayPart) return clockTs > 0 ? clockTs : null; // bare clock -> today at that time
+      var dayEpoch = bentoMsgrParseDay(dayPart, nowDate);
+      if (dayEpoch === null) return clockTs > 0 ? clockTs : null; // unparseable day -> keep the clock (today)
+      var dd = new Date(dayEpoch * 1000);
+      var cc = new Date(clockTs * 1000);
+      dd.setHours(cc.getHours(), cc.getMinutes(), 0, 0);
+      var out = Math.floor(dd.getTime() / 1000);
+      return out > 0 ? out : null; // never an epoch-0 (or earlier) time -- a2795 system-notice guard
+    }
+  }
+  // No clock in the label: a bare day/weekday/date/age.
+  return bentoMsgrTs(t, nowDate);
+}
+
+// Whether a string is ONLY a time or relative-age label -- an absolute time, a weekday/date, or a
+// compact age -- and so is NEVER message content. Messenger renders a per-message timestamp and a list
+// age as their own text spans; reading one AS the body produced the phantom "3m"/"9m" messages and the
+// "Full Name: 1w" snippets (a2795). Used to skip those spans and to reject an age-only message row.
+function bentoMsgrIsTimeLabel(s, nowDate) {
+  var t = (s || "").replace(/\s+/g, " ").trim();
+  if (!t) return false;
+  if (/^(now|just now)$/i.test(t)) return true;
+  return bentoMsgrParseAge(t, nowDate) !== null || bentoMsgrParseWhen(t, nowDate) !== null;
+}
+
+// The real message/preview TEXT from a row's dir="auto" span texts. Messenger renders the conversation
+// name and a timestamp as their OWN dir="auto" spans alongside the text, so the last-span / first-span
+// guesses picked up "1w" or "Full Name: 1w" instead of the message (a2795 bugs 2 and 5). This keeps the
+// LAST span that, after stripping a leading conversation name and a trailing time/age token, still holds
+// text that is not itself a bare time label. "" when no span qualifies (the caller then falls back to
+// the name for a title and stores no bogus snippet/body). Pure; ``nowDate`` injectable for tests.
+function bentoMsgrPickText(spanTexts, name, whenText, nowDate) {
+  var nm = (name || "").replace(/\s+/g, " ").trim();
+  var age = (whenText || "").replace(/\s+/g, " ").trim();
+  var sep = /^[\s:·,–—\-]+|[\s:·,–—\-]+$/g; // leading/trailing separators left after a strip
+  var best = "";
+  var list = Array.isArray(spanTexts) ? spanTexts : [];
+  for (var i = 0; i < list.length; i++) {
+    var p = (list[i] || "").replace(/\s+/g, " ").trim();
+    if (!p) continue;
+    if (nm && p.indexOf(nm) === 0) p = p.slice(nm.length); // drop a leading conversation name
+    if (age && p.length >= age.length && p.slice(p.length - age.length) === age) {
+      p = p.slice(0, p.length - age.length); // drop a trailing time/age token
+    }
+    p = p.replace(sep, "").trim();
+    if (!p || bentoMsgrIsTimeLabel(p, nowDate)) continue; // only a name/time remained -> not text
+    best = p;
+  }
+  return best;
+}
+
+// A conversation name cleaned for storage: the accessible label with a trailing time/age token stripped,
+// NEVER comma-split. The old read took the first comma segment, which truncated group names to their
+// first member ("MOTO", "Nathan,") -- a2795 bug 3. The whole label is the conversation title (a group's
+// full member list or its name); only a trailing "… 1w"/"… 2:47 PM" tag is removed. Pure.
+function bentoMsgrCleanName(label, whenText) {
+  var s = (label || "").replace(/\s+/g, " ").trim();
+  var age = (whenText || "").replace(/\s+/g, " ").trim();
+  if (age && s.length > age.length && s.slice(s.length - age.length) === age) {
+    s = s.slice(0, s.length - age.length).replace(/[\s:·,–—\-]+$/, "").trim();
+  }
+  return s;
+}
+
+// A subject/title that is never a bare time label: the first non-blank line of the text (whitespace
+// collapsed, length-capped), or the conversation name when that line is empty or is itself an age/time
+// ("— 9m" leaked into the title before -- a2795). Pure.
+function bentoMsgrSubjectOf(textLine, name, nowDate) {
+  var subj = "";
+  var lines = (textLine || "").split("\n");
+  for (var i = 0; i < lines.length; i++) {
+    var ln = lines[i].replace(/\s+/g, " ").trim();
+    if (ln) {
+      subj = ln.length > MESSENGER_SNIPPET_LEN ? ln.slice(0, MESSENGER_SNIPPET_LEN) : ln;
+      break;
+    }
+  }
+  if (!subj || bentoMsgrIsTimeLabel(subj, nowDate)) return name || "";
+  return subj;
 }
 
 // The inbox-truth removal floor for a drawn Messenger list, as epoch SECONDS, or null when no removal
@@ -211,6 +540,8 @@ function bentoMsgrRemovalSkipKey(reason) {
  * @param {number} d.unread         unread rows among them (-> diag.unread)
  * @param {number} d.failures       rows that threw while scraping, a selector-drift signal (-> diag.failures)
  * @param {{floor: (number|null), reason: string}} d.removal  the removal pass result (bentoMsgrRemovalPass)
+ * @param {Object} [d.bubbles]      open-thread bubble counts {seen,text,timed,skippedNoText,skippedTimeOnly}
+ * @param {Object} [d.probe]        structural selector counts {label:count} -> probe<Label> keys (counts only)
  * @param {number} d.open           1 when a conversation is open, else 0
  * @param {string} d.host           location.host of the scraped tab
  * @param {Date} [d.now]            injectable "now" for the coarse floor age; defaults to new Date()
@@ -218,8 +549,14 @@ function bentoMsgrRemovalSkipKey(reason) {
  *   open, host} PLUS the removal outcome -- when the pass fired, removalFired:true and
  *   removalFloorAgeDays (the floor's age in WHOLE DAYS, floored at 0, never the floor's exact epoch);
  *   when it stood down, a single camelCase boolean key naming why (removalSkipPinned /
- *   removalSkipTruncated / removalSkipTopNotDrawn / removalSkipEmpty / removalSkipNoTime). Scalars
- *   and key names are what /api/diag logs verbatim.
+ *   removalSkipTruncated / removalSkipTopNotDrawn / removalSkipEmpty / removalSkipNoTime) -- PLUS, when a
+ *   conversation is open, the counts-only open-thread read: bubblesSeen (articles), bubblesWithMid (how
+ *   many carried a data-message-id), bubblesText (articles that yielded real message text), bubblesTimed
+ *   (of those, how many got a parsed timestamp), bubblesDistinctSenders (distinct non-"You" senders, the
+ *   group signal), and bubblesSkippedNoText / bubblesSkippedTimeOnly (skips by reason). These are the
+ *   numbers that show whether the article read matches the live page (a2795) -- content-free: never a
+ *   name or any message text.
+ *   Scalars and key names are what /api/diag logs verbatim.
  */
 function bentoMsgrScrapeDiag(d) {
   var o = d || {};
@@ -232,6 +569,27 @@ function bentoMsgrScrapeDiag(d) {
     open: o.open,
     host: o.host
   };
+  var b = o.bubbles;
+  if (b) {
+    diag.bubblesSeen = b.seen || 0;
+    diag.bubblesWithMid = b.withMid || 0;
+    diag.bubblesText = b.text || 0;
+    diag.bubblesTimed = b.timed || 0;
+    diag.bubblesDistinctSenders = b.distinctSenders || 0;
+    diag.bubblesGroup = b.group || 0;
+    diag.bubblesHeader = b.header || 0;
+    diag.bubblesSynthList = b.synthList || 0;
+    diag.bubblesSkippedNoText = b.skippedNoText || 0;
+    diag.bubblesSkippedTimeOnly = b.skippedTimeOnly || 0;
+  }
+  // Structural probe counts ride through as numeric keys (probeMain, probeRow, …): /api/diag prints key
+  // names and numbers verbatim, so each candidate selector's match count is visible, still content-free.
+  var p = o.probe;
+  if (p) {
+    for (var k in p) {
+      if (Object.prototype.hasOwnProperty.call(p, k)) diag["probe" + k.charAt(0).toUpperCase() + k.slice(1)] = p[k];
+    }
+  }
   var removal = o.removal;
   if (removal && removal.floor !== null && removal.floor !== undefined) {
     diag.removalFired = true;
@@ -250,9 +608,14 @@ function bentoMsgrScrapeDiag(d) {
 function bentoMsgrRow(f, nowDate) {
   var cid = f.cid || "";
   if (!cid) return null;
+  // A bubble with no data-message-id (a just-sent, still-settling render) gets a FALLBACK id, marked with a
+  // "_~" sentinel after the cid (bentoMsgrHash is base36 and a cid is numeric/vanity, so neither contains "~").
+  // The server uses that marker to collapse only a true pending/sent twin -- never two real-id bubbles, so two
+  // genuine identical messages in the same minute both survive (batch 14).
+  var idMark = f.idFallback ? "_~" : "_";
   var row = {
     source: "messenger",
-    source_message_id: f.prefix + cid + "_" + bentoMsgrHash(f.idSeed),
+    source_message_id: f.prefix + cid + idMark + bentoMsgrHash(f.idSeed),
     source_thread_id: cid,
     from_name: f.from_name,
     from_address: f.from_address,
@@ -266,66 +629,107 @@ function bentoMsgrRow(f, nowDate) {
     eml: ""
   };
   if (typeof f.unread === "boolean") row.unread = f.unread;
-  var ts = bentoMsgrParseWhen(f.whenText || "", nowDate);
-  if (ts !== null) row.ts = ts;
+  // A full bubble read carries its reactions authoritatively -- even "" (no badge) -- and flags the read, so
+  // the server can clear a reaction Scott took off; a summary row only sends a non-empty value and never
+  // reactions_read, so it can't blank a stored reaction (batch 11).
+  if (f.reactions_read) { row.reactions = f.reactions || ""; row.reactions_read = true; }
+  else if (f.reactions) { row.reactions = f.reactions; } // JSON "[{emoji,count}]" harvested from the bubble's badge
+  if (f.reply_to) row.reply_to = f.reply_to; // the quoted message this bubble replies to (Messenger)
+  if (f.request) row.request = f.request; // 'request'/'spam' for a message-request row; '' (omitted) otherwise
+  if (f.e2ee) row.e2ee = true; // an /e2ee/t/ conversation; omitted (falsey) for a plain /t/ chat
+  // A pre-parsed ts (the open thread parses the "At <time>, …" label, incl. "Monday 3:00 PM" forms
+  // bentoMsgrTs alone misses) wins; otherwise parse the raw displayed time best-effort here.
+  var ts = (f.ts !== null && f.ts !== undefined) ? f.ts : bentoMsgrTs(f.whenText || "", nowDate);
+  if (ts !== null && ts !== undefined) row.ts = ts;
   return row;
 }
 
-// A conversation's LIST row -- its latest rendered state. The id is keyed on the sender, the snippet,
-// and the PARSED (absolute) time -- never the raw displayed time. A drifting relative label parses to
-// null and so contributes nothing, so "2m" -> "3m" keeps the same id and never resurrects a
-// conversation the user archived in Bento with no new message. A genuinely new message changes the
-// snippet or (for a repeated identical text) the absolute time, minting a new id that resurfaces it.
+// A conversation's LIST row -- its latest rendered state, ONE row per conversation. The id is the
+// conversation id (from /t/<id> or /e2ee/t/<id>) and nothing else, so re-scraping the same conversation
+// updates this row in place rather than minting a new one. The displayed time lives ONLY in ts_utc; it
+// never seeds the id, so a label like "Yesterday" or a weekday that resolves to a different absolute day
+// as days pass can no longer mint a new id and resurrect a conversation archived in Bento (a2795).
 function bentoMsgrListRow(f, nowDate) {
-  var name = f.name || "";
+  // Sanitise the name at the builder too (not only in the DOM read): never store a name truncated to one
+  // group member, and strip a trailing age tag -- a2795 bug 3. cleanName is idempotent on an already-clean name.
+  var name = bentoMsgrSanitizeNameList(bentoMsgrCleanName(f.name || "", f.whenText)); // drop "a participant"
+  if (bentoMsgrIsUiChrome(name)) return null; // the "Chats" heading etc. is page chrome, not a conversation
   var snippet = bentoMsgrToSnippet(f.snippet || "");
-  var parsed = bentoMsgrParseWhen(f.whenText || "", nowDate);
-  // A "You: …" preview is a line Scott sent: mark it his own (self), like an outgoing bubble, and
-  // strip the prefix from the stored text. Seed the id on the RAW name and UNSTRIPPED snippet so a
-  // row already stored under the old shape upserts in place rather than duplicating.
+  // A "You: …" preview is a line Scott sent: mark it his own (self), like an outgoing bubble, and strip
+  // the prefix from the stored text.
   var own = bentoMsgrIsOwnPreview(snippet);
-  var idSeed = name + "\x1f" + snippet + "\x1f" + (parsed === null ? "" : String(parsed));
   var shown = own ? bentoMsgrStripYouPrefix(snippet) : snippet;
   return bentoMsgrRow({
     cid: f.cid || "",
     prefix: "L",
-    idSeed: idSeed,
+    idSeed: f.cid || "", // ONE row per conversation: the id is the conversation id, nothing else
     from_name: own ? "me" : name,
     from_address: own ? "self" : "", // an incoming preview has no reliable sender; the open scrape marks self
-    // Always record who the conversation is with so the list and header can name the contact, never a
-    // bare "me". A self ("You:") preview is from "me", so the OTHER party -- the conversation name --
-    // is the recipient; an incoming preview is from the contact (from_name above), so it was sent TO
-    // "me". The web list derives the contact from either the sender or this to_line.
-    to: own ? name : "me",
-    subject: bentoMsgrFirstLineOf(shown) || name,
+    // Carry the conversation/header name on the to-line so the server can title an unopened thread with
+    // it (the thread view takes the title from this to_line, falling back to the preview line).
+    to: name,
+    subject: bentoMsgrSubjectOf(shown, name, nowDate),
     group: f.group,
     whenText: f.whenText,
+    ts: f.ts, // honoured when provided (the synthesized open-conversation row passes the newest bubble's)
     snippet: shown,
     body_text: shown,
-    unread: !!f.unread
+    unread: !!f.unread,
+    request: f.request || "", // '' ordinary, 'request'/'spam' for a message-request row
+    e2ee: !!f.e2ee // true for an /e2ee/t/ conversation (gates the spam-report action)
   }, nowDate);
 }
 
+// Classify the Messenger Requests grid's active tab ([role=tab][aria-selected=true]) into the request
+// class a row under it should carry: 'spam' for the Spam tab, 'request' for "You may know", '' for any
+// other/unknown tab (so an unrecognised tab never misfiles a conversation). Pure, for node tests.
+function bentoMsgrRequestClass(tabLabel) {
+  var label = (tabLabel || "").toLowerCase();
+  if (label.indexOf("spam") !== -1) return "spam";
+  if (label.indexOf("you may know") !== -1 || label.indexOf("request") !== -1) return "request";
+  return "";
+}
+
 // One message in the OPEN conversation. Null for an empty body (image-only messages are out of
-// scope); the sender is "self" for an outgoing bubble, else the conversation's contact or group.
+// scope). The sender comes from the bubble's own accessible label ("At <time>, <sender>: <text>"), so a
+// GROUP message is attributed to the member who sent it, not the group's name (a2795): ``f.sender`` is
+// that name, "You" marks Scott's own send. The subject/title stays the CONVERSATION name (``f.convName``)
+// so every bubble files under the one thread. ``f.ts`` is the pre-parsed epoch from the label's time
+// (handles the "Monday 3:00 PM" forms bentoMsgrTs alone does not); omit it to fall back to ``whenText``.
 function bentoMsgrMessageRow(f, nowDate) {
   var body = f.body || "";
   if (!body) return null;
+  // A bubble whose whole body is a time/age label is NOT a message: it is the per-message timestamp the
+  // old span-read mistook for text, which (because the label drifts) minted a fresh row every scrape --
+  // the phantom "3m"/"9m" messages (a2795 bug 5). Reject it so only real text ever becomes a row.
+  if (bentoMsgrIsTimeLabel(body, nowDate)) return null;
+  var sender = (f.sender || "").trim();
+  var outgoing = f.outgoing || sender === "You";
   return bentoMsgrRow({
     cid: f.cid || "",
     prefix: "M",
-    idSeed: f.rawId ? f.rawId : (String(f.index || 0) + "\x1f" + body),
-    from_name: f.outgoing ? "me" : (f.convName || ""),
-    from_address: f.outgoing ? "self" : "",
-    // An outgoing bubble is from "me", so the conversation name is the recipient; an incoming bubble is
-    // from the contact (from_name above) and needs no to-line. Keeps the header naming the contact even
-    // on a thread whose only stored rows are Scott's own sends.
-    to: f.outgoing ? (f.convName || "") : "",
-    subject: bentoMsgrFirstLineOf(body) || f.convName || bentoMsgrToSnippet(body),
+    // The bubble's own id when Messenger has rendered it; else a STABLE seed from body + ts, not the drawn
+    // position -- a just-sent bubble has no id until the send settles, and keying on the drifting index minted
+    // a second row (the pending/sent twin) as the thread grew (batch 13). idFallback marks the id so the
+    // server collapses only a true pending/sent twin, never two real-id bubbles (batch 14).
+    idFallback: !f.rawId,
+    idSeed: f.rawId
+      ? f.rawId
+      : (body + "\x1f" + (f.ts !== null && f.ts !== undefined ? String(f.ts) : String(f.index || 0))),
+    from_name: outgoing ? "me" : (sender || f.convName || ""),
+    from_address: outgoing ? "self" : "",
+    // Carry the conversation/header name on EVERY bubble's to-line (both directions), so the server can
+    // title the thread with it and never has to guess a group's name from a member list (a2795).
+    to: f.convName || "",
+    subject: bentoMsgrSubjectOf(body, f.convName || bentoMsgrToSnippet(body), nowDate),
     group: f.group,
     whenText: f.whenText,
+    ts: f.ts,
     snippet: bentoMsgrToSnippet(body),
-    body_text: body
+    body_text: body,
+    reactions: f.reactions || "",
+    reactions_read: true, // an open-thread bubble read the reaction area, so "" authoritatively clears it
+    reply_to: f.reply_to || ""
   }, nowDate);
 }
 
@@ -346,6 +750,210 @@ function bentoMsgrCollect(count, extract, onRow) {
   return fails;
 }
 
+// Bounded upward walk of the open thread's VIRTUALIZED log (a2802): scrolling to the top loads older
+// bubbles but recycles the newest out, so the article count never grows -- progress is read from
+// scrollHeight and env.harvest() ingests the visible window on EVERY step (keyed by data-message-id
+// server-side), not once at the end. Stops at the true top (scrollHeight flat for several steps), once
+// older than ``opts.floorEpoch``, after ``opts.maxSteps``, or the moment Scott returns; always restores
+// the scroll. All DOM/timing behind ``env`` for unit testing. Counts-only {steps, harvested, restored}.
+function bentoMsgrWalkBack(env, opts) {
+  opts = opts || {};
+  var maxSteps = opts.maxSteps || 20;
+  var floorEpoch = opts.floorEpoch === undefined ? null : opts.floorEpoch;
+  return Promise.resolve().then(function () {
+    if (!env.hasContainer() || env.focused()) {
+      return { steps: 0, harvested: 0, restored: false };
+    }
+    var startTop = env.scrollTop();
+    var steps = 0, harvested = 0, flat = 0;
+    env.harvest(); // the window as it is now, before any scroll
+    harvested++;
+    function finish() {
+      env.restore(startTop); // put the view back exactly where Scott left it
+      return { steps: steps, harvested: harvested, restored: true };
+    }
+    function step() {
+      // Stop at the floor: the oldest visible message is older than the window we care to walk.
+      var oldest = floorEpoch === null ? null : env.oldestEpoch();
+      var pastFloor = oldest !== null && oldest !== undefined && oldest < floorEpoch;
+      if (steps >= maxSteps || env.focused() || pastFloor) return finish();
+      var before = env.scrollHeight();
+      env.scrollUp(); // ask Messenger to prepend the next older page
+      return env.settle().then(function () {
+        steps++;
+        env.harvest(); // harvest the now-visible (recycled) window every step, never once at the end
+        harvested++;
+        flat = env.scrollHeight() <= before ? flat + 1 : 0;
+        if (flat >= 4) return finish(); // scrollHeight flat for several steps -> true top of history
+        return step();
+      });
+    }
+    return step();
+  });
+}
+
+// Bounded walk of the VIRTUALIZED chat list, enumerating EVERY conversation (Scott has hundreds, but only
+// ~21 rows render at once -- the rest load as the list scrolls and the top ones recycle out). Scrolls the
+// last rendered row into view each step (env.scrollDown), harvesting the visible rows into an ordered,
+// de-duped {cid, unread} set, until ``staleMax`` consecutive steps reveal NO new conversation (the bottom),
+// or ``maxSteps``. It does NOT watch scrollHeight: a virtualized list recycles rows and its scrollHeight
+// barely moves, so the old "stopped growing" guard quit after three steps and never passed the first screen
+// (a2795 QE B05). Runs only while Scott is away and restores the list's scroll. env.visibleConvs() returns
+// the rows in the DOM now (folder rows already excluded); harvest() ingests them. Returns {convs, steps, restored}.
+function bentoMsgrListWalk(env, maxSteps, staleMax) {
+  var max = maxSteps || 20;
+  var stop = staleMax || 6; // consecutive no-new-conversation steps that mean the list's bottom is reached
+  return Promise.resolve().then(function () {
+    if (!env.hasContainer() || env.focused()) return { convs: [], steps: 0, restored: false, complete: false };
+    var startTop = env.scrollTop();
+    var seen = Object.create(null);
+    var convs = [];
+    var steps = 0, stale = 0;
+    function absorb() {
+      var vis = env.visibleConvs() || [];
+      var added = 0;
+      for (var i = 0; i < vis.length; i++) {
+        var c = vis[i];
+        if (c && c.cid && !seen[c.cid]) { seen[c.cid] = true; convs.push(c); added++; }
+      }
+      return added;
+    }
+    // ``complete`` is true ONLY when the walk reached the list's bottom on its own (``stop`` no-new steps),
+    // not when it hit the step cap or Scott came back. The authoritative inbox sweep (a2795 A01) trusts the
+    // catalog only then, so a half-walk can never drop live threads from the inbox.
+    function finish(complete) {
+      env.restore(startTop);
+      return { convs: convs, steps: steps, restored: true, complete: !!complete };
+    }
+    env.harvest();
+    absorb();
+    function step() {
+      if (env.focused()) return finish(false);
+      if (steps >= max) return finish(false);
+      env.scrollDown();
+      return env.settle().then(function () {
+        steps++;
+        env.harvest();
+        stale = absorb() > 0 ? 0 : stale + 1;
+        if (stale >= stop) return finish(true); // revealed nothing new for ``stop`` steps -> bottom reached
+        return step();
+      });
+    }
+    return step();
+  });
+}
+
+// Bounded backfill of the conversation list so threads Scott never opened still get their real messages,
+// not just the one-line preview. Enumerates the whole (virtualized) list newest-first, then opens each
+// conversation -- skipping UNREAD ones, since opening a chat marks it read and only Scott may do that --
+// so the scrape plus a walk-back pass ingest its bubbles, then returns to where he was. Runs ONLY while
+// he is away and stops the instant he returns; the one and only thing it clicks is a conversation row.
+// All DOM/timing behind ``env`` for unit testing. Counts-only {opened, skippedUnread, restored}.
+function bentoMsgrBackfill(env, maxConvs) {
+  var max = maxConvs || 25;
+  return Promise.resolve().then(function () {
+    if (env.focused()) return { opened: 0, skippedUnread: 0, restored: false };
+    var startCid = env.currentCid(); // where Scott was, to return him there
+    return Promise.resolve(env.enumerate()).then(function (convs) {
+      convs = convs || [];
+      var opened = 0, skippedUnread = 0, i = 0;
+      function finish() {
+        return Promise.resolve(env.restore(startCid)).then(function (restored) {
+          return { opened: opened, skippedUnread: skippedUnread, restored: !!restored };
+        });
+      }
+      function step() {
+        if (i >= convs.length || opened >= max || env.focused()) return finish();
+        var c = convs[i++];
+        if (!c || !c.cid) return step();
+        if (c.unread) { skippedUnread++; return step(); } // opening marks read -> never touch unread
+        if (env.done(c.cid)) return step();
+        return Promise.resolve(env.openConv(c.cid)).then(function (ok) {
+          if (!ok) return step(); // the row wouldn't open: skip it, try the next
+          opened++;
+          env.markDone(c.cid);
+          return Promise.resolve(env.walkBack()).then(function () { return step(); });
+        });
+      }
+      return step();
+    });
+  });
+}
+
+// The Messenger row-menu control for a write action: the regex the menu item's label must match (so a verb
+// never actuates the wrong control), an optional exclude, a numeric diag ``code`` (0 archive, 1 unread, 2
+// mute, 3 unmute, 4 delete, 5 spam -- diag strings redact to lengths), and the follow-up dialog buttons a
+// real (non-dry) action must click: ``confirm`` for a single one, ``steps`` for a sequence. null when
+// Messenger offers no control for the verb; "read" has none (read follows opening). "Delete chat"'s
+// ``confirm`` is Messenger's "can't be undone" dialog button; "spam"'s ``steps`` are the "Report spam"
+// flow's Other -> Spam -> Submit buttons. dry-run reaches NEITHER -- it stops at the menu item -- so a
+// destructive or outbound click only ever fires for real. Pure: the regexes ARE the safety.
+function bentoMsgrActionControl(action) {
+  if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
+  if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1 };
+  if (action === "mute") return { label: /^\s*mute\b/i, exclude: /unmute/i, code: 2 };
+  if (action === "unmute") return { label: /^\s*unmute\b/i, exclude: null, code: 3 };
+  if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete\s*$/i };
+  // Spam is a REPORT, offered only on an end-to-end-encrypted chat (the server refuses it on any other
+  // thread, so this control is only ever handed an e2ee conversation). Its live flow walks three dialogs:
+  // "Other" (reason), then "Spam", then the "Submit"/"Report" confirmation. dry-run stops at the "Report"
+  // menu item, so the chain is never sent to Messenger until Scott runs it live with Prime watching.
+  if (action === "spam") {
+    return { label: /^\s*report\b/i, exclude: /unreport/i, code: 5, steps: [/^\s*other\b/i, /^\s*spam\b/i, /^\s*(submit|report)\b/i] };
+  }
+  return null;
+}
+
+// The six quick reactions Messenger's "Messages reactions" menu offers, in the order they render. Each is
+// matched by the inner <img alt> of its menu item (the items carry no aria-label). The heart is the BARE
+// U+2764 with NO variation selector-16 -- the live alt has no VS16, so an emoji sent to react with must be
+// one of exactly these strings or it will never match an item.
+var MESSENGER_REACTIONS = ["❤", "😆", "😮", "😢", "😡", "👍"];
+
+// Parse a Messenger reaction badge's accessible text into the stored reactions JSON ("[{emoji,count}]").
+// Message reactions are drawn from the six quick reactions, so scan for those exact emoji rather than a
+// general emoji regex -- robust, and no false positive from a body that merely contains an emoji. The inline
+// badge does not reliably expose a per-emoji count, so each defaults to 1 (the reader shows a count only when
+// >1). "" when the badge names no known reaction (a2795 live-QE #18). Pure.
+function bentoMsgrParseReactions(raw) {
+  var s = String(raw || "");
+  // MESSENGER_REACTIONS has no repeats, so filtering it yields the distinct reactions present, in the known
+  // order -- each defaulted to count 1 (the inline badge has no reliable per-emoji count).
+  var found = MESSENGER_REACTIONS
+    .filter(function (e) { return s.indexOf(e) !== -1; })
+    .map(function (e) { return { emoji: e, count: 1 }; });
+  return found.length ? JSON.stringify(found) : "";
+}
+
+// Whether an OUTGOING Messenger bubble is still PENDING (sending) and must be SKIPPED this harvest: it has no
+// stable id yet, is marked busy, or shows a "Sending" status (not yet sent/delivered/seen). A pending render
+// carries a transient id and a ts that can fall in the previous minute, so storing it beside the bubble the
+// NEXT harvest reads settled (real id, real ts) duplicated the one message -- skipping it until it settles
+// fixes that at the source (a2795 batch 15). Only an outgoing bubble can be pending-outbound; an incoming one
+// is never skipped. Pure, for node tests.
+function bentoMsgrIsPending(outgoing, mid, ariaBusy, statusText) {
+  if (!outgoing) return false;
+  if (!mid) return true; // no stable id yet
+  if (ariaBusy) return true; // aria-busy while the send is in flight
+  return /\bsending\b/i.test(String(statusText || ""));
+}
+
+// The "Messages reactions" menu item for ``emoji`` -- the six quick reactions are [role=menuitemradio] with
+// NO aria-label, each identified by its inner <img alt>. Returns {item, checked} or null. ``checked``
+// (aria-checked="true") means Scott already reacted with this emoji, so clicking it would REMOVE the
+// reaction: a "react" must NEVER click a checked item (that is an unreact). Pure, for node tests.
+function bentoMsgrReactionItem(menu, emoji) {
+  if (!menu || !menu.querySelectorAll || !emoji) return null;
+  var items = menu.querySelectorAll('[role="menuitemradio"]');
+  for (var i = 0; i < items.length; i++) {
+    var img = items[i].querySelector && items[i].querySelector("img[alt]");
+    if (img && img.getAttribute("alt") === emoji) {
+      return { item: items[i], checked: items[i].getAttribute("aria-checked") === "true" };
+    }
+  }
+  return null;
+}
+
 (function () {
   "use strict";
 
@@ -359,30 +967,91 @@ function bentoMsgrCollect(count, extract, onRow) {
   var q = Bento.q;
   var attr = Bento.attr;
   var text = Bento.text;
+  var controlMatching = Bento.controlMatching;
 
   function openConvId() {
     return bentoMsgrConvIdFromHref(location.pathname || "");
   }
 
+  // The active conversation's sidebar row -- {cid, name} -- from the DOM, never location (a2795 Sev1). It is the
+  // aria-current link to a /t/ or /e2ee/t/ thread that sits inside a role=gridcell (the chat-list row), with the
+  // left-rail nav links that also carry aria-current + a thread id excluded (bentoMsgrHrefIsNavTrap, the "Chats"
+  // label, and the gridcell test). {cid:"", name:""} when the page marks no conversation row current.
+  function domActiveConvRow() {
+    var anchors = document.querySelectorAll('a[aria-current="page"]');
+    for (var i = 0; i < anchors.length; i++) {
+      var a = anchors[i];
+      var href = attr(a, "href") || "";
+      if (href.indexOf("/t/") === -1 || bentoMsgrHrefIsNavTrap(href)) continue;
+      if (/^\s*chats\s*$/i.test(attr(a, "aria-label") || "")) continue;
+      var cell = a.closest ? a.closest('[role="gridcell"]') : null;
+      if (!cell) continue; // a conversation row lives in a gridcell; the left-rail nav links do not
+      return { cid: bentoMsgrConvIdFromHref(href), name: rowName(cell, a, whenText(cell)) };
+    }
+    return { cid: "", name: "" };
+  }
+
+  // The conversation the RENDERED pane is PROVEN to show, from the DOM alone (a2795 Sev1) -- "" when it cannot be
+  // proven. The active sidebar row's conversation must match the name the message log says it is showing. Used
+  // both to stamp harvested bubbles (scrapeOpen) and to gate a write (withOpenConversation) so a reply/react can
+  // never land in the previous chat while the URL has already moved on.
+  function provenOpenConvId() {
+    var a = domActiveConvRow();
+    var logEl = document.querySelector('[aria-label^="Messages in conversation "]');
+    return bentoMsgrProveOpenThread({
+      currentCid: a.cid,
+      rowName: a.name,
+      logName: bentoMsgrLogName(logEl ? attr(logEl, "aria-label") : ""),
+    });
+  }
+
   // The rendered time text nearest a scope: an <abbr> (Messenger's timestamp element) or a <time>,
   // else "". TEXT only -- Messenger exposes no machine-readable timestamp in the rendered list, so
   // time is parsed best-effort from the label (see bentoMsgrParseWhen).
-  function whenText(scope) {
-    return text(q(scope, "abbr")) || text(q(scope, "time")) || "";
+  // Every dir="auto" span's text within a scope, trimmed, in document order. Messenger renders the name,
+  // the preview/message text and the time as separate dir="auto" spans, so reading them all lets the pure
+  // pickers tell text from the name and the timestamp (a2795) rather than guessing by position.
+  function spanTextsOf(scope) {
+    if (!scope || !scope.querySelectorAll) return [];
+    var spans = scope.querySelectorAll('[dir="auto"]');
+    var out = [];
+    for (var i = 0; i < spans.length; i++) out.push(text(spans[i]));
+    return out;
+  }
+
+  // The rendered time text for a scope: an <abbr>/<time> element when present, else a dir="auto" span that
+  // reads as a bare time/age label. Messenger's list often renders the age ("1w") as a plain span, not an
+  // <abbr>, so the element-only read returned "" and the row never got a ts (a2795). TEXT only; parsed
+  // best-effort (see bentoMsgrParseWhen / bentoMsgrParseAge). ``spans`` is the scope's dir="auto" texts.
+  function whenText(scope, spans) {
+    var t = text(q(scope, "abbr")) || text(q(scope, "time"));
+    if (t) return t;
+    var list = spans || spanTextsOf(scope);
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (bentoMsgrIsTimeLabel(list[i])) return (list[i] || "").replace(/\s+/g, " ").trim();
+    }
+    return "";
   }
 
   // Every conversation-list LINK, as an array. The list is a grid of links to "/t/<id>"; anchoring on
   // the href is the one stable signal (class names churn). De-duped by conversation id so a link that
   // appears twice in the DOM (e.g. an aria duplicate) yields one row.
+  // The chat-list row anchors, one per conversation: only anchors that pass bentoMsgrIsChatListAnchor (in a
+  // role=gridcell, nav traps and the "Chats" rail excluded) -- the same scope as the identity proof. Without
+  // the gridcell/trap filter, the cid de-dup collapsed an open chat onto its earlier nav trap (a2795 C04).
   function listLinks() {
     var anchors = document.querySelectorAll('a[href^="/t/"], a[href*="/e2ee/t/"]');
     var out = [];
     var seen = Object.create(null);
     for (var i = 0; i < anchors.length; i++) {
-      var cid = bentoMsgrConvIdFromHref(attr(anchors[i], "href"));
+      var a = anchors[i];
+      var href = attr(a, "href") || "";
+      var inCell = !!(a.closest && a.closest('[role="gridcell"]'));
+      if (!bentoMsgrIsChatListAnchor(href, attr(a, "aria-label"), inCell)) continue;
+      var cid = bentoMsgrConvIdFromHref(href);
       if (!cid || seen[cid]) continue;
       seen[cid] = true;
-      out.push(anchors[i]);
+      out.push(a);
     }
     return out;
   }
@@ -399,20 +1068,19 @@ function bentoMsgrCollect(count, extract, onRow) {
     return link;
   }
 
-  // The conversation name for a row: its aria-label's first segment, else its first dir="auto" span.
-  // The aria-label often reads "<Name>, <preview>, <time>" -- take the part before the first comma.
-  function rowName(row, link) {
+  // The conversation name for a row: its aria-label (the accessible conversation title) with a trailing
+  // time/age token stripped, NEVER comma-split -- splitting truncated group member lists to one name
+  // ("MOTO", "Nathan,") -- a2795 bug 3. Falls back to the FIRST dir="auto" span that is not a bare time
+  // label when there is no aria-label. ``wt`` is the row's already-read time, stripped off the label.
+  function rowName(row, link, wt) {
     var label = attr(link, "aria-label") || attr(row, "aria-label");
-    if (label) return label.split(/,|·/)[0].trim();
-    var span = q(row, '[dir="auto"]');
-    return text(span);
-  }
-
-  // The message preview for a row: its LAST dir="auto" span (Messenger renders the name first, the
-  // preview last). "" when none.
-  function rowSnippet(row) {
-    var spans = row.querySelectorAll ? row.querySelectorAll('[dir="auto"]') : [];
-    return spans && spans.length ? text(spans[spans.length - 1]) : "";
+    if (label) return bentoMsgrCleanName(label, wt);
+    var spans = spanTextsOf(row);
+    for (var i = 0; i < spans.length; i++) {
+      var s = (spans[i] || "").replace(/\s+/g, " ").trim();
+      if (s && !bentoMsgrIsTimeLabel(s)) return s;
+    }
+    return "";
   }
 
   // Whether a conversation-list row is UNREAD. Best-effort and UNVERIFIED on the live client: an
@@ -422,6 +1090,18 @@ function bentoMsgrCollect(count, extract, onRow) {
     var label = (attr(link, "aria-label") || attr(row, "aria-label") || "").toLowerCase();
     if (label.indexOf("unread") >= 0) return true;
     if (q(row, '[data-testid*="unread" i]')) return true;
+    // Messenger marks an unread conversation with an "Unread message:" label. In the live DOM it is a leaf DIV
+    // inside a SPAN whose own text reads "Unread message: <preview>", so the old exact-span match never fired and
+    // an inbound-unread chat showed as read in Bento (a2795). Check every span/div leaf and wrapper via the pure
+    // bentoMsgrIsUnreadLabel.
+    var scope = row || link;
+    var els = scope && scope.querySelectorAll ? scope.querySelectorAll("span, div") : [];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var tag = el.tagName ? el.tagName.toLowerCase() : "";
+      var isLeaf = !el.querySelector || !el.querySelector("*");
+      if (bentoMsgrIsUnreadLabel(tag, text(el), isLeaf)) return true;
+    }
     return false;
   }
 
@@ -477,15 +1157,20 @@ function bentoMsgrCollect(count, extract, onRow) {
         if (messages.length >= Bento.MAX_ROWS) return null;
         var link = links[i];
         var row = rowOf(link);
-        var wt = whenText(row);
+        var spans = spanTextsOf(row);
+        var wt = whenText(row, spans);
+        var name = rowName(row, link, wt);
         listMeta.push({ whenText: wt, pinned: rowPinned(row, link) });
         return bentoMsgrListRow({
           cid: bentoMsgrConvIdFromHref(attr(link, "href")),
-          name: rowName(row, link),
-          snippet: rowSnippet(row),
+          name: name,
+          // the real preview, with the name and timestamp spans excluded (the last-span guess returned
+          // "Full Name: 1w" -- a2795 bug 2); "" when no span holds preview text
+          snippet: bentoMsgrPickText(spans, name, wt),
           group: rowGroup(row),
           unread: rowUnread(row, link),
-          whenText: wt
+          whenText: wt,
+          e2ee: bentoMsgrHrefIsE2ee(attr(link, "href"))
         });
       },
       function (row) {
@@ -495,53 +1180,229 @@ function bentoMsgrCollect(count, extract, onRow) {
     );
   }
 
-  // The active conversation's list link (its name/group flag label the open messages), or null.
-  function activeListLink(links) {
-    var openId = openConvId();
-    if (!openId) return null;
-    for (var i = 0; i < links.length; i++) {
-      if (bentoMsgrConvIdFromHref(attr(links[i], "href")) === openId) return links[i];
-    }
-    return null;
-  }
-
-  // Whether a message row in the OPEN conversation is OUTGOING (Scott's own). Best-effort and
-  // UNVERIFIED: an aria-label naming the sender as "You", else false (treated as incoming). A missed
-  // outgoing only mislabels the sender; it never sends anything.
-  function messageOutgoing(row) {
-    var label = (attr(row, "aria-label") || "").toLowerCase();
-    if (/\byou (sent|replied|said)\b/.test(label) || label.indexOf("you:") === 0) return true;
-    return false;
-  }
-
-  // The open conversation's messages, enriching the one conversation Scott has open with full text.
-  // Returns the count of rows that threw.
-  function scrapeOpen(messages, links) {
-    var cid = openConvId();
-    if (!cid) return 0;
-    var link = activeListLink(links);
-    var activeRow = link ? rowOf(link) : null;
-    var convName = activeRow ? rowName(activeRow, link) : "";
-    var group = activeRow ? rowGroup(activeRow) : false;
-    var main = q(document, '[role="main"]') || document;
-    var rows = main.querySelectorAll ? main.querySelectorAll('[role="row"]') : [];
+  // When Scott is on /requests/, Messenger shows the Requests grid instead of Chats. Read its rows so
+  // message requests surface in Bento (under the Requests filter, out of the inbox). The active tab
+  // classifies them; rows link /requests/t/<id>/ or /e2ee/requests/t/<id>/. They go into ``messages`` but
+  // NOT inboxIds -- a request is never inbox membership. Opportunistic (no navigation): only what's drawn.
+  function scrapeRequests(messages) {
+    var grid = q(document, '[role="grid"][aria-label="Requests"]');
+    if (!grid || !grid.querySelectorAll) return 0;
+    var tab = q(document, '[role="tab"][aria-selected="true"]');
+    var cls = bentoMsgrRequestClass(tab ? text(tab) : "");
+    if (!cls) return 0;
+    var anchors = grid.querySelectorAll('a[href*="/requests/t/"]');
     return bentoMsgrCollect(
-      rows.length,
+      anchors.length,
       function (i) {
         if (messages.length >= Bento.MAX_ROWS) return null;
-        var w = rows[i];
-        var span = q(w, '[dir="auto"]');
-        var body = text(span);
-        if (!body) return null; // a divider/system row, or image-only -- out of scope
+        var link = anchors[i];
+        var row = rowOf(link);
+        var spans = spanTextsOf(row);
+        var wt = whenText(row, spans);
+        var name = rowName(row, link, wt);
+        return bentoMsgrListRow({
+          cid: bentoMsgrConvIdFromHref(attr(link, "href")),
+          name: name,
+          snippet: bentoMsgrPickText(spans, name, wt),
+          group: rowGroup(row),
+          whenText: wt,
+          request: cls,
+          e2ee: bentoMsgrHrefIsE2ee(attr(link, "href"))
+        });
+      },
+      function (row) { messages.push(row); }
+    );
+  }
+
+  // A message article's accessible label, "At <time>, <sender>: <text>". Messenger hangs it on the
+  // [role=article] bubble itself or on a descendant div; prefer one that starts with "At " (the message
+  // label) over any other. "" when the article carries none. The ONE place the open-thread text is read:
+  // a reply article's own text is in this label, while its dir="auto" spans also include the QUOTED
+  // message, so reading the label (not the spans) captures the reply alone (a2795 live DOM map).
+  function articleLabel(art) {
+    if (!art) return "";
+    var al = attr(art, "aria-label");
+    if (al && al.indexOf("At ") === 0) return al;
+    var el = art.querySelector && art.querySelector('[aria-label^="At "]');
+    if (el) return attr(el, "aria-label");
+    return al || "";
+  }
+
+  // A bubble's stable Messenger id ("mid.$…"). It rides on the article or, when not there, on a
+  // descendant (the live DOM hangs data-message-id off an inner node, not always the article itself);
+  // "" when neither has it, and the row then keys on its body + position instead.
+  function articleMid(art) {
+    if (!art) return "";
+    var m = attr(art, "data-message-id");
+    if (m) return m;
+    var el = art.querySelector && art.querySelector("[data-message-id]");
+    return el ? attr(el, "data-message-id") : "";
+  }
+
+  // A bubble's reaction badge as the stored reactions JSON, or "". Scope the read to reaction-labelled nodes
+  // (aria-label mentioning "react") and to reaction-emoji <img alt>s, NOT the whole article -- so a body that
+  // merely contains an emoji is never mistaken for a reaction (a2795 live-QE #18). bentoMsgrParseReactions
+  // keeps only the six known quick reactions, so stray text in a react-labelled node is ignored too.
+  function articleReactions(art) {
+    if (!art || !art.querySelectorAll) return "";
+    var raw = "";
+    var labeled = art.querySelectorAll('[aria-label*="react" i]');
+    for (var i = 0; i < labeled.length; i++) raw += " " + (attr(labeled[i], "aria-label") || "");
+    var imgs = art.querySelectorAll("img[alt]");
+    for (var k = 0; k < imgs.length; k++) {
+      var alt = attr(imgs[k], "alt") || "";
+      if (MESSENGER_REACTIONS.indexOf(alt) !== -1) raw += " " + alt;
+    }
+    return bentoMsgrParseReactions(raw);
+  }
+
+  // Whether an outgoing bubble is still sending (see bentoMsgrIsPending): gathers its id, aria-busy and the
+  // concatenated aria-label status text from the live article and applies the pure rule (batch 15).
+  function articlePending(art, outgoing, mid) {
+    if (!art) return false;
+    var busy = !!(art.getAttribute && art.getAttribute("aria-busy") === "true");
+    var status = "";
+    if (art.querySelectorAll) {
+      var labeled = art.querySelectorAll("[aria-label]");
+      for (var i = 0; i < labeled.length; i++) status += " " + (attr(labeled[i], "aria-label") || "");
+    }
+    return bentoMsgrIsPending(outgoing, mid, busy, status);
+  }
+
+  // The text of the message this bubble replies to, or "". Messenger shows a reply as "Replied to <name>:
+  // <quoted text>" on a quoted-preview node; read that quoted text so the reader can show it above the reply
+  // (a2795 live-QE #19). Best-effort: the quoted text is Scott's own conversation content, stored like a body.
+  function articleReplyTo(art) {
+    if (!art || !art.querySelectorAll) return "";
+    var quoted = "";
+    Array.prototype.forEach.call(art.querySelectorAll("[aria-label]"), function (n) {
+      if (quoted) return;
+      var m = /replied to[^:]*:\s*(.+)$/i.exec(attr(n, "aria-label") || "");
+      if (m && m[1]) quoted = m[1].trim();
+    });
+    return quoted;
+  }
+
+  // The open conversation's messages, enriching the one conversation Scott has open with full text. Each
+  // [role=article] bubble under [role=main] [role=log] carries its id in data-message-id and its time,
+  // sender and text in one accessible label; a first pass parses every label to count the distinct
+  // non-"You" senders (so a group is detected from the thread itself, not a mislabelled list row), then a
+  // second builds the rows. Reading the label -- not the dir="auto" spans -- avoids the per-message
+  // timestamp span the old read stored (the a2795 phantom messages) and a reply's quoted text. Fills
+  // ``counts`` (articles seen / with a mid / timed / distinct senders / skipped), content-free. Returns
+  // the count of rows that threw.
+  function scrapeOpen(messages, links, counts, openInfo) {
+    var main = q(document, '[role="main"]') || document;
+    var log = q(main, '[role="log"]') || main;
+    // The authoritative name + group signal is the header control in [role=main] OUTSIDE the log (there
+    // whether or not the details panel is open); fall back to the list row only when it is absent. a2795.
+    var header = null;
+    var hdrs = main.querySelectorAll
+      ? main.querySelectorAll('[aria-label^="Conversation titled "], [aria-label^="Conversation information about "]')
+      : [];
+    for (var h = 0; h < hdrs.length && !header; h++) {
+      if (hdrs[h].closest && hdrs[h].closest('[role="log"]')) continue; // a per-message label, not the header
+      header = bentoMsgrParseConvHeader(attr(hdrs[h], "aria-label"));
+    }
+    counts.header = header ? 1 : 0;
+    // Thread identity from the DOM, never the URL (a2795 Sev1): the URL leads the pane on a chat switch, so a
+    // harvest in that window would misattribute one chat's bubbles to another. provenOpenConvId proves the open
+    // thread by matching the active sidebar row's conversation to the message log's name; if it cannot be proven,
+    // stamp nothing and let the next tick retry once the pane has settled.
+    var cid = provenOpenConvId();
+    if (!cid) { counts.unproven = 1; return 0; }
+    var link = null;
+    for (var li = 0; li < links.length; li++) {
+      if (bentoMsgrConvIdFromHref(attr(links[li], "href")) === cid) { link = links[li]; break; }
+    }
+    var activeRow = link ? rowOf(link) : null;
+    var convName = bentoMsgrSanitizeNameList((header && header.name) ||
+      (activeRow ? rowName(activeRow, link, whenText(activeRow)) : ""));
+    var arts = log.querySelectorAll ? log.querySelectorAll('[role="article"]') : [];
+    // First pass: parse each article's label and tally the distinct non-"You", non-stand-in senders.
+    var parsed = [];
+    var seen = Object.create(null);
+    var distinct = 0;
+    for (var a = 0; a < arts.length; a++) {
+      var mid = articleMid(arts[a]);
+      var info = bentoMsgrParseAriaLabel(articleLabel(arts[a]));
+      var outgoing = !!(info && info.sender === "You");
+      parsed.push({
+        mid: mid,
+        info: info,
+        reactions: articleReactions(arts[a]),
+        replyTo: articleReplyTo(arts[a]),
+        pending: outgoing && articlePending(arts[a], true, mid), // a still-sending bubble is skipped (batch 15)
+      });
+      if (mid) counts.withMid++;
+      if (info && info.sender && info.sender !== "You" && !bentoMsgrIsPlaceholderName(info.sender) && !seen[info.sender]) {
+        seen[info.sender] = true;
+        distinct++;
+      }
+    }
+    counts.distinctSenders = distinct;
+    // The group flag is the header control's. When the header is absent, fall back to the list row's stacked
+    // avatars OR to 2+ distinct senders in the drawn window (a 1:1 DM never has two other speakers), so an
+    // unnamed group whose header read was missed is still not mislabelled "DM" (a2795 QE). A quiet group
+    // (only one other has spoken, header missed) is the one residual miss -- the header is the primary.
+    var group = header ? header.group : ((activeRow ? rowGroup(activeRow) : false) || distinct >= 2);
+    counts.group = group ? 1 : 0; // the final chip decision, surfaced for the DM-vs-group diag check
+    // Expose the open conversation so scrapeMessenger can guarantee it has a list row even when its
+    // active sidebar link was not scraped (a2795). Preview/time come from the newest bubble (last in the
+    // oldest-first log) that carried real text.
+    if (openInfo) {
+      openInfo.cid = cid;
+      openInfo.convName = convName;
+      openInfo.group = group;
+      for (var bubbleIdx = parsed.length - 1; bubbleIdx >= 0; bubbleIdx--) {
+        if (parsed[bubbleIdx].info && parsed[bubbleIdx].info.text && !parsed[bubbleIdx].pending) {
+          openInfo.preview = parsed[bubbleIdx].info.text;
+          openInfo.whenText = parsed[bubbleIdx].info.timeText;
+          openInfo.ts = bentoMsgrParseAriaTime(parsed[bubbleIdx].info.timeText); // newest bubble's real ts
+          break;
+        }
+      }
+    }
+    // Re-prove right before we commit the rows that the pane STILL shows the chat we read (a2795): if the
+    // backfill/action driver navigated this tab mid-harvest, proveOpen() now differs from the cid we stamped
+    // the bubbles with, so drop the whole batch rather than attribute one chat's bubbles to another. The
+    // server refuses such a batch too, but this stops it leaving the tab.
+    if (provenOpenConvId() !== cid) {
+      counts.navaway = 1;
+      return 0;
+    }
+    return bentoMsgrCollect(
+      parsed.length,
+      function (i) {
+        if (messages.length >= Bento.MAX_ROWS) return null;
+        var p = parsed[i];
+        counts.seen++;
+        if (!p.info) { counts.skippedNoText++; return null; } // a divider/system article with no "At …" label
+        // A system notice (the e2ee "messages are secured" line) is stamped with the generic "a
+        // participant" sender and an epoch-zero time; drop it so it is never stored as a message nor leaks
+        // "a participant" into the thread's participant list (a2795 QE).
+        if (bentoMsgrIsPlaceholderName(p.info.sender)) { counts.skippedSystem = (counts.skippedSystem || 0) + 1; return null; }
+        // A still-sending outgoing bubble is skipped this pass; the next harvest reads it settled, with its
+        // real id and ts, so the one message is stored once rather than as a pending+settled pair (batch 15).
+        if (p.pending) { counts.skippedPending = (counts.skippedPending || 0) + 1; return null; }
+        var body = p.info.text;
+        if (!body) { counts.skippedNoText++; return null; }
+        if (bentoMsgrIsTimeLabel(body)) { counts.skippedTimeOnly++; return null; }
+        counts.text++;
+        var ts = bentoMsgrParseAriaTime(p.info.timeText);
+        if (ts !== null) counts.timed++;
         return bentoMsgrMessageRow({
           cid: cid,
           body: body,
-          outgoing: messageOutgoing(w),
+          sender: p.info.sender,
           group: group,
           convName: convName,
-          rawId: attr(w, "data-id") || attr(w, "id") || "",
+          rawId: p.mid,
           index: i,
-          whenText: whenText(w)
+          whenText: p.info.timeText,
+          ts: ts,
+          reactions: p.reactions,
+          reply_to: p.replyTo
         });
       },
       function (row) {
@@ -553,13 +1414,46 @@ function bentoMsgrCollect(count, extract, onRow) {
   // Counts-only diagnostic: never a name or any message text. ``failures`` surfaces rows that threw
   // during scraping, so a selector drift is observable without logging content. Best-effort, like
   // every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
-  function sendDiag(convCount, msgCount, unreadCount, failures, removal) {
+  // Counts-only STRUCTURAL probe of the OPEN thread: how many nodes each anchor in the live DOM map
+  // matches, so a selector drift (the log disappears, articles lose their data-message-id) is visible
+  // without logging a single character of content. Returns {label: count}; a -1 marks a selector the
+  // engine rejected. Pure counts; never a name, never text.
+  var OPEN_THREAD_PROBE_SELECTORS = [
+    ["main", '[role="main"]'],
+    ["log", '[role="main"] [role="log"]'],
+    ["article", '[role="main"] [role="log"] [role="article"]'],
+    ["articleMain", '[role="main"] [role="article"]'],
+    ["mid", '[role="main"] [role="log"] [role="article"][data-message-id]'],
+    ["midDesc", '[role="main"] [role="log"] [role="article"] [data-message-id]'],
+    ["midAny", '[role="main"] [role="log"] [data-message-id]'],
+    ["atLabel", '[role="main"] [role="log"] [aria-label^="At "]'],
+    ["hdrTitled", '[role="main"] [aria-label^="Conversation titled "]'],
+    ["hdrAbout", '[role="main"] [aria-label^="Conversation information about "]'],
+    ["h4", '[role="main"] h4'],
+    ["loading", '[role="main"] [role="log"] [aria-busy="true"]']
+  ];
+  function openThreadProbe() {
+    var out = {};
+    for (var i = 0; i < OPEN_THREAD_PROBE_SELECTORS.length; i++) {
+      var label = OPEN_THREAD_PROBE_SELECTORS[i][0];
+      try {
+        out[label] = document.querySelectorAll(OPEN_THREAD_PROBE_SELECTORS[i][1]).length;
+      } catch (e) {
+        out[label] = -1; // a selector the engine rejected; -1 marks it without aborting the probe
+      }
+    }
+    return out;
+  }
+
+  function sendDiag(convCount, msgCount, unreadCount, failures, removal, bubbles, probe) {
     var diag = bentoMsgrScrapeDiag({
       conversations: convCount,
       rows: msgCount,
       unread: unreadCount,
       failures: failures,
       removal: removal,
+      bubbles: bubbles,
+      probe: probe,
       open: openConvId() ? 1 : 0,
       host: location.host,
       now: new Date()
@@ -583,20 +1477,80 @@ function bentoMsgrCollect(count, extract, onRow) {
     chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
   }
 
+  // Authoritative Messenger inbox sweep (a2795 A01): the COMPLETE set of conversation ids a NATURALLY-finished
+  // list walk enumerated. The server drops from the inbox any Messenger thread not in it (archived or moved to
+  // Requests on Messenger's side), under its own guards -- a per-account high-water mark that refuses a walk
+  // below the largest ever accepted minus a margin (so a half-rendered or second-tab partial walk can't empty
+  // the inbox, across tabs and reloads), plus never an unread, recently-active or recently-actioned thread. The
+  // client only sends a walk that reached the bottom on its own and holds at least a floor of chats; the
+  // cross-tab shrink guard lives on the server, which a per-tab counter here could not do.
+  function postMessengerInboxSweep(walk) {
+    if (!walk || !walk.complete) return;
+    var convs = walk.convs || [];
+    if (convs.length < INBOX_SWEEP_MIN) return;
+    var cids = [];
+    for (var i = 0; i < convs.length; i++) if (convs[i] && convs[i].cid) cids.push(convs[i].cid);
+    chrome.runtime.sendMessage(
+      {
+        type: "BENTO_INBOX_TRUTH",
+        account: MESSENGER_ACCOUNT,
+        source: "messenger",
+        authoritative_threads: cids,
+      },
+      function () { void chrome.runtime.lastError; }
+    );
+  }
+
   function scrapeMessenger() {
     var messages = [];
     var inboxIds = [];
     var listMeta = [];
     var links = listLinks();
     var fails = scrapeList(messages, inboxIds, listMeta, links);
+    fails += scrapeRequests(messages); // the /requests/ grid, when Scott is on it (not inbox membership)
     var listTruncated = messages.length >= Bento.MAX_ROWS; // list scraped first, so this is the list's own cap
-    fails += scrapeOpen(messages, links);
+    var bubbles = { seen: 0, withMid: 0, text: 0, timed: 0, distinctSenders: 0, group: 0, header: 0, skippedNoText: 0, skippedTimeOnly: 0 };
+    var openInfo = {};
+    fails += scrapeOpen(messages, links, bubbles, openInfo);
+    // Guarantee the OPEN conversation has a list row. Messenger's active/selected sidebar row often has
+    // no scrapeable href or a name that reads as page chrome, so scrapeList produces no list row for it
+    // -- leaving the thread's bubbles with no inbox-membership anchor (membership rides the list row) and
+    // the conversation invisible in Bento even though its messages are stored (a2795). Synthesize its
+    // summary row from the header name and newest bubble whenever no list row for it was produced. The
+    // server drops this summary from the thread cards (it has bubbles), so it only serves the inbox list
+    // and membership. bubbles.synthList surfaces it in the counts-only diag.
+    var openCid = openConvId();
+    bubbles.synthList = 0;
+    var hasOpenList = false;
+    for (var mi = 0; mi < messages.length; mi++) {
+      if (messages[mi].source_thread_id === openCid && messages[mi].source_message_id.charAt(0) === "L") {
+        hasOpenList = true;
+        break;
+      }
+    }
+    if (openCid && openInfo.cid && !hasOpenList) {
+      var synthesized = bentoMsgrListRow({
+        cid: openCid,
+        name: openInfo.convName || "",
+        snippet: openInfo.preview || "",
+        group: openInfo.group,
+        whenText: openInfo.whenText || "",
+        ts: openInfo.ts, // the newest bubble's real ts, so the conversation sorts by its latest message
+        e2ee: bentoMsgrHrefIsE2ee(location.pathname || "") // the open chat's own URL says whether it's e2ee
+      }, new Date());
+      if (synthesized) {
+        messages.push(synthesized);
+        inboxIds.push(synthesized.source_message_id);
+        bubbles.synthList = 1;
+      }
+    }
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
     // Decide the removal pass BEFORE the diag so the diag can report its floor or the reason it
     // skipped. The two DOM gates (truncated, top-drawn) and the pure floor math live in the pass.
     var removal = bentoMsgrRemovalPass(listMeta, listTruncated, listTopDrawn(links), new Date());
-    sendDiag(inboxIds.length, messages.length, unread, fails, removal);
+    var probe = openConvId() ? openThreadProbe() : null; // structural counts, only when a thread is open
+    sendDiag(inboxIds.length, messages.length, unread, fails, removal, bubbles, probe);
     if (inboxIds.length) {
       // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
       // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
@@ -607,8 +1561,10 @@ function bentoMsgrCollect(count, extract, onRow) {
       // in Messenger). The floor is the oldest UNPINNED drawn row rounded up; a null floor means the
       // list could not be trusted (reason in the diag) -- skip removal so a virtualised or partly
       // drawn list never archives a conversation that is still there. A pinned conversation is always
-      // drawn, so always in inboxIds, so the server never removes it even when the pass fires.
-      if (removal.floor !== null) postInboxTruth(inboxIds, true, true, removal.floor);
+      // drawn, so always in inboxIds, so the server never removes it even when the pass fires. And NEVER
+      // during a backfill sweep: it scrolls the virtualized list, recycling the newest rows out of the
+      // DOM mid-scroll, so a floor taken then would wrongly sweep conversations that are simply off-screen.
+      if (removal.floor !== null && !backfilling) postInboxTruth(inboxIds, true, true, removal.floor);
     }
     return {
       account: MESSENGER_ACCOUNT,
@@ -617,9 +1573,773 @@ function bentoMsgrCollect(count, extract, onRow) {
     };
   }
 
-  // Read-only: no BENTO_APPLY_ACTIONS listener. Bento never drives the Messenger web client -- it
-  // never archives, marks read, or sends. Archive/read a Scott does in Bento stay Bento-local (the
-  // server keeps a messenger row's membership exactly like a Slack DM).
+  // --- Bounded history walk-back (a2802) and conversation-list backfill (a2795) --------------------
+  var WALKBACK_MAX_STEPS = 20;    // never scroll more than this many older pages in one thread pass
+  var WALKBACK_FLOOR_DAYS = 30;   // don't walk a thread's history (nor the list) older than this
+  var LIST_WALK_MAX_STEPS = 40;   // never scroll the chat list more than this many pages in one sweep (329 chats)
+  var LIST_WALK_SETTLE_MS = 900;  // wait for the next virtualized window to render after scrolling a row in
+  var WALKBACK_SETTLE_MS = 250;   // poll interval while a page loads
+  var WALKBACK_SETTLE_TICKS = 12; // ~3s hard cap per page
+  var WALKBACK_SETTLE_MIN = 4;    // ~1s minimum before "settled" is believed (loading can lag the scroll)
+  var WALKBACK_INTERVAL_MS = 60 * 1000;
+  var BACKFILL_INTERVAL_MS = 20 * 1000;  // ticks are cheap now (cached catalog), so churn through faster
+  var BACKFILL_MAX_CONVS = 8;     // OPEN up to this many conversations back-to-back per tick (breadth)
+  var BACKFILL_WALK_STEPS = 4;    // shallow per-chat walk: breadth over depth, so all chats fill soon
+  var BACKFILL_RESCAN_EVERY = 8;  // re-scroll the list only every Nth tick; reuse the catalog otherwise
+  var BACKFILL_SETTLE_MS = 200;   // poll interval while a conversation opens
+  var BACKFILL_OPEN_TICKS = 15;   // ~3s cap waiting for a conversation's articles to render
+  var BACKFILL_SCROLL_HOPS = 25;  // scroll the list up to this many pages hunting a row that isn't rendered
+  var BACKFILL_WATCHDOG_MS = 60 * 1000; // a sweep still "busy" past this is presumed hung; reset it
+  var walkingBack = false;
+  var actionBusy = false;         // an apply/react is running in this tab; the backfill pauses so it can't navigate away (#17)
+  var backfilling = false;        // a conversation-list backfill sweep is in flight (see runBackfill)
+  var backfillStartedAt = 0;      // when the in-flight sweep set ``backfilling`` (for the watchdog)
+  var backfillDone = Object.create(null); // cids opened this session, so a sweep doesn't redo them
+  var backfillCatalog = null;     // the last enumerated conversation list, reused across ticks
+  var backfillSweeps = 0;         // tick counter, so the catalog is re-scrolled only periodically
+  var INBOX_SWEEP_MIN = 10;       // never run the authoritative sweep off a walk smaller than this (server owns
+                                  // the cross-tab high-water shrink guard; a2795 A01)
+
+  // True when Scott is actively viewing this tab -- the walk-back and the backfill must not move his view then.
+  function userViewing() {
+    var visible = document.visibilityState === "visible";
+    var focused = typeof document.hasFocus !== "function" || document.hasFocus();
+    return visible && focused;
+  }
+
+  // Add-only ingest of whatever is rendered right now: never reconciles membership, so a partial
+  // virtualized view (mid-scroll, newest rows recycled out) can only surface rows, never archive them.
+  function harvest() {
+    try { window.Bento.syncNow({ reconcile: false }); } catch (e) { void e; }
+  }
+
+  // The epoch of the OLDEST article currently in the log, parsed from its "At <date>…" descendant label
+  // (the article itself has none), or null. Lets the walk stop once it reaches the window floor.
+  function oldestArticleEpoch() {
+    var arts = document.querySelectorAll('[role="main"] [role="log"] [role="article"]');
+    if (!arts.length) return null;
+    var labelled = arts[0].querySelector('[aria-label^="At "]');
+    if (!labelled) return null;
+    var parsed = bentoMsgrParseAriaLabel(attr(labelled, "aria-label"));
+    return parsed ? bentoMsgrParseAriaTime(parsed.timeText, new Date()) : null;
+  }
+
+  // The nearest scrollable ancestor of ``root`` (or root itself), null when root is null. Both the thread
+  // log and the chat list are virtualized inside such a scroller.
+  function nearestScroller(root) {
+    var el = root;
+    for (var n = root; n && n !== document.body; n = n.parentElement) {
+      if ((n.scrollHeight || 0) - (n.clientHeight || 0) > 4) { el = n; break; }
+    }
+    return el;
+  }
+
+  // The env fields common to the log walk and the list walk: reading/restoring one scroller ``el`` and
+  // the shared harvest + settle. Each caller adds its own scroll + read fields (scrollUp/oldestEpoch, or
+  // scrollDown/visibleConvs).
+  function scrollEnv(el) {
+    return {
+      hasContainer: function () { return !!el; },
+      focused: userViewing,
+      scrollTop: function () { return el ? el.scrollTop : 0; },
+      scrollHeight: function () { return el ? el.scrollHeight : 0; },
+      restore: function (top) { if (el) el.scrollTop = top; },
+      harvest: function () { harvest(); },
+      // Resolve once scrollHeight holds steady for two consecutive polls (past a minimum, so a lagging
+      // load is not read as "done") or the tick cap is hit -- the "Loading…" clearing without reading it.
+      settle: function () {
+        return new Promise(function (resolve) {
+          var last = -1, stable = 0, ticks = 0;
+          (function poll() {
+            var c = el ? el.scrollHeight : 0;
+            if (c === last) stable++; else { stable = 0; last = c; }
+            ticks++;
+            if ((stable >= 2 && ticks >= WALKBACK_SETTLE_MIN) || ticks >= WALKBACK_SETTLE_TICKS) { resolve(); return; }
+            setTimeout(poll, WALKBACK_SETTLE_MS);
+          })();
+        });
+      }
+    };
+  }
+
+  // One bounded walk-back pass over whatever thread is open now, driving bentoMsgrWalkBack with the live
+  // (virtualized) log. The window of articles is harvested every step; this only scrolls and restores.
+  // Returns the counts-only {steps, harvested, restored}; shared by the walk-back timer and the backfill.
+  function walkBackPass(maxSteps) {
+    var main = q(document, '[role="main"]');
+    var el = nearestScroller(main ? q(main, '[role="log"]') : null);
+    var env = scrollEnv(el);
+    env.oldestEpoch = oldestArticleEpoch;
+    env.scrollUp = function () { if (el) { el.scrollTop = 1; el.scrollTop = 0; } }; // nudge the top to re-load
+    var floorEpoch = Math.floor(Date.now() / 1000) - WALKBACK_FLOOR_DAYS * 86400;
+    return bentoMsgrWalkBack(env, { maxSteps: maxSteps || WALKBACK_MAX_STEPS, floorEpoch: floorEpoch });
+  }
+
+  // The walk-back timer: only when a thread is open and Scott is away, and never during a backfill sweep
+  // (which runs its own per-conversation walk-back). Reports a counts-only diag (steps, harvests).
+  function runWalkBack() {
+    if (walkingBack || backfilling || !openConvId() || userViewing()) return;
+    walkingBack = true;
+    walkBackPass().then(function (r) {
+      walkingBack = false;
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-walkback", steps: r.steps, harvested: r.harvested, restored: r.restored ? 1 : 0, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+    }, function () {
+      walkingBack = false;
+      // A failed walk-back (a rejection in the pass) surfaces as a content-free diag -- a numeric flag,
+      // never the error text -- so a broken pass is observable instead of silently dropped, matching backfill.
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-walkback", failed: 1, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+    });
+  }
+  setInterval(runWalkBack, WALKBACK_INTERVAL_MS);
+
+  // --- Conversation-list backfill (a2795) -------------------------------------------------
+  // Most threads only ever show their one-line list preview because Scott never opened them, so the
+  // server holds a single L-row and no real bubbles. While he is away this enumerates the whole
+  // virtualized list, then opens each conversation (skipping unread ones -- opening marks a chat read)
+  // so the scrape + a walk-back pass fill in its messages, then returns him to where he was. The only
+  // click is on a conversation row; it never touches a menu, a button, or his active tab.
+
+  // The conversation-list anchor for a conversation id, or null. Reuses the list's /t/ + /e2ee/t/ map.
+  function convAnchor(cid) {
+    var links = listLinks();
+    for (var i = 0; i < links.length; i++) {
+      if (bentoMsgrConvIdFromHref(attr(links[i], "href")) === cid) return links[i];
+    }
+    return null;
+  }
+
+  // The conversations currently rendered in the list, each {cid, unread}. A row is unread when it carries
+  // the visually-hidden leaf "Unread message:" (bold/blue is unreliable); an unread row is never opened,
+  // since opening marks it read. Folder rows carry no /t/ link, so listLinks already excludes them.
+  function visibleConvs() {
+    var links = listLinks();
+    var out = [];
+    for (var i = 0; i < links.length; i++) {
+      var cid = bentoMsgrConvIdFromHref(attr(links[i], "href"));
+      if (!cid) continue;
+      var row = links[i].closest ? links[i].closest('[role="row"]') : null;
+      var scope = row || links[i];
+      var unread = false;
+      var spans = scope.querySelectorAll("span");
+      for (var j = 0; j < spans.length; j++) {
+        if (text(spans[j]) === "Unread message:") { unread = true; break; }
+      }
+      out.push({ cid: cid, unread: unread });
+    }
+    return out;
+  }
+
+  // Enumerate every conversation by scrolling the virtualized list, driving bentoMsgrListWalk with the
+  // live list, resolving the ordered [{cid, unread}]. Re-scrolling the whole list every tick (~40s)
+  // starved the sweep, so this enumerates only on the first tick and every BACKFILL_RESCAN_EVERY ticks
+  // thereafter (to catch new or newly-read chats); otherwise it reuses the cached catalog so a tick spends
+  // its time OPENING chats, not re-scrolling. Restores the list's scroll position whenever it does scroll.
+  // The chat list's scroller ([role=grid][aria-label=Chats]), falling back to the first grid, or null.
+  function chatListScroller() {
+    var grid = q(document, '[role="grid"][aria-label="Chats"]') || q(document, '[role="grid"]');
+    return nearestScroller(grid);
+  }
+
+  function enumerateForBackfill() {
+    backfillSweeps++;
+    if (backfillCatalog && backfillSweeps % BACKFILL_RESCAN_EVERY !== 0) {
+      return Promise.resolve(backfillCatalog);
+    }
+    var el = chatListScroller();
+    var env = scrollEnv(el);
+    // Scroll the LAST rendered conversation row into view to load the next window -- setting scrollTop on a
+    // guessed scrollable ancestor did not move the live list (the first scrollable ancestor is not the list's);
+    // scrollIntoView on a real row element does (a2795 QE B05, Prime's live method).
+    env.scrollDown = function () {
+      var links = listLinks();
+      var last = links.length ? links[links.length - 1] : null;
+      if (last && last.scrollIntoView) last.scrollIntoView({ block: "end" });
+      else if (el) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+    };
+    // A fixed settle: the virtualized list's scrollHeight barely moves, so the scrollHeight-stability wait
+    // returned too early. Give the next window ~900ms to render (Prime's live timing).
+    env.settle = function () { return new Promise(function (resolve) { setTimeout(resolve, LIST_WALK_SETTLE_MS); }); };
+    env.visibleConvs = visibleConvs;
+    return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
+      backfillCatalog = r.convs;
+      postMessengerInboxSweep(r); // only acts when the walk reached the bottom on its own (A01)
+      return r.convs;
+    });
+  }
+
+  // Resolve true once ``cid`` is the open conversation and at least one article has rendered, or false
+  // after the cap -- so a row that won't open is skipped rather than hanging the sweep.
+  function settleOpen(cid) {
+    return new Promise(function (resolve) {
+      var ticks = 0;
+      (function poll() {
+        if (openConvId() === cid && q(document, '[role="main"] [role="article"]')) { resolve(true); return; }
+        if (++ticks >= BACKFILL_OPEN_TICKS) { resolve(false); return; }
+        setTimeout(poll, BACKFILL_SETTLE_MS);
+      })();
+    });
+  }
+
+  // Scroll the virtualized Chats list (bounded) until conversation ``cid``'s row renders, resolving its
+  // anchor or null. Only ~21 rows exist in the DOM at once, so a row deeper in the catalog must be scrolled
+  // in before it can be acted on -- the row menu (archive/mute/delete), the open-to-react/reply path and the
+  // sweep all need it (a2795 live-QE #16). Does NOT click: a row-menu action must not open the chat (that
+  // would mark it read).
+  function scrollRowIntoView(cid) {
+    var el = chatListScroller();
+    // Start the hunt at the TOP of the list, then scan DOWN: the row may be ABOVE where the list currently
+    // sits (e.g. the 2nd row while the tab is parked mid-list), and scanning only downward from the current
+    // position would never reach it (a2795 live-QE #16b). The caller restores the list's scroll afterwards.
+    if (el) el.scrollTop = 0;
+    return new Promise(function (resolve) {
+      var hops = 0;
+      function reach() {
+        var a = convAnchor(cid);
+        if (a) { resolve(a); return; }
+        if (!el || hops >= BACKFILL_SCROLL_HOPS || el.scrollTop + el.clientHeight >= el.scrollHeight) {
+          resolve(null); return;
+        }
+        hops++;
+        el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+        setTimeout(reach, BACKFILL_SETTLE_MS);
+      }
+      // Let the reset-to-top virtualise its rows in before the first check (an immediate check would read
+      // the pre-reset DOM); when there's no scroller, check synchronously.
+      if (el) setTimeout(reach, BACKFILL_SETTLE_MS); else reach();
+    });
+  }
+
+  // Open a conversation by clicking its list row, scrolling the virtualized list to surface it first.
+  // Resolves whether it opened; nudges an add-only scrape when it does.
+  function openConvRow(cid) {
+    return scrollRowIntoView(cid).then(function (a) {
+      if (!a) return false;
+      try { a.click(); } catch (e) { void e; return false; }
+      return settleOpen(cid).then(function (ok) {
+        if (ok) harvest();
+        return ok;
+      });
+    });
+  }
+
+  // Return Scott to the conversation that was open when the sweep began (or leave the list view when none
+  // was). Clicks only that conversation's row.
+  function restoreConv(cid) {
+    if (!cid) return Promise.resolve(false);
+    var a = convAnchor(cid);
+    if (!a) return Promise.resolve(false);
+    try { a.click(); } catch (e) { void e; return Promise.resolve(false); }
+    return settleOpen(cid);
+  }
+
+  // Counts-only gate diag: WHY a backfill tick did or didn't run, so a sweep that never fires is
+  // diagnosable without reading any conversation. ``reason`` is a NUMBER (diag string values are redacted
+  // to their length, so a code stays readable): 0 run, 1 busy, 2 walking, 3 viewing, 4 no-list, 5 no-lease.
+  // ``links`` is how many list rows are rendered now.
+  function backfillGate(reason, links) {
+    chrome.runtime.sendMessage(
+      { type: "BENTO_DIAG", diag: { type: "messenger-backfill-gate", reason: reason, links: links, host: location.host } },
+      function () { void chrome.runtime.lastError; }
+    );
+  }
+
+  // Ask the background worker for the single-tab backfill lease. Only the granted tab runs, so several
+  // open Messenger tabs don't open the same chats at once; a stale tab (old code) never claims, so it can
+  // neither hold nor block the lease. Resolves false on any messaging error (then this tab stands down).
+  function claimBackfillLease() {
+    return new Promise(function (resolve) {
+      try {
+        chrome.runtime.sendMessage({ type: "BENTO_MSGR_BACKFILL_CLAIM" }, function (resp) {
+          void chrome.runtime.lastError;
+          resolve(!!(resp && resp.granted));
+        });
+      } catch (e) { void e; resolve(false); }
+    });
+  }
+
+  // One backfill sweep: only while Scott is away, never during a walk-back, only once the list has
+  // rendered, and only in the tab that holds the lease. EVERY tick reports a counts-only gate diag
+  // (reason it skipped, or "run"), then the sweep reports opened / unread-skipped / view-restored.
+  function runBackfill() {
+    // Watchdog: a sweep that set ``backfilling`` but never cleared it (a hung await in a walk/open, or a
+    // throw that skipped the clear) would wedge the backfill forever. If one has been "busy" past the
+    // watchdog, release it so the next tick runs -- a hung promise isn't making progress anyway.
+    if (backfilling && Date.now() - backfillStartedAt > BACKFILL_WATCHDOG_MS) backfilling = false;
+    // Numeric reason codes (see backfillGate): 1 busy, 2 walking, 3 viewing, 4 no-list, 6 action-in-flight,
+    // -1 = proceed. An action running in this tab holds the backfill: a sweep that navigated away mid-action
+    // would close the row menu / swap the open thread and break the write (a2795 live-QE #17).
+    var reason = backfilling ? 1 : walkingBack ? 2 : userViewing() ? 3 : !listLinks().length ? 4 : actionBusy ? 6 : -1;
+    if (reason >= 0) { backfillGate(reason, listLinks().length); return; }
+    backfilling = true; // reserve locally so overlapping ticks don't double-claim
+    backfillStartedAt = Date.now();
+    var listEl = chatListScroller();
+    var listTop = listEl ? listEl.scrollTop : 0; // return the list to where he left it, scroll and all
+    // Whatever happens below -- lease denied, sweep resolved, or a rejection anywhere -- ``backfilling``
+    // MUST clear, so the final then(clear, clear) is the single, unmissable release of the busy flag.
+    claimBackfillLease().then(function (granted) {
+      if (!granted) { backfillGate(5, listLinks().length); return; }
+      backfillGate(0, listLinks().length);
+      var env = {
+        focused: userViewing,
+        currentCid: openConvId,
+        enumerate: enumerateForBackfill,
+        done: function (cid) { return !!backfillDone[cid]; },
+        markDone: function (cid) { backfillDone[cid] = true; },
+        openConv: openConvRow,
+        walkBack: function () { return walkBackPass(BACKFILL_WALK_STEPS); }, // shallow: breadth over depth
+        restore: function (cid) {
+          return Promise.resolve(restoreConv(cid)).then(function (r) {
+            if (listEl) listEl.scrollTop = listTop; // restore the list scroll the open-hunt moved
+            return r;
+          });
+        }
+      };
+      return bentoMsgrBackfill(env, BACKFILL_MAX_CONVS).then(function (r) {
+        chrome.runtime.sendMessage(
+          { type: "BENTO_DIAG", diag: { type: "messenger-backfill", opened: r.opened, skippedUnread: r.skippedUnread, restored: r.restored ? 1 : 0, catalog: backfillCatalog ? backfillCatalog.length : 0, host: location.host } },
+          function () { void chrome.runtime.lastError; }
+        );
+      });
+    }).then(function () { backfilling = false; }, function (err) {
+      backfilling = false;
+      // A swept-but-FAILED run (a rejection in enumerate/open/walk-back) is surfaced as a content-free diag
+      // -- a numeric flag, never the error text -- so a broken sweep is observable instead of silently
+      // dropped, while staying within the counts-only diagnostics contract.
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-backfill", failed: 1, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+      void err;
+    });
+  }
+  setInterval(runBackfill, BACKFILL_INTERVAL_MS);
+  setTimeout(runBackfill, 15000); // a first gate diag ~15s after load, not a minute and a half later
+
+  // --- Write channel: the conversation's own row menu (archive / mark-unread / mute) ---------------
+  // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
+  // messenger_thread_id and a dry_run flag. We open that conversation's "More options for <name>" menu and
+  // actuate the labelled item -- but on dry_run we only FIND and label-check it, never click, so a write is
+  // confirmed on the live page before it ever touches Scott's account. It never opens a chat (that would
+  // mark it read) and never clicks by position. Not ready / row not rendered -> retry (the server holds).
+  var APPLY_MENU_SETTLE_MS = 80;
+  var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
+
+  function clickControl(el) {
+    try { el.click(); return true; } catch (e) { void e; return false; }
+  }
+
+  function closeMenu() {
+    try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (e) { void e; }
+  }
+
+  // Click a SEQUENCE of dialog buttons in order (the "Report spam" flow's Other -> Spam -> Submit),
+  // each in the current [role=dialog] after a settle, resolving 0 once all land or 6 the moment one is
+  // missing (the flow changed shape -- stop rather than click a wrong button). Only ever reached with
+  // dry_run off, so every click here is a real, Scott-initiated outbound report.
+  function walkDialogSteps(steps, i, resolve) {
+    if (i >= steps.length) { resolve(0); return; }
+    setTimeout(function () {
+      var dialog = q(document, '[role="dialog"]');
+      var btn = dialog ? controlMatching(dialog, steps[i]) : null;
+      if (!btn || !clickControl(btn)) { closeMenu(); resolve(6); return; }
+      walkDialogSteps(steps, i + 1, resolve);
+    }, APPLY_MENU_SETTLE_MS);
+  }
+
+  // Drive one conversation's row-menu action, resolving a result CODE: 0 clicked, 1 found-not-clicked
+  // (dry-run), 2 control-not-found, 3 row-not-rendered (hold/retry), 4 menu-failed, 6 confirm-not-actuated.
+  // Hovers the row (the "More options" control is hover-revealed), opens its menu, label-checks the item,
+  // then clicks it (and, for a confirm-gated control, its dialog button) -- or, on dry_run, finds and
+  // verifies it but never clicks. Matches only label PREFIXES (never the name), never opens the chat.
+  function driveRowAction(cid, control, dryRun) {
+    // Scroll the virtualized list to surface the row before acting (it may be below the ~21-row window), and
+    // put the list back where Scott had it once we're done so a row action doesn't scroll his sidebar away.
+    var scroller = chatListScroller();
+    var startTop = scroller ? scroller.scrollTop : 0;
+    function restoreScroll() { if (scroller) scroller.scrollTop = startTop; }
+    return scrollRowIntoView(cid).then(function (a) {
+      var row = a && a.closest ? a.closest('[role="row"]') : null;
+      if (!row) { restoreScroll(); return 3; } // not in the catalog / list won't surface it -> hold and retry
+      try {
+        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
+          row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
+        });
+      } catch (e) { void e; }
+      return new Promise(function (resolve) {
+        setTimeout(function () {
+          var more = controlMatching(row, /^\s*more options for /i);
+          if (!more || !clickControl(more)) { resolve(4); return; }
+          setTimeout(function () {
+            var menu = q(document, '[role="menu"]');
+            var item = menu ? controlMatching(menu, control.label, control.exclude) : null;
+            if (!item) { closeMenu(); resolve(menu ? 2 : 4); return; }
+            if (dryRun) { closeMenu(); resolve(1); return; } // found + label-checked, but DON'T click
+            if (!clickControl(item)) { closeMenu(); resolve(4); return; }
+            // A multi-step action (Report spam): walk its dialog sequence. dry-run never reaches here.
+            if (control.steps) { walkDialogSteps(control.steps, 0, resolve); return; }
+            if (!control.confirm) { resolve(0); return; }
+            // A confirm-gated action (Delete chat): actuate the follow-up dialog's button, bounded. The
+            // dry-run path above never reaches here, so a destructive confirm is only ever clicked for real.
+            setTimeout(function () {
+              var dialog = q(document, '[role="dialog"]');
+              var btn = dialog ? controlMatching(dialog, control.confirm) : null;
+              if (!btn) { closeMenu(); resolve(6); return; } // the menu item clicked but the confirm didn't appear
+              resolve(clickControl(btn) ? 0 : 6);
+            }, APPLY_MENU_SETTLE_MS);
+          }, APPLY_MENU_SETTLE_MS);
+        }, APPLY_MENU_SETTLE_MS);
+      }).then(function (code) { restoreScroll(); return code; });
+    });
+  }
+
+  // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
+  // messenger_thread_id, a verb and a dry_run flag. Serialise them (each opens the one row menu, so parallel
+  // would fight over it); not ready (no list) -> hold everything (retry). One counts-only diag per action.
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_APPLY_ACTIONS") return undefined;
+    var list = Array.isArray(message.actions) ? message.actions : [];
+    if (!listLinks().length) {
+      try {
+        sendResponse({ results: list.map(function (a) { return { id: a.id, ok: false, retry: true, error: "messenger tab not ready" }; }) });
+      } catch (e) { void e; }
+      return true;
+    }
+    actionBusy = true; // pause the backfill so it can't navigate this tab mid-action (a2795 live-QE #17)
+    var out = [];
+    list.reduce(function (chain, act) {
+      return chain.then(function () {
+        var control = bentoMsgrActionControl(act.action);
+        var code = control ? control.code : -1;
+        function report(result, ok, retry, error) {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: { type: "messenger-action", action: code, result: result, dry: act.dry_run ? 1 : 0, host: location.host } },
+            function () { void chrome.runtime.lastError; }
+          );
+          out.push({ id: act.id, ok: ok, retry: retry, error: error });
+        }
+        if (!act.messenger_thread_id || !control) { report(5, false, false, "unsupported messenger action"); return undefined; }
+        return driveRowAction(act.messenger_thread_id, control, !!act.dry_run).then(function (result) {
+          var ok = result === 0 || result === 1; // a dry-run that FOUND the control counts as handled
+          // Hold (retry), don't fail: a row not rendered (3), and on a DRY-RUN a control not found (2) -- the
+          // menu may just not have opened yet; a dry-run must never be burned by a transient miss (#17).
+          var retry = result === 3 || (!!act.dry_run && result === 2);
+          report(result, ok, retry, ok ? "" : "messenger control not actuated");
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      actionBusy = false;
+      try { sendResponse({ results: out }); } catch (e) { void e; }
+    }, function () {
+      // The apply chain rejected: clear the gate, emit a content-free failure flag, and still answer the caller
+      // with whatever was handled so the request has an explicit outcome rather than a dropped error (gatehouse).
+      actionBusy = false;
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-apply", failed: 1, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+      try { sendResponse({ results: out }); } catch (e) { void e; }
+    });
+    return true; // keep the channel open for the async reply
+  });
+
+  // --- Reply via the Lexical composer (the sends channel) ------------------------------------------
+  // A Bento reply rides the normal sends channel: Scott arms it with Send, so nothing auto-sends -- a
+  // reply is his to try. We open the target conversation, type the body into its Lexical composer with
+  // execCommand insertText (never by setting innerText), press Enter, and confirm the composer CLEARED
+  // (Messenger clears it only on a real send) -- failing safe otherwise, so a reply never lands in the
+  // wrong place or reports a false send. Never clicks "Send a like"/voice by position.
+  function messengerComposer() {
+    return q(document, '[role="main"] [role="textbox"][contenteditable="true"][data-lexical-editor]')
+      || q(document, '[role="main"] [role="textbox"][contenteditable="true"]');
+  }
+
+  // Select the composer's whole contents so an insert REPLACES any stale draft. focus()+selectAll put the
+  // caret nowhere inside the Lexical box (selectAll then selected the whole page), so insertText reported
+  // success but landed nothing; a Range over the box's own nodes places the selection inside it, which both
+  // clears old text on replace and gives insertText/beforeinput a caret to write at (a2795 C01).
+  function selectComposerContents(box) {
+    var sel = window.getSelection();
+    var range = document.createRange();
+    range.selectNodeContents(box);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  // Run ``act(cid)`` with conversation ``cid`` open: now if the DOM PROVES it is, else click its row first and
+  // re-prove. ``onNoOpen()`` supplies the result when the row won't open or identity can't be proven. Shared by
+  // reply and react. Identity is proven from the rendered pane, never the URL (a2795 Sev1 CRITICAL, finding
+  // r5090524145): the URL can name ``cid`` while the pane still shows the previous chat, so typing or reacting
+  // then would hit the WRONG conversation -- a reply could go to the wrong recipient. Fail safe instead.
+  function withOpenConversation(cid, act, onNoOpen) {
+    if (provenOpenConvId() === cid) return Promise.resolve(act(cid));
+    return openConvRow(cid).then(function (ok) {
+      return ok && provenOpenConvId() === cid ? act(cid) : onNoOpen();
+    });
+  }
+
+  function sendMessengerReply(draft) {
+    var tid = (draft && typeof draft.thread_id === "string") ? draft.thread_id : "";
+    var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : "";
+    var body = (draft && draft.body) || "";
+    var replyToSmid = (draft && draft.reply_to_message_id) || "";
+    var recipient = ((draft && draft.to) || "").trim();
+    if (!cid && !recipient) return Promise.resolve({ ok: false, error: "no messenger conversation id" });
+    if (!body.trim()) return Promise.resolve({ ok: false, error: "empty reply" });
+    // M04 direct reply: drive Messenger's OWN Reply on the exact bubble so the sent message quotes it. The
+    // conversation is already proven open (withOpenConversation); prove the bubble too by finding the article
+    // whose data-message-id hashes to the target id, hover it, click its Reply action, then type+send through
+    // the caret-safe insert. Fail safe (never type into a plain composer) when the bubble can't be found.
+    function openReplyThenSend() {
+      var art = findArticleByMid(cid, replyToSmid);
+      if (!art) return Promise.resolve({ ok: false, error: "the message to reply to is not rendered" });
+      return new Promise(function (resolve) {
+        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
+          try { art.dispatchEvent(new MouseEvent(t, { bubbles: true })); } catch (e) { void e; }
+        });
+        setTimeout(function () {
+          var btn = controlMatching(art, /^\s*reply\b/i); // "Reply" or "Reply to <name>", not "Replying"
+          if (!btn || !clickControl(btn)) { resolve({ ok: false, error: "Messenger reply control not found" }); return; }
+          setTimeout(function () { typeAndSend().then(resolve); }, APPLY_MENU_SETTLE_MS);
+        }, APPLY_MENU_SETTLE_MS);
+      });
+    }
+    function typeAndSend() {
+      var box = messengerComposer();
+      if (!box) return Promise.resolve({ ok: false, error: "Messenger composer not found" });
+      return new Promise(function (resolve) {
+        box.focus();
+        var before = box.innerText || box.textContent || "";
+        try {
+          selectComposerContents(box);
+          document.execCommand("insertText", false, body);
+        } catch (e) { void e; resolve({ ok: false, error: "could not type into Messenger" }); return; }
+        function pressEnter() {
+          ["keydown", "keypress", "keyup"].forEach(function (t) {
+            box.dispatchEvent(new KeyboardEvent(t, { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 }));
+          });
+          setTimeout(function () {
+            var after = bentoMsgrNormText((messengerComposer() || {}).innerText || "");
+            resolve(after ? { ok: false, error: "Messenger did not accept the send (composer not cleared)" } : { ok: true, error: "" });
+          }, 900);
+        }
+        setTimeout(function () {
+          if (bentoMsgrComposerLanded(before, box.innerText || box.textContent || "", body)) { pressEnter(); return; }
+          // execCommand didn't land: dispatch a beforeinput insertText intent, which Lexical also honours,
+          // with the box contents still selected so it replaces rather than appends (a2795 C01 fallback).
+          try {
+            selectComposerContents(box);
+            box.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: body, bubbles: true, cancelable: true }));
+          } catch (e) { void e; }
+          setTimeout(function () {
+            if (!bentoMsgrComposerLanded(before, box.innerText || box.textContent || "", body)) {
+              resolve({ ok: false, error: "text did not land in the Messenger composer" }); return;
+            }
+            pressEnter();
+          }, 300);
+        }, 400);
+      });
+    }
+    // M03 new message: no existing conversation, only a recipient NAME. Open Messenger's New message, search by
+    // name, require EXACTLY ONE result whose name matches, open it, prove the opened pane is that person from
+    // the DOM, then type + send. Fail safe at every step -- never message a near or wrong match, and never type
+    // before the identity is proven. The exact search DOM is confirmed against the live page during QA.
+    function composeNewChat() {
+      var opener = controlMatching(document, /^\s*new message\s*$/i);
+      if (!opener || !clickControl(opener)) {
+        return Promise.resolve({ ok: false, error: "could not open Messenger New message" });
+      }
+      return new Promise(function (resolve) {
+        setTimeout(function () {
+          var field = q(document, '[role="dialog"] [contenteditable="true"]')
+            || q(document, '[role="dialog"] input[type="text"]')
+            || q(document, 'input[aria-label^="To" i]');
+          if (!field) { resolve({ ok: false, error: "Messenger recipient search not found" }); return; }
+          if (typeof field.value === "string") {
+            field.focus();
+            field.value = recipient;
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+          } else {
+            field.focus();
+            selectComposerContents(field);
+            try { document.execCommand("insertText", false, recipient); } catch (e) { void e; }
+          }
+          setTimeout(function () {
+            var want = recipient.replace(/\s+/g, " ").trim().toLowerCase();
+            var opts = document.querySelectorAll('[role="dialog"] [role="option"], [role="dialog"] [role="listitem"]');
+            var matches = [];
+            for (var i = 0; i < opts.length; i++) {
+              var nm = (text(opts[i]) || "").replace(/\s+/g, " ").trim().toLowerCase();
+              if (nm === want || nm.indexOf(want + " ") === 0) matches.push(opts[i]);
+            }
+            if (matches.length !== 1 || !clickControl(matches[0])) {
+              resolve({ ok: false, error: "no single exact Messenger match for the recipient" });
+              return;
+            }
+            setTimeout(function () {
+              var logEl = document.querySelector('[aria-label^="Messages in conversation "]');
+              var proven = bentoMsgrLogName(logEl ? attr(logEl, "aria-label") : "").replace(/\s+/g, " ").trim().toLowerCase();
+              if (!proven || (proven !== want && proven.indexOf(want) !== 0)) {
+                resolve({ ok: false, error: "could not prove the opened chat is the recipient" });
+                return;
+              }
+              typeAndSend().then(resolve);
+            }, APPLY_MENU_SETTLE_MS);
+          }, LIST_WALK_SETTLE_MS);
+        }, APPLY_MENU_SETTLE_MS);
+      });
+    }
+    if (!cid) return composeNewChat();
+    return withOpenConversation(cid, replyToSmid ? openReplyThenSend : typeAndSend, function () {
+      return { ok: false, error: "could not open the conversation to reply" };
+    });
+  }
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_SEND_MESSENGER") return undefined;
+    actionBusy = true; // pause the backfill: it must not navigate this tab while the reply opens/types/sends (#12)
+    sendMessengerReply(message.draft || {}).then(function (r) {
+      actionBusy = false;
+      try { sendResponse(r); } catch (e) { void e; }
+    }, function () {
+      actionBusy = false;
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-send", failed: 1, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+      try { sendResponse({ ok: false, error: "messenger reply failed" }); } catch (e) { void e; }
+    });
+    return true; // async response
+  });
+
+  // --- React with an emoji (a message-level write, his to try) --------------------------------------
+  // Scott picks one of the six quick reactions in Bento; we hover the message bubble, open its "Messages
+  // reactions" menu and click the matching emoji -- or, on dry_run, find it and stop. The bubble's own
+  // data-message-id is hashed into the stored source_message_id, so we re-scan the open log and match by
+  // recomputing that hash. An ADD never clicks an already-checked item (that would unreact); a REMOVE
+  // (req.remove) clicks the checked item on purpose -- Messenger toggles a reaction off -- and confirms the
+  // pill is gone. Every exit closes the picker (Escape, then verify gone), a left-open menu being a QE bug
+  // (batch 10). We NEVER react by position. A synthetic Escape hides the menu but can leave the node behind.
+  function reactionsMenu() {
+    return q(document, '[role="menu"][aria-label="Messages reactions"]');
+  }
+
+  // The open conversation's [role=article] whose data-message-id hashes to ``sourceMessageId``, or null.
+  function findArticleByMid(cid, sourceMessageId) {
+    var log = q(document, '[role="main"] [role="log"]');
+    var arts = log && log.querySelectorAll ? log.querySelectorAll('[role="article"]') : [];
+    for (var i = 0; i < arts.length; i++) {
+      var mid = articleMid(arts[i]);
+      if (mid && "M" + cid + "_" + bentoMsgrHash(mid) === sourceMessageId) return arts[i];
+    }
+    return null;
+  }
+
+  // Result codes (counts-only diag): 0 reacted, 1 dry-run found, 2 already-reacted (add no-op), 3 not-in-menu,
+  // 4 react-control-not-found, 5 message-not-rendered, 6 could-not-open-conversation, 7 unsupported-emoji,
+  // 8 reaction removed (pill confirmed gone), 9 nothing-to-remove (remove no-op), 10 removal-not-confirmed
+  // (clicked but the pill still shows -> the web pill rolls back). Codes 8-10 are the remove path (batch 10):
+  // 2 is never reused as success for a removal.
+  function reactToMessage(req) {
+    var tid = (req && req.thread_id) || "";
+    var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : "";
+    var smid = (req && req.source_message_id) || "";
+    var emoji = (req && req.emoji) || "";
+    var dry = !!(req && req.dry_run);
+    var remove = !!(req && req.remove);
+    if (!cid || !smid) return Promise.resolve({ ok: false, result: 6, error: "no messenger message target" });
+    if (MESSENGER_REACTIONS.indexOf(emoji) === -1) return Promise.resolve({ ok: false, result: 7, error: "unsupported reaction emoji" });
+    // Every resolve goes through here so the picker is always closed on the way out: Escape, settle, and a
+    // second Escape if the menu is still visible (the stuck-picker bug). Resolves with the computed result.
+    function settle(resolve, result, ok, error) {
+      closeMenu();
+      setTimeout(function () {
+        if (reactionsMenu()) closeMenu();
+        resolve({ ok: ok, result: result, error: error || "" });
+      }, APPLY_MENU_SETTLE_MS);
+    }
+    function doReact() {
+      var art = findArticleByMid(cid, smid);
+      return new Promise(function (resolve) {
+        if (!art) { settle(resolve, 5, false, "message not rendered"); return; }
+        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
+          try { art.dispatchEvent(new MouseEvent(t, { bubbles: true })); } catch (e) { void e; }
+        });
+        setTimeout(function () {
+          var btn = controlMatching(art, /^\s*react with an emoji\s*$/i);
+          if (!btn || !clickControl(btn)) { settle(resolve, 4, false, "react control not found"); return; }
+          setTimeout(function () {
+            var found = bentoMsgrReactionItem(reactionsMenu(), emoji);
+            if (!found) { settle(resolve, 3, false, "reaction not offered"); return; }
+            if (remove) {
+              if (!found.checked) { settle(resolve, 9, true, ""); return; } // the emoji isn't ours -> nothing to remove
+              if (dry) { settle(resolve, 1, true, ""); return; } // found our checked reaction, no click
+              if (!clickControl(found.item)) { settle(resolve, 3, false, "could not click the reaction"); return; }
+              // Confirm the pill is gone before reporting success (Messenger toggled it off).
+              setTimeout(function () {
+                var still = findArticleByMid(cid, smid);
+                var gone = (still ? articleReactions(still) : "").indexOf(emoji) === -1;
+                settle(resolve, gone ? 8 : 10, gone, gone ? "" : "reaction still shown after removal");
+              }, APPLY_REACT_VERIFY_MS);
+              return;
+            }
+            if (found.checked) { settle(resolve, 2, true, ""); return; } // add: already reacted -> never unreact
+            if (dry) { settle(resolve, 1, true, ""); return; } // found + verified, no click
+            var ok = clickControl(found.item);
+            settle(resolve, ok ? 0 : 3, ok, ok ? "" : "could not click the reaction");
+          }, APPLY_MENU_SETTLE_MS);
+        }, APPLY_MENU_SETTLE_MS);
+      });
+    }
+    return withOpenConversation(cid, doReact, function () {
+      return { ok: false, result: 6, error: "could not open the conversation to react" };
+    });
+  }
+
+  // The worker asks each open messenger.com tab what it can see, so it can route a queued action to a tab
+  // that holds the target conversation rather than the first tab found (which might be on /requests/). Reply
+  // with the open conversation id, the conversation ids in the Chats grid, and whether a grid is present at
+  // all -- ids and counts only, never a name or any message text (a2795 live-QE #12).
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_MSGR_PROBE") return undefined;
+    var links = listLinks();
+    var rowCids = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < links.length; i++) {
+      var c = bentoMsgrConvIdFromHref(attr(links[i], "href"));
+      if (c && !seen[c]) { seen[c] = true; rowCids.push(c); }
+    }
+    try {
+      sendResponse({ ok: true, openCid: openConvId(), rowCids: rowCids, hasGrid: links.length > 0 });
+    } catch (e) { void e; }
+    return true;
+  });
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_REACT_MESSENGER") return undefined;
+    actionBusy = true; // pause the backfill so it can't navigate away while we open the thread and react (#17)
+    reactToMessage(message.react || {}).then(function (r) {
+      actionBusy = false;
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-react", result: r.result, dry: (message.react && message.react.dry_run) ? 1 : 0, remove: (message.react && message.react.remove) ? 1 : 0, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+      try { sendResponse(r); } catch (e) { void e; }
+    }, function () {
+      actionBusy = false;
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-react", failed: 1, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+      try { sendResponse({ ok: false, result: -1, error: "messenger react failed" }); } catch (e) { void e; }
+    });
+    return true; // async response
+  });
 
   Bento.start("messenger", scrapeMessenger);
 })();
@@ -628,15 +2348,43 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     hash: bentoMsgrHash,
     convIdFromHref: bentoMsgrConvIdFromHref,
+    hrefIsE2ee: bentoMsgrHrefIsE2ee,
     parseWhen: bentoMsgrParseWhen,
+    parseAge: bentoMsgrParseAge,
+    tsOf: bentoMsgrTs,
+    parseAriaLabel: bentoMsgrParseAriaLabel,
+    parseConvHeader: bentoMsgrParseConvHeader,
+    proveOpenThread: bentoMsgrProveOpenThread,
+    hrefIsNavTrap: bentoMsgrHrefIsNavTrap,
+    isChatListAnchor: bentoMsgrIsChatListAnchor,
+    logName: bentoMsgrLogName,
+    isUnreadLabel: bentoMsgrIsUnreadLabel,
+    normText: bentoMsgrNormText,
+    composerLanded: bentoMsgrComposerLanded,
+    isPlaceholderName: bentoMsgrIsPlaceholderName,
+    sanitizeNameList: bentoMsgrSanitizeNameList,
+    parseDay: bentoMsgrParseDay,
+    parseAriaTime: bentoMsgrParseAriaTime,
+    isTimeLabel: bentoMsgrIsTimeLabel,
+    pickText: bentoMsgrPickText,
+    cleanName: bentoMsgrCleanName,
+    subjectOf: bentoMsgrSubjectOf,
     removalFloor: bentoMsgrRemovalFloor,
     removalPass: bentoMsgrRemovalPass,
     scrapeDiag: bentoMsgrScrapeDiag,
-    firstLineOf: bentoMsgrFirstLineOf,
     toSnippet: bentoMsgrToSnippet,
     listRow: bentoMsgrListRow,
     messageRow: bentoMsgrMessageRow,
     collect: bentoMsgrCollect,
+    walkBack: bentoMsgrWalkBack,
+    listWalk: bentoMsgrListWalk,
+    backfill: bentoMsgrBackfill,
+    actionControl: bentoMsgrActionControl,
+    reactionItem: bentoMsgrReactionItem,
+    parseReactions: bentoMsgrParseReactions,
+    isPending: bentoMsgrIsPending,
+    REACTIONS: MESSENGER_REACTIONS,
+    requestClass: bentoMsgrRequestClass,
     MESSENGER_ACCOUNT: MESSENGER_ACCOUNT
   };
 }

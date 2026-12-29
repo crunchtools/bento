@@ -9,6 +9,10 @@
 
   let currentDraft = null;
   let editorSaveTimer = null;
+  // Account address -> kind (gmail/slack/messages/messenger), so changing the From account on a NEW message
+  // switches the editor's mode and send path (a2795 M03). Known Messenger conversations for the To-picker.
+  let accountKindByAddress = {};
+  let messengerRecipients = [];
 
   const EDITOR_TITLES = {
     reply: "Reply", reply_all: "Reply all", forward: "Forward", compose: "New message",
@@ -16,6 +20,7 @@
 
   async function populateEditorFrom(selected) {
     editorFrom.textContent = "";
+    accountKindByAddress = {};
     let accounts = [];
     try {
       const res = await getJSON("/api/accounts");
@@ -23,11 +28,33 @@
     } catch (err) { console.warn("Bento: name lookup failed, using selected address", err); }
     if (!accounts.length && selected) accounts = [{ address: selected }];
     accounts.forEach(function (a) {
+      accountKindByAddress[a.address] = a.kind || "gmail";
       const opt = document.createElement("option");
       opt.value = a.address;
       opt.textContent = a.display_name ? a.display_name + " <" + a.address + ">" : a.address;
       if (a.address === selected) opt.selected = true;
       editorFrom.appendChild(opt);
+    });
+  }
+
+  // The source the editor should present. A reply/forward keeps its thread's source; a NEW message follows the
+  // chosen From account, so picking the Messenger account switches to Messenger mode (a2795 M03).
+  function editorFieldSource(d) {
+    return d && d.kind === "compose" ? (accountKindByAddress[editorFrom.value] || "gmail") : (d && d.source) || "gmail";
+  }
+
+  async function loadMessengerRecipients() {
+    try {
+      const res = await getJSON("/api/messenger/recipients");
+      messengerRecipients = (res && res.recipients) || [];
+    } catch (err) { console.warn("Bento: couldn't load Messenger recipients", err); messengerRecipients = []; }
+    const list = document.getElementById("editor-to-list");
+    if (!list) return;
+    list.textContent = "";
+    messengerRecipients.forEach(function (r) {
+      const opt = document.createElement("option");
+      opt.value = r.name;
+      list.appendChild(opt);
     });
   }
 
@@ -37,20 +64,30 @@
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
-    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Bento never opens the
-    // editor for a read-only Messages/Messenger thread, but hide the fields for any chat draft defensively.
-    const chat = bentoIsChatSource(d.source);
-    // Slack posts into the open thread via the Slack tab; Messages and Messenger are read-only and never send.
-    editorStatus.textContent = d.source === "slack"
+    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Messenger replies use the
+    // inline chat composer; Slack still uses this overlay. A NEW Messenger message DOES need a recipient, so
+    // for that one case To stays visible as a contact picker (a2795 M03) while Cc/Subject stay hidden.
+    const source = editorFieldSource(d);
+    const chat = bentoIsChatSource(source);
+    const messengerCompose = source === "messenger" && d.kind === "compose";
+    editorStatus.textContent = source === "slack"
       ? "Open this Slack thread in your Slack tab, then Send."
-      : d.source === "messages"
-        ? "Messages is read-only — you can't send texts from Bento."
-        : d.source === "messenger"
-          ? "Messenger is read-only — you can't send messages from Bento."
+      : source === "messenger"
+        ? "Sent through your open Messenger tab."
+        : source === "messages"
+          ? "Messages is read-only — you can't send texts from Bento."
           : "";
-    editorTo.closest(".bento-editor__row").hidden = chat;
+    editorTo.closest(".bento-editor__row").hidden = chat && !messengerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
+    // Messenger compose: To is a picker over known conversations (datalist); other modes are free text.
+    if (messengerCompose) {
+      editorTo.setAttribute("list", "editor-to-list");
+      editorTo.placeholder = "Who to message";
+    } else {
+      editorTo.removeAttribute("list");
+      editorTo.placeholder = "";
+    }
   }
 
   async function openEditor(kind, threadId) {
@@ -75,8 +112,20 @@
   async function showEditorFor(d) {
     currentDraft = d;
     await populateEditorFrom(d.account);
+    if (editorFieldSource(d) === "messenger") await loadMessengerRecipients();
     fillEditorFields(d);
     openOverlay(editorView, editorPanel);
+  }
+
+  // Changing the From account on a NEW message re-derives the mode (and source) from the chosen account, so
+  // picking the Messenger account turns the form into a Messenger compose with a contact picker (a2795 M03).
+  async function onEditorFromChange() {
+    if (currentDraft && currentDraft.kind === "compose") {
+      currentDraft.source = accountKindByAddress[editorFrom.value] || "gmail";
+      if (currentDraft.source === "messenger" && !messengerRecipients.length) await loadMessengerRecipients();
+      fillEditorFields(currentDraft);
+    }
+    scheduleEditorSave();
   }
 
   function scheduleEditorSave() {
@@ -91,6 +140,9 @@
     try {
       const d = await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, {
         account: editorFrom.value,
+        // A NEW message's source follows the chosen From account, so a Messenger compose is stored (and sent)
+        // as Messenger rather than defaulting to gmail (a2795 M03).
+        source: editorFieldSource(currentDraft),
         to: editorTo.value,
         cc: editorCc.value,
         subject: editorSubject.value,
@@ -148,6 +200,19 @@
       showToast("Add a recipient first.", "danger");
       return;
     }
+    // Messenger compose: resolve the To name to an existing conversation so the send goes INTO that thread; a
+    // name Bento has never seen leaves thread_id empty and carries the name, and the extension runs Messenger's
+    // own New-message search (exact single match only, else fail safe). (a2795 M03)
+    if (editorFieldSource(currentDraft) === "messenger" && currentDraft.kind === "compose") {
+      const name = editorTo.value.trim().toLowerCase();
+      const match = messengerRecipients.find(function (r) { return (r.name || "").toLowerCase() === name; });
+      try {
+        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: match ? match.thread_id : "" });
+      } catch (err) {
+        showToast("Couldn't prepare that message.", "danger");
+        return;
+      }
+    }
     editorSend.disabled = true;
     try {
       // Never arm/send against stale server content: if the save of the user's latest edits
@@ -166,6 +231,20 @@
     } finally {
       editorSend.disabled = false;
     }
+  }
+
+  // Send a chat reply (Messenger/Slack) straight through the draft pipeline, no overlay: create the reply
+  // draft for the thread (the server prefills the account/recipient), set its body, arm a one-time token and
+  // post it to the single send path. Used by the inline chat composer (a2795 live-QE #14); rejects on any
+  // failure so the caller can mark its optimistic pending bubble failed.
+  async function sendChatReply(threadId, body, replyToMessageId) {
+    const d = await postJSON("/api/drafts", { kind: "reply", thread_id: threadId || "" });
+    // reply_to_message_id targets a specific bubble (Messenger "Reply to", a2795 M04); '' is a plain reply
+    // into the thread. The extension drives Messenger's own Reply on that bubble so the sent message quotes it.
+    await postJSON2("PATCH", "/api/drafts/" + d.id,
+      { account: d.account, body: body, reply_to_message_id: replyToMessageId || "" });
+    const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
+    await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
   }
 
   async function discardEditor() {
