@@ -62,6 +62,7 @@ const MESSENGER_MATCH = "https://www.messenger.com/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
+const SLACK_UNREAD_PATH = "/api/slack-unread";
 // Each non-primary inbox category's authoritative membership, derived from the same full inbox read.
 const CATEGORY_TRUTH_PATH = "/api/category-truth";
 // Every inbox category swept from the full read, Primary included: Gmail labels a message with its
@@ -162,6 +163,22 @@ chrome.runtime.onMessage.addListener(function (message) {
     })
   }).catch(function (err) {
     console.warn("Bento: inbox-truth relay failed", err);
+  });
+});
+
+// The Slack content script posts BENTO_SLACK_UNREAD: the sidebar's per-conversation read state
+// ({rows:[{cid,unread}], complete}). Relay to the server, which lights or clears the unread dot on each
+// listed Slack conversation. complete=false (sidebar not found) is forwarded so the server can skip it
+// rather than clearing every dot on a missed scrape.
+chrome.runtime.onMessage.addListener(function (message) {
+  if (!message || message.type !== "BENTO_SLACK_UNREAD") return;
+  const rows = Array.isArray(message.rows) ? message.rows : [];
+  bentoFetch(SLACK_UNREAD_PATH, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rows: rows, complete: message.complete === true })
+  }).catch(function (err) {
+    console.warn("Bento: slack-unread relay failed", err);
   });
 });
 

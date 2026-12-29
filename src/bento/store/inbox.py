@@ -311,6 +311,33 @@ class InboxMixin(_Base):
             self._conn.commit()
         return (added, removed)
 
+    def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
+        """Slack read-state from its own sidebar (the only source that knows it; the read-only web API
+        does not expose unread on Enterprise Grid). ``rows`` is each sidebar conversation the scrape saw
+        as ``(conversation_id, is_unread)``. For each, set/clear ``unread`` on every message of the
+        matching Bento thread -- ``slack:<conversation_id>`` -- so the thread row's ``MAX(unread)`` lights
+        the dot like the other sources. Keyed on the globally-unique conversation id, so the grid-vs-team
+        account id mismatch does not matter, and ONLY conversations the sidebar listed are touched (a
+        conversation scrolled out of view keeps its last-known state rather than being wrongly cleared).
+        A DM / group DM maps to one thread; a channel's thread rows are keyed by root ts, not the channel
+        id, so a channel sidebar entry simply matches nothing. Returns (lit, cleared)."""
+        lit = cleared = 0
+        with self._lock:
+            for cid, is_unread in rows:
+                if not cid:
+                    continue
+                want = 1 if is_unread else 0
+                changed = self._conn.execute(
+                    "UPDATE messages SET unread = ? WHERE source = 'slack' AND thread_id = ? AND unread <> ?",
+                    (want, f"slack:{cid}", want),
+                ).rowcount
+                if is_unread:
+                    lit += changed
+                else:
+                    cleared += changed
+            self._conn.commit()
+        return (lit, cleared)
+
     def set_category_truth(
         self,
         account: str,

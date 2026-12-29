@@ -8,7 +8,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { selfDmTo, bentoSlackThreadGuard } = require("../../extension/chrome/slack-content.js");
+const {
+  selfDmTo,
+  bentoSlackThreadGuard,
+  bentoSlackRowUnread,
+} = require("../../extension/chrome/slack-content.js");
 
 test("selfDmTo: a self-DM titled '<name> (you)' addresses the line to me", () => {
   assert.equal(selfDmTo("dm", "Jordan Example (you)", "Jordan Example"), "me");
@@ -84,4 +88,26 @@ test("a ts draft is never satisfied by an open conversation id (and vice versa)"
   assert.equal(bentoSlackThreadGuard(ROOT, null, DM), "open the Slack thread before sending");
   // The open page is a thread (root ts), but the draft wants a DM: the conversation id doesn't match.
   assert.equal(bentoSlackThreadGuard(DM, ROOT, ""), "open the Slack conversation before sending");
+});
+
+// --- bentoSlackRowUnread: is a sidebar row unread? -------------------------------------------------
+
+test("a visible unread/mention marker makes the row unread", () => {
+  assert.equal(bentoSlackRowUnread("p-channel_sidebar__channel", "general", true), true);
+});
+
+test("an --unread or --mention class modifier makes the row unread", () => {
+  assert.equal(bentoSlackRowUnread("p-channel_sidebar__channel--unread", "general", false), true);
+  assert.equal(bentoSlackRowUnread("p-channel_sidebar__channel--mention", "general", false), true);
+});
+
+test("an aria-label naming unread / a mention / new items makes the row unread", () => {
+  assert.equal(bentoSlackRowUnread("", "Jane Doe, unread", false), true);
+  assert.equal(bentoSlackRowUnread("", "general, 2 new items", false), true);
+  assert.equal(bentoSlackRowUnread("", "team, 1 mention", false), true);
+});
+
+test("a plain read row is not unread", () => {
+  assert.equal(bentoSlackRowUnread("p-channel_sidebar__channel", "general", false), false);
+  assert.equal(bentoSlackRowUnread("", "", false), false);
 });

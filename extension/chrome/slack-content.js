@@ -34,6 +34,18 @@ function bentoSlackThreadGuard(want, openRootTs, openConvId) {
   return openConvId === want ? "" : "open the Slack conversation before sending";
 }
 
+// Whether a sidebar conversation row is UNREAD, pure so it can be unit-tested without a DOM. Slack
+// marks an unread row with a "--unread"/"--mention"/"--highlight" class modifier, an aria-label naming
+// it unread / a mention / new items, or a visible mention/unread badge (``hasMarker``). Best-effort and
+// UNVERIFIED on the live client (selectors shift between Slack versions); a miss only costs a dot, never
+// correctness -- the same bar the Messenger/Messages row-unread reads meet.
+function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
+  if (hasMarker) return true;
+  if (/--unread\b|--mention\b|--highlight\b/.test(String(className || ""))) return true;
+  var label = String(ariaLabel || "").toLowerCase();
+  return label.indexOf("unread") >= 0 || label.indexOf("new item") >= 0 || label.indexOf("mention") >= 0;
+}
+
 (function () {
   "use strict";
 
@@ -306,6 +318,65 @@ function bentoSlackThreadGuard(want, openRootTs, openConvId) {
     }
   }
 
+  // A sidebar row's conversation id: Slack tags the row with data-qa-channel-sidebar-channel-id, else
+  // the channel link's /client/<team>/<cid> href carries it. "" when neither is present.
+  function sidebarConvId(row) {
+    var holder = attr(row, "data-qa-channel-sidebar-channel-id")
+      ? row
+      : q(row, "[data-qa-channel-sidebar-channel-id]");
+    var id = holder ? attr(holder, "data-qa-channel-sidebar-channel-id") : "";
+    if (id) return id;
+    var a = q(row, 'a[href*="/client/"]') || (row.tagName === "A" ? row : null);
+    var m = String((a && attr(a, "href")) || "").match(/\/client\/[^/]+\/([A-Z0-9]+)/i);
+    return m ? m[1] : "";
+  }
+
+  // Read Slack's own sidebar for per-conversation read state (the read-only web API doesn't expose it on
+  // Enterprise Grid). Returns { rows: [{cid, unread}], complete }: complete is false when the sidebar
+  // can't be found, so the server skips rather than clearing every dot on a missed scrape. Only the
+  // conversations the sidebar actually lists are reported; the server leaves the rest untouched.
+  function scrapeSlackSidebar() {
+    var container =
+      q(document, '[data-qa="slack_kit_list"]') ||
+      q(document, ".p-channel_sidebar__list") ||
+      q(document, '[role="tree"]');
+    if (!container) return { rows: [], complete: false };
+    var items = container.querySelectorAll(
+      '[data-qa="virtual-list-item"], .p-channel_sidebar__channel, [role="treeitem"]'
+    );
+    var seen = Object.create(null);
+    var rows = [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var cid = sidebarConvId(it);
+      if (!cid || seen[cid]) continue;
+      seen[cid] = 1;
+      var marker = !!(
+        q(it, '[data-qa="mention_badge"]') ||
+        q(it, ".c-mention_badge") ||
+        q(it, ".p-channel_sidebar__channel--unread") ||
+        q(it, ".p-channel_sidebar__channel--mention")
+      );
+      rows.push({ cid: cid, unread: bentoSlackRowUnread(it.className, attr(it, "aria-label"), marker) });
+    }
+    return { rows: rows, complete: true };
+  }
+
+  // Post the sidebar read state to the server (via the worker, which holds the loopback host permission),
+  // which lights or clears the unread dot on each listed Slack conversation. Fire-and-forget; an
+  // incomplete read is still sent so the server can see (and skip) it. Never throws.
+  function sendSlackSidebarUnread() {
+    try {
+      var s = scrapeSlackSidebar();
+      chrome.runtime.sendMessage(
+        { type: "BENTO_SLACK_UNREAD", rows: s.rows, complete: s.complete },
+        function () { void chrome.runtime.lastError; }
+      );
+    } catch (e) {
+      void e;
+    }
+  }
+
   function scrapeSlack() {
     // Conversation name, tried from most to least specific.
     var channelName =
@@ -435,6 +506,9 @@ function bentoSlackThreadGuard(want, openRootTs, openConvId) {
       }
     }
     sendSlackDiag(messages.length);
+    // Report Slack's own sidebar read state so each conversation shows an unread dot like the other
+    // sources. Independent of the open conversation (the sidebar knows every conversation's state).
+    sendSlackSidebarUnread();
     // account = the stable team id (from Slack's config, reliable now); account_name = the
     // human workspace name for display. Fall back so the account is never blank.
     var teamId = workspaceId();
@@ -557,5 +631,9 @@ function bentoSlackThreadGuard(want, openRootTs, openConvId) {
 
 // Pure helpers for node:test (the browser wiring above is guarded off when there is no window).
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { selfDmTo: bentoSlackSelfDmTo, bentoSlackThreadGuard: bentoSlackThreadGuard };
+  module.exports = {
+    selfDmTo: bentoSlackSelfDmTo,
+    bentoSlackThreadGuard: bentoSlackThreadGuard,
+    bentoSlackRowUnread: bentoSlackRowUnread,
+  };
 }

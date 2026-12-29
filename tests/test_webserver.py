@@ -229,6 +229,44 @@ def test_slack_reply_draft_on_a_derived_thread_has_no_conversation(app: BentoApp
     assert draft["slack_channel"] == ""
 
 
+def _slack_thread_unread(app: BentoApp, thread_id: str) -> bool:
+    threads = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)["threads"]
+    row = next(t for t in threads if t["thread_id"] == thread_id)
+    return bool(row["unread"])
+
+
+def test_slack_unread_lights_and_clears_the_dot_from_the_sidebar(app: BentoApp) -> None:
+    # Slack read-state comes from the extension's sidebar scrape (the web API doesn't expose it on Grid).
+    # A conversation reported unread lights the thread's dot; reported read clears it; a conversation the
+    # scrape didn't list is left as-is; an incomplete read (sidebar not found) changes nothing.
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_slack_thread(app, "D0UNREAD1")
+    _ingest_slack_thread(app, "D0OTHER2")
+    assert _slack_thread_unread(app, "slack:D0UNREAD1") is False
+
+    def post_unread(rows: list[dict], complete: bool = True) -> dict:
+        return json.loads(
+            app.handle(
+                "POST", "/api/slack-unread", None, json.dumps({"rows": rows, "complete": complete}).encode()
+            ).body
+        )
+
+    # Mark D0UNREAD1 unread, leave D0OTHER2 untouched (not listed).
+    assert post_unread([{"cid": "D0UNREAD1", "unread": True}])["applied"] is True
+    assert _slack_thread_unread(app, "slack:D0UNREAD1") is True
+    assert _slack_thread_unread(app, "slack:D0OTHER2") is False
+
+    # Reading it clears the dot.
+    post_unread([{"cid": "D0UNREAD1", "unread": False}])
+    assert _slack_thread_unread(app, "slack:D0UNREAD1") is False
+
+    # An incomplete read (sidebar not found) must not clear a lit dot.
+    post_unread([{"cid": "D0UNREAD1", "unread": True}])
+    assert post_unread([{"cid": "D0UNREAD1", "unread": False}], complete=False)["applied"] is False
+    assert _slack_thread_unread(app, "slack:D0UNREAD1") is True
+
+
 def test_gmail_reply_draft_has_no_slack_channel(app: BentoApp) -> None:
     # The guard is Slack-only: a non-Slack reply never carries a slack_channel.
     _approve_account(app, "gmail", "you@example.com")

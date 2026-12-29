@@ -292,6 +292,30 @@ class SyncMixin(_Base):
         )
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
 
+    def _slack_unread(self, origin: str | None, body: bytes) -> Response:
+        """Slack read-state from the extension's own sidebar scrape -- the only source that knows it, as
+        the read-only web API does not expose per-conversation unread on Enterprise Grid. Body:
+        {rows: [{cid, unread}], complete}. Only a COMPLETE read (the sidebar was actually found) is
+        applied, so a scrape that could not read the sidebar never clears the dots. Each listed
+        conversation's thread is lit or cleared; conversations the scrape did not list are left as-is."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        if parsed.get("complete") is not True:
+            return _json(200, {"applied": False, "skipped": "sidebar read incomplete"}, origin)
+        raw_rows = parsed.get("rows")
+        rows: list[tuple[str, bool]] = []
+        if isinstance(raw_rows, list):
+            for r in raw_rows:
+                cid = r.get("cid") if isinstance(r, dict) else None
+                if isinstance(cid, str) and cid:
+                    rows.append((cid, r.get("unread") is True))
+        if not rows:
+            return _json(200, {"applied": True, "lit": 0, "cleared": 0}, origin)
+        lit, cleared = self._store.set_slack_unread(rows)
+        log.info("slack-unread: %d lit, %d cleared from a %d-conversation sidebar read", lit, cleared, len(rows))
+        return _json(200, {"applied": True, "lit": lit, "cleared": cleared}, origin)
+
     def _category_truth(self, origin: str | None, body: bytes) -> Response:
         """Authoritative membership of ONE inbox category from a COMPLETE #search/category:X in:inbox
         page-through, confirmed by the search box. The seen ids ARE that category's inbox mail: link

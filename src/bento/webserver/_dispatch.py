@@ -238,6 +238,7 @@ class AppBase(_Base):
             "/api/ingest": self._ingest,
             "/api/reconcile": self._reconcile,
             "/api/inbox-truth": self._inbox_truth,
+            "/api/slack-unread": self._slack_unread,
             "/api/category-truth": self._category_truth,
             "/api/label-truth": self._label_truth,
             "/api/drafts-truth": self._drafts_truth,
