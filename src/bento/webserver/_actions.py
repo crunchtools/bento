@@ -278,10 +278,12 @@ class ActionsMixin(_Base):
         return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response:
-        """The extension reports the outcome of each mirrored action. A Gmail refusal is retried a
-        few times, then rolls Bento back. A ``retry`` result (the account's Gmail tab was not ready,
-        so nothing was attempted) is held pending with a backoff instead, and only fails after it
-        has waited out its budget -- so a tab that is briefly not ready never bounces the mail back."""
+        """The extension reports the outcome of each mirrored action. A Messages mirror dry-run probe
+        (the control it WOULD click, not clicked) is logged and the action kept queued. A Gmail refusal
+        is retried a few times, then rolls Bento back. A ``retry`` result (the account's Gmail tab was
+        not ready, so nothing was attempted) is held pending with a backoff instead, and only fails
+        after it has waited out its budget -- so a tab that is briefly not ready never bounces the mail
+        back."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -290,28 +292,30 @@ class ActionsMixin(_Base):
             return _json(400, {"error": "results must be a list"}, origin)
         done = 0
         for item in raw_results:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or isinstance(item.get("id"), bool) or not isinstance(item.get("id"), int):
                 continue
-            raw_id = item.get("id")
-            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
-                continue
-            ok = bool(item.get("ok"))
-            # A not-ready Gmail tab reports retry=true: transient, so hold the action rather than
-            # spending one of its (terminal) refusal tries.
-            retry = bool(item.get("retry"))
+            raw_id = item["id"]
             error = item.get("error")
-            # Item 6 dry-run: the extension reports what it WOULD have stripped; log it for the UI.
+            # Riders, no-ops unless the item carried them: the Gmail @-label dry-run strip log (item 6),
+            # and the Gmail label ids a relabel resolved so the next one need not search. Both store
+            # methods tolerate an empty payload, so no truthiness guard is needed here.
             dry = item.get("dry_run_labels")
-            if isinstance(dry, list) and dry:
+            if isinstance(dry, list):
                 self._store.record_label_mirror_dryrun(raw_id, [p for p in dry if isinstance(p, str)])
-            # A relabel reports the Gmail label ids it resolved, so the next one need not search.
             label_ids = item.get("label_ids")
-            if isinstance(label_ids, dict) and label_ids:
+            if isinstance(label_ids, dict):
                 self._store.record_gmail_label_ids(raw_id, label_ids)
-            if retry:
+            # Terminal step, one of three. dry_run: a Messages mirror probe (not an outcome) -- record it
+            # and keep the action queued. retry: a not-ready Gmail tab, held with a backoff rather than
+            # spending a terminal refusal try. else: the real outcome -- done, or retried then rolled back.
+            if item.get("dry_run") is True:
+                probe = item.get("probe")
+                summary = self._store.note_messages_mirror_dryrun(raw_id, probe if isinstance(probe, dict) else {})
+            elif bool(item.get("retry")):
                 summary = self._store.hold_action_not_ready(raw_id)
             else:
-                summary = self._store.complete_action(raw_id, ok, error if isinstance(error, str) else "")
+                err = error if isinstance(error, str) else ""
+                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err)
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)
@@ -459,6 +463,20 @@ class ActionsMixin(_Base):
         if not account:
             return _json(400, {"error": "account is required"})
         return _json(200, {"recent": self._store.recent_label_mirror(account)})
+
+    def _messages_mirror_recent(self, query: dict[str, list[str]]) -> Response:
+        """The recent Messages archive/read mirror dry-run probes for one account, for the Settings panel:
+        what the mirror would click (role + allow-listed label match) before real clicks are on.
+
+        Request: ``?account=<address>`` (required). Missing -> 400 ``{"error": "account is required"}``.
+        Response 200: ``{"recent": [{"thread_id": str, "at": iso8601, "subject": str, "probe": {"found":
+        bool, "allowed": bool, "verb": "archive"|"read"|"unread"|"", "role": str, "label_hash": str}},
+        ...]}`` newest first (``recent`` is ``[]`` when there are none). The probe is content-free: no
+        conversation name, number or message text, only the control's role and a hash of its aria-label."""
+        account = _str_param(query, "account", "")
+        if not account:
+            return _json(400, {"error": "account is required"})
+        return _json(200, {"recent": self._store.recent_messages_mirror(account)})
 
     def _actions_failures(self, query: dict[str, list[str]]) -> Response:
         """Actions rolled back after a Gmail refusal, newer than ``since`` -- so the UI can toast

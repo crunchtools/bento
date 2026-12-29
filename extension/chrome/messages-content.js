@@ -515,12 +515,81 @@ function bentoMsgNotReadyResults(actions) {
 }
 
 // Which message verb an action maps to for the web client: "archive" drives the conversation's own
-// Archive control; "read"/"unread" drive mark-as-(un)read. Anything else is not mirrored here (the
-// server only ever queues archive/read/unread for Messages). Pure, for node tests.
+// Archive control; "read"/"unread" drive mark-as-(un)read; a Bento "trash" ARCHIVES (Prime's
+// decision -- a trash of a Messages conversation is never a delete in the web client). Anything else
+// is not mirrored here. Pure, for node tests.
 function bentoMsgActionKind(action) {
   if (action === "archive") return "archive";
+  if (action === "trash") return "archive";
   if (action === "read" || action === "unread") return "read";
   return "";
+}
+
+// The pure safety decision for a located control, carrying the ALLOW-LIST. Returns {allowed, verb, role,
+// click}. ``verb`` is matched against the WHOLE normalised label (anchored ^...$), NOT a substring, so a
+// combined/destructive control ("Mark as read and delete", "Delete and archive") yields "" and is refused,
+// and "unarchive" never matches archive. ``click`` is true ONLY when the label is exactly the ``expected``
+// verb AND it is not a ``dryRun`` -- a refused control, a mismatched verb, or a dry-run probe is never
+// clicked. resolveDrive does the DOM; this is the clickable-or-not decision, pulled out to unit-test
+// without a browser. Pure (DOM-free), for node tests.
+function bentoMsgDriveDecision(label, role, expected, dryRun) {
+  var s = String(label || "").trim().replace(/\s+/g, " ").toLowerCase();
+  var verb = /^mark (as )?unread$/.test(s)
+    ? "unread"
+    : /^mark (as )?read$/.test(s)
+      ? "read"
+      : /^archive( conversation| chat)?$/.test(s)
+        ? "archive"
+        : "";
+  var allowed = verb === expected;
+  return { allowed: allowed, verb: verb, role: role, click: allowed && !dryRun };
+}
+
+// Build the CONTENT-FREE "messages-mirror-probe" diag for a dry-run. The server's /api/diag logger logs
+// scalars and KEY NAMES verbatim but reduces any string VALUE to its length, so all signal lives in keys
+// and scalars -- never a string value. found/allowed are 0/1. A single verb key marks the verb when
+// present (probeArchive/probeRead/probeUnread); a control found with an off-allow-list label (allowed
+// false, verb "") sets probeRefused instead. A single role key (roleButton/roleMenuitem/roleLink/
+// roleOther) marks the control's ARIA role. NEVER carries a name, number, message text or raw label. Pure.
+function bentoMsgProbeDiag(d) {
+  var o = d || {};
+  var diag = {
+    type: "messages-mirror-probe",
+    found: o.found ? 1 : 0,
+    allowed: o.allowed ? 1 : 0,
+    host: o.host
+  };
+  if (o.verb === "archive") diag.probeArchive = true;
+  else if (o.verb === "read") diag.probeRead = true;
+  else if (o.verb === "unread") diag.probeUnread = true;
+  else if (o.absent) diag.probeAbsent = true;
+  else if (o.found && !o.allowed) diag.probeRefused = true;
+  var r = String(o.role || "").toLowerCase();
+  if (r) {
+    diag[r === "button" ? "roleButton" : r === "menuitem" ? "roleMenuitem" : r === "link" || r === "a" ? "roleLink" : "roleOther"] = true;
+  }
+  return diag;
+}
+
+// Map a per-action outcome from the drive reason, so applyOne's one settle point is pure and testable.
+// "absent": conversation not in the list even after scrolling -- it was archived out of view, so the
+//   archive/trash/read goal is already met; COMPLETES as a no-op ({ok:true}) in both modes, never re-probed
+//   or rolled back. (Its one false positive: a conversation below the bounded scroll in a very long inbox.)
+// "timeout": the per-action cap fired on a hung menu -- transient, so HELD (retry:true), never burned.
+// "driver": the real result r -- dry-run returns a content-free probe that keeps the action queued; live, an
+//   allowed click is ok and a refused/missing/failed control is a retryable miss the server rolls back.
+// Pure (DOM-free), for node tests.
+function bentoMsgApplyResult(id, reason, r, dryRun) {
+  if (reason === "absent") return { id: id, ok: true, noop: true, error: "" };
+  if (reason === "timeout") return { id: id, ok: false, retry: true, error: "apply timed out" };
+  var d = r || {};
+  if (dryRun) {
+    return { id: id, ok: false, dry_run: true, probe: { found: !!d.found, allowed: !!d.allowed, verb: d.verb || "", role: d.role || "", label_hash: bentoMsgHash(d.label || "") } };
+  }
+  if (d.clicked === "clicked") return { id: id, ok: true, error: "" };
+  if (d.found && !d.allowed) return { id: id, ok: false, error: "Messages control not on allow-list" };
+  if (d.clicked === "click-failed") return { id: id, ok: false, error: "Messages control click failed" };
+  return { id: id, ok: false, error: "Messages control not found" };
 }
 
 (function () {
@@ -615,17 +684,26 @@ function bentoMsgActionKind(action) {
   // a removal pass would wrongly sweep them; return false then. Best-effort DOM: no scrollable ancestor
   // means the whole list fits undrawn-off, which is itself safe (everything is drawn).
   var LIST_SCROLL_TOP_SLOP = 4;
-  function listTopDrawn() {
+
+  // The conversation list's scrollable ancestor (the element that actually scrolls the virtualised rows),
+  // or null when the list fits without scrolling. Walks up from the first drawn row to the nearest element
+  // whose content overflows. Used to read the scroll position (listTopDrawn) and to drive it when hunting a
+  // conversation that is virtualised off-screen (locateConv).
+  function listScrollEl() {
     var first = document.querySelector("mws-conversation-list-item");
-    if (!first) return false;
-    var el = first.parentElement;
+    var el = first && first.parentElement;
     while (el && el !== document.body) {
-      if ((el.scrollHeight || 0) - (el.clientHeight || 0) > LIST_SCROLL_TOP_SLOP) {
-        return (el.scrollTop || 0) <= LIST_SCROLL_TOP_SLOP;
-      }
+      if ((el.scrollHeight || 0) - (el.clientHeight || 0) > LIST_SCROLL_TOP_SLOP) return el;
       el = el.parentElement;
     }
-    return true;
+    return null;
+  }
+
+  function listTopDrawn() {
+    if (!document.querySelector("mws-conversation-list-item")) return false;
+    var el = listScrollEl();
+    // No scrollable ancestor means the whole list fits undrawn-off, which is itself safe (all drawn).
+    return !el || (el.scrollTop || 0) <= LIST_SCROLL_TOP_SLOP;
   }
 
   // One row per conversation from the rendered list. Also records each drawn row's time and pinned flag
@@ -931,12 +1009,60 @@ function bentoMsgActionKind(action) {
     return null;
   }
 
+  // How far to hunt a conversation that is not in the first screen of rendered rows. The web client
+  // virtualises the list, so an archive/read for an older conversation (the common case when enabling the
+  // mirror backfills months of filing) is not drawn until the list is scrolled near it.
+  var LIST_SCROLL_STEPS = 12;
+  var LIST_SCROLL_WAIT_MS = 180;
+
+  // Locate a conversation's list item, scrolling the virtualised list to bring it into the rendered set if
+  // it is not already drawn. Calls ``cb(item)`` with the element, or ``cb(null)`` once the list has been
+  // scrolled to the bottom (or the step budget is spent) without it appearing -- so a conversation that is
+  // genuinely gone resolves a miss rather than hanging the batch. Read-only: it scrolls and re-queries,
+  // never clicks.
+  function locateConv(convId, cb) {
+    var hit = itemForConv(convId);
+    if (hit) { cb(hit); return; }
+    var scroller = listScrollEl();
+    if (!scroller) { cb(null); return; }
+    var steps = 0;
+    var lastTop = -1;
+    (function step() {
+      scroller.scrollTop = (scroller.scrollTop || 0) + Math.max((scroller.clientHeight || 0) - 40, 120);
+      setTimeout(function () {
+        var found = itemForConv(convId);
+        if (found) { cb(found); return; }
+        var top = scroller.scrollTop || 0;
+        steps += 1;
+        // Stop at the step budget, or when the list can scroll no further (top stopped moving = bottom).
+        if (steps >= LIST_SCROLL_STEPS || top === lastTop) { cb(null); return; }
+        lastTop = top;
+        step();
+      }, LIST_SCROLL_WAIT_MS);
+    })();
+  }
+
   // The Archive control's label, matched as a WHOLE word and never "Unarchive" -- otherwise an archive
   // action could click the web client's Unarchive control and reverse the conversation while reporting
   // success. ``\barchive\b`` already excludes "unarchive" (no word boundary before its 'a'); the
   // explicit exclude is a belt-and-braces guard for a stray label like "Archive / Unarchive".
   var MESSAGES_ARCHIVE_RE = /\barchive\b/i;
   var MESSAGES_UNARCHIVE_RE = /unarchive/i;
+
+  // The web client's OWN data-e2e hooks for the row overflow menu and its items (stable identifiers it
+  // ships for test automation, confirmed against the live client). We prefer these to a label regex because the
+  // row menu button is labelled "Options for <name>" -- which no "more/menu" text match would catch -- and
+  // a data hook does not drift with wording or locale. Each is still handed to resolveDrive, so the
+  // allow-list guard re-validates the located control's accessible label before any click: an attribute
+  // match narrows WHERE we look, never WHAT we are allowed to actuate.
+  var MESSAGES_MENU_BTN_SEL = "button[data-e2e-conversation-list-item-menu]";
+  var MESSAGES_MENU_ARCHIVE_SEL = "[data-e2e-conversation-menu-archive]";
+
+  // The row's overflow ("Options for <name>") button: its data hook first, then a label fallback that now
+  // also matches "options" for a client that drops the hook.
+  function menuButton(item) {
+    return q(item, MESSAGES_MENU_BTN_SEL) || controlMatching(item, /options for|more options|more|menu/i);
+  }
 
   // Find a clickable control under a scope whose accessible label matches ``re`` (aria-label, title, or
   // text) and does NOT match ``excludeRe`` (optional). Returns the element or null. Used only to locate
@@ -957,6 +1083,27 @@ function bentoMsgActionKind(action) {
     try { el.click(); return "clicked"; } catch (e) { void e; return "click-failed"; }
   }
 
+  // An element's accessible label (aria-label, else title, else text) -- the same read controlMatching
+  // uses. Fed to bentoMsgAllowedVerb and hashed for the probe; never logged raw.
+  function controlLabel(el) {
+    return attr(el, "aria-label") || attr(el, "title") || text(el) || "";
+  }
+
+  // An element's ARIA role: its explicit role attribute, else its tag name. bentoMsgProbeDiag turns it
+  // into the content-free role key for the probe diag.
+  function controlRole(el) {
+    return attr(el, "role") || (el.tagName ? el.tagName.toLowerCase() : "");
+  }
+
+  // Close an opened overflow menu WITHOUT actuating anything -- an Escape keydown, exactly how a user
+  // dismisses it. Used after a dry-run locates the action control, so the probe never leaves a menu open
+  // or clicks the control. Best-effort: any failure is swallowed.
+  function pressEscape() {
+    try {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    } catch (e) { void e; }
+  }
+
   // Hover an element so the web client reveals its per-row hover controls (Archive lives there), then
   // run ``fn`` on the next frame once they've rendered. Dispatching pointerenter/mouseenter is a
   // user-style interaction inside the open tab, like gmail-sync pressing Gmail's own Refresh.
@@ -969,60 +1116,132 @@ function bentoMsgActionKind(action) {
     setTimeout(fn, 60);
   }
 
-  // Drive the conversation's own Archive control -- never its Unarchive control. Resolves a reason code:
-  // "clicked" (actuated), "not-found" (no control -- a real miss the server retries then rolls back), or
-  // "click-failed". The selectors are best-effort and UNVERIFIED on the live client (no probe from a
-  // worker seat): the capability flag stays OFF until Scott/Prime confirm them on the paired tab, so a
-  // wrong selector never fires in production.
-  function driveArchive(item) {
+  // Turn a located candidate control into the STRUCTURED driver result, enforcing the allow-list and the
+  // dry-run contract in ONE place for both drivers. ``el`` is the action control (null if none found),
+  // ``menuOpened`` whether an overflow menu was opened to reveal it (closed here without actuating),
+  // ``expected`` the verb this driver intends. No control -> found:false. A verb off the allow-list or
+  // not the expected one -> found:true, allowed:false, NEVER clicked (the guard against a drifted selector
+  // clicking Delete/Block/Spam). Dry-run -> allowed:true, clicked:null, PROBE only. Live -> click it.
+  function resolveDrive(el, menuOpened, expected, dryRun, resolve) {
+    if (!el) {
+      if (menuOpened) pressEscape();
+      resolve({ found: false, allowed: false, verb: "", role: "", label: "", clicked: null });
+      return;
+    }
+    var label = controlLabel(el);
+    var role = controlRole(el);
+    var d = bentoMsgDriveDecision(label, role, expected, dryRun);
+    // Not clickable (off the allow-list, wrong verb, or a dry-run probe): close any opened menu and
+    // report WITHOUT clicking. Clickable (allow-listed, expected verb, live): click it.
+    if (!d.click) {
+      if (menuOpened) pressEscape();
+      resolve({ found: true, allowed: d.allowed, verb: d.verb, role: role, label: label, clicked: null });
+      return;
+    }
+    resolve({ found: true, allowed: true, verb: d.verb, role: role, label: label, clicked: clickControl(el) });
+  }
+
+  // Locate the conversation's own Archive control -- never its Unarchive control -- and resolve a
+  // STRUCTURED result (see resolveDrive). In dry-run the control is located but NEVER clicked (an opened
+  // overflow menu is closed with Escape). The selectors are best-effort and UNVERIFIED on the live client:
+  // the capability flag stays OFF until a dry-run probe confirms them on the paired tab, so a wrong
+  // selector never fires in production -- and even a drifted one is caught by the allow-list guard.
+  function driveArchive(item, dryRun) {
     return new Promise(function (resolve) {
       withHover(item, function () {
         var btn = controlMatching(item, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
-        if (btn) { resolve(clickControl(btn)); return; }
-        // Fall back to an overflow menu -> "Archive" (again excluding "Unarchive").
-        var more = controlMatching(item, /more options|more|menu/i);
-        if (!more) { resolve("not-found"); return; }
+        if (btn) { resolveDrive(btn, false, "archive", dryRun, resolve); return; }
+        // Fall back to the overflow menu -> "Archive" (again excluding "Unarchive"). Opening the menu
+        // only REVEALS controls, so it is permitted even in dry-run.
+        var more = menuButton(item);
+        if (!more) { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         var opened = clickControl(more);
-        if (opened !== "clicked") { resolve(opened); return; }
+        if (opened !== "clicked") { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         setTimeout(function () {
-          var mi = controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
-          resolve(mi ? clickControl(mi) : "not-found");
+          // The menu's Archive item by its data hook first, then the whole-word Archive label (never
+          // Unarchive). The cdk menu overlay is appended to the body, so search the whole document.
+          var mi = document.querySelector(MESSAGES_MENU_ARCHIVE_SEL)
+            || controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
+          resolveDrive(mi, true, "archive", dryRun, resolve);
         }, 80);
       });
     });
   }
 
-  // Drive mark-as-(un)read for the conversation via its overflow menu. Resolves the same reason codes.
-  function driveRead(item, read) {
+  // Locate mark-as-(un)read for the conversation via its overflow menu and resolve the same structured
+  // result. The expected verb is "read" or "unread" by the ``read`` arg, so the allow-list guard refuses
+  // the wrong one even if the menu labels drift.
+  function driveRead(item, read, dryRun) {
     var want = read ? /mark as read|mark read/i : /mark as unread|mark unread/i;
+    var expected = read ? "read" : "unread";
     return new Promise(function (resolve) {
       withHover(item, function () {
-        var more = controlMatching(item, /more options|more|menu/i);
-        if (!more) { resolve("not-found"); return; }
+        var more = menuButton(item);
+        if (!more) { resolveDrive(null, false, expected, dryRun, resolve); return; }
         var opened = clickControl(more);
-        if (opened !== "clicked") { resolve(opened); return; }
+        if (opened !== "clicked") { resolveDrive(null, false, expected, dryRun, resolve); return; }
         setTimeout(function () {
+          // Mark as (un)read carries no data hook on the live client, so match its menu-item text.
           var mi = controlMatching(document, want);
-          resolve(mi ? clickControl(mi) : "not-found");
+          resolveDrive(mi, true, expected, dryRun, resolve);
         }, 80);
       });
     });
   }
 
-  // Apply one action, resolving a privacy-safe {id, ok, error} (never message content or a number). A
-  // conversation that isn't in the rendered list is a miss (the virtualised list may not hold it)
-  // reported ok:false so it retries then rolls back; a driver's reason code maps the rest.
+  // A per-action hard cap. Each action -- find the conversation (scrolling the virtualised list for it),
+  // open the menu, probe or click -- must report within this, so a never-opening menu or a list that never
+  // settles can never strand the action in 'sent' with no outcome. Kept well under the worker's whole-batch
+  // timeout so, across a batch, the sum of caps still finishes before the worker gives up.
+  var APPLY_ONE_TIMEOUT_MS = 6 * 1000;
+  // The driver result for a conversation with no control to drive (absent, or the per-action timeout fired).
+  var MESSAGES_NO_CONTROL = { found: false, allowed: false, verb: "", role: "", label: "", clicked: null };
+
+  // Apply one action, resolving a privacy-safe result (never message content or a number). In DRY-RUN a
+  // located, drivable conversation yields a probe: we send ONE content-free diag and reply {id, ok:false,
+  // dry_run:true, probe} -- a probe is not an outcome, so the server keeps the action queued. A conversation
+  // ABSENT from the (virtualised) list even after scrolling was archived out of view, so the mirror goal is
+  // already met: it completes as a no-op ({ok:true}) in both modes rather than re-probing forever. Live: a
+  // refused/missing/failed control is a miss the server retries then rolls back; an allowed click is ok. A
+  // per-action timeout backs the DOM path and is HELD (retry), so a hung menu never strands or burns the
+  // action. ALWAYS resolves, so the batch never hangs.
   function applyOne(a) {
     var convId = a.messages_thread_id || "";
     var kind = bentoMsgActionKind(a.action);
+    var dryRun = a.messages_mirror_dry_run === true;
     if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
-    var item = itemForConv(convId);
-    if (!item) return Promise.resolve({ id: a.id, ok: false, error: "conversation not in the rendered list" });
-    var driver = kind === "archive" ? driveArchive(item) : driveRead(item, a.action === "read");
-    return driver.then(function (reason) {
-      if (reason === "clicked") return { id: a.id, ok: true, error: "" };
-      if (reason === "click-failed") return { id: a.id, ok: false, error: "Messages control click failed" };
-      return { id: a.id, ok: false, error: "Messages control not found" };
+    return new Promise(function (resolve) {
+      var settled = false;
+      // Settle ONCE, from one of three reasons. "driver": the drive result r (dry-run sends the content-free
+      // probe diag; live maps the click outcome). "absent": the conversation was not located even after
+      // scrolling -- send a probeAbsent diag and complete as a no-op. "timeout": the per-action cap fired --
+      // held, no diag (there is nothing to probe). bentoMsgApplyResult is the pure mapper; this adds only the
+      // diag side effect so every action still reports exactly once.
+      function finish(reason, r) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (dryRun && reason === "driver") {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
+            function () { void chrome.runtime.lastError; }
+          );
+        } else if (dryRun && reason === "absent") {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ absent: true, host: location.host }) },
+            function () { void chrome.runtime.lastError; }
+          );
+        }
+        resolve(bentoMsgApplyResult(a.id, reason, r, dryRun));
+      }
+      var timer = setTimeout(function () { finish("timeout", MESSAGES_NO_CONTROL); }, APPLY_ONE_TIMEOUT_MS);
+      // Find the conversation, scrolling the virtualised list for an off-screen one. A conversation absent
+      // from the list drives nothing: it was archived out of view, so the mirror goal is already met.
+      locateConv(convId, function (item) {
+        if (!item) { finish("absent", MESSAGES_NO_CONTROL); return; }
+        (kind === "archive" ? driveArchive(item, dryRun) : driveRead(item, a.action === "read", dryRun))
+          .then(function (r) { finish("driver", r); });
+      });
     });
   }
 
@@ -1043,10 +1262,22 @@ function bentoMsgActionKind(action) {
   }
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-    if (!message || message.type !== "BENTO_APPLY_ACTIONS") return undefined;
-    applyActions(message.actions).then(function (results) {
-      try { sendResponse({ results: results }); } catch (e) { void e; }
-    });
+    if (!message) return undefined;
+    // Liveness ping: the worker uses it to tell THIS freshly-injected content script from a stale one
+    // left in a tab opened before the extension reloaded (that older build has no handler for this type,
+    // so it never answers and the worker routes the apply batch to a tab that does). Touches no DOM.
+    if (message.type === "BENTO_PING") {
+      try { sendResponse({ ok: true, source: MESSAGES_ACCOUNT }); } catch (e) { void e; }
+      return true;
+    }
+    if (message.type !== "BENTO_APPLY_ACTIONS") return undefined;
+    // Always answer: on the happy path with the per-action results, and even if the batch throws with a
+    // retry:true result per action so the worker holds them (queued) rather than the worker timing out and
+    // the actions stranding in 'sent'. A silent batch is the one failure the mirror must never have.
+    applyActions(message.actions).then(
+      function (results) { try { sendResponse({ results: results }); } catch (e) { void e; } },
+      function () { try { sendResponse({ results: bentoMsgNotReadyResults(Array.isArray(message.actions) ? message.actions : []) }); } catch (e) { void e; } }
+    );
     return true; // keep the message channel open for the async reply
   });
 
@@ -1077,6 +1308,9 @@ if (typeof module !== "undefined" && module.exports) {
     mediaId: bentoMsgMediaId,
     notReadyResults: bentoMsgNotReadyResults,
     actionKind: bentoMsgActionKind,
+    driveDecision: bentoMsgDriveDecision,
+    probeDiag: bentoMsgProbeDiag,
+    applyResult: bentoMsgApplyResult,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }

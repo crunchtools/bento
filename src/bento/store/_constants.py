@@ -125,12 +125,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # a background or bulk write (it rides the action a person took). Dry-run is ON by default: the
     # extension LOGS what it would strip and makes no Gmail write until dry_run is turned off.
     "gmail_label_mirror": {"enabled": True, "dry_run": True},
-    # Messages archive/read mirror: when ON, archiving or read-marking a text conversation in Bento is mirrored
-    # back into the Google Messages web client, through the tab Scott already has open. OFF by default
-    # (a capability flag, spec 002 §9 Q2): until it is turned on, archive/read stay Bento-local like
-    # Slack -- the conversation leaves Bento's inbox but nothing is written to Messages. The mirror
-    # never sends a text and never opens, reloads or focuses a tab.
-    "messages_mirror": {"enabled": False},
+    # Messages archive/read mirror: when ON, archiving, trashing or read-marking a text conversation in
+    # Bento is mirrored into the Google Messages web client through the tab Scott has open; OFF by default
+    # (a capability flag, spec 002 §9 Q2), it stays Bento-local like Slack until turned on. A Bento TRASH
+    # mirrors as an ARCHIVE, never a delete. dry_run is ON by default: turning the mirror on first PROBES
+    # each queued action against the live client (the extension finds the control it would click and
+    # reports its role and allow-listed label match via the coarse diag, without clicking); real clicks
+    # begin only once dry_run is off. It never sends a text, never opens/reloads/focuses a tab, and never
+    # clicks a control off the allow-list.
+    "messages_mirror": {"enabled": False, "dry_run": True},
     # The Bento-wide default MCP memory server for newsletter nuggets (see newsletter.py): {side,
     # url|url_env, credential_file|credential_file_env, *_tool, default_tags, context_query}. Empty =
     # none. An account uses it only when the server's side matches the account's (personal/work).

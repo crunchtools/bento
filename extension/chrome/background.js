@@ -17,6 +17,9 @@ const INGEST_PATH = "/api/ingest";
 const DIAG_PATH = "/api/diag";
 // A tab that never answers BENTO_WHOAMI is left out rather than holding up a drain or a read.
 const WHOAMI_TIMEOUT_MS = 5000;
+// A liveness ping must answer fast or not at all: a stale content script never replies, so the ping
+// only waits long enough for a live one to turn it around.
+const PING_TIMEOUT_MS = 2 * 1000;
 const INBOX_READ_TIMEOUT_MS = 60 * 1000;
 
 // This build's version, tagged onto every Bento request (?v=) so the server can refuse a stale
@@ -213,17 +216,33 @@ const MESSAGES_ACCOUNT = "messages";
 // id). Read-only: it is never drained to a tab, so it only ever names the account for the filter below.
 const MESSENGER_ACCOUNT = "messenger";
 
-// The open Google Messages tab's id, or undefined when none is open. Never opens one (#46): a text
-// mirror only runs when Scott already has Messages open, exactly as a read only happens then. Picks a
-// live (non-discarded) tab; a discarded one can't drive its own controls.
-function findMessagesTab() {
-  return new Promise((resolve) => {
-    chrome.tabs.query({ url: MESSAGES_MATCH }, (tabs) => {
-      if (chrome.runtime.lastError) { resolve(undefined); return; }
-      const live = (tabs || []).filter((tab) => !tab.discarded);
-      resolve(live.length ? live[0].id : undefined);
+// The open Google Messages tab that actually answers a liveness ping (so it holds a CURRENT Bento
+// content script), or undefined when none do. Never opens one (#46): a text mirror only runs when Scott
+// already has Messages open, exactly as a read does. A tab opened before the extension last reloaded
+// still runs the old content script, which has no BENTO_PING handler, so it never answers (its
+// chrome.runtime.lastError fires) -- pinging first means that stale tab, the exact case that made every
+// mirror action report "no response from tab", never swallows the batch. A discarded tab can't drive its
+// own controls, so it is skipped without a ping.
+async function findAnsweringMessagesTab() {
+  const tabs = await new Promise((resolve) => {
+    chrome.tabs.query({ url: MESSAGES_MATCH }, (found) => {
+      resolve(chrome.runtime.lastError ? [] : (found || []).filter((tab) => !tab.discarded));
     });
   });
+  for (const tab of tabs) {
+    const answered = await new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, PING_TIMEOUT_MS);
+      chrome.tabs.sendMessage(tab.id, { type: "BENTO_PING" }, (resp) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(!chrome.runtime.lastError && !!resp && resp.ok === true);
+      });
+    });
+    if (answered) return tab.id;
+  }
+  return undefined;
 }
 
 // Read one account's inbox (BENTO_READ_INBOX) or sent mail (BENTO_READ_SENT) in its open tab:
@@ -459,9 +478,31 @@ function requestQuickSweep() {
 
 let draining = false;
 
-// Apply the queued actions for one account inside an open, signed-in Gmail tab, then report the
-// per-action outcome to the server (a failure there is rolled back in Bento).
-async function applyForAccount(tabId, address) {
+// Apply one chunk of actions in the tab and POST the per-action outcome to the server. A report network
+// error is swallowed: the actions stay 'sent' and the next drain re-reports after the server's reclaim
+// window, so a dropped report is never a lost action.
+async function applyAndReport(tabId, chunk, holdOnNoResponse) {
+  const results = await sendApply(tabId, chunk, holdOnNoResponse);
+  try {
+    await bentoFetch(ACTIONS_REPORT_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ results: results })
+    });
+  } catch (err) {
+    // Best-effort: a dropped report leaves the actions 'sent' and the next drain re-reports them after the
+    // server's reclaim window, so there is nothing to recover here.
+    void err;
+  }
+}
+
+// Apply the queued actions for one account inside its open tab, then report the per-action outcome to the
+// server (a failure there is rolled back in Bento). The Messages mirror (``holdOnNoResponse``) applies and
+// reports ONE action at a time: each probe can take a few seconds (scrolling to an off-screen conversation,
+// opening a menu), so a whole-batch send would blow a single timeout across all of them and strand the lot
+// in 'sent'. One-at-a-time means a slow action only times out itself, and each result streams back as it
+// lands. Gmail keeps its single whole-batch send.
+async function applyForAccount(tabId, address, holdOnNoResponse = false) {
   let actions = [];
   try {
     const res = await bentoFetch(
@@ -474,42 +515,53 @@ async function applyForAccount(tabId, address) {
     return;
   }
   if (!actions.length) return;
-  const results = await sendApply(tabId, actions);
-  try {
-    await bentoFetch(ACTIONS_REPORT_PATH, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ results: results })
-    });
-  } catch (err) {
-    console.warn("Bento: action report failed", err);
+  if (holdOnNoResponse) {
+    for (const action of actions) await applyAndReport(tabId, [action], true);
+    return;
   }
+  await applyAndReport(tabId, actions, false);
 }
 
-// Ask the tab's content script to apply the actions in Gmail; resolve its per-action results.
-// A missing tab or a timeout resolves every action as failed, so Bento rolls back rather than
-// drifting ahead of Gmail.
-function sendApply(tabId, actions) {
+// Ask the tab's content script to apply the actions; resolve its per-action results. A transport miss
+// -- no content script answered (``chrome.runtime.lastError``), a malformed reply, or a timeout --
+// means NOTHING was applied. With ``holdOnNoResponse`` (the Messages mirror) those actions come back
+// retry:true, so the server HOLDS them with a backoff instead of spending a terminal try: a stale tab,
+// a reload-timing race, or a dry-run never burns an action toward failed-and-rolled-back on a transport
+// error. Gmail keeps its existing behaviour (holdOnNoResponse false): a miss fails the action so Bento
+// rolls back rather than drifting ahead of Gmail.
+function sendApply(tabId, actions, holdOnNoResponse = false) {
   return new Promise((resolve) => {
     let done = false;
-    function failAll(reason) {
-      return actions.map((a) => ({ id: a.id, ok: false, error: reason }));
+    function missAll(reason) {
+      return actions.map((a) => holdOnNoResponse
+        ? { id: a.id, ok: false, retry: true, error: reason }
+        : { id: a.id, ok: false, error: reason });
     }
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      resolve(failAll("apply timed out"));
+      resolve(missAll("apply timed out"));
     }, ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS * actions.length);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_APPLY_ACTIONS", actions: actions }, (resp) => {
+    // A throw from the send itself (a dead tab, a probe that blows up) is just another transport miss:
+    // resolve it as one so the caller still gets a result and keeps draining -- it never rejects and
+    // aborts the per-action loop or stops the poll.
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "BENTO_APPLY_ACTIONS", actions: actions }, (resp) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (chrome.runtime.lastError || !resp || !Array.isArray(resp.results)) {
+          resolve(missAll("no response from tab"));
+          return;
+        }
+        resolve(resp.results);
+      });
+    } catch (err) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      if (chrome.runtime.lastError || !resp || !Array.isArray(resp.results)) {
-        resolve(failAll("no response from tab"));
-        return;
-      }
-      resolve(resp.results);
-    });
+      resolve(missAll("send threw"));
+    }
   });
 }
 
@@ -549,8 +601,12 @@ async function drainActions() {
       }
     }
     if (accounts.includes(MESSAGES_ACCOUNT)) {
-      const msgTab = await findMessagesTab();
-      if (msgTab !== undefined) await applyForAccount(msgTab, MESSAGES_ACCOUNT);
+      // Route to a Messages tab that answers a ping, so a stale pre-reload tab never swallows the batch.
+      // None answering (no tab open, or only a stale one) -> skip: the actions stay queued and held,
+      // never fetched, never failed (the hold contract). holdOnNoResponse keeps a late transport miss a
+      // hold too, so the mirror -- and a dry-run above all -- is never failed by a dropped reply.
+      const msgTab = await findAnsweringMessagesTab();
+      if (msgTab !== undefined) await applyForAccount(msgTab, MESSAGES_ACCOUNT, true);
     }
   } catch (err) {
     console.warn("Bento: action drain failed", err);

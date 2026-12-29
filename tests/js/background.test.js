@@ -155,3 +155,167 @@ test("postInbox: an empty full read never posts category truth (a failed scrape 
   await worker.postInbox("you@example.com", read, true);
   assert.deepEqual(categoryTruthCalls(calls), []);
 });
+
+// A worker whose Google Messages tabs answer (or do not) per tab id, so the ping-first routing and the
+// transport-miss hold can be exercised. ``answers[tabId]`` is a function(message)->response for a tab
+// that holds a live content script, or the string "no-listener" (also the default for an unlisted tab)
+// for a stale or absent one: it sets chrome.runtime.lastError and replies undefined, exactly as
+// chrome.tabs.sendMessage does when nothing receives.
+function loadMessagesWorker(tabs, answers) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    tabs: {
+      query: (filter, callback) => {
+        callback(filter.url === "https://messages.google.com/*" ? tabs : []);
+      },
+      sendMessage: (tabId, message, callback) => {
+        const a = answers[tabId];
+        if (a === undefined || a === "no-listener") {
+          chrome.runtime.lastError = { message: "Could not establish connection." };
+          callback(undefined);
+          chrome.runtime.lastError = undefined;
+          return;
+        }
+        callback(a(message));
+      },
+      reload: noop,
+    },
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch: noop });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return context;
+}
+
+const PING = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { results: [] });
+
+test("findAnsweringMessagesTab: skips a stale tab that never answers and picks the live one", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }, { id: 2 }], { 1: "no-listener", 2: PING });
+  assert.equal(await worker.findAnsweringMessagesTab(), 2);
+});
+
+test("findAnsweringMessagesTab: undefined when no Messages tab answers (all stale or closed)", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { 1: "no-listener" });
+  assert.equal(await worker.findAnsweringMessagesTab(), undefined);
+});
+
+test("findAnsweringMessagesTab: a discarded tab is never pinged or used", async () => {
+  const worker = loadMessagesWorker([{ id: 1, discarded: true }], {
+    1: () => { throw new Error("a discarded tab must not be messaged"); },
+  });
+  assert.equal(await worker.findAnsweringMessagesTab(), undefined);
+});
+
+// Results objects are built in the vm realm, so bring them across before a strict structural compare.
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+test("sendApply holds (retry:true), never fails, when the Messages tab has no listener", async () => {
+  const worker = loadMessagesWorker([], {});
+  const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }], true);
+  assert.deepEqual(plain(results), [
+    { id: 10, ok: false, retry: true, error: "no response from tab" },
+    { id: 11, ok: false, retry: true, error: "no response from tab" },
+  ]);
+});
+
+test("sendApply still fails (no retry) for Gmail on no response, so Bento rolls back", async () => {
+  const worker = loadMessagesWorker([], {});
+  const results = await worker.sendApply(99, [{ id: 10 }], false);
+  assert.deepEqual(plain(results), [{ id: 10, ok: false, error: "no response from tab" }]);
+});
+
+// A worker for the Messages apply path: one open Messages tab that answers the ping and replies a dry-run
+// probe to each BENTO_APPLY_ACTIONS, a fetch that hands out `pending` once then records every report POST.
+// Captures each apply message and each report body so the streaming (one action per message, each reported
+// as it lands) can be asserted without real multi-second probe delays.
+function loadApplyWorker(pending, throwForId) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const sentMessages = [];
+  const reports = [];
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    tabs: {
+      query: (filter, cb) => cb(filter.url === "https://messages.google.com/*" ? [{ id: 7 }] : []),
+      sendMessage: (tabId, message, cb) => {
+        if (message.type === "BENTO_PING") { cb({ ok: true, source: "messages" }); return; }
+        sentMessages.push(message);
+        // Simulate one action's probe blowing up the send itself, to prove the loop survives it.
+        if (throwForId !== undefined && message.actions.some((a) => a.id === throwForId)) {
+          throw new Error("probe threw");
+        }
+        // Reply a dry-run probe per action, as the content script does when nothing is clicked.
+        cb({ results: message.actions.map((a) => ({ id: a.id, ok: false, dry_run: true, probe: { found: false } })) });
+      },
+      reload: noop,
+    },
+  };
+  let handedOut = false;
+  const fetch = (url, opts) => {
+    const u = String(url);
+    if (u.includes("/api/actions/pending")) {
+      const body = handedOut ? { actions: [] } : { actions: pending };
+      handedOut = true;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    }
+    if (u.includes("/api/actions/report")) {
+      reports.push(JSON.parse(opts.body).results);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return { worker: context, sentMessages, reports };
+}
+
+test("Messages apply streams one action per message and reports each as it lands", async () => {
+  const pending = Array.from({ length: 14 }, (_, i) => ({ id: i + 1, action: "archive", messages_thread_id: "c" + i }));
+  const { worker, sentMessages, reports } = loadApplyWorker(pending);
+  await worker.applyForAccount(7, "messages", true);
+  // One message per action (never a single 14-action batch that one timeout could strand)...
+  assert.equal(sentMessages.length, 14);
+  for (const m of sentMessages) {
+    assert.equal(m.type, "BENTO_APPLY_ACTIONS");
+    assert.equal(m.actions.length, 1);
+  }
+  // ...and each result reported as it lands, so a slow later action never loses an earlier one's report.
+  assert.equal(reports.length, 14);
+  assert.deepEqual(reports.map((r) => r.length), Array(14).fill(1));
+});
+
+test("Gmail apply still sends the whole batch in one message", async () => {
+  const pending = [{ id: 1, action: "archive" }, { id: 2, action: "read" }];
+  const { worker, sentMessages, reports } = loadApplyWorker(pending);
+  await worker.applyForAccount(7, "worker@example.com", false);
+  assert.equal(sentMessages.length, 1); // one whole-batch message
+  assert.equal(sentMessages[0].actions.length, 2);
+  assert.equal(reports.length, 1);
+});
+
+test("Messages apply survives one action whose probe throws and keeps draining the rest", async () => {
+  const pending = [1, 2, 3].map((id) => ({ id, action: "archive", messages_thread_id: "c" + id }));
+  const { worker, sentMessages, reports } = loadApplyWorker(pending, 2);
+  // Must not reject: a thrown probe is swallowed as a transport miss, so the worker keeps polling.
+  await worker.applyForAccount(7, "messages", true);
+  assert.equal(sentMessages.length, 3); // every action was still attempted, including after the throw
+  const reported = plain(reports).flat();
+  const byId = Object.fromEntries(reported.map((r) => [r.id, r]));
+  assert.equal(reported.length, 3); // all three reported
+  assert.equal(byId[2].retry, true); // the thrown one is held (queued), not failed
+  assert.equal(byId[1].dry_run, true); // the others probed normally
+  assert.equal(byId[3].dry_run, true);
+});

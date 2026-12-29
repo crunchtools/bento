@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ._constants import log
 from ._helpers import (
     Response,
     _account_json,
@@ -124,4 +125,15 @@ class SettingsMixin(_Base):
         error = _validate_settings_partial(partial)
         if error is not None:
             return _json(400, {"error": error}, origin)
-        return _json(200, self._store.update_settings(partial), origin)
+        merged = self._store.update_settings(partial)
+        # Turning the Messages mirror on mirrors, once, the archive/trash/read actions applied in Bento
+        # while it was off (they sit 'local', having written nothing to Messages). Re-queue them so the
+        # extension probes (dry_run) or clicks them; the nudge drains the queue on the next long-poll.
+        if isinstance(partial.get("messages_mirror"), dict) and bool(
+            (merged.get("messages_mirror") or {}).get("enabled")
+        ):
+            requeued = self._store.backfill_messages_mirror()
+            if requeued:
+                log.info("messages mirror enabled: re-queued %d local action(s) to mirror", requeued)
+                self._sync.poke()
+        return _json(200, merged, origin)

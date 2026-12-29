@@ -33,6 +33,11 @@ Routes:
   POST /api/settings             merge a partial settings object and persist it
   POST /api/ingest               the browser extension pushes scraped messages here
   POST /api/diag                 the extension posts a privacy-safe diagnostics report (logged)
+  GET  /api/messages-mirror/recent  ?account=<addr> (required; 400 if missing) ->
+                                 {"recent": [{thread_id, at, subject, probe}, ...]} newest first:
+                                 the recent Messages archive/read mirror dry-run probes for that
+                                 account. Each ``probe`` is content-free -- {found, allowed, verb
+                                 (archive|read|unread|""), role, label_hash} -- never conversation text
   GET  /extension/               how-to-install page
   GET  /extension/bento-chrome.zip   the unpacked Chrome extension, zipped on the fly
   POST /mcp                      the MCP (Streamable-HTTP JSON-RPC) endpoint

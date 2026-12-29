@@ -338,6 +338,80 @@
       accountDetailForm.appendChild(mirSet);
     }
 
+    // --- Mirror archive/read back to Google Messages (spec 002 step 3) ---
+    // Only for the single Messages account. Three states map to settings.messages_mirror
+    // {enabled, dry_run}: Off / Dry run / On. Dry run PROBES the control it would click (reporting its
+    // role and allow-listed label match) without clicking; On clicks for real. A Bento trash archives
+    // in Messages, never deletes.
+    if (account.kind === "messages") {
+      const msgSet = el("fieldset", "bento-fieldset");
+      msgSet.appendChild(el("legend", null, "Mirror archive & read to Google Messages"));
+      msgSet.appendChild(el("p", "bento-field__hint",
+        "When you archive, bin or mark a text conversation read in Bento, do the same in the Google "
+          + "Messages tab you have open. Binning archives in Messages — it never deletes, and never sends. "
+          + "Dry run only finds and reports the control it would click, so the selectors can be checked "
+          + "before any real click."));
+      const msgField = el("div", "bento-field");
+      const msgLabel = el("label", null, "Mode");
+      msgLabel.setAttribute("for", "acct-detail-messages-mirror");
+      msgField.appendChild(msgLabel);
+      const msgCtl = el("span", "pf-v6-c-form-control");
+      const msgSel = el("select");
+      msgSel.id = "acct-detail-messages-mirror";
+      [["off", "Off"], ["dry", "Dry run"], ["on", "On"]].forEach(function (pair) {
+        const opt = el("option", null, pair[1]);
+        opt.value = pair[0];
+        msgSel.appendChild(opt);
+      });
+      msgCtl.appendChild(msgSel);
+      msgField.appendChild(msgCtl);
+      msgSet.appendChild(msgField);
+
+      const mm = (appSettings && appSettings.messages_mirror) || { enabled: false, dry_run: true };
+      msgSel.value = !mm.enabled ? "off" : (mm.dry_run === false ? "on" : "dry");
+      msgSel.addEventListener("change", function () {
+        const v = msgSel.value;
+        const cfg = v === "off" ? { enabled: false, dry_run: true }
+          : v === "on" ? { enabled: true, dry_run: false }
+          : { enabled: true, dry_run: true };
+        patchSettings({ messages_mirror: cfg }, status);
+      });
+
+      // Recent dry-run probes, so Scott can see what On would click before flipping it.
+      const msgRecent = el("div", "bento-label-mirror-log");
+      msgSet.appendChild(msgRecent);
+      getJSON("/api/messages-mirror/recent?account=" + encodeURIComponent(account.address))
+        .then(function (data) {
+          const rows = (data && data.recent) || [];
+          msgRecent.textContent = "";
+          if (!rows.length) {
+            msgRecent.appendChild(el("p", "bento-field__hint",
+              "No dry-run probes yet — turn on Dry run, then archive or bin a text and this shows the "
+                + "control it would click."));
+            return;
+          }
+          msgRecent.appendChild(el("p", "bento-field__hint", "Recently it would click:"));
+          const ul = el("ul", "bento-label-mirror-log__list");
+          rows.forEach(function (r) {
+            const p = r.probe || {};
+            const subj = r.subject || "(conversation)";
+            let what;
+            if (p.verb) {
+              what = "would " + (p.verb === "archive" ? "archive" : p.verb === "read" ? "mark read" : "mark unread")
+                + (p.role ? " (a " + p.role + ")" : "");
+            } else if (p.found) {
+              what = "found a control that is NOT on the allow-list — refused, won't click";
+            } else {
+              what = "no matching control found";
+            }
+            ul.appendChild(el("li", null, what + " — " + subj));
+          });
+          msgRecent.appendChild(ul);
+        })
+        .catch(function (err) { console.warn("Bento: messages-mirror log fetch failed", err); /* non-fatal: informational */ });
+      accountDetailForm.appendChild(msgSet);
+    }
+
     // --- Actions: Resync now ---
     const actSet = el("fieldset", "bento-fieldset");
     actSet.appendChild(el("legend", null, "Actions"));
