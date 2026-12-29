@@ -230,3 +230,74 @@ test("sendApply still fails (no retry) for Gmail on no response, so Bento rolls 
   const results = await worker.sendApply(99, [{ id: 10 }], false);
   assert.deepEqual(plain(results), [{ id: 10, ok: false, error: "no response from tab" }]);
 });
+
+// A worker for the Messages apply path: one open Messages tab that answers the ping and replies a dry-run
+// probe to each BENTO_APPLY_ACTIONS, a fetch that hands out `pending` once then records every report POST.
+// Captures each apply message and each report body so the streaming (one action per message, each reported
+// as it lands) can be asserted without real multi-second probe delays.
+function loadApplyWorker(pending) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const sentMessages = [];
+  const reports = [];
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    tabs: {
+      query: (filter, cb) => cb(filter.url === "https://messages.google.com/*" ? [{ id: 7 }] : []),
+      sendMessage: (tabId, message, cb) => {
+        if (message.type === "BENTO_PING") { cb({ ok: true, source: "messages" }); return; }
+        sentMessages.push(message);
+        // Reply a dry-run probe per action, as the content script does when nothing is clicked.
+        cb({ results: message.actions.map((a) => ({ id: a.id, ok: false, dry_run: true, probe: { found: false } })) });
+      },
+      reload: noop,
+    },
+  };
+  let handedOut = false;
+  const fetch = (url, opts) => {
+    const u = String(url);
+    if (u.includes("/api/actions/pending")) {
+      const body = handedOut ? { actions: [] } : { actions: pending };
+      handedOut = true;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    }
+    if (u.includes("/api/actions/report")) {
+      reports.push(JSON.parse(opts.body).results);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return { worker: context, sentMessages, reports };
+}
+
+test("Messages apply streams one action per message and reports each as it lands", async () => {
+  const pending = Array.from({ length: 14 }, (_, i) => ({ id: i + 1, action: "archive", messages_thread_id: "c" + i }));
+  const { worker, sentMessages, reports } = loadApplyWorker(pending);
+  await worker.applyForAccount(7, "messages", true);
+  // One message per action (never a single 14-action batch that one timeout could strand)...
+  assert.equal(sentMessages.length, 14);
+  for (const m of sentMessages) {
+    assert.equal(m.type, "BENTO_APPLY_ACTIONS");
+    assert.equal(m.actions.length, 1);
+  }
+  // ...and each result reported as it lands, so a slow later action never loses an earlier one's report.
+  assert.equal(reports.length, 14);
+  assert.deepEqual(reports.map((r) => r.length), Array(14).fill(1));
+});
+
+test("Gmail apply still sends the whole batch in one message", async () => {
+  const pending = [{ id: 1, action: "archive" }, { id: 2, action: "read" }];
+  const { worker, sentMessages, reports } = loadApplyWorker(pending);
+  await worker.applyForAccount(7, "worker@example.com", false);
+  assert.equal(sentMessages.length, 1); // one whole-batch message
+  assert.equal(sentMessages[0].actions.length, 2);
+  assert.equal(reports.length, 1);
+});

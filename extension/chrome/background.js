@@ -478,8 +478,30 @@ function requestQuickSweep() {
 
 let draining = false;
 
-// Apply the queued actions for one account inside an open, signed-in Gmail tab, then report the
-// per-action outcome to the server (a failure there is rolled back in Bento).
+// Apply one chunk of actions in the tab and POST the per-action outcome to the server. A report network
+// error is swallowed: the actions stay 'sent' and the next drain re-reports after the server's reclaim
+// window, so a dropped report is never a lost action.
+async function applyAndReport(tabId, chunk, holdOnNoResponse) {
+  const results = await sendApply(tabId, chunk, holdOnNoResponse);
+  try {
+    await bentoFetch(ACTIONS_REPORT_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ results: results })
+    });
+  } catch (err) {
+    // Best-effort: a dropped report leaves the actions 'sent' and the next drain re-reports them after the
+    // server's reclaim window, so there is nothing to recover here.
+    void err;
+  }
+}
+
+// Apply the queued actions for one account inside its open tab, then report the per-action outcome to the
+// server (a failure there is rolled back in Bento). The Messages mirror (``holdOnNoResponse``) applies and
+// reports ONE action at a time: each probe can take a few seconds (scrolling to an off-screen conversation,
+// opening a menu), so a whole-batch send would blow a single timeout across all of them and strand the lot
+// in 'sent'. One-at-a-time means a slow action only times out itself, and each result streams back as it
+// lands. Gmail keeps its single whole-batch send.
 async function applyForAccount(tabId, address, holdOnNoResponse = false) {
   let actions = [];
   try {
@@ -493,16 +515,11 @@ async function applyForAccount(tabId, address, holdOnNoResponse = false) {
     return;
   }
   if (!actions.length) return;
-  const results = await sendApply(tabId, actions, holdOnNoResponse);
-  try {
-    await bentoFetch(ACTIONS_REPORT_PATH, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ results: results })
-    });
-  } catch (err) {
-    console.warn("Bento: action report failed", err);
+  if (holdOnNoResponse) {
+    for (const action of actions) await applyAndReport(tabId, [action], true);
+    return;
   }
+  await applyAndReport(tabId, actions, false);
 }
 
 // Ask the tab's content script to apply the actions; resolve its per-action results. A transport miss
