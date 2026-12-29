@@ -2981,3 +2981,41 @@ def test_messages_action_handed_out_with_no_report_is_held_not_failed(store: Sto
     assert attempts == 0  # a hold spends no terminal try
     assert retries == 1  # it spends a (forgiving) retry instead
     assert retry_after != ""  # with a backoff, so it retries a little later rather than immediately
+
+
+def _slack_msg(cid: str) -> IngestMessage:
+    # Unique content per conversation so the rows don't collapse to one derived message id.
+    return IngestMessage(
+        subject=f"hi {cid}", from_address="a@example.com", snippet=cid, source="slack", source_thread_id=cid
+    )
+
+
+def _slack_unread_by_thread(store: Store) -> dict[str, int]:
+    return {
+        str(tid): int(u)
+        for tid, u in store._conn.execute(
+            "SELECT thread_id, MAX(unread) FROM messages WHERE source = 'slack' GROUP BY thread_id"
+        )
+    }
+
+
+def test_set_slack_unread_mixed_and_consecutive_calls(store: Store) -> None:
+    # set_slack_unread reconciles Slack read-state from the sidebar via a reused-and-cleared temp table.
+    # Cover mixed states in one call, consecutive calls not leaking the prior call's rows, the returned
+    # counts, and empty/duplicate inputs.
+    store.upsert_messages("workspace", [_slack_msg("D1"), _slack_msg("D2"), _slack_msg("D3")])
+    assert _slack_unread_by_thread(store) == {"slack:D1": 0, "slack:D2": 0, "slack:D3": 0}
+
+    # Mixed: light D1; D2 reported read (already 0, so no change); D3 not listed, left as-is.
+    assert store.set_slack_unread([("D1", True), ("D2", False)]) == (1, 0)
+    assert _slack_unread_by_thread(store) == {"slack:D1": 1, "slack:D2": 0, "slack:D3": 0}
+
+    # Consecutive call with DIFFERENT ids: the temp table must be cleared between calls, so the prior
+    # call's D1/D2 rows don't bleed in. Light D3, clear D1; D2 (unlisted) stays as it was.
+    assert store.set_slack_unread([("D3", True), ("D1", False)]) == (1, 1)
+    assert _slack_unread_by_thread(store) == {"slack:D1": 0, "slack:D2": 0, "slack:D3": 1}
+
+    # Empty input is a no-op; duplicates collapse to one row and count once.
+    assert store.set_slack_unread([]) == (0, 0)
+    assert store.set_slack_unread([("D2", True), ("D2", True)]) == (1, 0)
+    assert _slack_unread_by_thread(store)["slack:D2"] == 1
