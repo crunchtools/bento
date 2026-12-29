@@ -989,6 +989,40 @@ def test_cosmetic_edit_of_an_enabled_account_queues_no_sweep(app: BentoApp) -> N
     assert app._sweep_requested is None
 
 
+def test_enable_widens_a_pending_sweep_for_a_different_account(app: BentoApp) -> None:
+    # A sweep already queued for another account must not be dropped: enabling this one widens the
+    # one-shot slot to a full all-account sweep (account "") that covers both.
+    _approve_account(app, "gmail", "second@example.com")
+    account_id = app._store.get_account("second@example.com").id
+    app._store.update_account(account_id, enabled=False)
+    app._sweep_requested = {"full": True, "account": "you@example.com"}
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"enabled": True}).encode())
+    assert r.status == 200
+    assert app._sweep_requested == {"full": True, "account": ""}
+
+
+def test_enable_keeps_an_all_account_pending_sweep(app: BentoApp) -> None:
+    # An all-accounts sweep already pending (account "") stays all-accounts -- never narrowed to this one.
+    _approve_account(app, "gmail", "second@example.com")
+    account_id = app._store.get_account("second@example.com").id
+    app._store.update_account(account_id, enabled=False)
+    app._sweep_requested = {"full": True, "account": ""}
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"enabled": True}).encode())
+    assert r.status == 200
+    assert app._sweep_requested == {"full": True, "account": ""}
+
+
+def test_enable_keeps_a_same_account_pending_sweep_scoped(app: BentoApp) -> None:
+    # A sweep already pending for THIS account stays scoped to it (no needless widening).
+    _approve_account(app, "gmail", "second@example.com")
+    account_id = app._store.get_account("second@example.com").id
+    app._store.update_account(account_id, enabled=False)
+    app._sweep_requested = {"full": True, "account": "second@example.com"}
+    r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"enabled": True}).encode())
+    assert r.status == 200
+    assert app._sweep_requested == {"full": True, "account": "second@example.com"}
+
+
 def test_account_status_patch_rejects_pending(app: BentoApp) -> None:
     account_id = _accounts(app)["accounts"][0]["id"]
     r = app.handle("PATCH", f"/api/accounts/{account_id}", None, json.dumps({"status": "pending"}).encode())

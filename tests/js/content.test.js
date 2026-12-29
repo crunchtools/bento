@@ -243,6 +243,17 @@ test("inboxCategories: empty, missing, or malformed input is safe and never thro
 });
 
 const { gmailScrapeCounts, gmailCountOutcome } = require("../../extension/chrome/content.js");
+const { actionLabels } = require("../../extension/chrome/content.js");
+
+// --- actionLabels: the Gmail system-label edits each mirrored action makes ----------------------
+test("actionLabels: Report spam adds ^s and drops the thread from the inbox (^i, ^t_z)", () => {
+  assert.deepEqual(actionLabels.spam, { add: ["^s"], remove: ["^i", "^t_z"] });
+});
+
+test("actionLabels: archive and trash are unchanged by the spam addition", () => {
+  assert.deepEqual(actionLabels.archive, { add: [], remove: ["^i"] });
+  assert.deepEqual(actionLabels.trash, { add: ["^k"], remove: ["^i", "^t_z"] });
+});
 
 // --- gmailScrapeCounts: make silently dropped Gmail rows visible -------------------------------
 // Gmail's list scrape used to `continue` past rows with no subject+sender and past rows that threw,

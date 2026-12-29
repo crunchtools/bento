@@ -168,6 +168,20 @@ function bentoGmailCountOutcome(counts, outcome) {
   return counts;
 }
 
+// The Gmail system-label edits each mirrored action makes -- one source of truth the content script
+// and tests share. ^i inbox, ^k trash, ^s spam, ^u unread, ^t starred, ^t_z snoozed; Report spam adds
+// ^s and drops the thread from the inbox, same shape as trash.
+var BENTO_ACTION_LABELS = {
+  archive: { add: [], remove: ["^i"] },
+  trash: { add: ["^k"], remove: ["^i", "^t_z"] },
+  spam: { add: ["^s"], remove: ["^i", "^t_z"] },
+  read: { add: [], remove: ["^u"] },
+  unread: { add: ["^u"], remove: [] },
+  star: { add: ["^t"], remove: [] },
+  unstar: { add: [], remove: ["^t"] },
+  unsnooze: { add: ["^i"], remove: ["^t_z"] }
+};
+
 (function () {
   "use strict";
 
@@ -1062,17 +1076,8 @@ function bentoGmailCountOutcome(counts, outcome) {
   }
 
   // Each Bento action as the Gmail labels it adds and removes on every message of the thread.
-  // Gmail's system labels: ^i inbox, ^k trash, ^s spam, ^u unread, ^t starred, ^t_z snoozed.
-  var ACTION_LABELS = {
-    archive: { add: [], remove: ["^i"] },
-    trash: { add: ["^k"], remove: ["^i", "^t_z"] },
-    spam: { add: ["^s"], remove: ["^i", "^t_z"] },
-    read: { add: [], remove: ["^u"] },
-    unread: { add: ["^u"], remove: [] },
-    star: { add: ["^t"], remove: [] },
-    unstar: { add: [], remove: ["^t"] },
-    unsnooze: { add: ["^i"], remove: ["^t_z"] }
-  };
+  // One source of truth for the per-action Gmail label edits (see BENTO_ACTION_LABELS), shared with tests.
+  var ACTION_LABELS = BENTO_ACTION_LABELS;
 
   // Gmail's internal id ('^x_N') for each of ``paths``, starting from ``known`` (the ids the server
   // already holds for this account). An unknown path is found by searching for it (one request each,
@@ -1661,6 +1666,7 @@ if (typeof module !== "undefined" && module.exports) {
     groupActions: bentoGroupActions,
     confirmChange: bentoConfirmChange,
     gmailScrapeCounts: bentoGmailScrapeCounts,
-    gmailCountOutcome: bentoGmailCountOutcome
+    gmailCountOutcome: bentoGmailCountOutcome,
+    actionLabels: BENTO_ACTION_LABELS
   };
 }
