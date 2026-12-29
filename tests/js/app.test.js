@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, selfInitial, avatarTextColor } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -123,6 +123,7 @@ global.window = { print() {}, open() {}, addEventListener() {} };
 global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
+global.bentoControlReason = controlReason;
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
@@ -186,4 +187,13 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   // No account -> no authuser query; no id -> no link.
   assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
+});
+
+test("thread card (text): Reply and React are greyed with the reason, never missing or dead (a2819)", () => {
+  const card = renderMessageCard({ source: "messages", from_name: "Bob" }, true, false);
+  for (const name of ["Reply — " + controlReason("messages", "reply"), "React — " + controlReason("messages", "react")]) {
+    const button = buttonNamed(card, name);
+    assert.ok(button && button.disabled, name);
+  }
+  assert.equal(controlReason("slack", "reply"), "");
 });

@@ -41,6 +41,16 @@ function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages" && sourceOrKind !== "messenger";
 }
 
+// Why Bento can't do ``control`` ("reply" or "react") on a message from this source, or "" when it can or
+// the source has no such thing. The reader greys the control and shows this, so a control that can't work
+// says why instead of vanishing or swallowing the click.
+function bentoControlReason(source, control) {
+  if (source !== "messages") return "";
+  if (control === "reply") return "Bento can't send Google Messages texts yet";
+  if (control === "react") return "Bento can't add Google Messages reactions yet";
+  return "";
+}
+
 // The human label for an account kind, shown in Settings and the connectors list.
 function bentoAccountKindLabel(kind) {
   if (kind === "slack") return "Slack";
@@ -94,6 +104,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isChatSource: bentoIsChatSource,
     sourceCanSend: bentoSourceCanSend,
+    controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
     selfInitial: bentoSelfInitial,
     avatarTextColor: bentoAvatarTextColor,

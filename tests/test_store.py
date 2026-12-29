@@ -2805,6 +2805,10 @@ def _enable_messages_mirror(store: Store, *, dry_run: bool = True) -> None:
     store.update_settings({"messages_mirror": {"enabled": True, "dry_run": dry_run}})
 
 
+def test_messages_history_walk_defaults_off() -> None:
+    assert DEFAULT_SETTINGS["messages_history_walk"] == {"enabled": False}
+
+
 def test_messages_mirror_defaults_off_and_dry_run_on() -> None:
     # Off by default (a capability flag), but dry_run on so the first enable PROBES before it clicks.
     assert DEFAULT_SETTINGS["messages_mirror"] == {"enabled": False, "dry_run": True}

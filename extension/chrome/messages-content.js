@@ -612,6 +612,63 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   return { id: id, ok: false, error: "Messages control not found" };
 }
 
+// Which conversation the open pane REALLY shows, or why that can't be proven (a2819). The address
+// changes before the page redraws, so filing bubbles by it puts one person's texts in another's thread
+// (Messenger misfiled ~450 rows that way). Two rendered facts must agree: exactly one conversation is
+// selected in the list, and the open pane's own title is that row's name. The address may only veto,
+// never decide. ``selected`` is the selected rows as [{cid, name}]. Returns {cid, name, reason}; cid is
+// "" whenever reason is set, and the caller then harvests nothing. Pure.
+function bentoMsgProvenConv(selected, paneTitle, urlCid) {
+  function no(reason) { return { cid: "", name: "", reason: reason }; }
+  function norm(s) { return String(s || "").replace(/\s+/g, " ").trim(); }
+  var rows = (Array.isArray(selected) ? selected : []).filter(function (r) { return r && r.cid; });
+  if (!rows.length) return no("no-selected-row");
+  for (var i = 1; i < rows.length; i++) if (rows[i].cid !== rows[0].cid) return no("many-selected-rows");
+  var name = norm(rows[0].name);
+  var title = norm(paneTitle);
+  if (!title) return no("no-pane-title");
+  if (!name || name !== title) return no("title-mismatch");
+  if (urlCid && urlCid !== rows[0].cid) return no("address-mismatch");
+  return { cid: rows[0].cid, name: name, reason: "" };
+}
+
+// The history walk (a2819), behind the server's messages_history_walk flag, which defaults OFF: opening a
+// conversation marks it read and can send a read receipt, so only Scott may turn it on. Opens each
+// conversation not yet walked, harvests it, and returns to where he was. It never opens an UNREAD one,
+// stops the moment he is using the tab, and harvests only when the page PROVES the conversation it asked
+// for is the one showing. ``marks`` is the persisted high-water mark per conversation ({cid: latest line
+// seen}), so a reload never re-opens a conversation with nothing new. A failed open is not marked. All
+// DOM and timing sit behind ``env``. Resolves counts only.
+var MESSAGES_WALK_MAX = 5;
+function bentoMsgWalkHistory(env, convs, marks) {
+  var out = { opened: 0, skippedUnread: 0, unproven: 0 };
+  if (!env.enabled() || env.busy()) return Promise.resolve(out);
+  var start = env.provenCid();
+  if (!start) return Promise.resolve(out); // can't prove where he is -> couldn't put him back
+  var todo = convs.filter(function (c) {
+    if (!c || !c.cid || c.cid === start || marks[c.cid] === c.latest) return false;
+    if (c.unread) out.skippedUnread++;
+    return !c.unread;
+  }).slice(0, MESSAGES_WALK_MAX);
+  if (!todo.length) return Promise.resolve(out);
+  return todo.reduce(function (chain, c) {
+    return chain.then(function () {
+      if (env.busy()) return undefined;
+      return env.open(c.cid).then(function () {
+        if (env.provenCid() !== c.cid) { out.unproven++; return undefined; }
+        return env.harvest(c.cid).then(function () {
+          out.opened++;
+          marks[c.cid] = c.latest;
+          return env.saveMarks(marks);
+        });
+      });
+    });
+  }, Promise.resolve()).then(
+    function () { return env.busy() ? out : env.open(start).then(function () { return out; }); },
+    function (err) { return env.open(start).then(function () { throw err; }); }
+  );
+}
+
 (function () {
   "use strict";
 
@@ -1332,6 +1389,8 @@ if (typeof module !== "undefined" && module.exports) {
     driveDecision: bentoMsgDriveDecision,
     probeDiag: bentoMsgProbeDiag,
     applyResult: bentoMsgApplyResult,
+    provenConv: bentoMsgProvenConv,
+    walkHistory: bentoMsgWalkHistory,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }

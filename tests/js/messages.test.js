@@ -32,6 +32,8 @@ const {
   driveDecision,
   probeDiag,
   applyResult,
+  provenConv: p,
+  walkHistory,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -791,4 +793,70 @@ test("parseWhen: exact weekday names (full/abbrev, optional clock) still parse t
   // A weekday followed by a clock lands on that day at that time.
   const wt = parseWhen("Thu 2:34 PM", NOW);
   assert.equal(typeof wt, "number");
+});
+
+// --- which conversation is really open (a2819) ---
+const A = { cid: "a", name: "Alex" }, B = { cid: "b", name: "Sam" };
+test("proven only when row, title and address agree", () => {
+  assert.deepEqual(p([A], " Alex ", "a"), { cid: "a", name: "Alex", reason: "" });
+  assert.equal(p([A, A], "Alex", "").cid, "a");
+});
+test("mid-switch states harvest nothing", () => {
+  assert.equal(p([A], "Alex", "b").reason, "address-mismatch");
+  assert.equal(p([B], "Alex", "b").reason, "title-mismatch");
+  assert.equal(p([A, B], "Alex", "a").reason, "many-selected-rows");
+  assert.equal(p([], "Alex", "a").reason, "no-selected-row");
+  assert.equal(p([A], "", "a").reason, "no-pane-title");
+  assert.equal(p([{ cid: "a", name: "" }], "", "a").cid, "");
+});
+
+// --- the history walk (a2819) ---
+function walkEnv(over) {
+  const log = [];
+  const env = Object.assign({
+    at: "home", log,
+    enabled: () => true,
+    busy: () => false,
+    provenCid: () => env.at,
+    open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
+    harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(); },
+    saveMarks: () => Promise.resolve(),
+  }, over);
+  return env;
+}
+const CONVS = [
+  { cid: "a", latest: "1", unread: false },
+  { cid: "b", latest: "2", unread: true },
+  { cid: "c", latest: "3", unread: false },
+];
+
+test("walk: opens nothing when off, when Scott is there, or when his place can't be proven", async () => {
+  for (const over of [{ enabled: () => false }, { busy: () => true }, { provenCid: () => "" }]) {
+    const env = walkEnv(over);
+    await walkHistory(env, CONVS, {});
+    assert.deepEqual(env.log, []);
+  }
+});
+
+test("walk: skips unread and already-walked conversations, then returns to where Scott was", async () => {
+  const env = walkEnv();
+  const marks = { c: "3" };
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 1, skippedUnread: 1, unproven: 0 });
+  assert.deepEqual(env.log, ["open a", "harvest a", "open home"]);
+  assert.deepEqual(marks, { c: "3", a: "1" });
+});
+
+test("walk: a conversation the page can't prove is never harvested or marked", async () => {
+  const env = walkEnv({ open: (cid) => { env.log.push("open " + cid); return Promise.resolve(); } });
+  const marks = {};
+  assert.equal((await walkHistory(env, [CONVS[0]], marks)).unproven, 1);
+  assert.deepEqual(marks, {});
+  assert.ok(!env.log.includes("harvest a"));
+});
+
+test("walk: stops without moving the page once Scott comes back", async () => {
+  let here = false;
+  const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.resolve(); } });
+  await walkHistory(env, CONVS, {});
+  assert.deepEqual(env.log, ["open a"]);
 });

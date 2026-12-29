@@ -426,6 +426,13 @@
     return btn;
   }
 
+  // A control that can't work here: greyed, with the reason on hover and for screen readers.
+  function greyedIcon(icon, label, reason) {
+    const btn = cardIcon(svgIcon(icon), label + " — " + reason, null);
+    btn.disabled = true;
+    return btn;
+  }
+
   // One message card. Earlier messages in a multi-message thread start collapsed (a single line:
   // sender · snippet · date) and expand on click; the newest stays open.
   function renderMessageCard(m, expanded, summaryMode) {
@@ -500,9 +507,14 @@
       }));
     // React only for chat sources; email has no reactions, so the button is hidden for Gmail (#10).
     if (bentoIsChatSource(m.source)) {
-      right.appendChild(cardIcon(svgIcon("react"), "React (coming soon)")); // inert
+      const noReact = bentoControlReason(m.source, "react");
+      right.appendChild(noReact
+        ? greyedIcon("react", "React", noReact)
+        : cardIcon(svgIcon("react"), "React (coming soon)")); // inert
     }
-    // Reply only where the source can send (Gmail, Slack); a read-only text source shows none.
+    // Reply where the source can send (Gmail, Slack); greyed with the reason on a text.
+    const noReply = bentoControlReason(m.source, "reply");
+    if (noReply) right.appendChild(greyedIcon("reply", "Reply", noReply));
     if (bentoSourceCanSend(m.source)) {
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (currentThread) openEditor("reply", currentThread.thread_id);

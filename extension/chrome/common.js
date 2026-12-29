@@ -54,8 +54,25 @@ function planAfterPoll(pollResult, hostname) {
   return { relayReload: false, reloadPage: false, repoll: true };
 }
 
+// Content-based fingerprint so we only forward new or changed rows. Google Messages adds the unread
+// flag and the sender: its one row per conversation is rewritten in place, so a text read on the phone
+// changes nothing else, and without the flag Bento kept showing it unread (a2819). Other sources keep the
+// shorter fingerprint, because a Gmail row that looks changed re-fetches its full source.
+function rowSignature(source, msg) {
+  var parts = [
+    source,
+    msg.source_message_id || "",
+    msg.subject || "",
+    msg.snippet || "",
+    msg.date || ""
+  ];
+  if (source === "messages") parts.push(msg.from_address || "", msg.unread ? "unread" : "");
+  return parts.join("|");
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    rowSignature: rowSignature,
     planAfterPoll: planAfterPoll,
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
@@ -103,17 +120,6 @@ if (typeof module !== "undefined" && module.exports) {
   // literals, so querySelector cannot throw.
   function q(root, sel) {
     return root ? root.querySelector(sel) : null;
-  }
-
-  // Content-based fingerprint so we only forward new or changed rows.
-  function rowSignature(source, msg) {
-    return [
-      source,
-      msg.source_message_id || "",
-      msg.subject || "",
-      msg.snippet || "",
-      msg.date || ""
-    ].join("|");
   }
 
   // Wire the page-side triggers for one source. `scrapeAll` returns

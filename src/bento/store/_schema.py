@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS media (
     data         BLOB NOT NULL,
     created_at   TEXT NOT NULL DEFAULT ''
 );
+-- The Google Messages "one bubble, one conversation" check looks a bubble's id suffix up on every ingest.
+CREATE INDEX IF NOT EXISTS idx_messages_bubble_suffix
+    ON messages(substr(message_id, length(thread_id) + 3)) WHERE source = 'messages';
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
 -- Serves the latest-message-per-thread lookup in list_threads: an index seek per

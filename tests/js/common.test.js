@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS } = require("../../extension/chrome/common.js");
+const { rowSignature, planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS } = require("../../extension/chrome/common.js");
 
 test("planAfterPoll: a reload signal relays it, reloads the page, and stops polling", () => {
   // The fix: on reload we do NOT re-open the long-poll (that would orphan-die when the extension
@@ -88,4 +88,13 @@ test("planAfterPoll: the self-reload delay leaves the extension time to swap its
   // Must be a positive wait: reloading the page before the new build is installed would load the old
   // content scripts (or none). Kept modest so recovery is prompt.
   assert.ok(RELOAD_SELF_DELAY_MS >= 1000, "delay should outlast an unpacked extension reload");
+});
+
+test("rowSignature: a Messages row read elsewhere, or answered by Scott, is sent again; Gmail is unchanged", () => {
+  const row = { source_message_id: "La_1", subject: "s", snippet: "s", date: "Mon", from_address: "", unread: true };
+  const read = Object.assign({}, row, { unread: false });
+  const mine = Object.assign({}, row, { from_address: "self" });
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", read));
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", mine));
+  assert.equal(rowSignature("gmail", row), rowSignature("gmail", read));
 });

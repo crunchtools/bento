@@ -208,16 +208,20 @@ class MessagesMixin(_Base):
                 bubbles.append((f"messages:{message.source_thread_id}", suffix))
         if not bubbles:
             return set()
-        self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _messages_bubbles (tid TEXT, suffix TEXT)")
+        self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _messages_bubbles (tid TEXT, suffix)")
         self._conn.execute("DELETE FROM _messages_bubbles")
         self._conn.executemany("INSERT INTO _messages_bubbles (tid, suffix) VALUES (?, ?)", bubbles)
+        # CROSS JOIN makes SQLite look up each bubble in the index, not scan every stored text,
+        # and ``suffix`` is untyped because an expression index can't serve a TEXT-typed comparison.
         # "messages:M<cid>_" is two characters longer than the thread id "messages:<cid>", so the stored
-        # suffix starts at length + 3. Splitting on "_" would be wrong: a conversation id may contain one.
+        # suffix starts at length + 3, the expression idx_messages_bubble_suffix indexes. Splitting on "_"
+        # would be wrong: a conversation id may contain one.
         rows = self._conn.execute(
-            "SELECT i.tid AS tid, COUNT(*) AS n FROM _messages_bubbles i JOIN messages m"
+            "SELECT i.tid AS tid, COUNT(*) AS n FROM _messages_bubbles i CROSS JOIN messages m"
             " ON substr(m.message_id, length(m.thread_id) + 3) = i.suffix"
-            " WHERE m.source = 'messages' AND m.message_id LIKE 'messages:M%' AND m.thread_id != i.tid"
-            " GROUP BY i.tid"
+            " WHERE m.source = 'messages' AND m.account = ? AND m.message_id LIKE 'messages:M%'"
+            " AND m.thread_id != i.tid GROUP BY i.tid",
+            (account,),
         ).fetchall()
         self._conn.execute("DELETE FROM _messages_bubbles")
         for row in rows:

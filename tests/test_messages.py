@@ -521,3 +521,13 @@ def test_the_list_row_sender_follows_the_latest_line_both_ways(store: Store) -> 
     assert sender() == ("me", "self")
     store.upsert_messages(MESSAGES_ACCOUNT, [theirs])
     assert sender() == ("Alex, Sam", "")
+
+
+def test_the_misfile_check_looks_bubbles_up_in_its_index(store: Store) -> None:
+    statements: list[str] = []
+    store._conn.set_trace_callback(statements.append)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_aaa")])
+    store._conn.set_trace_callback(None)
+    check = next(sql for sql in statements if "CROSS JOIN messages" in sql)
+    plan = " ".join(str(row["detail"]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + check))
+    assert "SEARCH m USING INDEX idx_messages_bubble_suffix" in plan
