@@ -10,7 +10,15 @@ const assert = require("node:assert/strict");
 const {
   hash,
   convIdFromHref,
+  labelLine,
   parseWhen,
+  parseAbsWhen,
+  parseAge,
+  tsOf,
+  ariaWhen,
+  ariaSender,
+  ariaOutgoing,
+  isTimeLabel,
   removalFloor,
   removalPass,
   scrapeDiag,
@@ -25,6 +33,32 @@ const {
 
 // A fixed "now" for every time-sensitive assertion: Mon Dec 28 2026, 12:00 local.
 const NOW = new Date(2026, 11, 28, 12, 0);
+
+// The timestamp element stacks a long + short span, so its text doubles ("Thursday\nThu"); the parsers
+// must read the first (long) line, not the collapsed "Thursday Thu" the anchored regexes reject (a2801).
+test("labelLine: takes the first non-empty line and collapses its whitespace", () => {
+  assert.equal(labelLine("Thursday\nThu"), "Thursday");
+  assert.equal(labelLine("2:34 PM\n2:34 PM"), "2:34 PM");
+  assert.equal(labelLine("Dec 20\nDec 20"), "Dec 20");
+  assert.equal(labelLine("\n  \nYesterday\nYtd"), "Yesterday"); // skips blank lines
+  assert.equal(labelLine("  2:34   PM  "), "2:34 PM"); // single line still whitespace-collapsed
+  assert.equal(labelLine(""), "");
+  assert.equal(labelLine(null), "");
+});
+
+test("parse: a DOUBLED label parses the same as its clean first line", () => {
+  assert.equal(parseWhen("Thursday\nThu", NOW), parseWhen("Thursday", NOW));
+  assert.notEqual(parseWhen("Thursday\nThu", NOW), null); // the collapsed "Thursday Thu" would be null
+  assert.equal(parseWhen("2:34 PM\n2:34 PM", NOW), parseWhen("2:34 PM", NOW));
+  assert.equal(parseWhen("Dec 20\nDec 20", NOW), parseWhen("Dec 20", NOW));
+  assert.equal(parseWhen("Yesterday\nYtd", NOW), parseWhen("Yesterday", NOW));
+  assert.equal(
+    parseAbsWhen("Dec 20, 2026 at 2:34 PM\nDec 20, 2026 at 2:34 PM"),
+    parseAbsWhen("Dec 20, 2026 at 2:34 PM")
+  );
+  assert.equal(isTimeLabel("Thursday\nThu", NOW), true);
+  assert.equal(tsOf("Thursday\nThu", NOW), tsOf("Thursday", NOW));
+});
 
 test("hash: stable for the same input, different for different inputs, base36", () => {
   assert.equal(hash("hello"), hash("hello")); // stable
@@ -122,10 +156,10 @@ test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the sto
   assert.equal(own.subject, "see you soon");   // and subject
   assert.equal(own.to, "Alice");               // a "You:" row is from me, sent TO the contact (a2782)
 
-  // The id is seeded on the RAW name + UNSTRIPPED snippet (what it was before this fix), so an
-  // already-stored row upserts in place. Proof: it is NOT the id the stripped text would mint.
+  // The id is the conversation id alone, so the same conversation always upserts the one row whether
+  // its latest preview is a "You:" line or a plain incoming one.
   const stripped = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "" }, NOW);
-  assert.notEqual(own.source_message_id, stripped.source_message_id);
+  assert.equal(own.source_message_id, stripped.source_message_id);
 });
 
 test("listRow: a non-'You:' preview keeps the contact as sender and is untouched", () => {
@@ -179,10 +213,10 @@ test("listRow: to names the contact for both directions, idSeed unchanged", () =
   assert.equal(inc.from_name, "Alice");
   assert.equal(inc.to, "me"); // incoming row -> sent to me; the contact is the sender
 
-  // Adding the to-line must not perturb the id, so rows stored before this fix upsert in place and
-  // heal on the next sync. The id is seeded on name + snippet + parsed time, never on `to`.
+  // The id is the conversation id alone, so the to-line never perturbs it -- both rows share the one
+  // conversation's id and upsert the same row in place.
   assert.ok(own.source_message_id.length > 1);
-  assert.ok(inc.source_message_id.length > 1);
+  assert.equal(own.source_message_id, inc.source_message_id);
 });
 
 test("messageRow: an outgoing bubble names the contact as recipient, incoming carries none", () => {
@@ -215,25 +249,29 @@ test("MESSAGES_ACCOUNT is the single fixed 'messages' account", () => {
   assert.equal(MESSAGES_ACCOUNT, "messages");
 });
 
-// The resurrection-safety contract for the list-row id (gatehouse a2760).
+// The id is the conversation id alone (a2801), so a drifting label is a no-op for identity.
 test("listRow id: a drifting RELATIVE time label keeps the same id (no false resurrection)", () => {
   const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2 min ago" }, NOW);
   const b = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "5 min ago" }, NOW);
-  // relative labels parse to null, so neither contributes to the id -> stable across the drift
   assert.equal(a.source_message_id, b.source_message_id);
 });
 
-test("listRow id: a changed snippet changes the id (a new message resurfaces)", () => {
-  const a = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2:47 PM" }, NOW);
-  const b = listRow({ cid: "c1", name: "Alex", snippet: "running late", whenText: "2:47 PM" }, NOW);
-  assert.notEqual(a.source_message_id, b.source_message_id);
+test("listRow id: ONE row per conversation -- snippet, name and time never mint a second id (a2801)", () => {
+  // The id is the conversation id alone, so every re-scrape upserts the same row: a new message
+  // (changed snippet), a renamed contact, or a new clock time all UPDATE it in place rather than
+  // spawning the duplicate list rows the old name+snippet+time seed produced.
+  const base = listRow({ cid: "c1", name: "Alex", snippet: "see you", whenText: "2:47 PM" }, NOW);
+  const newSnippet = listRow({ cid: "c1", name: "Alex", snippet: "running late", whenText: "2:47 PM" }, NOW);
+  const newTime = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:48 PM" }, NOW);
+  const renamed = listRow({ cid: "c1", name: "Alexandra", snippet: "ok", whenText: "2:48 PM" }, NOW);
+  assert.equal(base.source_message_id, newSnippet.source_message_id);
+  assert.equal(base.source_message_id, newTime.source_message_id);
+  assert.equal(base.source_message_id, renamed.source_message_id);
 });
 
-test("listRow id: a repeated identical text at a new ABSOLUTE time changes the id", () => {
-  // Two "ok" replies, same sender+snippet, different clock times -> different id, so the second
-  // resurfaces an archived conversation (the parsed absolute time is the discriminator).
+test("listRow id: a different conversation gets a different id", () => {
   const a = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:47 PM" }, NOW);
-  const b = listRow({ cid: "c1", name: "Alex", snippet: "ok", whenText: "2:48 PM" }, NOW);
+  const b = listRow({ cid: "c2", name: "Alex", snippet: "ok", whenText: "2:47 PM" }, NOW);
   assert.notEqual(a.source_message_id, b.source_message_id);
 });
 
@@ -421,4 +459,170 @@ test("removalPass: each UNTRUSTWORTHY list reports its skip reason, floor null",
     removalPass([{ whenText: "2 min" }, { whenText: "now" }], false, true, NOW),
     { floor: null, reason: "no-time" } // no parseable time among the unpinned rows
   );
+});
+
+// --- a2801: exact id/direction/sender/time from the page, and phantom rejection ---
+
+test("parseAbsWhen: a full 'Month D, YYYY at H:MM AM/PM' label parses to that exact instant", () => {
+  const exp = Math.floor(new Date(2026, 11, 23, 14, 34).getTime() / 1000); // Dec 23 2026 2:34 PM local
+  assert.equal(parseAbsWhen("December 23, 2026 at 2:34 PM"), exp);
+  const am = Math.floor(new Date(2026, 11, 24, 5, 3).getTime() / 1000); // 5:03 AM
+  assert.equal(parseAbsWhen("December 24, 2026 at 5:03 AM"), am);
+  const noon = Math.floor(new Date(2026, 0, 1, 12, 0).getTime() / 1000); // 12 PM -> 12, not 24
+  assert.equal(parseAbsWhen("January 1, 2026 at 12:00 PM"), noon);
+  const mid = Math.floor(new Date(2026, 0, 1, 0, 0).getTime() / 1000); // 12 AM -> 0
+  assert.equal(parseAbsWhen("Jan 1, 2026 at 12:00 AM"), mid);
+});
+
+test("parseAbsWhen: a non-absolute or malformed label returns null (no reference needed)", () => {
+  assert.equal(parseAbsWhen(""), null);
+  assert.equal(parseAbsWhen("2:34 PM"), null); // a bare clock is the relative parser's job, not this one
+  assert.equal(parseAbsWhen("Dec 23"), null);
+  assert.equal(parseAbsWhen("Notamonth 5, 2026 at 2:34 PM"), null);
+});
+
+test("tsOf: prefers the exact absolute time, falls back to the relative label, else null", () => {
+  assert.equal(tsOf("December 23, 2026 at 2:34 PM", NOW), parseAbsWhen("December 23, 2026 at 2:34 PM"));
+  assert.equal(tsOf("12/25/24", NOW), parseWhen("12/25/24", NOW)); // relative/list label
+  assert.equal(tsOf("", NOW), null);
+  assert.equal(tsOf("2 min ago", NOW), null); // drifting -> null, never the scrape clock
+});
+
+test("ariaWhen: pulls the exact time out of a bubble's aria-label, incoming and outgoing", () => {
+  assert.equal(
+    ariaWhen("Alice said: hey there. Received on December 23, 2026 at 2:34 PM. End-to-end encrypted."),
+    "December 23, 2026 at 2:34 PM"
+  );
+  assert.equal(
+    ariaWhen("You said: on my way. Sent on December 24, 2026 at 5:03 AM. Read."),
+    "December 24, 2026 at 5:03 AM"
+  );
+});
+
+test("ariaWhen: anchors on the date shape, so message text mentioning 'sent on' can't fool it", () => {
+  const label = "Bob said: I already sent on Monday, remember?. Received on December 23, 2026 at 2:34 PM.";
+  assert.equal(ariaWhen(label), "December 23, 2026 at 2:34 PM");
+  assert.equal(ariaWhen("Bob said: no timestamp here."), "");
+});
+
+test("ariaSender / ariaOutgoing: read the sender name and whether it is Scott's own", () => {
+  assert.equal(ariaSender("Alice Smith said: hey. Received on December 23, 2026 at 2:34 PM."), "Alice Smith");
+  assert.equal(ariaSender("You said: ok. Sent on December 24, 2026 at 5:03 AM."), "You");
+  assert.equal(ariaSender("no colon here"), "");
+  assert.equal(ariaOutgoing("You said: ok. Sent on December 24, 2026 at 5:03 AM."), true);
+  assert.equal(ariaOutgoing("Alice said: hey. Received on December 23, 2026 at 2:34 PM."), false);
+});
+
+test("isTimeLabel: true for any time/date label, false for real text", () => {
+  assert.equal(isTimeLabel("December 23, 2026 at 2:34 PM"), true);
+  assert.equal(isTimeLabel("2:34 PM", NOW), true);
+  assert.equal(isTimeLabel("Thu", NOW), true);
+  assert.equal(isTimeLabel("Dec 23", NOW), true);
+  assert.equal(isTimeLabel("now"), true);
+  assert.equal(isTimeLabel("Yesterday", NOW), true);
+  assert.equal(isTimeLabel("see you soon", NOW), false);
+  assert.equal(isTimeLabel("", NOW), false);
+});
+
+test("messageRow: a bubble whose whole body is a time label is a phantom -> null", () => {
+  assert.equal(messageRow({ cid: "c1", body: "December 23, 2026 at 2:34 PM", rawId: "mid1" }, NOW), null);
+  assert.equal(messageRow({ cid: "c1", body: "2:34 PM", rawId: "mid1" }, NOW), null);
+  assert.equal(messageRow({ cid: "c1", body: "Thu", rawId: "mid1" }, NOW), null);
+});
+
+test("messageRow: the exact aria time becomes ts; the id is the stable msg-id regardless of body/index", () => {
+  const exp = parseAbsWhen("December 23, 2026 at 2:34 PM");
+  const row = messageRow(
+    { cid: "c1", body: "hey there", outgoing: false, convName: "Alice", sender: "Alice",
+      rawId: "MID_STABLE", whenText: "December 23, 2026 at 2:34 PM" },
+    NOW
+  );
+  assert.equal(row.ts, exp);
+  assert.equal(row.date, "December 23, 2026 at 2:34 PM");
+  // The id is seeded on the stable msg-id, so a different body/index yields the SAME id (re-scrape updates in place).
+  const same = messageRow({ cid: "c1", body: "totally different", index: 9, rawId: "MID_STABLE" }, NOW);
+  assert.equal(same.source_message_id, row.source_message_id);
+});
+
+test("messageRow: incoming uses the aria sender (names a group member), outgoing is me", () => {
+  const inc = messageRow(
+    { cid: "c1", body: "hi all", outgoing: false, convName: "Weekend Trip", sender: "Dana", rawId: "m1" },
+    NOW
+  );
+  assert.equal(inc.from_name, "Dana"); // the actual sender, not the conversation name
+  assert.equal(inc.from_address, "");
+  const out = messageRow(
+    { cid: "c1", body: "running late", outgoing: true, convName: "Weekend Trip", rawId: "m2" },
+    NOW
+  );
+  assert.equal(out.from_name, "me");
+  assert.equal(out.from_address, "self");
+  assert.equal(out.to, "Weekend Trip");
+});
+
+test("scrapeDiag: carries the counts-only open-thread bubble numbers when given them", () => {
+  const diag = scrapeDiag({
+    conversations: 20, rows: 35, unread: 0, failures: 0,
+    removal: { floor: null, reason: "no-time" },
+    bubbles: { seen: 15, text: 15, withId: 15, timed: 15, skippedNoText: 0, skippedTimeOnly: 2 },
+    open: 1, host: "messages.google.com", now: NOW,
+  });
+  assert.equal(diag.bubblesSeen, 15);
+  assert.equal(diag.bubblesWithId, 15);
+  assert.equal(diag.bubblesTimed, 15);
+  assert.equal(diag.bubblesSkippedTimeOnly, 2);
+  assert.equal(diag.bubblesSkippedNoText, 0);
+});
+
+// --- a2801 follow-up: relative age labels resolve to a ts but never drift the list id ---
+
+test("parseAge: Now/N min/N hr resolve against nowDate, rounded to the unit; junk is null", () => {
+  assert.equal(parseAge("Now", NOW), Math.floor(new Date(2026, 11, 28, 12, 0).getTime() / 1000));
+  assert.equal(parseAge("just now", NOW), Math.floor(new Date(2026, 11, 28, 12, 0).getTime() / 1000));
+  assert.equal(parseAge("5 min", NOW), Math.floor(new Date(2026, 11, 28, 11, 55).getTime() / 1000));
+  assert.equal(parseAge("59 minutes", NOW), Math.floor(new Date(2026, 11, 28, 11, 1).getTime() / 1000));
+  assert.equal(parseAge("2 hr", NOW), Math.floor(new Date(2026, 11, 28, 10, 0).getTime() / 1000));
+  assert.equal(parseAge("1 hour", NOW), Math.floor(new Date(2026, 11, 28, 11, 0).getTime() / 1000));
+  assert.equal(parseAge("", NOW), null);
+  assert.equal(parseAge("2 min ago", NOW), null); // spelled "ago" is not the list shape
+  assert.equal(parseAge("garbage", NOW), null);
+});
+
+test("tsOf: an age resolves to a ts; isTimeLabel treats an age as a label", () => {
+  assert.equal(tsOf("5 min", NOW), parseAge("5 min", NOW));
+  assert.equal(tsOf("Now", NOW), parseAge("Now", NOW));
+  assert.equal(isTimeLabel("5 min", NOW), true);
+  assert.equal(isTimeLabel("Now", NOW), true);
+  assert.equal(isTimeLabel("2 hr", NOW), true);
+});
+
+test("listRow: an age gives the row a ts but never the id (so a drifting label never resurrects)", () => {
+  const early = new Date(2026, 11, 28, 12, 0);
+  const later = new Date(2026, 11, 28, 12, 7); // 7 min on, the same message now labelled "12 min"
+  const a = listRow({ cid: "c1", name: "Alice", snippet: "hi", whenText: "5 min" }, early);
+  const b = listRow({ cid: "c1", name: "Alice", snippet: "hi", whenText: "12 min" }, later);
+  assert.equal(a.source_message_id, b.source_message_id); // id is seeded on the absolute parse -> stable
+  assert.ok(typeof a.ts === "number"); // the age still gives it an order
+  assert.equal(a.ts, b.ts); // and both point to the SAME real instant (11:55), not the scrape moment
+});
+
+// --- a2801 gatehouse: the weekday label must be exact, not any word that starts like a day ---
+
+test("parseWhen: real words that merely start like a weekday are NOT dates", () => {
+  for (const w of ["Sunny", "Monster", "Wedding", "Satisfied", "Mondays", "Thursday!", "Friday night"]) {
+    assert.equal(parseWhen(w, NOW), null, w);
+    assert.equal(isTimeLabel(w, NOW), false, w);
+  }
+});
+
+test("parseWhen: exact weekday names (full/abbrev, optional clock) still parse to a past day", () => {
+  for (const w of ["Thu", "Thursday", "Mon", "Sunday"]) {
+    const r = parseWhen(w, NOW);
+    assert.equal(typeof r, "number", w);
+    assert.ok(r <= Math.floor(NOW.getTime() / 1000), w);
+    assert.equal(isTimeLabel(w, NOW), true, w);
+  }
+  // A weekday followed by a clock lands on that day at that time.
+  const wt = parseWhen("Thu 2:34 PM", NOW);
+  assert.equal(typeof wt, "number");
 });

@@ -366,7 +366,10 @@
       d.getFullYear() === now.getFullYear() &&
       d.getMonth() === now.getMonth() &&
       d.getDate() === now.getDate();
-    if (sameDay) {
+    // A day-only source label (a Messages weekday / "Dec 20" / "yesterday") lands at local midnight: it
+    // carries no time-of-day, so even when it is today, show the date, never a fabricated "12:00 AM".
+    const dayOnly = d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0;
+    if (sameDay && !dayOnly) {
       return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
     }
     if (d.getFullYear() === now.getFullYear()) {
@@ -470,4 +473,9 @@
     toastTimer = setTimeout(function () { host.classList.remove("is-shown"); },
       action ? 9000 : 3500);
   }
+
+// Node export for unit tests (the browser ignores this). Exposes the pure date helpers only.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { formatListDate, parseDate };
+}
 

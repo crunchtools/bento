@@ -73,13 +73,28 @@ function bentoMsgConvIdFromHref(href) {
   return m ? m[1] : "";
 }
 
+// Google Messages' timestamp element stacks TWO spans -- a screen-reader LONG form and the visible SHORT
+// form -- so its innerText reads "Thursday\nThu", and a label whose forms coincide doubles as
+// "2:34 PM\n2:34 PM" or "Dec 20\nDec 20". Take the FIRST non-empty line (the long, parseable form) and
+// collapse its inner whitespace; a single-line label passes through unchanged. Without this the anchored
+// weekday/clock/date regexes see "Thursday Thu" and fail, the row gets no ts, and Bento shows the ingest
+// time (a2801). Pure, so the doubling is unit-testable.
+function bentoMsgLabelLine(s) {
+  var lines = String(s == null ? "" : s).split(/[\r\n]+/);
+  for (var i = 0; i < lines.length; i++) {
+    var t = lines[i].replace(/\s+/g, " ").trim();
+    if (t) return t;
+  }
+  return "";
+}
+
 // Parse the rendered time text to epoch SECONDS, best-effort and STABLE for a given text (the client
 // exposes no machine time). Absolute forms (a clock time today, a weekday this week, a month/day, a
 // numeric date) parse to a fixed past instant, which is what the archive guard and ordering need.
 // Returns null for empty or a drifting relative form ("2 min", "now") -- the server then orders that
 // row by received_at. ``nowDate`` is injectable so tests are deterministic.
 function bentoMsgParseWhen(s, nowDate) {
-  var t = (s || "").replace(/\s+/g, " ").trim();
+  var t = bentoMsgLabelLine(s);
   if (!t) return null;
   var now = nowDate || new Date();
   var mdy = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/); // numeric date: M/D/YY or M/D/YYYY
@@ -109,12 +124,25 @@ function bentoMsgParseWhen(s, nowDate) {
       return Math.floor(m2.getTime() / 1000);
     }
   }
+  // A weekday this week, at most 6 days back, optionally with a clock time ("Thu", "Thursday", "Thu 2:34 PM").
+  // Anchored to the EXACT weekday names (whole string) so a real word like "Sunny"/"Monster" is never taken
+  // for a day. The displayed day is stable across the week it is shown, which is what the id/ordering need.
   var days = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-  var wd = days.indexOf(t.slice(0, 3).toLowerCase());
-  if (wd >= 0) { // a weekday this week, at most 6 days back
+  var wdm = t.match(
+    /^(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|wed|thu|fri|sat)(?:\s+(\d{1,2}):(\d{2})\s*(AM|PM)?)?$/i
+  );
+  if (wdm) {
+    var wd = days.indexOf(wdm[1].slice(0, 3).toLowerCase());
     var back = (now.getDay() - wd + 7) % 7;
     if (back === 0) back = 7;
     var d2 = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+    if (wdm[2]) {
+      var wh = parseInt(wdm[2], 10);
+      var wap = (wdm[4] || "").toUpperCase();
+      if (wap === "PM" && wh < 12) wh += 12;
+      if (wap === "AM" && wh === 12) wh = 0;
+      d2.setHours(wh, parseInt(wdm[3], 10), 0, 0);
+    }
     return Math.floor(d2.getTime() / 1000);
   }
   if (/^yesterday$/i.test(t)) {
@@ -122,6 +150,106 @@ function bentoMsgParseWhen(s, nowDate) {
     return Math.floor(y2.getTime() / 1000);
   }
   return null; // relative/unrecognised -> server falls back to received_at
+}
+
+// Parse a FULLY-QUALIFIED absolute datetime label to epoch SECONDS, or null. Google Messages exposes a
+// bubble's EXACT send/receive time only inside mws-text-message-part[aria-label], written as
+// "Mon D, YYYY at H:MM AM/PM" -- a full month name, day, four-digit year and clock time. Unlike the
+// relative list labels this is unambiguous, so it needs no reference "now" (the year is present). Local
+// date components build the instant in the page's own zone (Scott's), which is what the label means.
+var BENTO_MSG_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+var BENTO_MSG_ABS_RE = /^([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})\s+at\s+(\d{1,2}):(\d{2})\s*(AM|PM)?$/i;
+function bentoMsgParseAbsWhen(s) {
+  var t = bentoMsgLabelLine(s);
+  var m = t.match(BENTO_MSG_ABS_RE);
+  if (!m) return null;
+  var mi = BENTO_MSG_MONTHS.indexOf(m[1].slice(0, 3).toLowerCase());
+  if (mi < 0) return null;
+  var h = parseInt(m[4], 10);
+  var ap = (m[6] || "").toUpperCase();
+  if (ap === "PM" && h < 12) h += 12;
+  if (ap === "AM" && h === 12) h = 0;
+  var dt = new Date(parseInt(m[3], 10), mi, parseInt(m[2], 10), h, parseInt(m[5], 10));
+  return isNaN(dt.getTime()) ? null : Math.floor(dt.getTime() / 1000);
+}
+
+// A Google Messages RELATIVE age label resolved to epoch SECONDS as of ``nowDate``, or null. The list
+// renders a recent conversation's time as "Now"/"just now" or a spelled age ("5 min", "2 hr") -- the most
+// precise label there is, fixed once anchored to the read moment. "Now" is the read minute; "N min"/"N hr"
+// (and the minute/hour/minutes/hours spellings) step back from it, ROUNDED to the unit (minute/hour) the
+// way the heal rounds, so the instant is stable across the window the label is shown. NEVER feeds a list
+// id (the age drifts on screen); only row.ts, so an age ticking over keeps the id stable (no false
+// resurrection) while its ordering position updates. ``nowDate`` is injectable for tests.
+var BENTO_MSG_AGE_RE = /^(\d+)\s*(min|mins|minute|minutes|hr|hrs|hour|hours)$/i;
+function bentoMsgParseAge(s, nowDate) {
+  var t = bentoMsgLabelLine(s);
+  if (!t) return null;
+  var d = new Date((nowDate || new Date()).getTime());
+  if (/^(now|just now)$/i.test(t)) {
+    d.setSeconds(0, 0);
+    return Math.floor(d.getTime() / 1000);
+  }
+  var m = t.match(BENTO_MSG_AGE_RE);
+  if (!m) return null;
+  var n = parseInt(m[1], 10);
+  if (/^h/i.test(m[2])) {
+    d.setHours(d.getHours() - n, 0, 0, 0); // back n hours, floored to the top of the hour
+  } else {
+    d.setMinutes(d.getMinutes() - n, 0, 0); // back n minutes, floored to the whole minute
+  }
+  return Math.floor(d.getTime() / 1000);
+}
+
+// A row's ts: the EXACT absolute time (a bubble's aria-label "Mon D, YYYY at H:MM AM/PM") when present,
+// else the parsed absolute list label (weekday/clock/date), else the relative age ("Now"/"5 min"/"2 hr")
+// resolved against ``nowDate``. null when none parse. The one place every time shape becomes a ts, so
+// thread bubbles order by their exact time and list rows by their label. NEVER returns the scrape clock
+// unanchored -- an age is always relative to a real read moment. Used for row.ts only, never a list id.
+function bentoMsgTs(whenText, nowDate) {
+  var abs = bentoMsgParseAbsWhen(whenText || "");
+  if (abs !== null) return abs;
+  var when = bentoMsgParseWhen(whenText || "", nowDate);
+  return when !== null ? when : bentoMsgParseAge(whenText || "", nowDate);
+}
+
+// The EXACT time label out of a bubble's aria-label. Google Messages writes it as
+// "<Name> said: <text>. Received on Mon D, YYYY at H:MM AM/PM. End-to-end encrypted." (incoming) or
+// "You said: <text>. Sent on Mon D, YYYY at H:MM AM/PM. Read. …" (outgoing). Anchored on the date
+// SHAPE after "Received on"/"Sent on", not merely the phrase, so a message whose own text contains those
+// words can't be mistaken for the timestamp. Returns the label ("Mon D, YYYY at H:MM AM/PM") or "";
+// the caller parses it with bentoMsgParseAbsWhen and never falls back to the scrape clock. Pure.
+var BENTO_MSG_ARIA_WHEN_RE = /\b(?:received|sent) on ([A-Za-z]+ \d{1,2}, \d{4} at \d{1,2}:\d{2}\s*(?:AM|PM)?)/i;
+function bentoMsgAriaWhen(label) {
+  var m = (label || "").replace(/\s+/g, " ").match(BENTO_MSG_ARIA_WHEN_RE);
+  return m ? m[1].trim() : "";
+}
+
+// The sender name out of a bubble's aria-label, which opens "<Name> said: …" (incoming) or "You said: …"
+// (outgoing). Returns the name before " said:", or "" when the label doesn't match that shape. Pure.
+var BENTO_MSG_ARIA_SENDER_RE = /^(.+?) said:/i;
+function bentoMsgAriaSender(label) {
+  var m = (label || "").replace(/\s+/g, " ").trim().match(BENTO_MSG_ARIA_SENDER_RE);
+  return m ? m[1].trim() : "";
+}
+
+// Whether a bubble's aria-label names Scott as the sender ("You said: …"). A best-effort cross-check of
+// the wrapper's is-outgoing attribute (the attribute wins; this only catches a missing/odd one). Pure.
+function bentoMsgAriaOutgoing(label) {
+  return /^you said:/i.test((label || "").replace(/\s+/g, " ").trim());
+}
+
+// Whether a string is ONLY a time/date label and so is NEVER real message content: a relative label
+// (weekday/clock/"Mon D"/numeric date/yesterday), "now"/"just now", or a full absolute datetime. Reading
+// a per-message timestamp AS the body made the phantom bubbles whose whole text is a date (a2801). Mirrors
+// the server's _messages_heal.is_time_label so the scraper and the heal agree. Pure; nowDate injectable.
+function bentoMsgIsTimeLabel(s, nowDate) {
+  var t = bentoMsgLabelLine(s);
+  if (!t) return false;
+  return (
+    bentoMsgParseWhen(t, nowDate) !== null ||
+    bentoMsgParseAbsWhen(t) !== null ||
+    bentoMsgParseAge(t, nowDate) !== null
+  );
 }
 
 // The inbox-truth removal floor for a drawn Messages list, as epoch SECONDS, or null when no removal is
@@ -139,7 +267,7 @@ function bentoMsgRemovalFloor(rows, nowDate) {
   for (var i = 0; i < list.length; i++) {
     var r = list[i] || {};
     if (r.pinned) continue; // a pin sits out of recency order -> skip it; the unpinned rows set the floor
-    var t = (r.whenText || "").replace(/\s+/g, " ").trim();
+    var t = bentoMsgLabelLine(r.whenText);
     var base = bentoMsgParseWhen(t, nowDate);
     if (base === null) continue; // a relative ("2 min") top row contributes no floor; skip it
     var minuteCoarse = /^\d{1,2}:\d{2}\s*(AM|PM)?$/i.test(t); // a clock time -> minute granularity
@@ -203,6 +331,7 @@ function bentoMsgRemovalSkipKey(reason) {
  * @param {number} d.unread         unread rows among them (-> diag.unread)
  * @param {number} d.failures       rows that threw while scraping, a selector-drift signal (-> diag.failures)
  * @param {{floor: (number|null), reason: string}} d.removal  the removal pass result (bentoMsgRemovalPass)
+ * @param {Object} [d.bubbles]      open-thread bubble counts {seen,text,withId,timed,skippedNoText,skippedTimeOnly}
  * @param {number} d.open           1 when a conversation is open, else 0
  * @param {string} d.host           location.host of the scraped tab
  * @param {Date} [d.now]            injectable "now" for the coarse floor age; defaults to new Date()
@@ -223,6 +352,19 @@ function bentoMsgScrapeDiag(d) {
     open: o.open,
     host: o.host
   };
+  // The open-thread bubble read, counts only: bubbles seen, those that yielded real text, of those how
+  // many carried the wrapper's stable msg-id and how many got an exact parsed time, and the two skip
+  // reasons (no text / a time-label-only body). These are the numbers that confirm the a2801 fix on the
+  // live page -- content-free: never a name, a number from a message, or any text.
+  var b = o.bubbles;
+  if (b) {
+    diag.bubblesSeen = b.seen || 0;
+    diag.bubblesText = b.text || 0;
+    diag.bubblesWithId = b.withId || 0;
+    diag.bubblesTimed = b.timed || 0;
+    diag.bubblesSkippedNoText = b.skippedNoText || 0;
+    diag.bubblesSkippedTimeOnly = b.skippedTimeOnly || 0;
+  }
   var removal = o.removal;
   if (removal && removal.floor !== null && removal.floor !== undefined) {
     diag.removalFired = true;
@@ -257,25 +399,24 @@ function bentoMsgRow(f, nowDate) {
     eml: ""
   };
   if (typeof f.unread === "boolean") row.unread = f.unread;
-  var ts = bentoMsgParseWhen(f.whenText || "", nowDate);
+  var ts = bentoMsgTs(f.whenText || "", nowDate); // the exact absolute time, else the relative label
   if (ts !== null) row.ts = ts;
   return row;
 }
 
-// A conversation's LIST row -- its latest rendered state. The id is keyed on the sender, the snippet,
-// and the PARSED (absolute) time -- never the raw displayed time. A drifting relative label parses to
-// null and so contributes nothing, so "2 min" -> "3 min" keeps the same id and never resurrects a
-// conversation the user archived in Bento with no new message. A genuinely new message changes the
-// snippet or (for a repeated identical text) the absolute time, minting a new id that resurfaces it.
+// A conversation's LIST row -- its latest rendered state, ONE row per conversation. The id is keyed on
+// the conversation id ALONE (the <id> from its /web/conversations/<id> link), so each new scrape upserts
+// the same row in place: a changed snippet or time updates it, it never mints a second row. The time
+// lives only in ts_utc (from the parsed absolute instant), never in the id, so "2 min" -> "3 min" is a
+// no-op for identity -- it was that time-in-the-id that spawned the duplicate list rows (a2801).
 function bentoMsgListRow(f, nowDate) {
   var name = f.name || "";
   var snippet = bentoMsgToSnippet(f.snippet || "");
-  var parsed = bentoMsgParseWhen(f.whenText || "", nowDate);
   // A "You: …" preview is a line Scott sent: mark it his own (self), like an outgoing bubble, and
-  // strip the prefix from the stored text. Seed the id on the RAW name and UNSTRIPPED snippet so a
-  // row already stored under the old shape upserts in place rather than duplicating.
+  // strip the prefix from the stored text. The id is the conversation id, so the row upserts in place
+  // whatever the preview now reads.
   var own = bentoMsgIsOwnPreview(snippet);
-  var idSeed = name + "\x1f" + snippet + "\x1f" + (parsed === null ? "" : String(parsed));
+  var idSeed = f.cid || "";
   var shown = own ? bentoMsgStripYouPrefix(snippet) : snippet;
   return bentoMsgRow({
     cid: f.cid || "",
@@ -297,16 +438,24 @@ function bentoMsgListRow(f, nowDate) {
   }, nowDate);
 }
 
-// One message in the OPEN conversation. Null for an empty body (image-only messages are step 3); the
-// sender is "self" for an outgoing bubble, else the conversation's contact or group.
+// One message in the OPEN conversation. Null for an empty body (a non-text bubble -- image etc. -- is
+// step 3) and null for a body that is only a time/date label. The id is the wrapper's stable msg-id
+// (f.rawId); direction is the is-outgoing attribute the caller read. The sender is "self" for an outgoing
+// bubble, else the aria-label's own sender name (the actual person in a group thread) or the conversation.
 function bentoMsgMessageRow(f, nowDate) {
   var body = f.body || "";
   if (!body) return null;
+  // A bubble whose whole body is a time/date label is NOT a message: it is a per-message timestamp the
+  // open-thread read mistook for text, which minted a phantom row (whose body is just a date) each scrape
+  // -- the a2801 phantom bubbles. Reject it so only real text ever becomes a row.
+  if (bentoMsgIsTimeLabel(body, nowDate)) return null;
   return bentoMsgRow({
     cid: f.cid || "",
     prefix: "M",
+    // The wrapper's msg-id is a stable identity (Google Messages exposes it and it does not drift), so a
+    // re-scrape updates the row in place. Fall back to index+body only for a bubble that somehow has none.
     idSeed: f.rawId ? f.rawId : (String(f.index || 0) + "\x1f" + body),
-    from_name: f.outgoing ? "me" : (f.convName || ""),
+    from_name: f.outgoing ? "me" : (f.sender || f.convName || ""),
     from_address: f.outgoing ? "self" : "",
     // An outgoing bubble is from "me", so the conversation name is the recipient; an incoming bubble is
     // from the contact (from_name above) and needs no to-line. Keeps the header naming the contact even
@@ -397,9 +546,35 @@ function bentoMsgActionKind(action) {
     return bentoMsgConvIdFromHref(location.pathname || "");
   }
 
-  // The rendered time text nearest a scope (absolute preferred -- the more precise form).
+  // The LONG time form read from its OWN span. A timestamp element stacks a long (screen-reader) span and
+  // a short (visible) span with NO separator, so its combined text glues them -- "MondayMon", "2:34 PM2:34
+  // PM", "Dec 20Dec 20" -- which no parser can read. Never parse the element's text. Take the screen-reader
+  // (cdk-visually-hidden) span, else the LONGEST leaf span (the long form; a wrapper holding both is not a
+  // leaf and its glued text is skipped), else the element's own text. labelLine trims each candidate.
+  function elementTimeText(el) {
+    if (!el) return "";
+    // The long form is its own span: the relative timestamp stacks span.weekday-aria-label ("Thursday")
+    // + span.weekday-label ("Thu") with no separator (a cdk-visually-hidden span is the same idea on other
+    // builds). Read the long span; else the longest leaf span; else the element's text (a bare relative age
+    // like "41 min" is a plain div with no inner span and passes straight through).
+    var longSpan = q(el, ".weekday-aria-label") || q(el, ".cdk-visually-hidden,[class*='visually-hidden']");
+    if (longSpan) {
+      var s = bentoMsgLabelLine(text(longSpan));
+      if (s) return s;
+    }
+    var spans = el.querySelectorAll ? el.querySelectorAll("span") : [];
+    var best = "";
+    for (var i = 0; i < spans.length; i++) {
+      if (spans[i].children && spans[i].children.length) continue; // a wrapper, not a leaf -> skip its glued text
+      var t = bentoMsgLabelLine(text(spans[i]));
+      if (t.length > best.length) best = t; // the long form is the longer of the two leaf spans
+    }
+    return best || bentoMsgLabelLine(text(el));
+  }
+
+  // The rendered time nearest a scope (absolute preferred -- the more precise form), read long-form-first.
   function whenText(scope) {
-    return text(q(scope, "mws-absolute-timestamp")) || text(q(scope, "mws-relative-timestamp")) || "";
+    return elementTimeText(q(scope, "mws-absolute-timestamp")) || elementTimeText(q(scope, "mws-relative-timestamp"));
   }
 
   // The list item for the open conversation, so its name/group flag label the open messages.
@@ -482,9 +657,13 @@ function bentoMsgActionKind(action) {
     );
   }
 
-  // The open conversation's messages, enriching the one conversation Scott has open with full text.
-  // Returns the count of rows that threw.
-  function scrapeOpen(messages) {
+  // The open conversation's messages, enriching the one conversation Scott has open with full text. Each
+  // bubble's identity, direction, sender and EXACT time are read from the page, not guessed: the wrapper's
+  // stable msg-id attribute is the id, its is-outgoing attribute the direction, and its text part's
+  // aria-label ("<Name> said: … Received on Mon D, YYYY at H:MM AM/PM. …") the sender and the exact
+  // instant. A wrapper with no mws-text-message-part is a non-text message (image etc.): no body is read
+  // and none is invented. Fills ``counts`` (content-free) for the coarse diag. Returns the throw count.
+  function scrapeOpen(messages, counts) {
     var cid = openConvId();
     if (!cid) return 0;
     var item = activeItem();
@@ -496,19 +675,67 @@ function bentoMsgActionKind(action) {
       function (i) {
         if (messages.length >= Bento.MAX_ROWS) return null;
         var w = wraps[i];
-        if (w.closest && w.closest("mws-tombstone-message-wrapper")) return null; // system line
-        var idEl = q(w, "[data-id]") || q(w, "[data-message-id]") || q(w, "[data-e2e-message-id]");
-        var rawId =
-          (idEl && (attr(idEl, "data-id") || attr(idEl, "data-message-id") || attr(idEl, "data-e2e-message-id"))) || "";
+        if (counts) counts.seen++;
+        if (w.closest && w.closest("mws-tombstone-message-wrapper")) { // system line
+          if (counts) counts.skippedNoText++;
+          return null;
+        }
+        // The stable per-message id: the wrapper's own msg-id attribute, with the descendant that
+        // repeats it (div[data-e2e-message-id]) as the fallback -- both carry the SAME id (Prime's live
+        // probe). Direction: the wrapper's is-outgoing when present, else the descendant marked outgoing
+        // (div[data-e2e-message-outgoing]); the legacy .outgoing class is a last resort.
+        var idEl = attr(w, "msg-id") ? w : q(w, "[data-e2e-message-id]") || q(w, "[msg-id]");
+        var rawId = (idEl && (attr(idEl, "msg-id") || attr(idEl, "data-e2e-message-id"))) || "";
+        var outAttr = (attr(w, "is-outgoing") || "").toLowerCase();
+        var outDescEl = q(w, "[data-e2e-message-outgoing]");
+        var outgoing;
+        if (outAttr === "true" || outAttr === "false") {
+          outgoing = outAttr === "true"; // the wrapper's own flag is authoritative when present
+        } else if (outDescEl) {
+          outgoing = (attr(outDescEl, "data-e2e-message-outgoing") || "").toLowerCase() !== "false"; // descendant flag
+        } else {
+          outgoing = (w.className || "").indexOf("outgoing") >= 0 || !!q(w, ".outgoing"); // legacy class, last resort
+        }
+        // The text part carries the body AND, in its aria-label, the sender and the EXACT time. No text
+        // part -> a non-text (image) message: take no body and invent none (null below), and never read
+        // a timestamp element's text as the time (that produced the no-ts_utc rows). Fall back to any
+        // descendant aria-label shaped like a message label if the text part itself carries none.
+        var part = q(w, "mws-text-message-part");
+        var ariaLabel = (part && attr(part, "aria-label")) || "";
+        if (!ariaLabel && w.querySelectorAll) {
+          var labeled = w.querySelectorAll("[aria-label]");
+          for (var li = 0; li < labeled.length; li++) {
+            var al = attr(labeled[li], "aria-label") || "";
+            if (/ said: | (?:received|sent) on /i.test(al)) { ariaLabel = al; break; }
+          }
+        }
+        var body = text(q(w, ".text-msg-content") || part);
+        if (!body) {
+          if (counts) counts.skippedNoText++;
+          return null;
+        }
+        if (bentoMsgIsTimeLabel(body, new Date())) { // a timestamp mistaken for text -> a phantom; drop it
+          if (counts) counts.skippedTimeOnly++;
+          return null;
+        }
+        var ariaWhen = bentoMsgAriaWhen(ariaLabel); // "Mon D, YYYY at H:MM AM/PM" or ""
+        if (!outgoing && bentoMsgAriaOutgoing(ariaLabel)) outgoing = true; // aria cross-check for direction
+        var sender = outgoing ? "" : bentoMsgAriaSender(ariaLabel); // the real sender (names a group member)
+        if (counts) {
+          counts.text++;
+          if (rawId) counts.withId++;
+          if (bentoMsgParseAbsWhen(ariaWhen) !== null) counts.timed++;
+        }
         var row = bentoMsgMessageRow({
           cid: cid,
-          body: text(q(w, ".text-msg-content") || q(w, "mws-text-message-part")),
-          outgoing: (w.className || "").indexOf("outgoing") >= 0 || !!q(w, ".outgoing"),
+          body: body,
+          outgoing: outgoing,
           group: group,
           convName: convName,
+          sender: sender,
           rawId: rawId,
           index: i,
-          whenText: whenText(w)
+          whenText: ariaWhen // the exact absolute time; "" when the label had none (never the scrape clock)
         });
         // Stash the wrapper's rendered images (the app already decrypted and drew them) against this
         // row, for enrichPhotos to read the bytes from. A message with only an image and no text is
@@ -620,13 +847,14 @@ function bentoMsgActionKind(action) {
   // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
   // that threw during scraping, so a selector drift is observable without logging content. Best-effort,
   // like every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
-  function sendDiag(convCount, msgCount, unreadCount, failures, removal) {
+  function sendDiag(convCount, msgCount, unreadCount, failures, removal, bubbles) {
     var diag = bentoMsgScrapeDiag({
       conversations: convCount,
       rows: msgCount,
       unread: unreadCount,
       failures: failures,
       removal: removal,
+      bubbles: bubbles,
       open: openConvId() ? 1 : 0,
       host: location.host,
       now: new Date()
@@ -657,13 +885,14 @@ function bentoMsgActionKind(action) {
     photoRefs = Object.create(null); // only the current render's image elements are valid
     var fails = scrapeList(messages, inboxIds, listMeta);
     var listTruncated = messages.length >= Bento.MAX_ROWS; // list scraped first, so this is the list's own cap
-    fails += scrapeOpen(messages);
+    var bubbles = { seen: 0, text: 0, withId: 0, timed: 0, skippedNoText: 0, skippedTimeOnly: 0 };
+    fails += scrapeOpen(messages, bubbles);
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
     // Decide the removal pass BEFORE the diag so the diag can report its floor or the reason it skipped.
     // The two DOM gates (truncated, top-drawn) and the pure floor math all live in bentoMsgRemovalPass.
     var removal = bentoMsgRemovalPass(listMeta, listTruncated, listTopDrawn(), new Date());
-    sendDiag(inboxIds.length, messages.length, unread, fails, removal);
+    sendDiag(inboxIds.length, messages.length, unread, fails, removal, bubbles);
     if (inboxIds.length) {
       // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
       // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
@@ -828,7 +1057,15 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     hash: bentoMsgHash,
     convIdFromHref: bentoMsgConvIdFromHref,
+    labelLine: bentoMsgLabelLine,
     parseWhen: bentoMsgParseWhen,
+    parseAbsWhen: bentoMsgParseAbsWhen,
+    parseAge: bentoMsgParseAge,
+    tsOf: bentoMsgTs,
+    ariaWhen: bentoMsgAriaWhen,
+    ariaSender: bentoMsgAriaSender,
+    ariaOutgoing: bentoMsgAriaOutgoing,
+    isTimeLabel: bentoMsgIsTimeLabel,
     removalFloor: bentoMsgRemovalFloor,
     removalPass: bentoMsgRemovalPass,
     scrapeDiag: bentoMsgScrapeDiag,

@@ -251,14 +251,20 @@ class InboxMixin(_Base):
                     " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent', 'done')"
                     " AND created_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
                 )
+            # A DOM-scraped chat (Messages/Messenger) posts its WHOLE drawn conversation list as the seen
+            # set, so a conversation Google still lists is in the inbox however old it is -- the age floor
+            # must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL below,
+            # so a virtualised old row is never swept. Gmail/Slack page a windowed search, so their ADD
+            # stays floored.
+            add_floored = source not in ("messages", "messenger")
             added = self._conn.execute(
-                "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragment, bound values
+                "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
                 " inbox_reason = 'inbox-truth', inbox_changed_at = ?"
                 " WHERE account = ? AND source = ? AND in_inbox = 0"
-                " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                + (" AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?" if add_floored else "")
                 + archive_guard
                 + " AND message_id IN (SELECT mid FROM _inbox_truth)",
-                [now, account, source, floor],
+                [now, account, source, floor] if add_floored else [now, account, source],
             ).rowcount
             removed = 0
             if remove:
