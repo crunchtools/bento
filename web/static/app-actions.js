@@ -258,9 +258,11 @@
     const helpOpen = document.getElementById("bento-shortcut-help");
     if (helpOpen) { if (e.key === "Escape") { e.preventDefault(); helpOpen.remove(); } return; }
     // A modal (settings, account detail, editor, label picker) owns the keyboard while open; the
-    // thread detail is NOT a modal here — its own shortcuts (u/e/r/…) stay live.
+    // thread detail is NOT a modal here — its own shortcuts (u/e/r/…) stay live. editorOpening covers the
+    // async gap while a compose/reply is being created but its overlay is not yet shown, so a stray key can't
+    // act on the thread underneath (a2795: Compose opening once archived+starred the thread behind it).
     if (!settingsView.hidden || !accountDetailView.hidden || !editorView.hidden
-        || !labelPickerView.hidden || !draftsView.hidden) return;
+        || !labelPickerView.hidden || !draftsView.hidden || editorOpening) return;
     const t = e.target;
     // Never hijack typing (search box, editor, any input/contenteditable).
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"

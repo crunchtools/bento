@@ -1051,13 +1051,13 @@
     // nothing to act on, so it just reads "Not sent" (a2795 M19).
     if (p.failed && p.draftId) {
       const actions = el("div", "bento-msg__pending-actions");
-      actions.appendChild(pendingAction("Retry", function () { retryPendingSend(p); }));
-      actions.appendChild(pendingAction("Edit", function () {
+      actions.appendChild(pendingSendAction("Retry", function () { retryPendingSend(p); }));
+      actions.appendChild(pendingSendAction("Edit", function () {
         openDraftById(p.draftId);
         removePending(p); // the editor owns the draft now
         renderDetailBody();
       }));
-      actions.appendChild(pendingAction("Dismiss", function () {
+      actions.appendChild(pendingSendAction("Dismiss", function () {
         discardChatDraft(p.draftId).catch(function (e) { console.warn("Bento: draft discard failed", e); });
         removePending(p);
         renderDetailBody();
@@ -1068,7 +1068,7 @@
     return card;
   }
 
-  function pendingAction(label, fn) {
+  function pendingSendAction(label, fn) {
     const b = el("button", "pf-v6-c-button pf-m-link pf-m-inline bento-msg__pending-action");
     b.type = "button";
     b.appendChild(el("span", "pf-v6-c-button__text", label));

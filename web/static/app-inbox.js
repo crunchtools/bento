@@ -89,13 +89,21 @@
 
   // Small tag-glyph button that opens the label picker. Used on rows (editing a
   // whole thread) and in the detail (editing the thread's messages).
-  function labelEditButton(ariaLabel, onClick) {
+  function labelEditButton(ariaLabel, onClick, disabledReason) {
     const btn = el("button", "pf-v6-c-button pf-m-link pf-m-inline bento-label-edit");
     btn.type = "button";
-    btn.setAttribute("aria-label", ariaLabel);
+    if (disabledReason) {
+      // Bento labels are Gmail-backed; a source without labels (Messenger) greys the control with a reason
+      // rather than opening the Gmail label picker on a row that can't carry a label (a2795 M23a).
+      btn.disabled = true;
+      btn.setAttribute("aria-label", disabledReason);
+      btn.title = disabledReason;
+    } else {
+      btn.setAttribute("aria-label", ariaLabel);
+      btn.addEventListener("click", onClick);
+    }
     btn.appendChild(svgIcon("label"));
     btn.appendChild(el("span", "pf-v6-c-button__text", "Labels"));
-    btn.addEventListener("click", onClick);
     return btn;
   }
 
@@ -268,7 +276,8 @@
       function (e) {
         e.stopPropagation();
         openLabelPickerForThreadRow(thread, e.currentTarget || (e.target && e.target.closest("button")));
-      }
+      },
+      thread.source === "messenger" ? "Messenger has no labels or folders" : ""
     );
     actions.appendChild(editBtn);
     end.appendChild(actions);

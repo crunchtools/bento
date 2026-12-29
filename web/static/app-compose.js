@@ -9,6 +9,12 @@
 
   let currentDraft = null;
   let editorSaveTimer = null;
+  // True from the moment a compose/reply is requested until its overlay is actually shown (or the open
+  // failed). The editor opens asynchronously (create the draft, then show), and during that gap editorView
+  // is still hidden, so the global keyboard-shortcut guard would let single keys (e/s/...) act on the thread
+  // underneath -- which once archived and starred a thread while Compose was opening (a2795). The shortcut
+  // handler also checks this flag so no key acts during the open.
+  let editorOpening = false;
   // Account address -> kind (gmail/slack/messages/messenger), so changing the From account on a NEW message
   // switches the editor's mode and send path (a2795 M03). Known Messenger conversations for the To-picker.
   let accountKindByAddress = {};
@@ -90,31 +96,37 @@
     }
   }
 
-  async function openEditor(kind, threadId) {
+  // Open the editor on a draft that ``getDraft`` resolves (created fresh, or re-fetched), holding the
+  // editorOpening guard across the async gap so no stray key acts on the thread underneath while it opens.
+  async function openEditorWith(getDraft, errorMessage) {
+    editorOpening = true;
     try {
-      const d = await postJSON("/api/drafts", { kind: kind, thread_id: threadId || "" });
-      await showEditorFor(d);
+      const d = await getDraft();
+      currentDraft = d;
+      await populateEditorFrom(d.account);
+      if (editorFieldSource(d) === "messenger") await loadMessengerRecipients();
+      fillEditorFields(d);
+      openOverlay(editorView, editorPanel);
     } catch (err) {
-      showError("Couldn't open the editor.");
+      showError(errorMessage);
+    } finally {
+      editorOpening = false;
     }
+  }
+
+  function openEditor(kind, threadId) {
+    return openEditorWith(
+      function () { return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "" }); },
+      "Couldn't open the editor."
+    );
   }
 
   // Reopen an existing draft in the editor (used by the send-failure Retry).
-  async function openDraftById(draftId) {
-    try {
-      const d = await getJSON("/api/drafts/" + encodeURIComponent(draftId));
-      await showEditorFor(d);
-    } catch (err) {
-      showError("Couldn't reopen that draft.");
-    }
-  }
-
-  async function showEditorFor(d) {
-    currentDraft = d;
-    await populateEditorFrom(d.account);
-    if (editorFieldSource(d) === "messenger") await loadMessengerRecipients();
-    fillEditorFields(d);
-    openOverlay(editorView, editorPanel);
+  function openDraftById(draftId) {
+    return openEditorWith(
+      function () { return getJSON("/api/drafts/" + encodeURIComponent(draftId)); },
+      "Couldn't reopen that draft."
+    );
   }
 
   // Changing the From account on a NEW message re-derives the mode (and source) from the chosen account, so
