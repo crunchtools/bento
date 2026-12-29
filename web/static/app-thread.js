@@ -553,6 +553,10 @@
     }
     const to = (m.to || "").trim();
     if (!to) return "";
+    // A Slack channel post's stored recipient is its own #chip ("#forum"), which already labels the
+    // conversation in the list and header; rendering "to #forum" under it is noise. So a channel chip
+    // yields no "to" line (recipientHint → ""), as the thread-card comment above promises (a2792/a2793).
+    if (to.charAt(0) === "#") return "";
     if (acct && to.toLowerCase().indexOf(acct) !== -1) return "me";
     const first = to.split(",")[0].trim();
     const nameMatch = first.match(/^"?([^"<]+?)"?\s*</);
