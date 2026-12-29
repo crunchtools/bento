@@ -144,6 +144,44 @@ function bentoInboxCategories(cells) {
   return { categories: categories, categoryShapes: categoryShapes };
 }
 
+// Content-free skip tally for one Gmail list scrape. bentoGmailScrapeCounts() seeds a zeroed tally
+// and bentoGmailCountOutcome(counts, outcome) folds in one row's coarse outcome IN PLACE -- "parsed"
+// for a kept row, or a skip reason like "no_subject_or_sender"/"malformed_row" -- so the scrape
+// counts as it goes and keeps no per-row array. Counts ONLY -- never a subject, address, name, id or
+// message text. Mirrors the chat scrapers' "failures" counter (messenger-content.js) so Gmail rows
+// silently dropped by selector drift are visible.
+function bentoGmailScrapeCounts() {
+  return {
+    seen: 0,
+    parsed: 0,
+    skipped: 0,
+    skipped_no_subject_or_sender: 0,
+    skipped_malformed_row: 0
+  };
+}
+function bentoGmailCountOutcome(counts, outcome) {
+  counts.seen += 1;
+  if (outcome === "parsed") { counts.parsed += 1; return counts; }
+  counts.skipped += 1;
+  if (outcome === "no_subject_or_sender") counts.skipped_no_subject_or_sender += 1;
+  else if (outcome === "malformed_row") counts.skipped_malformed_row += 1;
+  return counts;
+}
+
+// The Gmail system-label edits each mirrored action makes -- one source of truth the content script
+// and tests share. ^i inbox, ^k trash, ^s spam, ^u unread, ^t starred, ^t_z snoozed; Report spam adds
+// ^s and drops the thread from the inbox, same shape as trash.
+var BENTO_ACTION_LABELS = {
+  archive: { add: [], remove: ["^i"] },
+  trash: { add: ["^k"], remove: ["^i", "^t_z"] },
+  spam: { add: ["^s"], remove: ["^i", "^t_z"] },
+  read: { add: [], remove: ["^u"] },
+  unread: { add: ["^u"], remove: [] },
+  star: { add: ["^t"], remove: [] },
+  unstar: { add: [], remove: ["^t"] },
+  unsnooze: { add: ["^i"], remove: ["^t_z"] }
+};
+
 (function () {
   "use strict";
 
@@ -341,7 +379,8 @@ function bentoInboxCategories(cells) {
     rows: 0,
     had_thread_id: 0,
     had_legacy_thread: 0,
-    had_legacy_msg: 0
+    had_legacy_msg: 0,
+    counts: bentoGmailScrapeCounts()
   };
 
   // Emit ONE privacy-safe diagnostic per batch so a single scrape tells us why id
@@ -358,6 +397,14 @@ function bentoInboxCategories(cells) {
         had_thread_id: lastScrape.had_thread_id,
         had_legacy_thread: lastScrape.had_legacy_thread,
         had_legacy_msg: lastScrape.had_legacy_msg,
+        // Counts-only scrape tally: rows SEEN, PARSED (kept) and SKIPPED, broken
+        // down by coarse reason, so selector/parse drift that silently drops rows
+        // is visible. Counts only -- never a subject, address, name, id or text.
+        seen: lastScrape.counts.seen,
+        parsed: lastScrape.counts.parsed,
+        skipped: lastScrape.counts.skipped,
+        skipped_no_subject_or_sender: lastScrape.counts.skipped_no_subject_or_sender,
+        skipped_malformed_row: lastScrape.counts.skipped_malformed_row,
         ik_found: !!stats.ik_found,
         fetched_ok: stats.fetched_ok,
         fetch_failed: stats.fetch_failed,
@@ -870,6 +917,8 @@ function bentoInboxCategories(cells) {
     var hadThreadId = 0;
     var hadLegacyThread = 0;
     var hadLegacyMsg = 0;
+    // Seen/parsed/skipped tally, incremented in place per row so the scrape keeps no array.
+    var counts = bentoGmailScrapeCounts();
     for (var i = 0; i < rows.length && messages.length < Bento.MAX_ROWS; i++) {
       var row = rows[i];
       try {
@@ -885,7 +934,10 @@ function bentoInboxCategories(cells) {
           "email"
         );
         // Only skip a row that has neither a sender nor a subject.
-        if (!subject && !fromName && !fromAddress) continue;
+        if (!subject && !fromName && !fromAddress) {
+          bentoGmailCountOutcome(counts, "no_subject_or_sender");
+          continue;
+        }
         // Ids FIRST, straight off the row (no computed/hash fallback). Emitting
         // the real legacy message id as source_message_id is what stops the
         // derived-id fallback and fixes de-dup, even if the om fetch later fails.
@@ -926,10 +978,12 @@ function bentoInboxCategories(cells) {
           // reads and then deletes it, so it never ships to the server.
           _omDecimal: ids.threadFDecimal
         });
+        bentoGmailCountOutcome(counts, "parsed");
       } catch (rowErr) {
         // Skip this single malformed row and keep scraping the rest. This is a
         // per-row guard, not a catch-all that would flatten the whole scrape
         // into an empty result.
+        bentoGmailCountOutcome(counts, "malformed_row");
         continue;
       }
     }
@@ -939,7 +993,10 @@ function bentoInboxCategories(cells) {
       rows: messages.length,
       had_thread_id: hadThreadId,
       had_legacy_thread: hadLegacyThread,
-      had_legacy_msg: hadLegacyMsg
+      had_legacy_msg: hadLegacyMsg,
+      // Counts-only seen/parsed/skipped tally (see bentoGmailScrapeCounts), so a
+      // selector change that silently drops rows shows up in the gmail diag.
+      counts: counts
     };
     // Label catalog rides alongside the rows as a top-level batch field.
     return {
@@ -1019,16 +1076,8 @@ function bentoInboxCategories(cells) {
   }
 
   // Each Bento action as the Gmail labels it adds and removes on every message of the thread.
-  // Gmail's system labels: ^i inbox, ^k trash, ^u unread, ^t starred, ^t_z snoozed.
-  var ACTION_LABELS = {
-    archive: { add: [], remove: ["^i"] },
-    trash: { add: ["^k"], remove: ["^i", "^t_z"] },
-    read: { add: [], remove: ["^u"] },
-    unread: { add: ["^u"], remove: [] },
-    star: { add: ["^t"], remove: [] },
-    unstar: { add: [], remove: ["^t"] },
-    unsnooze: { add: ["^i"], remove: ["^t_z"] }
-  };
+  // One source of truth for the per-action Gmail label edits (see BENTO_ACTION_LABELS), shared with tests.
+  var ACTION_LABELS = BENTO_ACTION_LABELS;
 
   // Gmail's internal id ('^x_N') for each of ``paths``, starting from ``known`` (the ids the server
   // already holds for this account). An unknown path is found by searching for it (one request each,
@@ -1615,6 +1664,9 @@ if (typeof module !== "undefined" && module.exports) {
     whoamiReply: bentoWhoamiReply,
     inboxCategories: bentoInboxCategories,
     groupActions: bentoGroupActions,
-    confirmChange: bentoConfirmChange
+    confirmChange: bentoConfirmChange,
+    gmailScrapeCounts: bentoGmailScrapeCounts,
+    gmailCountOutcome: bentoGmailCountOutcome,
+    actionLabels: BENTO_ACTION_LABELS
   };
 }

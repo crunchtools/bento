@@ -36,7 +36,7 @@ class ActionsMixin(_Base):
     # the extension to mirror in Gmail. If Gmail refuses, complete_action rolls Bento back
     # from the undo snapshot. Delete means Gmail Trash, never an outright delete.
 
-    _ACTIONS: tuple[str, ...] = ("archive", "trash", "read", "unread", "star", "unstar")
+    _ACTIONS: tuple[str, ...] = ("archive", "trash", "spam", "read", "unread", "star", "unstar")
 
     #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive
     #: and read/unread only -- never trash (a text is not deleted from Messages) and never star (none).
@@ -65,7 +65,7 @@ class ActionsMixin(_Base):
             message_ids = [str(r["message_id"]) for r in rows]
             undo: dict[str, Any] = {}
 
-            if action in ("archive", "trash"):
+            if action in ("archive", "trash", "spam"):
                 undo["in_inbox"] = {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
                 self._conn.executemany(
                     "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
@@ -92,6 +92,10 @@ class ActionsMixin(_Base):
                     undo["removed_action_labels"] = removed_actions
             if action == "trash":
                 undo["removed_trash"] = self._add_label_to_messages_locked("Trash", message_ids)
+            if action == "spam":
+                # Report spam: add the reserved Spam folder label (Gmail ^s) and drop from the inbox,
+                # same shape as trash; the Spam folder then reflects it and the mirror adds ^s in Gmail.
+                undo["removed_spam"] = self._add_label_to_messages_locked("Spam", message_ids)
             if action in ("read", "unread"):
                 undo["unread"] = {str(r["message_id"]): int(r["unread"]) for r in rows}
                 target = 1 if action == "unread" else 0
@@ -731,6 +735,20 @@ class ActionsMixin(_Base):
             self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
+    def _delete_removed_labels_locked(self, undo: dict[str, Any], keys: tuple[tuple[str, str], ...]) -> None:
+        """Rollback helper: take back the reserved folder labels an action had added. Each
+        (path, undo-key) names a reserved label (Trash, Spam) and the undo list of the message ids it
+        was placed on. The caller holds the lock."""
+        for path, key in keys:
+            label_id = self._label_id_locked(path)
+            if label_id is None:
+                continue
+            for mid in undo.get(key, []):
+                self._conn.execute(
+                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                    (mid, label_id),
+                )
+
     def _rollback_locked(self, undo: dict[str, Any]) -> None:  # noqa: C901 -- _rollback_locked inverts each action verb
         """Reverse a locally-applied action from its undo snapshot. The caller holds the lock."""
         now = datetime.now(UTC).isoformat()
@@ -753,13 +771,8 @@ class ActionsMixin(_Base):
         # Restore the Slack Bento-local archive stamp a rolled-back archive had set.
         for mid, val in (undo.get("archived_at") or {}).items():
             self._conn.execute("UPDATE messages SET archived_at = ? WHERE message_id = ?", (str(val), mid))
-        trash_id = self._label_id_locked("Trash")
-        if trash_id is not None:
-            for mid in undo.get("removed_trash", []):
-                self._conn.execute(
-                    "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
-                    (mid, trash_id),
-                )
+        # Reserved folder labels a trash/spam had added (Trash, Spam) come back off on rollback.
+        self._delete_removed_labels_locked(undo, (("Trash", "removed_trash"), ("Spam", "removed_spam")))
         star_id = self._label_id_locked("Starred")
         if star_id is not None:
             for mid in undo.get("removed_star", []):

@@ -70,3 +70,120 @@ test("avatarTextColor: a non-hex background falls back to white", () => {
   assert.equal(avatarTextColor(undefined), "#fff");
   assert.equal(avatarTextColor("#fff"), "#fff"); // 3-digit shorthand isn't accepted; safe default
 });
+
+// --- Capability-contract DOM tests for the thread view (web/static/app-thread.js, #10) ----------
+// app-thread.js is a classic script that shares one global scope with the other app-*.js parts and
+// builds real DOM; under node it exports its renderers behind the module guard. We give it a tiny
+// fake DOM plus stubs for the few cross-file helpers the render path reaches for, wire the REAL
+// source predicates, and assert on the node tree it returns -- the smallest seam that exercises the
+// contract: no React affordance on email, and inert toolbar actions greyed with a reason.
+
+function makeNode(tag) {
+  const classes = new Set();
+  return {
+    tagName: String(tag).toLowerCase(), nodeType: 1, children: [], attrs: {},
+    className: "", textContent: "", type: "", title: "", disabled: false, hidden: false,
+    src: "", href: "", loading: "", alt: "", rel: "", target: "", srcdoc: "", style: {},
+    get childNodes() { return this.children; },
+    classList: {
+      add() { for (const c of arguments) classes.add(c); },
+      remove() { for (const c of arguments) classes.delete(c); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) { const on = force === undefined ? !classes.has(c) : !!force; if (on) classes.add(c); else classes.delete(c); return on; },
+    },
+    appendChild(c) { this.children.push(c); return c; },
+    remove() {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    addEventListener() {},
+  };
+}
+function walkNodes(node, out) {
+  out = out || [];
+  if (!node || !Array.isArray(node.children)) return out;
+  for (const c of node.children) { out.push(c); walkNodes(c, out); }
+  return out;
+}
+function allButtons(root) { return walkNodes(root).filter((n) => n.tagName === "button"); }
+function buttonNamed(root, name) {
+  return allButtons(root).find((b) => b.title === name || b.getAttribute("aria-label") === name);
+}
+
+// A minimal DOM and the cross-file collaborators the render path invokes. The source predicates are
+// the REAL ones (so the gating is genuinely exercised); the rest are inert stubs -- they only build
+// throwaway nodes we never assert on.
+global.document = {
+  createElement: makeNode,
+  createElementNS: (_ns, tag) => makeNode(tag),
+  createTextNode: (t) => ({ nodeType: 3, tagName: "#text", textContent: String(t) }),
+  createDocumentFragment: () => makeNode("#fragment"),
+  documentElement: makeNode("html"),
+};
+global.window = { print() {}, open() {}, addEventListener() {} };
+global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
+global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
+global.bentoIsChatSource = isChatSource;      // real predicate under test
+global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
+global.bentoAvatarTextColor = avatarTextColor; // real
+global.senderColor = () => "#336699";
+global.isOwnMessage = () => false;
+global.selfInitial = () => "S";
+global.addAvatarPhoto = (av) => av;
+global.labelChipRow = () => global.el("div");
+global.formatDetailDate = () => "";
+global.parseDate = () => null;
+global.allThreads = [];
+global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
+
+const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
+
+test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
+  assert.equal(buttonNamed(card, "React (coming soon)"), undefined);
+});
+
+test("thread card: the React button is shown for a chat message (Slack)", () => {
+  const card = renderMessageCard({ source: "slack", from_name: "Bob" }, true, false);
+  assert.ok(buttonNamed(card, "React (coming soon)"), "the Slack card should render the react icon");
+});
+
+test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
+  global.currentThread = { thread_id: "gmail:abc", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
+  const toolbar = messageToolbar();
+
+  // Report spam is a real Gmail action now -- enabled, not greyed.
+  const spam = buttonNamed(toolbar, "Report spam");
+  assert.ok(spam && !spam.disabled, "Report spam is an enabled action for Gmail");
+  // Open in Gmail is a real link-out.
+  const openGmail = buttonNamed(toolbar, "Open in Gmail");
+  assert.ok(openGmail && !openGmail.disabled, "Open in Gmail is an enabled action for Gmail");
+  // Add to tasks stays greyed, but with the SPECIFIC reason, not a bare "not available".
+  const tasks = buttonNamed(toolbar, "Add to tasks — Gmail Tasks isn't connected to Bento");
+  assert.ok(tasks && tasks.disabled, "Add to tasks is disabled with its specific reason");
+  assert.doesNotMatch(tasks.title, /— not available$/, "the reason is specific, not the generic fallback");
+
+  const archive = buttonNamed(toolbar, "Archive");
+  assert.ok(archive && !archive.disabled, "Archive stays enabled");
+});
+
+test("thread toolbar (chat): Report spam is greyed with a specific reason, on inline and overflow paths", () => {
+  global.currentThread = { thread_id: "messenger:t1", source: "messenger", account: "", messages: [{ source: "messenger" }] };
+  const toolbar = messageToolbar();
+  // Only Gmail mail can be reported as spam, so a chat source greys it -- with that reason -- on both
+  // the inline secondary button and the narrow-screen overflow item.
+  const spams = allButtons(toolbar).filter(
+    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
+  );
+  assert.ok(spams.length >= 2, "Report spam is greyed on both the inline and overflow paths");
+  assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
+});
+
+test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {
+  assert.equal(
+    gmailThreadUrl({ thread_id: "gmail:18f0abc", account: "me@x.com" }),
+    "https://mail.google.com/mail/u/0/?authuser=me%40x.com#all/18f0abc"
+  );
+  // No account -> no authuser query; no id -> no link.
+  assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
+  assert.equal(gmailThreadUrl({ thread_id: "" }), "");
+});
