@@ -985,6 +985,21 @@ function bentoMsgProbeDiag(d) {
   var MESSAGES_ARCHIVE_RE = /\barchive\b/i;
   var MESSAGES_UNARCHIVE_RE = /unarchive/i;
 
+  // The web client's OWN data-e2e hooks for the row overflow menu and its items (stable identifiers it
+  // ships for test automation, confirmed against the live client). We prefer these to a label regex because the
+  // row menu button is labelled "Options for <name>" -- which no "more/menu" text match would catch -- and
+  // a data hook does not drift with wording or locale. Each is still handed to resolveDrive, so the
+  // allow-list guard re-validates the located control's accessible label before any click: an attribute
+  // match narrows WHERE we look, never WHAT we are allowed to actuate.
+  var MESSAGES_MENU_BTN_SEL = "button[data-e2e-conversation-list-item-menu]";
+  var MESSAGES_MENU_ARCHIVE_SEL = "[data-e2e-conversation-menu-archive]";
+
+  // The row's overflow ("Options for <name>") button: its data hook first, then a label fallback that now
+  // also matches "options" for a client that drops the hook.
+  function menuButton(item) {
+    return q(item, MESSAGES_MENU_BTN_SEL) || controlMatching(item, /options for|more options|more|menu/i);
+  }
+
   // Find a clickable control under a scope whose accessible label matches ``re`` (aria-label, title, or
   // text) and does NOT match ``excludeRe`` (optional). Returns the element or null. Used only to locate
   // the app's own archive/menu controls; we never synthesise a control the app doesn't offer.
@@ -1072,14 +1087,17 @@ function bentoMsgProbeDiag(d) {
       withHover(item, function () {
         var btn = controlMatching(item, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
         if (btn) { resolveDrive(btn, false, "archive", dryRun, resolve); return; }
-        // Fall back to an overflow menu -> "Archive" (again excluding "Unarchive"). Opening the menu
+        // Fall back to the overflow menu -> "Archive" (again excluding "Unarchive"). Opening the menu
         // only REVEALS controls, so it is permitted even in dry-run.
-        var more = controlMatching(item, /more options|more|menu/i);
+        var more = menuButton(item);
         if (!more) { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         var opened = clickControl(more);
         if (opened !== "clicked") { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         setTimeout(function () {
-          var mi = controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
+          // The menu's Archive item by its data hook first, then the whole-word Archive label (never
+          // Unarchive). The cdk menu overlay is appended to the body, so search the whole document.
+          var mi = document.querySelector(MESSAGES_MENU_ARCHIVE_SEL)
+            || controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
           resolveDrive(mi, true, "archive", dryRun, resolve);
         }, 80);
       });
@@ -1094,11 +1112,12 @@ function bentoMsgProbeDiag(d) {
     var expected = read ? "read" : "unread";
     return new Promise(function (resolve) {
       withHover(item, function () {
-        var more = controlMatching(item, /more options|more|menu/i);
+        var more = menuButton(item);
         if (!more) { resolveDrive(null, false, expected, dryRun, resolve); return; }
         var opened = clickControl(more);
         if (opened !== "clicked") { resolveDrive(null, false, expected, dryRun, resolve); return; }
         setTimeout(function () {
+          // Mark as (un)read carries no data hook on the live client, so match its menu-item text.
           var mi = controlMatching(document, want);
           resolveDrive(mi, true, expected, dryRun, resolve);
         }, 80);
