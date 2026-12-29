@@ -439,37 +439,44 @@
     // "to me ▾" — the same Gmail recipients line on every source, toggling the From/To/Date/Subject
     // detail rows. For email the recipients are the To/Cc addresses; for Slack they are the channel or
     // DM members; for a text they are the contact or me. A chat mirror has no email address or subject,
-    // so those rows are simply omitted, but the line and its layout are identical.
+    // so those rows are simply omitted, but the line and its layout are identical. The line (and its
+    // detail) render ONLY when there is a recipient to name: a Slack channel post or a text with no
+    // stored recipient (recipientHint → "") shows no "to" line at all, rather than the old bare "to …"
+    // with nothing after it. CSS hides it (and the action icons) while the card is collapsed; the open
+    // card shows the lot.
     const isChat = bentoIsChatSource(m.source);
-    const meta = el("button", "bento-msg__meta");
-    meta.type = "button";
-    meta.setAttribute("aria-expanded", "false");
-    meta.appendChild(el("span", "bento-msg__to", "to " + (recipientHint(m) || "…")));
-    meta.appendChild(el("span", "bento-msg__caret", " ▾"));
-    idblock.appendChild(meta);
+    const hint = recipientHint(m);
+    if (hint) {
+      const meta = el("button", "bento-msg__meta");
+      meta.type = "button";
+      meta.setAttribute("aria-expanded", "false");
+      meta.appendChild(el("span", "bento-msg__to", "to " + hint));
+      meta.appendChild(el("span", "bento-msg__caret", " ▾"));
+      idblock.appendChild(meta);
 
-    const metaDetail = el("dl", "bento-msg__metadetail");
-    metaDetail.hidden = true;
-    // Chat senders have no email address (from_address is the internal "self" marker or a phone
-    // number), so the From row is just the name there — never "<self>".
-    addMetaRow(metaDetail, "From",
-      isChat ? name : (name ? name + " " : "") + (addr ? "<" + addr + ">" : ""));
-    const rec = m.recipients || {};
-    const fullList = function (list) {
-      return list.map(function (p) { return p.name ? p.name + " <" + p.address + ">" : p.address; }).join(", ");
-    };
-    if ((rec.to || []).length) addMetaRow(metaDetail, "To", fullList(rec.to));
-    else if (m.to) addMetaRow(metaDetail, "To", m.to);
-    if ((rec.cc || []).length) addMetaRow(metaDetail, "Cc", fullList(rec.cc));
-    addMetaRow(metaDetail, "Date", formatDetailDate(m.timestamp, m.date));
-    if (m.subject) addMetaRow(metaDetail, "Subject", m.subject);
-    idblock.appendChild(metaDetail);
-    meta.addEventListener("click", function (e) {
-      e.stopPropagation();
-      const open = metaDetail.hidden;
-      metaDetail.hidden = !open;
-      meta.setAttribute("aria-expanded", String(open));
-    });
+      const metaDetail = el("dl", "bento-msg__metadetail");
+      metaDetail.hidden = true;
+      // Chat senders have no email address (from_address is the internal "self" marker or a phone
+      // number), so the From row is just the name there — never "<self>".
+      addMetaRow(metaDetail, "From",
+        isChat ? name : (name ? name + " " : "") + (addr ? "<" + addr + ">" : ""));
+      const rec = m.recipients || {};
+      const fullList = function (list) {
+        return list.map(function (p) { return p.name ? p.name + " <" + p.address + ">" : p.address; }).join(", ");
+      };
+      if ((rec.to || []).length) addMetaRow(metaDetail, "To", fullList(rec.to));
+      else if (m.to) addMetaRow(metaDetail, "To", m.to);
+      if ((rec.cc || []).length) addMetaRow(metaDetail, "Cc", fullList(rec.cc));
+      addMetaRow(metaDetail, "Date", formatDetailDate(m.timestamp, m.date));
+      if (m.subject) addMetaRow(metaDetail, "Subject", m.subject);
+      idblock.appendChild(metaDetail);
+      meta.addEventListener("click", function (e) {
+        e.stopPropagation();
+        const open = metaDetail.hidden;
+        metaDetail.hidden = !open;
+        meta.setAttribute("aria-expanded", String(open));
+      });
+    }
 
     head.appendChild(idblock);
 
