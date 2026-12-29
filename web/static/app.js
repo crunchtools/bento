@@ -46,9 +46,10 @@ function bentoSourceCanSend(sourceOrKind) {
 // use the "delete" verb, and ask an explicit confirm. Otherwise -- any other source, or Messenger with the
 // mirror off -- Delete is Bento-local trash: reversible (the undo toast is enough), plain label, no confirm.
 // Gating the scary confirm on the mirror keeps it honest: it never promises a Messenger delete Bento can't do.
-function bentoDeleteControl(sourceOrKind, messengerMirrorOn) {
+function bentoDeleteControl(sourceOrKind, messengerMirrorOn, name) {
   if (sourceOrKind === "messenger" && messengerMirrorOn) {
-    return { label: "Delete chat", verb: "delete", confirm: "Delete this chat on Messenger? This can't be undone." };
+    const who = name ? " with " + name : "";
+    return { label: "Delete chat", verb: "delete", confirm: "Delete chat" + who + " in Messenger. This can't be undone." };
   }
   return { label: "Delete", verb: "trash", confirm: "" };
 }
@@ -58,10 +59,11 @@ function bentoDeleteControl(sourceOrKind, messengerMirrorOn) {
 // is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
 // other chat source (Slack, Messages) cannot report spam at all, so it is greyed with that reason. Greying
 // (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
-function bentoReportSpamControl(source, e2ee) {
+function bentoReportSpamControl(source, e2ee, name) {
   if (source === "messenger") {
+    const who = name || "this chat";
     return e2ee
-      ? { active: true, verb: "spam", confirm: "Report this chat to Messenger as spam? This can't be undone." }
+      ? { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." }
       : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
   }
   if (source === "slack" || source === "messages") {

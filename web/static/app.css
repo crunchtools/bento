@@ -965,6 +965,30 @@ body { margin: 0; }
 }
 .bento-shortcut-help__row dd { margin: 0; text-align: end; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
 
+/* ===== In-page confirm modal (irreversible Delete chat / Report spam) =============== */
+.bento-confirm {
+  position: fixed;
+  inset: 0;
+  z-index: var(--pf-t--global--z-index--xl, 500);
+  background: var(--pf-t--global--background--color--backdrop--default, rgba(3, 3, 3, 0.62));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+.bento-confirm__panel {
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  color: var(--pf-t--global--text--color--regular, #151515);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  padding: 1.25rem 1.5rem;
+  max-width: 26rem;
+  width: 100%;
+  box-shadow: var(--pf-t--global--box-shadow--lg, 0 0.5rem 1rem rgba(3, 3, 3, 0.26));
+}
+.bento-confirm__title { margin: 0 0 0.75rem; font-size: 1.25rem; }
+.bento-confirm__body { margin: 0 0 1.25rem; line-height: 1.5; }
+.bento-confirm__actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+
 /* ===== Gmail-style thread list ===================================================== */
 .bento-list { border-top: 1px solid var(--pf-t--global--border--color--default, #ededed); }
 

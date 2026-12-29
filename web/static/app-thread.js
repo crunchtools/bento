@@ -733,6 +733,45 @@
     return wrap;
   }
 
+  // An in-page confirm modal for an irreversible action (Delete chat / Report spam). NEVER window.confirm:
+  // a native dialog blocks the Chrome automation that drives Messenger (and any embedded viewer) until a human
+  // dismisses it. Names the conversation and the effect; Cancel takes default focus and Escape or an outside
+  // click cancels, so the destructive confirm is never one stray Enter away. opts: {title, body, confirmLabel,
+  // onConfirm}. onConfirm is what sets confirm_live (a2795 M24/M25, Prime live-QE).
+  function bentoConfirmDialog(opts) {
+    opts = opts || {};
+    const existing = document.getElementById("bento-confirm");
+    if (existing) existing.remove();
+    const overlay = el("div", "bento-confirm");
+    overlay.id = "bento-confirm";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", opts.title || "Confirm");
+    const panel = el("div", "bento-confirm__panel");
+    panel.appendChild(el("h2", "bento-confirm__title", opts.title || "Are you sure?"));
+    panel.appendChild(el("p", "bento-confirm__body", opts.body || ""));
+    const actions = el("div", "bento-confirm__actions");
+    function close() { document.removeEventListener("keydown", onKey); overlay.remove(); }
+    function onKey(e) { if (e.key === "Escape") { e.preventDefault(); close(); } }
+    const cancel = el("button", "pf-v6-c-button pf-m-secondary");
+    cancel.type = "button";
+    cancel.appendChild(el("span", "pf-v6-c-button__text", "Cancel"));
+    cancel.addEventListener("click", function () { close(); });
+    const confirmBtn = el("button", "pf-v6-c-button pf-m-danger");
+    confirmBtn.type = "button";
+    confirmBtn.appendChild(el("span", "pf-v6-c-button__text", opts.confirmLabel || "Confirm"));
+    confirmBtn.addEventListener("click", function () { close(); if (opts.onConfirm) opts.onConfirm(); });
+    actions.appendChild(cancel);
+    actions.appendChild(confirmBtn);
+    panel.appendChild(actions);
+    overlay.appendChild(panel);
+    overlay.addEventListener("click", function (e) { if (e.target === overlay) close(); });
+    document.body.appendChild(overlay);
+    document.addEventListener("keydown", onKey);
+    if (cancel.focus) cancel.focus(); // default focus on Cancel, not the destructive button
+    return overlay;
+  }
+
   function messageToolbar() {
     const toolbar = el("div", "bento-mtoolbar");
     const left = el("div", "bento-mtoolbar__left");
@@ -785,12 +824,18 @@
     // under the Node unit tests (which load this module alone, where the identifier is undeclared).
     const settings = typeof appSettings !== "undefined" ? appSettings : null;
     const messengerMirrorOn = !!(settings && settings.messenger_mirror && settings.messenger_mirror.enabled);
-    const del = bentoDeleteControl(currentThread && currentThread.source, messengerMirrorOn);
+    // The conversation's display name, to name it in the confirm modal ("Delete chat with <name> …").
+    const threadTitle = ((currentThread && (currentThread.title || currentThread.subject)) || "").trim();
+    const del = bentoDeleteControl(currentThread && currentThread.source, messengerMirrorOn, threadTitle);
     left.appendChild(act("delete", del.label, function () {
       if (!tid) return;
-      if (del.confirm && typeof window.confirm === "function" && !window.confirm(del.confirm)) return;
-      // A cleared confirm on the Messenger "Delete chat" arms this one mirror to run live (M24).
-      doThreadAction(del.verb, [tid], undefined, { confirmLive: !!del.confirm }); exitThread();
+      // A reversible local trash goes straight through; the irreversible Messenger "Delete chat" takes an
+      // in-page confirm whose red button arms this one mirror to run live (M24).
+      if (!del.confirm) { doThreadAction(del.verb, [tid]); exitThread(); return; }
+      bentoConfirmDialog({
+        title: del.label, body: del.confirm, confirmLabel: del.label,
+        onConfirm: function () { doThreadAction(del.verb, [tid], undefined, { confirmLive: true }); exitThread(); },
+      });
     }));
     left.appendChild(act("unread", "Mark unread", function () {
       if (tid) { doThreadAction("unread", [tid]); exitThread(); }
@@ -800,7 +845,7 @@
     // Report spam: live on Gmail (mirrors ^s / drops ^i) and on a Messenger e2ee chat (drives the report
     // flow, behind a confirm); greyed with a source-specific reason on a non-e2ee Messenger chat or any
     // other chat source, never hidden. bentoReportSpamControl owns the per-source decision.
-    const rawSpamCtl = bentoReportSpamControl(currentThread && currentThread.source, currentThread && currentThread.e2ee);
+    const rawSpamCtl = bentoReportSpamControl(currentThread && currentThread.source, currentThread && currentThread.e2ee, threadTitle);
     const isSelfChat = !!(currentThread && currentThread.self_chat);
     // Report spam is also off on Scott's self-chat: Messenger's self-chat menu has no Report (a2795 M23b).
     const spamCtl = isSelfChat
@@ -828,9 +873,13 @@
       { icon: "spam", label: "Report spam", reason: spamCtl.reason,
         fn: spamCtl.active ? function () {
           if (!tid) return;
-          if (spamCtl.confirm && typeof window.confirm === "function" && !window.confirm(spamCtl.confirm)) return;
-          // A cleared confirm on the Messenger e2ee "Report spam" arms this one mirror to run live (M25).
-          doThreadAction("spam", [tid], undefined, { confirmLive: !!spamCtl.confirm }); exitThread();
+          // Gmail's spam is reversible and goes straight through; the Messenger e2ee report takes the in-page
+          // confirm whose red button arms this one mirror to run live (M25).
+          if (!spamCtl.confirm) { doThreadAction("spam", [tid]); exitThread(); return; }
+          bentoConfirmDialog({
+            title: "Report spam", body: spamCtl.confirm, confirmLabel: "Report spam",
+            onConfirm: function () { doThreadAction("spam", [tid], undefined, { confirmLive: true }); exitThread(); },
+          });
         } : null },
       // Mute: a Messenger-only control (the store queues mute/unmute only for Messenger, dry-run first).
       // Greyed with its reason on every other source, and on the Messenger self-chat (whose row menu has
@@ -1349,6 +1398,6 @@ function gmailThreadUrl(thread) {
 // fake DOM and assert on the nodes they build (the capability-contract gating in #10). The browser
 // never sees this -- `module` is undefined there, same guard as app.js / app-helpers.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { renderMessageCard, messageToolbar, gmailThreadUrl };
+  module.exports = { renderMessageCard, messageToolbar, gmailThreadUrl, bentoConfirmDialog };
 }
 

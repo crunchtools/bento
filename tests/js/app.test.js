@@ -168,8 +168,13 @@ function makeNode(tag) {
       contains(c) { return classes.has(c); },
       toggle(c, force) { const on = force === undefined ? !classes.has(c) : !!force; if (on) classes.add(c); else classes.delete(c); return on; },
     },
-    appendChild(c) { this.children.push(c); return c; },
-    remove() {},
+    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    remove() {
+      const p = this.parentNode;
+      if (p && Array.isArray(p.children)) { const i = p.children.indexOf(this); if (i >= 0) p.children.splice(i, 1); }
+      this.parentNode = null;
+    },
+    focus() {},
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
     addEventListener(type, fn) { (this._listeners || (this._listeners = {}))[type] = fn; },
@@ -191,16 +196,24 @@ function allButtons(root) { return walkNodes(root).filter((n) => n.tagName === "
 function buttonNamed(root, name) {
   return allButtons(root).find((b) => b.title === name || b.getAttribute("aria-label") === name);
 }
+function buttonByClass(root, cls) {
+  return allButtons(root).find((b) => (b.className || "").indexOf(cls) >= 0);
+}
 
 // A minimal DOM and the cross-file collaborators the render path invokes. The source predicates are
 // the REAL ones (so the gating is genuinely exercised); the rest are inert stubs -- they only build
 // throwaway nodes we never assert on.
+const docBody = makeNode("body");
 global.document = {
   createElement: makeNode,
   createElementNS: (_ns, tag) => makeNode(tag),
   createTextNode: (t) => ({ nodeType: 3, tagName: "#text", textContent: String(t) }),
   createDocumentFragment: () => makeNode("#fragment"),
   documentElement: makeNode("html"),
+  body: docBody,
+  getElementById: (id) => walkNodes(docBody).find((n) => n.id === id) || null,
+  addEventListener() {},
+  removeEventListener() {},
 };
 global.window = { print() {}, open() {}, addEventListener() {} };
 global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
@@ -292,54 +305,78 @@ test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason",
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
 });
 
-// M24/M25: clearing the Messenger "Delete chat" / "Report spam" confirm must ARM that one action to run
-// live (confirmLive -> confirm_live in the POST), so it lifts the global dry-run for just that chat.
+// M24/M25: Delete chat / Report spam on Messenger go through an IN-PAGE confirm modal (never window.confirm,
+// which blocks the Chrome automation). Only the modal's red confirm button arms the action (confirmLive ->
+// confirm_live in the POST), lifting the global dry-run for just that one chat.
 function withArmingStubs(run) {
   const saved = {
     appSettings: global.appSettings, doThreadAction: global.doThreadAction,
-    exitThread: global.exitThread, confirm: global.window.confirm, currentThread: global.currentThread,
+    exitThread: global.exitThread, currentThread: global.currentThread,
   };
   const calls = [];
   global.doThreadAction = function (verb, ids, value, opts) { calls.push({ verb: verb, ids: ids, opts: opts || {} }); };
   global.exitThread = function () { return null; }; // closing the thread view is irrelevant to the assertion
-  global.window.confirm = function () { return true; }; // the operator clears the confirm dialog
   try { run(calls); } finally {
     global.appSettings = saved.appSettings; global.doThreadAction = saved.doThreadAction;
-    global.exitThread = saved.exitThread; global.window.confirm = saved.confirm; global.currentThread = saved.currentThread;
+    global.exitThread = saved.exitThread; global.currentThread = saved.currentThread;
   }
 }
 
-test("thread toolbar (Messenger): a confirmed Delete chat arms the action to run live", () => {
+test("thread toolbar (Messenger): Delete chat opens an in-page confirm; its red button arms the live action", () => {
   withArmingStubs(function (calls) {
     global.appSettings = { messenger_mirror: { enabled: true } }; // mirror on -> the real "Delete chat"
-    global.currentThread = { thread_id: "messenger:t5", source: "messenger", account: "", e2ee: true, messages: [{ source: "messenger" }] };
+    global.currentThread = { thread_id: "messenger:t5", source: "messenger", title: "Pat", e2ee: true, messages: [{ source: "messenger" }] };
     buttonNamed(messageToolbar(), "Delete chat").click();
+    assert.equal(calls.length, 0, "nothing happens until the modal is confirmed (not a native confirm)");
+    const modal = document.getElementById("bento-confirm");
+    assert.ok(modal, "an in-page confirm modal opened");
+    const body = walkNodes(modal).find((n) => (n.className || "") === "bento-confirm__body");
+    assert.match(body.textContent, /Delete chat with Pat in Messenger/); // names the conversation
+    buttonByClass(modal, "pf-m-danger").click(); // the red confirm
     assert.equal(calls.length, 1);
     assert.equal(calls[0].verb, "delete");
     assert.deepEqual(calls[0].ids, ["messenger:t5"]);
     assert.equal(calls[0].opts.confirmLive, true); // armed
+    assert.equal(document.getElementById("bento-confirm"), null); // modal closed after confirming
   });
 });
 
-test("thread toolbar (Messenger e2ee): a confirmed Report spam arms the action to run live", () => {
+test("thread toolbar (Messenger): Cancel on the confirm modal does nothing and closes it", () => {
   withArmingStubs(function (calls) {
     global.appSettings = { messenger_mirror: { enabled: true } };
-    global.currentThread = { thread_id: "messenger:t6", source: "messenger", account: "", e2ee: true, messages: [{ source: "messenger" }] };
+    global.currentThread = { thread_id: "messenger:t8", source: "messenger", title: "Sam", e2ee: true, messages: [{ source: "messenger" }] };
+    buttonNamed(messageToolbar(), "Delete chat").click();
+    buttonByClass(document.getElementById("bento-confirm"), "pf-m-secondary").click(); // Cancel
+    assert.equal(calls.length, 0, "Cancel never acts");
+    assert.equal(document.getElementById("bento-confirm"), null); // and closes the modal
+  });
+});
+
+test("thread toolbar (Messenger e2ee): Report spam's confirm names the chat and arms the live action", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } };
+    global.currentThread = { thread_id: "messenger:t6", source: "messenger", title: "Sam", e2ee: true, messages: [{ source: "messenger" }] };
     buttonNamed(messageToolbar(), "Report spam").click();
+    const modal = document.getElementById("bento-confirm");
+    assert.ok(modal);
+    const body = walkNodes(modal).find((n) => (n.className || "") === "bento-confirm__body");
+    assert.match(body.textContent, /Report Sam as spam to Meta/);
+    buttonByClass(modal, "pf-m-danger").click();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].verb, "spam");
     assert.equal(calls[0].opts.confirmLive, true); // armed
   });
 });
 
-test("thread toolbar (Gmail): Delete is Bento-local trash and is never armed live", () => {
+test("thread toolbar (Gmail): Delete is Bento-local trash -- no modal, never armed live", () => {
   withArmingStubs(function (calls) {
     global.appSettings = { messenger_mirror: { enabled: true } };
     global.currentThread = { thread_id: "gmail:g5", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
     buttonNamed(messageToolbar(), "Delete").click();
+    assert.equal(document.getElementById("bento-confirm"), null); // reversible: no confirm modal
     assert.equal(calls.length, 1);
     assert.equal(calls[0].verb, "trash");
-    assert.equal(calls[0].opts.confirmLive, false); // a reversible local trash, not an armed live mirror
+    assert.ok(!calls[0].opts.confirmLive); // not an armed live mirror
   });
 });
 
