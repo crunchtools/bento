@@ -542,16 +542,26 @@ function sendApply(tabId, actions, holdOnNoResponse = false) {
       done = true;
       resolve(missAll("apply timed out"));
     }, ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS * actions.length);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_APPLY_ACTIONS", actions: actions }, (resp) => {
+    // A throw from the send itself (a dead tab, a probe that blows up) is just another transport miss:
+    // resolve it as one so the caller still gets a result and keeps draining -- it never rejects and
+    // aborts the per-action loop or stops the poll.
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "BENTO_APPLY_ACTIONS", actions: actions }, (resp) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (chrome.runtime.lastError || !resp || !Array.isArray(resp.results)) {
+          resolve(missAll("no response from tab"));
+          return;
+        }
+        resolve(resp.results);
+      });
+    } catch (err) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      if (chrome.runtime.lastError || !resp || !Array.isArray(resp.results)) {
-        resolve(missAll("no response from tab"));
-        return;
-      }
-      resolve(resp.results);
-    });
+      resolve(missAll("send threw"));
+    }
   });
 }
 
