@@ -29,21 +29,37 @@
 // the extension to swap in its new build so the reloaded page gets the fresh content scripts.
 var RELOAD_SELF_DELAY_MS = 2000;
 
+// Google Messages' web client allows exactly one active web session, so reloading its tab risks
+// evicting Scott's pairing (issue #46) -- background.js already keeps MESSAGES_MATCH out of
+// reloadMailTabs and the orphan sweep for that reason. The content script's own self-reload must
+// honour the same rule, so this host never self-reloads: its pipeline re-opens when the worker
+// re-injects common.js on the next scrape poke after the restart (or on Scott's manual refresh),
+// without a page reload.
+function isMessagesHost(hostname) {
+  return hostname === "messages.google.com";
+}
+
 // Decide what the long-poll should do after one /api/sync/wait response. A reload signal (a newer
 // build is served, or Scott clicked "Reload extension") means the extension is about to restart out
 // from under this tab: relay it to the worker, then STOP polling and reload this page ourselves.
 // chrome.runtime.reload() fired from the busy worker does not reliably revive the MV3 service worker,
 // so the worker-side tab reload may never run; reloading from the still-alive page is what guarantees
 // a fresh content script re-opens the long-poll and wakes a fresh worker. Otherwise, re-open the poll.
-function planAfterPoll(pollResult) {
+// `hostname` is the page's own location.hostname: on messages.google.com the page reload is withheld
+// (see isMessagesHost) -- the signal is still relayed to the worker and polling still stops.
+function planAfterPoll(pollResult, hostname) {
   if (pollResult && pollResult.reload) {
-    return { relayReload: true, reloadPage: true, repoll: false };
+    return { relayReload: true, reloadPage: !isMessagesHost(hostname), repoll: false };
   }
   return { relayReload: false, reloadPage: false, repoll: true };
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { planAfterPoll: planAfterPoll, RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS };
+  module.exports = {
+    planAfterPoll: planAfterPoll,
+    isMessagesHost: isMessagesHost,
+    RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
+  };
 }
 
 (function () {
@@ -237,6 +253,10 @@ if (typeof module !== "undefined" && module.exports) {
     var selfReloadTimer = null;
     function scheduleSelfReload() {
       if (stopped || selfReloadTimer) return;
+      // Never reload the Google Messages tab: one active web session only, and a reload can evict
+      // Scott's pairing (#46). planAfterPoll already withholds reloadPage for this host; this is the
+      // last guard so no path through scheduleSelfReload can ever reload messages.google.com.
+      if (isMessagesHost(location.hostname)) return;
       selfReloadTimer = setTimeout(function () {
         try { location.reload(); } catch (e) { void e; }
       }, RELOAD_SELF_DELAY_MS);
@@ -310,7 +330,7 @@ if (typeof module !== "undefined" && module.exports) {
           // worker (which reloads the extension), then reload THIS page ourselves rather than re-poll
           // into an orphaned death -- the page-driven reload is what brings the worker back when
           // chrome.runtime.reload() fails to revive it (see scheduleSelfReload, planAfterPoll).
-          var plan = planAfterPoll(data);
+          var plan = planAfterPoll(data, location.hostname);
           if (plan.relayReload) {
             try {
               chrome.runtime.sendMessage({ type: "BENTO_RELOAD_EXTENSION" }, function () {
