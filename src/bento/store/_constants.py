@@ -303,6 +303,16 @@ SEND_REPORT_TIMEOUT = timedelta(minutes=10)
 GMAIL_LABEL_LEARN_MAX = 5
 
 
+# A DOM-scraped chat conversation (Messages/Messenger) stores a per-conversation LIST-PREVIEW row
+# (id '<source>:L…') and, once opened, its real bubbles (id '<source>:M…'). The preview copies the latest
+# line, so in a thread that already holds bubbles it must not render as its own card. This correlated guard
+# hides the preview wherever the SAME thread has a bubble (adds no bind parameter); inert for gmail/slack.
+_CHAT_PREVIEW_HIDDEN = (
+    " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%')"
+    " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
+    " AND (mb.message_id LIKE 'messages:M%' OR mb.message_id LIKE 'messenger:M%'))) "
+)
+
 # The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL
 # injection surface (every runtime value is a bound ``?`` parameter). The ordering key is the canonical
 # UTC timestamp falling back to the ingest time, ties broken on rowid; a "Load older" cursor encodes
@@ -314,7 +324,8 @@ _THREAD_META_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, chip, summary, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
-    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
+    + _CHAT_PREVIEW_HIDDEN
+    + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
 )
 # The full message columns the page queries select (what _row_to_stored_message reads), spelled out in
 # each query as pure literals so there is no dynamic SQL construction at all.
@@ -323,21 +334,22 @@ _THREAD_PAGE_ALL_SQL = (
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
-    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
+    + _CHAT_PREVIEW_HIDDEN
+    + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
 )
 _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
-    "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
+    + _CHAT_PREVIEW_HIDDEN
+    + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
 )
 _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
-    "FROM messages WHERE thread_id = ? "
-    "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
+    "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
 )

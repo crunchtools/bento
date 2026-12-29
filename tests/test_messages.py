@@ -207,6 +207,17 @@ def test_freshly_ingested_text_is_out_of_the_inbox_until_set_inbox_truth(store: 
     assert _in_inbox_thread_ids(store) == {f"messages:{_CID}"}
 
 
+def test_listed_conversation_older_than_the_floor_still_enters_the_inbox(store: Store) -> None:
+    # The Messages list is the whole truth: a conversation Google still lists is in the inbox even when it
+    # is OLDER than the sync-window floor (the live gap -- Marianne/Thom/Levi sat out with 'label-ingest').
+    # The floor still gates removal, never the add, for a full-list DOM source.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="old but listed", ts=_PAST_TS)])
+    newer_floor = "2024-06-01T00:00:00+00:00"  # AFTER the row's ts, so a floored add would skip it
+    added, _ = store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", {"m1"}, floor=newer_floor, remove=False)
+    assert added == 1
+    assert _in_inbox_thread_ids(store) == {f"messages:{_CID}"}
+
+
 # ---- 7. resurrection guard: an archived text stays archived ------------------
 
 
@@ -387,3 +398,63 @@ def test_a_non_image_or_oversize_photo_is_dropped(store: Store) -> None:
     assert detail is not None
     assert detail.messages[0].photos == ()  # both dropped; row carries no refs
     assert store.get_media("bad") is None
+
+
+# ---- a2801: a list-preview row never renders as a card in a thread that has bubbles ---------------
+
+
+def test_list_preview_row_is_hidden_in_a_thread_that_has_bubbles(store: Store) -> None:
+    # An opened conversation holds its real bubble (id 'M…') AND the list-preview copy of the latest line
+    # (id 'L…', a "Name: text" snippet under the group's comma-joined name). The thread view shows only the
+    # bubble, never the preview as its own card.
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text("Lcid_preview", subject="Alex: see you soon", from_name="Alex, Bo", ts=_PAST_TS + 10),
+            _text("Mcid_bubble", subject="see you soon", ts=_PAST_TS + 20),
+        ],
+    )
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert [m.message_id for m in detail.messages] == ["messages:Mcid_bubble"]  # the preview is hidden
+    assert detail.message_count == 1  # and does not inflate the count
+
+
+def test_list_preview_row_shows_when_the_conversation_has_no_bubbles(store: Store) -> None:
+    # A conversation never opened has only its preview row; that is its one representation and still shows.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("Lcid_preview", subject="see you soon")])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert [m.message_id for m in detail.messages] == ["messages:Lcid_preview"]
+
+
+# ---- a2801: one list-preview row per conversation, robust to a scraper id-scheme change -----------
+
+
+def test_a_new_list_preview_supersedes_an_older_one_for_the_same_conversation(store: Store) -> None:
+    # A scraper id-scheme change mints a different L id for the same conversation. Ingesting the new L row
+    # drops the old one, so a conversation never forks into stale + fresh list rows (the live 12:04 AM bug).
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("Lcid_oldhash", subject="see you")])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("Lcid_newhash", subject="see you soon")])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert [m.message_id for m in detail.messages] == ["messages:Lcid_newhash"]  # the old L is superseded
+    assert detail.message_count == 1
+
+
+def test_list_preview_supersede_spares_bubbles_and_other_conversations(store: Store) -> None:
+    # A list row never evicts a bubble (M), and only supersedes within its own thread.
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text("Mcid_bubble", subject="real text", ts=_PAST_TS + 5),
+            _text("Lother_preview", source_thread_id="cid_other", subject="elsewhere"),
+        ],
+    )
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text("Lcid_newpreview", subject="preview")])
+    this = store.get_thread(f"messages:{_CID}")
+    assert this is not None
+    assert "messages:Mcid_bubble" in [m.message_id for m in this.messages]  # the bubble survives
+    other = store.get_thread("messages:cid_other")
+    assert other is not None
+    assert [m.message_id for m in other.messages] == ["messages:Lother_preview"]  # untouched

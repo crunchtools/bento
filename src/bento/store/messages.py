@@ -366,6 +366,25 @@ class MessagesMixin(_Base):
                             snippet,
                         ),
                     )
+                # One list-preview row per conversation. A scraper id-scheme change (a different hash for
+                # the same conversation) would otherwise leave the old L row beside the new one, and a
+                # stale L row with an empty ts_utc then drags the whole thread to the ingest time. On
+                # ingesting a list-preview row, drop any OTHER list-preview row for the same thread so the
+                # newest supersedes it, whatever formula minted the old id. Bubbles (M) keep their own ids.
+                if message.source in ("messages", "messenger") and (message.source_message_id or "").startswith("L"):
+                    stale_ids = [
+                        str(r["message_id"])
+                        for r in self._conn.execute(
+                            "SELECT message_id FROM messages WHERE thread_id = ?"
+                            " AND message_id LIKE ? AND message_id != ?",
+                            (thread_id, f"{message.source}:L%", message_id),
+                        ).fetchall()
+                    ]
+                    for stale_id in stale_ids:
+                        self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (stale_id,))
+                        if self._fts:
+                            self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (stale_id,))
+                        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (stale_id,))
                 self._collapse_derived_duplicates(message, account, from_address, subject)
             # Summaries are PER MESSAGE now: a new message in a thread carries no summary of its own
             # (the worker picks it up), and its siblings' summaries still describe their own bodies,
