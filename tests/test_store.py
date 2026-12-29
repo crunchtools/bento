@@ -2986,6 +2986,26 @@ def test_messenger_recipients_names_the_conversation_not_message_text(store: Sto
     assert by_name["Scott McCarty (you)"]["self"] is True
 
 
+def test_messenger_recipients_cap_keeps_the_newest_conversations(store: Store) -> None:
+    # a2795 M03: when more conversations exist than the cap, the cap must drop the OLDEST, not an arbitrary half
+    # (an un-ordered LIMIT once silently dropped live groups). Seed three dated DMs and cap at two.
+    store.upsert_account("messenger", "messenger", "Facebook Messenger")
+    for cid, name, ts in (
+        ("old", "Olivia Old", "2026-12-01T00:00:00+00:00"),
+        ("mid", "Mia Mid", "2026-12-15T00:00:00+00:00"),
+        ("new", "Nate New", "2026-12-28T00:00:00+00:00"),
+    ):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+            " eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','messenger','friend',?,'hi','{}',"
+            "?,?,1)",
+            (f"messenger:M{cid}", f"messenger:{cid}", name, ts, ts),
+        )
+    store._conn.commit()
+    names = {str(r["name"]) for r in store.messenger_recipients(limit=2)}
+    assert names == {"Nate New", "Mia Mid"}  # the two newest; Olivia Old is dropped by the cap, not Nate/Mia
+
+
 def test_get_thread_marks_the_messenger_self_chat(store: Store) -> None:
     # a2795 M21/C05: the thread detail flags Scott's Messenger self-chat so the toolbar can grey Mute off it
     # (Messenger's self-chat row menu has no Mute). A 1:1 with another person is NOT a self-chat.

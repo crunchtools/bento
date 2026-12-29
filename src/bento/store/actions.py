@@ -107,6 +107,12 @@ class ActionsMixin(_Base):
                 action == "spam" and source == "messenger" and not int(rows[0]["e2ee"])
             ):
                 return None
+            # Messenger has no Trash; its destructive action is "Delete chat" (the delete verb). A Messenger
+            # 'trash' has no defined meaning and used to stamp a Trash label onto the conversation's L-summary
+            # row, which then hid the whole thread from the Archived and Trash views -- so refuse it, like star
+            # off a chat (a2795, Prime live-QE).
+            if action == "trash" and source == "messenger":
+                return None
             # Unarchive ("Move to Inbox") undoes a Bento-local archive, which only slack/messages/messenger
             # stamp with archived_at; Gmail's inbox membership is owned by its own label state, so an unarchive
             # there would be reverted by the next Gmail inbox-truth sweep. Refuse it off those chat sources.

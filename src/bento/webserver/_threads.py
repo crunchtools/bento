@@ -496,7 +496,7 @@ class ThreadsMixin(_Base):
         a search to Messenger just to populate the list. The name is the conversation's OWN name (the Chats
         walk's L-summary row), never a message preview -- the store method owns that distinction (a DM thread's
         title IS its last message, and offering those would list message bodies as recipients)."""
-        return _json(200, {"recipients": self._store.messenger_recipients(limit=500)})
+        return _json(200, {"recipients": self._store.messenger_recipients()})
 
     def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
         """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.

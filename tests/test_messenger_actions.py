@@ -133,11 +133,12 @@ def test_mark_unread_queues_but_read_has_no_messenger_control(store: Store) -> N
     assert [e["action"] for e in pending] == ["unread"]
 
 
-def test_trash_and_star_are_never_mirrored_to_messenger(store: Store) -> None:
+def test_star_stays_local_and_trash_is_refused_on_messenger(store: Store) -> None:
     _enable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
-    for verb in ("trash", "star"):
-        assert store.perform_action(verb, f"messenger:{_CID}")["state"] == "local"
+    # Star applies locally but is never mirrored (Messenger has no stars); trash is refused outright (no Trash).
+    assert store.perform_action("star", f"messenger:{_CID}")["state"] == "local"
+    assert store.perform_action("trash", f"messenger:{_CID}") is None
     assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
 
 
@@ -257,6 +258,31 @@ def test_react_rolls_the_local_pill_back_when_the_mirror_fails(store: Store) -> 
     assert out is not None and out["state"] == "failed"
     detail = store.get_thread(f"messenger:{_CID}")
     assert detail is not None and all(r["emoji"] != "❤" for r in detail.messages[0].reactions)
+
+
+def test_messenger_trash_is_refused(store: Store) -> None:
+    # Messenger has no Trash (its destructive action is Delete chat); a 'trash' has no meaning and is refused,
+    # so it can never stamp a Trash label onto the conversation and strand it (a2795).
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    assert store.perform_action("trash", f"messenger:{_CID}") is None
+
+
+def test_archived_view_ignores_a_trash_label_on_a_summary_row(store: Store) -> None:
+    # a2795: a stale Trash label on a conversation's 'messenger:L…' summary row (a list preview, not a real
+    # message) must NOT hide the thread from the Archived view -- it judges Trash/Spam by the real (M) messages.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
+    lrow = f"messenger:L{_CID}_abc"
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+        " to_line, eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger',?,'','weekend crew','preview',"
+        "'weekend crew','{}','2026-12-20','2026-12-20T00:00:00+00:00',0)",
+        (lrow, f"messenger:{_CID}", MESSENGER_ACCOUNT),
+    )
+    trash_id = store.label_id_by_path("Trash") or store.create_label("Trash").id
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES (?, ?)", (lrow, trash_id))
+    store._conn.commit()
+    rows = store.list_threads(view="archived", accounts=[MESSENGER_ACCOUNT])
+    assert any(r.thread_id == f"messenger:{_CID}" for r in rows)
 
 
 def test_a_failed_messenger_mirror_action_surfaces_in_the_failures_feed(store: Store) -> None:

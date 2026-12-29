@@ -73,6 +73,12 @@ def _fold_messenger_participants(names: Iterable[str], conv: str) -> tuple[str, 
     return tuple(kept)
 
 
+#: Safety cap on how many Messenger conversations the compose picker query returns (a2795 M03). Far above the
+#: real conversation count; it only guards against a pathological store, and with the newest-first ordering it
+#: drops the OLDEST rather than an arbitrary set if it ever bites.
+_MESSENGER_RECIPIENTS_HARD_CAP = 5000
+
+
 def _messenger_title_and_participants(rows: Sequence[Any]) -> tuple[str, tuple[str, ...]]:
     """A Messenger thread's (conversation name, participants). The name is the header/conversation name
     carried on every bubble's to_line -- the title, never a participant. The participants are the distinct
@@ -651,10 +657,14 @@ class InboxMixin(_Base):
         if view == "archived":
             clauses += " AND m.thread_id NOT IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
             clauses += f" AND m.thread_id NOT IN {_SNOOZED_NOW}"
+            # Judge Trash/Spam by the thread's REAL messages, never a Messenger 'messenger:L…' summary row: a
+            # stale reserved-folder label on the L row (an L row is a list preview, not a message) otherwise
+            # hid the whole conversation from Archived AND Trash, stranding it (a2795, Prime live-QE).
             clauses += (
                 " AND m.thread_id NOT IN (SELECT c.thread_id FROM messages c"
                 " JOIN message_labels ml ON ml.message_id = c.message_id"
-                " JOIN labels l ON l.id = ml.label_id WHERE l.path IN ('Trash', 'Spam'))"
+                " JOIN labels l ON l.id = ml.label_id"
+                " WHERE l.path IN ('Trash', 'Spam') AND c.message_id NOT LIKE 'messenger:L%')"
             )
         if label_id is not None:
             clauses += (
@@ -672,12 +682,14 @@ class InboxMixin(_Base):
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
-    def messenger_recipients(self, limit: int = 500) -> list[dict[str, object]]:
+    def messenger_recipients(self, limit: int = 2000) -> list[dict[str, object]]:
         """Known Messenger conversations for the compose picker (a2795 M03), each {name, thread_id, group,
         self}. The name is the conversation's OWN name -- the L-summary row's from_name captured by the Chats
         walk, or the other party's name -- NEVER a message preview or body (a DM thread's row title is its last
         message text, which would leak message content into the picker). A thread with no resolvable name is
-        dropped; the self-chat appears once as "<name> (you)". Deduped by name."""
+        dropped; the self-chat appears once as "<name> (you)". Deduped by name. Ordered newest-first and capped
+        generously so the cap, if it ever bites, drops the OLDEST conversations rather than an arbitrary half
+        (an un-ordered LIMIT silently dropped live groups like "Homies")."""
         self_name = self.self_identity().get("name", "").strip()
         with self._lock:
             rows = self._conn.execute(
@@ -699,8 +711,9 @@ class InboxMixin(_Base):
                 " (SELECT o.from_name FROM messages o WHERE o.thread_id = m.thread_id"
                 "    AND o.from_address <> 'self' AND o.message_id NOT LIKE 'messenger:L%'"
                 "    AND TRIM(o.from_name) <> '' ORDER BY o.rowid DESC LIMIT 1) AS other_name"
-                " FROM messages m WHERE m.source = 'messenger' GROUP BY m.thread_id LIMIT ?",
-                (max(1, min(limit, 1000)),),
+                " FROM messages m WHERE m.source = 'messenger' GROUP BY m.thread_id"
+                " ORDER BY MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at)) DESC LIMIT ?",
+                (max(1, min(limit, _MESSENGER_RECIPIENTS_HARD_CAP)),),
             ).fetchall()
         out: list[dict[str, object]] = []
         seen: set[str] = set()

@@ -892,9 +892,9 @@ function bentoMsgrActionControl(action) {
   if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
   if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1 };
   // Unarchive ("Move to Inbox", code 6): an archived chat has NO Chats-list row, so it's driven by
-  // driveUnarchive (open by URL, then click this control), not driveRowAction. LIVE LABEL UNVERIFIED --
-  // Prime confirms it in QA, as with the others.
-  if (action === "unarchive") return { label: /^\s*(move to inbox|unarchive)\b/i, exclude: null, code: 6 };
+  // driveUnarchive from the /archived/ list's row menu, not driveRowAction. The live item is exactly
+  // "Unarchive chat"; exclude guards the regex off the menu's only other item, "Delete chat".
+  if (action === "unarchive") return { label: /^\s*unarchive chat\s*$/i, exclude: /delete/i, code: 6 };
   // Mute opens a duration picker; choose "Until I turn it back on" so it stays muted until Scott unmutes
   // (a2795 M21). dry-run stops at the "Mute notifications" menu item and never opens the picker. Unmute is the
   // same item toggled to "Unmute notifications" and takes no duration.
@@ -1837,27 +1837,69 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // Open a conversation directly by its URL, for when its row is NOT in the Chats list (archived, or filtered
-  // out) so openConvRow can't find it (a2795 bug 1). We click a synthesized same-origin link so Messenger's
-  // own SPA router routes to it IN-PAGE (no reload), trying the plain path then the e2ee path; a chat is one or
-  // the other and Messenger redirects a plain /t/ for an e2ee chat, so this reaches both. Here the URL is
-  // authoritative -- WE navigated to this exact cid, unlike the backfill's address-bar-ahead race -- so
-  // settleOpen (openConvId === cid AND the conversation's own log rendered) is proof enough without a list row.
-  function openConvByUrl(cid) {
-    function nav(path) {
-      var a = document.createElement("a");
-      a.href = path;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      try { a.click(); } catch (e) { void e; }
-      if (a.remove) a.remove();
-      return settleOpen(cid);
+  // --- Archived conversations: the /archived/ list and its row menu (a2795) --------------------------
+  // An archived chat has NO row in the Chats list, and its /t/ or /e2ee/t/ URL renders "Selected chat deleted"
+  // (Prime live-QE). The live door is the Archived list at /archived/, whose rows link "/archived/t/<id>/" and
+  // whose row menu ("More options for <name>") offers exactly "Unarchive chat" and "Delete chat" -- so
+  // unarchive is driven HERE, never from the Chats list or the open conversation, and never near "Delete chat".
+  function navTo(path) {
+    var a = document.createElement("a");
+    a.href = path;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    try { a.click(); } catch (e) { void e; }
+    if (a.remove) a.remove();
+  }
+  function archivedRowAnchor(cid) {
+    var anchors = document.querySelectorAll('a[href*="/archived/t/"]');
+    for (var i = 0; i < anchors.length; i++) {
+      if ((attr(anchors[i], "href") || "").indexOf("/archived/t/" + cid) !== -1) return anchors[i];
     }
-    return nav("/t/" + cid + "/").then(function (ok) {
-      if (ok && openConvId() === cid) { harvest(); return true; }
-      return nav("/e2ee/t/" + cid + "/").then(function (ok2) {
-        if (ok2 && openConvId() === cid) { harvest(); return true; }
-        return false;
+    return null;
+  }
+  // Go to /archived/ (if not already there) and scroll its list until this conversation's row renders; resolve
+  // the anchor or null. Bounded, like scrollRowIntoView.
+  function waitArchivedRow(cid) {
+    if (location.pathname.indexOf("/archived") !== 0) navTo("/archived/");
+    return new Promise(function (resolve) {
+      var hops = 0;
+      (function reach() {
+        var a = archivedRowAnchor(cid);
+        if (a) { resolve(a); return; }
+        var el = chatListScroller();
+        if (hops >= BACKFILL_SCROLL_HOPS || (el && el.scrollTop + el.clientHeight >= el.scrollHeight)) {
+          resolve(null); return;
+        }
+        hops++;
+        if (el) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+        setTimeout(reach, BACKFILL_SETTLE_MS);
+      })();
+    });
+  }
+  // Drive the archived row's menu. ``control.label`` is the item to click ("Unarchive chat"); ``control.exclude``
+  // guards it off "Delete chat". REAL pointer clicks -- these buttons ignore a synthetic .click(). Codes match
+  // driveRowAction: 0 clicked, 1 dry-run found, 2 not found, 3 could-not-open-list (hold/retry), 4 click-failed.
+  function driveUnarchive(cid, control, dryRun) {
+    return waitArchivedRow(cid).then(function (a) {
+      var row = a && a.closest ? a.closest('[role="row"]') : null;
+      if (!row) return location.pathname.indexOf("/archived") === 0 ? 2 : 3;
+      try {
+        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
+          row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
+        });
+      } catch (e) { void e; }
+      return new Promise(function (resolve) {
+        setTimeout(function () {
+          var more = controlMatching(row, /^\s*more options for /i);
+          if (!more || !realClick(more)) { resolve(4); return; }
+          setTimeout(function () {
+            var menu = q(document, '[role="menu"]');
+            var item = menu ? controlMatching(menu, control.label, control.exclude) : null;
+            if (!item) { closeMenu(); resolve(menu ? 2 : 4); return; }
+            if (dryRun) { closeMenu(); resolve(1); return; } // found + label-checked, never click on dry-run
+            resolve(realClick(item) ? 0 : 4);
+          }, APPLY_MENU_SETTLE_MS);
+        }, APPLY_MENU_SETTLE_MS);
       });
     });
   }
@@ -1970,6 +2012,20 @@ function bentoMsgrReactionItem(menu, emoji) {
     try { el.click(); return true; } catch (e) { void e; return false; }
   }
 
+  // Some Messenger controls ignore a synthetic element.click() and only respond to a real pointer gesture --
+  // the Mute dialog's radios and its Next/Mute buttons, and the archived row's "Unarchive chat" (a2795, Prime
+  // live-QE). Dispatch the full pointer+mouse sequence, then click. Returns false only if dispatch throws.
+  function realClick(el) {
+    if (!el) return false;
+    try {
+      ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach(function (t) {
+        var Ev = (t.indexOf("pointer") === 0 && typeof PointerEvent !== "undefined") ? PointerEvent : MouseEvent;
+        el.dispatchEvent(new Ev(t, { bubbles: true, cancelable: true, view: window }));
+      });
+      return true;
+    } catch (e) { void e; return false; }
+  }
+
   function closeMenu() {
     try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (e) { void e; }
   }
@@ -2040,29 +2096,15 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // Unarchive ("Move to Inbox"): the archived chat has no Chats-list row, so driveRowAction can't reach it.
-  // Open the conversation by URL (which also unarchives it on send, but a pure Move-to-Inbox must not send),
-  // then click its own "Move to inbox"/"Unarchive" control. Returns the same code legend as driveRowAction:
-  // 0 clicked, 1 dry-run found, 2 control-not-found, 3 could-not-open (hold/retry), 4 click-failed. LIVE
-  // CONTROL UNVERIFIED -- Prime confirms the label and where it renders in QA (a2795 Unarchive).
-  function driveUnarchive(cid, control, dryRun) {
-    return openConvByUrl(cid).then(function (opened) {
-      if (!opened) return 3; // couldn't open the conversation -> hold and retry
-      var main = q(document, '[role="main"]') || document;
-      var ctl = controlMatching(main, control.label, control.exclude);
-      if (!ctl) return 2;
-      if (dryRun) return 1; // found + label-checked, but DON'T click
-      return clickControl(ctl) ? 0 : 4;
-    });
-  }
-
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
   // messenger_thread_id, a verb and a dry_run flag. Serialise them (each opens the one row menu, so parallel
-  // would fight over it); not ready (no list) -> hold everything (retry). One counts-only diag per action.
+  // would fight over it); not ready (no list) -> hold everything (retry). Exception: unarchive navigates to the
+  // /archived/ list itself, so it does NOT need the Chats list present to run (a2795 bug 1).
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_APPLY_ACTIONS") return undefined;
     var list = Array.isArray(message.actions) ? message.actions : [];
-    if (!listLinks().length) {
+    var allNavigate = list.length && list.every(function (a) { return a.action === "unarchive"; });
+    if (!listLinks().length && !allNavigate) {
       try {
         sendResponse({ results: list.map(function (a) { return { id: a.id, ok: false, retry: true, error: "messenger tab not ready" }; }) });
       } catch (e) { void e; }
@@ -2082,17 +2124,20 @@ function bentoMsgrReactionItem(menu, emoji) {
           out.push({ id: act.id, ok: ok, retry: retry, error: error });
         }
         if (!act.messenger_thread_id || !control) { report(5, false, false, "unsupported messenger action"); return undefined; }
-        // Unarchive drives the open conversation (archived chats have no list row); every other verb drives the
-        // Chats-list row menu.
+        // Unarchive drives the /archived/ list's row menu (archived chats have no Chats-list row); every other
+        // verb drives the Chats-list row menu.
         var drive = act.action === "unarchive"
           ? driveUnarchive(act.messenger_thread_id, control, !!act.dry_run)
           : driveRowAction(act.messenger_thread_id, control, !!act.dry_run);
         return drive.then(function (result) {
           var ok = result === 0 || result === 1; // a dry-run that FOUND the control counts as handled
-          // Hold (retry), don't fail: a row not rendered (3), and on a DRY-RUN a control not found (2) -- the
-          // menu may just not have opened yet; a dry-run must never be burned by a transient miss (#17).
-          var retry = result === 3 || (!!act.dry_run && result === 2);
-          report(result, ok, retry, ok ? "" : "messenger control not actuated");
+          // Hold+retry ONLY for a genuinely-not-yet-rendered target (3: the virtualized row, or the archived
+          // list still loading). A control-not-found (2) is a real actuation failure -- let it take the 3-strike
+          // complete path and fail fast with a clear reason, even on a dry-run, rather than holding ~20x behind a
+          // false "tab wasn't ready" that costs a QA cycle each time (a2795, Prime QA).
+          var retry = result === 3;
+          var err = result === 2 ? "control not found: " + act.action : "messenger control not actuated";
+          report(result, ok, retry, ok ? "" : err);
         });
       });
     }, Promise.resolve()).then(function () {
@@ -2143,11 +2188,15 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (provenOpenConvId() === cid) return Promise.resolve(act(cid));
     return openConvRow(cid).then(function (ok) {
       if (ok && provenOpenConvId() === cid) return act(cid);
-      // The row isn't in the Chats list (archived / filtered): open the conversation by its URL and act. The
-      // send then lands and, per Messenger, unarchives the chat (M14) -- so this covers replying to, and
-      // composing into, an archived conversation (a2795 bug 1).
-      return openConvByUrl(cid).then(function (urlOk) {
-        return urlOk ? act(cid) : onNoOpen();
+      // The row isn't in the Chats list -- it may be archived. Unarchive it via the Archived list (which
+      // returns it to the Chats list, and is what Messenger does when you message an archived chat), then open
+      // and act -- so replying to, and composing into, an archived conversation works (a2795 bug 1).
+      var unarchive = { label: /^\s*unarchive chat\s*$/i, exclude: /delete/i };
+      return driveUnarchive(cid, unarchive, false).then(function (code) {
+        if (code !== 0) return onNoOpen();
+        return openConvRow(cid).then(function (reopened) {
+          return reopened && provenOpenConvId() === cid ? act(cid) : onNoOpen();
+        });
       });
     });
   }

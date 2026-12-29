@@ -616,7 +616,11 @@ async function drainMessengerActions(address) {
   for (const action of actions) {
     const cid = messengerCidOf(action.thread_id);
     const isReact = action.action === "react";
-    const tabId = pickMessengerTab(tabs, cid, isReact);
+    // Unarchive drives the /archived/ list, so it does NOT need a tab showing this conversation or holding its
+    // row (an archived chat has neither) -- any answering Messenger tab can navigate there (a2795 bug 1).
+    const tabId = action.action === "unarchive"
+      ? (pickMessengerTab(tabs, cid, isReact) ?? (tabs[0] && tabs[0].tabId))
+      : pickMessengerTab(tabs, cid, isReact);
     if (tabId === undefined) {
       // No open tab shows this conversation -> hold it (retry), never fail. Numeric-only diag.
       workerDiag("messenger-route", { step: "no-tab", react: isReact ? 1 : 0, tabCount: tabs.length });
