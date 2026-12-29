@@ -235,16 +235,37 @@
 
   // Send a chat reply (Messenger/Slack) straight through the draft pipeline, no overlay: create the reply
   // draft for the thread (the server prefills the account/recipient), set its body, arm a one-time token and
-  // post it to the single send path. Used by the inline chat composer (a2795 live-QE #14); rejects on any
-  // failure so the caller can mark its optimistic pending bubble failed.
+  // post it to the single send path. Used by the inline chat composer (a2795 live-QE #14). Resolves with the
+  // draft id (the pending bubble keeps it so a later delivery failure can be matched back to this bubble, and
+  // Retry/Edit can act on the draft). Rejects with the draft id attached (err.draftId) so the caller can mark
+  // its optimistic bubble failed AND offer Retry/Edit/Discard on the stranded draft rather than orphaning it
+  // in the Drafts list (a2795 M19).
   async function sendChatReply(threadId, body, replyToMessageId) {
     const d = await postJSON("/api/drafts", { kind: "reply", thread_id: threadId || "" });
     // reply_to_message_id targets a specific bubble (Messenger "Reply to", a2795 M04); '' is a plain reply
     // into the thread. The extension drives Messenger's own Reply on that bubble so the sent message quotes it.
-    await postJSON2("PATCH", "/api/drafts/" + d.id,
-      { account: d.account, body: body, reply_to_message_id: replyToMessageId || "" });
-    const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
-    await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
+    try {
+      await postJSON2("PATCH", "/api/drafts/" + d.id,
+        { account: d.account, body: body, reply_to_message_id: replyToMessageId || "" });
+      const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
+      await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
+    } catch (err) {
+      err.draftId = d.id;
+      throw err;
+    }
+    return d.id;
+  }
+
+  // Re-send a chat draft that failed to send (a2795 M19 Retry): arm a fresh token and post to the send path.
+  // The body is already on the draft; a delivery failure reverted it to 'draft', so re-arming is enough.
+  async function retryChatDraft(draftId) {
+    const armed = await postJSON("/api/drafts/" + draftId + "/arm", {});
+    await postJSON("/api/drafts/" + draftId + "/send", { token: armed.token });
+  }
+
+  // Delete a failed chat draft (a2795 M19 Dismiss): drop the stranded draft so it leaves the Drafts list too.
+  function discardChatDraft(draftId) {
+    return fetch("/api/drafts/" + encodeURIComponent(draftId), { method: "DELETE" });
   }
 
   async function discardEditor() {

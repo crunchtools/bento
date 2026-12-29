@@ -2961,9 +2961,11 @@ def test_messenger_recipients_names_the_conversation_not_message_text(store: Sto
     _insert_messenger_row(store, "messenger:Ma1", "messenger:a1", "friend", fname="Alice Smith", subject="hi there")
     # A thread with NO real name: from_name empty, only message text in the subject. Dropped, body never leaked.
     _insert_messenger_row(store, "messenger:Mb2", "messenger:b2", "friend", fname="", subject="still on for lunch?")
-    # The self-chat: an L-summary row whose from_name is Scott's own name, and only self bubbles.
-    _insert_messenger_row(store, "messenger:Lc3", "messenger:c3", "self", fname="Scott McCarty", subject="note")
-    _insert_messenger_row(store, "messenger:Mc3", "messenger:c3", "self", fname="Scott McCarty", subject="milk")
+    # The live self-chat has the real shape: every bubble outgoing (from_address 'self'), no name equal to his
+    # own, recognised only by the self-addressed stamp (to_line forced to "me" at ingest).
+    _insert_messenger_row(store, "messenger:Mc3", "messenger:c3", "self", fname="me", subject="milk", to_line="me")
+    # A legacy self thread WITHOUT the stamp, whose name resolved to Bento's "me" alias: never offered as "me".
+    _insert_messenger_row(store, "messenger:Md4", "messenger:d4", "self", fname="me", subject="old note")
 
     recips = store.messenger_recipients()
     by_name = {str(r["name"]): r for r in recips}
@@ -2971,6 +2973,9 @@ def test_messenger_recipients_names_the_conversation_not_message_text(store: Sto
     # The nameless thread is not offered, and its message body never appears as a recipient name.
     assert "messenger:b2" not in {r["thread_id"] for r in recips}
     assert "still on for lunch?" not in by_name
+    # A literal "me" (Bento's own-sender alias) is never offered as a recipient.
+    assert "me" not in by_name
+    assert "messenger:d4" not in {r["thread_id"] for r in recips}
     # The self-chat is offered exactly once, labelled "(you)", mapped to its own thread.
     assert by_name["Scott McCarty (you)"]["thread_id"] == "messenger:c3"
     assert by_name["Scott McCarty (you)"]["self"] is True
@@ -2993,14 +2998,9 @@ def test_get_thread_marks_the_messenger_self_chat(store: Store) -> None:
             )
         ],
     )
-    # The self-chat's bubbles carry Scott's own name as the conversation name (to_line); the 1:1's bubbles
-    # carry the other party's name.
-    _insert_messenger_row(
-        store, "messenger:Lself", "messenger:self", "self", fname="Scott McCarty", subject="n", to_line="Scott McCarty"
-    )
-    _insert_messenger_row(
-        store, "messenger:Mself", "messenger:self", "self", fname="Scott McCarty", subject="m", to_line="Scott McCarty"
-    )
+    # The live self-chat's real shape: every bubble outgoing, recipient stamped "me" (self-addressed), no
+    # stored name equal to his own. The 1:1's bubbles carry the other party's name.
+    _insert_messenger_row(store, "messenger:Mself", "messenger:self", "self", fname="me", subject="m", to_line="me")
     _insert_messenger_row(
         store, "messenger:Moth", "messenger:oth", "friend", fname="Alice Smith", subject="hi", to_line="Alice Smith"
     )

@@ -396,6 +396,8 @@
       if (res && res.cursor) sendFailureCursor = res.cursor;
       const failures = (res && res.failures) || [];
       failures.forEach(function (d) {
+        // Flip the still-showing optimistic chat bubble to "Not sent" (a2795 M19), then toast with Retry.
+        markPendingSendFailed(d.id);
         showToast("Couldn't send: " + (d.result || "unknown error"), "danger", {
           label: "Retry",
           onClick: function () { openDraftById(d.id); },

@@ -1388,6 +1388,10 @@ body { margin: 0; }
   color: var(--pf-t--global--text--color--subtle, #6a6e73);
 }
 .bento-msg--failed .bento-msg__pending-tag { color: var(--pf-t--global--color--status--danger--default, #c9190b); }
+/* A failed send shows its full text (not dimmed) so Scott can read what didn't go, with inline recovery actions. */
+.bento-msg--failed { opacity: 1; }
+.bento-msg__pending-actions { display: flex; gap: 0.25rem; margin-block-start: 0.35rem; }
+.bento-msg__pending-action { font-size: 0.85em; }
 
 @media (max-width: 768px) {
   .bento-msg__head { flex-wrap: wrap; }

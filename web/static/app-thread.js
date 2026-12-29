@@ -799,13 +799,21 @@
     // Report spam: live on Gmail (mirrors ^s / drops ^i) and on a Messenger e2ee chat (drives the report
     // flow, behind a confirm); greyed with a source-specific reason on a non-e2ee Messenger chat or any
     // other chat source, never hidden. bentoReportSpamControl owns the per-source decision.
-    const spamCtl = bentoReportSpamControl(currentThread && currentThread.source, currentThread && currentThread.e2ee);
+    const rawSpamCtl = bentoReportSpamControl(currentThread && currentThread.source, currentThread && currentThread.e2ee);
+    const isSelfChat = !!(currentThread && currentThread.self_chat);
+    // Report spam is also off on Scott's self-chat: Messenger's self-chat menu has no Report (a2795 M23b).
+    const spamCtl = isSelfChat
+      ? { active: false, reason: "Messenger has no spam report for your own self-chat" }
+      : rawSpamCtl;
     // Mute is Messenger-only, and off on Scott's self-chat (Messenger's self-chat row menu has no Mute).
     const muteCtl = threadSource !== "messenger"
       ? { active: false, reason: "Mute is a Messenger-only control" }
-      : (currentThread && currentThread.self_chat)
+      : isSelfChat
         ? { active: false, reason: "Messenger has no Mute for your own self-chat" }
         : { active: true, reason: "" };
+    // Labels and Move-to apply Bento's Gmail-backed labels/folders; Messenger has neither, so both are greyed
+    // with a reason on a Messenger thread rather than offering the Gmail label picker (a2795 M23a).
+    const orgReason = threadSource === "messenger" ? "Messenger has no labels or folders" : "";
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       { icon: "spam", label: "Report spam", reason: spamCtl.reason,
@@ -823,8 +831,9 @@
       { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
       // Add to tasks is not built yet: greyed with the specific reason, not a bare "not available".
       { icon: "tasks", label: "Add to tasks", fn: null, reason: "Gmail Tasks isn't connected to Bento" },
-      { icon: "move", label: "Move to", fn: function () { if (tid) doMoveTo([tid]); } },
-      { icon: "label", label: "Labels", fn: openLabels }
+      { icon: "move", label: "Move to", reason: orgReason,
+        fn: orgReason ? null : function () { if (tid) doMoveTo([tid]); } },
+      { icon: "label", label: "Labels", reason: orgReason, fn: orgReason ? null : openLabels }
     ];
     secondary.forEach(function (it) {
       left.appendChild(act(it.icon, it.label, it.fn, "bento-mtoolbar__secondary", it.reason));
@@ -1037,8 +1046,68 @@
     card.appendChild(head);
     const body = el("div", "bento-msg__body");
     body.appendChild(el("div", "bento-msg__text", p.body));
+    // A failed send keeps its draft (never orphaned): offer Retry (re-send it), Edit (open it in the editor),
+    // and Dismiss (delete it). Only when we know the draft id -- a failure before the draft was created has
+    // nothing to act on, so it just reads "Not sent" (a2795 M19).
+    if (p.failed && p.draftId) {
+      const actions = el("div", "bento-msg__pending-actions");
+      actions.appendChild(pendingAction("Retry", function () { retryPendingSend(p); }));
+      actions.appendChild(pendingAction("Edit", function () {
+        openDraftById(p.draftId);
+        removePending(p); // the editor owns the draft now
+        renderDetailBody();
+      }));
+      actions.appendChild(pendingAction("Dismiss", function () {
+        discardChatDraft(p.draftId).catch(function (e) { console.warn("Bento: draft discard failed", e); });
+        removePending(p);
+        renderDetailBody();
+      }));
+      body.appendChild(actions);
+    }
     card.appendChild(body);
     return card;
+  }
+
+  function pendingAction(label, fn) {
+    const b = el("button", "pf-v6-c-button pf-m-link pf-m-inline bento-msg__pending-action");
+    b.type = "button";
+    b.appendChild(el("span", "pf-v6-c-button__text", label));
+    b.addEventListener("click", fn);
+    return b;
+  }
+
+  // A queued chat send the extension later failed to deliver (pollSendFailures): flip its still-showing
+  // pending bubble to "Not sent" so the failure shows ON the message, not only as a toast, and the bubble's
+  // Retry/Edit/Dismiss become available (a2795 M19). No-op if the bubble was already reconciled or dismissed.
+  function markPendingSendFailed(draftId) {
+    if (!draftId) return;
+    let hit = false;
+    Object.keys(pendingByThread).forEach(function (tid) {
+      (pendingByThread[tid] || []).forEach(function (e) {
+        if (e.draftId === draftId) { e.failed = true; hit = true; }
+      });
+    });
+    if (hit && currentThread) renderDetailBody();
+  }
+
+  // Drop a pending bubble from its thread's list (after Edit/Dismiss, or a successful Retry harvest).
+  function removePending(p) {
+    Object.keys(pendingByThread).forEach(function (tid) {
+      pendingByThread[tid] = (pendingByThread[tid] || []).filter(function (e) { return e !== p; });
+    });
+  }
+
+  // Re-send a failed pending bubble's draft: show it "Sending…" again, then re-arm + send. A second failure
+  // flips it back to "Not sent" with the actions again (a2795 M19).
+  function retryPendingSend(p) {
+    p.failed = false;
+    renderDetailBody();
+    retryChatDraft(p.draftId).catch(function (err) {
+      console.warn("Bento: chat resend failed", err);
+      p.failed = true;
+      showToast("Still couldn't send that message.", "danger");
+      renderDetailBody();
+    });
   }
 
   // The inline chat composer at the bottom of a Messenger/Slack thread: a growing textarea and Send. Enter
@@ -1085,9 +1154,14 @@
       (pendingByThread[tid] = pendingByThread[tid] || []).push(entry);
       renderDetailBody();
       detailContent.scrollTop = detailContent.scrollHeight;
-      sendChatReply(tid, text, target && target.smid).catch(function (err) {
+      sendChatReply(tid, text, target && target.smid).then(function (draftId) {
+        // Keep the draft id on the pending bubble: a delivery failure that comes back later (pollSendFailures)
+        // is matched to this bubble by it, and Retry/Edit act on it (a2795 M19).
+        entry.draftId = draftId;
+      }, function (err) {
         console.warn("Bento: chat send failed", err);
         entry.failed = true;
+        entry.draftId = err && err.draftId;
         showToast("Couldn't send that message.", "danger");
         renderDetailBody();
       });

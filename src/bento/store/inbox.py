@@ -684,6 +684,10 @@ class InboxMixin(_Base):
                 "SELECT m.thread_id AS tid, MAX(m.chip) AS chip,"
                 " MAX(CASE WHEN m.from_address <> 'self' AND m.message_id NOT LIKE 'messenger:L%'"
                 "          THEN 1 ELSE 0 END) AS has_other,"
+                # Self-addressed stamp: a bubble Scott sent to himself has its recipient forced to 'me' at
+                # ingest (see messages.py self_addressed). That -- not any name match -- is the self-chat signal.
+                " MAX(CASE WHEN m.from_address = 'self' AND TRIM(LOWER(m.to_line)) = 'me' THEN 1 ELSE 0 END)"
+                "   AS self_addr,"
                 " (SELECT l.from_name FROM messages l WHERE l.thread_id = m.thread_id"
                 "    AND l.message_id LIKE 'messenger:L%' AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
                 " (SELECT o.from_name FROM messages o WHERE o.thread_id = m.thread_id"
@@ -695,12 +699,16 @@ class InboxMixin(_Base):
         out: list[dict[str, object]] = []
         seen: set[str] = set()
         for row in rows:
-            lname = str(row["lname"] or "").strip()
-            other = str(row["other_name"] or "").strip()
-            # Self-chat: no non-self bubble AND the conversation name is Scott's own (so a 1:1 he hasn't had a
-            # reply in yet, whose L name is the OTHER person, is not mistaken for it).
-            is_self = not int(row["has_other"]) and bool(self_name) and lname.casefold() == self_name.casefold()
-            name = f"{self_name} (you)" if is_self else (lname or other)
+            # Self-chat (his note-to-self): no non-self bubble AND at least one self-addressed bubble. Shown
+            # once as "<name> (you)". A self thread without the stamp (a legacy one, whose name resolved to
+            # Bento's "me" alias) is NOT offered -- a literal "me" is never a recipient.
+            is_self = not int(row["has_other"]) and bool(int(row["self_addr"]))
+            if is_self:
+                name = f"{self_name or 'You'} (you)"
+            else:
+                name = str(row["lname"] or "").strip() or str(row["other_name"] or "").strip()
+                if name.casefold() == "me":
+                    continue
             if not name or name in seen:
                 continue
             seen.add(name)
@@ -1064,14 +1072,17 @@ class InboxMixin(_Base):
             conv, participants = _messenger_title_and_participants(rows)
             if conv:
                 title = conv
-            # Self-chat: no non-self bubble AND the conversation name is Scott's own -- so a 1:1 he hasn't
-            # had a reply in yet (whose name is the OTHER person) is not mistaken for it. self_identity()
-            # takes the lock, so this runs here, after the locked block above has released it.
+            # Self-chat (his note-to-self): no non-self bubble AND at least one self-addressed bubble -- one
+            # Scott sent to himself, whose recipient is forced to "me" at ingest (messages.py self_addressed).
+            # That stored stamp, NOT a name match, is the signal: the live self-chat's rows carry no name equal
+            # to his own (its to_line folds to "me"), so a name test misses it (a2795 M21/C05).
             has_other = any(
                 str(r["from_address"]) != "self" and not str(r["message_id"]).startswith("messenger:L") for r in rows
             )
-            self_name = self.self_identity().get("name", "").strip()
-            self_chat = not has_other and bool(self_name) and conv.strip().casefold() == self_name.casefold()
+            self_addressed = any(
+                str(r["from_address"]) == "self" and str(r["to_line"]).strip().casefold() == "me" for r in rows
+            )
+            self_chat = not has_other and self_addressed
         return ThreadDetail(
             thread_id=thread_id,
             source=rows[-1]["source"],
