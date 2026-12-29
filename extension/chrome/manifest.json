@@ -1,4 +1,84 @@
 {
   "manifest_version": 3,
   "name": "Bento",
-  "version": "0.7.0",
+  "version": "0.6.5",
+  "description": "Pulls your open Gmail, Slack, Messages and Messenger into your local Bento inbox.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "notifications",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://mail.google.com/*",
+    "https://app.slack.com/*",
+    "https://messages.google.com/*",
+    "https://www.messenger.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Sync open Gmail, Slack, Messages and Messenger to Bento"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://mail.google.com/*"
+      ],
+      "js": [
+        "gmail-sync.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://mail.google.com/*"
+      ],
+      "js": [
+        "common.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://app.slack.com/*"
+      ],
+      "js": [
+        "common.js",
+        "slack-content.js",
+        "slack-api.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://messages.google.com/*"
+      ],
+      "js": [
+        "common.js",
+        "messages-content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.messenger.com/*"
+      ],
+      "js": [
+        "common.js",
+        "messenger-content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}
