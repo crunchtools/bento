@@ -23,8 +23,35 @@
 // never sent to Bento, stored, or logged -- and only read-only API methods are ever called; nothing
 // is ever posted or modified. Sending mail/messages stays on the explicit composer path.
 
+// --- Pure helpers (also exercised under node:test, where there is no browser) ------------------
+
+// How long this tab waits after relaying a reload signal before reloading ITSELF -- long enough for
+// the extension to swap in its new build so the reloaded page gets the fresh content scripts.
+var RELOAD_SELF_DELAY_MS = 2000;
+
+// Decide what the long-poll should do after one /api/sync/wait response. A reload signal (a newer
+// build is served, or Scott clicked "Reload extension") means the extension is about to restart out
+// from under this tab: relay it to the worker, then STOP polling and reload this page ourselves.
+// chrome.runtime.reload() fired from the busy worker does not reliably revive the MV3 service worker,
+// so the worker-side tab reload may never run; reloading from the still-alive page is what guarantees
+// a fresh content script re-opens the long-poll and wakes a fresh worker. Otherwise, re-open the poll.
+function planAfterPoll(pollResult) {
+  if (pollResult && pollResult.reload) {
+    return { relayReload: true, reloadPage: true, repoll: false };
+  }
+  return { relayReload: false, reloadPage: false, repoll: true };
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { planAfterPoll: planAfterPoll, RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS };
+}
+
 (function () {
   "use strict";
+
+  // Required under node:test (no browser) only for the pure exports above; skip all browser wiring so
+  // requiring the file never touches window.
+  if (typeof window === "undefined") return;
 
   // Re-injection guard: the service worker may inject these files into a tab
   // that already loaded them from the manifest. Run once per world.
@@ -202,6 +229,19 @@
       sendResponse({ ok: true });
     });
 
+    // The server asked the extension to reload. The worker will call chrome.runtime.reload(), but
+    // that does not reliably revive the MV3 worker, so re-establish the pipeline from the page side:
+    // after a short wait (for the extension to swap in its new build) reload this tab, so a fresh
+    // content script re-opens the long-poll and its first scrape wakes a fresh worker -- no manual
+    // chrome://extensions reload needed. Guarded so one reload signal reloads this tab exactly once.
+    var selfReloadTimer = null;
+    function scheduleSelfReload() {
+      if (stopped || selfReloadTimer) return;
+      selfReloadTimer = setTimeout(function () {
+        try { location.reload(); } catch (e) { void e; }
+      }, RELOAD_SELF_DELAY_MS);
+    }
+
     // Trigger 3: hold a long-poll to the container, HERE in the persistent tab so
     // it survives (unlike the suspended MV3 worker). It resolves {sync:true} when
     // the web client's Refresh is hit -> scrape and send now; {sync:false} after
@@ -266,9 +306,12 @@
               void sweepErr;
             }
           }
-          // Self-update: the server says a newer build is served (or Scott asked). Tell the
-          // worker to reload the extension; it reloads the open mail/Slack tabs on restart.
-          if (data && data.reload) {
+          // Self-update: the server says a newer build is served (or Scott asked). Relay it to the
+          // worker (which reloads the extension), then reload THIS page ourselves rather than re-poll
+          // into an orphaned death -- the page-driven reload is what brings the worker back when
+          // chrome.runtime.reload() fails to revive it (see scheduleSelfReload, planAfterPoll).
+          var plan = planAfterPoll(data);
+          if (plan.relayReload) {
             try {
               chrome.runtime.sendMessage({ type: "BENTO_RELOAD_EXTENSION" }, function () {
                 void chrome.runtime.lastError;
@@ -277,7 +320,12 @@
               void reloadErr;
             }
           }
-          longPoll();
+          if (plan.reloadPage) {
+            scheduleSelfReload();
+          }
+          if (plan.repoll) {
+            longPoll();
+          }
         })
         .catch(function (err) {
           console.warn("Bento: sync/wait poll failed", err);
