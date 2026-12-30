@@ -1585,10 +1585,14 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 });
 
 // Runs in the Google Messages page's own world: paste the words into its message box, which its own paste handler
-// takes in whether or not the window is in front. Returns whether there was a box.
-function pasteIntoMessagesBox(words) {
+// takes in whether or not the window is in front. Scott can switch conversations while this is on its way, so it checks
+// in the same step that the address and the box are still that conversation's, and that the box is still empty. Returns
+// whether it pasted.
+function pasteIntoMessagesBox(words, conversation, label) {
   const box = document.querySelector("[data-e2e-message-input-box]");
-  if (!box) return false;
+  const open = (location.pathname.match(/conversations\/([^/?#]+)/) || [])[1];
+  if (!box || !conversation || open !== conversation) return false;
+  if ((box.getAttribute("aria-label") || "") !== label || box.textContent.trim()) return false;
   box.focus();
   window.getSelection().selectAllChildren(box);
   window.getSelection().collapseToEnd();
@@ -1603,7 +1607,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_TYPE_MESSAGES" || !sender.tab) return undefined;
   within(INJECT_TIMEOUT_MS, false, (done) => {
     chrome.scripting.executeScript({ target: { tabId: sender.tab.id }, world: "MAIN", injectImmediately: true,
-      func: pasteIntoMessagesBox, args: [message.words] },
+      func: pasteIntoMessagesBox, args: [message.words, message.conversation || "", message.label || ""] },
     (frames) => done(!chrome.runtime.lastError && !!frames && !!frames[0] && frames[0].result === true));
   }).then(sendResponse);
   return true;
@@ -1618,8 +1622,8 @@ function bringForward(tabId) {
 
 // Have the open Google Messages tab put a text in the right conversation's box, then bring that tab forward for
 // Scott to press Send: the page takes that press only from a person, so Bento never makes it (a2819). No tab is
-// opened for it (#46). Returns null while it waits for him (the tab reports the outcome later, below), or why it
-// couldn't be prepared. Longer than the tab's own worst case, so a timeout means the tab died on the way.
+// opened for it (#46). Returns null when there is nothing more to report here (it waits for him, and the tab reports
+// the outcome later, below; or the tab never answered, reported at once), or why it couldn't be prepared. Longer than the tab's own worst case, so a timeout means the tab died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
@@ -1630,6 +1634,11 @@ async function prepareMessagesDraft(draft) {
       done(chrome.runtime.lastError || !answer ? unsure : answer);
     });
   });
+  if (reply === unsure) {
+    // The words may be in the box, with him free to press Send: say so, so nothing sends them a second time.
+    await reportActionResults([{ id: draft.id, ok: false, retry: false, maybe_sent: true, error: unsure.error }], SENDS_REPORT_PATH);
+    return null;
+  }
   if (!reply.ok) return reply;
   bringForward(tabId);
   return null;
@@ -1638,7 +1647,9 @@ async function prepareMessagesDraft(draft) {
 // What became of a text once it was waiting for his press.
 chrome.runtime.onMessage.addListener(function (message, sender) {
   if (!message || message.type !== "BENTO_TEXT_OUTCOME" || !sender.tab) return undefined;
-  reportActionResults([{ id: message.id, ok: message.ok === true, retry: false, error: message.error }], SENDS_REPORT_PATH);
+  const outcome = { id: message.id, ok: message.ok === true, retry: false, error: message.error };
+  if (message.maybe_sent === true) outcome.maybe_sent = true; // he may have pressed Send: Bento must not send it again
+  reportActionResults([outcome], SENDS_REPORT_PATH);
   return undefined;
 });
 

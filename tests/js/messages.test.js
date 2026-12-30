@@ -858,6 +858,7 @@ function walkEnv(over) {
   const env = Object.assign({
     at: "home", log,
     busy: () => false,
+    wanted: () => false,
     provenCid: () => env.at,
     open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
     harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(true); },

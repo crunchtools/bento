@@ -1438,8 +1438,15 @@ test("a text is prepared in the open tab, which comes forward for his press; its
   worker.hear({ type: "BENTO_TEXT_OUTCOME", id: 5, ok: true, error: "" }, { tab: { id: 4 } }, () => undefined);
   await new Promise(setImmediate);
   assert.deepEqual(reports.map((r) => [r.id, r.ok, r.retry]), [[5, true, false]]);
+  worker.hear({ type: "BENTO_TEXT_OUTCOME", id: 6, ok: false, error: "you left", maybe_sent: true }, { tab: { id: 4 } }, () => undefined);
+  await new Promise(setImmediate);
+  assert.deepEqual(reports.map((r) => r.maybe_sent), [undefined, true], "said only when he may have pressed Send");
   const failed = await attempt({ ok: false, error: "couldn't; not sent" });
   assert.deepEqual([failed.forward, failed.reports.map((r) => [r.ok, r.error])], [[], [[false, "couldn't; not sent"]]]);
+  // The tab died on the way: the words may be in the box, so nothing may send them a second time.
+  const lost = await attempt(undefined);
+  assert.deepEqual([lost.forward, lost.reports.map((r) => [r.id, r.ok, r.retry, r.maybe_sent])], [[], [[5, false, false, true]]]);
+  assert.match(lost.reports[0].error, /check it before trying again$/);
 });
 
 test("a queued reaction to a text goes to the Messages tab as one, and a miss is held for another try (a2819)", async () => {
@@ -1471,10 +1478,32 @@ test("the message box is filled in the page's own world, only in the tab that as
   const asked = [];
   worker.chrome.scripting.executeScript = (what, callback) => { asked.push(what); callback([{ result: true }]); };
   const answer = await new Promise((resolve) => {
-    worker.hear({ type: "BENTO_TYPE_MESSAGES", words: "hi" }, { tab: { id: 6 } }, resolve);
+    worker.hear({ type: "BENTO_TYPE_MESSAGES", words: "hi", conversation: "c1", label: "Message to Sam" }, { tab: { id: 6 } }, resolve);
   });
   assert.equal(answer, true);
-  assert.deepEqual([asked[0].target.tabId, asked[0].world, plain(asked[0].args)], [6, "MAIN", ["hi"]]);
+  assert.deepEqual([asked[0].target.tabId, asked[0].world, plain(asked[0].args)], [6, "MAIN", ["hi", "c1", "Message to Sam"]]);
+});
+
+test("the paste itself refuses a box that is another conversation's by then, or that has words in it (a2831)", () => {
+  const noop = () => undefined;
+  const paste = (at, box) => {
+    const worker = loadMessagesWorker([], {});
+    const pasted = [];
+    const el = box && { textContent: box.words, getAttribute: () => box.label, focus: noop, dispatchEvent: (e) => pasted.push(e.clipboardData.words) };
+    Object.assign(worker, {
+      location: { pathname: at }, document: { querySelector: () => el },
+      getSelection: () => ({ selectAllChildren: noop, collapseToEnd: noop }), window: worker,
+      DataTransfer: class { setData(_type, words) { this.words = words; } },
+      ClipboardEvent: class { constructor(_type, init) { Object.assign(this, init); } },
+    });
+    return [worker.pasteIntoMessagesBox("hi", "c1", "Message to Sam"), pasted];
+  };
+  const sam = { words: "", label: "Message to Sam" };
+  assert.deepEqual(paste("/web/conversations/c1", sam), [true, ["hi"]]);
+  assert.deepEqual(paste("/web/conversations/c2", sam), [false, []], "the address moved on");
+  assert.deepEqual(paste("/web/conversations/c1", { ...sam, label: "Message to Alex" }), [false, []], "the box is someone else's");
+  assert.deepEqual(paste("/web/conversations/c1", { ...sam, words: "his own" }), [false, []]);
+  assert.deepEqual(paste("/web/conversations/c1", null), [false, []]);
 });
 
 // --- sendSlackDraft: the whole trip through the Slack tab ------------------------------------------------
