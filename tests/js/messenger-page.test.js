@@ -1045,6 +1045,40 @@ test("react: the emoji is picked only from this message's own menu, and done onl
   stale.closeMenu = null;
   assert.equal((await react(stale)).ok, true);
   assert.deepEqual(stale.toggled, [["mid.2", thumb]]);
+  // Two menus appear at once: the button's own name for its menu decides, and without one nothing is picked.
+  for (const named of [true, false]) {
+    const two = openWithBubbles();
+    const [first, second] = [picker(two, 0), picker(two, 1)];
+    const open = second.press;
+    second.press = () => {
+      first.click();
+      open();
+      const menus = two.body.querySelectorAll('[role="menu"]');
+      menus.forEach((menu, i) => { menu.attrs.id = "menu" + i; });
+      if (named) second.attrs["aria-controls"] = "menu1";
+      two.closeMenu = () => menus.forEach((menu) => menu.parentElement && menu.remove());
+    };
+    assert.equal((await react(two)).ok, named);
+    assert.deepEqual(two.toggled, named ? [["mid.2", thumb]] : []);
+  }
+  // The page can't be read any more once it was pressed: that is answered too, and not as done.
+  const broken = openWithBubbles();
+  const press = picker(broken, 1).press;
+  picker(broken, 1).press = () => {
+    press();
+    const item = broken.body.querySelector('[role="menuitemradio"]');
+    item.press = () => {
+      const bubble = broken.bubbles[1];
+      const read = bubble.querySelectorAll;
+      let failed = false; // once, on the reaction being looked for
+      bubble.querySelectorAll = (selector) => {
+        if (failed || !selector.includes("react")) return read.call(bubble, selector);
+        failed = true;
+        throw new Error("gone");
+      };
+    };
+  };
+  assert.equal((await react(broken) || {}).ok, false);
   // Pressed, but it never shows on the message.
   const lost = openWithBubbles({ sticky: true });
   assert.equal((await react(lost)).ok, false);

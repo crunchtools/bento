@@ -2676,12 +2676,12 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // Resolve ``find``'s first truthy answer, looking every APPLY_MENU_SETTLE_MS, or null after ``tries`` looks.
   function pollFor(find, tries) {
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var looks = 0;
       (function look() {
         var hit = find();
         if (hit || ++looks >= tries) { resolve(hit || null); return; }
-        bgTick(APPLY_MENU_SETTLE_MS).then(look);
+        bgTick(APPLY_MENU_SETTLE_MS).then(look).catch(reject);
       })();
     });
   }
@@ -3320,7 +3320,10 @@ function bentoMsgrReactionItem(menu, emoji) {
           var hadIt = shown();
           if (!clickControl(found.item)) { settle(resolve, 3, false, "could not click the reaction"); return; }
           if (!remove) {
-            confirmAdded(hadIt).then(function (ok) { settle(resolve, ok ? 0 : 11, ok, ok ? "" : "the reaction didn't show on the message"); });
+            confirmAdded(hadIt).catch(function (err) {
+              console.warn("Bento: couldn't check a Messenger reaction", err);
+              return false;
+            }).then(function (ok) { settle(resolve, ok ? 0 : 11, ok, ok ? "" : "the reaction didn't show on the message"); });
             return;
           }
           // Confirm the pill is gone before reporting success (Messenger toggled it off).
