@@ -317,6 +317,18 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
+
+-- Threads that lost their LAST message (re-threaded away, or dropped by a contamination repair). The change
+-- feed derives its upserts/tombstones from the latest row of each thread, so an EMPTIED thread has nothing to
+-- scan and would never be reported -- a client (a phone) would keep the now-empty conversation forever. A row
+-- here records that departure with a change instant, so sync_delta emits it as a tombstone for any cursor older
+-- than deleted_at; it is cleared the moment a message is stored under that thread_id again (a2795).
+CREATE TABLE IF NOT EXISTS thread_tombstones (
+    thread_id  TEXT PRIMARY KEY,
+    account    TEXT NOT NULL,
+    deleted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_tombstones_feed ON thread_tombstones(account, deleted_at);
 """
 
 _FTS_SCHEMA = """

@@ -1355,8 +1355,35 @@ def test_gmail_folders_follow_gmails_labels_not_the_page_a_row_was_listed_on(app
     # Gmail showed neither of these, so neither moves; only the doubtful Sent one is worth a lookup.
     assert paths("c1") == {"Sent", "Trash"} and paths("b1") == {"Sent"}
     assert reply["check"] == ["b1"]
-    assert post("/api/gmail-folders", folders={"b1": []}) == {"changed": 1, "check": []}
+    assert post("/api/gmail-folders", folders={"b1": []}) == {"changed": 1, "check": [], "reminders": []}
     assert paths("b1") == set()
+
+
+def test_stored_snooze_reminders_go_only_once_gmail_confirms_them(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def post(path: str, **payload: object) -> dict:
+        r = app.handle("POST", path, None, json.dumps({"account": me, "source": "gmail", **payload}).encode())
+        assert r.status == 200
+        return json.loads(r.body)
+
+    def row(hex_id: str, sender: str) -> dict:
+        return {"source_message_id": hex_id, "source_thread_id": "a1", "subject": hex_id, "from_address": sender}
+
+    def stored() -> set[str]:
+        return {str(r[0]) for r in store._conn.execute("SELECT message_id FROM messages")}
+
+    nobody = "(unknown sender)"  # what Gmail itself puts on a reminder
+    post("/api/ingest", messages=[row("a1", "x@example.com"), row("e1", nobody), row("e2", nobody)])
+    cursor = store.sync_cursor([me])
+    reply = post("/api/gmail-folders", folders={})
+    assert sorted(reply["reminders"]) == ["e1", "e2"]  # they look like it, which is not enough
+    assert stored() == {"gmail:a1", "gmail:e1", "gmail:e2"}
+    # Gmail's label names one of them, and a real message, which is never taken out on any word.
+    assert post("/api/gmail-folders", folders={}, reminders=["e1", "a1"])["reminders"] == ["e2"]
+    assert stored() == {"gmail:a1", "gmail:e2"}
+    assert [t.thread_id for t in store.sync_delta(cursor, [me])[0]] or store.sync_delta(cursor, [me])[1]
+    assert store.remove_gmail_reminders("other@example.com", ["e2"]) == 0
 
 
 def test_gmail_folders_wait_for_bentos_own_change_to_land(app: BentoApp) -> None:

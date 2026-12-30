@@ -2194,6 +2194,49 @@ def _snooze_actions(store: Store) -> list[tuple[str, str]]:
     return [(str(r["action"]), str(r["state"])) for r in rows]
 
 
+def test_move_to_inbox_is_queued_to_gmail_and_no_sweep_undoes_it_meanwhile(store: Store) -> None:
+    me, floor = "you@example.com", "1970-01-01T00:00:00+00:00"
+    tid, other = _inbox(store, "a1"), _inbox(store, "a2")
+    kept = {str(r[0]) for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (other,))}
+
+    def inbox() -> set[str]:
+        return {t.thread_id for t in store.list_threads(inbox_only=True)}
+
+    store.perform_action("archive", tid)
+    store._conn.execute("UPDATE actions SET state = 'done', created_at = '2020-01-01', updated_at = '2020-01-01'")
+    moved = store.perform_action("unarchive", tid)
+    assert moved is not None and moved["state"] == "queued" and moved["gmail_thread_ids"] == ["a1"]
+    assert tid in inbox()
+    # A complete read that predates the change doesn't list the thread. It stays while the change is on its way.
+    store.set_inbox_truth(me, "gmail", kept, floor=floor)
+    assert inbox() == {tid, other}
+    # Once it is long done, Gmail's inbox is the truth again.
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2020-01-01' WHERE action = 'unarchive'")
+    store.set_inbox_truth(me, "gmail", kept, floor=floor)
+    assert inbox() == {other}
+
+
+def test_unarchive_is_refused_where_nothing_could_put_the_thread_back(store: Store) -> None:
+    # Off Gmail nothing undoes an archive, and a Gmail thread with no Gmail id can't be moved there, so the next
+    # inbox sweep would only take it out again.
+    chat = IngestMessage(source="messages", source_message_id="l1", from_address="a", source_thread_id="L1")
+    unnamed = IngestMessage(source="gmail", from_address="a@b.com", subject="hi", body_text="x")
+    for message in (chat, unnamed):
+        _, threads, _ = store.upsert_messages("you@example.com", [message])
+        assert store.perform_action("unarchive", next(iter(threads))) is None
+
+
+def test_a_move_to_inbox_gmail_refuses_goes_back_to_archived(store: Store) -> None:
+    tid = _inbox(store, "a1")
+    store.perform_action("archive", tid)
+    moved = store.perform_action("unarchive", tid)
+    assert moved is not None
+    undo = json.loads(store._conn.execute("SELECT undo FROM actions WHERE id = ?", (moved["id"],)).fetchone()[0])
+    with store._lock:
+        store._rollback_locked(undo)
+    assert store.list_threads(inbox_only=True) == []
+
+
 def test_snooze_queued_with_wake_time_and_latest_message(store: Store) -> None:
     store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1), _gmail_eml_msg("m3", _EML_MSG3)])
     assert store.snooze_thread(f"gmail:{_THREAD_HEX}", "2099-01-04T08:00:00-05:00")
@@ -2621,6 +2664,39 @@ def test_sync_delta_tombstones_archived_and_trashed_threads(store: Store) -> Non
     up, tomb, _ = store.sync_delta(cursor, accounts)
     assert up == []  # both left the inbox
     assert set(tomb) == {archived, trashed}
+
+
+def test_sync_delta_reports_a_thread_whose_snooze_ran_out_once(store: Store) -> None:
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    cursor = store.sync_cursor(accounts)
+    assert store.sync_delta(cursor, accounts) == ([], [], cursor)  # still asleep
+    # Its time comes. Nothing else about the thread changes, and an open page must still hear of it.
+    due = (datetime.now(UTC) - timedelta(seconds=2)).replace(microsecond=0).isoformat()
+    store._conn.execute("UPDATE snoozes SET until = ?", (due,))
+    since = (datetime.now(UTC) - timedelta(seconds=30)).isoformat()
+    store._conn.execute("UPDATE messages SET inbox_changed_at = ?, ts_utc = ?", (since, since))
+    up, tomb, after = store.sync_delta(since, accounts)
+    assert [t.thread_id for t in up] == [tid] and tomb == []
+    assert after == due == store.sync_cursor(accounts)
+    assert store.sync_delta(after, accounts) == ([], [], after)  # reported once
+    assert store.sync_cursor(["other@example.com"]) == ""  # another account's cursor is untouched
+
+
+def test_sync_delta_reports_a_thread_that_lost_its_only_message_until_it_is_back(store: Store) -> None:
+    me = ["you@example.com"]
+    reminder = IngestMessage(
+        source="gmail", source_message_id="e1", source_thread_id="T1", from_address="(unknown sender)"
+    )
+    _, threads, _ = store.upsert_messages(me[0], [reminder])
+    cursor = store.sync_cursor(me)
+    assert store.remove_gmail_reminders(me[0], ["e1"]) == 1
+    up, tomb, after = store.sync_delta(cursor, me)
+    assert (up, tomb) == ([], list(threads)) and after == store.sync_cursor(me) > cursor
+    assert store.sync_delta(after, me) == ([], [], after)  # reported once
+    store.upsert_messages(me[0], [reminder])
+    assert store._conn.execute("SELECT 1 FROM thread_tombstones").fetchone() is None  # stored again: not gone
 
 
 def test_sync_delta_is_scoped_to_the_given_accounts(store: Store) -> None:

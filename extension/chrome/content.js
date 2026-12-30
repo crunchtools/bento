@@ -20,7 +20,7 @@ function bentoNotReadyResults(actions) {
 // unsupported rather than silently dropping it into a merge.
 var BENTO_MERGEABLE_ACTIONS = {
   relabel: true, delabel: true, archive: true, trash: true,
-  read: true, unread: true, star: true, unstar: true, unsnooze: true
+  read: true, unread: true, star: true, unstar: true, unsnooze: true, unarchive: true
 };
 
 // Group an apply batch so every mergeable action on the SAME single Gmail thread applies as ONE
@@ -215,14 +215,22 @@ function bentoGmailFolders(messages) {
   return folders;
 }
 
-// The Gmail search that finds one message anywhere (archive, trash and spam included) from its legacy
-// hex id alone: the id's high bits are the millisecond Gmail filed it, so ask for the minute around
-// it. "" when the id is not one. Pure and exported for node:test.
-function bentoGmailWindowQuery(hex) {
+// The Gmail search for the minute around a message's legacy hex id: the id's high bits are the
+// millisecond Gmail filed it. "" when the id is not one.
+function bentoGmailMinute(where, hex) {
   if (!/^[0-9a-f]{14,16}$/.test(hex || "")) return "";
   var sec = Math.floor(Number(BigInt("0x" + hex) >> 20n) / 1000);
-  return "in:anywhere after:" + (sec - 60) + " before:" + (sec + 60);
+  return where + " after:" + (sec - 60) + " before:" + (sec + 60);
 }
+
+// The Gmail search that finds one message anywhere (archive, trash and spam included) from its id
+// alone. Pure and exported for node:test.
+function bentoGmailWindowQuery(hex) { return bentoGmailMinute("in:anywhere", hex); }
+
+// Whether Gmail labels a message as the reminder it adds to a conversation when a snooze ends. That is
+// not mail, so Bento never stores it, but it holds the conversation in Gmail's inbox like any message, so
+// archive and trash must still cover it. Pure and exported for node:test.
+function bentoIsReminder(labels) { return Array.isArray(labels) && labels.indexOf("^t_r") >= 0; }
 
 // Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
 // Gmail's class letters (bkH/bkG/bkI) are NOT stable across layouts -- on a one-recipient thread the
@@ -268,6 +276,7 @@ function bentoGmailSearchHash(subject) {
 // ^s and drops the thread from the inbox, same shape as trash.
 var BENTO_ACTION_LABELS = {
   archive: { add: [], remove: ["^i"] },
+  unarchive: { add: ["^i"], remove: [] },
   trash: { add: ["^k"], remove: ["^i", "^t_z"] },
   spam: { add: ["^s"], remove: ["^i", "^t_z"] },
   read: { add: [], remove: ["^u"] },
@@ -1118,7 +1127,7 @@ var BENTO_ACTION_LABELS = {
   // never loaded.
   var SESSION_PROBE_MS = 1500;
   // One list request covers the inbox window; a result this full may have more, so it is incomplete.
-  var INBOX_LIST_MAX = 1000;
+  var INBOX_LIST_MAX = 249; // the most gmail-sync.js can read and still know whether there is more
   var gmSeq = 0;
 
   // Ask gmail-sync.js for one thing; resolves its reply, or {status: 0, error} on timeout.
@@ -1366,7 +1375,8 @@ var BENTO_ACTION_LABELS = {
       return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread or wake time to snooze" });
     }
     return changeThread(a, hex, { add: ["^t_z"], remove: ["^i"] }, function (messages) {
-      var latest = messages.reduce(function (x, m) { return m.ts > x.ts ? m : x; });
+      var mail = messages.filter(function (m) { return !bentoIsReminder(m.labels); });
+      var latest = (mail.length ? mail : messages).reduce(function (x, m) { return m.ts > x.ts ? m : x; });
       return sendToGmail(a, "snooze", { thread: hexToDecimal(hex), wakeMs: a.wake_ms,
         messages: messages.map(function (m) { return hexToDecimal(m.hex); }), latest: hexToDecimal(latest.hex) }, 1);
     }).then(function (r) {
@@ -1497,6 +1507,7 @@ var BENTO_ACTION_LABELS = {
       // Each message with its thread and raw labels, so an action can mutate the WHOLE conversation
       // and confirm the change against every message Gmail currently has (a2821).
       var messages = [];
+      var reminders = []; // Gmail's snooze reminders: never stored, and taken out if they once were
       resp.threads.forEach(function (t) {
         var threadHex = decimalToHex(t.thread);
         t.messages.forEach(function (m) {
@@ -1505,13 +1516,14 @@ var BENTO_ACTION_LABELS = {
           ids.push(hex);
           cells.push({ hex: hex, labels: m.labels });
           messages.push({ thread: threadHex, hex: hex, ts: m.ts, labels: Array.isArray(m.labels) ? m.labels : [] });
-          rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
+          if (bentoIsReminder(m.labels)) reminders.push(hex);
+          else rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
         });
       });
       var cats = bentoInboxCategories(cells);
       return { ok: true, error: "", rows: rows, ids: ids, messages: messages, folders: bentoGmailFolders(messages),
-        categories: cats.categories,
-        categoryShapes: cats.categoryShapes, complete: resp.threads.length < INBOX_LIST_MAX };
+        reminders: reminders, categories: cats.categories,
+        categoryShapes: cats.categoryShapes, complete: resp.whole === true };
     });
   }
 
@@ -1544,24 +1556,29 @@ var BENTO_ACTION_LABELS = {
       var folders = {};
       ids.forEach(function (hex) { folders[hex] = []; }); // an unsent draft is in none of the others
       return { ok: true, error: "", rows: rows, ids: ids, folders: folders,
-        complete: resp.threads.length < INBOX_LIST_MAX, shapes: resp.shapes || {} };
+        complete: resp.whole === true, shapes: resp.shapes || {} };
     });
   }
 
-  // Look up single messages by id, one search at a time: {ok, folders}. One Gmail doesn't show anywhere
-  // comes back in no folder. A failed read leaves the rest out, so the server asks about them again.
-  function readGmailMessages(hexes) {
-    return hexes.reduce(function (chain, hex) {
+  // Look up single messages by id, one search at a time: {ok, folders, reminders}. A message of ``hexes``
+  // Gmail doesn't show anywhere comes back in no folder. ``suspects`` may be snooze reminders, which a
+  // search by date skips, so they are looked for by Gmail's reminder label; only the ones it returns come
+  // back. A failed read leaves the rest out, so the server asks about them again.
+  function readGmailMessages(hexes, suspects) {
+    var lookups = hexes.map(function (hex) { return { hex: hex, query: bentoGmailWindowQuery(hex) }; })
+      .concat(suspects.map(function (hex) { return { suspect: hex, query: bentoGmailMinute("label:^t_r", hex) }; }));
+    return lookups.reduce(function (chain, lookup) {
       return chain.then(function (found) {
-        var query = bentoGmailWindowQuery(hex);
-        if (!found.ok || !query) return found;
-        return readGmailList(query, 0).then(function (read) {
+        if (!found.ok || !lookup.query) return found;
+        return readGmailList(lookup.query, 0).then(function (read) {
           found.ok = read.ok;
-          if (read.ok) found.folders[hex] = read.folders[hex] || [];
+          if (!read.ok) return found;
+          if (lookup.hex) found.folders[lookup.hex] = read.folders[lookup.hex] || [];
+          else if (read.reminders.indexOf(lookup.suspect) >= 0) found.reminders.push(lookup.suspect);
           return found;
         });
       });
-    }, Promise.resolve({ ok: true, folders: {} }));
+    }, Promise.resolve({ ok: true, folders: {}, reminders: [] }));
   }
 
   // --- Sending a Gmail draft through Gmail's own compose, in this already-open tab -------------
@@ -1875,7 +1892,8 @@ var BENTO_ACTION_LABELS = {
       return true; // async response
     }
     if (message.type === "BENTO_READ_MESSAGES") {
-      readGmailMessages(Array.isArray(message.ids) ? message.ids.slice(0, 10) : []).then(sendResponse, function (err) {
+      var few = function (list) { return Array.isArray(list) ? list.slice(0, 10) : []; };
+      readGmailMessages(few(message.ids), few(message.reminders)).then(sendResponse, function (err) {
         sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
       });
       return true; // async response
@@ -1944,6 +1962,7 @@ if (typeof module !== "undefined" && module.exports) {
     pickControl: bentoPickControl,
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
+    isReminder: bentoIsReminder,
     confirmMutate: bentoConfirmMutate,
     actionLabels: BENTO_ACTION_LABELS
   };

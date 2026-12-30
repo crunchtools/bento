@@ -696,6 +696,10 @@
     }));
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
+      // Only in the Archived view, and only for Gmail, which puts the thread back in its inbox too.
+      ...(isGmailThread && isArchivedView() ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {
+        if (tid) { doThreadAction("unarchive", [tid]); exitThread(); }
+      } }] : []),
       // Report spam is a real Gmail action (mirrors ^s / drops ^i); for a chat source it is greyed
       // with the reason, since only Gmail mail can be reported as spam.
       { icon: "spam", label: "Report spam",

@@ -159,6 +159,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 #: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.
 #: Threads snoozed and not yet due. Inbox views and counts leave these out.
 _SNOOZED_NOW = "(SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))"
+#: When thread ``m``'s snooze ran out, '' if it has none or is still asleep (the rows _SNOOZED_NOW holds).
+_WOKE_AT = (
+    "COALESCE((SELECT until FROM snoozes WHERE thread_id = m.thread_id"
+    " AND until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')"
+)
 
 #: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
 #: thread's newest message" and "is this thread in the inbox" exactly once.
@@ -325,6 +330,8 @@ GMAIL_LABEL_LEARN_MAX = 5
 GMAIL_FOLDER_LABELS = ("Spam", "Trash", "Sent")
 #: How many messages one full read looks up singly to settle their folder; each costs one search.
 GMAIL_FOLDER_CHECK_MAX = 10
+#: The sender Gmail gives the reminder it adds to a conversation when a snooze ends. It is not mail.
+GMAIL_REMINDER_SENDER = "(unknown sender)"
 
 
 # A DOM-scraped chat conversation (Messages/Messenger) stores a per-conversation LIST-PREVIEW row

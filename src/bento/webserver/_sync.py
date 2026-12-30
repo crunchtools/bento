@@ -411,8 +411,10 @@ class SyncMixin(_Base):
 
     def _gmail_folders(self, origin: str | None, body: bytes) -> Response:
         """Which of Spam, Trash and Sent Gmail has each message in, from a full read:
-        {account, folders: {message hex: [folder, ...]}}. Replies {changed, check}: check lists messages
-        whose folder is in doubt and wasn't covered, for the extension to look up and post back."""
+        {account, folders: {message hex: [folder, ...]}, reminders: [message hex, ...]}, where reminders
+        are the ones Gmail labels as snooze reminders, which are not mail and are taken out. Replies
+        {changed, check, reminders}: check lists messages whose folder is in doubt and wasn't covered, and
+        reminders ones that look like a reminder, for the extension to look up and post back."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -423,7 +425,13 @@ class SyncMixin(_Base):
         folders = {hex_id: names for hex_id, names in raw_folders.items() if isinstance(names, list)}
         changed, check = self._store.set_gmail_folders(account, folders, floor=self._window_since_for(account))
         log.info("gmail folders: %d change(s) from %d message(s), %d to check", changed, len(folders), len(check))
-        return _json(200, {"changed": changed, "check": check}, origin)
+        raw_reminders = parsed.get("reminders")
+        confirmed = [h for h in raw_reminders if isinstance(h, str)] if isinstance(raw_reminders, list) else []
+        removed = self._store.remove_gmail_reminders(account, confirmed)
+        candidates = self._store.gmail_reminder_candidates(account)
+        if removed or candidates:
+            log.info("gmail reminders: removed %d, %d more to confirm", removed, len(candidates))
+        return _json(200, {"changed": changed, "check": check, "reminders": candidates}, origin)
 
     def _diag(self, origin: str | None, body: bytes) -> Response:
         """Accept a small privacy-safe diagnostics report from the extension (no message

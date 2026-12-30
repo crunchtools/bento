@@ -36,7 +36,7 @@ class ActionsMixin(_Base):
     # the extension to mirror in Gmail. If Gmail refuses, complete_action rolls Bento back
     # from the undo snapshot. Delete means Gmail Trash, never an outright delete.
 
-    _ACTIONS: tuple[str, ...] = ("archive", "trash", "spam", "read", "unread", "star", "unstar")
+    _ACTIONS: tuple[str, ...] = ("archive", "unarchive", "trash", "spam", "read", "unread", "star", "unstar")
 
     #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive,
     #: read/unread, and trash -- a Bento TRASH mirrors as an ARCHIVE in Messages (Prime's decision), never
@@ -64,6 +64,11 @@ class ActionsMixin(_Base):
                 return None
             account = str(rows[0]["account"])
             source = str(rows[0]["source"])
+            # Unarchive ("Move to Inbox"): Gmail's inbox is its own label state, so it is queued like an archive
+            # and Gmail puts the thread back; a Gmail thread Bento can't name in Gmail is refused, since the
+            # next inbox sweep would only take it out again. No other source has it.
+            if action == "unarchive" and (source != "gmail" or self._gmail_thread_id(thread_id) is None):
+                return None
             message_ids = [str(r["message_id"]) for r in rows]
             undo: dict[str, Any] = {}
 
@@ -92,6 +97,18 @@ class ActionsMixin(_Base):
                         removed_actions[path] = got
                 if removed_actions:
                     undo["removed_action_labels"] = removed_actions
+            if action == "unarchive":
+                # "Move to Inbox": the inverse of archive. Put the thread back in the inbox and
+                # clear the archived_at stamp, or set_inbox_truth's archive guard would drop it straight back
+                # out. Snapshot both for rollback. (No label changes: archive cleared the triage labels, and
+                # unarchive does not presume to restore them.)
+                undo["in_inbox"] = {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
+                undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
+                self._conn.executemany(
+                    "UPDATE messages SET in_inbox = 1, archived_at = '', inbox_reason = ?,"
+                    " inbox_changed_at = ? WHERE message_id = ?",
+                    [("user:unarchive", now, mid) for mid in message_ids],
+                )
             if action == "trash":
                 undo["removed_trash"] = self._add_label_to_messages_locked("Trash", message_ids)
             if action == "spam":

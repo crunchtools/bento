@@ -37,6 +37,17 @@ function scanLabelCatalog(root) {
   return catalog;
 }
 
+// The most conversations to ask Gmail for in one list. It never returns more than 250, and at 250 it says
+// there is no more even when there is (seen live on a longer Trash). Below that its answer is right.
+var LIST_MAX = 249;
+
+// Whether a list response holds everything that matched. Gmail puts 1 in slot 3 when there is more and 0
+// when there isn't; anything else is an answer Bento can't read, so it counts as cut off and nothing is
+// removed on its word. Pure and exported for tests.
+function listIsWhole(root) {
+  return Array.isArray(root) && root[3] === 0;
+}
+
 (function () {
   "use strict";
   // Where a thread row and a message row carry the legacy hex id (see decimalId).
@@ -44,7 +55,8 @@ function scanLabelCatalog(root) {
   var MESSAGE_HEX_SLOT = 55;
   // The parsers are pure: node:test loads this file for them, and stops before the browser wiring.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { scanLabelCatalog: scanLabelCatalog, parseThreads: parseThreads, parseDrafts: parseDrafts };
+    module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, parseThreads: parseThreads,
+      parseDrafts: parseDrafts };
   }
   if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
@@ -398,11 +410,11 @@ function scanLabelCatalog(root) {
 
     // A Gmail search in one request: the list request Gmail sends for a search (view type 123),
     // rebuilt for any query, since Gmail's inbox view sends a shape that takes none. Replies with
-    // {status, threads: [{thread, subject, snippet, ts, messages: [{id, email, name, ts, snippet,
-    // labels}]}]}, ids decimal.
+    // {status, whole, threads: [{thread, subject, snippet, ts, messages: [{id, email, name, ts, snippet,
+    // labels}]}]}, ids decimal; ``whole`` is false when the list was cut off (see listIsWhole).
     list: function (req) {
       var query = String(req.query || "");
-      var count = Number(req.count) || 50;
+      var count = Math.min(Number(req.count) || 50, LIST_MAX);
       var now = Date.now();
       var tzOffsetMs = -new Date().getTimezoneOffset() * 60000;
       var options = [null, null, null, null, 0, null, null, null, null, null, null, now, tzOffsetMs,
@@ -416,11 +428,13 @@ function scanLabelCatalog(root) {
         if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed" };
         // Draft mode (req.parse === "drafts") uses the draft-tolerant parse and also returns a
         // content-free id-shape tally; every other caller keeps the normal threads parse unchanged.
+        var root = JSON.parse(resp.text);
+        var whole = listIsWhole(root);
         if (req.parse === "drafts") {
-          var drafts = parseDrafts(JSON.parse(resp.text));
-          return { status: 200, threads: rememberNativeIds(drafts.threads), shapes: drafts.shapes };
+          var drafts = parseDrafts(root);
+          return { status: 200, whole: whole, threads: rememberNativeIds(drafts.threads), shapes: drafts.shapes };
         }
-        return { status: 200, threads: rememberNativeIds(parseThreads(JSON.parse(resp.text))) };
+        return { status: 200, whole: whole, threads: rememberNativeIds(parseThreads(root)) };
       });
     },
 

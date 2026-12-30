@@ -127,6 +127,7 @@ global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
 global.isOwnMessage = () => false;
+global.isArchivedView = () => false;
 global.selfInitial = () => "S";
 global.addAvatarPhoto = (av) => av;
 global.labelChipRow = () => global.el("div");
@@ -219,6 +220,20 @@ test("thread toolbar (chat): Report spam is greyed with a specific reason, on in
   );
   assert.ok(spams.length >= 2, "Report spam is greyed on both the inline and overflow paths");
   assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
+});
+
+test("thread toolbar (archived): Move to Inbox shows for Gmail only, and only in the Archived view", () => {
+  const offered = (source) => {
+    global.currentThread = { thread_id: source + ":t9", source: source, account: "", messages: [{ source: source }] };
+    return !!buttonNamed(messageToolbar(), "Move to Inbox");
+  };
+  assert.equal(offered("gmail"), false);
+  global.isArchivedView = () => true;
+  try {
+    assert.deepEqual(["gmail", "slack", "messages", "messenger"].map(offered), [true, false, false, false]);
+  } finally {
+    global.isArchivedView = () => false;
+  }
 });
 
 test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {

@@ -18,6 +18,8 @@ from ._constants import (
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
     _SLACK_TO_HANDLE_RE,
+    GMAIL_FOLDER_CHECK_MAX,
+    GMAIL_REMINDER_SENDER,
 )
 from ._rows import (
     _CHAT_SOURCES,
@@ -404,6 +406,9 @@ class MessagesMixin(_Base):
             # Summaries are PER MESSAGE now: a new message in a thread carries no summary of its own
             # (the worker picks it up), and its siblings' summaries still describe their own bodies,
             # so there is nothing to clear thread-wide here.
+            # A thread that just received a message is alive again: drop any tombstone so the feed stops
+            # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
+            self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
             self._wake_snoozes_locked(threads)
             self._conn.commit()
         return len(messages), threads, new_count
@@ -975,6 +980,46 @@ class MessagesMixin(_Base):
             ).fetchone()[0]
         return {"total": int(total), "with_body": int(with_body), "needing": int(needing), "stuck": int(stuck)}
 
+    def _delete_message_rows_locked(self, message_id: str) -> None:
+        """Delete one message and its dependent rows (labels, and the FTS index when enabled). The caller
+        holds the lock and will commit. The single place the message/label/FTS delete-triple lives."""
+        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (message_id,))
+        self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (message_id,))
+        if self._fts:
+            self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+
+    def gmail_reminder_candidates(self, account: str) -> list[str]:
+        """Up to GMAIL_FOLDER_CHECK_MAX stored messages of ``account`` (Gmail hex ids) that look like a
+        snooze reminder: the sender is the one Gmail gives them. A look is not proof, so the extension
+        asks Gmail about each before remove_gmail_reminders takes it out."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM messages WHERE account = ? AND source = 'gmail' AND from_address = ?"
+                " AND message_id NOT LIKE 'gmail:derived:%' ORDER BY received_at DESC LIMIT ?",
+                (account, GMAIL_REMINDER_SENDER, GMAIL_FOLDER_CHECK_MAX),
+            ).fetchall()
+        return [str(row["message_id"]).removeprefix("gmail:") for row in rows]
+
+    def remove_gmail_reminders(self, account: str, hex_ids: list[str]) -> int:
+        """Remove the stored messages Gmail itself labels as snooze reminders (``hex_ids``). A row that
+        carries a real sender is never touched, whatever the ids say. Returns how many were removed."""
+        removed = 0
+        with self._lock:
+            for hex_id in hex_ids:
+                message_id = f"gmail:{hex_id}"
+                row = self._conn.execute(
+                    "SELECT thread_id FROM messages WHERE message_id = ? AND account = ? AND source = 'gmail'"
+                    " AND from_address = ?",
+                    (message_id, account, GMAIL_REMINDER_SENDER),
+                ).fetchone()
+                if row is None:
+                    continue
+                self._delete_message_rows_locked(message_id)
+                self._mark_thread_departed_locked(str(row["thread_id"]), account)
+                removed += 1
+            self._conn.commit()
+        return removed
+
     def _collapse_derived_duplicates(
         self, message: IngestMessage, account: str, from_address: str, subject: str
     ) -> None:
@@ -999,11 +1044,7 @@ class MessagesMixin(_Base):
         for twin in twins:
             if _norm_account(str(twin["account"])) != norm:
                 continue
-            twin_id = str(twin["message_id"])
-            self._conn.execute("DELETE FROM messages WHERE message_id = ?", (twin_id,))
-            self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (twin_id,))
-            if self._fts:
-                self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (twin_id,))
+            self._delete_message_rows_locked(str(twin["message_id"]))
 
     # --- Summaries and the Inbox brief ------------------------------------------------
 

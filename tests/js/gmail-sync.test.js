@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, parseThreads, parseDrafts } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, parseThreads, parseDrafts } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -97,4 +97,10 @@ test("parseDrafts: only the drafts of a conversation, thread-less compose drafts
   assert.deepEqual(threads.map((t) => [t.thread, t.messages.length]), [["77", 1], ["", 1]]);
   assert.equal(threads[0].messages[0].id, DEC);
   assert.deepEqual(shapes, { "thread-f:": 1, "msg-f:": 1, "msg-a:": 2, "(none)": 1 });
+});
+
+test("listIsWhole: only Gmail's own \"no more\" counts, and anything unreadable is a cut-off list", () => {
+  assert.equal(listIsWhole([0, null, null, 0]), true);
+  assert.equal(listIsWhole([0, null, null, 1]), false);
+  for (const odd of [[0, null, null], [0, null, null, null], [0, null, null, "0"], {}, null]) assert.equal(listIsWhole(odd), false);
 });
