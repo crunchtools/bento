@@ -141,8 +141,8 @@ class ThreadDetail:
     #: must carry this the way the list row does. False for every non-Messenger thread.
     e2ee: bool = False
     #: True when this is Scott's Messenger self-chat (his note-to-self conversation: no other sender, and
-    #: the conversation name is his own). Messenger's self-chat row menu offers no Mute, so the toolbar
-    #: greys Mute off it with a reason rather than queuing an action that can't be mirrored (a2795 M21/C05).
+    #: the conversation name is his own). Messenger's self-chat row menu offers no Report, so the toolbar
+    #: greys Report spam off it with a reason rather than queuing an action that can't be mirrored (a2795 M23b).
     self_chat: bool = False
 
 

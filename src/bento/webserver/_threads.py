@@ -237,8 +237,8 @@ class ThreadsMixin(_Base):
             # Whether this open thread is an e2ee Messenger chat: the toolbar greys "Report spam" off a
             # non-e2ee chat (matching the list row), so currentThread must carry it (a2795 live-QE #8).
             "e2ee": detail.e2ee,
-            # Whether this is Scott's Messenger self-chat: the toolbar greys Mute off it (Messenger's
-            # self-chat row menu has no Mute), so currentThread must carry it (a2795 M21/C05).
+            # Whether this is Scott's Messenger self-chat: the toolbar greys Report spam off it (Messenger's
+            # self-chat row menu has no Report), so currentThread must carry it (a2795 M23b).
             "self_chat": detail.self_chat,
             "messages": [
                 {

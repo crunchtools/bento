@@ -402,6 +402,13 @@ test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason",
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
 });
 
+test("thread toolbar: no Mute or Unmute, on any source", () => {
+  for (const source of ["messenger", "gmail", "slack"]) {
+    global.currentThread = { thread_id: source + ":t1", source, messages: [{ source }] };
+    assert.deepEqual(allButtons(messageToolbar()).filter((b) => /mute/i.test(b.getAttribute("aria-label") || "")), []);
+  }
+});
+
 // M24/M25: Delete chat / Report spam on Messenger go through an IN-PAGE confirm modal (never window.confirm,
 // which blocks the Chrome automation). Only the modal's red confirm button arms the action (confirmLive ->
 // confirm_live in the POST), lifting the global dry-run for just that one chat.

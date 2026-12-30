@@ -889,12 +889,6 @@
     const spamCtl = isSelfChat
       ? { active: false, reason: "Messenger has no spam report for your own self-chat" }
       : rawSpamCtl;
-    // Mute is Messenger-only, and off on Scott's self-chat (Messenger's self-chat row menu has no Mute).
-    const muteCtl = threadSource !== "messenger"
-      ? { active: false, reason: "Mute is a Messenger-only control" }
-      : isSelfChat
-        ? { active: false, reason: "Messenger has no Mute for your own self-chat" }
-        : { active: true, reason: "" };
     // Labels and Move-to apply Bento's Gmail-backed labels/folders; Messenger has neither, so both are greyed
     // with a reason on a Messenger thread rather than offering the Gmail label picker (a2795 M23a).
     const orgReason = threadSource === "messenger" ? "Messenger has no labels or folders" : "";
@@ -919,12 +913,6 @@
             onConfirm: function () { doThreadAction("spam", [tid], undefined, { confirmLive: true }); exitThread(); },
           });
         } : null },
-      // Mute: a Messenger-only control (the store queues mute/unmute only for Messenger, dry-run first).
-      // Greyed with its reason on every other source, and on the Messenger self-chat (whose row menu has
-      // no Mute), never hidden (a2795 live-QE #3, M21/C05).
-      { icon: "mute", label: "Mute",
-        fn: muteCtl.active ? function () { if (tid) { doThreadAction("mute", [tid]); } } : null,
-        reason: muteCtl.reason },
       { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
       // Add to tasks is not built yet: greyed with the specific reason, not a bare "not available".
       { icon: "tasks", label: "Add to tasks", fn: null, reason: "Gmail Tasks isn't connected to Bento" },
