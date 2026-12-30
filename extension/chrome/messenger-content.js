@@ -341,23 +341,22 @@ function bentoMsgrIsUnreadLabel(tag, t, isLeaf) {
   return tag === "span" && t.indexOf("Unread message:") === 0;
 }
 
-// Normalise composer text for the send landed/cleared checks: strip the zero-width marks Lexical sprinkles
-// in, collapse whitespace, lowercase. Pure.
-function bentoMsgrNormText(s) {
-  return String(s || "").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+// Text as written, less what Messenger's editor changes on its own: it re-spaces words and sprinkles zero-width
+// marks, and an emoji may gain or lose its variation mark. Equal here means the same words, nothing more. Pure.
+function bentoMsgrWords(s) {
+  return String(s || "").normalize("NFC").replace(/[\u200B-\u200D\uFEFF\uFE0F]/g, "").replace(/\s+/g, "");
 }
 
-// Whether the reply body LANDED in the composer, tolerant of the Lexical editor. An exact-substring check on
-// innerText false-negatived a send that DID post (Lexical splits the body across spans and reshapes its
-// whitespace), so accept when the composer now holds the body (a 12-char prefix match either way) OR simply
-// grew from empty to non-empty -- execCommand insertText reliably lands the text even when Lexical reshapes
-// it (a2795 live-QE #1). ``before``/``got`` are the composer text before and after the insert. Pure.
-function bentoMsgrComposerLanded(before, got, body) {
-  var g = bentoMsgrNormText(got);
-  if (!g) return false;
-  var want = bentoMsgrNormText(body);
-  var prefix = want.slice(0, 12);
-  return g.indexOf(prefix) !== -1 || want.indexOf(g) !== -1 || !bentoMsgrNormText(before);
+// Whether a bubble says what ``body`` does. Messenger draws *bold* without its marks, and an emoticon such as :) as
+// some emoji; everything else has to match. Pure.
+function bentoMsgrSameMessage(bubble, body) {
+  if (bentoMsgrWords(bubble) === bentoMsgrWords(body)) return true;
+  function plain(s) { return bentoMsgrWords(s).replace(/[*_~`]/g, ""); }
+  var wanted = String(body || "").split(/\s+/).map(function (word) {
+    var literal = plain(word).replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+    return /^[:;=<]\S{1,3}$/.test(word) ? "(?:\\p{Extended_Pictographic}|" + literal + ")" : literal;
+  }).join("");
+  return !!wanted && new RegExp("^" + wanted + "$", "u").test(plain(bubble));
 }
 
 // A day label ("Mon"/"Monday", "Dec 20", "Dec 20, YYYY", "12/20/26") to epoch SECONDS, or null. Extends
@@ -1065,9 +1064,10 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // Pure-helper require under node (tests) skips all browser wiring.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoMessengerStarted) return;
-  window.__bentoMessengerStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoMessengerStarted === window.Bento) return;
+  window.__bentoMessengerStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;
@@ -1122,13 +1122,14 @@ function bentoMsgrReactionItem(menu, emoji) {
   // the preview/message text and the time as separate dir="auto" spans, so reading them all lets the pure
   // pickers tell text from the name and the timestamp (a2795) rather than guessing by position.
   // An emoji is an image whose alt text is the character. Without it every emoji-only line reads the same.
+  function drawnText(node) {
+    if (node.tagName === "IMG") return attr(node, "alt") || "";
+    var kids = node.childNodes || [];
+    return kids.length ? Array.prototype.map.call(kids, drawnText).join("") : node.textContent || "";
+  }
   function spanTextsOf(scope) {
     var spans = scope && scope.querySelectorAll ? scope.querySelectorAll('[dir="auto"]') : [];
-    return Array.prototype.map.call(spans, function drawn(node) {
-      if (node.tagName === "IMG") return attr(node, "alt");
-      var kids = node.childNodes || [];
-      return kids.length ? Array.prototype.map.call(kids, drawn).join("") : node.textContent || "";
-    }).map(function (t) { return t.trim(); });
+    return Array.prototype.map.call(spans, function (span) { return drawnText(span).trim(); });
   }
 
   // The rendered time text for a scope: an <abbr>/<time> element when present, else a dir="auto" span that
@@ -1402,7 +1403,10 @@ function bentoMsgrReactionItem(menu, emoji) {
     var status = "";
     if (art.querySelectorAll) {
       var labeled = art.querySelectorAll("[aria-label]");
-      for (var i = 0; i < labeled.length; i++) status += " " + (attr(labeled[i], "aria-label") || "");
+      for (var i = 0; i < labeled.length; i++) {
+        var label = attr(labeled[i], "aria-label") || "";
+        if (label.indexOf("At ") !== 0) status += " " + label; // not the message's own words, which may say "sending"
+      }
     }
     return bentoMsgrIsPending(outgoing, mid, busy, status);
   }
@@ -2569,6 +2573,11 @@ function bentoMsgrReactionItem(menu, emoji) {
   // mark it read) and never clicks by position. Not ready / row not rendered -> retry (the server holds).
   var APPLY_MENU_SETTLE_MS = 80;
   var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
+  var REACT_SHOWN_TRIES = 25;      // ~2s (x APPLY_MENU_SETTLE_MS) for a new reaction to show on its message
+  var REACT_MENU_TRIES = 6;        // ~0.5s for a message's reaction menu to open
+  var SEND_PROOF_MS = 10000;       // how long a message has to show up in the chat after Enter
+  var SEND_PROOF_POLL_MS = 250;
+  var SEND_CLOCK_SLACK_S = 120;    // a bubble shows only the minute it was sent, on Messenger's clock
   var NEW_CHAT_POLL_MS = 150;      // M03: the "Start a new message" opener navigates to /new -- poll for the field
   var NEW_CHAT_FIELD_WAIT_MS = 4000; // give up on the New-message recipient field after this long
   var NEW_CHAT_QUIET_MS = 2000;      // the matches come in waves; read them once they have stopped changing this long
@@ -2668,12 +2677,12 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // Resolve ``find``'s first truthy answer, looking every APPLY_MENU_SETTLE_MS, or null after ``tries`` looks.
   function pollFor(find, tries) {
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var looks = 0;
       (function look() {
         var hit = find();
         if (hit || ++looks >= tries) { resolve(hit || null); return; }
-        bgTick(APPLY_MENU_SETTLE_MS).then(look);
+        bgTick(APPLY_MENU_SETTLE_MS).then(look).catch(reject);
       })();
     });
   }
@@ -2898,10 +2907,14 @@ function bentoMsgrReactionItem(menu, emoji) {
       || q(document, '[role="main"] [role="textbox"][contenteditable="true"]');
   }
 
-  // Select the composer's whole contents so an insert REPLACES any stale draft. focus()+selectAll put the
+  // The words in the message box, in the form they are compared in.
+  function composerWords(box) { return bentoMsgrWords(box ? drawnText(box) : ""); }
+
+  // Select the composer's whole contents, for an insert into an empty box or to take Bento's own words back out;
+  // never call it on words of Scott's, which an insert would replace. focus()+selectAll put the
   // caret nowhere inside the Lexical box (selectAll then selected the whole page), so insertText reported
-  // success but landed nothing; a Range over the box's own nodes places the selection inside it, which both
-  // clears old text on replace and gives insertText/beforeinput a caret to write at (a2795 C01).
+  // success but landed nothing; a Range over the box's own nodes places the selection inside it, which
+  // gives insertText/beforeinput a caret to write at (a2795 C01).
   function selectComposerContents(box) {
     var sel = window.getSelection();
     var range = document.createRange();
@@ -2946,12 +2959,21 @@ function bentoMsgrReactionItem(menu, emoji) {
     var replyToSmid = (draft && draft.reply_to_message_id) || "";
     var recipient = ((draft && draft.to) || "").replace(/\s*\(you\)\s*$/i, "").trim(); // his own name, as Bento lists it
     if (!cid && !recipient) return Promise.resolve({ ok: false, error: "no messenger conversation id" });
-    if (!body.trim()) return Promise.resolve({ ok: false, error: "empty reply" });
+    var words = bentoMsgrWords(body);
+    if (!words) return Promise.resolve({ ok: false, error: "empty reply" });
+    function held(why) { return { ok: false, retry: true, error: "waiting for " + why }; }
+    var HIS_WORDS = "the words you have typed in Messenger to be sent or cleared";
+    // Words in the box that Bento didn't put there. Its own, left by a try that was cut short, read as the message.
+    function hisWords() {
+      var there = composerWords(messengerComposer());
+      return !!there && there !== words;
+    }
     // M04 direct reply: drive Messenger's OWN Reply on the exact bubble so the sent message quotes it. The
     // conversation is already proven open (withOpenConversation); prove the bubble too by finding the article
     // whose data-message-id hashes to the target id, hover it, click its Reply action, then type+send through
     // the caret-safe insert. Fail safe (never type into a plain composer) when the bubble can't be found.
     function openReplyThenSend() {
+      if (hisWords()) return Promise.resolve(held(HIS_WORDS)); // Reply would turn his line into an answer to this bubble
       var art = findArticleByMid(cid, replyToSmid);
       if (!art) return Promise.resolve({ ok: false, error: "the message to reply to is not rendered" });
       return new Promise(function (resolve) {
@@ -2965,8 +2987,10 @@ function bentoMsgrReactionItem(menu, emoji) {
         });
       });
     }
-    // ``openCid`` is the chat that must still be the open one; a new message has none, and passes ``stillOpen``.
-    function typeAndSend(openCid, stillOpen) {
+    // ``openCid`` is the chat that must still be the open one. A new message has none, and passes ``stillOpen``, and
+    // ``showsChat``: whether the page shows the chat with that person, which is all that is left to go by once it is sent.
+    function typeAndSend(openCid, stillOpen, showsChat) {
+      function onChat() { return openCid ? provenOpenConvId() === openCid : stillOpen(); }
       // Tell the worker the words are about to go in the box. If this page is then lost before it can answer, the
       // worker knows the message may have been sent and doesn't hand it over again. Unless it confirms, nothing
       // may be typed.
@@ -2979,45 +3003,94 @@ function bentoMsgrReactionItem(menu, emoji) {
         } catch (e) { void e; resolve(false); }
       }).then(function (heard) {
         if (!heard) return { ok: false, retry: true, error: "waiting for the Bento extension" };
-        if (openCid && provenOpenConvId() !== openCid) return { ok: false, retry: true, error: "waiting for the conversation to open" };
-        if (stillOpen && !stillOpen()) return { ok: false, error: "Messenger didn't open a chat with this person" };
-        return typeWords();
+        if (!onChat()) return openCid ? held("the conversation to open") : { ok: false, error: "Messenger didn't open a chat with this person" };
+        return typeWords(onChat, showsChat || onChat);
       });
     }
-    function typeWords() {
+    // His outgoing bubbles that say this message, below everything in ``known``: how many are ``settled`` (Messenger
+    // has them) and how many are still ``sending``. One older than ``since`` is history drawn late, not this message.
+    function sentBubbles(known, since) {
+      var log = q(document, '[role="main"] [role="log"]');
+      var arts = log && log.querySelectorAll ? [].slice.call(log.querySelectorAll('[role="article"]')) : [];
+      var from = 0;
+      arts.forEach(function (art, i) { if (known[articleMid(art)]) from = i + 1; });
+      var found = { settled: 0, sending: 0 };
+      arts.slice(from).forEach(function (art) {
+        var info = bentoMsgrParseAriaLabel(articleLabel(art));
+        if (!info || info.sender !== "You" || !bentoMsgrSameMessage(info.text, body)) return;
+        var ts = bentoMsgrParseAriaTime(info.timeText);
+        if (ts !== null && ts < since) return;
+        found[articlePending(art, true, articleMid(art)) ? "sending" : "settled"]++;
+      });
+      return found;
+    }
+    // Type the message and press Enter. ``onChat`` proves the right chat is open to type in, ``showsChat`` that it is
+    // the one on screen afterwards. "Sent" is only ever a new bubble of his with these words.
+    function typeWords(onChat, showsChat) {
       var box = messengerComposer();
       if (!box) return Promise.resolve({ ok: false, error: "Messenger composer not found" });
-      return new Promise(function (resolve) {
-        box.focus();
-        var before = box.innerText || box.textContent || "";
-        try {
-          selectComposerContents(box);
-          document.execCommand("insertText", false, body);
-        } catch (e) { void e; resolve({ ok: false, error: "could not type into Messenger" }); return; }
-        function pressEnter() {
-          ["keydown", "keypress", "keyup"].forEach(function (t) {
-            box.dispatchEvent(new KeyboardEvent(t, { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 }));
-          });
-          bgTick(900).then(function () {
-            var after = bentoMsgrNormText((messengerComposer() || {}).innerText || "");
-            resolve(after ? { ok: false, error: "Messenger did not accept the send (composer not cleared)" } : { ok: true, error: "" });
-          });
-        }
-        bgTick(400).then(function () {
-          if (bentoMsgrComposerLanded(before, box.innerText || box.textContent || "", body)) { pressEnter(); return; }
-          // execCommand didn't land: dispatch a beforeinput insertText intent, which Lexical also honours,
-          // with the box contents still selected so it replaces rather than appends (a2795 C01 fallback).
-          try {
-            selectComposerContents(box);
-            box.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: body, bubbles: true, cancelable: true }));
-          } catch (e) { void e; }
-          bgTick(300).then(function () {
-            if (!bentoMsgrComposerLanded(before, box.innerText || box.textContent || "", body)) {
-              resolve({ ok: false, error: "text did not land in the Messenger composer" }); return;
-            }
-            pressEnter();
-          });
+      if (hisWords()) return Promise.resolve(held(HIS_WORDS));
+      function sameBox() { return onChat() && box.isConnected && messengerComposer() === box; }
+      function insert(how) {
+        if (!sameBox() || composerWords(box)) return; // his, or already in
+        selectComposerContents(box);
+        how();
+      }
+      function pressEnter() {
+        var known = Object.create(null);
+        [].forEach.call(document.querySelectorAll('[role="main"] [role="log"] [role="article"]'), function (art) {
+          var mid = articleMid(art);
+          if (mid && !/^\d+$/.test(mid)) known[mid] = true; // a bare number is a passing id
         });
+        var since = Math.floor(Date.now() / 1000) - SEND_CLOCK_SLACK_S;
+        var already = sentBubbles(known, since).sending; // the same words, sent by him just now
+        ["keydown", "keypress", "keyup"].forEach(function (t) {
+          box.dispatchEvent(new KeyboardEvent(t, { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 }));
+        });
+        var unsure = { ok: false, maybe_sent: true, error: "it may have gone out; check Messenger before retrying" };
+        var looks = 0;
+        function look() {
+          var found = showsChat() ? sentBubbles(known, since) : null;
+          if (found && found.settled > already) return { ok: true, error: "" };
+          if (++looks <= SEND_PROOF_MS / SEND_PROOF_POLL_MS) return bgTick(SEND_PROOF_POLL_MS).then(look);
+          // Enter did nothing: every word is still in the box and the chat shows no such message, not even one on its way.
+          if (found && !found.settled && !found.sending && sameBox() && composerWords(box) === words) {
+            selectComposerContents(box);
+            document.execCommand("delete", false);
+            return { ok: false, error: "Messenger did not accept the send" };
+          }
+          return unsure;
+        }
+        return Promise.resolve().then(look).catch(function (err) {
+          console.warn("Bento: couldn't check whether a Messenger message was sent", err);
+          return unsure; // Enter was pressed
+        });
+      }
+      box.focus();
+      try {
+        insert(function () { document.execCommand("insertText", false, body); });
+      } catch (e) { void e; return Promise.resolve({ ok: false, error: "could not type into Messenger" }); }
+      var landed = composerWords(box) === words;
+      return bgTick(400).then(function () {
+        if (composerWords(box)) return undefined;
+        // execCommand didn't land: dispatch a beforeinput insertText intent, which Lexical also honours (a2795 C01).
+        try {
+          insert(function () {
+            box.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: body, bubbles: true, cancelable: true }));
+          });
+        } catch (e) { void e; }
+        return bgTick(300);
+      }).then(function () {
+        // Everything Enter depends on is looked at here, with nothing waited for in between: the same chat, the same
+        // box, and these words alone in it.
+        if (!sameBox()) return held("the conversation to stay open");
+        var there = composerWords(box);
+        if (there === words) return pressEnter();
+        if (!there) return { ok: false, error: "text did not land in the Messenger composer" };
+        // His typing. Mixed with Bento's it can't wait for another try: he may send the two together by hand.
+        return landed || there.indexOf(words) !== -1
+          ? { ok: false, error: "you were typing in Messenger at the same time, so Bento sent nothing and left its words in the box with yours" }
+          : held(HIS_WORDS);
       });
     }
     // M03 new message: no existing conversation, only a recipient NAME. Live New-message DOM (confirmed in
@@ -3031,11 +3104,13 @@ function bentoMsgrReactionItem(menu, emoji) {
     function composeNewChat() {
       var want = recipient.replace(/\s+/g, " ").trim().toLowerCase();
       if (!want) return Promise.resolve({ ok: false, error: "no recipient name to start a new Messenger chat" });
+      if (newChatField() && hisWords()) return Promise.resolve(held(HIS_WORDS)); // a new message of his own
       var opener = controlMatching(document, /^\s*start a new message\s*$/i);
       if (!opener || !clickControl(opener)) {
         return Promise.resolve({ ok: false, error: "could not open Messenger New message" });
       }
       function abortDraft() {
+        if (hisWords()) return;
         var del = controlMatching(document, /^\s*delete message draft\s*$/i);
         if (del) clickControl(del);
       }
@@ -3079,9 +3154,12 @@ function bentoMsgrReactionItem(menu, emoji) {
         var picked = [].filter.call(document.querySelectorAll('[role="main"] [role="button"][aria-label]'), function (b) {
           return /^\s*remove\s/i.test(attr(b, "aria-label") || "");
         });
-        var log = q(document, '[role="main"] [aria-label^="Messages in conversation "]');
         return picked.length === 1 && norm(attr(picked[0], "aria-label")) === "remove " + want
-          && norm(bentoMsgrLogName(log ? attr(log, "aria-label") : "")) === want && !!messengerComposer();
+          && showsPerson() && !!messengerComposer();
+      }
+      function showsPerson() {
+        var log = q(document, '[role="main"] [aria-label^="Messages in conversation "]');
+        return norm(bentoMsgrLogName(log ? attr(log, "aria-label") : "")) === want;
       }
       return new Promise(function (resolve) {
         var waited = 0;
@@ -3108,8 +3186,8 @@ function bentoMsgrReactionItem(menu, emoji) {
             if (!clickControl(q(mine[0], "a") || mine[0])) { fail(resolve, "could not pick the recipient"); return; }
             pollFor(chatIsOpen, NEW_CHAT_OPEN_WAIT_MS / APPLY_MENU_SETTLE_MS).then(function (open) {
               if (!open) { fail(resolve, "Messenger didn't open a chat with this person"); return; }
-              typeAndSend("", chatIsOpen).then(function (r) {
-                if (!r || !r.ok) abortDraft();
+              typeAndSend("", chatIsOpen, showsPerson).then(function (r) {
+                if (!r || !(r.ok || r.maybe_sent)) abortDraft();
                 resolve(r);
               }, function () { fail(resolve, "could not send the new Messenger chat"); });
             });
@@ -3118,7 +3196,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       });
     }
     if (!cid) return composeNewChat();
-    return withOpenConversation(cid, replyToSmid ? openReplyThenSend : typeAndSend, function (why) {
+    return withOpenConversation(cid, replyToSmid ? openReplyThenSend : function () { return typeAndSend(cid); }, function (why) {
       if (why === "loading") return { ok: false, retry: true, error: "waiting for Messenger's archived list" };
       if (why === "later") return { ok: false, retry: true, error: "waiting for Messenger's chat list" };
       if (why !== "unlisted") return { ok: false, error: "could not open the conversation to reply" };
@@ -3153,8 +3231,20 @@ function bentoMsgrReactionItem(menu, emoji) {
   // (req.remove) clicks the checked item on purpose -- Messenger toggles a reaction off -- and confirms the
   // pill is gone. Every exit closes the picker (Escape, then verify gone), a left-open menu being a QE bug
   // (batch 10). We NEVER react by position. A synthetic Escape hides the menu but can leave the node behind.
-  function reactionsMenu() {
-    return q(document, '[role="menu"][aria-label="Messages reactions"]');
+  function reactionsMenus() {
+    return [].filter.call(document.querySelectorAll('[role="menu"][aria-label="Messages reactions"]'), function (menu) {
+      return menu.getClientRects().length > 0;
+    });
+  }
+
+  // Messenger draws the menu at the end of the page, not in the message. The one ``btn`` opened is the one its
+  // button names, or else the only one that wasn't there ``before`` it was pressed. Null when neither says.
+  function menuOpenedBy(btn, before) {
+    var named = attr(btn, "aria-controls");
+    var menus = reactionsMenus();
+    var mine = menus.filter(function (menu) { return named && attr(menu, "id") === named; });
+    if (!mine.length) mine = menus.filter(function (menu) { return before.indexOf(menu) === -1; });
+    return mine.length === 1 && attr(btn, "aria-expanded") !== "false" ? mine[0] : null;
   }
 
   // The open conversation's [role=article] whose data-message-id hashes to ``sourceMessageId``, or null.
@@ -3171,8 +3261,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   // Result codes (counts-only diag): 0 reacted, 1 dry-run found, 2 already-reacted (add no-op), 3 not-in-menu,
   // 4 react-control-not-found, 5 message-not-rendered, 6 could-not-open-conversation, 7 unsupported-emoji,
   // 8 reaction removed (pill confirmed gone), 9 nothing-to-remove (remove no-op), 10 removal-not-confirmed
-  // (clicked but the pill still shows -> the web pill rolls back). Codes 8-10 are the remove path (batch 10):
-  // 2 is never reused as success for a removal.
+  // (clicked but the pill still shows -> the web pill rolls back), 11 add-not-confirmed (clicked but the message
+  // never showed it). Codes 8-10 are the remove path (batch 10): 2 is never reused as success for a removal.
   function reactToMessage(req) {
     var tid = (req && req.thread_id) || "";
     var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : "";
@@ -3187,39 +3277,57 @@ function bentoMsgrReactionItem(menu, emoji) {
     function settle(resolve, result, ok, error) {
       closeMenu();
       bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-        if (reactionsMenu()) closeMenu();
+        if (reactionsMenus().length) closeMenu();
         resolve({ ok: ok, result: result, error: error || "" });
       });
     }
-    function doReact() {
-      var art = findArticleByMid(cid, smid);
-      return new Promise(function (resolve) {
-        if (!art) { settle(resolve, 5, false, "message not rendered"); return; }
-        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
-          try { art.dispatchEvent(new MouseEvent(t, { bubbles: true })); } catch (e) { void e; }
+    function bubble() { return provenOpenConvId() === cid ? findArticleByMid(cid, smid) : null; }
+    function shown() { var art = bubble(); return !!art && articleReactions(art).indexOf(emoji) !== -1; }
+    // Open this message's own reaction menu and find the emoji in it: {art, item, checked}, or {code, error}.
+    function openPicker() {
+      var art = bubble();
+      if (!art) return Promise.resolve({ code: 5, error: "message not rendered" });
+      ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
+        try { art.dispatchEvent(new MouseEvent(t, { bubbles: true })); } catch (e) { void e; }
+      });
+      return bgTick(APPLY_MENU_SETTLE_MS).then(function () {
+        var btn = controlMatching(art, /^\s*react with an emoji\s*$/i);
+        var before = reactionsMenus();
+        if (!btn || !clickControl(btn)) return { code: 4, error: "react control not found" };
+        return pollFor(function () { return bentoMsgrReactionItem(menuOpenedBy(btn, before), emoji); }, REACT_MENU_TRIES).then(function (found) {
+          if (!found) return { code: 3, error: "reaction not offered" };
+          if (bubble() !== art) return { code: 5, error: "message not rendered" };
+          return { art: art, item: found.item, checked: found.checked };
         });
-        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-          var btn = controlMatching(art, /^\s*react with an emoji\s*$/i);
-          if (!btn || !clickControl(btn)) { settle(resolve, 4, false, "react control not found"); return; }
-          bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-            var found = bentoMsgrReactionItem(reactionsMenu(), emoji);
-            if (!found) { settle(resolve, 3, false, "reaction not offered"); return; }
-            if (remove) {
-              if (!found.checked) { settle(resolve, 9, true, ""); return; } // the emoji isn't ours -> nothing to remove
-              if (dry) { settle(resolve, 1, true, ""); return; } // found our checked reaction, no click
-              if (!clickControl(found.item)) { settle(resolve, 3, false, "could not click the reaction"); return; }
-              // Confirm the pill is gone before reporting success (Messenger toggled it off).
-              bgTick(APPLY_REACT_VERIFY_MS).then(function () {
-                var still = findArticleByMid(cid, smid);
-                var gone = (still ? articleReactions(still) : "").indexOf(emoji) === -1;
-                settle(resolve, gone ? 8 : 10, gone, gone ? "" : "reaction still shown after removal");
-              });
-              return;
-            }
-            if (found.checked) { settle(resolve, 2, true, ""); return; } // add: already reacted -> never unreact
-            if (dry) { settle(resolve, 1, true, ""); return; } // found + verified, no click
-            var ok = clickControl(found.item);
-            settle(resolve, ok ? 0 : 3, ok, ok ? "" : "could not click the reaction");
+      });
+    }
+    // Whether the reaction just added is on the message. One that was there already may be someone else's, and then
+    // only the menu's own tick says his is too.
+    function confirmAdded(hadIt) {
+      if (!hadIt) return pollFor(shown, REACT_SHOWN_TRIES).then(function (ok) { return !!ok; });
+      closeMenu();
+      return bgTick(APPLY_REACT_VERIFY_MS).then(openPicker).then(function (found) { return !!found.checked; });
+    }
+    function doReact() {
+      return openPicker().then(function (found) {
+        return new Promise(function (resolve) {
+          if (found.code) { settle(resolve, found.code, false, found.error); return; }
+          if (remove && !found.checked) { settle(resolve, 9, true, ""); return; } // the emoji isn't ours -> nothing to remove
+          if (!remove && found.checked) { settle(resolve, 2, true, ""); return; } // already reacted -> never unreact
+          if (dry) { settle(resolve, 1, true, ""); return; } // found + verified, no click
+          var hadIt = shown();
+          if (!clickControl(found.item)) { settle(resolve, 3, false, "could not click the reaction"); return; }
+          if (!remove) {
+            confirmAdded(hadIt).catch(function (err) {
+              console.warn("Bento: couldn't check a Messenger reaction", err);
+              return false;
+            }).then(function (ok) { settle(resolve, ok ? 0 : 11, ok, ok ? "" : "the reaction didn't show on the message"); });
+            return;
+          }
+          // Confirm the pill is gone before reporting success (Messenger toggled it off).
+          bgTick(APPLY_REACT_VERIFY_MS).then(function () {
+            var gone = !!bubble() && !shown();
+            settle(resolve, gone ? 8 : 10, gone, gone ? "" : "reaction still shown after removal");
           });
         });
       });
@@ -3288,8 +3396,8 @@ if (typeof module !== "undefined" && module.exports) {
     isChatListAnchor: bentoMsgrIsChatListAnchor,
     logName: bentoMsgrLogName,
     isUnreadLabel: bentoMsgrIsUnreadLabel,
-    normText: bentoMsgrNormText,
-    composerLanded: bentoMsgrComposerLanded,
+    words: bentoMsgrWords,
+    sameMessage: bentoMsgrSameMessage,
     isPlaceholderName: bentoMsgrIsPlaceholderName,
     sanitizeNameList: bentoMsgrSanitizeNameList,
     parseDay: bentoMsgrParseDay,

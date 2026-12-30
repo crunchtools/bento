@@ -217,6 +217,20 @@ function bentoGmailFolders(messages) {
   return folders;
 }
 
+// The Gmail label ids each message of a read carried, by message hex: {hex: ["^i", "^x_3", ...]}. Only
+// label ids (a caret then non-space, up to 80 chars) are kept -- never a subject, name or address -- so
+// what the server stores from an action's before/after carries no mail content. Pure, node-tested.
+function bentoLabelIds(messages) {
+  var out = {};
+  (Array.isArray(messages) ? messages : []).forEach(function (m) {
+    if (!m || !m.hex) return;
+    out[m.hex] = (Array.isArray(m.labels) ? m.labels : []).filter(function (l) {
+      return typeof l === "string" && /^\^\S{1,80}$/.test(l);
+    });
+  });
+  return out;
+}
+
 // The Gmail search for the minute around a message's legacy hex id: the id's high bits are the
 // millisecond Gmail filed it. "" when the id is not one.
 function bentoGmailMinute(where, hex) {
@@ -406,9 +420,10 @@ var BENTO_ACTION_LABELS = {
   // Required under node:test (no browser) only for the pure export below; skip all browser wiring so
   // requiring the file never touches window.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoGmailStarted) return;
-  window.__bentoGmailStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoGmailStarted === window.Bento) return;
+  window.__bentoGmailStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;
@@ -1301,7 +1316,8 @@ var BENTO_ACTION_LABELS = {
     } catch (e) { console.warn("Bento: action diag failed", e); }
   }
 
-  // Poll until test() is truthy or the timeout elapses; resolve the matched node or null.
+  // Poll until test() is truthy or the timeout elapses; resolve the matched node or null. The worker times the
+  // steps, because Chrome can slow a long-hidden tab's own timers to one a minute (see bgTick in common.js).
   function waitFor(test, timeoutMs) {
     return new Promise(function (resolve) {
       var deadline = Date.now() + (timeoutMs || 6000);
@@ -1310,7 +1326,7 @@ var BENTO_ACTION_LABELS = {
         try { hit = test(); } catch (e) { console.warn("Bento: waitFor predicate threw", e); hit = null; }
         if (hit) { resolve(hit); return; }
         if (Date.now() > deadline) { resolve(null); return; }
-        setTimeout(tick, 200);
+        Bento.bgTick(200).then(tick);
       })();
     });
   }
@@ -1339,15 +1355,18 @@ var BENTO_ACTION_LABELS = {
   // already holds for this account). An unknown path is found by searching for it (one request each,
   // one at a time) and taking the user label every returned thread carries; if more than one does,
   // the ids already known for other paths are set aside. Shared by relabel and the label learning on
-  // a full inbox read. Resolves {ids, error}: error names the first path left unresolved.
+  // a full inbox read. Resolves {ids, error, silent}: error names the first path left unresolved, and silent
+  // says Gmail didn't answer one of the searches.
   function resolveLabelIds(paths, known) {
     var ids = Object.assign({}, known || {});
+    var silent = false;
     var chain = Promise.resolve("");
     paths.forEach(function (path) {
       chain = chain.then(function (error) {
         if (ids[path]) return error;
         var query = 'label:"' + String(path).replace(/"/g, "") + '"';
         return gm("list", { query: query, count: 10 }).then(function (resp) {
+          if (!resp.status) silent = true;
           if (resp.status !== 200 || !Array.isArray(resp.threads) || !resp.threads.length) {
             return error || "Gmail label id unknown for " + path;
           }
@@ -1369,7 +1388,7 @@ var BENTO_ACTION_LABELS = {
         });
       });
     });
-    return chain.then(function (error) { return { ids: ids, error: error }; });
+    return chain.then(function (error) { return { ids: ids, error: error, silent: silent }; });
   }
 
   // The label change ONE action asks for, before id resolution: its system-label add/remove
@@ -1460,6 +1479,7 @@ var BENTO_ACTION_LABELS = {
           var r;
           if (s.labelOnly && !resolvedAll(s)) {
             r = { id: s.action.id, ok: false, error: resolved.error || "Gmail label id unknown" };
+            if (resolved.silent) r.retry = true;
           } else if (!contributes) {
             r = { id: s.action.id, ok: true, error: "" };
           } else {
@@ -1467,6 +1487,9 @@ var BENTO_ACTION_LABELS = {
             // A read failure while targeting/confirming the whole thread (a2821) holds the action
             // (retry) rather than burning an attempt toward a rollback of a change that may be correct.
             if (!mutate.ok && mutate.retry) r.retry = true;
+            // Every action that rode the shared mutate carries the same before/after Gmail labels; one
+            // that put nothing on Gmail (the branch above) carries none.
+            if (mutate.gmail_labels) r.gmail_labels = mutate.gmail_labels;
           }
           if (s.action.action === "relabel") r.label_ids = idsByPath(s.addPaths.concat(s.removePaths));
           if (!livePaths && s.dryRunLabels) r.dry_run_labels = s.dryRunLabels;
@@ -1516,7 +1539,8 @@ var BENTO_ACTION_LABELS = {
       return sendToGmail(a, "snooze", { thread: hexToDecimal(hex), wakeMs: a.wake_ms,
         messages: messages.map(function (m) { return hexToDecimal(m.hex); }), latest: hexToDecimal(latest.hex) }, 1);
     }).then(function (r) {
-      return Object.assign({ id: a.id, ok: r.ok, error: r.error }, r.retry ? { retry: true } : {});
+      return Object.assign({ id: a.id, ok: r.ok, error: r.error },
+        r.retry ? { retry: true } : {}, r.gmail_labels ? { gmail_labels: r.gmail_labels } : {});
     });
   }
 
@@ -1525,19 +1549,23 @@ var BENTO_ACTION_LABELS = {
   // is believed only if Gmail's echoed labels confirm the change (bentoConfirmChange): a 200 that
   // changed nothing -- a re-keyed or stale thread, or a mutate that lost the revision race -- reports
   // ok:false, so the server retries it and finally rolls Bento back to match Gmail rather than leaving
-  // mail marked filed that is still in the inbox.
+  // mail marked filed that is still in the inbox. No answer at all is not a refusal, and Gmail may have made the
+  // change: the action is held (retry), and the next try finds out. ``status`` is carried on the outcome for
+  // changeThread (it reads once more for the after-labels on a non-429 failure); the caller never reports it.
   function sendToGmail(a, kind, request, threads, confirmSpec) {
     return gm(kind, request).then(function (resp) {
       actionDiag({ step: kind, action: a.action, threads: threads, status: resp.status });
+      if (!resp.status) return { ok: false, retry: true, error: "waiting: Gmail hasn't answered yet" };
       if (resp.status !== 200) {
-        return { ok: false, error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
+        return { ok: false, status: resp.status,
+          error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
       }
       if (confirmSpec) {
         var verdict = bentoConfirmChange(confirmSpec, resp.confirm);
         actionDiag({ step: kind + "-confirm", action: a.action, confirmed: verdict.ok, evidence: !!resp.confirm });
-        if (!verdict.ok) return { ok: false, error: verdict.error };
+        if (!verdict.ok) return { ok: false, status: resp.status, error: verdict.error };
       }
-      return { ok: true, error: "" };
+      return { ok: true, status: resp.status, error: "" };
     });
   }
 
@@ -1567,29 +1595,74 @@ var BENTO_ACTION_LABELS = {
     var stored = ((a.gmail_messages || {})[hex] || []).filter(hexToDecimal);
     return readThread(hex, stored).then(function (before) {
       if (!before.ok) {
+        // The before-read failed, so there is nothing trustworthy to report: no gmail_labels at all.
         return { ok: false, retry: true, error: "couldn't read the thread to change it: " + before.error };
       }
       if (!before.messages.length) return { ok: false, error: "Gmail doesn't show this thread" };
+      // The labels each message carried BEFORE the change, for the server to keep (ids only). ``after``
+      // is folded in below from the read that follows -- the confirm read on success, or one extra read
+      // on a non-429 failure -- and left out when that read fails or shows the thread nowhere.
+      var labels = { before: bentoLabelIds(before.messages) };
       return send(before.messages).then(function (sent) {
-        if (!sent.ok) return sent;
+        if (!sent.ok) {
+          // A failed send still reports ``before``, and reads once more for ``after`` so the server sees
+          // where the thread ended up -- EXCEPT on a 429, where another request only deepens Gmail's
+          // throttling, so just ``before`` goes. The outcome's ok/error/retry is unchanged by this read.
+          var fail = { ok: false, error: sent.error, gmail_labels: labels };
+          if (sent.retry) fail.retry = true;
+          if (sent.status === 429) return fail;
+          return readThread(hex, stored).then(function (after) {
+            if (after.ok && after.messages.length) labels.after = bentoLabelIds(after.messages);
+            return fail;
+          }, function (e) {
+            console.warn("Bento: couldn't read the labels after a refused change", e);
+            return fail;
+          });
+        }
         return readThread(hex, stored).then(function (after) {
           if (!after.ok) {
-            return { ok: false, retry: true, error: "couldn't re-read to confirm the change: " + after.error };
+            // The confirm read failed: keep ``before`` (we have it), leave ``after`` out.
+            return { ok: false, retry: true, error: "couldn't re-read to confirm the change: " + after.error,
+              gmail_labels: labels };
           }
+          if (after.messages.length) labels.after = bentoLabelIds(after.messages);
           var named = before.messages.map(function (m) { return m.hex; });
           var verdict = bentoConfirmMutate(named, change, after.messages);
           actionDiag({ step: "confirm", action: a.action, named: named.length, found: after.messages.length,
             confirmed: verdict.ok });
+          verdict.gmail_labels = labels;
           return verdict;
         });
       });
     });
   }
 
+  // Fold one thread's {before, after} label maps into the running ``merged`` for a multi-thread action.
+  function bentoMergeLabels(merged, add) {
+    if (!add) return merged;
+    ["before", "after"].forEach(function (side) {
+      var src = add[side];
+      if (!src) return;
+      Object.keys(src).forEach(function (hex) { merged[side][hex] = src[hex]; });
+    });
+    return merged;
+  }
+  // The gmail_labels value from a running ``merged``, each side a fresh snapshot: an empty side is dropped
+  // (so ``after`` is absent when no read produced one) and the whole field is null when neither side holds any.
+  function bentoLabelsField(merged) {
+    var out = {};
+    if (merged.before && Object.keys(merged.before).length) out.before = Object.assign({}, merged.before);
+    if (merged.after && Object.keys(merged.after).length) out.after = Object.assign({}, merged.after);
+    return out.before || out.after ? out : null;
+  }
+
   // Apply a label change to each Gmail thread the action covers, stopping at the first that fails.
   function mutateThreads(a, change) {
     var hexes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).filter(hexToDecimal);
     if (!hexes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
+    // Merge every thread's before/after label maps, so an action over several threads reports them all --
+    // including when it stops at the first thread that fails (its own map is merged in before we stop).
+    var merged = { before: {}, after: {} };
     return hexes.reduce(function (chain, hex) {
       return chain.then(function (done) {
         if (!done.ok) return done;
@@ -1597,6 +1670,11 @@ var BENTO_ACTION_LABELS = {
           return sendToGmail(a, "mutate", { changes: [{ thread: hexToDecimal(hex),
             messages: messages.map(function (m) { return hexToDecimal(m.hex); }),
             add: change.add, remove: change.remove }] }, 1);
+        }).then(function (outcome) {
+          bentoMergeLabels(merged, outcome.gmail_labels);
+          var field = bentoLabelsField(merged);
+          if (field) outcome.gmail_labels = field; else delete outcome.gmail_labels;
+          return outcome;
         });
       });
     }, Promise.resolve({ ok: true, error: "" }));
@@ -1838,14 +1916,31 @@ var BENTO_ACTION_LABELS = {
   // Never press Send so late that background.js has already told Bento it got no answer (GMAIL_SEND_TIMEOUT_MS).
   var SEND_PREPARE_MS = 40000;
 
-  // Gmail's controls answer the full mouse sequence, not a bare click().
+  var IN_VIEW = "Gmail tab is in view";
+  var sending = false; // one send at a time: the worker may give up on a slow one and ask again while it still runs
+  var heActed = false; // Scott pressed or typed something in this page since the send began
+  function noteHim(event) { if (event.isTrusted) heActed = true; }
+
+  // Every press and every word typed for a send goes through here first: once Scott is looking at the tab, or has
+  // been in it, Bento does nothing more in front of him. sendGmailDraft catches this and clears up.
+  function onlyUnseen() {
+    if (!document.hidden || heActed) throw new Error(IN_VIEW);
+  }
+
   function press(el) {
+    onlyUnseen();
+    click(el);
+  }
+
+  // Gmail's controls answer the full mouse sequence, not a bare click().
+  function click(el) {
     ["mousedown", "mouseup", "click"].forEach(function (type) {
       el.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
     });
   }
 
   function setInputValue(el, value) {
+    onlyUnseen();
     var proto = el.tagName === "TEXTAREA"
       ? window.HTMLTextAreaElement.prototype
       : window.HTMLInputElement.prototype;
@@ -1862,6 +1957,7 @@ var BENTO_ACTION_LABELS = {
   // insertText (which can return true yet change nothing), then a beforeinput insertText, then a
   // direct DOM insert -- each verified, so a path that claimed success but changed nothing falls through.
   function setEditableText(el, text) {
+    onlyUnseen();
     el.focus();
     var range = document.createRange();
     range.selectNodeContents(el);
@@ -2018,6 +2114,7 @@ var BENTO_ACTION_LABELS = {
     return waitFor(function () { return bentoIsCopy(held, shownOn(compose, bodyEl)); }, 3000).then(function (same) {
       if (!same) return { why: OTHER_DRAFT };
       if (draft.gmail_copy) return { body: bodyEl, ready: true };
+      onlyUnseen();
       return discardCompose(compose, bodyEl).then(function (gone) {
         if (!gone) return { why: "Bento couldn't take its own older copy of this reply out of Gmail; discard it there first" };
         return waitFor(function () { return findControl(draft); }, 4000).then(function (control) {
@@ -2073,6 +2170,7 @@ var BENTO_ACTION_LABELS = {
   }
 
   function pressKey(el, key, code) {
+    onlyUnseen();
     ["keydown", "keypress", "keyup"].forEach(function (type) {
       el.dispatchEvent(new KeyboardEvent(type, { key: key, code: key, keyCode: code, which: code, bubbles: true, cancelable: true }));
     });
@@ -2136,7 +2234,7 @@ var BENTO_ACTION_LABELS = {
         if (!bentoSameText(subject.value, draft.subject)) setInputValue(subject, draft.subject || "");
         var body = draft.body || "";
         setEditableText(bodyEl, body);
-        return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(function () {
+        return Bento.bgTick(500).then(function () {
           var got = bodyEl.innerText || bodyEl.textContent || "";
           return bentoBodyLanded(body, got) ? "" : "body did not land in the compose";
         });
@@ -2156,19 +2254,31 @@ var BENTO_ACTION_LABELS = {
       subject: (q(compose, SUBJECT_FIELD) || { value: null }).value, body: bodyEl.innerText || bodyEl.textContent };
   }
 
-  // Throw away the draft in a compose, by the compose's own button. Only for one proved to be Bento's.
+  // Throw away the draft in a compose, by the compose's own button. Only for one proved to be Bento's. In view too:
+  // left there, he could send it by hand while Bento still has it to send.
   function discardCompose(compose, bodyEl) {
     var button = q(compose, '[aria-label^="Discard draft" i],[data-tooltip^="Discard draft" i]');
     if (!button) return Promise.resolve(false);
-    press(button);
+    click(button);
     return waitFor(function () { return !document.contains(bodyEl); }, 4000);
   }
 
-  // Send one Gmail draft from this tab. Resolves {ok, error} or, when now is not the moment,
-  // {ok: false, retry: true, error}. Puts back the view it found and marks the tab to reload when
-  // Scott next looks at it.
-  function sendGmailDraft(draft) {
-    if (!document.hidden) return Promise.resolve({ ok: false, retry: true, error: "Gmail tab is in view" });
+  // Ask the worker, right before Send, whether this attempt still stands: false once it has given up on it, or
+  // can't be asked. From a yes on, it counts the message as possibly sent if this page goes away.
+  function mayPress(attempt) {
+    return new Promise(function (resolve) {
+      chrome.runtime.sendMessage({ type: "BENTO_GMAIL_PRESSING", attempt: attempt }, function (reply) {
+        resolve(!chrome.runtime.lastError && !!reply && reply.ok === true);
+      });
+    });
+  }
+
+  // Send one Gmail draft from this tab. Resolves {ok, error}; when now is not the moment, {ok: false, retry: true,
+  // error}; when Send was pressed but Gmail didn't confirm it, {ok: false, maybe_sent: true, error}. Puts back the
+  // view it found and marks the tab to reload when Scott next looks at it.
+  function sendGmailDraft(draft, attempt) {
+    if (!document.hidden) return Promise.resolve({ ok: false, retry: true, error: IN_VIEW });
+    if (sending) return Promise.resolve({ ok: false, retry: true, error: "the Gmail tab is still busy with the last try" });
     if (document.querySelector('[g_editable="true"]')) {
       return Promise.resolve({ ok: false, retry: true, error: "a compose is open in the Gmail tab" });
     }
@@ -2179,12 +2289,38 @@ var BENTO_ACTION_LABELS = {
     if (!to.length) return Promise.resolve({ ok: false, error: "Not sent: there is nobody in To" });
     var giveUpAt = Date.now() + SEND_PREPARE_MS;
     var savedHash = location.hash;
-    function finish(result) {
-      if (location.hash !== savedHash) location.hash = savedHash;
-      return gm("refresh").then(function () { return copyGone ? Object.assign({ copy_gone: true }, result) : result; });
-    }
     var before; // the drafts Gmail had before Bento opened anything
     var copyGone = false; // Bento threw away its own older copy to make way for this send
+    var pressed = false;
+    var written = null; // the compose Bento opened: {compose, bodyEl, id}, id "" when it can't be proved Bento's
+    sending = true;
+    heActed = false;
+    ["keydown", "mousedown"].forEach(function (type) { document.addEventListener(type, noteHim, true); });
+
+    function finish(result) {
+      sending = false;
+      ["keydown", "mousedown"].forEach(function (type) { document.removeEventListener(type, noteHim, true); });
+      if (!heActed && location.hash !== savedHash) location.hash = savedHash;
+      if (copyGone) result.copy_gone = true;
+      return result.retry ? result : gm("refresh").then(function () { return result; });
+    }
+    // Throw away what Bento opened itself, or it would sit in Gmail's Drafts and block the next try. Resolves
+    // whether nothing of it is left.
+    function clearUp() {
+      if (!written) return Promise.resolve(true);
+      var ours = written.id && draftIdOf(written.compose) === written.id;
+      return ours ? discardCompose(written.compose, written.bodyEl) : Promise.resolve(false);
+    }
+    var LEFT = "; an unfinished draft is left in Gmail";
+    function failed(err) {
+      if (pressed) return { ok: false, maybe_sent: true, error: "send failed: " + String(err) + "; check Sent before retrying" };
+      // What he has been in is his to finish. Otherwise the message waits, unless some of it is still there.
+      return (heActed && written ? Promise.resolve(false) : clearUp()).then(function (clear) {
+        if (err.message !== IN_VIEW) return { ok: false, error: "Not sent: " + String(err) + (clear ? "" : LEFT) };
+        return clear ? { ok: false, retry: true, error: IN_VIEW }
+          : { ok: false, error: "Not sent: you opened Gmail while Bento was writing it" + LEFT };
+      });
+    }
     return readDrafts(DRAFTS_READ_MS).then(function (drafts) {
       before = drafts;
       return openCompose(draft, before);
@@ -2198,35 +2334,40 @@ var BENTO_ACTION_LABELS = {
       var id = draftIdOf(compose);
       // Gmail can put an older draft in the box Bento asked for: that one is his, to leave alone.
       if (!opened.ready && before.byId[id]) return { ok: false, error: OTHER_DRAFT };
-      var isBentos = !opened.ready && !!id && before.ok && before.whole;
+      if (!opened.ready) written = { compose: compose, bodyEl: bodyEl, id: before.ok && before.whole ? id : "" };
       return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (filled) {
-        // The last look before Send, whoever put the recipients there.
-        var problem = filled || bentoSendProblem(draft, shownOn(compose, bodyEl)) || (Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
-        if (problem) {
-          // What Bento opened itself goes, or it would sit in Gmail's Drafts and block the next try.
-          if (isBentos && draftIdOf(compose) === id) {
-            return discardCompose(compose, bodyEl).then(function (gone) {
-              return { ok: false, error: problem + (gone ? "" : "; an unfinished draft is left in Gmail") };
-            });
+        var words = shownOn(compose, bodyEl).body;
+        return (filled ? Promise.resolve(false) : mayPress(attempt)).then(function (may) {
+          onlyUnseen();
+          // The last look before Send, whoever put the recipients there.
+          var shown = shownOn(compose, bodyEl);
+          var problem = filled || bentoSendProblem(draft, shown) ||
+            (bentoSameText(words, shown.body) ? "" : "Not sent: the message in Gmail changed as Bento was about to send it") ||
+            (!may || Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
+          if (problem) {
+            if (written && written.id) {
+              return clearUp().then(function (gone) { return { ok: false, error: problem + (gone ? "" : LEFT) }; });
+            }
+            // Otherwise only close a new-message overlay (Gmail keeps it as a draft), as it blocks the next send too.
+            var close = q(compose, '[aria-label^="Save & close" i]');
+            if (close) press(close);
+            return { ok: false, error: problem };
           }
-          // Otherwise only close a new-message overlay (Gmail keeps it as a draft), as it blocks the next send too.
-          var close = q(compose, '[aria-label^="Save & close" i]');
-          if (close) press(close);
-          return { ok: false, error: problem };
-        }
-        press(q(compose, SEND_BUTTON));
-        return waitFor(function () {
-          return !document.contains(bodyEl) || Array.prototype.some.call(
-            document.querySelectorAll('[role="alert"]'),
-            function (n) { return /message sent/i.test(n.textContent || ""); }
-          );
-        }, SEND_CONFIRM_MS).then(function (sent) {
-          return sent ? { ok: true, error: "" } : { ok: false, error: "Gmail did not confirm the send; check Sent before retrying" };
+          var send = q(compose, SEND_BUTTON);
+          pressed = true;
+          press(send);
+          return waitFor(function () {
+            return !document.contains(bodyEl) || Array.prototype.some.call(
+              document.querySelectorAll('[role="alert"]'),
+              function (n) { return /message sent/i.test(n.textContent || ""); }
+            );
+          }, SEND_CONFIRM_MS).then(function (sent) {
+            return sent ? { ok: true, error: "" }
+              : { ok: false, maybe_sent: true, error: "Gmail did not confirm the send; check Sent before retrying" };
+          });
         });
       });
-    }).then(finish, function (err) {
-      return finish({ ok: false, error: "send failed: " + String(err) + "; check Sent before retrying" });
-    });
+    }).catch(failed).then(finish);
   }
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
@@ -2241,7 +2382,8 @@ var BENTO_ACTION_LABELS = {
       return true;
     }
     if (message.type === "BENTO_APPLY_ACTIONS") {
-      // Apply the batch in order, then press Gmail's Refresh once so this tab shows the result.
+      // Apply the batch in order, telling the worker how each conversation went as soon as it is known, then press
+      // Gmail's Refresh once so this tab shows the result.
       var actions = Array.isArray(message.actions) ? message.actions : [];
       var results = [];
       actionDiag({ step: "batch", count: actions.length });
@@ -2254,8 +2396,16 @@ var BENTO_ACTION_LABELS = {
         // action is a group of one and behaves as before.
         var chain = Promise.resolve();
         bentoGroupActions(actions).forEach(function (group) {
-          chain = chain.then(function () { return applyGroup(group); }).then(function (rs) {
+          chain = chain.then(function () { return applyGroup(group); }).catch(function (err) {
+            console.warn("Bento: applying actions " + group.map(function (a) { return a.id; }).join(", ") + " failed", err);
+            actionDiag({ step: "group-failed", action: group[0].action, count: group.length });
+            return group.map(function (a) { return { id: a.id, ok: false, retry: true, error: String(err) }; });
+          }).then(function (rs) {
             rs.forEach(function (r) { results.push(r); });
+            // One result per action, in the group's order.
+            var done = rs.map(function (r, i) { return { action: group[i], result: r }; });
+            chrome.runtime.sendMessage({ type: "BENTO_ACTIONS_DONE", batch: message.batch, done: done },
+              function () { void chrome.runtime.lastError; });
           });
         });
         return chain.then(function () { return gm("refresh"); }).then(function () { return results; });
@@ -2313,7 +2463,7 @@ var BENTO_ACTION_LABELS = {
       return true; // async response
     }
     if (message.type === "BENTO_SEND_GMAIL") {
-      sendGmailDraft(message.draft || {}).then(function (r) { sendResponse(r); });
+      sendGmailDraft(message.draft || {}, message.attempt).then(function (r) { sendResponse(r); });
       return true; // async response
     }
     if (message.type === "BENTO_SYNC_GMAIL_DRAFT") {
@@ -2353,6 +2503,7 @@ if (typeof module !== "undefined" && module.exports) {
     isCopy: bentoIsCopy,
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
+    labelIds: bentoLabelIds,
     isReminder: bentoIsReminder,
     draftStep: bentoDraftStep,
     draftHtml: bentoDraftHtml,

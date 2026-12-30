@@ -842,9 +842,10 @@ function bentoLiFollowRows(convs, rows, seen, now) {
 
   // Pure-helper require under node (tests) skips all browser wiring.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoLinkedinStarted) return;
-  window.__bentoLinkedinStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a live page
+  // does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoLinkedinStarted === window.Bento) return;
+  window.__bentoLinkedinStarted = window.Bento;
 
   var Bento = window.Bento;
 

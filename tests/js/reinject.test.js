@@ -1,7 +1,8 @@
 "use strict";
 
 // After an extension reload the open Google Messages tab must come back WITHOUT a tab reload, which can
-// evict the phone pairing (#46, a2819). Runs the real worker and content scripts against a fake chrome.
+// evict the phone pairing (#46, a2819), and so must any other tab that wasn't reloaded (a2832). Runs the real
+// worker and content scripts against a fake chrome.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -80,7 +81,7 @@ function openPage(leftover) {
     console, URL, document: none,
     location: { hostname: "messages.google.com", host: "messages.google.com", pathname: "/web/conversations",
       reload: () => assert.fail("the Messages tab was reloaded") },
-    setTimeout: (fn) => page.timers.push(fn), clearTimeout: noop,
+    setTimeout: (fn) => page.timers.push(fn), clearTimeout: noop, setInterval: noop,
     fetch: (url) => { page.polls.push(url.split("v=")[1]); return new Promise((resolve) => { page.answer = resolve; }); },
     MutationObserver: function (fn) {
       this.fire = fn;
@@ -89,13 +90,14 @@ function openPage(leftover) {
     },
   });
   context.window = context;
+  context.addEventListener = noop;
   Object.assign(context, leftover);
   page.runTimers = () => page.timers.splice(0).forEach((fn) => fn());
-  page.inject = (version, sendMessage) => {
+  page.inject = (version, sendMessage, files = FILES) => {
     page.chrome = { runtime: { id: "bento", getManifest: () => ({ version }), sendMessage: sendMessage || noop,
       onMessage: { addListener: () => { page.listeners++; } } } };
     context.chrome = page.chrome;
-    FILES.forEach((name) => vm.runInContext(read(name), context, { filename: name }));
+    files.forEach((name) => vm.runInContext(read(name), context, { filename: name }));
   };
   return page;
 }
@@ -134,6 +136,26 @@ test("a copy left by a build that predates the liveness check does not block the
   const page = openPage({ Bento: { start: () => assert.fail("the old copy was used") }, __bentoMessagesStarted: true });
   page.inject("2.0");
   assert.deepEqual(page.polls, ["2.0"]);
+});
+
+test("scripts put back into a Gmail, Slack, Messenger or LinkedIn tab answer again, once each (a2832)", () => {
+  const others = ["content.js", "slack-content.js", "slack-api.js", "messenger-content.js", "linkedin-content.js", "linkedin-actions.js"];
+  for (const { js } of manifest.content_scripts.filter((script) => script.js.includes("common.js"))) {
+    const scripts = js.filter((name) => others.includes(name));
+    if (!scripts.length) continue; // Google Messages, above
+    const page = openPage();
+    const copies = (version) => {
+      const before = page.listeners;
+      page.inject(version, undefined, js);
+      return page.listeners - before;
+    };
+    const first = copies("1.0");
+    const { chrome } = page;
+    assert.ok(first > scripts.length, js.join()); // common.js and each script listen
+    assert.equal(copies("1.0"), 0, js.join()); // a live page is left alone
+    chrome.runtime.id = undefined; // the extension went away
+    assert.equal(copies("2.0"), first, js.join()); // every script is back, not just common.js
+  }
 });
 
 test("a worker that restarts leaves the running five-minute alarm alone, and makes it when it's gone", async () => {

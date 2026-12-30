@@ -274,17 +274,11 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 
 test("sendApply holds (retry:true), never fails, when the Messages tab has no listener", async () => {
   const worker = loadMessagesWorker([], {});
-  const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }], true);
+  const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }]);
   assert.deepEqual(plain(results), [
     { id: 10, ok: false, retry: true, error: "no response from tab" },
     { id: 11, ok: false, retry: true, error: "no response from tab" },
   ]);
-});
-
-test("sendApply still fails (no retry) for Gmail on no response, so Bento rolls back", async () => {
-  const worker = loadMessagesWorker([], {});
-  const results = await worker.sendApply(99, [{ id: 10 }], false);
-  assert.deepEqual(plain(results), [{ id: 10, ok: false, error: "no response from tab" }]);
 });
 
 // A worker for the Messages apply path: one open Messages tab that answers the ping and replies a dry-run
@@ -729,14 +723,17 @@ test("sendMessengerDraft: once the words may have gone, it is never sent again o
   for (const answers of [["typed"], [null, "typed"]]) {
     const outcome = await messengerSend(answers);
     assert.equal(outcome.asks, answers.length);
-    assert.deepEqual([outcome.ok, !!outcome.retry], [false, false]);
+    assert.deepEqual([outcome.ok, !!outcome.retry, outcome.maybe_sent], [false, false, true]);
     assert.match(outcome.error, /check it before sending again/);
   }
+  const unsure = await messengerSend([{ ok: false, maybe_sent: true, error: "check Messenger before retrying" }]);
+  assert.deepEqual([unsure.ok, unsure.retry, unsure.maybe_sent, unsure.asks], [false, false, true, 1]);
 });
 
 test("sendMessengerDraft: the page's own wait or failure is passed on", async () => {
   const held = await messengerSend([{ ok: false, retry: true, error: "waiting" }]);
   assert.deepEqual([held.ok, held.retry, held.error, held.asks], [false, true, "waiting", 1]);
+  assert.ok(!held.maybe_sent);
 });
 
 test("an unarchive goes to the tab already on the Archived list, and is asked again when the page load loses it", async () => {

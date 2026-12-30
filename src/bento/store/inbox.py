@@ -213,6 +213,7 @@ class InboxMixin(_Base):
             if not floor:
                 return 0
             now = datetime.now(UTC).isoformat()
+            self._conn.because("inbox read")
             cursor = self._conn.execute(
                 "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragment, bound values
                 " inbox_reason = 'reconcile', inbox_changed_at = ?"
@@ -259,6 +260,7 @@ class InboxMixin(_Base):
                 return []
             now = datetime.now(UTC).isoformat()
             vph = ",".join("?" for _ in victims)
+            self._conn.because("inbox read")
             self._conn.execute(
                 "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragment, bound values
                 " inbox_reason = 'messenger-sweep', inbox_changed_at = ?"
@@ -397,6 +399,7 @@ class InboxMixin(_Base):
                 if tries["open"] or recent:
                     continue
                 if int(tries["n"]) >= ACTION_MAX_ATTEMPTS:
+                    self._conn.because("inbox read")
                     self._conn.executemany(
                         "UPDATE messages SET in_inbox = 1, inbox_reason = 'inbox-truth', inbox_changed_at = ?"
                         " WHERE message_id = ?",
@@ -454,6 +457,7 @@ class InboxMixin(_Base):
         seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
         now = datetime.now(UTC).isoformat()
         with self._lock:
+            self._conn.because("inbox read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _inbox_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _inbox_truth")
             self._conn.executemany("INSERT OR IGNORE INTO _inbox_truth (mid) VALUES (?)", [(m,) for m in seen])
@@ -561,6 +565,7 @@ class InboxMixin(_Base):
             # A temp table joined into two set-based UPDATEs (one to light, one to clear), so a large
             # sidebar is a couple of statements, not one per conversation -- the same idiom set_inbox_truth
             # uses, and with no dynamic SQL.
+            self._conn.because("slack sidebar read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_unread (tid TEXT PRIMARY KEY, want INTEGER)")
             self._conn.executemany("INSERT OR REPLACE INTO _slack_unread (tid, want) VALUES (?, ?)", want_by_tid)
             self._conn.execute(
@@ -600,6 +605,7 @@ class InboxMixin(_Base):
             return (0, 0)
         seen = {f"gmail:{i.split(':', 1)[1]}" if ":" in i else f"gmail:{i}" for i in seen_ids}
         with self._lock:
+            self._conn.because("category read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _cat_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _cat_truth")
             if seen:
@@ -653,6 +659,7 @@ class InboxMixin(_Base):
             ).fetchone()
             if sourced is None:
                 return (0, 0)
+            self._conn.because("label read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _label_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _label_truth")
             if seen:

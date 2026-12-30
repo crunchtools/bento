@@ -911,10 +911,9 @@
     // ``appSettings`` is a cross-file global in the browser; guard with typeof so the toolbar also renders
     // under the Node unit tests (which load this module alone, where the identifier is undeclared).
     const settings = typeof appSettings !== "undefined" ? appSettings : null;
-    const messengerMirrorOn = !!(settings && settings.messenger_mirror && settings.messenger_mirror.enabled);
     // The conversation's display name, to name it in the confirm modal ("Delete chat with <name> …").
     const threadTitle = ((currentThread && (currentThread.title || currentThread.subject)) || "").trim();
-    const del = bentoDeleteControl(currentThread && currentThread.source, messengerMirrorOn, threadTitle);
+    const del = bentoDeleteControl(threadSource, bentoMirrorOn(threadSource, settings), threadTitle);
     left.appendChild(act("delete", del.label, function () {
       if (!tid) return;
       // A reversible local trash goes straight through; the irreversible Messenger "Delete chat" takes an
@@ -927,8 +926,9 @@
     }));
     // One button, for whichever change applies: opening a Messenger or LinkedIn chat doesn't mark it read, so an
     // open thread can still be unread. The list row knows best (it changes on the click); a thread opened from
-    // outside the loaded list has only its own copy.
-    const listRow = allThreads.concat(searchResults).find(function (t) { return t.thread_id === tid; });
+    // outside the loaded list has only its own copy. A search's rows come first: they are fresh, while the
+    // list behind it can still be the device's saved copy when the search began before it reloaded.
+    const listRow = searchResults.concat(allThreads).find(function (t) { return t.thread_id === tid; });
     const readVerb = (listRow || currentThread || {}).unread && !isSlackChannel ? "read" : "unread";
     // Mark unread is live on everything except a Slack channel: Slack reports read state only for DMs and
     // group DMs, so a channel's unread can't be driven back (item 6) -- grey it with a reason, never hide it.

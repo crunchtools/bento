@@ -512,3 +512,33 @@ test("fitSource: a message too big for Bento loses its biggest files' contents, 
   assert.ok(size(least) <= 400 && /The words/.test(least) && /big\.mov/.test(least) && /small\.pdf/.test(least) && !/AAAA/.test(least));
   assert.equal(fitSource("words ".repeat(200), 400), ""); // all text: nothing to leave out
 });
+
+const { labelIds } = require("../../extension/chrome/content.js");
+
+// --- labelIds: the before/after Gmail labels an action reports, ids only -----------------------
+// An action's outcome carries the label ids each message of the conversation had before and after the
+// try, so the server can keep them. The helper is the single filter: it keeps ONLY label ids (a caret
+// then non-space), so no subject, name or address can ride into the report. Keyed by message hex.
+test("labelIds: keeps only label ids per message hex, never a subject, name or address", () => {
+  const out = labelIds([
+    { hex: "m1", labels: ["^i", "^x_3", "bob@example.com", "Re: secret subject", "^"] },
+    { hex: "m2", labels: ["^t_z"] },
+  ]);
+  assert.deepEqual(out, { m1: ["^i", "^x_3"], m2: ["^t_z"] }); // the address, the subject and a bare "^" are gone
+});
+
+test("labelIds: a message carrying no label id maps to an empty array", () => {
+  assert.deepEqual(labelIds([{ hex: "m1", labels: ["Promotions"] }]), { m1: [] });
+});
+
+test("labelIds: drops an over-long token and a token with a space, keeps a normal id", () => {
+  const long = "^" + "x".repeat(81); // 81 chars past the caret -> over the 80 cap
+  assert.deepEqual(labelIds([{ hex: "m1", labels: ["^x_9", long, "^has space"] }]), { m1: ["^x_9"] });
+});
+
+test("labelIds: empty, missing, or malformed input is safe and never throws", () => {
+  assert.deepEqual(labelIds([]), {});
+  assert.deepEqual(labelIds(undefined), {});
+  // A cell with no hex is skipped; one with no labels maps to an empty array; null is skipped.
+  assert.deepEqual(labelIds([null, { labels: ["^i"] }, { hex: "m1" }]), { m1: [] });
+});

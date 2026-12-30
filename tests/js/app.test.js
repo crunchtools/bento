@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, isMediaPlaceholder, pendingToShow, failedSends, mediaTiles, isAttachmentLine, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -32,8 +32,14 @@ test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, 
   assert.ok(m.confirm.length > 0); // an explicit confirm for the irreversible Messenger delete
   // Messenger with the mirror OFF can only trash locally, so no scary confirm that Bento can't honour.
   assert.deepEqual(deleteControl("messenger", false), { label: "Delete", verb: "trash", confirm: "" });
-  for (const src of ["gmail", "slack", "messages", "", undefined]) {
-    const c = deleteControl(src, true); // mirror flag is irrelevant off Messenger
+  // A text is never deleted at Google Messages: archived there when the mirror is on, and the button says so.
+  assert.deepEqual(deleteControl("messages", true), { label: "Delete here, archive in Google Messages", verb: "trash", confirm: "" });
+  const live = { messages_mirror: { enabled: true, dry_run: false }, messenger_mirror: { enabled: true, dry_run: true } };
+  assert.deepEqual(["messages", "messenger", "gmail"].map((s) => mirrorOn(s, live)), [true, true, false]);
+  assert.deepEqual([mirrorOn("messages", { messages_mirror: { enabled: true, dry_run: true } }), mirrorOn("messages", null)], [false, false]);
+  assert.equal(deleteControl("messages", false).label, "Delete");
+  for (const src of ["gmail", "slack", "", undefined]) {
+    const c = deleteControl(src, true); // no mirror flag of its own
     assert.equal(c.label, "Delete");
     assert.equal(c.verb, "trash"); // Bento-local trash, reversible via the undo toast
     assert.equal(c.confirm, ""); // no confirm needed
@@ -71,6 +77,15 @@ test("failedSends: a failed LinkedIn reply is restored to its thread like a Mess
   assert.equal(restored[0].body, "on it");
 });
 
+test("trashNote: says texts are archived in Google Messages, only when they will be", () => {
+  const texts = ["messages:c1", "messages:c2"];
+  assert.equal(trashNote("trash", ["messages:c1"], true), "; archives it in Google Messages");
+  assert.equal(trashNote("trash", texts, true), "; archives them in Google Messages");
+  assert.equal(trashNote("trash", texts, false), ""); // the mirror is off, or a dry run (mirrorOn's own test)
+  assert.equal(trashNote("trash", ["messages:c1", "gmail:t1"], true), "");
+  assert.equal(trashNote("archive", texts, true), "");
+});
+
 test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ a reason otherwise", () => {
   // Messenger e2ee: live, behind a confirm before the outbound report.
   const enc = reportSpamControl("messenger", true);
@@ -81,11 +96,11 @@ test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm
   const plain = reportSpamControl("messenger", false);
   assert.equal(plain.active, false);
   assert.ok(/encrypted/i.test(plain.reason));
-  // Other chat sources cannot report spam at all: greyed with that reason.
-  for (const src of ["slack", "messages"]) {
+  // Slack cannot report spam at all, and Google Messages has its own way: greyed, each with its reason.
+  for (const [src, why] of [["slack", /Gmail/], ["messages", /in Google Messages/]]) {
     const c = reportSpamControl(src, true);
     assert.equal(c.active, false);
-    assert.ok(/Gmail/i.test(c.reason));
+    assert.match(c.reason, why);
   }
   // LinkedIn is greyed too, but with its OWN reason (LinkedIn has its own Report / Block) -- it must NOT
   // fall through to the live Gmail spam path (it has no e2ee flag, so a bare source check decides it).
@@ -348,6 +363,7 @@ global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; ret
 global.bentoIsChatSource = isChatSource;      // real predicate under test
 global.bentoControlReason = controlReason;
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
+global.bentoMirrorOn = mirrorOn;
 global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
 global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
@@ -638,6 +654,14 @@ test("thread toolbar (LinkedIn): Open in LinkedIn is a real link-out; Report spa
   assert.ok(buttonNamed(toolbar, "Move to — LinkedIn has no labels or folders"), "Move to greyed on LinkedIn");
   // Delete reads "Delete chat" (irreversible, confirm-gated), not the plain reversible trash.
   assert.ok(buttonNamed(toolbar, "Delete chat"), "Delete is the irreversible Delete chat on LinkedIn");
+});
+
+test("thread toolbar (Google Messages): what can't be done is greyed, and says why", () => {
+  global.currentThread = { thread_id: "messages:c1", source: "messages", account: "", messages: [{ source: "messages" }] };
+  const spam = allButtons(messageToolbar()).filter((b) => (b.getAttribute("aria-label") || "").startsWith("Report spam — "));
+  assert.ok(spam.length >= 2 && spam.every((b) => b.disabled && /report it in Google Messages/.test(b.getAttribute("aria-label"))));
+  // Bento's own labels work on a text, so these stay.
+  for (const label of ["Move to", "Labels"]) assert.ok(!buttonNamed(messageToolbar(), label).disabled, label);
 });
 
 test("thread toolbar: no Mute or Unmute, on any source", () => {

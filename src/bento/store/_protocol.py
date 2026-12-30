@@ -14,10 +14,11 @@ from datetime import tzinfo
 from typing import Any, Protocol
 
 from ._rows import ThreadRow
+from .history import HistoryConnection
 
 
 class StoreProtocol(Protocol):
-    _conn: sqlite3.Connection
+    _conn: HistoryConnection
     _lock: threading.Lock
     _display_tz: tzinfo
     _fts: bool
@@ -32,6 +33,16 @@ class StoreProtocol(Protocol):
 
     @classmethod
     def _gmail_thread_id(cls, thread_id: str) -> str | None: ...
+
+    def _install_history_locked(self) -> None: ...
+
+    def _history_mark_locked(self) -> int: ...
+
+    def _settle_cause_locked(self, mark: int, working: str, action_id: int | None) -> None: ...
+
+    def _record_attempt_locked(
+        self, action_id: int, outcome: str, error: str, labels: dict[str, dict[str, list[str]]] | None = None
+    ) -> None: ...
 
     def _label_id_locked(self, path: str) -> int | None: ...
 
@@ -49,11 +60,11 @@ class StoreProtocol(Protocol):
 
     def _mark_thread_departed_locked(self, thread_id: str, account: str) -> None: ...
 
-    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> None: ...
+    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> int: ...
 
     def _queue_relabel_locked(
         self, msg: sqlite3.Row, message_id: str, added_ids: list[int], removed_ids: list[int]
-    ) -> None: ...
+    ) -> int | None: ...
 
     def _resync_identity_from_eml(self) -> dict[str, int]: ...
 

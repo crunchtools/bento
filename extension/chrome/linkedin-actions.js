@@ -109,8 +109,8 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
 (function () {
   "use strict";
   if (typeof window === "undefined") return;
-  if (!window.Bento || !window.BentoLinkedin || window.__bentoLinkedinActions) return;
-  window.__bentoLinkedinActions = true;
+  if (!window.Bento || !window.BentoLinkedin || window.__bentoLinkedinActions === window.Bento) return;
+  window.__bentoLinkedinActions = window.Bento; // as in linkedin-content.js
 
   var Bento = window.Bento;
   var page = window.BentoLinkedin;

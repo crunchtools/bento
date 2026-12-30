@@ -13,6 +13,7 @@ from bento.eml import DEFAULT_SOURCE, KNOWN_SOURCES
 
 from ._constants import _UNSET, ACCOUNT_COLORS, DEFAULT_SETTINGS, SLACK_DEFAULT_LOOKBACK_DAYS
 from ._rows import Account, _deep_merge
+from .history import ACCOUNT_REMOVED
 
 log = logging.getLogger("bento.store")
 if TYPE_CHECKING:
@@ -276,7 +277,7 @@ class AccountsMixin(_Base):
 
     def delete_account(self, account_id: int) -> dict[str, int] | None:
         """Delete an account and everything Bento holds for it, in one transaction: its messages
-        (with their labels and full-text rows), actions, drafts, label-mirror log, source-label
+        (with their labels, full-text rows and history), actions and their tries, drafts, label-mirror log, source-label
         mappings, the snoozes and enumeration attempts of its threads, and the account row. Nothing
         outbound: Gmail and Slack are untouched. Bento-owned labels stay (other accounts may use
         them). A thread id another account also holds keeps its snooze. Returns the rows removed per
@@ -315,6 +316,8 @@ class AccountsMixin(_Base):
                 ),
                 ("messages", "DELETE FROM messages WHERE account = ?", (address,)),
                 ("actions", "DELETE FROM actions WHERE account = ?", (address,)),
+                ("message_history", "DELETE FROM message_history WHERE account = ?", (address,)),
+                ("action_attempts", "DELETE FROM action_attempts WHERE account = ?", (address,)),
                 ("drafts", "DELETE FROM drafts WHERE account = ?", (address,)),
                 ("gmail_drafts", "DELETE FROM gmail_drafts WHERE account = ?", (address,)),
                 ("label_mirror_log", "DELETE FROM label_mirror_log WHERE account = ?", (address,)),
@@ -326,6 +329,7 @@ class AccountsMixin(_Base):
             )
             removed: dict[str, int] = {}
             try:
+                self._conn.because(ACCOUNT_REMOVED)
                 for table, sql, params in statements:
                     removed[table] = self._conn.execute(sql, params).rowcount
             except sqlite3.Error:

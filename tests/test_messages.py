@@ -483,6 +483,7 @@ def test_a_plain_sms_text_is_told_apart_even_in_a_database_from_before_it_was_re
     path = tmp_path / "bento.db"
     Store(path).close()
     with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TRIGGER history_deleted")  # which that version did not have either
         conn.execute("ALTER TABLE messages DROP COLUMN sms")
         conn.commit()
     with closing(Store(path)) as store:
