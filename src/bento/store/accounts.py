@@ -98,11 +98,9 @@ class AccountsMixin(_Base):
             color = ACCOUNT_COLORS[int(count) % len(ACCOUNT_COLORS)]
             display = (display_name or "").strip() or (address.split("@")[0] if "@" in address else address)
             resolved_kind = kind if kind in KNOWN_SOURCES else DEFAULT_SOURCE
-            # Slack workspaces and the Messages / Messenger / LinkedIn accounts default to a 14-day
-            # lookback; Gmail inherits the global default (NULL).
-            lookback = (
-                SLACK_DEFAULT_LOOKBACK_DAYS if resolved_kind in ("slack", "messages", "messenger", "linkedin") else None
-            )
+            # Slack workspaces and the Messages / Messenger accounts default to a 14-day lookback; Gmail
+            # inherits the global default (NULL).
+            lookback = SLACK_DEFAULT_LOOKBACK_DAYS if resolved_kind in ("slack", "messages", "messenger") else None
             self._conn.execute(
                 "INSERT INTO accounts (kind, address, display_name, color, enabled, lookback_days, status)"
                 " VALUES (?,?,?,?,0,?,'pending')",
@@ -316,6 +314,7 @@ class AccountsMixin(_Base):
                 ("messages", "DELETE FROM messages WHERE account = ?", (address,)),
                 ("actions", "DELETE FROM actions WHERE account = ?", (address,)),
                 ("drafts", "DELETE FROM drafts WHERE account = ?", (address,)),
+                ("gmail_drafts", "DELETE FROM gmail_drafts WHERE account = ?", (address,)),
                 ("label_mirror_log", "DELETE FROM label_mirror_log WHERE account = ?", (address,)),
                 ("label_sources", "DELETE FROM label_sources WHERE account = ?", (address,)),
                 ("newsletter_digests", "DELETE FROM newsletter_digests WHERE account = ?", (address,)),

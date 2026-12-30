@@ -1,0 +1,745 @@
+"use strict";
+
+// The real Messages content script on a simulated page: conversations switch the way the live client does
+// (address first, then the pane, the selected row last), with a clock the test controls (a2819).
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const { hash } = require("../../extension/chrome/messages-content.js");
+const read = (name) => fs.readFileSync(path.join(__dirname, "../../extension/chrome", name), "utf8");
+
+// An element whose descendants are listed by the exact selector the script uses.
+function node(attrs, kids, words) {
+  const found = (sel) => (kids && kids[sel]) || [];
+  return { textContent: words || "", src: attrs.src || "", className: "", getAttribute: (n) => attrs[n] ?? null,
+    querySelector: (sel) => found(sel)[0] || null, querySelectorAll: found };
+}
+
+const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id for a text just sent
+
+class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
+
+async function openPage(convs, { focused = false, account = "On", stores = () => true, background = false, composer = true, session = {} } = {}) {
+  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [], session };
+  const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
+  const changed = () => page.observers.forEach((fn) => fn());
+  page.observers = [];
+  page.listeners = [];
+  page.walk = () => page.listeners.forEach((fn) => fn({ type: "BENTO_SCRAPE_NOW" }, null, () => undefined));
+  page.open = (cid, redrawMs = 180) => {
+    page.at = cid;
+    changed();
+    later(redrawMs, () => { page.drawn = cid; changed(); });
+    if (!background) later(redrawMs + 40, () => { page.selected = cid; });
+    convs.find((c) => c.cid === cid).unread = false; // on the way in, and only then
+  };
+  // The Start chat page: no conversation open, no bubbles, no message box.
+  page.leave = () => { page.at = "new"; page.drawn = page.selected = ""; changed(); };
+  const rows = () => convs.map((c) => {
+    const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)] });
+    const link = node({ "data-e2e-conversation": c.attrId || c.cid, href: "/web/conversations/" + c.cid, "data-e2e-is-unread": String(!!c.unread) });
+    item.querySelector = ((q) => (sel) => (sel === "a[href]" ? link : q(sel)))(item.querySelector);
+    link.closest = () => item;
+    link.click = () => { page.clicked.push(c.cid); if (page.at !== c.cid) page.open(c.cid); };
+    return { c, item, link };
+  });
+  // The main menu's Archived entry. Covered, a used one stays on the page and does nothing more.
+  const navs = [];
+  const navEntry = () => {
+    const entry = { click: () => {
+      if (entry.used) return;
+      entry.used = page.archiveOpen = true;
+      if (!page.covered) navs.splice(navs.indexOf(entry), 1);
+    } };
+    return entry;
+  };
+  page.archive = []; // conversations in the Archived box, whose rows carry no id
+  const archived = () => page.archive.map((c) => node({}, { "*": [node({}, null, c.name)],
+    "[data-e2e-unarchive-button]": [{ click: () => { page.unarchived = c.cid; if (!page.stuck) convs.push(c); } }] }, c.name + c.last));
+  const sent = []; // {cid, id, words} for each text the page sent
+  const bubbles = () => (convs.find((c) => c.cid === page.drawn) || { ids: [] }).ids.map((id) => {
+    if (id.startsWith("photo")) return Object.assign(node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-IMAGE-MESSAGE-PART" }] }));
+    const drawBadge = (leaving) => Object.assign(node({}, { "[data-e2e-reaction-emoji]": [node({}, null, "👍")] }, "👍 2"),
+      { closest: (sel) => (sel === ".leaving" && leaving ? {} : null) });
+    // A picture message nobody has downloaded: a button, no words, and a label that gives its time.
+    if (id.startsWith("mms")) return node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-AWAITING-DOWNLOAD-PART" }],
+      "mws-awaiting-download-part": [node({})], button: [{ click: () => assert.fail("the script pressed Download") }],
+      "[aria-label]": [node({ "aria-label": "Someone said: MMS. Received on December 29, 2026 at 2:40 PM." })] });
+    // Emoji alone are drawn as an animation: the words are only in the label.
+    const animated = id.startsWith("emoji");
+    const minute = (id.match(/@(\d\d)/) || [])[1] || "34"; // "m1@35" was sent at 2:35
+    const words = node({ "aria-label": "Someone said: " + (animated ? "👍🏻" : "hi " + id) + ". Received on December 29, 2026 at 2:" + minute + " PM." }, null, animated ? "" : "hi " + id);
+    // Its buttons are drawn a moment after it gets focus, and never for a made-up hover.
+    const drawn = (button) => (page.focused === id && !page.bare ? [button] : []);
+    const part = { dispatchEvent: (e) => { if (e.type === "focusin") later(20, () => { page.focused = id; }); } };
+    return node({ "msg-id": id, "is-outgoing": "false" },
+      { "mws-message-part-content, mws-image-message-part": [part],
+        get "[data-e2e-message-reactions-menu]"() { return drawn({ click: () => { page.picker = id; } }); },
+        get "[data-e2e-reply-to-message-button]"() { return drawn({ click: () => { if (!page.noQuotes) page.quoting = id; } }); },
+        "[data-e2e-message-rcs]": [node({ "data-e2e-message-rcs": String(!id.startsWith("sms")) })],
+        "[data-e2e-animated-emoji]": animated ? [node({})] : [],
+        "mws-text-message-part": [words], "[data-e2e-reaction]": id.endsWith("+") ? [drawBadge(true), drawBadge(false)] : id.endsWith("-") ? [drawBadge(true)] : [], img: Array(id.startsWith("two") ? 2 : 1).fill(node({ src: "https://example.com/face.png" })) });
+  });
+  const outgoing = () => sent.filter((m) => m.cid === page.drawn).map(drawSent);
+  const drawSent = (m) => (
+    node({ "msg-id": m.id, "is-outgoing": "true" }, /^\p{Extended_Pictographic}/u.test(m.words)
+      ? { "[data-e2e-animated-emoji]": [node({})],
+        "mws-text-message-part": [node({ "aria-label": "You said: " + m.words + ". Sent on December 29, 2026 at 2:34 PM." }, null, "")] }
+      : { "mws-text-message-part": [node({}, null, m.words)] }));
+  page.outcomes = []; // what the page told Bento became of a text
+  page.his = {}; // msg-id -> the reaction he has on it
+  page.picker = page.quoting = ""; // the msg-id each is open for
+  page.box = Object.assign(node({ get "aria-label"() { return "Type an RCS message to " + convs.find((c) => c.cid === page.drawn).name +
+    (page.quoting ? '. This is a reply to your message: "send a message to Kim".' : ""); } }, {}), { focus: () => undefined });
+  const button = { offsetParent: {}, get disabled() { return !page.box.textContent || !!page.unaware; },
+    click: () => assert.fail("the script pressed Send") };
+  // Scott's own press: the box empties, then his words appear, first under a placeholder.
+  page.press = (words = page.box.textContent) => {
+    page.box.textContent = page.quoting = "";
+    if (page.vanishes) return;
+    sent.push({ cid: page.at, id: PLACEHOLDER, words });
+    if (!page.stuckSending) later(600, () => sent.push({ cid: page.at, id: "out" + sent.length, words }));
+  };
+  const document = Object.assign(node({}, {}), {
+    execCommand: (what, _ui, words) => {
+      if (what === "insertText") page.box.textContent = page.typed ? page.typed(words) : words;
+      if (what === "delete") page.box.textContent = "";
+    },
+    body: { dispatchEvent: (e) => { if (e.key === "Escape") page.escapes = (page.escapes || 0) + 1; } }, documentElement: {}, addEventListener: (type, fn) => { if (type === "keydown") page.touch = () => fn({ isTrusted: true }); }, hasFocus: () => focused,
+    querySelectorAll: (sel) => {
+      if (sel === "mws-bottom-anchored.container") return [scroller];
+      if (sel === "mws-conversation-list-item") return rows().map((r) => r.item);
+      if (sel === "a[data-e2e-conversation]") return rows().map((r) => r.link);
+      if (sel.startsWith("a[data-e2e-conversation].selected")) return rows().filter((r) => r.c.cid === page.selected).map((r) => r.link);
+      if (sel === "[data-e2e-message-input-box]") return composer && page.drawn ? [page.box] : [];
+      if (sel === "[data-e2e-contact-input]") return page.at === "new" ? [{ value: page.to || "" }] : [];
+      if (sel === "[data-e2e-branded-header-menu-button]") return [{ click: () => { if (!page.menuStuck) navs.push(navEntry()); } }];
+      if (sel === "[data-e2e-nav-item='ARCHIVED']") return navs.slice();
+      if (sel === "mat-dialog-container") return page.archiveOpen ? [node({})] : [];
+      if (sel === "[data-e2e-archived-conversation]") return page.archiveOpen && !page.loading ? archived() : [];
+      if (sel === "mat-dialog-container mat-progress-spinner") return page.archiveOpen && page.loading ? [node({})] : [];
+      if (sel === "a[data-e2e-start-button]") return page.noWayOut ? [] : [{ click: () => { page.outs = (page.outs || 0) + 1; page.leave(); } }];
+      if (sel === "mat-dialog-container button.primary-button.action-button") return page.archiveOpen ? [{ click: () => { page.archiveOpen = false; } }] : [];
+      if (sel === "[data-e2e-reply-header]") return [node({})]; // a sent reply on screen draws one too, so it proves nothing
+      if (sel === "[data-e2e-close-reply-mode-button]") return page.quoting ? [{ click: () => { page.quoting = ""; } }] : [];
+      if (sel === "button[data-e2e-message-reaction]") return page.picker ? ["👍", "❤️"].map((emoji) => {
+        const mine = () => page.his[page.picker] === emoji;
+        const pick = { getAttribute: (n) => (n === "aria-pressed" ? String(mine()) : emoji) };
+        pick.click = () => { if (!page.stubborn) page.his[page.picker] = mine() ? "" : emoji; page.picker = ""; };
+        return pick;
+      }) : [];
+      if (sel === "button[data-e2e-send-text-button]") return [button, { offsetParent: null, disabled: false, click: () => assert.fail("the hidden Send button") }];
+      return sel.startsWith("mws-message-wrapper") ? (page.earlier || []).map(drawSent).concat(bubbles(), outgoing()) : [];
+    },
+    querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
+    getElementsByTagName: () => new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
+  });
+  // Scrolling to the top draws the page of history above, a moment later.
+  // Not while the window is covered: Chrome draws no frames then, and the page waits for one (seen live).
+  const scroller = { scrollHeight: 999, dispatchEvent: () => undefined, get scrollTop() { return page.top; }, set scrollTop(top) {
+    const conv = convs.find((c) => c.cid === page.drawn);
+    if (top === 0 && !page.covered && conv.above && conv.above.length) later(900, () => {
+      if (page.covered) return;
+      conv.ids = conv.above.pop().concat(conv.ids);
+      page.top = 500;
+      changed();
+    });
+    page.top = top;
+  } };
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [page.now])); }
+    static now() { return page.now; }
+  }
+  const context = vm.createContext({
+    console, URL, document, Date: FakeDate, Event: class {}, ...Object.fromEntries(["InputEvent", "KeyboardEvent", "FocusEvent"].map((n) => [n, FakeEvent])),
+    location: { hostname: "messages.google.com", host: "messages.google.com", get pathname() { return "/web/conversations/" + page.at; } },
+    requestAnimationFrame: (fn) => { if (!page.covered && !background) later(16, fn); },
+    // A hidden tab: Chrome wakes its own timers once a minute.
+    setTimeout: (fn, ms) => later(background ? Math.max(ms, 60000) : ms, fn), clearTimeout: () => undefined,
+    fetch: () => new Promise(() => undefined),
+    // The tab's own storage, which outlasts an extension reload.
+    sessionStorage: { getItem: (k) => page.session[k] ?? null, setItem: (k, v) => { page.session[k] = v; }, removeItem: (k) => { delete page.session[k]; } },
+    MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
+    chrome: {
+      runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
+        sendMessage: (m, reply) => {
+          if (m.type === "BENTO_TYPE_MESSAGES") {
+            page.pastes = (page.pastes || 0) + 1;
+            if (!page.noPaste) page.box.textContent = page.typed ? page.typed(m.words) : m.words;
+            return Promise.resolve(!page.noPaste);
+          }
+          if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
+          if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
+          if (m.type === "BENTO_TEXT_OUTCOME") page.outcomes.push([m.id, m.ok, m.error]);
+          if (m.diag) page.diags.push(m.diag);
+          if (m.type !== "BENTO_BATCH") return;
+          const ok = stores();
+          if (ok === null) { reply(); return; } // the worker died before answering
+          if (ok) page.batches.push(...m.messages);
+          (page.undownloaded ||= []).push(m.undownloaded);
+          reply(ok ? { ok, stored: m.messages.length } : { ok });
+        } },
+      storage: { local: { get: async () => ({ bentoMessagesWalked3: { ...page.marks }, bentoMessagesFinished3: { ...page.finished } }),
+        set: async (o) => { page.marks = o.bentoMessagesWalked3; page.finished = o.bentoMessagesFinished3; } } },
+    },
+  });
+  context.window = context;
+  ["common.js", "messages-content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
+  page.run = async (ms) => {
+    const end = page.now + ms;
+    for (;;) {
+      await new Promise(setImmediate);
+      page.timers.sort((a, b) => a.at - b.at);
+      if (!page.timers.length || page.timers[0].at > end) break;
+      const next = page.timers.shift();
+      page.now = Math.max(page.now, next.at);
+      next.fn();
+    }
+    page.now = end;
+  };
+  page.sync = () => context.Bento.syncNow();
+  const ask = async (message) => {
+    let reply;
+    page.listeners.forEach((fn) => fn(message, null, (r) => { reply = r; }));
+    await page.run(30000);
+    return { ...reply };
+  };
+  page.prepare = (draft) => ask({ type: "BENTO_PREPARE_MESSAGES", draft: { id: 7, ...draft } });
+  page.apply = async (action) => ({ ...(await ask({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, ...action }] })).results[0] });
+  page.show = (conversation) => new Promise((resolve) => {
+    page.listeners.forEach((fn) => fn({ type: "BENTO_SHOW_MESSAGES", conversation }, null, resolve));
+  });
+  page.react = (react) => ask({ type: "BENTO_REACT_MESSAGES", react });
+  // Every stored bubble as "conversation:text".
+  page.filed = () => page.batches.filter((m) => m.source_message_id[0] === "M").map((m) => m.source_thread_id + ":" + m.body_text);
+  await page.run(3000);
+  return page;
+}
+
+const CONVS = () => [
+  { cid: "a", name: "Alex", last: "hi a2", ids: ["a1", "a2"] },
+  { cid: "b", name: "Sam", last: "hi b1", ids: ["b1"] },
+  { cid: "c", name: "Kim", last: "hi c1", ids: ["c1"], unread: true },
+];
+const misfiled = (page) => page.filed().filter((row) => row[0] !== row[row.length - 2]);
+
+test("switching conversations never files one person's texts under another, even when the redraw is slow", async () => {
+  const page = await openPage(CONVS(), { focused: true });
+  page.open("b", 4000);
+  for (let i = 0; i < 60; i++) { page.sync(); await page.run(100); }
+  assert.deepEqual(misfiled(page), []);
+  assert.ok(page.filed().includes("b:hi b1"), "the settled conversation is still collected");
+});
+
+test("the walk collects read conversations, never opens the unread one, and goes back", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(page.clicked, ["b", "a"]);
+  assert.ok(page.filed().includes("b:hi b1"));
+  assert.deepEqual(misfiled(page), []);
+  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
+  assert.ok(!JSON.stringify(page.marks).includes("hi"), "the saved marks hold no text");
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(page.clicked, ["b", "a"]); // nothing new, so nothing opened
+  convs[2].unread = false; // Scott reads it
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(page.clicked, ["b", "a", "c", "a"]);
+});
+
+test("a text with two pictures that aren't loaded yet is still collected", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi two1", ids: ["two1"] }], { focused: true });
+  page.sync();
+  await page.run(1000);
+  assert.ok(page.filed().includes("a:hi two1"));
+});
+
+test("with no chat open the walk still collects the read ones, and leaves none open", async () => {
+  const page = await openPage(CONVS());
+  page.leave();
+  await page.run(1000);
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual([page.clicked, page.outs, page.at], [["a", "b"], 1, "new"]);
+  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
+  assert.deepEqual(misfiled(page), []);
+  assert.equal(walks(page).pop().failed, 0);
+});
+
+test("with no chat open the walk opens nothing when there is no way back to that, or a name is half typed", async () => {
+  for (const [gate, state] of [["gateNoWayBack", { noWayOut: true }], ["gateDraft", { to: "Ki" }]]) {
+    const page = Object.assign(await openPage(CONVS()), state);
+    page.leave();
+    await page.run(1000);
+    page.walk();
+    await page.run(60000);
+    assert.deepEqual([page.clicked, walks(page).pop()[gate]], [[], true]);
+  }
+});
+
+test("the walk opens nothing while Scott is in the tab, the account is switched off, or Bento is down", async () => {
+  for (const state of [{ focused: true }, { account: "Off" }, { account: "BentoDown" }]) {
+    const page = await openPage(CONVS(), state);
+    page.walk();
+    await page.run(20000);
+    assert.deepEqual(page.clicked, []);
+    assert.equal(page.diags.some((d) => d["gateAccount" + state.account]), "account" in state);
+  }
+});
+
+test("images that aren't the message's own photo are counted, never attempted", async () => {
+  const page = await openPage(CONVS());
+  assert.equal(page.diags.filter((d) => d.type === "messages-photos").length, 0);
+});
+
+test("texts Bento failed to store are sent again, and their conversation is not marked collected", async () => {
+  for (const lost of [false, null]) {
+    let up = lost;
+    const page = await openPage(CONVS(), { stores: () => up });
+    page.walk();
+    await page.run(20000);
+    assert.deepEqual([page.filed(), page.marks], [[], {}]);
+    up = true;
+    page.sync();
+    await page.run(100);
+    assert.deepEqual(page.filed(), ["a:hi a1", "a:hi a2"]);
+    page.walk();
+    await page.run(20000);
+    assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
+  }
+});
+
+test("a conversation read, unread, then read again is sent each time it changes, and only then", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  const sent = () => page.batches.filter((r) => r.source_message_id[0] === "L" && r.source_thread_id === "b").map((r) => r.unread);
+  const before = sent().length;
+  for (const unread of [true, false, true]) {
+    convs[1].unread = unread;
+    for (let i = 0; i < 2; i++) { page.sync(); await page.run(100); }
+  }
+  assert.deepEqual(sent().slice(before), [true, false, true]);
+});
+
+test("a text that went as plain SMS says so, and one sent over RCS doesn't", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["sms1", "a2"] }]);
+  page.sync();
+  await page.run(100);
+  assert.deepEqual(page.batches.filter((r) => r.source_message_id[0] === "M").map((r) => [r.body_text, r.sms]),
+    [["hi sms1", true], ["hi a2", false]]);
+});
+
+test("a text of emoji alone, drawn as an animation with no text in it, is stored by its words", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "👍🏻", ids: ["a1", "emoji2"] }]);
+  page.sync();
+  await page.run(100);
+  assert.deepEqual(page.filed(), ["a:hi a1", "a:👍🏻"]);
+});
+
+test("a text he receives over RCS, whose real id is a UUID, is stored like any other", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["a1", "0b8f1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"] }]);
+  page.sync();
+  await page.run(100);
+  assert.deepEqual(page.filed(), ["a:hi a1", "a:hi 0b8f1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"]);
+});
+
+const walks = (page) => page.diags.filter((d) => d.type === "messages-walk");
+
+test("in a background tab, where the selected row never catches up, the walk still collects and files correctly", async () => {
+  const page = await openPage(CONVS(), { background: true });
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(page.clicked, ["b", "a"]);
+  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
+  assert.ok(page.filed().includes("b:hi b1"));
+  assert.deepEqual(misfiled(page), []);
+  assert.deepEqual(walks(page).map((d) => [d.ran, d.done, d.opened]), [[1, undefined, undefined], [undefined, 1, 2]]);
+});
+
+test("a background tab whose compose box names nobody collects nothing rather than guess", async () => {
+  const page = await openPage(CONVS(), { background: true, composer: false });
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(Object.keys(page.marks), ["a"]); // the one its own row proves
+  assert.deepEqual(page.filed().filter((row) => row.startsWith("b:")), []);
+});
+
+test("every walk tick says why it didn't run, including while one is still running", async () => {
+  const using = await openPage(CONVS(), { focused: true });
+  using.walk();
+  assert.equal(walks(using)[0].gateTouched, true);
+  assert.equal(walks(using).length, 1);
+  const page = await openPage(CONVS());
+  page.walk();
+  page.walk();
+  assert.equal(walks(page)[1].gateRunning, true);
+});
+
+test("a pass that hangs is retired, and never joined by a second one on the same tick", async () => {
+  const page = await openPage(CONVS(), { account: "hung" });
+  const gates = () => page.diags.filter((d) => d.type === "messages-walk").map((d) => Object.keys(d).find((k) => k.startsWith("gate")) || "ran");
+  for (let i = 0; i < 4; i++) { page.walk(); await page.run(5 * 60 * 1000 + 1000); }
+  assert.deepEqual(gates(), ["ran", "gateRunning", "gateStuck", "ran"]);
+  assert.deepEqual(page.clicked, []);
+});
+
+const READY = { ok: true, error: "" };
+const UNCONFIRMED = /; check Google Messages before trying again$/;
+
+test("a text is put in the right conversation for him to send, and counts as sent only once it shows up there", async () => {
+  const page = await openPage(CONVS());
+  assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
+  assert.deepEqual([page.at, page.box.textContent, page.outcomes], ["b", "on my way", []]);
+  await page.run(60000);
+  assert.deepEqual([page.box.textContent, page.outcomes], ["on my way", []], "it waits for him, touching nothing");
+  page.press();
+  await page.run(500);
+  assert.deepEqual(page.outcomes, [], "a placeholder is no proof");
+  await page.run(2000);
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+});
+
+test("anything short of the right person and the exact words isn't offered to him, and the box is left empty", async () => {
+  const cases = [
+    (page) => { page.typed = () => "on my"; }, // the box took only part of it
+    (page) => { page.unaware = true; }, // the page never took the words in, so its Send stays disabled
+    (page) => { page.open = () => undefined; }, // the conversation never opens
+    (page) => { page.typed = (words) => { page.at = "a"; return words; }; }, // the page switches while typing
+  ];
+  for (const upset of cases) {
+    const page = await openPage(CONVS());
+    upset(page);
+    const reply = await page.prepare({ thread_id: "messages:b", body: "on my way" });
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /; not sent$/);
+    assert.deepEqual([page.box.textContent, page.outcomes], ["", []]);
+    assert.ok(!JSON.stringify(page.diags).includes("on my"), "no words in what it logs");
+  }
+  const page = await openPage(CONVS());
+  assert.match((await page.prepare({ thread_id: "messages:gone", body: "hi" })).error, /; not sent$/);
+});
+
+test("a text he changes, clears, leaves or never sends is not confirmed, says why, and is told once", async () => {
+  const cases = [
+    [(page) => { page.box.textContent = "on my way!"; }, /you changed the text/],
+    [(page) => { page.box.textContent = ""; }, /didn't show up/],
+    [(page) => { page.stuckSending = true; page.press(); }, /didn't show up/],
+    [(page) => page.open("a"), /you left that conversation/],
+    [() => undefined, /still waiting for you to press Send/],
+  ];
+  for (const [act, why] of cases) {
+    const page = await openPage(CONVS());
+    assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
+    act(page);
+    await page.run(9 * 60000);
+    assert.equal(page.outcomes.length, 1);
+    assert.deepEqual(page.outcomes[0].slice(0, 2), [7, false]);
+    assert.match(page.outcomes[0][2], why);
+    assert.match(page.outcomes[0][2], UNCONFIRMED);
+  }
+});
+
+test("a text of emoji alone counts as sent once it shows up", async () => {
+  const page = await openPage(CONVS());
+  await page.prepare({ thread_id: "messages:b", body: "👍" });
+  page.press();
+  await page.run(2500);
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+});
+
+test("the same words sent before, drawn by scrolling up, never count as this text", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  assert.deepEqual(await page.prepare({ thread_id: "messages:a", body: "ok" }), READY);
+  page.earlier = [{ cid: "a", id: "old1", words: "ok" }];
+  page.box.textContent = "";
+  await page.run(60000);
+  assert.match(page.outcomes[0][2], /didn't show up/);
+});
+
+test("words of his own in the box are never touched, and only one text waits at a time", async () => {
+  const page = await openPage(CONVS());
+  page.box.textContent = "his own draft";
+  assert.match((await page.prepare({ thread_id: "messages:b", body: "hi" })).error, /unsent text typed in Google Messages; not sent/);
+  assert.deepEqual([page.clicked, page.box.textContent], [[], "his own draft"]);
+  page.box.textContent = "";
+  page.touch(); // he was just in that tab; pressing Send in Bento is still his wish
+  assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "hi" }), READY);
+  assert.match((await page.prepare({ thread_id: "messages:a", body: "second" })).error, /another text is still waiting/);
+  assert.deepEqual([page.at, page.box.textContent], ["b", "hi"]);
+});
+
+test("trying again finds the words still in the box and waits for him again, without filling it twice", async () => {
+  const page = await openPage(CONVS());
+  const text = { thread_id: "messages:b", body: "on my way" };
+  await page.prepare(text);
+  await page.run(9 * 60000);
+  assert.deepEqual(await page.prepare(text), READY);
+  assert.equal(page.pastes, 1);
+  page.press();
+  await page.run(2000);
+  assert.deepEqual(page.outcomes.map(([, ok]) => ok), [false, true]);
+});
+
+test("a page that won't take the paste gets the words typed once instead", async () => {
+  const page = await openPage(CONVS());
+  page.noPaste = true;
+  assert.deepEqual(await page.prepare({ thread_id: "messages:a", body: "hello" }), READY);
+  assert.equal(page.box.textContent, "hello");
+});
+
+test("a just-sent text is filed once, under its real id, though the page draws a placeholder beside it", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["a1"] }]);
+  page.earlier = [{ id: PLACEHOLDER, words: "on my way" }, { id: "out1", words: "on my way" }];
+  page.sync();
+  await page.run(100);
+  assert.deepEqual(page.filed(), ["a:hi a1", "a:on my way"]);
+});
+
+const bubble = (cid, id) => "M" + cid + "_" + hash(id);
+
+test("a window left in front never blocks an action once he hasn't touched it for a minute; the walk waits five", async () => {
+  const react = { thread_id: "messages:b", source_message_id: bubble("b", "b1"), emoji: "👍" };
+  const page = await openPage(CONVS(), { focused: true });
+  assert.equal((await page.react(react)).retry, true, "just started: he may be there");
+  await page.run(60000);
+  assert.equal((await page.react(react)).ok, true);
+  const opened = page.clicked.length;
+  page.walk();
+  await page.run(5 * 60000);
+  assert.equal(page.clicked.length, opened, "he may be reading");
+  page.walk();
+  await page.run(30000);
+  assert.ok(page.clicked.length > opened);
+});
+
+test("show: opens the conversation he asked for, even an unread one, and then keeps off the tab", async () => {
+  const page = await openPage(CONVS());
+  assert.equal(await page.show("c"), true);
+  assert.deepEqual(page.clicked, ["c"]);
+  page.walk();
+  await page.run(20000);
+  assert.deepEqual(page.clicked, ["c"]);
+  assert.equal(await page.show("gone"), false);
+});
+
+test("read: a conversation already read as asked is done, not an error to roll back", async () => {
+  const page = await openPage(CONVS());
+  assert.deepEqual(await page.apply({ action: "read", messages_thread_id: "a" }), { id: 1, ok: true, noop: true, error: "" });
+});
+
+test("read: opens the conversation, stepping out first when it's already on screen, and never under his hands", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  assert.deepEqual(await page.apply({ action: "read", messages_thread_id: "c" }), { id: 1, ok: true, error: "" });
+  assert.deepEqual([page.clicked, page.outs], [["c"], undefined]);
+  convs[2].unread = true; // marked unread again while it is on screen
+  assert.equal((await page.apply({ action: "read", messages_thread_id: "c" })).ok, true);
+  assert.deepEqual([page.at, page.outs, convs[2].unread], ["c", 1, false]);
+  convs[2].unread = true;
+  page.box.textContent = "his own draft";
+  assert.equal((await page.apply({ action: "read", messages_thread_id: "c" })).retry, true);
+  assert.equal(convs[2].unread, true);
+});
+
+test("unarchive: picks the one row with that name, proves it is back in the list, and never guesses", async () => {
+  const back = { action: "unarchive", messages_thread_id: "z", conversation_name: "Zoe", conversation_snippet: "see you" };
+  const zoe = { cid: "z", name: "Zoe", last: "see you", ids: [] };
+  const twin = { cid: "y", name: "Zoe", last: "other", ids: [] };
+  const attempt = async (archive, stuck, loading) => {
+    const page = await openPage(CONVS());
+    Object.assign(page, { archive, stuck, loading });
+    const result = await page.apply(back);
+    assert.ok(!page.archiveOpen, "the box is closed again");
+    return { page, result };
+  };
+  const found = await attempt([twin, zoe]);
+  assert.deepEqual([found.result.ok, found.page.unarchived], [true, "z"]);
+  assert.equal((await found.page.apply(back)).noop, true, "already back: nothing pressed");
+  const same = await attempt([{ ...twin, last: "see you" }, zoe]);
+  assert.match(same.result.error, /more than one/);
+  assert.equal(same.page.unarchived, undefined);
+  assert.match((await attempt([])).result.error, /isn't in Google Messages' archive/);
+  const slow = await attempt([zoe], false, true);
+  assert.deepEqual([slow.result.ok, slow.result.retry, slow.page.unarchived], [false, true, undefined], "still loading: tried again later");
+  assert.match((await attempt([zoe], true)).result.error, /didn't put it back/);
+});
+
+test("unarchive in a covered window: a menu left over from the last one is never pressed", async () => {
+  const back = (c) => ({ action: "unarchive", messages_thread_id: c.cid, conversation_name: c.name, conversation_snippet: c.last });
+  const [zoe, yan] = [{ cid: "z", name: "Zoe", last: "see you", ids: [] }, { cid: "y", name: "Yan", last: "ok", ids: [] }];
+  const page = Object.assign(await openPage(CONVS()), { covered: true, archive: [zoe, yan] });
+  assert.equal((await page.apply(back(zoe))).ok, true);
+  page.menuStuck = true; // the page opens no fresh menu: held, and never blamed on the archive it didn't see
+  const held = await page.apply(back(yan));
+  assert.deepEqual([held.ok, held.retry, held.error], [false, true, "waiting: Google Messages' Archived box didn't open"]);
+  assert.equal(page.unarchived, "z");
+  page.menuStuck = false;
+  assert.deepEqual([(await page.apply(back(yan))).ok, page.unarchived], [true, "y"]);
+});
+
+test("older history is loaded page by page, all of it stored, and the page is left at the newest text", async () => {
+  const many = (tag, n) => Array.from({ length: n }, (_, i) => tag + i);
+  const newest = many("n", 50);
+  const convs = [{ cid: "a", name: "Alex", last: "hi", ids: newest.slice(), above: [many("x", 50), many("y", 50), many("z", 50), many("w", 50)] }];
+  const page = await openPage(convs);
+  page.walk();
+  await page.run(60000);
+  const filed = new Set(page.filed());
+  for (const id of [...many("x", 50), ...many("w", 50), ...newest]) assert.ok(filed.has("a:hi " + id), id);
+  assert.equal(page.diags.find((d) => d.done).olderPages, 4);
+  assert.equal(page.top, 999);
+  assert.deepEqual(page.clicked, []);
+});
+
+test("a covered window loads no older texts, so the conversation is finished only once it shows again", async () => {
+  const convs = [{ cid: "a", name: "Alex", last: "hi", ids: ["a1"], above: [["x1"], ["y1"]] }, { cid: "b", name: "Sam", last: "yo", ids: ["b1"] }];
+  const page = await openPage(convs);
+  page.covered = true;
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual([[...new Set(page.filed())].sort(), page.finished], [["a:hi a1", "b:hi b1"], {}]);
+  assert.equal(walks(page).pop().gateNotDrawn, true);
+  const opened = page.clicked.length;
+  page.walk();
+  await page.run(60000);
+  assert.equal(page.clicked.length, opened, "still covered: nothing is opened again");
+  page.covered = false;
+  page.walk();
+  await page.run(300);
+  assert.equal(page.top, 0, "scrolled up, and the page above is on its way");
+  page.covered = true;
+  await page.run(60000);
+  assert.deepEqual([page.filed().includes("a:hi y1"), "a" in page.finished], [false, false], "nothing came, but that proves nothing");
+  page.covered = false;
+  page.walk();
+  await page.run(90000);
+  assert.deepEqual(Object.keys(page.finished).sort(), ["a", "b"]);
+  assert.ok(page.filed().includes("a:hi x1"));
+});
+
+test("texts of one minute keep the page's order, the same on every look, and a minute cut off at the top waits", async () => {
+  const conv = { cid: "a", name: "Alex", last: "hi", ids: ["b@34", "c@34", "d@35", "photo1", "e@35"], above: [["a@34"], ["y@33", "z@33"]] };
+  const page = await openPage([conv]);
+  // Each text's latest time, as its minute and its place in it.
+  const times = () => Object.fromEntries(page.batches.filter((m) => m.source_message_id[0] === "M")
+    .map((m) => [m.body_text.replace("hi ", ""), new Date(m.ts * 1000).getUTCMinutes() + "+" + Math.round(m.ts * 1000) % 60000]));
+  const ids = () => new Set(page.batches.map((m) => m.source_message_id)).size;
+  page.sync();
+  await page.run(1000);
+  const early = { "b@34": "34+0", "c@34": "34+0", "d@35": "35+1", Photo: "35+2", "e@35": "35+3" };
+  assert.deepEqual(times(), early);
+  conv.ids.push("f@35", "g@36"); // two more arrive
+  page.sync();
+  await page.run(1000);
+  assert.deepEqual(times(), { ...early, "f@35": "35+4", "g@36": "36+1" });
+  const known = ids();
+  page.walk();
+  await page.run(90000);
+  const whole = { "y@33": "33+1", "z@33": "33+2", "a@34": "34+1", "b@34": "34+2", "c@34": "34+3",
+    "d@35": "35+1", Photo: "35+2", "e@35": "35+3", "f@35": "35+4", "g@36": "36+1" };
+  assert.deepEqual(times(), whole);
+  assert.equal(ids(), known + 3, "a new time never makes a new text");
+  page.sync();
+  await page.run(1000);
+  assert.deepEqual(times(), whole);
+});
+
+test("with more bubbles drawn than one batch holds, the newest are the ones kept", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: Array.from({ length: 300 }, (_, i) => "m" + i) }]);
+  page.sync();
+  await page.run(1000);
+  assert.ok(page.filed().includes("a:hi m299"));
+  assert.ok(!page.filed().includes("a:hi m0"));
+});
+
+test("a photo with no words is stored as Photo at the time of the text above it, and reactions come along", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["photo0", "m1+", "photo2"] }]);
+  page.sync();
+  await page.run(1000);
+  const [text, photo, ...rest] = page.batches.filter((m) => m.source_message_id[0] === "M");
+  assert.deepEqual(rest, [], "a photo with nothing above to date it waits for a later look");
+  assert.deepEqual([photo.body_text, photo.ts], ["Photo", text.ts]);
+  assert.deepEqual(JSON.parse(JSON.stringify(text.reactions)), [{ emoji: "👍", count: 2 }]);
+  // Covered, one he took back stays drawn, marked as leaving, until the window shows again: not a reaction any more.
+  const covered = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m1-"] }]);
+  covered.sync();
+  await covered.run(1000);
+  const after = covered.batches.find((m) => m.source_message_id[0] === "M");
+  assert.deepEqual([[...after.reactions], after.reactions_read], [[], true]);
+});
+
+test("a picture message nobody has downloaded shows as one at its own time, and every batch says which still wait", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m0@30", "m1@35", "mms1", "m2@45"] }]);
+  page.sync();
+  await page.run(1000);
+  const waiting = page.batches.find((m) => m.source_message_id.startsWith("Ma_~get_"));
+  assert.match(waiting.body_text, /^Picture message, not downloaded/);
+  assert.equal(new Date(waiting.ts * 1000).getMinutes(), 40);
+  const said = page.undownloaded.at(-1);
+  assert.deepEqual([said.conversation, [...said.ids], said.until], ["a", [waiting.source_message_id.slice("Ma_~get_".length)], null]);
+  assert.equal(new Date(said.from * 1000).getMinutes(), 31, "the minute it begins in may be cut off");
+});
+
+test("a conversation the walk opened is closed after an extension reload cut it off, one of Scott's never", async () => {
+  const cut = await openPage(CONVS());
+  cut.leave();
+  await cut.run(1000);
+  cut.walk();
+  while (!cut.clicked.length) await cut.run(100);
+  assert.equal(Object.values(cut.session)[0], cut.at, "noted as soon as it is open");
+  const at = [{ cid: cut.at, name: "Alex", last: "hi", ids: ["m1"] }];
+  const fresh = await openPage(at, { session: { ...cut.session } }); // the new script, in the same tab
+  assert.deepEqual([fresh.at, fresh.session], ["new", {}]);
+  cut.touch(); // he clicked into it, before the reload or after
+  assert.deepEqual(cut.session, {});
+  assert.equal((await openPage(at, { session: {} })).at, at[0].cid);
+  assert.equal((await openPage(at, { session: { bentoWalkOpened: "elsewhere" } })).at, at[0].cid, "he went on to another one");
+});
+
+test("a row whose data attribute differs from its link is still known by its link", async () => {
+  const page = await openPage([{ cid: "a", attrId: "other", name: "Alex", last: "hi", ids: ["m1"] }]);
+  page.sync();
+  await page.run(1000);
+  assert.deepEqual(page.filed(), ["a:hi m1"]);
+});
+
+test("reply: quotes the very text asked for, or offers him nothing to send", async () => {
+  const page = await openPage(CONVS());
+  const draft = { thread_id: "messages:a", body: "yes", reply_to_message_id: "messages:" + bubble("a", "a1") };
+  assert.deepEqual([await page.prepare(draft), page.quoting], [READY, "a1"]);
+  page.press();
+  await page.run(2000);
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+  page.noQuotes = true;
+  assert.match((await page.prepare(draft)).error, /couldn't quote that text .* not sent$/);
+  assert.match((await page.prepare({ ...draft, reply_to_message_id: bubble("a", "gone") })).error, /not sent$/);
+  page.quoting = "a2"; // a quote Scott left open is his unfinished text
+  assert.match((await page.prepare({ thread_id: "messages:a", body: "hi" })).error, /unsent text typed/);
+  assert.equal(page.box.textContent, "");
+});
+
+test("react: adds or takes back his own reaction once, proven by the picker, and presses nothing when it's already so", async () => {
+  const page = await openPage(CONVS());
+  const heart = { thread_id: "messages:b", source_message_id: bubble("b", "b1"), emoji: "\u2764" }; // sent without its variation selector
+  assert.deepEqual(await page.react(heart), { ok: true, retry: false, error: "" });
+  assert.equal(page.his.b1, "❤️");
+  assert.equal(page.escapes, 1, "the picker is closed, through the body, where an open menu listens");
+  assert.equal((await page.react(heart)).ok, true);
+  assert.equal(page.his.b1, "❤️", "asking twice doesn't toggle it off");
+  assert.equal((await page.react({ ...heart, remove: true })).ok, true);
+  assert.equal(page.his.b1, "");
+  page.stubborn = true;
+  assert.match((await page.react(heart)).error, /didn't keep the reaction/);
+  assert.match((await page.react({ ...heart, emoji: "🦄" })).error, /didn't offer that emoji/);
+  assert.match((await page.react({ ...heart, source_message_id: bubble("b", "gone") })).error, /isn't on screen/);
+  page.bare = true;
+  assert.match((await page.react(heart)).error, /didn't show its reactions/);
+});

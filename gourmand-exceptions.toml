@@ -328,6 +328,13 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_inbox"
+justification = "reconcile_messenger_inbox: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
 pattern = "search_threads"
 justification = "search_threads: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
@@ -505,6 +512,13 @@ check = "DB002-unsafe_sql_construction"
 path = "src/bento/store/inbox.py"
 pattern = "reconcile_inbox"
 justification = "reconcile_inbox: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_inbox"
+justification = "reconcile_messenger_inbox: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the victim ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
@@ -735,6 +749,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "web/static/app-compose.js"
+pattern = "scheduleEditorSave"
+justification = "The autosave debounce scheduler: used as the input-event callback for the To/Cc/Subject/Body fields (registered in app-shell.js, a different file the per-file EV010 scan can't see) as well as called from onEditorFromChange. Genuinely multi-use; the single direct call is a false positive."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "extension/chrome/background.js"
 pattern = "maybeSweepOnAlarm"
 justification = "Named throttled alarm trigger: reads its storage.session gate before firing the label sweep. Keeping the alarm handler a list of named triggers reads clearer than one block with three interleaved throttle checks."
@@ -756,9 +777,79 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "listIsWhole"
+justification = "The one rule for when a Gmail list may be trusted as complete, which is what allows Bento to take mail out of its inbox. Pure and exported so node:test pins that any answer other than Gmail's own 'no more' counts as cut off."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoGmailFolders"
+justification = "The rule that decides which Bento folders a Gmail message is in, from the message's own labels and never from the list it was read out of. Pure and exported so node:test pins that rule on its own; inlined in readGmailList it could only be tested through a DOM and a page-bridge stub."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoGmailWindowQuery"
+justification = "Has two callers: readGmailMessages calls it, and readThread passes it to ids.map by name, which the check does not count as a call. It is also exported so node:test pins how a Gmail id's filing time becomes a search."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "readGmailMessages"
+justification = "The one-search-at-a-time lookup of single messages by id, a third read entry point beside readGmailList and readGmailDrafts. Called from the message listener, which only routes; its serial chain and stop-on-failure rule would bury that routing if inlined."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "extension/chrome/content.js"
 pattern = "parseDisplayMs"
 justification = "Parses Gmail's display-date string to epoch ms across several format branches; a named concept, and inlining its branches into oldestMs's loop would breach the complexity gate."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "driveRowAction"
+justification = "The one named DOM driver for a Messenger write: hovers a conversation row, opens its 'More options' menu, label-checks the item and clicks it (or, on dry_run, verifies without clicking). Called from the BENTO_APPLY_ACTIONS listener's serialise loop; kept separate so the batch/transport logic stays readable and the nested-timeout DOM flow does not breach the complexity gate -- the same single-driver pattern as messages-content.js driveArchive/driveRead."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrParseReactions"
+justification = "Pure parser of a reaction badge's accessible text into the stored reactions JSON, keeping only the six known quick reactions. Exported and unit-tested (so the emoji-scan is covered under node) and called from the DOM-bound articleReactions; a tested named helper, not over-decomposition -- same pattern as reactionItem/actionControl."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrIsPending"
+justification = "Pure rule deciding whether a still-sending outgoing bubble must be skipped this harvest (no stable id / aria-busy / 'Sending' status), so a pending render is never stored beside the settled bubble (batch 15). Exported and unit-tested under node; called from the DOM-bound articlePending, which only gathers the live signals. A tested named helper, same pattern as parseReactions/reactionItem."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrActionControl"
+justification = "The verb->control lookup table (label regex + exclude + diag code) that IS the write-safety check -- a verb must match its control's label before any click. Pure and exported for node tests so those regexes are covered; called once from the apply listener. A tested named table, not over-decomposition."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "openConvRow"
+justification = "The shared 'open a conversation by clicking its list row' operation (scroll the virtualized list to surface the row, click it, settle, harvest). It has two real users: it is passed as env.openConv into the pure bentoMsgrBackfill walker AND called by withOpenConversation (the react/reply path). gourmand counts only the direct call and misses the callback reference, so it reads as single-use. A deliberate shared callback, not a reflexive extraction -- the scroll-to-find step it builds on (scrollRowIntoView) is itself shared with driveRowAction."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/messenger-content.js"
+pattern = "sendMessengerReply"
+justification = "sendMessengerReply (open the conversation, type into the composer, press Enter) and reactToMessage (open the conversation, open a message's reaction menu, click the emoji) are two different Messenger writes that share only the skeleton every such write has: parse the conversation id, guard, then run a timed DOM interaction with the conversation open. The genuinely shared part -- open-then-act -- is already factored into withOpenConversation; the rest (the Lexical composer vs a reactions menu) is distinct logic the detector matches structurally. Merging them would couple replying to reacting."
 classification = "by_design"
 
 [[exceptions]]
@@ -978,6 +1069,13 @@ check = "CH012-copy_paste_detection"
 path = "src/bento/store/inbox.py"
 pattern = "sync_delta"
 justification = "sync_delta and get_thread share the lock-then-execute-a-thread-scoped-SELECT-then-iterate-rows skeleton and the COALESCE(NULLIF(ts_utc,''),received_at) ordering idiom (now a shared _LATEST_ROW constant), which the detector reads as duplication. The two carry no shared logic: one returns a paginated change-feed page of (upserts, tombstones, cursor), the other builds one thread's full ThreadDetail. Merging them would be an indirection that reads worse than two focused readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "get_thread"
+justification = "The detector matched get_thread against messages.py's _collapse_messenger_bubble_twins on the lock-free thread-scoped-SELECT-then-iterate-rows skeleton, not on any shared logic: one builds a thread's ThreadDetail, the other collapses a pending/sent bubble twin. Coincidental shape, the same hub-reader pairing already noted for sync_delta/get_thread; merging them would read worse than two focused functions."
 classification = "by_design"
 
 [[exceptions]]
@@ -1488,137 +1586,153 @@ pattern = "postInboxTruth"
 justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
 classification = "by_design"
 
-# linkedin-content.js is the LinkedIn parallel of messenger-content.js / messages-content.js: a per-source
-# scraper in its own isolated world, loaded by the manifest for its own host (linkedin.com/messaging). The
-# brief (a2820) is explicitly "model it on the Messenger source" on the bento#10 capability contract, so the
-# parallel is by design -- the shared SHAPE (time parsing, the removal-floor math, the counts-only diag, the
-# row contract, the list/open scrape loop) is the Messenger model reused, while this file's DOM map is
-# LinkedIn-specific (href /messaging/thread/, msg-s-* message classes, a machine-readable <time datetime>).
-# LinkedIn is strictly read-only like Messenger (no archive/read/send mirror). Anchored on the
-# linkedin-content.js side the detector reported.
+# ---- a2821 Gmail label catalog ----
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "scanLabelCatalog"
+justification = "Pure parser of Gmail's label catalog rows, kept outside the browser-only closure so tests/js/gmail-sync.test.js can run it under node. Bento labels real mail with the ids it returns, so what does and does not count as a catalog row is asserted in isolation."
+classification = "by_design"
 
+# ---- a2821 Gmail draft copies ----
 [[exceptions]]
 check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiParseWhen"
-justification = "Parses the same handful of absolute time-label shapes the web clients render (plus a LinkedIn-specific ISO <time datetime> first branch); reuses the Messenger/Messages time model by design (a2820)."
+path = "src/bento/store/drafts.py"
+pattern = "create_draft"
+justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgPaneNote"
+justification = "Pure test seam and exported helper: remembers which bubbles were on screen under the previous conversation. The rule that stops one person's texts being filed under another depends on it, so tests/js/messages.test.js feeds it switch sequences directly, with no browser or clock."
 classification = "by_design"
 
 [[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiRemovalFloor"
-justification = "The recency-ordered inbox-truth removal-floor math (DST-safe round-up to the next boundary) is identical across the DOM-scraped chat sources; reused from the Messenger model by design (a2820)."
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainGmailDrafts"
+justification = "drainGmailDrafts is the top-level guard of the fire-and-forget draft-copy round, as drainActions is for actions; a failure is logged at warning with context and must not crash the service worker. The server still holds the copies as queued, so the next round is the recovery."
 classification = "by_design"
 
+# ---- a2795 Sev1: cross-thread contamination fix -- tested identity helpers ----
 [[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiRemovalPass"
-justification = "The removal-pass trust gate (truncated / top-not-drawn / empty / pinned / no-time) is the shared safety contract for all full-list DOM scrapers; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiScrapeDiag"
-justification = "The counts-only, privacy-safe diagnostic payload (scalars + key names, coarse floor age in days, never a name/text/epoch) is the shared diag contract; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiRow"
-justification = "The stored row contract (source, colon-free source_message_id, thread grouping, DM/Group DM chip, parsed ts) is identical across chat sources; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiListRow"
-justification = "Builds a conversation's list-preview row with the shared self/to-line and stable-id-seed rules; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiMessageRow"
-justification = "Builds one open-conversation message row with the shared self/to-line rules; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiCollect"
-justification = "The per-row collect-with-recovery loop that counts a throwing row instead of sinking the scrape is the shared robustness contract; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "sendDiag"
-justification = "Fires the counts-only BENTO_DIAG message best-effort; parallel diag sender across scrapers, by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "postInboxTruth"
-justification = "Posts the inbox-truth membership (and floor) to the worker; parallel post helper carrying each source's account/source, by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "scrapeLinkedin"
-justification = "The top-level scrape orchestration (list then open, decide the removal pass, send diag, post add-only then gated removal) is the shared scraper flow; reused from the Messenger model by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "scrapeList"
-justification = "Walks the drawn conversation list into rows and records each row's time/pinned meta for the floor; parallel list walk, by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "listLinks"
-justification = "Collects and de-dupes the conversation-list links by conversation id (anchored on the href, the one stable signal); parallel list-link reader, by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "listTopDrawn"
-justification = "Decides whether the list is scrolled to its newest-first top so the removal floor can be trusted; shared scroll-position gate, by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "rowGroup"
-justification = "Detects a group conversation by 2+ stacked avatar images in the row; parallel group heuristic, by design (a2820)."
-classification = "by_design"
-
-[[exceptions]]
-check = "CH012-copy_paste_detection"
-path = "extension/chrome/linkedin-content.js"
-pattern = "rowPinned"
-justification = "Detects a pinned conversation (best-effort aria-label/title/class) so the recency floor can stand down; parallel pin heuristic, by design (a2820)."
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrProveOpenThread"
+justification = "Pure rule proving which conversation the rendered pane shows, from DOM facts alone and never the URL -- the core of the cross-thread misfiling fix (a2795 Sev1). Exported and unit-tested under node (stale-pane -> harvests nothing); called from the DOM-bound proveOpen closure in scrapeOpen, which only gathers the live signals. A tested named helper, same pattern as bentoMsgrIsPending/parseReactions."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "extension/chrome/linkedin-content.js"
-pattern = "bentoLiIsSelfName"
-justification = "Pure test seam and exported helper: the self-identity match that decides whether an open-conversation message is Scott's own (identity proven from the page, never a session). Exported for tests/js/linkedin.test.js, which verifies the case/whitespace-insensitive equality and the empty-name guards without a browser -- a load-bearing rule (a wrong self match mislabels a sender)."
+path = "extension/chrome/messenger-content.js"
+pattern = "domActiveConvRow"
+justification = "The one named DOM read of the active conversation's sidebar row (the aria-current /t/ link inside a role=gridcell, nav traps excluded), kept separate from location so thread identity comes from the rendered page (a2795 Sev1). Called from the proveOpen closure; a named DOM step feeding the tested pure rule, not over-decomposition."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
-path = "extension/chrome/linkedin-content.js"
-pattern = "messageSenderName"
-justification = "One named DOM step of the open-conversation scrape: walks up to the enclosing message group and reads its sender-name element. A named sub-computation that keeps messageOutgoing readable (which also checks the aria-label), paired with the other named DOM readers (rowName/rowSnippet/signedInName); inlining its tree walk would conflate the two outgoing signals."
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrHrefIsNavTrap"
+justification = "Pure predicate excluding Messenger's left-rail nav links that also carry aria-current + a thread id (Chats/Marketplace/Requests/Archive/community), from Scott's live DOM (a2795 Sev1). Exported and unit-tested so the trap list is covered under node; called from the DOM-bound domActiveConvRow. A tested named predicate, not over-decomposition."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrLogName"
+justification = "Pure parser of the message log's conversation-name label ('Messages in conversation with/titled <Name>') -- the pane-rendered proof matched against the active row in bentoMsgrProveOpenThread (a2795 Sev1). Exported and unit-tested; called from the proveOpen closure. A tested named parser, same pattern as parseConvHeader."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrNamesAgree"
+justification = "Pure predicate matching two conversation names tolerant of sidebar truncation. Exported and unit-tested; now called only from bentoMsgrProveOpenThread after the old inline agree-guard was replaced by that tested helper (a2795 Sev1). A tested named predicate, not over-decomposition."
+classification = "by_design"
+
+# ---- a2795 M22 Messenger requests reconcile (Spam-view placement) ----
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_requests"
+justification = "reconcile_messenger_requests: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter (the seen thread ids and the victim ids are passed as bound lists). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_requests"
+justification = "reconcile_messenger_requests: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the cleared ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface. The only interpolation is the ?-placeholder count."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/webserver/_sync.py"
+pattern = "_inbox_truth"
+justification = "_inbox_truth: ruff-required suppression(s) — one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, the Messenger inbox sweep, the Messenger requests reconcile), each a clean early return; the branch/complexity count is inherent to that dispatch. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrMediaId"
+justification = "Genuinely multi-use: called for a video's still and passed by reference as the mediaId of Bento.enrichPhotos for every photo. The scan counts only the direct call."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrShareUrl"
+justification = "A security boundary with its own tests: unwraps Facebook's redirect and refuses any address that is not http(s) before it can become a link in Bento. Exported and tested on its own for that reason."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrReadCall"
+justification = "A named reader for one page structure (a call's entry, which Messenger labels exactly like a shared link). Inlined, the link and call selectors would interleave and neither could be checked against the live page alone."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoDraftHtml"
+justification = "A security boundary with its own test: turns plain reply text into the HTML of a Gmail draft and escapes it, so nothing typed or generated in Bento can become markup in Gmail. Exported and tested on its own for that reason."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/gmail_drafts.py"
+pattern = "_drop_gmail_copy_locked"
+justification = "_drop_gmail_copy_locked (queue one Gmail draft copy for discarding, unless Gmail's version won) and MessagesMixin._delete_message_rows_locked (delete a message with its labels and index row) both run a few SQL statements on one id and share nothing else: different tables, different statements, one an UPDATE that must keep the row."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgProvenConv"
+justification = "Pure test seam and exported helper: the whole decision of whether the open conversation is proven, separated from the DOM reads that feed it. Misfiling texts is the worst failure this driver has, so every refusal reason is asserted in isolation by tests/js/messages.test.js."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/drafts.py"
+pattern = "create_draft"
+justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "leaveConv"
+justification = "Not single-use: the history walk is also handed it by reference (its env's leave), which the detector doesn't count as a call. Both close the open conversation the same way."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "drop_downloaded_stand_ins"
+justification = "The detector matched the shape every row-by-row removal shares: guard, select a thread's rows, delete some. What decides a removal is different: _collapse_messenger_bubble_twins pairs two rows of one Messenger message by sender, body and time, while this one takes the page's list of pictures still waiting and the time it covers."
 classification = "by_design"

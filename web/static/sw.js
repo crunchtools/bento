@@ -23,27 +23,34 @@ const CACHE_VERSION = "bento-shell-__BENTO_BUILD__";
 
 // The app shell. Kept in sync by hand with index.html / app.css / the vendored
 // PatternFly fonts. /api/* is deliberately absent — it must stay network-only.
+//
+// The versioned scripts/stylesheets carry the SAME ?v=__BENTO_BUILD__ the server stamps onto index.html,
+// so what we precache here is exactly what index.html will request -- a new build changes every URL, the
+// old cache's entries never match a new request, and a page can never run a MIX of old and new files
+// (a2795). Fonts/icons/manifest stay unversioned: they're not the scope-sharing JS bundle, and the
+// per-build cache name already drops them on activate. "?v=__BENTO_BUILD__" is substituted by the server.
 const SHELL_ASSETS = [
   "/",
   "/static/index.html",
-  "/static/app.css",
-  "/static/keymap.js",
-  "/static/idb.js",
-  "/static/cache.js",
-  "/static/app.js",
-  "/static/app-state.js",
-  "/static/app-helpers.js",
-  "/static/app-actions.js",
-  "/static/app-labels.js",
-  "/static/app-leftpane.js",
-  "/static/app-inbox.js",
-  "/static/app-thread.js",
-  "/static/app-compose.js",
-  "/static/app-picker.js",
-  "/static/app-settings.js",
-  "/static/app-settings-detail.js",
-  "/static/app-shell.js",
-  "/static/patternfly.min.css",
+  "/static/app.css?v=__BENTO_BUILD__",
+  "/static/keymap.js?v=__BENTO_BUILD__",
+  "/static/idb.js?v=__BENTO_BUILD__",
+  "/static/cache.js?v=__BENTO_BUILD__",
+  "/static/app.js?v=__BENTO_BUILD__",
+  "/static/app-state.js?v=__BENTO_BUILD__",
+  "/static/app-helpers.js?v=__BENTO_BUILD__",
+  "/static/app-actions.js?v=__BENTO_BUILD__",
+  "/static/app-labels.js?v=__BENTO_BUILD__",
+  "/static/app-leftpane.js?v=__BENTO_BUILD__",
+  "/static/app-inbox.js?v=__BENTO_BUILD__",
+  "/static/app-thread.js?v=__BENTO_BUILD__",
+  "/static/app-compose.js?v=__BENTO_BUILD__",
+  "/static/app-texts.js?v=__BENTO_BUILD__",
+  "/static/app-picker.js?v=__BENTO_BUILD__",
+  "/static/app-settings.js?v=__BENTO_BUILD__",
+  "/static/app-settings-detail.js?v=__BENTO_BUILD__",
+  "/static/app-shell.js?v=__BENTO_BUILD__",
+  "/static/patternfly.min.css?v=__BENTO_BUILD__",
   "/static/manifest.webmanifest",
   // Vendored fonts referenced by patternfly.min.css.
   "/static/assets/fonts/RedHatText/RedHatTextVF.woff2",

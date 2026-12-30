@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -64,6 +65,12 @@ class AppBase(_Base):
         # stale extension and show when it last checked in. Set on each long-poll.
         self._ext_version = ""
         self._ext_checkin = None
+        # A per-process id, new on every server start. The long-poll returns it so a content script can
+        # tell when the server it is talking to has restarted -- which a DB wipe or a restore-from-backup
+        # always entails -- and resync its whole view. Without this the client's in-memory "already sent"
+        # de-dup cache would keep suppressing re-posts of rows the server lost, so a wiped source never
+        # repopulated until the tab was reloaded by hand.
+        self._boot_id = secrets.token_hex(8)
         # One-shot: a Settings "Reload extension" click sets this; the next long-poll returns
         # reload:true and consumes it, so the extension reloads itself.
         self._ext_reload_requested = False
@@ -75,6 +82,7 @@ class AppBase(_Base):
         # the web UI's "Resync now" / Connectors -- and a curl from a dev seat -- trigger a sweep
         # on demand, instead of waiting for the alarm or a toolbar click.
         self._sweep_requested = None
+        self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
         # {version: last_seen_iso} for every extension build that has called in, so Settings can
         # show stale copies still polling and the gate can refuse them.
         self._ext_versions_seen = {}
@@ -106,8 +114,11 @@ class AppBase(_Base):
                 return Response(204, b"", "text/plain", _cors_headers(origin))
             # Record the extension version behind each request (the extension tags every call with
             # ?v=), so Settings can show which builds are live and the gate can refuse stale ones.
+            # EXCLUDE /static/ asset requests: those carry ?v=<shell build id> as the SW cache-buster
+            # (a2795 SW versioning), requested by the web page/worker and NEVER by the extension, so
+            # counting them would show the build id in Settings as a phantom extra extension copy.
             version = _str_param(query, "v", "")
-            if version:
+            if version and not path.startswith("/static/"):
                 self._ext_versions_seen[version] = datetime.now(UTC).isoformat()
                 # A current-version request is the heartbeat connection status reads from. Stamp it
                 # here (before the gate), so it reflects the live copy regardless of which endpoint
@@ -177,6 +188,11 @@ class AppBase(_Base):
     def _get(self, path: str, query: dict[str, list[str]]) -> Response:
         exact: dict[str, Callable[[], Response]] = {
             "/": self._index,
+            # index.html must be served through _index from BOTH paths so its ?v=<build id> asset URLs are
+            # stamped the same way (the SW precaches /static/index.html and the browser navigates to it): a raw
+            # /static/index.html would carry the literal ?v=__BENTO_BUILD__ and its scripts would miss the
+            # build-id-keyed precache offline, so a no-network reload painted the shell but no inbox (a2795).
+            "/static/index.html": self._index,
             # The service worker must be reachable at the root so its scope is the whole app; the
             # client registers "/sw.js". /static/sw.js resolves to the same handler so neither path
             # serves the raw, un-versioned file.
@@ -200,6 +216,12 @@ class AppBase(_Base):
             "/api/messages-mirror/recent": lambda: self._messages_mirror_recent(query),
             "/api/sends/pending": lambda: self._sends_pending(query),
             "/api/sends/pending-accounts": self._sends_pending_accounts,
+            "/api/gmail-drafts/pending": lambda: _json(
+                200, {"drafts": self._store.pending_gmail_drafts(_str_param(query, "account", ""))}
+            ),
+            "/api/gmail-drafts/pending-accounts": lambda: _json(
+                200, {"accounts": self._store.accounts_with_pending_gmail_drafts()}
+            ),
             "/api/sends/failures": lambda: self._sends_failures(query),
             "/api/gmail-labels/to-learn": lambda: self._gmail_labels_to_learn(query),
             "/api/bodies/pending": lambda: self._bodies_pending(query),
@@ -209,12 +231,14 @@ class AppBase(_Base):
             "/api/enumerate/pending-accounts": self._enumerate_pending_accounts,
             "/api/avatar": lambda: self._avatar(query),
             "/api/media": lambda: self._media(query),
+            "/api/attachment": lambda: self._attachment(query),
             "/api/avatars/email-pending": self._email_avatars_pending,
             "/api/avatars/email-stats": self._email_avatars_stats,
             "/api/brief": self._brief_get,
             "/api/models": lambda: self._api_models(query),
             "/api/folders": self._api_folders,
             "/api/drafts": lambda: _json(200, {"drafts": self._store.list_drafts()}),
+            "/api/messenger/recipients": self._messenger_recipients,
             "/api/accounts": self._api_accounts,
             "/api/labels": self._api_labels,
             "/api/settings": self._api_settings,
@@ -235,13 +259,17 @@ class AppBase(_Base):
     def _post(self, path: str, origin: str | None, body: bytes) -> Response:  # noqa: PLR0911 -- _post routes each POST path to its handler (one return per route)
         with_body: dict[str, Callable[[str | None, bytes], Response]] = {
             "/api/sweep": self._sweep,
+            "/api/messages/open": self._messages_open,
             "/api/ingest": self._ingest,
             "/api/reconcile": self._reconcile,
             "/api/inbox-truth": self._inbox_truth,
+            "/api/slack-unread": self._slack_unread,
             "/api/category-truth": self._category_truth,
             "/api/label-truth": self._label_truth,
             "/api/drafts-truth": self._drafts_truth,
+            "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
+            "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,
@@ -249,6 +277,7 @@ class AppBase(_Base):
             "/api/brief": self._brief_generate,
             "/api/drafts": self._draft_create,
             "/api/sends/report": self._sends_report,
+            "/api/gmail-drafts/report": self._gmail_drafts_report,
             "/api/gmail-labels/ids": self._gmail_label_ids,
             "/api/diag": self._diag,
             "/api/settings": self._settings_update,
@@ -279,7 +308,7 @@ class AppBase(_Base):
         return _json(404, {"error": "not found"})
 
     def _draft_action(self, rest: str, origin: str | None, body: bytes) -> Response:
-        """POST /api/drafts/<id>/ai, /arm, /send or /unqueue."""
+        """POST /api/drafts/<id>/ai, /arm, /send, /unqueue or /close."""
         draft_id, _, action = rest.partition("/")
         if action == "ai":
             return self._draft_ai(draft_id, origin)
@@ -291,6 +320,8 @@ class AppBase(_Base):
             draft_id_int = self._as_int(draft_id)
             draft = self._store.unqueue_draft(draft_id_int) if draft_id_int is not None else None
             return _json(200, draft, origin) if draft else _json(404, {"error": "no such draft"}, origin)
+        if action == "close":
+            return self._draft_close(draft_id, origin)
         return _json(404, {"error": "not found"}, origin)
 
     def _mutate(self, method: str, path: str, origin: str | None, body: bytes) -> Response:

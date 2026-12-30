@@ -7,9 +7,11 @@
   <!-- Bento-box favicon (SVG scales crisply from 16px up; a real lacquer box, not four squares). -->
   <link rel="icon" type="image/svg+xml" href="/static/assets/bento-logo.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/assets/icons/icon-192.png">
-  <!-- Only local assets. No CDN, no fonts fetched over the network. -->
-  <link rel="stylesheet" href="/static/patternfly.min.css">
-  <link rel="stylesheet" href="/static/app.css">
+  <!-- Only local assets. No CDN, no fonts fetched over the network. The ?v= build id (substituted by the
+       server, like sw.js's cache name) makes every deploy request fresh URLs, so a new index.html can never
+       pull an OLD cached script/stylesheet -- the page never runs a mix of old and new files (a2795). -->
+  <link rel="stylesheet" href="/static/patternfly.min.css?v=__BENTO_BUILD__">
+  <link rel="stylesheet" href="/static/app.css?v=__BENTO_BUILD__">
   <!-- Installable (PWA). Icons are provided by the integrator at the referenced
        paths; the manifest and service worker only reference them. theme-color
        matches the masthead (secondary background, #f2f2f2). -->
@@ -267,6 +269,8 @@
             <span class="bento-editor__label">To</span>
             <span class="pf-v6-c-form-control">
               <input id="editor-to" type="text" autocomplete="off" aria-label="To">
+              <!-- Known Messenger conversations for the New-message picker (a2795 M03); filled by the app. -->
+              <datalist id="editor-to-list"></datalist>
             </span>
           </label>
           <label class="bento-editor__row">
@@ -301,23 +305,26 @@
 
   </div>
 
-  <script src="/static/keymap.js" defer></script>
-  <script src="/static/idb.js" defer></script>
-  <script src="/static/cache.js" defer></script>
+  <!-- ?v=__BENTO_BUILD__ on every script: a per-build id (substituted server-side) so a deploy changes
+       every URL and the old cached copies are never served against a new index.html (a2795 mixed-bundle). -->
+  <script src="/static/keymap.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/idb.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/cache.js?v=__BENTO_BUILD__" defer></script>
   <!-- The web app, split by area (a2773). Classic scripts sharing one global scope; order matters:
        app.js (pure exported helpers) and app-state.js (shared state) come first, app-shell.js last. -->
-  <script src="/static/app.js" defer></script>
-  <script src="/static/app-state.js" defer></script>
-  <script src="/static/app-helpers.js" defer></script>
-  <script src="/static/app-actions.js" defer></script>
-  <script src="/static/app-labels.js" defer></script>
-  <script src="/static/app-leftpane.js" defer></script>
-  <script src="/static/app-inbox.js" defer></script>
-  <script src="/static/app-thread.js" defer></script>
-  <script src="/static/app-compose.js" defer></script>
-  <script src="/static/app-picker.js" defer></script>
-  <script src="/static/app-settings.js" defer></script>
-  <script src="/static/app-settings-detail.js" defer></script>
-  <script src="/static/app-shell.js" defer></script>
+  <script src="/static/app.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-state.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-helpers.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-actions.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-labels.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-leftpane.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-inbox.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-thread.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-compose.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-texts.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-picker.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-settings.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-settings-detail.js?v=__BENTO_BUILD__" defer></script>
+  <script src="/static/app-shell.js?v=__BENTO_BUILD__" defer></script>
 </body>
 </html>

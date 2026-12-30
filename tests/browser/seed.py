@@ -151,6 +151,10 @@ def seed(db_path: str) -> None:
         "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
         "VALUES (3, 'messages', 'messages', 'Messages', ' ', 1)"
     )
+    c.execute(
+        "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
+        "VALUES (4, 'messenger', 'messenger', 'Messenger', ' ', 1)"
+    )
 
     arow = c.execute("SELECT id FROM labels WHERE path = '@Action'").fetchone()
     act_id = arow[0] if arow else st.create_label("@Action").id
@@ -188,12 +192,12 @@ def seed(db_path: str) -> None:
         _insert_message(st, row)
 
     # A 2-message Slack DM so Move-to on Slack and the detail view can be exercised.
-    for j, (who, body) in enumerate([("Rhenshal", "ping on the thing"), ("Test", "on it, sending")]):
+    for j, (who, body) in enumerate([("Jparrish", "ping on the thing"), ("Test", "on it, sending")]):
         _insert_message(
             st,
             {
                 "message_id": f"slack:d{j}",
-                "thread_id": "slack:D07UWBY80QH",
+                "thread_id": "slack:D0ABC456",
                 "source": "slack",
                 "account": "slack",
                 "unread": 1 if j == 0 else 0,
@@ -201,8 +205,8 @@ def seed(db_path: str) -> None:
                 "from_address": "",
                 "subject": body,
                 "chip": "DM",
-                "to_line": "Rhenshal",  # the DM's other member, shown on the "to …" line
-                "permalink": f"https://slack.example.com/archives/D07UWBY80QH/p179700000000000{j}",
+                "to_line": "Jparrish",  # the DM's other member, shown on the "to …" line
+                "permalink": f"https://slack.example.com/archives/D0ABC456/p179700000000000{j}",
                 "label_ids": [],
                 "ts": f"2026-12-20T1{j}:00:00+00:00",
             },
@@ -322,6 +326,27 @@ def seed(db_path: str) -> None:
         },
     )
 
+    # An unread Messenger chat: opening one doesn't mark it read, so its toolbar offers that (a2795). Dated
+    # old and found by its unique "Unreadchat" token via search, like the channel post above.
+    _insert_message(
+        st,
+        {
+            "message_id": "messenger:Munread0",
+            "thread_id": "messenger:7001",
+            "source": "messenger",
+            "account": "messenger",
+            "unread": 1,
+            "from_name": "Robin Unreadchat",
+            "from_address": "",
+            "subject": "Unreadchat lunch on friday?",
+            "chip": "DM",
+            "to_line": "Robin Unreadchat",
+            "permalink": "",
+            "label_ids": [],
+            "ts": "2026-11-14T09:00:00+00:00",
+        },
+    )
+
     # A single long Gmail conversation (55 messages) so the thread view's paging is exercised: the
     # detail loads the newest page (50) with a "Load older" control, and one click brings the rest in.
     # Dated well before the other threads so it sorts to the bottom of the list, leaving the inbox
@@ -349,7 +374,7 @@ def seed(db_path: str) -> None:
     print(
         f"seeded 52 gmail + 1 long gmail thread ({LONG_THREAD_MESSAGES} msgs) + 1 slack DM (2 msgs)"
         f" + 1 messages DM (2 msgs) + 1 messages photo + 1 solo slack DM + 1 solo messages DM"
-        f" + 1 slack channel post (no recipient);"
+        f" + 1 slack channel post (no recipient) + 1 unread messenger DM;"
         f" @Action id {act_id} Acme id {acme}"
     )
 

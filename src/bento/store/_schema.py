@@ -75,6 +75,30 @@ CREATE TABLE IF NOT EXISTS messages (
     -- worklist instead of being re-requested every cycle forever (the empty-body retry loop). Added
     -- by migration.
     , body_misses INTEGER NOT NULL DEFAULT 0
+    -- Messenger message-request classification: '' for an ordinary conversation, 'request' for one in
+    -- the "You may know" requests folder, 'spam' for the Spam tab. A non-'' value keeps the thread out of
+    -- the main inbox and the unread counts; it surfaces only under the Messenger Requests filter. Added by
+    -- migration.
+    , request TEXT NOT NULL DEFAULT ''
+    -- 1 when this is an end-to-end-encrypted Messenger conversation (its links are /e2ee/t/<id>).
+    -- Messenger only takes a spam REPORT on e2ee chats, so the UI greys "Report spam" off e2ee and the
+    -- server refuses the action; '0' for every other source and for non-e2ee Messenger. Added by migration.
+    , e2ee INTEGER NOT NULL DEFAULT 0
+    -- The text of the message this one is a reply to (Messenger "You replied to …" / a quoted bubble), so the
+    -- reader can show a small quote above the reply. '' when the message is not a reply. Added by migration.
+    , reply_to TEXT NOT NULL DEFAULT ''
+    -- JSON list of {kind, url, title}: the video, voice clip, file or shared link a Messenger bubble carries.
+    -- '' when none. Added by migration.
+    , media TEXT NOT NULL DEFAULT ''
+    -- 1 when this Gmail message's real source is stored and it holds files but no text, so its empty body is
+    -- the whole truth and the body backfill must not ask for it again. Added by migration.
+    , files_only INTEGER NOT NULL DEFAULT 0
+    -- 1 when this was a Gmail draft and no longer is: sent, edited (Gmail gives each edit a new id) or
+    -- discarded. Never filed as Sent, and removed once Gmail confirms it is gone. Added by migration.
+    , former_draft INTEGER NOT NULL DEFAULT 0
+    -- 1 when a Google Messages bubble went as plain SMS/MMS, which can't be quoted in a reply; 0 for RCS, for
+    -- the list's preview row and for every other source. Added by migration.
+    , sms INTEGER NOT NULL DEFAULT 0
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a
@@ -98,6 +122,9 @@ CREATE TABLE IF NOT EXISTS media (
     data         BLOB NOT NULL,
     created_at   TEXT NOT NULL DEFAULT ''
 );
+-- The Google Messages "one bubble, one conversation" check looks a bubble's id suffix up on every ingest.
+CREATE INDEX IF NOT EXISTS idx_messages_bubble_suffix
+    ON messages(substr(message_id, length(thread_id) + 3)) WHERE source = 'messages';
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
 -- Serves the latest-message-per-thread lookup in list_threads: an index seek per
@@ -245,6 +272,10 @@ CREATE TABLE IF NOT EXISTS actions (
     attempts      INTEGER NOT NULL DEFAULT 0,      -- Gmail REFUSALS that came back; failed at ACTION_MAX_ATTEMPTS
     retries       INTEGER NOT NULL DEFAULT 0,      -- transient holds (tab not ready); failed at ACTION_MAX_RETRIES
     retry_after   TEXT NOT NULL DEFAULT '',        -- a transient hold is not handed out again before this (backoff)
+    held_since    TEXT NOT NULL DEFAULT '',        -- when tab-not-ready holding FIRST began; '' until the first hold.
+                                                   -- The ACTION_RETRY_WINDOW ages from here, not created_at, so an
+                                                   -- action that sat queued through a Messages-mirror transport hold
+                                                   -- (dry_run, or no tab open) is not age-failed on its first tab-wait.
     result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
@@ -301,11 +332,18 @@ CREATE TABLE IF NOT EXISTS drafts (
     kind            TEXT NOT NULL DEFAULT 'compose',  -- reply | reply_all | forward | compose
     thread_id       TEXT NOT NULL DEFAULT '',   -- Bento thread replied to ('' for a fresh compose)
     gmail_thread_id TEXT NOT NULL DEFAULT '',   -- for opening/threading in Gmail
-    slack_channel   TEXT NOT NULL DEFAULT '',   -- for a Slack reply
+    -- Slack reply guard target: a channel-thread root ts, or a DM/group-DM conversation id.
+    slack_channel   TEXT NOT NULL DEFAULT '',
+    -- The Slack conversation id to open (C/D/G…) so Bento navigates the tab there itself. Added by the migration.
+    slack_conv_id   TEXT NOT NULL DEFAULT '',
     to_addr         TEXT NOT NULL DEFAULT '',
     cc_addr         TEXT NOT NULL DEFAULT '',
     subject         TEXT NOT NULL DEFAULT '',
     body            TEXT NOT NULL DEFAULT '',
+    -- The source_message_id of the specific bubble a chat reply targets (Messenger "Reply to" a bubble,
+    -- a2795 M04); '' for a plain reply into the thread. The extension drives Messenger's own Reply on that
+    -- bubble so the sent message quotes it. Added to existing dbs by the migration.
+    reply_to_message_id TEXT NOT NULL DEFAULT '',
     state           TEXT NOT NULL DEFAULT 'draft',  -- draft | queued | sending | sent | failed
     send_token      TEXT NOT NULL DEFAULT '',   -- one-time arm token; send_draft requires it
     result          TEXT NOT NULL DEFAULT '',   -- error detail when a send fails
@@ -313,6 +351,46 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
+-- The high-water mark of the largest authoritative Messenger Chats-list walk ever accepted, per account
+-- (a2795 A01). The server refuses an inbox sweep from a walk whose count is below this minus a margin -- a
+-- shrunk/stalled/partial walk, including one from a second tab that only saw a fraction of the list -- so a
+-- complete walk's bar is remembered across tabs and reloads, which a per-tab in-memory counter could not do.
+CREATE TABLE IF NOT EXISTS messenger_sweep_state (
+    account    TEXT PRIMARY KEY,
+    high_water INTEGER NOT NULL DEFAULT 0,
+    -- Before a bar exists, the first complete walk is only a CANDIDATE (count + when): the first sweep waits
+    -- for a SECOND complete walk >= 10 minutes later that agrees within the margin, so a half-rendered first
+    -- walk is never trusted on its own (a2795 A01 first-walk gap). Cleared once the bar is set.
+    candidate_count INTEGER NOT NULL DEFAULT 0,
+    candidate_at    TEXT NOT NULL DEFAULT ''
+);
+
+-- Threads that lost their LAST message (re-threaded away, or dropped by a contamination repair). The change
+-- feed derives its upserts/tombstones from the latest row of each thread, so an EMPTIED thread has nothing to
+-- scan and would never be reported -- a client (a phone) would keep the now-empty conversation forever. A row
+-- here records that departure with a change instant, so sync_delta emits it as a tombstone for any cursor older
+-- than deleted_at; it is cleared the moment a message is stored under that thread_id again (a2795).
+CREATE TABLE IF NOT EXISTS thread_tombstones (
+    thread_id  TEXT PRIMARY KEY,
+    account    TEXT NOT NULL,
+    deleted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_tombstones_feed ON thread_tombstones(account, deleted_at);
+
+-- The copy of an unsent Bento reply in Gmail's Drafts (a2821). Only drafts Bento made are ever in here, and it
+-- outlives the Bento draft until the copy has been discarded. See store/gmail_drafts.py.
+CREATE TABLE IF NOT EXISTS gmail_drafts (
+    id              INTEGER PRIMARY KEY,
+    draft_id        INTEGER UNIQUE,             -- the Bento draft; NULL once that is discarded or sent
+    account         TEXT NOT NULL,
+    gmail_thread_id TEXT NOT NULL,
+    gmail_id        TEXT NOT NULL UNIQUE,       -- Gmail's own id for it ("msg-a:r..."), which edits don't change
+    content         TEXT NOT NULL,              -- what Bento last wrote or will write: JSON [to, cc, subject, body]
+    state           TEXT NOT NULL DEFAULT 'save',  -- save | saved | discard | left | failed
+    turn            INTEGER NOT NULL DEFAULT 0, -- goes up with each change Scott makes
+    saved_ms        INTEGER NOT NULL DEFAULT 0, -- the time stamp Bento last gave it in Gmail
+    tried_ms        TEXT NOT NULL DEFAULT '[]'  -- JSON: stamps handed out since, for writes not reported back
+);
 """
 
 _FTS_SCHEMA = """

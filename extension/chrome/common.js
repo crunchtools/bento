@@ -31,7 +31,7 @@ var RELOAD_SELF_DELAY_MS = 2000;
 
 // Google Messages' web client allows exactly one active web session, so reloading its tab risks
 // evicting Scott's pairing (issue #46) -- background.js already keeps MESSAGES_MATCH out of
-// reloadMailTabs and the orphan sweep for that reason. The content script's own self-reload must
+// refreshOpenTabs and the orphan sweep for that reason. The content script's own self-reload must
 // honour the same rule, so this host never self-reloads: its pipeline re-opens when the worker
 // re-injects common.js on the next scrape poke after the restart (or on Scott's manual refresh),
 // without a page reload.
@@ -54,11 +54,187 @@ function planAfterPoll(pollResult, hostname) {
   return { relayReload: false, reloadPage: false, repoll: true };
 }
 
+// Pace a wait from the SERVICE WORKER rather than a page timer. Chrome's intensive timer throttling clamps a
+// chained setTimeout (chain depth >= 5) in a background tab hidden over 5 minutes to about once a MINUTE, which
+// stretched the chat backfill's poll loops to tens of minutes and wedged it (a2795 M22). The worker is not
+// tab-throttled, so it replies after its OWN setTimeout(ms) and the wait runs at real wall-clock time even while
+// this tab is throttled. Any content script's background poll loop (Messenger today; Messages, Slack, LinkedIn as
+// they adopt it) should pace with this instead of setTimeout. Falls back to a page timer only when the worker
+// channel is unavailable, so a wait never hangs. Module-scope (not in the IIFE) so node:test can cover it.
+function bgTick(ms) {
+  return new Promise(function (resolve) {
+    try {
+      chrome.runtime.sendMessage({ type: "BENTO_BG_TICK", ms: ms }, function () {
+        void chrome.runtime.lastError; // the worker replied (or the channel closed); either way the wait is over
+        resolve();
+      });
+    } catch (e) {
+      void e;
+      setTimeout(resolve, ms); // no worker channel (orphaned/suspended): a page timer is better than hanging
+    }
+  });
+}
+
+// --- Inline media capture (shared by every chat source) --------------------------------------------------
+// One conversation mirror renders an attachment's image in the page (the app already decrypted/drew it); Bento
+// reads those bytes and files them in its own media table so the reader shows them inline offline. The capture
+// is source-neutral -- Google Messages and Facebook Messenger share it (a2795) -- so it lives here, once.
+
+// One rendered image's src, but only a same-origin blob:/data: one (what the app decrypted in page), or one on the
+// app's own image servers when the source names them in ``cdn`` (a regex). "" to skip.
+function photoSrc(img, cdn) {
+  var src = img.currentSrc || img.src || "";
+  return /^(blob|data):/.test(src) || (cdn && cdn.test(src)) ? src : "";
+}
+
+// Read one rendered image's bytes as base64 (no data: prefix) with its mime, capped at ``maxBytes``. Best-effort:
+// resolves null on anything not safely capturable (not an image, over-cap, fetch failed); never rejects, and
+// never logs a byte or a URL. No cookie, login or referrer is ever sent with it.
+function capturePhoto(img, maxBytes, cdn) {
+  return new Promise(function (resolve) {
+    fetch(photoSrc(img, cdn), { credentials: "omit", referrerPolicy: "no-referrer" })
+      .then(function (r) { return r.ok ? r.blob() : null; })
+      .then(function (blob) {
+        if (!blob || !blob.type || blob.type.indexOf("image/") !== 0 || blob.size > maxBytes) {
+          resolve(null);
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var out = String(reader.result || "");
+          var comma = out.indexOf(",");
+          resolve(comma >= 0 ? { mime: blob.type, data: out.slice(comma + 1) } : null);
+        };
+        reader.onerror = function () { resolve(null); };
+        reader.readAsDataURL(blob);
+      })
+      .catch(function (err) { void err; resolve(null); });
+  });
+}
+
+// Counts-only diagnostic for a photo-capture pass: how many images were tried and how many yielded bytes, so a
+// broken capture path is observable without logging a URL or a byte. ``type`` names the source's pass.
+function sendPhotoDiag(type, attempted, captured, skipped) {
+  if (!attempted) return;
+  chrome.runtime.sendMessage(
+    {
+      type: "BENTO_DIAG",
+      diag: {
+        type: type,
+        attempted: attempted,
+        captured: captured,
+        failed: attempted - captured,
+        skipped: skipped || 0,
+        host: location.host
+      }
+    },
+    function () { void chrome.runtime.lastError; }
+  );
+}
+
+// enrich hook body shared by every source's scrape: attach captured image bytes to the rows about to be sent.
+// ``opts`` = {refs (map of source_message_id -> [img]), mediaId(id,index), maxPerMsg, maxPerBatch, maxBytes,
+// diagType, skipped, and optionally cdn (see photoSrc) and maxTotal, the most base64 characters in one batch}. Flattens to a task list capped per-message AND per-batch, captures SERIALLY so an
+// image-heavy sweep can't burst many simultaneous fetches, mutates rows in place, and always resolves so a
+// capture failure never drops the batch. A re-walk re-runs it, so stored messages pick up media (idempotent,
+// content-addressed). Counts-only: never a byte or a URL.
+function enrichPhotos(rows, opts) {
+  var tasks = [];
+  for (var i = 0; i < rows.length && tasks.length < opts.maxPerBatch; i++) {
+    var imgs = opts.refs[rows[i].source_message_id];
+    if (!imgs || !imgs.length) continue;
+    rows[i].photos = rows[i].photos || [];
+    var n = Math.min(imgs.length, opts.maxPerMsg);
+    for (var j = 0; j < n && tasks.length < opts.maxPerBatch; j++) {
+      tasks.push({ row: rows[i], img: imgs[j], index: j });
+    }
+  }
+  if (!tasks.length) return Promise.resolve();
+  var attempted = 0;
+  var captured = 0;
+  var total = 0;
+  return tasks
+    .reduce(function (chain, t) {
+      return chain.then(function () {
+        if (opts.maxTotal && total >= opts.maxTotal) return undefined;
+        attempted++;
+        return capturePhoto(t.img, opts.maxBytes, opts.cdn).then(function (p) {
+          if (p) {
+            captured++;
+            total += p.data.length;
+            t.row.photos.push({ id: opts.mediaId(t.row.source_message_id, t.index), mime: p.mime, data: p.data });
+          }
+        });
+      });
+    }, Promise.resolve())
+    .then(function () {
+      sendPhotoDiag(opts.diagType, attempted, captured, opts.skipped);
+      for (var k = 0; k < rows.length; k++) {
+        if (rows[k].photos && !rows[k].photos.length) delete rows[k].photos;
+      }
+    });
+}
+
+// Content-based fingerprint so we only forward new or changed rows. Google Messages adds the unread
+// flag, the sender and the reactions, which come and go on an old text: its one row per conversation is rewritten in place, so a text read on the phone
+// changes nothing else, and without the flag Bento kept showing it unread (a2819). Other sources keep the
+// shorter fingerprint, because a Gmail row that looks changed re-fetches its full source.
+function rowSignature(source, msg) {
+  var parts = [
+    source,
+    msg.source_message_id || "",
+    msg.subject || "",
+    msg.snippet || "",
+    msg.date || ""
+  ];
+  if (source === "messages" || source === "linkedin") parts.push(msg.from_address || "");
+  if (source === "messages" || source === "messenger" || source === "linkedin") {
+    parts.push(JSON.stringify(msg.reactions || []));
+  }
+  // A text's place in its minute is known only once the minute is whole; it goes again then (a2819).
+  if (source === "messages" && (msg.source_message_id || "").charAt(0) === "M") parts.push(msg.ts || "");
+  // A share's card, a quoted message or a picture can draw after its row was first read; the row goes again then
+  // (a2795).
+  if (source === "messenger") parts.push(JSON.stringify(msg.media || []), msg.reply_to || "", msg.pictures || "");
+  // Read or unread is part of a chat list row's state; Gmail's and Slack's reach Bento by their own reads.
+  if (source === "messages" || source === "messenger" || source === "linkedin") parts.push(msg.unread ? "unread" : "");
+  return parts.join("|");
+}
+
+// What the de-dup cache files a row under. A chat list row ("L…") is its conversation's latest state, so it goes
+// under the conversation and only the state it was LAST in is held back: read, then unread, then read again is a
+// change each time (a2819). So is a Google Messages or LinkedIn message, whose reactions come and go. Everything
+// else keeps one entry per state ever sent, because the page draws one message in more than one state with nothing
+// changed:
+// - Gmail: a message listed in two views. Its read state and labels come from the inbox read, not from here.
+// - Slack: a message in both the channel and its thread pane, which file it under different threads.
+// - a Messenger bubble: drawn before its card, every time it scrolls back in. Only its reactions go by the last state.
+function seenKey(source, msg) {
+  var id = msg.source_message_id || "";
+  var chat = source === "messages" || source === "messenger" || source === "linkedin";
+  if (chat && id.charAt(0) === "L" && msg.source_thread_id) return "L" + msg.source_thread_id;
+  if (source === "messenger") return rowSignature(source, Object.assign({}, msg, { reactions: [] }));
+  return chat && id ? id : rowSignature(source, msg);
+}
+
+// Whether an error means this content script was orphaned: the extension reloaded out from under it, so
+// every chrome.* call throws from now on and the script must stop for good.
+function isContextInvalidated(err) {
+  return /extension context invalidated/i.test(String((err && err.message) || err || ""));
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    isContextInvalidated: isContextInvalidated,
+    rowSignature: rowSignature,
+    seenKey: seenKey,
     planAfterPoll: planAfterPoll,
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
+    bgTick: bgTick,
+    photoSrc: photoSrc,
+    capturePhoto: capturePhoto,
+    enrichPhotos: enrichPhotos,
   };
 }
 
@@ -69,9 +245,23 @@ if (typeof module !== "undefined" && module.exports) {
   // requiring the file never touches window.
   if (typeof window === "undefined") return;
 
+  // True once this copy's extension is gone: its runtime.id throws or is undefined then. Reads the runtime
+  // this copy STARTED with, so an orphan never mistakes a replacement's live connection for its own.
+  var ownRuntime = chrome.runtime;
+  function isContextGone() {
+    try {
+      return !ownRuntime || !ownRuntime.id;
+    } catch (e) {
+      return true;
+    }
+  }
+
   // Re-injection guard: the service worker may inject these files into a tab
-  // that already loaded them from the manifest. Run once per world.
-  if (window.Bento) return;
+  // that already loaded them from the manifest. One LIVE copy per world: a copy
+  // that has shut down, or whose extension was reloaded, does not block its replacement,
+  // and neither does one from a build too old to have alive().
+  if (window.Bento && window.Bento.alive && window.Bento.alive()) return;
+  var orphaned = false;
 
   var MAX_ROWS = 200;
   var OBSERVER_DEBOUNCE_MS = 600;
@@ -105,15 +295,21 @@ if (typeof module !== "undefined" && module.exports) {
     return root ? root.querySelector(sel) : null;
   }
 
-  // Content-based fingerprint so we only forward new or changed rows.
-  function rowSignature(source, msg) {
-    return [
-      source,
-      msg.source_message_id || "",
-      msg.subject || "",
-      msg.snippet || "",
-      msg.date || ""
-    ].join("|");
+  // First clickable control under `root` whose accessible label (aria-label,
+  // title, or text) matches `re` and not `excludeRe` (optional), else null.
+  // Both chat content scripts use it to find the app's OWN row/menu controls by
+  // label before actuating one -- never to synthesise a control it doesn't offer.
+  function controlMatching(root, re, excludeRe) {
+    if (!root || !root.querySelectorAll) return null;
+    var els = root.querySelectorAll(
+      "button,[role='menuitem'],[role='menuitemcheckbox'],[role='button'],a"
+    );
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var label = (el.getAttribute("aria-label") || el.getAttribute("title") || el.textContent || "").trim();
+      if (re.test(label) && !(excludeRe && excludeRe.test(label))) return el;
+    }
+    return null;
   }
 
   // Wire the page-side triggers for one source. `scrapeAll` returns
@@ -126,23 +322,20 @@ if (typeof module !== "undefined" && module.exports) {
     var debounceTimer = null;
     var observer = null;
     var stopped = false;
+    // The server's per-process id from the last long-poll. When it changes, the server has restarted --
+    // which a DB wipe or restore always entails -- so a full re-send reconciles our view with its (the
+    // de-dup cache below would otherwise keep suppressing rows the server lost). null until first seen.
+    var bootId = null;
 
     // An orphaned content script -- one left in a Gmail/Slack tab that was open across an extension
-    // update -- loses its connection to the (now replaced) service worker. chrome.runtime.id throws
-    // or is undefined once that happens. Such a script must shut down completely rather than keep
-    // long-polling Bento forever: before this guard, orphans were the "extra copies" hammering the
-    // 426 gate. Checked before every poll/fetch; also tripped by a 426 (that copy is stale).
-    function isContextGone() {
-      try {
-        return !chrome.runtime || !chrome.runtime.id;
-      } catch (e) {
-        return true;
-      }
-    }
-
+    // update -- loses its connection to the (now replaced) service worker. Such a script must shut down
+    // completely rather than keep long-polling Bento forever: before this guard, orphans were the "extra
+    // copies" hammering the 426 gate. isContextGone is checked before every poll/fetch; a 426 (that copy
+    // is stale) and an "Extension context invalidated" throw trip it too.
     function shutdown() {
       if (stopped) return;
       stopped = true;
+      orphaned = orphaned || isContextGone();
       try {
         if (observer) observer.disconnect();
       } catch (e) {
@@ -160,7 +353,19 @@ if (typeof module !== "undefined" && module.exports) {
     // its (non-inbox) membership -- the content fingerprint does not include the view, so
     // de-dup would otherwise drop it. Re-fetching its full source is pointless (the server
     // keeps the stored eml), so enrichment is skipped to keep the sweep fast and light.
-    function syncNow(manual, forceAll, reconcile) {
+    // `onStored`, optional, is told whether Bento stored every row this pass sent; `withExtras` enriches
+    // the rows even on a forceAll pass.
+    function syncNow(manual, forceAll, reconcile, onStored, withExtras) {
+      try {
+        scrapeAndSend(manual, forceAll, reconcile, onStored, withExtras);
+      } catch (err) {
+        if (!isContextInvalidated(err)) throw err;
+        orphaned = true;
+        shutdown();
+      }
+    }
+
+    function scrapeAndSend(manual, forceAll, reconcile, onStored, withExtras) {
       // An orphaned script (extension updated out from under this tab) must not scrape or send.
       if (stopped || isContextGone()) { shutdown(); return; }
       // Default reconcile to true for ordinary scrapes; the sweep passes false on inbox pages.
@@ -170,15 +375,21 @@ if (typeof module !== "undefined" && module.exports) {
       // empty inbox.
       var scraped = scrapeAll();
       var fresh = [];
+      var drawn = Object.create(null); // key -> the states it is drawn in on this pass; two at once is no change
       for (var i = 0; i < scraped.messages.length; i++) {
         var sig = rowSignature(source, scraped.messages[i]);
-        if (!forceAll && seen[sig]) continue;
-        seen[sig] = true;
-        fresh.push(scraped.messages[i]);
+        var key = seenKey(source, scraped.messages[i]);
+        var states = drawn[key] || (drawn[key] = Object.create(null));
+        if (forceAll || !(states[sig] || (seen[key] && seen[key][sig]))) fresh.push(scraped.messages[i]);
+        states[sig] = true;
       }
+      Object.assign(seen, drawn);
       // A manual "sync now" still reports back (so the worker can confirm it);
       // automatic ticks with nothing new stay silent.
-      if (!fresh.length && !manual && !forceAll) return;
+      if (!fresh.length && !manual && !forceAll) {
+        if (onStored) onStored(true); // all of it was sent before
+        return;
+      }
 
       function send() {
         chrome.runtime.sendMessage(
@@ -189,16 +400,22 @@ if (typeof module !== "undefined" && module.exports) {
             account_name: scraped.account_name || "",
             messages: fresh,
             labels: scraped.labels || [],
+            undownloaded: scraped.undownloaded || null,
             view: scraped.view || "",
             // reconcile:false on a paged inbox page -- the sweep reconciles once at the end
             // over the complete set, so no single page archives the rest.
             reconcile: reconcile,
             manual: !!manual
           },
-          function () {
-            // Reading lastError clears the "no response" warning; the worker
-            // handles the result and needs no reply here.
+          function (reply) {
+            // Reading lastError clears the "no response" warning.
             void chrome.runtime.lastError;
+            // The batch was lost (Bento down or refusing): forget it was sent, so the next pass re-sends it.
+            // A Messages batch is answered only once stored, so there no answer means lost too (a2819).
+            if ((reply && reply.ok === false) || (!reply && (source === "messages" || source === "linkedin"))) {
+              fresh.forEach(function (row) { delete seen[seenKey(source, row)]; });
+            }
+            if (onStored) onStored(!!reply && reply.ok === true && reply.stored === fresh.length);
           }
         );
       }
@@ -206,7 +423,7 @@ if (typeof module !== "undefined" && module.exports) {
       // Enrich the fresh rows (if the source asked for it) before sending; send
       // regardless of enrich success so a failed enrichment never drops a batch.
       // A forceAll (sweep) send skips enrichment -- see syncNow's note.
-      if (enrich && fresh.length && !forceAll) {
+      if (enrich && fresh.length && (!forceAll || withExtras)) {
         enrich(fresh).then(send, send);
       } else {
         send();
@@ -219,7 +436,7 @@ if (typeof module !== "undefined" && module.exports) {
     // a paged inbox page so the server does not reconcile off it.
     window.Bento.syncNow = function (opts) {
       opts = opts || {};
-      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false);
+      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false, opts.onStored, !!opts.enrich);
     };
 
     function schedule() {
@@ -236,6 +453,19 @@ if (typeof module !== "undefined" && module.exports) {
       childList: true,
       subtree: true
     });
+
+    // This is the tab Bento works through: keep it from being frozen. Chrome doesn't freeze a page that holds a Web Lock,
+    // and one taken here counts as the page's own. It is held until the page goes, and nothing ever waits for it.
+    var kept = false;
+    chrome.runtime.onMessage.addListener(function (message) {
+      if (!message || message.type !== "BENTO_KEEP_RUNNING" || kept || isMessagesHost(location.hostname)) return;
+      kept = true;
+      navigator.locks.request("keep-running-" + Math.random().toString(36).slice(2), function () { return new Promise(function () {}); })
+        .catch(function (err) { kept = false; console.warn("Bento: couldn't keep this tab running", err); });
+    });
+    try {
+      chrome.runtime.sendMessage({ type: "BENTO_PAGE_READY" }, function () { void chrome.runtime.lastError; });
+    } catch (e) { void e; } // an old script after an extension update: the page is about to be reloaded
 
     // Trigger 2: the service worker pokes us (periodic alarm, manual toolbar
     // click) -> immediate sync.
@@ -293,6 +523,15 @@ if (typeof module !== "undefined" && module.exports) {
         })
         .then(function (data) {
           if (data === null) return; // outdated (426): stopped, do not re-poll
+          // Server restart detection: on a changed boot id (a wipe/restore/restart), re-send every
+          // scraped row once, bypassing the de-dup cache, so a server that lost rows repopulates on its
+          // own instead of waiting for a manual tab reload. The first sighting just records the id.
+          if (data && data.boot_id) {
+            if (bootId !== null && bootId !== data.boot_id) {
+              syncNow(false, true, true); // forceAll: ignore the "already sent" cache, reconcile the lot
+            }
+            bootId = data.boot_id;
+          }
           if (data && data.sync) {
             syncNow(false);
             // A Bento Refresh also kicks the worker to run a quick add-only inbox-truth pass, so new
@@ -326,6 +565,12 @@ if (typeof module !== "undefined" && module.exports) {
               void sweepErr;
             }
           }
+          // Scott pressed "Open in Google Messages": the worker brings the tab he already has forward.
+          if (data && data.open_messages) {
+            chrome.runtime.sendMessage({ type: "BENTO_OPEN_MESSAGES", conversation: data.open_messages }, function () {
+              void chrome.runtime.lastError;
+            });
+          }
           // Self-update: the server says a newer build is served (or Scott asked). Relay it to the
           // worker (which reloads the extension), then reload THIS page ourselves rather than re-poll
           // into an orphaned death -- the page-driven reload is what brings the worker back when
@@ -348,6 +593,7 @@ if (typeof module !== "undefined" && module.exports) {
           }
         })
         .catch(function (err) {
+          if (isContextInvalidated(err)) { orphaned = true; shutdown(); return; }
           console.warn("Bento: sync/wait poll failed", err);
           setTimeout(longPoll, SYNC_ERROR_BACKOFF_MS);
         });
@@ -363,6 +609,12 @@ if (typeof module !== "undefined" && module.exports) {
     text: text,
     attr: attr,
     q: q,
+    controlMatching: controlMatching,
+    bgTick: bgTick,
+    photoSrc: photoSrc,
+    capturePhoto: capturePhoto,
+    enrichPhotos: enrichPhotos,
+    alive: function () { return !orphaned && !isContextGone(); },
     start: start
   };
 })();

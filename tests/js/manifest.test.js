@@ -31,7 +31,6 @@ test("manifest content_scripts cover every supported source host", () => {
     "app.slack.com",
     "messages.google.com",
     "www.messenger.com",
-    "www.linkedin.com/messaging",
   ]) {
     assert.ok(
       matches.some((pat) => pat.includes(host)),

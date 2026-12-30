@@ -564,7 +564,10 @@ def normalize_reactions(value: object) -> str:  # noqa: C901 -- normalize_reacti
         except (ValueError, TypeError):
             count = 1
         count = max(count, 1)
-        out.append({"emoji": emoji, "count": count})
+        entry: dict[str, object] = {"emoji": emoji, "count": count}
+        if item.get("mine") is True:
+            entry["mine"] = True  # a source that says whose it is (Slack)
+        out.append(entry)
     if not out:
         return ""
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
@@ -580,3 +583,81 @@ def reactions_to_list(stored: str) -> list[dict[str, object]]:
     except (ValueError, TypeError):
         return []
     return parsed if isinstance(parsed, list) else []
+
+
+def _reaction_count(entry: dict[str, object]) -> int:
+    """The aggregate count on a reaction entry, defaulting to 1 for a missing or malformed value. Pure."""
+    raw = entry.get("count", 1)
+    try:
+        return int(raw) if isinstance(raw, (int, str)) else 1
+    except (ValueError, TypeError):
+        return 1
+
+
+def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "messenger") -> str:
+    """Apply Scott's own add or removal of ``emoji`` to a stored reactions JSON string, local-first: the
+    pill changes in Bento the instant he clicks, before the Messenger mirror confirms (batch 11). On add,
+    bump that emoji's count (or append it at count 1) and mark the entry his own (``mine``) -- and, since
+    Messenger allows one reaction per person per message, drop his ``mine`` off any OTHER emoji and
+    decrement it (the new reaction REPLACES the old one, a2795 C02). On Slack his other reactions stay: there
+    one person may add several to a message. On remove, decrement that emoji and
+    drop the entry at zero. A missing emoji on remove, or a malformed store, leaves the set unchanged.
+    Returns the new compact JSON ("" when empty). Pure; the harvested bubble reconciles it later."""
+    emoji = (emoji or "").strip()
+    out: list[dict[str, object]] = []
+    found = False
+    for item in reactions_to_list(stored):
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        count = _reaction_count(entry)
+        if emoji and entry.get("emoji") == emoji:
+            found = True
+            if remove:
+                if count - 1 <= 0:
+                    continue  # that was the only one -> drop the pill
+                entry["count"] = count - 1
+                entry.pop("mine", None)
+            elif not entry.get("mine"):
+                entry["count"] = count + 1
+                entry["mine"] = True
+        elif source != "slack" and not remove and entry.get("mine"):
+            # His one reaction moves to the new emoji: clear the old ownership and its count, dropping the
+            # pill if he was the only one on it.
+            entry.pop("mine", None)
+            if count - 1 <= 0:
+                continue
+            entry["count"] = count - 1
+        out.append(entry)
+    if emoji and not remove and not found:
+        out.append({"emoji": emoji, "count": 1, "mine": True})
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else ""
+
+
+def preserve_own_reactions(scraped: str, existing: str) -> str:
+    """Carry Scott's ``mine`` flag from the ``existing`` stored reactions onto a freshly ``scraped`` aggregate
+    (a2795): a full bubble harvest reports only aggregate counts, with no ownership, so overwriting with it
+    alone forgot which reaction was his and the web picker then re-added instead of removing it. For each
+    emoji still present in the scrape that he owned before, re-mark it ``mine``. An emoji gone from the scrape
+    (he cleared it on Messenger) stays gone -- the authoritative read wins. Returns the merged compact JSON;
+    ``scraped`` unchanged when it carries no owned emoji. Pure."""
+    owned = {
+        str(item.get("emoji"))
+        for item in reactions_to_list(existing)
+        if isinstance(item, dict) and item.get("mine") and item.get("emoji")
+    }
+    if not owned:
+        return scraped
+    out: list[dict[str, object]] = []
+    changed = False
+    for item in reactions_to_list(scraped):
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if entry.get("emoji") in owned and not entry.get("mine"):
+            entry["mine"] = True
+            changed = True
+        out.append(entry)
+    if not changed:
+        return scraped
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else ""

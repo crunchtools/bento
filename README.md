@@ -136,11 +136,16 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   [Messenger](https://www.messenger.com/). It reads the tabs you already
   have open using your browser's own session and posts only the message fields to
   `127.0.0.1:8765`; **no session cookie or token is ever pulled into a file** (constitution
-  A3/P1, spec §6.1). The server composes the stored `.eml` from them. **Messages is read +
-  triage**: your SMS/RCS conversations come into Bento one card per contact or group, photos in
+  A3/P1, spec §6.1). The server composes the stored `.eml` from them. **Messages is read,
+  triage and reply**: your SMS/RCS conversations come into Bento one card per contact or group, photos in
   a text show inline in the reader, and archiving or read-marking a text can mirror back into
   the Messages web client (a setting, off by default) through the tab you already have open.
-  Bento never sends a text and never opens or reloads that tab (it has one web session); text
+  While you aren't using that tab, Bento opens your conversations in it one at a time to collect their
+  history, but never one with unread texts. Turning the Google Messages account off in Settings stops it.
+  Write a text in the box under its conversation and press Send: Bento puts it in that same tab, only after the
+  page proves the right conversation is open, and brings the tab forward for you to press Send there, which Google
+  Messages only accepts from a person. Bento calls it sent once it shows up in the conversation. A text that
+  didn't go says why, with Retry, Edit and Dismiss. Bento never opens or reloads that tab (it has one web session); text
   and phone numbers never reach a log, and text summaries use the personal model only. See
   `specs/002-google-messages/`. **Messenger is read-only**: your conversations come into Bento
   one card per contact or group, sent and received lines both show, and deleting or archiving a

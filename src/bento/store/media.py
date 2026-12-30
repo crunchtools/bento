@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -95,6 +96,39 @@ class MediaMixin(_Base):
             )
             refs.append({"id": media_id, "mime": mime})
         return json.dumps(refs, separators=(",", ":")) if refs else ""
+
+    #: Messenger pictures stop being added once the whole table holds this much; nothing stored is ever dropped.
+    _MEDIA_TOTAL_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+    def _media_full_locked(self) -> bool:
+        """Whether stored pictures have reached the total cap. Reads sizes only, never the bytes."""
+        held = self._conn.execute("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM media").fetchone()[0]
+        return int(held) >= self._MEDIA_TOTAL_MAX_BYTES
+
+    # --- Messenger profile photos ------------------------------------------------------
+    #
+    # Facebook's photo addresses are signed and expire, so the page sends the bytes it drew and Bento serves its own
+    # copy. Kept per chat rather than on each message: a new photo replaces the old everywhere, and a message that
+    # arrived without one still shows it. In avatar_cache under "messenger:<chat>:<sender>", the chat's own under an
+    # empty sender, where _THREAD_ROW_SELECT and _SENDER_FACE_SQL look.
+
+    def _store_face_locked(self, thread_id: str, sender: str, face: tuple[dict[str, str], ...]) -> None:
+        """Keep the profile photo of ``sender`` in a chat (the chat's own when ""). The caller holds the lock."""
+        media_id = "A" + hashlib.sha256(face[0]["data"].encode()).hexdigest()[:32]
+        if not self._store_photos_locked(({**face[0], "id": media_id},)):
+            return
+        self._conn.execute(
+            "INSERT INTO avatar_cache (cache_key, image_url, content_type, fetched_at) VALUES (?,?,?,?)"
+            " ON CONFLICT(cache_key) DO UPDATE SET image_url=excluded.image_url,"
+            " content_type=excluded.content_type, fetched_at=excluded.fetched_at"
+            " WHERE image_url <> excluded.image_url",
+            (
+                f"{thread_id}:{sender}",
+                "/api/media?id=" + media_id,
+                face[0]["mime"],
+                datetime.now(UTC).isoformat(),
+            ),
+        )
 
     # --- Avatar cache ----------------------------------------------------------------
     #

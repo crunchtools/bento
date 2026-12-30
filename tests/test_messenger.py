@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The "messenger" source (Facebook Messenger), modelled on the Messages source but READ-ONLY.
+"""The "messenger" source (Facebook Messenger), modelled on the Messages source.
 
-A Messenger chat is stored, grouped, rendered DM-style and routed to the personal provider
-exactly like Google Messages -- never coerced to gmail and never summarised on Vertex. The one
-difference is that Messenger is READ-ONLY: a messenger archive/read is always Bento-local and is
-NEVER queued for the extension, even when the Messages archive/read mirror is enabled (there is no
-messenger mirror -- unlike Messages). These mirror the relevant subset of test_messages.py.
+A Messenger chat is stored, grouped and routed to the personal provider exactly like Google Messages --
+never coerced to gmail and never summarised on Vertex -- and its inbox row names the contact and credits
+the preview to whoever wrote it. Archive and read stay Bento-local unless Messenger's OWN mirror is on
+(see test_messenger_actions.py); the Messages mirror never moves them.
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -91,41 +93,6 @@ def test_two_messages_in_one_conversation_collapse_into_one_thread(store: Store)
     assert len(detail.messages) == 2
 
 
-# ---- 3. DM-style rendering (no email subject-title) --------------------------
-def test_dm_renders_with_the_other_party_and_the_dm_chip(store: Store) -> None:
-    store.upsert_messages(
-        MESSENGER_ACCOUNT,
-        [
-            _chat("m1", from_name="Alex", from_address="alex", subject="Running late", ts=_PAST_TS),
-            _chat("m2", from_name="me", from_address="self", subject="No worries", ts=_PAST_TS + 60),
-        ],
-    )
-    detail = store.get_thread(f"messenger:{_CID}")
-    assert detail is not None
-    # DM-style, like a Messages/Slack DM: the other party's latest non-self line, prefixed "DM with <name>".
-    assert detail.title == "DM with Alex — Running late"
-    assert detail.participants == ("Alex", "me")
-    # Not an email-style subject-title: the chip-prefixed title is not the bare latest subject.
-    assert detail.subject == "No worries"
-    assert detail.title != detail.subject
-
-
-def test_group_dm_renders_with_every_other_party(store: Store) -> None:
-    store.upsert_messages(
-        MESSENGER_ACCOUNT,
-        [
-            _chat("m1", from_name="Alex", from_address="alex", subject="Can you review?", chip="Group DM", ts=_PAST_TS),
-            _chat("m2", from_name="Bri", from_address="bri", subject="On it", chip="Group DM", ts=_PAST_TS + 60),
-            _chat("m3", from_name="me", from_address="self", subject="thanks", chip="Group DM", ts=_PAST_TS + 120),
-        ],
-    )
-    detail = store.get_thread(f"messenger:{_CID}")
-    assert detail is not None
-    # Group DM: the chip lists the other parties and the title carries the latest non-self line.
-    assert detail.title == "Group DM: Alex, Bri — On it"
-    assert detail.participants == ("Alex", "Bri", "me")
-
-
 # ---- 3b. the inbox list's name column names the contact, never a bare "me" ----
 
 
@@ -138,6 +105,141 @@ def test_list_name_names_the_contact_when_the_only_line_is_mine(store: Store) ->
     )
     row = store.list_threads()[0]
     assert row.participants == ("Jordan", "me")
+
+
+def _line(kind: str, words: str, *, own: bool = False, conv: str = "Jordan Lake", **more: Any) -> IngestMessage:
+    """A line as the extension sends it. "L" is the chat's one list row, any other kind a message read from the
+    open chat; both carry the conversation's name as the recipient, whoever wrote the line."""
+    who = "me" if own else conv
+    row = _chat(
+        f"L{_CID}" if kind == "L" else f"M{_CID}_{kind}",
+        from_name=who,
+        from_address="self" if own else "" if kind == "L" else who,
+        to=conv,
+        subject=words,
+    )
+    return replace(row, snippet=words, body_text=words, **more)
+
+
+def _credit(store: Store) -> tuple[str, str]:
+    """The list row's preview as the web app prints it: (who wrote it, what it says)."""
+    [row] = store.list_threads(source="messenger")
+    return row.from_name, row.snippet
+
+
+@pytest.mark.parametrize("kind", ["L", "m1"], ids=["list-row", "message"])
+def test_a_chat_where_only_scott_wrote_shows_the_contacts_full_name(store: Store, kind: str) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line(kind, "running late", own=True)])
+    assert store.list_threads()[0].participants == ("Jordan Lake", "me")
+
+
+def test_a_contact_known_by_one_name_is_not_lost_from_the_row(store: Store) -> None:
+    # The contact's messages carry the same name as the chat, which the name column drops as the chat's title.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("m1", "hi", conv="Tom"), _line("m2", "yo", own=True, conv="Tom")])
+    assert store.list_threads()[0].participants == ("Tom", "me")
+
+
+def test_a_group_where_only_scott_wrote_shows_the_groups_name(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "hi all", own=True, conv="planning talks", chip="Group DM")])
+    assert store.list_threads()[0].participants == ("planning talks", "me")
+
+
+# ---- 3c. a list preview is credited to whoever wrote it ----
+
+
+def test_the_preview_is_credited_to_whoever_wrote_the_latest_line(store: Store) -> None:
+    for words, own, writer in (
+        ("lunch?", False, "Jordan Lake"),
+        ("sure", True, "me"),
+        ("noon then", False, "Jordan Lake"),
+    ):
+        store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", words, own=own)])
+        assert _credit(store) == (writer, words)
+
+
+def test_a_new_line_is_credited_before_its_message_is_collected(store: Store) -> None:
+    reply = _line("m1", "sure", own=True)
+    store.upsert_messages(MESSENGER_ACCOUNT, [reply, _line("L", "sure", own=True)])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "noon then", ts=_PAST_TS + 60)])
+    assert _credit(store) == ("Jordan Lake", "noon then")
+    assert store.list_threads()[0].participants == ("Jordan Lake", "me")
+
+
+@pytest.mark.parametrize("seen_before", [True, False])
+@pytest.mark.parametrize(
+    ("words", "writer"),
+    [
+        ("You sent a photo.", "me"),
+        ("You sent 3 photos.", "me"),
+        ("You sent a video.", "me"),
+        ("You sent a GIF.", "me"),
+        ("You sent a sticker.", "me"),
+        ("You sent a voice message.", "me"),
+        ("You sent an audio message", "me"),
+        ("You sent 2 attachments.", "me"),
+        ("You sent a file.", "me"),
+        ("You sent a link.", "me"),
+        ("You sent a location.", "me"),
+        ("You sent the wrong file", "Jordan Lake"),
+        ("You sent a photo of the wrong house", "Jordan Lake"),
+    ],
+)
+def test_a_photo_scott_sent_is_his_though_the_list_has_no_you_prefix(
+    store: Store, words: str, writer: str, seen_before: bool
+) -> None:
+    if seen_before:
+        store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "earlier line")])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", words)])
+    assert _credit(store) == (writer, words)
+
+
+@pytest.mark.parametrize("message_first", [True, False])
+def test_a_row_made_from_the_open_chat_never_credits_scotts_line_to_the_contact(
+    store: Store, message_first: bool
+) -> None:
+    # With the chat list hidden, the extension makes the row from the newest message, at that message's own time
+    # and with no word of who wrote it.
+    batch = [_line("m1", "see you there", own=True), _line("L", "see you there")]
+    store.upsert_messages(MESSENGER_ACCOUNT, batch if message_first else batch[::-1])
+    assert _credit(store) == ("me", "see you there")
+
+
+def test_a_list_read_that_caught_no_line_keeps_the_stored_line_and_its_writer(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "sure", own=True)])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "")])
+    assert _credit(store) == ("me", "sure")
+
+
+def test_a_list_read_that_caught_no_name_still_names_the_contact(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "sure", own=True)])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "noon then", conv="")])
+    assert _credit(store) == ("Jordan Lake", "noon then")
+
+
+def test_the_note_to_self_chat_stays_scotts_whatever_the_list_says(store: Store) -> None:
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    mail = IngestMessage(source="gmail", from_address="scott@example.com", from_name="Scott McCarty", subject="x")
+    store.upsert_messages("scott@example.com", [mail])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "milk", own=True, conv="Scott McCarty")])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "eggs", conv="Scott McCarty")])
+    assert _credit(store) == ("me", "eggs")
+    # The web app shows the participants, or the sender when there are none.
+    [row] = store.list_threads(source="messenger")
+    assert (row.participants or (row.from_name,)) == ("me",)
+
+
+@pytest.mark.parametrize("to_me", ["me", "Me"])
+def test_a_line_addressed_to_me_keeps_the_note_to_self_chat_as_me(store: Store, to_me: str) -> None:
+    # One line was stored under his name, before Bento knew the name was his: it is still not a contact.
+    unstamped = _line("m2", "eggs", own=True, conv="Scott McCarty", ts=_PAST_TS + 60)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("m1", "milk", own=True, conv=to_me), unstamped])
+    assert store.list_threads()[0].participants == ("me",)
+
+
+def test_the_compose_picker_still_offers_a_chat_whose_latest_line_is_scotts(store: Store) -> None:
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "lunch?")])
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("L", "sure", own=True)])
+    assert [r["name"] for r in store.messenger_recipients()] == ["Jordan Lake"]
 
 
 # ---- 4. unread ingests as unread --------------------------------------------
@@ -233,7 +335,7 @@ def test_archived_messenger_with_no_machine_ts_is_not_resurrected_by_a_re_scrape
     assert _in_inbox_thread_ids(store) == set()
 
 
-# ---- 8. Bento-local archive/read, and NEVER queued -- Messenger is READ-ONLY ----
+# ---- 8. archive/read stay Bento-local while Messenger's own mirror is off ----
 
 
 def test_read_mark_applies_locally_and_stays_local(store: Store) -> None:
@@ -250,7 +352,7 @@ def test_read_mark_applies_locally_and_stays_local(store: Store) -> None:
     assert "messenger" not in store.accounts_with_pending_actions()
 
 
-def test_archive_is_local_never_queued(store: Store) -> None:
+def test_archive_is_local_and_not_queued_by_default(store: Store) -> None:
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("m1", subject="hey")])
     summary = store.perform_action("archive", f"messenger:{_CID}")
     assert summary is not None
@@ -258,28 +360,27 @@ def test_archive_is_local_never_queued(store: Store) -> None:
     assert "messenger" not in store.accounts_with_pending_actions()
 
 
-def _enable_mirror(store: Store) -> None:
+def _enable_messages_mirror(store: Store) -> None:
     store.update_settings({"messages_mirror": {"enabled": True}})
 
 
 def test_archive_stays_local_even_with_the_messages_mirror_on(store: Store) -> None:
-    # The crux of a2786: Messenger is READ-ONLY. The archive/read mirror is Messages-only, so even with
-    # messages_mirror enabled a messenger archive is STILL Bento-local, never queued for the extension
-    # (contrast test_messages, where the same flag flips the state to 'queued').
-    _enable_mirror(store)
+    # messages_mirror is the Messages source's own switch, so a messenger archive is STILL Bento-local with it
+    # on, never queued for the extension (contrast test_messages, where the same flag queues it).
+    _enable_messages_mirror(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("m1", subject="hey")])
     summary = store.perform_action("archive", f"messenger:{_CID}")
     assert summary is not None
-    assert summary["state"] == "local"  # NOT 'queued' -- there is no messenger mirror
+    assert summary["state"] == "local"  # NOT 'queued': the wrong switch
     assert "messenger" not in store.accounts_with_pending_actions()
     assert store.pending_actions("messenger") == []
 
 
 def test_read_stays_local_even_with_the_messages_mirror_on(store: Store) -> None:
-    _enable_mirror(store)
+    _enable_messages_mirror(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_chat("m1", subject="ping", unread=True)])
     summary = store.perform_action("read", f"messenger:{_CID}")
     assert summary is not None
-    assert summary["state"] == "local"  # read-only: never queued, flag on or off
+    assert summary["state"] == "local"  # NOT 'queued': the wrong switch
     assert "messenger" not in store.accounts_with_pending_actions()
     assert store.pending_actions("messenger") == []

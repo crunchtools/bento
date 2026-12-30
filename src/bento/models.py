@@ -85,11 +85,17 @@ MESSAGES_ACCOUNT = "messages"
 # The scraper (messenger-content.js) hard-codes this same account id.
 MESSENGER_ACCOUNT = "messenger"
 
-# The one fixed LinkedIn account. Modelled on MESSENGER_ACCOUNT: a LinkedIn chat is private data,
-# personal BY DESIGN (always OpenRouter, never Vertex) and routes to the personal summary provider,
-# failing closed to NO AI when OpenRouter is unconfigured. The scraper (linkedin-content.js)
-# hard-codes this same account id.
-LINKEDIN_ACCOUNT = "linkedin"
+# The six quick reactions Messenger's "Messages reactions" menu offers, as the bare emoji its <img alt>
+# carries (the heart is U+2764 with NO variation selector-16). A react is accepted only for one of these,
+# so a bad emoji never queues. Kept in step with messenger-content.js MESSENGER_REACTIONS.
+MESSENGER_REACTIONS: tuple[str, ...] = ("❤", "😆", "😮", "😢", "😡", "👍")
+
+# The six Google Messages offers above a text, written the same way (a bare heart). Its laugh is a different one.
+MESSAGES_REACTIONS: tuple[str, ...] = ("👍", "❤", "😂", "😮", "😢", "😡")
+
+# The six offered on a Slack message. Slack has thousands; these are the common work ones, written as Bento
+# stores Slack's own (this heart carries its variation selector). background.js names each one for Slack.
+SLACK_REACTIONS: tuple[str, ...] = ("👍", "❤️", "😂", "🎉", "👀", "✅")
 
 
 def personal_accounts(settings: dict[str, Any]) -> set[str]:
@@ -104,10 +110,10 @@ def personal_accounts(settings: dict[str, Any]) -> set[str]:
 
 def is_personal(address: str, settings: dict[str, Any]) -> bool:
     """True only when ``address`` is on the explicit personal allowlist -> OpenRouter-only, OR it is
-    the fixed Messages, Messenger or LinkedIn account (texts and chats are personal by design). Every
-    other account (Red Hat, Slack, unknown, future) is False -> Vertex-only. Fail-closed."""
+    the fixed Messages or Messenger account (texts and chats are personal by design). Every other
+    account (Red Hat, Slack, unknown, future) is False -> Vertex-only. Fail-closed."""
     addr = (address or "").strip().lower()
-    return addr in (MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT) or addr in personal_accounts(settings)
+    return addr in (MESSAGES_ACCOUNT, MESSENGER_ACCOUNT) or addr in personal_accounts(settings)
 
 
 def provider_for(address: str, settings: dict[str, Any]) -> str:

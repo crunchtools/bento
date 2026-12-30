@@ -19,6 +19,7 @@ from bento.eml import (
     ParsedEml,
     attachment_note,
     compose_eml,
+    media_from_json,
     parse_date_utc,
     parse_display_date_utc,
     parse_eml,
@@ -29,7 +30,20 @@ from ._constants import _EMAIL_RE, ACTION_RETRY_BACKOFF_CAP
 
 #: The non-Gmail (chat) sources: a conversation of short messages rather than mail. They share the
 #: recipient-line rules below -- a Slack channel is named by its #chip, a received message reads "me".
-_CHAT_SOURCES = ("slack", "messages", "messenger", "linkedin")
+_CHAT_SOURCES = ("slack", "messages", "messenger")
+
+
+def slack_conv_from_permalink(permalink: str) -> str:
+    """The Slack channel id out of a message permalink (``…/archives/<CHANNEL>/p<ts>``), or '' if the
+    URL has no ``/archives/<id>/`` segment. Used to recover the channel to open for a channel-thread
+    reply, whose thread_id carries only the root ts."""
+    marker = "/archives/"
+    i = permalink.find(marker)
+    if i < 0:
+        return ""
+    rest = permalink[i + len(marker) :]
+    j = rest.find("/")
+    return rest[:j] if j >= 0 else rest
 
 
 @dataclass(frozen=True)
@@ -66,6 +80,12 @@ class ThreadRow:
     reactions: tuple[dict[str, object], ...] = ()
     #: The representative (latest) message sender's avatar URL; '' falls back to a coloured initial.
     avatar_url: str = ""
+    #: Messenger message-request class: '' ordinary, 'request' ("You may know"), 'spam' (Spam tab). A
+    #: non-'' thread is kept out of the main inbox and the unread counts and shows only under Requests.
+    request: str = ""
+    #: Whether this is an end-to-end-encrypted Messenger conversation. Messenger takes a spam REPORT
+    #: only on an e2ee chat, so the web greys "Report spam" off a non-e2ee thread. False for non-Messenger.
+    e2ee: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +120,13 @@ class StoredMessage:
     #: Photos on this message as ``({"id","mime"}, ...)`` refs into the media table (Messages step 3);
     #: ``()`` when none. The API turns each into a ``/api/media?id=`` url the reader renders.
     photos: tuple[dict[str, str], ...] = ()
+    #: The text of the message this one replies to (Messenger quoted bubble), so the reader shows a small
+    #: quote above it; "" when not a reply.
+    reply_to: str = ""
+    #: The video, voice clip, file or shared link this message carries, as ``({"kind","url","title"}, ...)``.
+    media: tuple[dict[str, str], ...] = ()
+    #: Whether this went as plain SMS/MMS, so the reader greys the reply that quotes it.
+    sms: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,6 +151,17 @@ class ThreadDetail:
     #: "Load older" cursor: pass it back as ``before=`` to fetch the page just older than the oldest
     #: message carried here. "" when this detail already reaches the start of the thread.
     older_cursor: str = ""
+    #: True when this is an end-to-end-encrypted Messenger chat (any of its messages carries the sticky
+    #: e2ee flag). The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload
+    #: must carry this the way the list row does. False for every non-Messenger thread.
+    e2ee: bool = False
+    #: True when this is Scott's Messenger self-chat (his note-to-self conversation: no other sender, and
+    #: the conversation name is his own). Messenger's self-chat row menu offers no Report, so the toolbar
+    #: greys Report spam off it with a reason rather than queuing an action that can't be mirrored (a2795 M23b).
+    self_chat: bool = False
+    #: Whether any message in the thread is unread, as on the list row, so the toolbar can offer Mark read
+    #: on a thread opened from outside the loaded list (search, a direct link).
+    unread: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +176,13 @@ class LabelRow:
     color: str
     path: str
     count: int
+    #: True when this label has no Gmail source for the account it was fetched for, so applying it
+    #: only tags the thread inside Bento and never mirrors to Gmail. Only labels_for_account sets it.
+    local_only: bool = False
+    #: True when the label HAS a Gmail source for the account but its Gmail id isn't learned yet (an
+    #: empty label: no mail carries it). Applying it stays Bento-local until the id is known, so the
+    #: picker can say it won't reach Gmail until it has mail. Only labels_for_account sets it.
+    mirror_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,7 +261,7 @@ def _first_name(from_name: str, from_address: str) -> str:
 
 
 def _is_chat(row: Any) -> bool:
-    """Whether a message row is a Slack, Messages, Messenger or LinkedIn (chat) line, not Gmail."""
+    """Whether a message row is a Slack, Messages or Messenger (chat) line, not Gmail."""
     return str(row["source"]) in _CHAT_SOURCES
 
 
@@ -243,22 +288,32 @@ def _name_column(rows: list[Any]) -> tuple[str, ...]:
 
 
 def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
-    """Chat (Slack / Messages), like Gmail: the other party -- the DM contact or group members
-    from each line's recipients, or the channel chip when only Scott posted -- then "me" when
-    Scott took part. ``senders`` is the deduped oldest-first sender list from ``_name_column``."""
+    """Chat (Slack / Messages / Messenger), like Gmail: the other party -- the DM contact or group
+    members from each line's full sender name and recipients, or the channel chip when only Scott
+    posted -- then "me" when Scott took part. Names are kept in FULL (the sender column elsewhere
+    shortens to a first name; a contact that arrives both as a sender and on a recipient line would
+    otherwise read twice, e.g. "Mike, Mike Panetta") and deduped by exact name, oldest-first, so a
+    distinct one-word contact is never folded onto an unrelated fuller name (a2807). ``senders`` is
+    read only to tell whether Scott is in the thread and as the last-ditch fallback."""
     chat_rows = [row for row in rows if _is_chat(row)]
-    # The other parties, oldest-first: every non-"me" name on any line's recipients (to_line),
-    # deduped. The lists are tiny, so a membership check beats a side set.
-    others: list[str] = []
+    people: list[str] = []
+
+    def add(name: str) -> None:
+        name = name.strip()
+        if name and name != "me" and name not in people:
+            people.append(name)
+
     for row in chat_rows:
-        for raw in str(row["to_line"] or "").split(","):
-            recipient = raw.strip()
-            if recipient and recipient != "me" and recipient not in others:
-                others.append(recipient)
+        # Scott's own line: his account address, or the chat "self" marker.
+        is_me = str(row["from_address"]) == "self" or (
+            bool(row["from_address"]) and row["from_address"] == row["account"]
+        )
+        if not is_me:
+            add(str(row["from_name"] or ""))
+        for recipient in str(row["to_line"] or "").split(","):
+            add(recipient)
     # A channel only Scott posted in has no recipient to name it, so its chip stands in.
     channel = next((str(row["chip"]) for row in chat_rows if str(row["chip"] or "").startswith("#")), "")
-    people = [who for who in senders if who != "me"]
-    people.extend(name for name in others if name not in people)
     if not people and channel:
         people.append(channel)
     if "me" in senders:
@@ -272,7 +327,7 @@ def is_self_addressed(source: str, from_address: str, account: str, to_line: str
     new one re-surfaces that thread unread like a received message (a2813). A message to anyone else,
     even one Scott sent, is NOT self-addressed and keeps today's sent-only behaviour.
 
-    Chat (Slack / Messages / Messenger / LinkedIn): Scott's own line is marked ``from_address='self'`` and a
+    Chat (Slack / Messages / Messenger): Scott's own line is marked ``from_address='self'`` and a
     self-conversation names him ("me") as its only recipient -- the collectors emit that for a DM / chat
     whose single party is Scott, which is what tells a note-to-self apart from a send to a contact whose
     name is not resolved yet. Gmail: from his own mailbox address, to that same address and no one else."""
@@ -292,7 +347,7 @@ def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str
     """Fill a chat row's recipient ("to") line when the collector left it empty, so the reader names
     who the message went to instead of rendering a bare "to …". A Slack channel post is named by its
     "#channel" chip -- a channel is shown by its name, never a member list -- and an INCOMING text
-    (Messages / Messenger / LinkedIn, a message NOT sent by Scott) is addressed to him, so it reads "me" exactly
+    (Messages / Messenger, a message NOT sent by Scott) is addressed to him, so it reads "me" exactly
     as Gmail shows received mail. A Slack DM / group DM is left to the API backfill (and the one-off
     migration), which resolve the real members; an outgoing row already carries its recipient. A
     non-chat source, or a line already filled, is returned unchanged."""
@@ -301,7 +356,7 @@ def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str
     chip = chip.strip()
     if chip.startswith("#"):
         return chip
-    if source in ("messages", "messenger", "linkedin") and from_address != "self":
+    if source in ("messages", "messenger") and from_address != "self":
         return "me"
     return to_line
 
@@ -530,7 +585,18 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         summary=str(row["summary"]) if "summary" in row.keys() and row["summary"] else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         attachments=attachment_note(eml),
         photos=_photos_refs(str(row["photos"])) if "photos" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        media=_media_items(str(row["media"])) if "media" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        sms=bool(row["sms"]) if "sms" in row.keys() else False,  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
+
+
+def _media_items(raw: str) -> tuple[dict[str, str], ...]:
+    """The stored ``media`` JSON column, defensively: a bad or empty value is no media, never a raise."""
+    try:
+        return media_from_json(json.loads(raw)) if raw else ()
+    except ValueError:
+        return ()
 
 
 def _photos_refs(raw: str) -> tuple[dict[str, str], ...]:

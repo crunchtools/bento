@@ -23,6 +23,7 @@ from bento.newsletter import (
 from bento.store import (
     Account,
     LabelRow,
+    StoredMessage,
 )
 
 from ._constants import (
@@ -134,21 +135,23 @@ def _messages_removal_floor(raw: object) -> str | None:
 
 
 def _resolve_chat_removal_floor(
-    parsed: dict[str, object], source: str, removals: bool, window_floor: str | None
-) -> tuple[bool, str | None]:
-    """Resolve (removals, floor) for an inbox-truth sweep. For a DOM-scraped chat source (Messages,
-    Messenger or LinkedIn) a removal pass must sweep only NEWER than the extension's drawn-list floor (the
+    parsed: dict[str, object], source: str, removals: bool, window_floor: str
+) -> tuple[bool, str]:
+    """Resolve (removals, floor) for an inbox-truth sweep. For a DOM-scraped chat source (Messages or
+    Messenger) a removal pass must sweep only NEWER than the extension's drawn-list floor (the
     oldest drawn conversation, rounded up), so use the newer of that and the account's window floor; when
-    no usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list. A
-    no-op for every other source."""
-    if not (removals and source in ("messages", "messenger", "linkedin")):
+    no usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list.
+    Slack sends how far back it searched, which bounds a pass the same way: the lookback may have been
+    raised since that search began, and what it never looked for must not be taken for gone. A no-op for
+    every other source."""
+    if source != "slack" and not (removals and source in ("messages", "messenger")):
         return removals, window_floor
     messages_floor = _messages_removal_floor(parsed.get("floor"))
     if messages_floor is None:
         return False, window_floor
-    if window_floor is None or messages_floor > window_floor:
-        return True, messages_floor
-    return True, window_floor
+    if messages_floor > window_floor:
+        return removals, messages_floor
+    return removals, window_floor
 
 
 def _avatar_fresh(fetched_at: str) -> bool:
@@ -205,6 +208,11 @@ def _int_param(query: dict[str, list[str]], name: str, default: int) -> int:
         return default
 
 
+def _strings(value: object) -> list[str]:
+    """The strings in a JSON list; nothing for anything else."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     values = query.get(name)
     return values[0] if values else default
@@ -249,7 +257,7 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
     if sources is not None:
         if not isinstance(sources, dict):
             return "sources must be an object"
-        for key in ("gmail", "slack", "messages", "messenger", "linkedin"):
+        for key in ("gmail", "slack", "messages", "messenger"):
             if key in sources and not isinstance(sources[key], bool):
                 return f"sources.{key} must be a boolean"
     model = partial.get("model")
@@ -338,6 +346,26 @@ def _recipients_json(eml: str, to_line: str) -> dict[str, list[dict[str, str]]]:
     }
 
 
+def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> dict[str, str]:
+    """To and Cc for a reply to a Gmail message, as Gmail itself fills them in: the sender (or the Reply-To they
+    asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
+    people it went to. A reply goes to exactly these people, so nobody may be missing."""
+
+    def addresses(*pairs: list[dict[str, str]]) -> list[str]:
+        return list(dict.fromkeys(p["address"] for people in pairs for p in people if "@" in p["address"]))
+
+    sent = _recipients_json(message.eml, message.to)
+    asked = HeaderParser().parsestr(message.eml or "", headersonly=True).get_all("Reply-To") or []
+    reply_to = [address for _, address in getaddresses([str(value) for value in asked]) if "@" in address]
+    mine = message.from_address.casefold() == account.casefold()
+    to = addresses(sent["to"]) if mine else reply_to
+    to = to or [message.from_address]
+    skip = {address.casefold() for address in [*to, account]}
+    rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
+    cc = [address for address in rest if address.casefold() not in skip] if everyone else []
+    return {"to": ", ".join(to), "cc": ", ".join(cc)}
+
+
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
     """One detected account for the Accounts API and the nav."""
     return {
@@ -349,11 +377,15 @@ def _account_json(account: Account, settings: dict[str, object]) -> dict[str, ob
         "enabled": account.enabled,
         # None = inherit the global window; 0 = all mail; N = days. The Settings page shows/edits this.
         "lookback_days": account.lookback_days,
+        # The window that applies once inheritance is resolved; the Slack history search reads this.
+        "lookback_days_effective": account.lookback_days
+        if account.lookback_days is not None
+        else settings.get("sync_window_days", 0),
         # Which reading tab opens first for this account's conversations. ``default_tab`` is the raw
         # setting ('' = inherit); ``default_tab_effective`` resolves the per-source default the UI uses.
         "default_tab": account.default_tab,
         "default_tab_effective": account.default_tab
-        or ("original" if account.kind in ("slack", "messages", "messenger", "linkedin") else "summary"),
+        or ("original" if account.kind in ("slack", "messages", "messenger") else "summary"),
         # Per-account AI model overrides ('' = provider's role default). ``provider`` is derived from
         # the address fail-closed (personal allowlist -> OpenRouter, else Vertex); the picker loads the
         # matching model list from /api/models?account=, and a PATCH id must match this provider.
@@ -483,6 +515,12 @@ def _label_json(label: LabelRow) -> dict[str, object]:
         "parent_id": label.parent_id,
         "color": label.color,
         "count": label.count,
+        # Per-account (labels_for_account): True when the label has no Gmail source here, so the
+        # picker can mark it as Bento-only. False for the account-agnostic label lists.
+        "local_only": label.local_only,
+        # Per-account: True when the label has a Gmail source here but its Gmail id isn't learned yet
+        # (an empty label), so the picker can say it won't reach Gmail until it has mail.
+        "mirror_pending": label.mirror_pending,
     }
 
 
@@ -531,6 +569,14 @@ def _raw_source_labels(raw: object) -> list[str]:
         return []
     value = raw.get("source_labels")
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _unsent_slack_message(raw: object, default_source: str) -> bool:
+    """Whether an ingested message is a Slack one under an id Slack never gives a message it has (digits.digits)."""
+    if not isinstance(raw, dict) or (raw.get("source") or default_source) != "slack":
+        return False
+    given = raw.get("source_message_id")
+    return isinstance(given, str) and bool(given) and not re.fullmatch(r"\d+\.\d+", given)
 
 
 def _folded_view_label(view: str) -> str:

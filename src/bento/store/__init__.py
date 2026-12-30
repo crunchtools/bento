@@ -93,6 +93,7 @@ from ._rows import (
     _thread_hex_of,
     _ts_utc,
     derive_message_id,
+    slack_conv_from_permalink,
 )
 from ._schema import (
     _FTS_COLUMNS,
@@ -109,6 +110,7 @@ from .accounts import AccountsMixin
 from .actions import ActionsMixin
 from .base import StoreBase
 from .drafts import DraftsMixin
+from .gmail_drafts import GmailDraftsMixin
 from .inbox import InboxMixin
 from .labels import LabelsMixin
 from .media import MediaMixin
@@ -127,6 +129,7 @@ class Store(
     LabelsMixin,
     ActionsMixin,
     DraftsMixin,
+    GmailDraftsMixin,
     StoreBase,
 ):
     """The SQLite-backed message store. One instance per process; thread-safe."""
@@ -228,4 +231,5 @@ __all__ = [
     "_ts_utc",
     "derive_message_id",
     "parse_search_query",
+    "slack_conv_from_permalink",
 ]

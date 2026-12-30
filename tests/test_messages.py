@@ -8,12 +8,21 @@ These mirror the Slack/Gmail cases in test_store.py and test_models.py.
 
 from __future__ import annotations
 
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
 import pytest
 
 from bento import models
 from bento.eml import IngestMessage, parse_eml
 from bento.models import MESSAGES_ACCOUNT
 from bento.store import Store
+from bento.store._constants import ACTION_MAX_RETRIES
+from bento.webserver import BentoApp
 
 # A Google Messages conversation id is an opaque, colon-free token; its message ids likewise.
 _CID = "cid_abc123"
@@ -158,6 +167,60 @@ def test_list_name_puts_the_contact_first_and_me_last(store: Store) -> None:
     assert row.participants == ("Alex", "me")
 
 
+def test_list_name_dedupes_a_contact_by_full_name(store: Store) -> None:
+    # a2807: the contact is a sender by full name AND rides the to_line by full name. The sender
+    # column shortens "Mike Panetta" to "Mike", so without deduping the row read the same person
+    # twice -- "Mike, Mike Panetta, me". Keep the fuller name only.
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text("m1", from_name="Mike Panetta", from_address="mike", to="", subject="here?", ts=_PAST_TS),
+            _text("m2", from_name="me", from_address="self", to="Mike Panetta", subject="omw", ts=_PAST_TS + 60),
+        ],
+    )
+    row = store.list_threads()[0]
+    assert row.participants == ("Mike Panetta", "me")
+
+
+def test_list_name_keeps_two_distinct_full_names_sharing_a_first_name(store: Store) -> None:
+    # Guard for a2807's dedupe: "Mike Jones" and "Mike Panetta" share a first name but are two
+    # people -- both survive, never collapsed onto one.
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text(
+                "m1",
+                from_name="Mike Jones",
+                from_address="mjones",
+                to="",
+                chip="Group DM",
+                subject="hi",
+                ts=_PAST_TS,
+            ),
+            _text(
+                "m2",
+                from_name="Mike Panetta",
+                from_address="mpanetta",
+                to="",
+                chip="Group DM",
+                subject="yo",
+                ts=_PAST_TS + 60,
+            ),
+            _text(
+                "m3",
+                from_name="me",
+                from_address="self",
+                to="Mike Jones, Mike Panetta",
+                chip="Group DM",
+                subject="hey",
+                ts=_PAST_TS + 120,
+            ),
+        ],
+    )
+    row = store.list_threads()[0]
+    assert row.participants == ("Mike Jones", "Mike Panetta", "me")
+
+
 # ---- 4. unread ingests as unread --------------------------------------------
 
 
@@ -291,6 +354,26 @@ def test_archive_is_local_by_default_not_queued(store: Store) -> None:
 # ---- Step 3, T10: archive/read mirror back, behind the capability flag -----------------------
 
 
+def test_a_reaction_to_a_text_is_queued_live_and_rolls_back_when_google_messages_refuses(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_m1")])
+    tid = f"messages:{_CID}"
+    assert store.queue_messenger_react(tid, f"M{_CID}_m1", "😆") is None  # Messenger's laugh, not offered here
+    summary = store.queue_messenger_react(tid, f"M{_CID}_m1", "😂")
+    assert summary is not None
+    assert summary["state"] == "queued"  # with the archive/read mirror off: a click is never kept from the text
+    [pending] = store.pending_actions("messages")
+    assert (pending["source"], pending["source_message_id"]) == ("messages", f"M{_CID}_m1")
+    assert (pending["emoji"], pending["remove"]) == ("😂", False)
+    detail = store.get_thread(tid)
+    assert detail is not None
+    assert detail.messages[0].reactions == ({"emoji": "😂", "count": 1, "mine": True},)
+    for _ in range(3):
+        store.complete_action(summary["id"], ok=False, error="refused")
+    detail = store.get_thread(tid)
+    assert detail is not None
+    assert not detail.messages[0].reactions
+
+
 def _enable_mirror(store: Store) -> None:
     store.update_settings({"messages_mirror": {"enabled": True}})
 
@@ -312,6 +395,105 @@ def test_archive_queues_for_the_extension_when_the_mirror_is_on(store: Store) ->
     assert entry["gmail_thread_ids"] == []
 
 
+def test_unarchive_is_mirrored_with_the_name_google_messages_lists_it_under(store: Store) -> None:
+    _enable_mirror(store)
+    preview = _text(f"L{_CID}_x", from_name="me", from_address="self", to="Alex", subject="see you")
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(preview, snippet="see you")])
+    summary = store.perform_action("unarchive", f"messages:{_CID}")
+    assert summary is not None
+    assert summary["state"] == "queued"
+    [entry] = store.pending_actions("messages")
+    assert (entry["conversation_name"], entry["conversation_snippet"]) == ("Alex", "see you")
+
+
+def test_unarchiving_his_own_conversation_looks_for_it_under_his_name(store: Store) -> None:
+    # Bento stores a text to himself as to "me"; Google Messages lists that conversation under his name.
+    _enable_mirror(store)
+    store.upsert_account("gmail", "jordan@example.com", "Personal Gmail")
+    sent = IngestMessage(
+        source="gmail", from_address="jordan@example.com", from_name="Jordan Lee", subject="x", source_thread_id="T1"
+    )
+    store.upsert_messages("jordan@example.com", [sent])
+    preview = _text(f"L{_CID}_x", from_name="me", from_address="self", to="me", subject="note")
+    store.upsert_messages(MESSAGES_ACCOUNT, [replace(preview, snippet="note")])
+    assert store.perform_action("unarchive", f"messages:{_CID}") is not None
+    [entry] = store.pending_actions("messages")
+    assert (entry["conversation_name"], entry["conversation_snippet"]) == ("Jordan Lee", "note")
+
+
+def test_a_day_label_keeps_the_exact_time_already_stored_for_that_day(store: Store) -> None:
+    def listed(date: str, ts: float) -> str:
+        store.upsert_messages(MESSAGES_ACCOUNT, [replace(_text(f"L{_CID}_x", ts=ts), date=date)])
+        [thread] = store.list_threads(10)
+        return thread.timestamp
+
+    midnight = 1_700_000_000.0 // 86400 * 86400
+    exact = listed("10:17 PM", midnight + 80_220)
+    assert listed("Tuesday", midnight) == exact  # overnight the label only names the day
+    assert listed("Nov 14", midnight) == exact
+    # A later day is a newer line, and a time precise to the minute always wins, even an earlier one.
+    assert listed("Wednesday", midnight + 86400) > exact
+    assert listed("9:00 PM", midnight + 75_600) < exact
+
+
+def _lines(store: Store) -> list[tuple[str, str]]:
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    return [(m.body_text, m.timestamp[11:23]) for m in detail.messages]
+
+
+def _said(words: str, ts: float) -> IngestMessage:
+    return replace(_text(f"M{_CID}_{words}", ts=ts), body_text=words, snippet=words)
+
+
+def test_texts_of_one_minute_go_by_their_place_in_it_however_late_they_were_collected(store: Store) -> None:
+    minute = _PAST_TS // 60 * 60
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("second", minute)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("first", minute)])  # missed at first, so stored after it
+    assert [words for words, _ in _lines(store)] == ["second", "first"]
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("first", minute + 0.001), _said("second", minute + 0.002)])
+    right = [("first", "22:13:00.001"), ("second", "22:13:00.002")]
+    assert _lines(store) == right
+    # A look that shows only part of the minute sends the bare minute: neither the place nor the order is lost.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("second", minute)])
+    assert _lines(store) == right
+    # Another minute is news, even a bare one.
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("second", minute + 60)])
+    assert _lines(store)[1] == ("second", "22:14:00+00:")
+
+
+def test_correcting_a_texts_place_leaves_an_archived_and_a_snoozed_chat_alone(store: Store) -> None:
+    tid = f"messages:{_CID}"
+    # The text came in the very minute he archived it.
+    minute = datetime.now(UTC).replace(second=0, microsecond=0).timestamp()
+    seen = {f"M{_CID}_hi"}
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("hi", minute)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", seen, floor=_FLOOR, remove=False)
+    assert store.perform_action("archive", tid) is not None
+    assert store.snooze_thread(tid, (datetime.now(UTC) + timedelta(days=1)).isoformat())
+    snoozed = store._conn.execute("SELECT * FROM snoozes").fetchall()
+    store.upsert_messages(MESSAGES_ACCOUNT, [_said("hi", minute + 0.001)])
+    store.set_inbox_truth(MESSAGES_ACCOUNT, "messages", seen, floor=_FLOOR, remove=False)
+    assert _in_inbox_thread_ids(store) == set()
+    assert [tuple(r) for r in store._conn.execute("SELECT * FROM snoozes")] == [tuple(r) for r in snoozed]
+    assert [t.unread for t in store.list_threads(10)] == [False]
+
+
+def test_a_plain_sms_text_is_told_apart_even_in_a_database_from_before_it_was_recorded(tmp_path: Path) -> None:
+    path = tmp_path / "bento.db"
+    Store(path).close()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("ALTER TABLE messages DROP COLUMN sms")
+        conn.commit()
+    with closing(Store(path)) as store:
+        sms = IngestMessage.from_json({"source": "messages", "source_message_id": f"M{_CID}_a", "sms": True})
+        store.upsert_messages(MESSAGES_ACCOUNT, [replace(_text(f"M{_CID}_a"), sms=sms.sms), _text(f"M{_CID}_b")])
+        app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
+        answer = app.handle("GET", f"/api/threads/messages:{_CID}", None, b"")
+        shown = json.loads(answer.body)["messages"]
+        assert {m["message_id"][-1]: m["sms"] for m in shown} == {"a": True, "b": False}
+
+
 def test_read_and_unread_mirror_carry_the_target_state(store: Store) -> None:
     _enable_mirror(store)
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey", unread=True)])
@@ -321,6 +503,187 @@ def test_read_and_unread_mirror_carry_the_target_state(store: Store) -> None:
     assert pending[0]["action"] == "read"
     assert pending[0]["read"] is True
     assert pending[0]["messages_thread_id"] == _CID
+
+
+_CHATS = ("messages", "messenger")
+
+
+def _chat(store: Store, source: str, *, unread: bool = False) -> str:
+    """One chat of ``source`` in the inbox, with its actions going out; its thread id."""
+    store.update_settings({"messages_mirror": {"enabled": True}, "messenger_mirror": {"enabled": True}})
+    cid = "4242"
+    row = _text(f"M{cid}_1", source_thread_id=cid, subject="hey", unread=unread)
+    store.upsert_messages(source, [replace(row, source=source)])
+    store._conn.execute("UPDATE messages SET in_inbox = 1")
+    return f"{source}:{cid}"
+
+
+def _inbox_ids(store: Store) -> list[str]:
+    return [t.thread_id for t in store.list_threads(inbox_only=True)]
+
+
+def _act(store: Store, action: str, tid: str) -> int:
+    summary = store.perform_action(action, tid)
+    assert summary is not None
+    assert summary["state"] == "queued"
+    return int(summary["id"])
+
+
+def _state(store: Store, action_id: int) -> tuple[str, str]:
+    row = store._conn.execute("SELECT state, result FROM actions WHERE id = ?", (action_id,)).fetchone()
+    return str(row["state"]), str(row["result"])
+
+
+def _going_out(store: Store, source: str) -> list[str]:
+    return [entry["action"] for entry in store.pending_actions(source)]
+
+
+@pytest.mark.parametrize("source", _CHATS)
+def test_moved_to_the_inbox_right_after_an_archive_only_the_move_goes_out(store: Store, source: str) -> None:
+    tid = _chat(store, source)
+    archive = _act(store, "archive", tid)
+    unarchive = _act(store, "unarchive", tid)
+    assert _state(store, archive) == ("done", "superseded")
+    assert _going_out(store, source) == ["unarchive"]
+    assert _inbox_ids(store) == [tid]
+    store.complete_action(unarchive, ok=True)
+    assert _act(store, "unarchive", tid) < _act(store, "archive", tid)  # and the other way round
+    assert _going_out(store, source) == ["archive"]
+    assert _inbox_ids(store) == []
+    assert store.failed_actions_since("") == []
+
+
+@pytest.mark.parametrize("source", _CHATS)
+def test_a_move_that_fails_goes_back_to_before_the_archive_it_replaced(store: Store, source: str) -> None:
+    # The site never saw the archive, so the chat is still in its inbox.
+    tid = _chat(store, source)
+    _act(store, "archive", tid)
+    unarchive = _act(store, "unarchive", tid)
+    for _ in range(3):
+        store.complete_action(unarchive, ok=False, error="no")
+    assert [f["id"] for f in store.failed_actions_since("")] == [unarchive]
+    assert _inbox_ids(store) == [tid]
+
+
+@pytest.mark.parametrize("source", _CHATS)
+@pytest.mark.parametrize("held", [True, False])
+def test_an_older_mark_that_comes_back_undone_gives_way_to_a_newer_one(store: Store, source: str, held: bool) -> None:
+    tid = _chat(store, source)
+    archive = _act(store, "archive", tid)
+    assert _going_out(store, source) == ["archive"]  # on its way when he changes his mind
+    unarchive = _act(store, "unarchive", tid)
+    back = store.hold_action_not_ready(archive) if held else store.complete_action(archive, ok=False, error="no")
+    assert back is not None
+    assert (back["state"], _state(store, archive)) == ("done", ("done", "superseded"))
+    assert _inbox_ids(store) == [tid]
+    assert _going_out(store, source) == ["unarchive"]
+    for _ in range(3):
+        store.complete_action(unarchive, ok=False, error="no")
+    assert _inbox_ids(store) == [tid]  # neither landed: back to before both
+
+
+@pytest.mark.parametrize("source", _CHATS)
+def test_archived_again_while_the_first_archive_is_on_its_way_ends_archived(store: Store, source: str) -> None:
+    tid = _chat(store, source)
+    _act(store, "archive", tid)
+    assert _going_out(store, source) == ["archive"]
+    unarchive = _act(store, "unarchive", tid)
+    _act(store, "archive", tid)
+    assert _state(store, unarchive) == ("done", "superseded")
+    assert "unarchive" not in _going_out(store, source)
+    assert _inbox_ids(store) == []
+
+
+def test_an_archive_is_not_folded_into_one_a_sent_unarchive_will_undo(store: Store) -> None:
+    source = "messenger"
+    tid = _chat(store, source)
+    first = _act(store, "archive", tid)
+    _going_out(store, source)
+    _act(store, "unarchive", tid)
+    _going_out(store, source)
+    assert _act(store, "archive", tid) != first
+    assert _going_out(store, source) == ["archive"]
+
+
+def test_only_the_latest_read_mark_of_a_text_goes_out(store: Store) -> None:
+    tid = _chat(store, "messages", unread=True)
+    _act(store, "read", tid)
+    _act(store, "archive", tid)  # another matter: both go out
+    _act(store, "unread", tid)
+    assert _going_out(store, "messages") == ["archive", "unread"]
+
+
+def test_a_held_action_says_what_the_page_is_waiting_for(store: Store, tmp_path: Path) -> None:
+    app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
+    why = "waiting: Google Messages' Archived box didn't open"
+    action = _act(store, "unarchive", _chat(store, "messages"))
+    report = json.dumps({"results": [{"id": action, "ok": False, "retry": True, "error": why}]}).encode()
+    assert app.handle("POST", "/api/actions/report", None, report).status == 200
+    assert _state(store, action) == ("queued", why)
+    for _ in range(ACTION_MAX_RETRIES):
+        store.hold_action_not_ready(action, why)
+    assert _state(store, action) == ("failed", f"gave up {why}")
+
+
+def _post_texts(app: BentoApp, rows: list[dict[str, object]], waiting: dict[str, object] | None) -> None:
+    app._store.upsert_account("messages", MESSAGES_ACCOUNT)
+    app._store.update_account(app._store.get_account(MESSAGES_ACCOUNT).id, status="approved", enabled=True)
+    payload = {"source": "messages", "account": MESSAGES_ACCOUNT, "messages": rows, "undownloaded": waiting}
+    assert app.handle("POST", "/api/ingest", None, json.dumps(payload).encode()).status == 200
+
+
+def _row(suffix: str, ts: float, body: str, cid: str = "4242") -> dict[str, object]:
+    return {
+        "source": "messages",
+        "source_message_id": f"M{cid}_{suffix}",
+        "source_thread_id": cid,
+        "from_name": "Alex",
+        "subject": body,
+        "body_text": body,
+        "ts": ts,
+    }
+
+
+def _bodies(store: Store, cid: str = "4242") -> list[str]:
+    thread = store.get_thread(f"messages:{cid}")
+    assert thread is not None
+    return [m.body_text for m in thread.messages]
+
+
+def test_a_downloaded_picture_takes_the_place_of_its_stand_in(store: Store, tmp_path: Path) -> None:
+    app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
+    waits, at = "not downloaded", _PAST_TS
+    rows = [_row("m1", at, "hi"), _row("~get_p1", at + 60, waits), _row("~get_p2", at + 120, waits)]
+    _post_texts(app, rows, {"conversation": "4242", "from": at, "until": None, "ids": ["p1", "p2"]})
+    assert _bodies(store) == ["hi", waits, waits]
+    # The first one is downloaded, under an id of its own; the second still waits.
+    photo = [_row("x9", at + 60, "Photo")]
+    _post_texts(app, photo, {"conversation": "4242", "from": at, "until": None, "ids": ["p2"]})
+    assert _bodies(store) == ["hi", "Photo", waits]
+    # Google Messages kept the id this time: still one row.
+    photo = [_row("p2", at + 120, "Photo")]
+    _post_texts(app, photo, {"conversation": "4242", "from": at, "until": None, "ids": []})
+    assert _bodies(store) == ["hi", "Photo", "Photo"]
+
+
+@pytest.mark.parametrize(
+    "waiting",
+    [
+        None,
+        {"conversation": "4242", "from": _PAST_TS + 61, "until": None, "ids": []},  # older than what was drawn
+        {"conversation": "4242", "from": _PAST_TS, "until": _PAST_TS + 60, "ids": []},  # past where the read stopped
+        {"conversation": "4242", "from": _PAST_TS, "until": None, "ids": ["p1"]},  # still waiting
+        {"conversation": "77", "from": _PAST_TS, "until": None, "ids": []},  # another conversation's
+        {"conversation": "4242", "from": None, "until": None, "ids": "p1"},  # not a list
+    ],
+)
+def test_a_stand_in_stays_until_its_page_shows_it_gone(
+    store: Store, tmp_path: Path, waiting: dict[str, object] | None
+) -> None:
+    app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
+    _post_texts(app, [_row("m1", _PAST_TS, "hi"), _row("~get_p1", _PAST_TS + 60, "not downloaded")], None)
+    _post_texts(app, [_row("m2", _PAST_TS + 180, "later")], waiting)
+    assert _bodies(store) == ["hi", "not downloaded", "later"]
 
 
 def test_trash_mirrors_as_an_archive_never_a_delete(store: Store) -> None:
@@ -473,3 +836,141 @@ def test_list_preview_supersede_spares_bubbles_and_other_conversations(store: St
     other = store.get_thread("messages:cid_other")
     assert other is not None
     assert [m.message_id for m in other.messages] == ["messages:Lother_preview"]  # untouched
+
+
+# ---- one bubble belongs to one conversation (a2819) --------------------------
+
+_OTHER = "cid_other_9"  # an underscore in the conversation id must not confuse the suffix split
+
+
+def test_a_batch_carrying_another_conversations_bubble_is_refused_whole(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_aaa")])
+    stored, threads, new = store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_OTHER}_bbb", source_thread_id=_OTHER)],
+    )
+    assert (stored, threads, new) == (0, set(), 0)
+    assert store.get_thread(f"messages:{_OTHER}") is None
+    assert store.get_thread(f"messages:{_CID}") is not None
+
+
+def test_a_refused_conversation_does_not_block_the_rest_of_the_batch(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_aaa")])
+    _, threads, new = store.upsert_messages(
+        MESSAGES_ACCOUNT, [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_CID}_ccc")]
+    )
+    assert (threads, new) == ({f"messages:{_CID}"}, 1)
+
+
+def test_rescraping_a_conversation_and_weak_ids_are_not_refused(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_CID}_~ok")])
+    _, threads, _ = store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [_text(f"M{_OTHER}_aaa", source_thread_id=_OTHER), _text(f"M{_OTHER}_~ok", source_thread_id=_OTHER)],
+    )
+    assert threads == {f"messages:{_OTHER}"}
+
+
+def test_the_list_row_sender_follows_the_latest_line_both_ways(store: Store) -> None:
+    def sender() -> tuple[str, str]:
+        detail = store.get_thread(f"messages:{_CID}")
+        assert detail is not None
+        return detail.messages[0].from_name, detail.messages[0].from_address
+
+    theirs = _text(f"L{_CID}_x", from_name="Alex, Sam", from_address="", to="me")
+    mine = _text(f"L{_CID}_x", from_name="me", from_address="self", to="Alex, Sam")
+    store.upsert_messages(MESSAGES_ACCOUNT, [theirs])
+    store.upsert_messages(MESSAGES_ACCOUNT, [mine])
+    assert sender() == ("me", "self")
+    store.upsert_messages(MESSAGES_ACCOUNT, [theirs])
+    assert sender() == ("Alex, Sam", "")
+
+
+def test_the_misfile_check_looks_bubbles_up_in_its_index(store: Store) -> None:
+    statements: list[str] = []
+    store._conn.set_trace_callback(statements.append)
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_aaa")])
+    store._conn.set_trace_callback(None)
+    check = next(sql for sql in statements if "CROSS JOIN messages" in sql)
+    plan = " ".join(str(row["detail"]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + check))
+    assert "SEARCH m USING INDEX idx_messages_bubble_suffix" in plan
+
+
+def test_a_new_text_shows_from_the_preview_until_its_own_bubble_is_stored(store: Store) -> None:
+    def shown() -> list[str]:
+        detail = store.get_thread(f"messages:{_CID}")
+        assert detail is not None
+        return [m.message_id for m in detail.messages]
+
+    def line(mid: str, words: str, ts: float) -> IngestMessage:
+        return replace(_text(mid, ts=ts), snippet=words, body_text=words)
+
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_old", "older", _PAST_TS)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"L{_CID}_x", "brand new", _PAST_TS + 60)])
+    assert shown() == [f"messages:M{_CID}_old", f"messages:L{_CID}_x"]
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_new", "brand new", _PAST_TS + 60)])
+    assert shown() == [f"messages:M{_CID}_old", f"messages:M{_CID}_new"]
+
+
+def test_a_group_preview_naming_its_sender_gives_way_to_that_text_only(store: Store) -> None:
+    def shown(sender: str, words: str, preview: str) -> int:
+        cid = f"g{sender}{len(words)}{len(preview)}"
+        rows = [("M", sender, words), ("L", "Book club", preview)]
+        store.upsert_messages(
+            MESSAGES_ACCOUNT,
+            [
+                replace(
+                    _text(f"{kind}{cid}_{cid}", source_thread_id=cid, from_name=name, from_address="", chip="Group DM"),
+                    snippet=line,
+                    body_text=line,
+                )
+                for kind, name, line in rows
+            ],
+        )
+        detail = store.get_thread(f"messages:{cid}")
+        assert detail is not None
+        return len(detail.messages)
+
+    long = "We are meeting at the usual place at half past seven, " * 4
+    assert shown("Sam Lee", "see you: 7", "Sam: see you: 7") == 1
+    assert shown("Sam Lee", long[:200], ("Sam: " + long)[:200]) == 1  # the name in front cut the preview shorter
+    assert shown("Sam Lee", "ok then", "Sam: ok") == 2  # a new, shorter text
+    assert shown("Alex Roe", "ok", "Sam: ok") == 2  # the same words from someone else
+
+
+def test_a_new_text_repeating_an_older_one_still_shows(store: Store) -> None:
+    def line(mid: str, words: str, ts: float) -> IngestMessage:
+        return replace(_text(mid, ts=ts), snippet=words, body_text=words)
+
+    history = [line(f"M{_CID}_1", "ok", _PAST_TS), line(f"M{_CID}_2", "see you", _PAST_TS + 60)]
+    store.upsert_messages(MESSAGES_ACCOUNT, [*history, line(f"L{_CID}_x", "ok", _PAST_TS + 7200)])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert [m.message_id for m in detail.messages][-1] == f"messages:L{_CID}_x"
+
+
+def test_a_new_text_repeating_the_latest_one_shows_too(store: Store) -> None:
+    def line(mid: str, ts: float) -> IngestMessage:
+        return replace(_text(mid, ts=ts), snippet="ok", body_text="ok")
+
+    def shown() -> int:
+        detail = store.get_thread(f"messages:{_CID}")
+        assert detail is not None
+        return len(detail.messages)
+
+    # The list's rounded time for the very same line must not show it twice.
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_1", _PAST_TS), line(f"L{_CID}_x", _PAST_TS + 1800)])
+    assert shown() == 1
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"L{_CID}_x", _PAST_TS + 86400)])
+    assert shown() == 2
+
+
+def test_finding_the_newest_line_does_not_read_the_whole_conversation(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_1", ts=_PAST_TS)])
+    ran: list[str] = []
+    store._conn.set_trace_callback(ran.append)
+    store.get_thread(f"messages:{_CID}")
+    store._conn.set_trace_callback(None)
+    query = next(sql for sql in ran if "nb.ts_utc > mb.ts_utc" in sql)
+    details = [str(row["detail"]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("idx_messages_thread_when (thread_id=? AND ts_utc>?)" in detail for detail in details)

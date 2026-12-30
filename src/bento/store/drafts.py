@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
+from .gmail_drafts import copied_words
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -16,6 +19,29 @@ if TYPE_CHECKING:
     _Base = StoreProtocol
 else:
     _Base = object
+
+# The "where to check" clause for a send that failed without a confirmation, keyed by source: each tells
+# Scott where that client's Sent/history lives. Any other source falls back to Gmail's.
+_RESEND_HINT: dict[str, str] = {
+    "gmail": "check Gmail's Sent folder before retrying",
+    "slack": "check Slack before retrying",
+    "messages": "check Google Messages before retrying",
+    "messenger": "check Messenger before retrying",
+}
+# Matches the trailing "check … before retrying" hint on any no-confirmation failure, so it can be
+# re-derived for the draft's actual source. Genuine send errors (a guard miss, "composer not cleared")
+# never end this way, so they are left untouched.
+_RESEND_HINT_RE = re.compile(r"check .*before retrying\.?$")
+
+
+def _resend_result(result: str, source: str) -> str:
+    """Re-derive a failed draft's "where to check" hint from its source, so a Slack draft never shows a
+    Gmail hint left over from before the text was source-aware (Prime live-QE). The reason that precedes
+    the hint is kept verbatim; only the trailing hint clause is corrected."""
+    m = _RESEND_HINT_RE.search(result)
+    if m is None:
+        return result
+    return result[: m.start()] + _RESEND_HINT.get(source, _RESEND_HINT["gmail"])
 
 
 class DraftsMixin(_Base):
@@ -27,13 +53,21 @@ class DraftsMixin(_Base):
     # AI" only writes body/subject via update_draft; it can never send.
 
     _DRAFT_KINDS: tuple[str, ...] = ("reply", "reply_all", "forward", "compose")
+    #: The sources a draft can carry. Stored as-is so the sender routes by it (the extension's
+    #: drainSends picks the Gmail/Slack/Messages path from the draft's source); an unknown source
+    #: falls back to gmail. Coercing every non-slack source to gmail stamped Messages drafts 'gmail'
+    #: and sent them down the wrong path (a2807).
+    _DRAFT_SOURCES: tuple[str, ...] = ("gmail", "slack", "messages", "messenger")
     _DRAFT_FIELDS: tuple[str, ...] = (
         "account",
+        "source",
+        "thread_id",
         "to_addr",
         "cc_addr",
         "subject",
         "body",
         "slack_channel",
+        "reply_to_message_id",
     )
 
     def create_draft(  # noqa: PLR0913, PLR0917 -- create_draft carries the full compose/reply field set
@@ -44,21 +78,45 @@ class DraftsMixin(_Base):
         thread_id: str = "",
         gmail_thread_id: str = "",
         slack_channel: str = "",
+        slack_conv_id: str = "",
         to_addr: str = "",
         cc_addr: str = "",
         subject: str = "",
         body: str = "",
+        reply_to_message_id: str = "",
     ) -> dict[str, Any]:
-        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to
-        gmail unless 'slack'."""
+        """Create a draft and return it. ``kind`` and ``source`` are each coerced to a known value
+        (an unknown ``source`` falls back to gmail), so a Messages/Messenger draft keeps its own
+        source and is routed to the right sender rather than down the Gmail path. Opening a Gmail
+        reply/reply all/forward on a conversation that already has an unsent draft of that same kind
+        resumes that draft rather than minting a duplicate (a2821): every reply control opens a draft
+        the instant it is clicked, so without this a conversation opened more than once would leave
+        orphan drafts behind. A new message (no thread) is always its own draft, and so is every chat
+        reply: it is created only as it is sent, so two quick replies sharing a draft would lose the
+        first's words."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
-        source = "slack" if source == "slack" else "gmail"
+        source = source if source in self._DRAFT_SOURCES else "gmail"
+        if source == "gmail" and thread_id and kind in ("reply", "reply_all", "forward"):
+            with self._lock:
+                # Resume only a CLEAN draft: a failed send is also state='draft' but carries a result
+                # (its error) and must keep its own row, or the next reply would overwrite the failed
+                # words and Retry would send the new ones. An armed draft (send_token set) is excluded too.
+                row = self._conn.execute(
+                    "SELECT id FROM drafts WHERE thread_id = ? AND kind = ? AND state = 'draft'"
+                    " AND result = '' AND send_token = '' ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    (thread_id, kind),
+                ).fetchone()
+            if row is not None:
+                existing = self.get_draft(row["id"])
+                if existing is not None:
+                    return existing
         now = datetime.now(UTC).isoformat()
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
-                " slack_channel, to_addr, cc_addr, subject, body, state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, reply_to_message_id,"
+                " state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
                     account,
                     source,
@@ -66,10 +124,12 @@ class DraftsMixin(_Base):
                     thread_id,
                     gmail_thread_id,
                     slack_channel,
+                    slack_conv_id,
                     to_addr,
                     cc_addr,
                     subject,
                     body,
+                    reply_to_message_id,
                     now,
                     now,
                 ),
@@ -146,6 +206,7 @@ class DraftsMixin(_Base):
         """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
+            self._drop_gmail_copy_locked(draft_id)
             self._conn.commit()
         return cur.rowcount > 0
 
@@ -187,7 +248,8 @@ class DraftsMixin(_Base):
 
     def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
-        draft isn't sent twice."""
+        draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
+        ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else."""
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -199,8 +261,24 @@ class DraftsMixin(_Base):
                 "UPDATE drafts SET state = 'sending', updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
+            copies = {
+                int(r["draft_id"]): r
+                for r in self._conn.execute(
+                    "SELECT draft_id, gmail_id, content, saved_ms FROM gmail_drafts"
+                    " WHERE state = 'saved' AND draft_id IS NOT NULL"
+                )
+            }
             self._conn.commit()
-        return [self._draft_dict(r) for r in rows]
+        sends = []
+        for row in rows:
+            copy = copies.get(int(row["id"]))
+            held = None
+            if copy is not None:
+                words = zip(("to", "cc", "subject", "body"), json.loads(copy["content"]), strict=True)
+                held = {"id": str(copy["gmail_id"]), "saved_ms": int(copy["saved_ms"]), **dict(words)}
+            same = copy is not None and str(copy["content"]) == copied_words(row)
+            sends.append({**self._draft_dict(row), "gmail_copy": same, "gmail_copy_held": held})
+        return sends
 
     def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure
@@ -215,6 +293,7 @@ class DraftsMixin(_Base):
                     "UPDATE drafts SET state = 'sent', result = '', updated_at = ? WHERE id = ?",
                     (now, draft_id),
                 )
+                self._drop_gmail_copy_locked(draft_id)
             else:
                 self._conn.execute(
                     "UPDATE drafts SET state = 'draft', result = ?, updated_at = ? WHERE id = ?",
@@ -239,15 +318,17 @@ class DraftsMixin(_Base):
     def accounts_with_pending_sends(self) -> list[str]:
         """Accounts with a queued send, so the extension opens a tab only where there's a send. First,
         a send handed out longer than SEND_REPORT_TIMEOUT ago with no report fails back to a draft,
-        telling Scott to check Gmail's Sent before retrying."""
+        telling Scott where to check before retrying."""
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
         with self._lock:
             self._conn.execute(
-                "UPDATE drafts SET state = 'draft', result = ?, updated_at = ?"
+                "UPDATE drafts SET state = 'draft', updated_at = ?,"
+                " result = CASE source WHEN 'messages' THEN ? ELSE ? END"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
-                    "no report from the extension; check Gmail's Sent before retrying",
                     datetime.now(UTC).isoformat(),
+                    "no report from the extension; check Google Messages before retrying",
+                    "no report from the extension; check whether it was sent before retrying",
                     cutoff,
                 ),
             )
@@ -268,11 +349,13 @@ class DraftsMixin(_Base):
             "thread_id": str(row["thread_id"]),
             "gmail_thread_id": str(row["gmail_thread_id"]),
             "slack_channel": str(row["slack_channel"]),
+            "slack_conv_id": str(row["slack_conv_id"]),
             "to": str(row["to_addr"]),
             "cc": str(row["cc_addr"]),
             "subject": str(row["subject"]),
             "body": str(row["body"]),
+            "reply_to_message_id": str(row["reply_to_message_id"]),
             "state": str(row["state"]),
-            "result": str(row["result"]),
+            "result": _resend_result(str(row["result"]), str(row["source"])),
             "updated_at": str(row["updated_at"]),
         }

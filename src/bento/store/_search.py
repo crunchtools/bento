@@ -96,7 +96,7 @@ def parse_search_query(q: str) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR091
             continue
         if op == "account":
             v = val.lower()
-            if v in ("redhat", "personal", "slack", "messages", "messenger", "linkedin"):
+            if v in ("redhat", "personal", "slack", "messages", "messenger"):
                 out["account_scope"] = v
             else:
                 fts_parts.append(_fts_phrase(val))

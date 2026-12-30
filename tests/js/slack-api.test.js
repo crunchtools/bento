@@ -1,0 +1,416 @@
+"use strict";
+
+// The Slack web-API backfill (extension/chrome/slack-api.js) run in a node vm against a fake Slack. What
+// it reports as the inbox decides what Bento takes OUT of the inbox, so these cover when it may claim to
+// have read everything, and that its diagnostics carry counts only.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const SOURCE = fs.readFileSync(path.join(__dirname, "../../extension/chrome/slack-api.js"), "utf8");
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+// What outlives a page: the extension's storage, the browser's locks, and time, which passes only when
+// everything is waiting for it, so an hour of Slack takes no time to test.
+function browser() {
+  const due = [];
+  let turning = false;
+  const clock = { now: Date.now(), after: (ms, fn) => {
+    due.push({ at: clock.now + ms, fn });
+    if (turning) return;
+    turning = true;
+    setImmediate(function turn() {
+      due.sort((x, y) => x.at - y.at);
+      const next = due.shift();
+      clock.now = Math.max(clock.now, next.at);
+      next.fn();
+      if (due.length) setImmediate(turn);
+      else turning = false;
+    });
+  } };
+  return { clock, stored: {}, held: new Set() };
+}
+
+// One Slack page. ``answers[method](params)`` returns a payload, throws an error code, or returns HANGS for a
+// request that is never answered; an unlisted method answers ok. ``lookback`` is what the worker says the
+// account's lookback is, in days. ``o``: ``browser`` to share with another page, ``onLoad`` to let the page
+// start by itself, ``timerMs`` the soonest one of its OWN timers fires, ``noWorker`` for one that has gone.
+const HANGS = Symbol("never answered");
+function loadApi(answers, lookback = 14, o = {}) {
+  const shared = o.browser || browser();
+  const { clock, stored, held } = shared;
+  const relayed = [];
+  const calls = [];
+  const times = [];
+  const queries = [];
+  const oldest = [];
+  const heard = [];
+  let gone = false;
+  const after = (ms, fn) => clock.after(ms, () => { if (!gone) fn(); });
+  const window = {
+    location: { search: o.onLoad ? "" : "?bentosweep=1", host: "app.slack.com" },
+    localStorage: { getItem: () => JSON.stringify({ teams: { T0TEAM01: { name: "Example", token: "xoxc-secret" } } }) },
+    Bento: { bgTick: (ms) => new Promise((resolve) => { if (o.noWorker) resolve(); else after(ms, resolve); }) },
+  };
+  const chrome = {
+    runtime: { lastError: undefined, sendMessage: (m, reply) => {
+      if (m.type === "BENTO_LOOKBACK") reply(lookback);
+      else if (!gone) relayed.push(m);
+    }, onMessage: { addListener: (fn) => heard.push(fn) } },
+    storage: { local: {
+      get: async (keys) => Object.fromEntries([].concat(keys).filter((k) => k in stored).map((k) => [k, plain(stored[k])])),
+      set: async (items) => { if (!gone) Object.assign(stored, plain(items)); },
+      remove: async (key) => { if (!gone) delete stored[key]; },
+    } },
+  };
+  const navigator = { locks: { request: async (name, _options, job) => {
+    if (held.has(name)) return job(null);
+    held.add(name);
+    try { return await job({ name }); } finally { if (!gone) held.delete(name); }
+  } } };
+  const AbortSignal = { timeout: (ms) => {
+    const limit = new AbortController();
+    clock.after(ms, () => limit.abort(new Error("timed out")));
+    return limit.signal;
+  } };
+  const fetch = (url, opts) => new Promise((resolve, reject) => {
+    const method = url.replace("/api/", "");
+    const params = Object.fromEntries(new URLSearchParams(opts.body));
+    calls.push(method);
+    times.push(clock.now);
+    if (method === "search.messages") queries.push(params.query);
+    if (method === "conversations.history") oldest.push(Number(params.oldest));
+    let payload;
+    try { payload = Object.assign({ ok: true }, answers[method] ? answers[method](params) : {}); }
+    catch (e) { payload = { ok: false, error: e.message }; }
+    if (answers[method] && payload[HANGS]) opts.signal.addEventListener("abort", () => reject(opts.signal.reason));
+    else if (!gone) resolve({ ok: !payload.failed, status: payload.failed || 200, headers: { get: () => "30" }, json: async () => payload });
+  });
+  class PageDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [clock.now])); }
+    static now() { return clock.now; }
+  }
+  vm.runInContext(SOURCE, vm.createContext({ window, navigator, chrome, fetch, console: Object.assign({}, console, { warn: () => undefined }),
+    URLSearchParams, AbortSignal, Date: PageDate, setTimeout: (fn, ms) => after(Math.max(ms, o.timerMs || 0), fn) }));
+  const ofType = (type) => plain(relayed.filter((m) => m.type === type));
+  return { api: window.BentoSlackApi, relayed, calls, times, queries, oldest, browser: shared,
+    hear: (type) => heard.forEach((fn) => fn({ type }, {}, () => undefined)),
+    // The page goes away: nothing it was waiting for happens any more, and the browser lets go of its locks.
+    leave: () => { gone = true; held.clear(); },
+    pass: (ms) => new Promise((resolve) => clock.after(ms, resolve)),
+    truth: () => ofType("BENTO_INBOX_TRUTH"),
+    rows: () => ofType("BENTO_BATCH").flatMap((m) => m.messages),
+    diags: () => ofType("BENTO_DIAG").map((m) => m.diag) };
+}
+const unanswered = () => ({ [HANGS]: true });
+
+const daysAgo = (seconds) => (Date.now() / 1000 - seconds) / 86400;
+const DM_MATCH = { ts: "1735241234.001200", text: "secret words", user: "U0ALEX",
+  channel: { id: "D0ABC123", is_im: true, user: "U0ALEX" } };
+const oneMatch = () => ({ messages: { matches: [DM_MATCH], paging: { pages: 1 } } });
+const healthy = {
+  "auth.test": () => ({ user_id: "U0ME" }),
+  "search.messages": oneMatch,
+  "users.info": () => ({ user: { name: "alex", profile: { real_name: "Alex Rivera" } } }),
+};
+
+test("backfill: a full read is the inbox truth, so it may take conversations out", async () => {
+  const slack = loadApi(healthy);
+  await slack.api.backfill();
+  const [{ floor, ...truth }, ...others] = slack.truth();
+  assert.deepEqual(truth, { type: "BENTO_INBOX_TRUTH", source: "slack", account: "T0TEAM01",
+    ids: [DM_MATCH.ts], complete: true, removals: true });
+  assert.ok(Math.abs(daysAgo(floor) - 14) < 0.01);
+  assert.equal(others.length, 0);
+});
+
+test("backfill: every search reaches past the account's lookback, and says how far it vouches for", async () => {
+  for (const days of [14, 90]) {
+    const slack = loadApi(healthy, days);
+    await slack.api.backfill();
+    assert.ok(slack.queries.length >= 3);
+    for (const query of slack.queries) {
+      // Slack leaves the "after:" date itself out, and reads it in a zone up to 14 hours from UTC.
+      const from = daysAgo(Date.parse(/after:(\S+)$/.exec(query)[1]) / 1000);
+      assert.ok(from >= days + 1.6 && from <= days + 3, query);
+    }
+    const [{ floor, removals }] = slack.truth();
+    assert.ok(Math.abs(daysAgo(floor) - days) < 0.01 && removals);
+    assert.ok(Math.abs(daysAgo(slack.oldest[0]) - days) < 0.01);
+  }
+});
+
+test("backfill: 'all mail' searches from before Slack existed", async () => {
+  const slack = loadApi(healthy, 0);
+  await slack.api.backfill();
+  assert.match(slack.queries[0], /^to:me after:2012-12-30$/);
+  assert.equal(slack.truth()[0].floor, Date.UTC(2013, 0, 1) / 1000);
+});
+
+test("backfill: with the lookback unknown it reads two weeks and only adds", async () => {
+  const slack = loadApi(healthy, null);
+  await slack.api.backfill();
+  const [truth] = slack.truth();
+  assert.deepEqual([truth.ids, truth.complete, truth.removals], [[DM_MATCH.ts], false, false]);
+});
+
+test("backfill: one refused search only adds, so a Slack hiccup can't empty the inbox", async () => {
+  const slack = loadApi(Object.assign({}, healthy, {
+    "search.messages": (p) => { if (p.query.startsWith("from:me")) throw new Error("internal_error"); return oneMatch(); },
+  }));
+  await slack.api.backfill();
+  const [truth] = slack.truth();
+  assert.deepEqual([truth.ids, truth.complete, truth.removals], [[DM_MATCH.ts], false, false]);
+});
+
+test("backfill: a search cut off at the page cap, or run without Scott's id, only adds too", async () => {
+  const endless = loadApi(Object.assign({}, healthy, {
+    "search.messages": () => ({ messages: { matches: [DM_MATCH], paging: { pages: 999 } } }) }));
+  await endless.api.backfill();
+  assert.equal(endless.truth()[0].removals, false);
+  const nobody = loadApi(Object.assign({}, healthy, { "auth.test": () => { throw new Error("internal_error"); } }));
+  await nobody.api.backfill();
+  assert.equal(nobody.truth()[0].removals, false);
+});
+
+test("backfill: a failure reading his user groups only adds and is asked again; a refusal is taken as none", async () => {
+  let groups = () => ({ failed: 500 });
+  const slack = loadApi(Object.assign({}, healthy, { "usergroups.list": () => groups() }));
+  const read = async () => {
+    slack.queries.length = 0;
+    await slack.api.backfill();
+    return [slack.truth().at(-1).removals, slack.queries.filter((q) => q.includes("<!subteam^S0MINE>")).length];
+  };
+  assert.deepEqual(await read(), [false, 0]);
+  groups = () => ({ usergroups: [{ id: "S0MINE", users: ["U0ME"] }, { id: "S0OTHER", users: ["U0ALEX"] }] });
+  assert.deepEqual(await read(), [true, 1]);
+  assert.ok(!slack.queries.some((q) => q.includes("S0OTHER")));
+
+  const refused = loadApi(Object.assign({}, healthy, { "usergroups.list": () => { throw new Error("missing_scope"); } }));
+  await refused.api.backfill();
+  await refused.api.backfill();
+  assert.deepEqual(refused.truth().map((t) => t.removals), [true, true]);
+  assert.equal(refused.calls.filter((c) => c === "usergroups.list").length, 1);
+});
+
+test("backfill: told to slow down, it waits as long as Slack says, asks once more, and the read still counts", async () => {
+  let told = false;
+  const slack = loadApi(Object.assign({}, healthy, {
+    "search.messages": () => { if (told) return oneMatch(); told = true; return { failed: 429 }; } }));
+  await slack.api.backfill();
+  const first = slack.calls.indexOf("search.messages");
+  assert.equal(slack.calls[first + 1], "search.messages");
+  assert.ok(slack.times[first + 1] - slack.times[first] >= 30000);
+  for (let i = 1; i < slack.times.length; i++) assert.ok(slack.times[i] - slack.times[i - 1] >= 1300, slack.calls[i]);
+  assert.equal(slack.truth()[0].removals, true);
+});
+
+test("backfill: a request during a run joins it instead of doubling the calls to Slack", async () => {
+  const slack = loadApi(healthy);
+  await Promise.all([slack.api.backfill(), slack.api.backfill()]);
+  assert.equal(slack.truth().length, 1);
+  await slack.api.backfill();
+  assert.equal(slack.truth().length, 2); // and a later one runs again
+});
+
+test("backfill: one diagnostic line per account, counts only -- no id, name, text or token", async () => {
+  const slack = loadApi(healthy);
+  await slack.api.backfill();
+  const [started, ...diags] = slack.diags();
+  assert.deepEqual(started, { slack_backfill_start: 1, resumed: false });
+  assert.equal(diags.length, 1);
+  assert.deepEqual([diags[0].matched, diags[0].type_dm, diags[0].history_read], [1, 1, 1]);
+  for (const value of Object.values(diags[0])) assert.ok(["number", "boolean"].includes(typeof value));
+  assert.doesNotMatch(JSON.stringify(diags), /D0ABC123|U0ALEX|Alex|secret/);
+});
+
+test("knownType: remembers a Grid group DM whose id looks like a channel's", async () => {
+  const slack = loadApi(Object.assign({}, healthy, {
+    "search.messages": () => ({ messages: { paging: { pages: 1 }, matches: [Object.assign({}, DM_MATCH,
+      { channel: { id: "C0GROUP1", is_channel: true, name: "mpdm-alex--me-1" } })] } }) }));
+  assert.equal(slack.api.knownType("C0GROUP1"), "");
+  await slack.api.backfill();
+  assert.equal(slack.api.knownType("C0GROUP1"), "mpim");
+});
+
+test("backfill: reactions carry whose they are, one pill per emoji whatever the skin tone", async () => {
+  const slack = loadApi(Object.assign({}, healthy, {
+    "conversations.history": () => ({ messages: [{ ts: DM_MATCH.ts, user: "U0ALEX", text: "hi", reactions: [
+      { name: "+1", count: 1, users: ["U0ALEX"] }, { name: "+1::skin-tone-3", count: 1, users: ["U0ME"] },
+      { name: "eyes", count: 2, users: ["U0ALEX", "U0SAM"] }] }] }),
+  }));
+  await slack.api.backfill();
+  const rows = plain(slack.relayed.filter((m) => m.type === "BENTO_BATCH").flatMap((m) => m.messages));
+  const read = rows.find((r) => r.reactions_read);
+  assert.deepEqual(read.reactions, [{ emoji: ":+1:", count: 2, mine: true }, { emoji: ":eyes:", count: 2 }]);
+});
+
+// --- Finishing, however hidden the tab and whatever happens to the page (a2805) ---------------------------
+
+const BUSY = Object.assign({}, healthy, { "search.messages": (p) => ({ messages: { paging: { pages: 1 },
+  matches: p.query.startsWith("to:me") ? Array.from({ length: 40 }, (_, i) => ({ ts: `17352412${10 + i}.001200`, text: "hi",
+    user: "U0P" + i, channel: { id: "D0CONV" + i, is_im: true, user: "U0P" + i } })) : [] } }) });
+
+test("a hidden tab, whose own timers fire once a minute, reads at full pace and never faster than Slack allows", async () => {
+  const slack = loadApi(BUSY, 14, { timerMs: 60000 });
+  const began = slack.browser.clock.now;
+  await slack.api.backfill();
+  assert.ok(slack.calls.length > 80);
+  const gaps = slack.times.slice(1).map((at, i) => at - slack.times[i]);
+  assert.ok(gaps.every((gap) => gap >= 1300 && gap <= 1400), "gaps " + [Math.min(...gaps), Math.max(...gaps)]);
+  const { took_s, requests } = slack.diags().at(-1);
+  assert.equal(requests, slack.calls.length);
+  assert.ok(took_s > 100 && took_s <= (slack.browser.clock.now - began) / 1000 && took_s < 5 * 60);
+  assert.equal(slack.truth()[0].removals, true);
+});
+
+test("with the worker gone the page keeps the pace itself, rather than sending Slack a burst", async () => {
+  const slack = loadApi(healthy, 14, { noWorker: true });
+  await slack.api.backfill();
+  assert.ok(slack.times.slice(1).every((at, i) => at - slack.times[i] >= 1300));
+});
+
+test("a page load in the middle of a full read: the next page starts it again, once, and finishes it", async () => {
+  const first = loadApi(BUSY);
+  first.api.backfill();
+  await first.pass(20000);
+  assert.ok(first.calls.length > 5);
+  first.leave();
+  assert.deepEqual([first.truth().length, first.browser.stored.bentoSlackHistoryOwed], [0, true]);
+  first.browser.stored.bentoSlackBackfillAt = first.browser.clock.now; // started by itself moments ago: no matter
+  const next = loadApi(BUSY, 14, { browser: first.browser, onLoad: true });
+  await next.pass(15000);
+  next.hear("BENTO_SLACK_BACKFILL"); // the alarm asks as well
+  const other = loadApi(BUSY, 14, { browser: first.browser, onLoad: true }); // and he opens a second Slack tab
+  await next.pass(10 * 60000);
+  assert.deepEqual(next.diags().filter((d) => d.slack_backfill_start), [{ slack_backfill_start: 1, resumed: true }]);
+  assert.deepEqual([next.truth().length, next.truth()[0].removals], [1, true]);
+  assert.deepEqual([other.calls.length, other.truth().length], [0, 0]);
+  assert.equal(first.browser.stored.bentoSlackHistoryOwed, undefined);
+});
+
+test("a page load after a finished read, not long ago, starts nothing", async () => {
+  const slack = loadApi(healthy);
+  slack.browser.stored.bentoSlackBackfillAt = slack.browser.clock.now;
+  await slack.api.backfill();
+  const next = loadApi(healthy, 14, { browser: slack.browser, onLoad: true });
+  await next.pass(10 * 60000);
+  assert.equal(next.calls.length, 0);
+});
+
+test("a request Slack never answers fails the read, which says so, takes nothing out and runs again soon", async () => {
+  for (const method of ["team.info", "users.info", "search.messages", "conversations.history"]) {
+    let asked = 0;
+    const slack = loadApi(Object.assign({}, healthy, {
+      [method]: (p) => (asked++ === 0 ? unanswered() : healthy[method] ? healthy[method](p) : {}) }));
+    await slack.api.backfill();
+    const { took_s, requests, ...failed } = slack.diags().at(-1);
+    assert.deepEqual(failed, { slack_backfill: 1, ok: false, timed_out: true }, method);
+    assert.ok(took_s >= 30 && requests === slack.calls.length);
+    assert.equal(slack.truth().length, 0);
+    await slack.pass(3 * 60000);
+    assert.equal(slack.diags().at(-1).ok, true, method);
+    assert.deepEqual(slack.truth().map((t) => t.removals), [true]);
+  }
+});
+
+test("a Slack that stays silent is asked three more times, then left for the next alarm", async () => {
+  const slack = loadApi(Object.assign({}, healthy, { "search.messages": unanswered }));
+  await slack.api.backfill();
+  await slack.pass(60 * 60000);
+  assert.equal(slack.diags().filter((d) => d.slack_backfill_start).length, 4);
+});
+
+// --- The light read -------------------------------------------------------------------------------------
+
+test("light read: the newest page of each search, added to the inbox and never taken out of it", async () => {
+  const pages = [];
+  const slack = loadApi(Object.assign({}, healthy, { "search.messages": (p) => {
+    pages.push([Number(p.count), Number(p.page)]);
+    return { messages: { matches: [DM_MATCH], paging: { pages: 9 } } };
+  } }));
+  await slack.api.freshen();
+  assert.deepEqual(pages, [[20, 1], [20, 1], [20, 1]]);
+  assert.ok(!slack.calls.includes("conversations.history"));
+  assert.deepEqual(slack.rows().map((r) => r.source_message_id), [DM_MATCH.ts]);
+  assert.deepEqual(slack.truth().map((t) => [t.ids, t.complete, t.removals]), [[[DM_MATCH.ts], false, false]]);
+  assert.equal(slack.browser.stored.bentoSlackHistoryOwed, undefined);
+  const asked = slack.calls.length;
+  await slack.api.freshen();
+  assert.equal(slack.calls.length - asked, 3); // names, people and conversations are known by now
+});
+
+test("light read: a conversation just sent to is read back, but only what the searches list goes to the inbox", async () => {
+  const mine = { ts: "1735249999.000100", user: "U0ME", text: "sent from Bento" };
+  const slack = loadApi(Object.assign({}, healthy, {
+    "conversations.history": (p) => ({ messages: p.channel === "D0SELF" ? [mine] : [] }),
+    "conversations.replies": (p) => ({ messages: p.ts === "1735240000.000200" ? [{ ...mine, ts: "1735249999.000300" }] : [] }),
+    "conversations.info": (p) => ({ channel: p.channel === "D0SELF" ? { is_im: true, user: "U0ME" } : { name: "example" } }),
+  }));
+  const at = slack.browser.clock.now;
+  slack.browser.stored.bentoSlackSent = [
+    { account: "T0TEAM01", cid: "D0SELF", root: "", at },
+    { account: "T0TEAM01", cid: "C0CHAN99", root: "1735240000.000200", at },
+    { account: "T0TEAM01", cid: "D0OLD", root: "", at: at - 2 * 3600000 }];
+  await slack.api.freshen();
+  assert.deepEqual(slack.rows().filter((r) => r.body_text === mine.text).map((r) => [r.source_thread_id, r.source_message_id, r.from_address]),
+    [["D0SELF", mine.ts, "self"], ["1735240000.000200", "1735249999.000300", "self"]]);
+  assert.deepEqual(slack.truth()[0].ids, [DM_MATCH.ts]);
+  assert.deepEqual(slack.browser.stored.bentoSlackSent, []);
+  const [diag] = slack.diags();
+  assert.deepEqual([diag.slack_light, diag.ok, diag.sent_read], [1, true, 2]);
+  assert.doesNotMatch(JSON.stringify(diag), /D0SELF|C0CHAN99|U0ME|sent from/);
+});
+
+test("light read: one that a page load cuts off after a send is made by the next page", async () => {
+  const slack = loadApi(healthy, 14);
+  slack.browser.stored.bentoSlackSent = [{ account: "T0TEAM01", cid: "D0SELF", root: "", at: slack.browser.clock.now }];
+  slack.browser.stored.bentoSlackBackfillAt = slack.browser.clock.now;
+  slack.hear("BENTO_SLACK_LIGHT");
+  await slack.pass(1000);
+  slack.leave();
+  const next = loadApi(healthy, 14, { browser: slack.browser, onLoad: true });
+  await next.pass(60000);
+  assert.equal(next.diags().find((d) => d.slack_light).sent_read, 1);
+});
+
+test("light read: during a full one it gets its turn, and the two together keep one pace", async () => {
+  const slack = loadApi(BUSY);
+  const full = slack.api.backfill();
+  await slack.pass(5000);
+  const light = slack.api.freshen();
+  let fullDone = false;
+  full.then(() => { fullDone = true; });
+  await light;
+  assert.equal(fullDone, false);
+  await full;
+  assert.ok(slack.times.slice(1).every((at, i) => at - slack.times[i] >= 1300));
+  assert.deepEqual(slack.truth().map((t) => t.removals), [false, true]);
+});
+
+test("light read: a send that comes during one is followed by another; a stalled one says so and takes no blame for names", async () => {
+  let silent = true;
+  const slack = loadApi(Object.assign({}, healthy, { "users.info": () => (silent ? unanswered() : healthy["users.info"]()) }));
+  const both = [slack.api.freshen(), slack.api.freshen()];
+  await slack.pass(20000);
+  silent = false;
+  await Promise.all(both);
+  assert.deepEqual(slack.diags().map((d) => [d.ok, d.timed_out === true]), [[false, true], [true, false]]);
+  assert.deepEqual(slack.rows().map((r) => r.from_name), ["Alex Rivera"]);
+});
+
+test("the page says it is reading for as long as a full or light read lasts, however it ends (a2805)", async () => {
+  for (const read of ["backfill", "freshen"]) {
+    for (const answers of [healthy, Object.assign({}, healthy, { "auth.test": () => { throw new Error("internal_error"); } })]) {
+      const slack = loadApi(answers);
+      assert.equal(slack.api.reading(), false);
+      const done = slack.api[read]();
+      assert.equal(slack.api.reading(), true, read);
+      await done;
+      assert.equal(slack.api.reading(), false, read);
+    }
+  }
+});

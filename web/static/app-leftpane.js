@@ -325,13 +325,14 @@
     }
     renderSidebar();
     if (!draftsView.hidden) renderDraftsList();
+    if (currentThread && restoreFailedSends(currentThread.thread_id)) renderDetailBody();
   }
 
   // Why a draft is listed, in Scott's words.
   function draftStateText(d) {
-    if (d.state === "sending") return "Sending now…";
+    if (d.state === "sending") return d.source === "messages" ? TEXT_WAITING : "Sending now…";
     if (d.state === "queued") return "Waiting to send" + (d.result ? ": " + d.result : "");
-    if (d.result) return "Not sent: " + d.result;
+    if (d.result) return d.source === "messages" ? textTrouble(d.result) : "Not sent: " + d.result;
     return "Not sent yet";
   }
 
@@ -396,8 +397,9 @@
   function renderSidebar() {
     folderList.textContent = "";
     folderList.appendChild(allInboxesNavItem());
-    // Archived, Spam and Trash across every account and platform, right under All inboxes.
-    [["archived", "Archived"], ["spam", "Spam"], ["trash", "Trash"]].forEach(function (pair) {
+    // Archived, Spam and Trash across every account and platform, right under All inboxes. Requests is
+    // the Messenger message-request folder ("You may know" + Spam), which the inbox and counts hide.
+    [["archived", "Archived"], ["requests", "Requests"], ["spam", "Spam"], ["trash", "Trash"]].forEach(function (pair) {
       const item = el("li", "pf-v6-c-nav__item");
       item.setAttribute("role", "listitem");
       const link = el("button", "pf-v6-c-nav__link");
@@ -434,6 +436,35 @@
     });
   }
 
+  // Per-account default reading tab, for picking the initial tab when a thread opens. Best-effort: if
+  // /api/accounts is unavailable, accountDefaultTab falls back by account kind.
+  async function loadAccountPrefs() {
+    try {
+      const acctPayload = await getJSON("/api/accounts");
+      selfIdent = (acctPayload && acctPayload.self) || { name: "", address: "" };
+      accountTabs = {};
+      accountAi = {};
+      const known = (acctPayload && acctPayload.accounts) || [];
+      // Until the sidebar's own load lands, its accounts stand in, so a thread opened first has the right colours.
+      if (!nav.accounts.length) {
+        nav.accounts = known.filter(function (a) { return a && a.enabled; })
+          .map(function (a) { return Object.assign({ folders: [], labels: [] }, a); });
+      }
+      known.forEach(function (a) {
+        if (!a || !a.address) return;
+        accountTabs[a.address] = a.default_tab || "";
+        // Per-account AI routing: provider (server-classified, fail-closed) and whether its provider
+        // key is present. Falls back to the client allowlist mirror when the server omits provider.
+        accountAi[a.address] = {
+          provider: a.provider || providerForAddress(a.address),
+          keyPresent: a.openrouter_key_present === true,
+        };
+      });
+    } catch (acctErr) {
+      void acctErr;
+    }
+  }
+
   async function loadFolders() {
     loadDrafts(); // the Drafts row rides along with every sidebar refresh
     try {
@@ -449,26 +480,7 @@
       };
       console.warn("Bento: /api/folders unavailable:", err);
     }
-    // Per-account default reading tab, for picking the initial tab when a thread opens. Best-effort:
-    // if /api/accounts is unavailable, accountDefaultTab falls back by account kind.
-    try {
-      const acctPayload = await getJSON("/api/accounts");
-      selfIdent = (acctPayload && acctPayload.self) || { name: "", address: "" };
-      accountTabs = {};
-      accountAi = {};
-      ((acctPayload && acctPayload.accounts) || []).forEach(function (a) {
-        if (!a || !a.address) return;
-        accountTabs[a.address] = a.default_tab || "";
-        // Per-account AI routing: provider (server-classified, fail-closed) and whether its provider
-        // key is present. Falls back to the client allowlist mirror when the server omits provider.
-        accountAi[a.address] = {
-          provider: a.provider || providerForAddress(a.address),
-          keyPresent: a.openrouter_key_present === true,
-        };
-      });
-    } catch (acctErr) {
-      void acctErr;
-    }
+    await loadAccountPrefs();
     // Rebuild the id->label map from every account's labels, for titles.
     labelsById.clear();
     (nav.accounts || []).forEach(function (a) {

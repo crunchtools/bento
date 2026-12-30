@@ -22,7 +22,6 @@ from ._constants import (
 )
 from ._helpers import (
     Response,
-    _int_param,
     _json,
     _json_object_body,
     _str_param,
@@ -237,11 +236,40 @@ class ActionsMixin(_Base):
                 summary = self._store.complete_send(
                     raw_id, bool(item.get("ok")), error if isinstance(error, str) else ""
                 )
+                if item.get("copy_gone") is True and not item.get("ok"):
+                    self._store.forget_gmail_copy(raw_id)
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)
 
-    _ACTION_NAMES = ("archive", "trash", "spam", "read", "unread", "star", "unstar")
+    def _gmail_drafts_report(self, origin: str | None, body: bytes) -> Response:
+        """What became of one Gmail copy of a draft: {id, turn, outcome, stamp_ms, error}. See
+        store.settle_gmail_draft for the outcomes."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        numbers = [n for n in map(parsed.get, ("id", "turn", "stamp_ms")) if isinstance(n, int)]
+        outcome = parsed.get("outcome")
+        if not isinstance(outcome, str) or len(numbers) != 3:
+            return _json(400, {"error": "id, turn, stamp_ms and outcome are required"}, origin)
+        copy_id, turn, stamp_ms = numbers
+        known = self._store.settle_gmail_draft(copy_id, turn, outcome, stamp_ms)
+        log.info("gmail draft copy %d: %s%s", copy_id, outcome, f" ({parsed['error']})" if parsed.get("error") else "")
+        return _json(200, {"recorded": known}, origin)
+
+    _ACTION_NAMES = (
+        "archive",
+        "unarchive",
+        "trash",
+        "read",
+        "unread",
+        "star",
+        "unstar",
+        "mute",
+        "unmute",
+        "delete",
+        "spam",
+    )
 
     def _actions_submit(self, origin: str | None, body: bytes) -> Response:
         """Apply an action to one or more threads in Bento and queue it for the extension."""
@@ -253,10 +281,14 @@ class ActionsMixin(_Base):
         if action not in self._ACTION_NAMES or not isinstance(raw_ids, list):
             return _json(400, {"error": "action and thread_ids are required"}, origin)
         thread_ids = [t for t in raw_ids if isinstance(t, str)]
+        # An explicit per-chat confirm (the "Delete chat" / "Report spam" dialog) arms that one Messenger
+        # mirror to run live without flipping the global dry_run. Honoured only for a single chosen thread --
+        # a bulk action never carries one -- and only ever for delete/spam on Messenger inside the store.
+        confirm_live = bool(parsed.get("confirm_live")) and len(thread_ids) == 1
         results = [
             summary
             for tid in thread_ids
-            if (summary := self._store.perform_action(action, tid, actor="web")) is not None
+            if (summary := self._store.perform_action(action, tid, actor="web", confirm_live=confirm_live)) is not None
         ]
         # If anything was queued for Gmail, nudge the parked extension long-poll so a background
         # tab drains it promptly instead of waiting for the next poll.
@@ -264,6 +296,26 @@ class ActionsMixin(_Base):
             self._sync.poke()
         log.info("action %s applied to %d thread(s)", action, len(results))
         return _json(200, {"applied": len(results), "actions": results}, origin)
+
+    def _react(self, origin: str | None, body: bytes) -> Response:
+        """Queue an emoji reaction to one Messenger message or Google Messages text and nudge the
+        extension. Message-level, so it takes a single thread_id + source_message_id + emoji rather
+        than the thread-list action shape."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        thread_id = parsed.get("thread_id")
+        source_message_id = parsed.get("source_message_id")
+        emoji = parsed.get("emoji")
+        remove = bool(parsed.get("remove"))  # a removal un-reacts Scott's own emoji (batch 10); default add
+        if not (isinstance(thread_id, str) and isinstance(source_message_id, str) and isinstance(emoji, str)):
+            return _json(400, {"error": "thread_id, source_message_id and emoji are required"}, origin)
+        summary = self._store.queue_messenger_react(thread_id, source_message_id, emoji, actor="web", remove=remove)
+        if summary is None:
+            return _json(400, {"error": "not a message Bento can react to, or an unsupported reaction"}, origin)
+        if summary["state"] == "queued":
+            self._sync.poke()
+        return _json(200, {"reacted": summary}, origin)
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response:
         """The extension pulls the queued actions for one account (marked 'sent' as handed out)."""
@@ -312,7 +364,8 @@ class ActionsMixin(_Base):
                 probe = item.get("probe")
                 summary = self._store.note_messages_mirror_dryrun(raw_id, probe if isinstance(probe, dict) else {})
             elif bool(item.get("retry")):
-                summary = self._store.hold_action_not_ready(raw_id)
+                said = error if isinstance(error, str) and error.startswith("waiting: ") else ""
+                summary = self._store.hold_action_not_ready(raw_id, said[:500])
             else:
                 err = error if isinstance(error, str) else ""
                 summary = self._store.complete_action(raw_id, bool(item.get("ok")), err)
@@ -479,10 +532,9 @@ class ActionsMixin(_Base):
         return _json(200, {"recent": self._store.recent_messages_mirror(account)})
 
     def _actions_failures(self, query: dict[str, list[str]]) -> Response:
-        """Actions rolled back after a Gmail refusal, newer than ``since`` -- so the UI can toast
-        them. Without ``since``, returns the current max id to seed the poll (no failures)."""
-        if not query.get("since"):
-            return _json(200, {"failures": [], "max_id": self._store.max_action_id()})
-        since = _int_param(query, "since", 0)
-        failures = self._store.failed_actions_since(since)
-        return _json(200, {"failures": failures, "max_id": self._store.max_action_id()})
+        """Actions rolled back after a refusal since ``since`` (an ISO cursor), so the UI can toast them and
+        put the rows back. Without ``since``, returns just the current cursor to seed the poll."""
+        cursor = datetime.now(UTC).isoformat()
+        since = _str_param(query, "since", "")
+        failures = self._store.failed_actions_since(since) if since else []
+        return _json(200, {"failures": failures, "cursor": cursor})

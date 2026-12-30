@@ -91,7 +91,7 @@ ACCOUNT_COLORS: tuple[str, ...] = (
 #: The settings object served when nothing is stored yet, and the shape every stored
 #: object is merged onto so an old row still gains any later-added default key.
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "sources": {"gmail": True, "slack": True, "messages": True, "messenger": True, "linkedin": True},
+    "sources": {"gmail": True, "slack": True, "messages": True, "messenger": True},
     # Defaults that work out of the box against a mounted Vertex ADC. The project is never baked into
     # this public repo: an empty project here falls back in summarize's Vertex client to
     # $ANTHROPIC_VERTEX_PROJECT_ID (the standard ADC project var), or the operator pins it in settings.
@@ -159,6 +159,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 #: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.
 #: Threads snoozed and not yet due. Inbox views and counts leave these out.
 _SNOOZED_NOW = "(SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))"
+#: When thread ``m``'s snooze ran out, '' if it has none or is still asleep (the rows _SNOOZED_NOW holds).
+_WOKE_AT = (
+    "COALESCE((SELECT until FROM snoozes WHERE thread_id = m.thread_id"
+    " AND until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')"
+)
 
 #: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
 #: thread's newest message" and "is this thread in the inbox" exactly once.
@@ -168,16 +173,21 @@ _LATEST_ROW = (
 )
 _IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
 _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
-#: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message and not snoozed).
-_VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)"
+#: Threads a Messenger message-request/spam classification keeps out of the inbox and the unread counts
+#: (both kinds hidden from the inbox). The two kinds split across views: "You may know" requests show in the
+#: Requests folder, spam requests in the Spam folder (Prime's placement decision, a2795 M22).
+_REQUEST_THREADS = "(SELECT thread_id FROM messages WHERE request != '')"
+_YMK_REQUEST_THREADS = "(SELECT thread_id FROM messages WHERE request = 'request')"
+_NOT_REQUEST = f"m.thread_id NOT IN {_REQUEST_THREADS}"
+#: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message, not snoozed, not a request).
+_VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} AND {_NOT_REQUEST} THEN 1 ELSE 0 END)"
 
 #: SQL predicate: a chat note-to-self / self-DM row -- Scott's own line (``from_address='self'``)
 #: addressed only to himself (``to_line='me'``). Such a row is an inbox thread on its own identity,
 #: so a per-source inbox-truth sweep must NEVER drop it even when its id was absent from the swept set
 #: (a self-DM is not matched by Slack's "to:me" union, and need not ride a DOM list). See is_self_addressed.
 _CHAT_SELF_ROW = (
-    "(source IN ('slack', 'messages', 'messenger', 'linkedin') "
-    "AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
+    "(source IN ('slack', 'messages', 'messenger') AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
 )
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
@@ -186,9 +196,17 @@ _CHAT_SELF_ROW = (
 # row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound.
 _THREAD_ROW_SELECT = """
 SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
-       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.avatar_url,
-       -- The list timestamp: the latest message, or the time a snooze woke the thread if that is
-       -- later, so a woken thread returns to the top of the inbox as Gmail does.
+       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.request, m.e2ee,
+       -- A Messenger chat's own profile photo, or its latest sender's when it has none (see _store_face_locked).
+       COALESCE((SELECT f.image_url FROM avatar_cache f
+                 WHERE f.cache_key IN (m.thread_id || ':', m.thread_id || ':' || m.from_name)
+                 ORDER BY LENGTH(f.cache_key) LIMIT 1), m.avatar_url) AS avatar_url,
+       -- The list timestamp: the latest message, or the time a snooze woke the thread if that is later, so
+       -- a woken thread returns to the top of the inbox as Gmail does. ``m`` is already the thread's newest
+       -- row (the WHERE below picks it by ts), across both real bubbles (messenger:M…) and the list-summary
+       -- row (messenger:L…), so its own ts is the thread's newest time -- a fresh incoming preview on a chat
+       -- not yet opened (a newer L row, no bubble for it) bumps the thread, which earlier preferring the
+       -- newest bubble suppressed (a2795 QE A05). Once the chat is backfilled its bubble becomes newest. #11.
        MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at),
            COALESCE((SELECT s.until FROM snoozes s WHERE s.thread_id = m.thread_id
                      AND s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')) AS timestamp,
@@ -198,12 +216,12 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        -- Scott (from_address='self'); if every message is his, fall back to the latest.
        (SELECT c.subject FROM messages c WHERE c.thread_id = m.thread_id
            ORDER BY
-             CASE WHEN m.source IN ('slack', 'messages', 'messenger', 'linkedin') AND m.chip NOT LIKE '#%'
+             CASE WHEN m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%'
                        AND c.from_address = 'self'
                   THEN 1 ELSE 0 END ASC,
-             CASE WHEN m.source IN ('slack', 'messages', 'messenger', 'linkedin') AND m.chip NOT LIKE '#%'
+             CASE WHEN m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%'
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
-             CASE WHEN NOT (m.source IN ('slack', 'messages', 'messenger', 'linkedin') AND m.chip NOT LIKE '#%')
+             CASE WHEN NOT (m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%')
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END ASC,
              c.rowid ASC LIMIT 1) AS title,
        (SELECT COUNT(*) FROM messages c WHERE c.thread_id = m.thread_id) AS message_count,
@@ -217,7 +235,22 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
 FROM messages m
 WHERE m.rowid = (
     SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id
-    ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1
+    -- Pick the thread's representative row by time, but DEMOTE a coarse Messenger list-summary row (its time
+    -- came from an Nd/Nw/Ny or weekday/date age label, with no clock) when the thread also holds a PRECISE
+    -- row (a real bubble with a clock, or an Nm/Nh preview): a coarse "1w" placeholder must not override a
+    -- precise bubble whose time falls inside that window and overshoot the sort to local midnight (a2795
+    -- M15). A coarse row still wins when it is the only kind present (a never-opened, preview-only thread).
+    ORDER BY
+      CASE WHEN c.source = 'messenger' AND c.date_raw <> '' AND c.date_raw NOT LIKE '%:%'
+                AND NOT (c.date_raw GLOB '[0-9]*m' OR c.date_raw GLOB '[0-9]*h')
+                AND EXISTS (SELECT 1 FROM messages p WHERE p.thread_id = c.thread_id
+                            AND NOT (p.source = 'messenger' AND p.date_raw <> '' AND p.date_raw NOT LIKE '%:%'
+                                     AND NOT (p.date_raw GLOB '[0-9]*m' OR p.date_raw GLOB '[0-9]*h')))
+           THEN '' ELSE COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
+      -- At the same time the message itself outranks the list row previewing it: only the message knows its
+      -- sender when the row was made from an open chat, whose preview has no "You: " (a2825).
+      c.message_id LIKE 'messenger:L%' ASC,
+      c.rowid DESC LIMIT 1
 ){clauses}
 ORDER BY timestamp DESC, m.rowid DESC
 {tail}
@@ -322,17 +355,40 @@ _SLACK_TITLE_LINE_CHARS = 80
 SEND_REPORT_TIMEOUT = timedelta(minutes=10)
 #: Most label ids the extension is asked to learn by search per full inbox read (one search each).
 GMAIL_LABEL_LEARN_MAX = 5
+#: The system folders Bento files Gmail mail in from the labels Gmail has on each message.
+GMAIL_FOLDER_LABELS = ("Spam", "Trash", "Sent")
+#: How many messages one full read looks up singly to settle their folder; each costs one search.
+GMAIL_FOLDER_CHECK_MAX = 10
+#: How many messages one full read asks Gmail about because they may be a draft it no longer has (up to
+#: four searches each), and how old one must be, so Gmail's search has had time to list it.
+GMAIL_GHOST_CHECK_MAX = 5
+GMAIL_GHOST_MIN_AGE = timedelta(minutes=10)
+#: Gmail empties mail out of Trash by itself after 30 days; a day less leaves room for clocks.
+GMAIL_TRASH_KEEPS = timedelta(days=29)
+#: The sender Gmail gives the reminder it adds to a conversation when a snooze ends. It is not mail.
+GMAIL_REMINDER_SENDER = "(unknown sender)"
 
 
-# A DOM-scraped chat conversation (Messages/Messenger/LinkedIn) stores a per-conversation LIST-PREVIEW row
+# A DOM-scraped chat conversation (Messages/Messenger) stores a per-conversation LIST-PREVIEW row
 # (id '<source>:L…') and, once opened, its real bubbles (id '<source>:M…'). The preview copies the latest
 # line, so in a thread that already holds bubbles it must not render as its own card. This correlated guard
 # hides the preview wherever the SAME thread has a bubble (adds no bind parameter); inert for gmail/slack.
+# For Messages the NEWEST bubble must be that line: a new unread text exists only as the preview until Scott
+# opens the conversation, so hiding it behind history (or an older "ok") would lose it (a2819). The list
+# rounds times to the hour, so a repeat within the hour counts as the same line until it is collected. In a group
+# the list puts the sender's name first ("Alex: hi"), which may cut a long line short: 40 characters settle it.
 _CHAT_PREVIEW_HIDDEN = (
-    " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%' OR message_id LIKE 'linkedin:L%')"
+    " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
-    " AND (mb.message_id LIKE 'messages:M%' OR mb.message_id LIKE 'messenger:M%'"
-    " OR mb.message_id LIKE 'linkedin:M%'))) "
+    " AND ((mb.message_id LIKE 'messages:M%' AND (mb.snippet = messages.snippet"
+    " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"
+    " AND instr(mb.from_name, substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) = 1"
+    " AND substr(messages.snippet, instr(messages.snippet, ': ') + 2)"
+    " = substr(mb.snippet, 1, MAX(40, length(messages.snippet) - instr(messages.snippet, ': ') - 1))))"
+    " AND COALESCE(julianday(messages.ts_utc) - julianday(mb.ts_utc), 0) <= 1.0 / 24"
+    " AND NOT EXISTS (SELECT 1 FROM messages nb WHERE nb.thread_id = mb.thread_id"
+    " AND nb.message_id LIKE 'messages:M%' AND nb.ts_utc > mb.ts_utc))"
+    " OR mb.message_id LIKE 'messenger:M%'))) "
 )
 
 # The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL
@@ -349,12 +405,21 @@ _THREAD_META_SQL = (
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
 )
+# A message's profile photo: on Messenger the sender's own in this chat, and in a one-to-one chat the chat's photo is
+# the other person's (see _store_face_locked). Scott's own lines have none. Elsewhere the one stored on the message.
+_SENDER_FACE_SQL = (
+    "COALESCE((SELECT f.image_url FROM avatar_cache f WHERE messages.from_address <> 'self' AND f.cache_key IN "
+    "(messages.thread_id || ':' || messages.from_name, "
+    "CASE WHEN messages.chip = 'Group DM' THEN '' ELSE messages.thread_id || ':' END) "
+    "ORDER BY LENGTH(f.cache_key) DESC LIMIT 1), avatar_url) AS avatar_url"
+)
 # The full message columns the page queries select (what _row_to_stored_message reads), spelled out in
 # each query as pure literals so there is no dynamic SQL construction at all.
 _THREAD_PAGE_ALL_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + _SENDER_FACE_SQL
+    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
@@ -362,7 +427,8 @@ _THREAD_PAGE_ALL_SQL = (
 _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + _SENDER_FACE_SQL
+    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
@@ -370,7 +436,8 @@ _THREAD_PAGE_NEWEST_SQL = (
 _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + _SENDER_FACE_SQL
+    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"

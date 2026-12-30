@@ -28,7 +28,12 @@ from ._helpers import (
     _raw_source_labels,
     _resolve_chat_removal_floor,
     _str_param,
+    _strings,
+    _unsent_slack_message,
 )
+
+#: The floor of a read that covers all mail: older than any message.
+_ALL_TIME = "1970-01-01T00:00:00+00:00"
 
 if TYPE_CHECKING:
     from ._protocol import AppProtocol
@@ -69,7 +74,18 @@ class SyncMixin(_Base):
         # Hand off a queued sweep command (one-shot): the content script relays it to the worker.
         sweep = self._sweep_requested
         self._sweep_requested = None
-        return _json(200, {"sync": requested, "reload": reload_needed, "sweep": sweep})
+        open_messages = self._messages_open_requested
+        self._messages_open_requested = ""
+        return _json(
+            200,
+            {
+                "sync": requested,
+                "reload": reload_needed,
+                "sweep": sweep,
+                "open_messages": open_messages,
+                "boot_id": self._boot_id,
+            },
+        )
 
     def _window_since(self) -> str | None:
         """The global sync-window cutoff as an ISO timestamp, or None for "all mail". Reads
@@ -90,6 +106,13 @@ class SyncMixin(_Base):
         if not isinstance(days, int) or days <= 0:
             return None
         return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+    def _truth_floor_for(self, account: str, source: str) -> str:
+        """How far back a read of ``account`` speaks for: its window, or everything when that is all mail.
+        The extension reads Gmail back to the GLOBAL window whatever the account's own lookback is, so for
+        Gmail it is the newer of the two: mail older than the read looked must not be taken for gone."""
+        windows = [self._window_since_for(account), self._window_since() if source == "gmail" else None]
+        return max((window for window in windows if window), default=_ALL_TIME)
 
     def _api_sync_delta(self, query: dict[str, list[str]]) -> Response:
         """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.
@@ -153,6 +176,11 @@ class SyncMixin(_Base):
         raw_messages = payload.get("messages", [])
         if not isinstance(raw_messages, list):
             return _json(400, {"error": "messages must be a list"}, origin)
+        copies = self._store.gmail_copies(account)  # Bento lists the originals already
+        raw_messages = [m for m in raw_messages if not (isinstance(m, dict) and str(m.get("gmail_draft_id")) in copies)]
+        # Slack's page gives a message still on its way out a made-up id; the same message comes again under its
+        # real one (digits.digits), so taking both would file it twice (a2805).
+        raw_messages = [m for m in raw_messages if not _unsent_slack_message(m, default_source)]
         try:
             messages = [IngestMessage.from_json(item, default_source) for item in raw_messages]
         except (TypeError, ValueError) as exc:
@@ -196,6 +224,7 @@ class SyncMixin(_Base):
         # view (it only keeps existing rows and zeroes new ones); this reason just annotates a row.
         reason = "inbox-scrape" if (view == "inbox" or view.startswith("category/")) else "label-ingest"
         stored, threads, new_rows = self._store.upsert_messages(account, messages, reason=reason)
+        self._store.drop_downloaded_stand_ins(threads, payload.get("undownloaded"))
         # Drop the folded view label: an older extension appends the current view's label to every
         # row, which a stale render makes wrong. Keep only the per-row chips Gmail actually drew.
         self._ingest_source_labels(account, raw_messages, messages, exclude_label=_folded_view_label(view))
@@ -230,7 +259,71 @@ class SyncMixin(_Base):
         log.info("reconcile refused: disabled pending the in:inbox search-truth path")
         return _json(200, {"archived": 0, "skipped": "reconcile disabled pending search-truth path"}, origin)
 
-    def _inbox_truth(self, origin: str | None, body: bytes) -> Response:
+    def _inbox_truth_full_pass_guard(
+        self, complete: bool, ids: list[str], account: str, origin: str | None
+    ) -> Response | None:
+        """Reject a FULL inbox-truth pass (the caller gates on removals) that is unsafe to apply, or None to
+        proceed. A truncated or unconfirmed sweep is never half-applied, and an empty id set on a full pass
+        is refused rather than risking emptying the inbox (an empty list is indistinguishable from a failed
+        scrape; Prime re-pulls truth if the inbox is really empty)."""
+        if not complete:
+            log.info("inbox-truth rejected for %s: sweep not complete", account)
+            return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
+        if not ids:
+            log.info("inbox-truth rejected for %s: empty id set", account)
+            return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
+        return None
+
+    def _messenger_inbox_sweep(self, account: str, authoritative: list[str], origin: str | None) -> Response:
+        """Drop any in-inbox Messenger thread absent from a COMPLETE Chats-list walk (a2795 A01). The store
+        guards the sweep on a per-account high-water mark (refuse a walk below the largest accepted minus a
+        margin, so a shrunk/stalled/second-tab partial walk can't drive it) AND on unread / recent-row /
+        recent-action, and logs the swept ids only (a conversation id is opaque, never message content)."""
+        result = self._store.messenger_sweep_if_authoritative(account, {f"messenger:{c}" for c in authoritative})
+        if not result.get("applied"):
+            log.info(
+                "messenger inbox sweep %s refused: a %d-conversation walk is below the high-water mark %s",
+                account,
+                len(authoritative),
+                result.get("high_water"),
+            )
+            return _json(200, {"applied": False, "skipped": result.get("skipped", "")}, origin)
+        raw_swept = result.get("swept")
+        swept = raw_swept if isinstance(raw_swept, list) else []
+        log.info(
+            "messenger inbox sweep %s: dropped %d thread(s) absent from a %d-conversation walk (high-water %s): %s",
+            account,
+            len(swept),
+            len(authoritative),
+            result.get("high_water"),
+            ", ".join(swept),
+        )
+        return _json(200, {"applied": True, "removed": result.get("removed", 0)}, origin)
+
+    def _messenger_requests_reconcile(
+        self, account: str, raw_classes: dict[object, object], complete: bool, origin: str | None
+    ) -> Response:
+        """Set the message-request class of each conversation a /requests/ walk saw, and (on a complete both-tab
+        walk) clear the flag on any thread no longer in Messenger's Requests (a2795 M22). Logs counts/ids only."""
+        seen = {
+            f"messenger:{k}": v
+            for k, v in raw_classes.items()
+            if isinstance(k, str) and isinstance(v, str) and v in ("request", "spam")
+        }
+        result = self._store.reconcile_messenger_requests(account, seen, complete)
+        raw_cleared = result.get("cleared")
+        cleared = raw_cleared if isinstance(raw_cleared, list) else []
+        log.info(
+            "messenger requests reconcile %s: set %s, cleared %d (complete=%s): %s",
+            account,
+            result.get("set"),
+            len(cleared),
+            complete,
+            ", ".join(cleared),
+        )
+        return _json(200, {"applied": True, "set": result.get("set", 0), "cleared": len(cleared)}, origin)
+
+    def _inbox_truth(self, origin: str | None, body: bytes) -> Response:  # noqa: C901, PLR0911 -- one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, messenger inbox sweep, messenger requests reconcile), each an early return
         """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
         confirms the rendered search really is in:inbox, pages to the window edge, and posts every
         source_message_id it saw -- that set IS the inbox across every category. The server sets
@@ -245,7 +338,7 @@ class SyncMixin(_Base):
         # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
         # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
         raw_source = parsed.get("source")
-        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger", "linkedin") else "gmail"
+        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger") else "gmail"
         raw_ids = parsed.get("ids")
         ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
         complete = parsed.get("complete") is True
@@ -255,26 +348,33 @@ class SyncMixin(_Base):
         removals = parsed.get("removals") is not False
         if not account:
             return _json(400, {"error": "account is required"}, origin)
+        # Messenger A01: a COMPLETE Chats-list walk posts its whole conversation-id set so the server can
+        # drop inbox threads Messenger no longer lists (archived / message-requests). ids carries nothing on
+        # this post, so handle it before the id-based Gmail/Slack path below.
+        raw_auth = parsed.get("authoritative_threads")
+        authoritative = [t for t in raw_auth if isinstance(t, str)] if isinstance(raw_auth, list) else None
+        if authoritative and source == "messenger":
+            return self._messenger_inbox_sweep(account, authoritative, origin)
+        # Messenger M22: a /requests/ walk posts the class of each conversation it saw ({cid: 'request'|'spam'}).
+        # The server sets those classes and, on a COMPLETE both-tab walk, clears the flag on any thread no longer
+        # in Messenger's Requests, so a stale request/spam flag can't strand a conversation in that view.
+        raw_rc = parsed.get("request_classes")
+        if isinstance(raw_rc, dict) and source == "messenger":
+            return self._messenger_requests_reconcile(account, raw_rc, complete, origin)
         if removals:
-            if not complete:
-                log.info("inbox-truth rejected for %s: sweep not complete", account)
-                return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
-            if not ids:
-                # A confirmed, complete in:inbox sweep that saw nothing means an empty inbox is
-                # possible, but an empty id list is indistinguishable from a failed scrape -- refuse
-                # rather than risk emptying the inbox. Prime re-pulls truth if it is really empty.
-                log.info("inbox-truth rejected for %s: empty id set", account)
-                return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
+            guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
+            if guard is not None:
+                return guard
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}
-        # A DOM-scraped chat source (Messages, Messenger or LinkedIn) has no server-side in:inbox search: the
+        # A DOM-scraped chat source (Messages or Messenger) has no server-side in:inbox search: the
         # extension proves membership only for the recency-ordered, fully-drawn TOP of the conversation
         # list and sends a removal floor, so only conversations newer than it are swept and older,
         # possibly virtualised ones are left alone.
-        removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._window_since_for(account))
+        removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._truth_floor_for(account, source))
         added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
-        if removals and source == "gmail" and floor:
+        if removals and source == "gmail":
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
             repushed, restored = self._store.repush_unapplied(account, seen, floor)
             if repushed or restored:
@@ -291,6 +391,30 @@ class SyncMixin(_Base):
             "full" if removals else "quick",
         )
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _slack_unread(self, origin: str | None, body: bytes) -> Response:
+        """Slack read-state from the extension's own sidebar scrape -- the only source that knows it, as
+        the read-only web API does not expose per-conversation unread on Enterprise Grid. Body:
+        {rows: [{cid, unread}], complete}. Only a COMPLETE read (the sidebar was actually found) is
+        applied, so a scrape that could not read the sidebar never clears the dots. Each listed
+        conversation's thread is lit or cleared; conversations the scrape did not list are left as-is."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        if parsed.get("complete") is not True:
+            return _json(200, {"applied": False, "skipped": "sidebar read incomplete"}, origin)
+        raw_rows = parsed.get("rows")
+        rows: list[tuple[str, bool]] = []
+        if isinstance(raw_rows, list):
+            for r in raw_rows:
+                cid = r.get("cid") if isinstance(r, dict) else None
+                if isinstance(cid, str) and cid:
+                    rows.append((cid, r.get("unread") is True))
+        if not rows:
+            return _json(200, {"applied": True, "lit": 0, "cleared": 0}, origin)
+        lit, cleared = self._store.set_slack_unread(rows)
+        log.info("slack-unread: %d lit, %d cleared from a %d-conversation sidebar read", lit, cleared, len(rows))
+        return _json(200, {"applied": True, "lit": lit, "cleared": cleared}, origin)
 
     def _category_truth(self, origin: str | None, body: bytes) -> Response:
         """Authoritative membership of ONE inbox category from a COMPLETE #search/category:X in:inbox
@@ -324,7 +448,7 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
         added, removed = self._store.set_category_truth(
-            account, "gmail", label_path, seen, floor=self._window_since_for(account)
+            account, "gmail", label_path, seen, floor=self._truth_floor_for(account, "gmail")
         )
         log.info(
             "category-truth %s/%s: +%d, -%d, from a %d-id sweep",
@@ -367,7 +491,7 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
         added, removed = self._store.set_label_truth(
-            account, "gmail", label_path, seen, floor=self._window_since_for(account)
+            account, "gmail", label_path, seen, floor=self._truth_floor_for(account, "gmail")
         )
         log.info(
             "label-truth %s/%s: +%d, -%d, from a %d-id sweep",
@@ -405,9 +529,42 @@ class SyncMixin(_Base):
             )
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
-        added, removed = self._store.set_drafts_truth(account, "gmail", seen, floor=self._window_since_for(account))
+        floor = self._truth_floor_for(account, "gmail")
+        added, removed = self._store.set_drafts_truth(account, "gmail", seen, floor=floor)
         log.info("drafts-truth %s: +%d, -%d, from a %d-id sweep", account, added, removed, len(ids))
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _gmail_folders(self, origin: str | None, body: bytes) -> Response:
+        """Which of Spam, Trash and Sent Gmail has each message in, from a full read:
+        {account, folders: {message hex: [folder, ...]}, reminders: [message hex, ...]}, where reminders
+        are the ones Gmail labels as snooze reminders, which are not mail and are taken out. Replies
+        {changed, check, reminders, ghosts}: check lists messages whose folder is in doubt and wasn't covered,
+        reminders ones that look like a reminder, and ghosts his own that may be a draft Gmail no longer has,
+        for the extension to look up. It posts those back too: gone for the ones Gmail no longer has, which are
+        removed, and here for the ones it does."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account = parsed.get("account")
+        raw_folders = parsed.get("folders")
+        if not isinstance(account, str) or not account or not isinstance(raw_folders, dict):
+            return _json(400, {"error": "account and folders are required"}, origin)
+        folders = {hex_id: names for hex_id, names in raw_folders.items() if isinstance(names, list)}
+        floor = self._window_since_for(account)
+        changed, check = self._store.set_gmail_folders(account, folders, floor=floor)
+        here = [hex_id for hex_id, names in folders.items() if "Sent" in names] + _strings(parsed.get("here"))
+        self._store.note_gmail_shown(here)
+        log.info("gmail folders: %d change(s) from %d message(s), %d to check", changed, len(folders), len(check))
+        removed = self._store.remove_gmail_reminders(account, _strings(parsed.get("reminders")))
+        candidates = self._store.gmail_reminder_candidates(account)
+        if removed or candidates:
+            log.info("gmail reminders: removed %d, %d more to confirm", removed, len(candidates))
+        removed = self._store.remove_gmail_ghosts(account, _strings(parsed.get("gone")), floor=floor)
+        ghosts = self._store.gmail_ghost_candidates(account, floor=floor)
+        if removed or ghosts:
+            log.info("gmail former drafts: removed %d, %d more to confirm", removed, len(ghosts))
+        reply = {"changed": changed, "check": check, "reminders": candidates, "ghosts": ghosts}
+        return _json(200, reply, origin)
 
     def _diag(self, origin: str | None, body: bytes) -> Response:
         """Accept a small privacy-safe diagnostics report from the extension (no message
@@ -499,7 +656,10 @@ class SyncMixin(_Base):
         return _json(200, self._store.gmail_labels_to_learn(account))
 
     def _gmail_label_ids(self, origin: str | None, body: bytes) -> Response:
-        """The extension reports Gmail label ids it learned for one account: {account, label_ids}."""
+        """The extension reports Gmail label ids it learned for one account: {account, label_ids}, where
+        label_ids is {label path: '^x_N'}. Replies {recorded, offered}: offered is how many ids came in,
+        recorded how many matched one of the account's Gmail labels and were stored, so recorded is the
+        lower number whenever Gmail has a label Bento doesn't."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -507,8 +667,8 @@ class SyncMixin(_Base):
         label_ids = parsed.get("label_ids")
         if not isinstance(account, str) or not account or not isinstance(label_ids, dict):
             return _json(400, {"error": "account and label_ids are required"}, origin)
-        self._store.record_account_gmail_label_ids(account, label_ids)
-        return _json(200, {"recorded": len(label_ids)}, origin)
+        accepted = self._store.record_account_gmail_label_ids(account, label_ids)
+        return _json(200, {"recorded": accepted, "offered": len(label_ids)}, origin)
 
     def _sync_request(self, origin: str | None) -> Response:
         """A phone Refresh: wake the extension and wait briefly for it to finish a scrape."""

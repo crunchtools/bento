@@ -9,9 +9,10 @@
   // reaction), then POSTed; the server queues it for the extension to mirror in Gmail and
   // rolls Bento back if Gmail refuses. We learn of a rollback by polling /api/actions/failures.
 
-  // The highest failure id we've already toasted, so the poll only surfaces new ones. Seeded
-  // at init from the server's current max action id (nothing to catch up on at load).
-  let actionFailureSince = 0;
+  // The server's time at the last failure poll, so the next one only surfaces new ones. Seeded at init
+  // (nothing to catch up on at load).
+  let actionFailureCursor = "";
+  const toldActionFailures = new Set(); // ids already toasted: two polls can overlap on a busy server
 
   function isInboxView() {
     return (
@@ -20,32 +21,84 @@
     );
   }
 
-  // Mirror an applied action in the loaded threads so the list reacts before the server replies.
-  function applyActionLocally(verb, ids) {
+  function isArchivedView() {
+    return selection.kind === "folder" && selection.folder === "archived";
+  }
+
+  // One list with an action applied, for the view on screen. Changed rows are copied, never edited in place:
+  // the undo snapshot and the device cache keep the originals.
+  function listAfterAction(verb, ids, list) {
     const set = new Set(ids);
-    if (verb === "archive" || verb === "trash") {
-      // Archive drops it from the inbox views; trash drops it from every view but Trash.
-      const inTrashView = selection.kind === "folder" && selection.folder === "trash";
-      const removeFromView = verb === "trash" ? !inTrashView : isInboxView();
-      if (removeFromView) {
-        allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
-      }
-    } else if (verb === "read" || verb === "unread") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.unread = verb === "unread";
+    const without = function () { return list.filter(function (t) { return !set.has(t.thread_id); }); };
+    const flagged = function (flag, on) {
+      return list.map(function (t) {
+        return set.has(t.thread_id) ? Object.assign({}, t, { [flag]: on }) : t;
       });
-    } else if (verb === "star" || verb === "unstar") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.starred = verb === "star";
-      });
+    };
+    if (verb === "trash") {
+      // Trash drops it from every view but Trash.
+      return selection.kind === "folder" && selection.folder === "trash" ? list : without();
     }
+    // Archive (and Messenger's Delete chat / Report spam) drops it from the inbox views; the outbound part
+    // of delete/spam is the mirror.
+    if (verb === "archive" || verb === "delete" || verb === "spam") return isInboxView() ? without() : list;
+    // "Move to Inbox": the thread leaves the Archived view, symmetric to archive (a2795).
+    if (verb === "unarchive") return isArchivedView() ? without() : list;
+    if (verb === "read" || verb === "unread") return flagged("unread", verb === "unread");
+    if (verb === "star" || verb === "unstar") return flagged("starred", verb === "star");
+    return list;
+  }
+
+  // Mirror an applied action in the loaded threads so the list reacts before the server replies.
+  // searchResults is a separate array; a search row must change at once too (a2821: a starred search row
+  // stayed an outline, so a second click re-sent star instead of unstar).
+  function applyActionLocally(verb, ids) {
+    allThreads = listAfterAction(verb, ids, allThreads);
+    searchResults = listAfterAction(verb, ids, searchResults);
+  }
+
+  // Actions the server's copy of a list may not show yet: held for undo, on their way, or recorded only after
+  // that list was asked for. A list loaded meanwhile must not bring an archived row back (a2795).
+  // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it.
+  let unsettledActions = [];
+  const SETTLED_KEEP_MS = 60000; // longer than any list request takes
+  const BEACON_SETTLE_MS = 5000; // a beacon reports nothing back, so allow it this long to land
+
+  function actionTopic(verb) {
+    if (verb === "read" || verb === "unread") return "unread";
+    if (verb === "star" || verb === "unstar") return "starred";
+    return "place";
+  }
+
+  // A newer action on the same thread replaces the older one: archive, then Move to Inbox, leaves it there.
+  function trackUnsettled(action) {
+    const ids = new Set(action.threadIds);
+    const cutoff = Date.now() - SETTLED_KEEP_MS;
+    unsettledActions = unsettledActions.filter(function (a) { return !a.settledAt || a.settledAt > cutoff; });
+    unsettledActions.forEach(function (a) {
+      if (actionTopic(a.verb) !== actionTopic(action.verb)) return;
+      a.threadIds = a.threadIds.filter(function (id) { return !ids.has(id); });
+    });
+    unsettledActions.push(action);
+  }
+
+  function dropUnsettled(action) {
+    unsettledActions = unsettledActions.filter(function (a) { return a !== action; });
+  }
+
+  // A list as the server (or the cache) had it at ``requestedAt``, with every action it can't know about applied.
+  function withUnsettledActions(list, requestedAt) {
+    return unsettledActions.reduce(function (out, a) {
+      return a.settledAt && a.settledAt < requestedAt ? out : listAfterAction(a.verb, a.threadIds, out);
+    }, list);
   }
 
   function actionToast(verb, n) {
     const noun = n === 1 ? "conversation" : "conversations";
     const label = {
-      archive: "Archived", trash: "Moved to Trash", read: "Marked read",
-      unread: "Marked unread", star: "Starred", unstar: "Unstarred",
+      archive: "Archived", unarchive: "Moved to Inbox", trash: "Moved to Trash", read: "Marked read",
+      unread: "Marked unread", star: "Starred", unstar: "Unstarred", delete: "Deleted",
+      spam: "Reported as spam", mute: "Muted", unmute: "Unmuted",
     }[verb] || "Done";
     return label + " " + n + " " + noun;
   }
@@ -58,24 +111,16 @@
   // when a second action starts and when the app is hidden/closed (pagehide / visibilitychange), via
   // sendBeacon/keepalive, so closing the phone within the window never silently drops an archive.
   const UNDO_WINDOW_MS = 8000;
-  let pendingAction = null; // { verb, threadIds, snapshot, timer }
+  let pendingAction = null; // { verb, threadIds, snapshot, timer, unsettled }
 
   function hideToast() {
     const h = document.getElementById("bento-toast");
     if (h) h.classList.remove("is-shown");
   }
 
-  // Snapshot enough of the list to restore it if the action is undone: the thread order (so removed
-  // rows come back in place) and each affected thread's unread/starred flags (for read/star undo).
-  function captureActionSnapshot(ids) {
-    const set = new Set(ids);
-    const affected = allThreads.filter(function (t) { return set.has(t.thread_id); });
-    return {
-      all: allThreads.slice(),
-      states: affected.map(function (t) {
-        return { t: t, unread: t.unread, starred: t.starred };
-      }),
-    };
+  // The lists as they stood, to put back if the action is undone. ``seq`` says which load they came from.
+  function captureActionSnapshot() {
+    return { all: allThreads, search: searchResults, seq: loadSeq };
   }
 
   // Send the held action to the server. ``useBeacon`` (page hiding/closing) uses sendBeacon or a
@@ -85,7 +130,12 @@
     const p = pendingAction;
     pendingAction = null;
     if (p.timer) clearTimeout(p.timer);
-    const body = JSON.stringify({ action: p.verb, thread_ids: p.threadIds });
+    // confirm_live arms an irreversible Messenger mirror (Delete chat / Report spam) to run live for this one
+    // action despite the global dry-run; it rides only when the toolbar's confirm dialog was cleared (a2795).
+    const payload = { action: p.verb, thread_ids: p.threadIds };
+    if (p.confirmLive) payload.confirm_live = true;
+    const body = JSON.stringify(payload);
+    if (useBeacon) p.unsettled.settledAt = Date.now() + BEACON_SETTLE_MS;
     if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
       try {
         // sendBeacon returns false when the agent refused to queue it (payload/queue limits);
@@ -117,24 +167,36 @@
       // short count as a failure: warn and reload so the mail comes back rather than staying gone.
       const applied = typeof data.applied === "number" ? data.applied : 0;
       if (applied < wanted) {
+        dropUnsettled(p.unsettled);
         showToast("Couldn't apply that action — restored.", "danger");
         loadThreads();
+      } else {
+        p.unsettled.settledAt = Date.now();
       }
     }).catch(function (err) {
       console.warn("Bento: applying action failed", err);
+      dropUnsettled(p.unsettled);
       if (!useBeacon) { showToast("Couldn't apply that action.", "danger"); loadThreads(); }
     });
   }
 
-  // Cancel the held action and put the list back exactly as it was.
+  // Cancel the held action and put the list back exactly as it was. When another list was loaded since, the
+  // snapshot is of something no longer on screen, so load that one again instead.
   function undoPendingAction() {
     if (!pendingAction) return;
     const p = pendingAction;
     pendingAction = null;
     if (p.timer) clearTimeout(p.timer);
-    allThreads = p.snapshot.all;
-    p.snapshot.states.forEach(function (s) { s.t.unread = s.unread; s.t.starred = s.starred; });
-    applyCurrentView();
+    dropUnsettled(p.unsettled);
+    if (p.snapshot.seq === loadSeq) {
+      allThreads = p.snapshot.all;
+      if (searchMode) searchResults = p.snapshot.search;
+      applyCurrentView();
+    } else if (searchMode) {
+      runSearch();
+    } else {
+      loadThreads(pageIndex);
+    }
     hideToast();
     // Composite action (Move to): also revert the label that was applied before the archive.
     if (p.onUndoExtra) p.onUndoExtra();
@@ -151,7 +213,9 @@
     commitPendingAction(false);
 
     const ids = threadIds.slice();
-    const snapshot = captureActionSnapshot(ids);
+    const snapshot = captureActionSnapshot();
+    const unsettled = { verb: verb, threadIds: ids.slice(), settledAt: 0 };
+    trackUnsettled(unsettled);
     applyActionLocally(verb, ids);
     selectedIds.clear();
     applyCurrentView();
@@ -161,8 +225,9 @@
       hideToast();
     }, UNDO_WINDOW_MS);
     pendingAction = {
-      verb: verb, threadIds: ids, snapshot: snapshot, timer: timer,
+      verb: verb, threadIds: ids, snapshot: snapshot, timer: timer, unsettled: unsettled,
       onUndoExtra: opts.onUndoExtra || null,
+      confirmLive: !!opts.confirmLive,
     };
     // "Archived N conversations · Undo" — the toast lingers through the undo window.
     showToast(opts.toastText || actionToast(verb, ids.length), "success",
@@ -255,9 +320,11 @@
     const helpOpen = document.getElementById("bento-shortcut-help");
     if (helpOpen) { if (e.key === "Escape") { e.preventDefault(); helpOpen.remove(); } return; }
     // A modal (settings, account detail, editor, label picker) owns the keyboard while open; the
-    // thread detail is NOT a modal here — its own shortcuts (u/e/r/…) stay live.
+    // thread detail is NOT a modal here — its own shortcuts (u/e/r/…) stay live. editorOpening covers the
+    // async gap while a compose/reply is being created but its overlay is not yet shown, so a stray key can't
+    // act on the thread underneath (a2795: Compose opening once archived+starred the thread behind it).
     if (!settingsView.hidden || !accountDetailView.hidden || !editorView.hidden
-        || !labelPickerView.hidden || !draftsView.hidden) return;
+        || !labelPickerView.hidden || !draftsView.hidden || editorOpening) return;
     const t = e.target;
     // Never hijack typing (search box, editor, any input/contenteditable).
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"
@@ -323,6 +390,10 @@
         if (intent.kind === "compose") { openEditor("compose", ""); break; }
         // Reply (r) goes where the source can send (Gmail, Slack); a read-only text takes none.
         // Reply all / Forward (a/f) are email-only, so they stay no-ops on any chat thread.
+        if (intent.kind === "reply" && currentThread && currentThread.source === "messages") {
+          if (textArea) textArea.input.focus();
+          break;
+        }
         if (!targetCanSend()) break;
         if (targetIsChat() && intent.kind !== "reply") break;
         const th = currentThread || cursorThread();
@@ -358,20 +429,25 @@
   async function seedActionFailures() {
     try {
       const res = await getJSON("/api/actions/failures");
-      actionFailureSince = (res && res.max_id) || 0;
+      actionFailureCursor = (res && res.cursor) || "";
     } catch (err) { console.warn("Bento: seeding action failures failed", err); }
   }
 
-  // Poll for actions Gmail refused (server already rolled Bento back); toast and refresh.
+  // Poll for actions the source refused (server already rolled Bento back); toast and refresh. Covers Gmail
+  // AND the Messenger/Messages mirror (a mute/archive/… the extension couldn't actuate), so the wording is
+  // source-neutral -- the failure must surface whatever the source (a2795 M19).
   async function pollActionFailures() {
     try {
-      const res = await getJSON("/api/actions/failures?since=" + actionFailureSince);
-      if (res && res.max_id) actionFailureSince = res.max_id;
-      const failures = (res && res.failures) || [];
+      const res = await getJSON("/api/actions/failures?since=" + encodeURIComponent(actionFailureCursor));
+      if (res && res.cursor) actionFailureCursor = res.cursor;
+      const failures = ((res && res.failures) || []).filter(function (f) { return !toldActionFailures.has(f.id); });
+      failures.forEach(function (f) { toldActionFailures.add(f.id); });
       if (failures.length) {
         const n = failures.length;
         showToast(
-          "Gmail refused " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
+          n === 1 && failures[0].action === "delete"
+            ? "Couldn't delete that chat in Messenger. It's back in your inbox."
+            : "Couldn't apply " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
           "danger"
         );
         loadThreads();
@@ -387,17 +463,38 @@
       sendFailureCursor = (res && res.cursor) || "";
     } catch (err) { console.warn("Bento: seeding send failures failed", err); }
   }
+  let sendPollRunning = false; // two at once would both see the same failure and announce it twice
   async function pollSendFailures() {
+    if (sendPollRunning) return;
+    sendPollRunning = true;
     try {
       const res = await getJSON("/api/sends/failures?since=" + encodeURIComponent(sendFailureCursor));
       if (res && res.cursor) sendFailureCursor = res.cursor;
       const failures = (res && res.failures) || [];
       failures.forEach(function (d) {
+        // Flip the still-showing optimistic chat bubble to "Not sent" (a2795 M19), then toast with Retry.
+        markPendingSendFailed(d.id, d.result);
+        if (d.source === "messages") { // Retry and Edit sit under the text itself, not in the mail editor
+          showToast(textTrouble(d.result), "danger");
+          return;
+        }
         showToast("Couldn't send: " + (d.result || "unknown error"), "danger", {
           label: "Retry",
           onClick: function () { openDraftById(d.id); },
         });
       });
-    } catch (err) { console.warn("Bento: send-failure poll failed", err); }
+    } catch (err) { console.warn("Bento: send-failure poll failed", err); } finally { sendPollRunning = false; }
+  }
+
+  // A send that fails is known to have failed within about 30 seconds of the extension taking it up, and the
+  // usual 20-second poll could sit on that news for as long again: so look every 3 seconds for a while after
+  // each send. Two minutes leaves room for a send that waits its turn first.
+  const SEND_WATCH_MS = 120000;
+  function watchSend() {
+    const until = Date.now() + SEND_WATCH_MS;
+    const timer = setInterval(function () {
+      if (Date.now() > until) clearInterval(timer);
+      else pollSendFailures();
+    }, 3000);
   }
 

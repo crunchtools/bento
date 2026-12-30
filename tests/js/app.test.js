@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -17,11 +17,142 @@ test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknow
   assert.equal(isChatSource("Slack"), false); // exact token only
 });
 
-test("sourceCanSend: Gmail and Slack can send; Messages and Messenger are read-only", () => {
+test("sourceCanSend: Gmail, Slack and Messenger can send; Messages is read-only", () => {
   assert.equal(sourceCanSend("gmail"), true);
   assert.equal(sourceCanSend("slack"), true); // Slack posts a reply into the thread
-  assert.equal(sourceCanSend("messages"), false); // texts are read-only in Bento
-  assert.equal(sourceCanSend("messenger"), false); // Messenger is a read-only mirror too
+  assert.equal(sourceCanSend("messenger"), true); // Messenger replies via its Lexical composer
+  assert.equal(sourceCanSend("messages"), false); // Google Messages stays read-only in Bento
+});
+
+test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, confirmed); else trash", () => {
+  const m = deleteControl("messenger", true);
+  assert.equal(m.label, "Delete chat");
+  assert.equal(m.verb, "delete");
+  assert.ok(m.confirm.length > 0); // an explicit confirm for the irreversible Messenger delete
+  // Messenger with the mirror OFF can only trash locally, so no scary confirm that Bento can't honour.
+  assert.deepEqual(deleteControl("messenger", false), { label: "Delete", verb: "trash", confirm: "" });
+  for (const src of ["gmail", "slack", "messages", "", undefined]) {
+    const c = deleteControl(src, true); // mirror flag is irrelevant off Messenger
+    assert.equal(c.label, "Delete");
+    assert.equal(c.verb, "trash"); // Bento-local trash, reversible via the undo toast
+    assert.equal(c.confirm, ""); // no confirm needed
+  }
+});
+
+test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ a reason otherwise", () => {
+  // Messenger e2ee: live, behind a confirm before the outbound report.
+  const enc = reportSpamControl("messenger", true);
+  assert.equal(enc.active, true);
+  assert.equal(enc.verb, "spam");
+  assert.ok(enc.confirm.length > 0);
+  // Messenger non-e2ee: greyed with the encrypted-only reason, never hidden.
+  const plain = reportSpamControl("messenger", false);
+  assert.equal(plain.active, false);
+  assert.ok(/encrypted/i.test(plain.reason));
+  // Other chat sources cannot report spam at all: greyed with that reason.
+  for (const src of ["slack", "messages"]) {
+    const c = reportSpamControl(src, true);
+    assert.equal(c.active, false);
+    assert.ok(/Gmail/i.test(c.reason));
+  }
+  // Gmail (and any mail source): a normal, live spam report with no extra confirm.
+  for (const src of ["gmail", "", undefined]) {
+    const c = reportSpamControl(src, false);
+    assert.equal(c.active, true);
+    assert.equal(c.verb, "spam");
+    assert.equal(c.confirm, "");
+  }
+});
+
+test("messengerThreadUrl: e2ee vs plain messenger.com link; empty for any other source", () => {
+  // e2ee chat -> the /e2ee/t/ surface; the cid is the thread_id without the "messenger:" prefix.
+  assert.equal(
+    messengerThreadUrl({ source: "messenger", thread_id: "messenger:123", e2ee: true }),
+    "https://www.messenger.com/e2ee/t/123/"
+  );
+  // plain chat -> /t/.
+  assert.equal(
+    messengerThreadUrl({ source: "messenger", thread_id: "messenger:456", e2ee: false }),
+    "https://www.messenger.com/t/456/"
+  );
+  // Non-Messenger sources have no Messenger link.
+  for (const src of ["gmail", "slack", "messages"]) {
+    assert.equal(messengerThreadUrl({ source: src, thread_id: "x:1", e2ee: true }), "");
+  }
+  // Defensive: a missing thread, or a Messenger row with no cid, yields "".
+  assert.equal(messengerThreadUrl(null), "");
+  assert.equal(messengerThreadUrl({ source: "messenger", thread_id: "messenger:" }), "");
+});
+
+test("pendingToShow: keeps an optimistic send until its text is harvested, then reconciles it away", () => {
+  const pending = [
+    { id: "pending:1", body: "see you at 8" },
+    { id: "pending:2", body: "Running late!" },
+  ];
+  const server = [
+    { body_text: "hello" },
+    { body_text: "  SEE you  at 8 " }, // the harvested bubble for pending:1 (whitespace/case differ)
+  ];
+  const still = pendingToShow(pending, server);
+  assert.deepEqual(still.map((p) => p.id), ["pending:2"]); // pending:1 reconciled, pending:2 not yet
+  // Nothing harvested yet -> both still shown.
+  assert.equal(pendingToShow(pending, []).length, 2);
+  // Defensive: empty/absent inputs.
+  assert.deepEqual(pendingToShow(null, null), []);
+});
+
+test("pendingToShow: an older message with the same words does not hide a new or failed send (a2795 M19)", () => {
+  const ts = Date.parse("2026-12-30T10:35:20Z") / 1000;
+  const mine = [{ id: "pending:1", body: "ok", ts, failed: true }];
+  assert.equal(pendingToShow(mine, [{ body_text: "ok", timestamp: "2026-12-23T09:00:00+00:00" }]).length, 1);
+  // Messenger's own copy, stamped to the minute, does settle it.
+  assert.equal(pendingToShow(mine, [{ body_text: "ok", timestamp: "2026-12-30T10:35:00+00:00" }]).length, 0);
+});
+
+test("pendingToShow: Slack's own way of writing a link, an & or an emoji still settles the send (a2805)", () => {
+  const mine = [{ id: "pending:1", body: "R&D <3 see https://example.com/a?b=1&c=2 \u2764\ufe0f" }];
+  const back = "R&amp;D &lt;3 see <https://example.com/a?b=1&amp;c=2> \u2764";
+  assert.deepEqual(pendingToShow(mine, [{ body_text: back }]), []);
+  assert.equal(pendingToShow(mine, [{ body_text: "R&amp;D" }]).length, 1);
+});
+
+test("failedSends: a reload puts back this thread's failed replies, and only those (a2795 M19)", () => {
+  const draft = (over) => Object.assign({ id: 1, source: "messenger", kind: "reply", thread_id: "messenger:42",
+    state: "draft", result: "no reply box", body: "hello", updated_at: "2026-12-30T10:00:00+00:00" }, over);
+  const drafts = [
+    draft({ id: 9, body: "later", updated_at: "2026-12-30T11:00:00+00:00" }),
+    draft({ id: 1 }),
+    draft({ id: 2, thread_id: "messenger:43" }), // another conversation
+    draft({ id: 3, state: "queued" }), // still on its way
+    draft({ id: 4, result: "" }), // never tried
+    draft({ id: 5, source: "slack" }),
+    draft({ id: 6 }), // already handled on this page
+  ];
+  const back = failedSends(drafts, "messenger:42", new Set([6]));
+  assert.deepEqual(back.map((p) => [p.draftId, p.body, p.failed, p.why]),
+    [[1, "hello", true, "no reply box"], [9, "later", true, "no reply box"]]);
+  assert.deepEqual(failedSends(null, "messenger:42", new Set()), []);
+});
+
+test("mediaTiles: each kind says what it is and where it opens (a2795 media)", () => {
+  const home = "https://www.messenger.com/t/42/";
+  const tile = (media, over) => mediaTiles(Object.assign({ source: "messenger", media }, over), home)[0];
+  assert.deepEqual(tile([{ kind: "video", url: "", title: "" }], { photos: [{ url: "/api/media?id=P1" }] }),
+    { kind: "video", label: "Video", detail: "Open in Messenger", url: home, thumb: "/api/media?id=P1" });
+  assert.equal(tile([{ kind: "video" }]).thumb, "");
+  assert.equal(tile([{ kind: "link", url: "https://example.com/a", title: "A" }], { photos: [{ url: "/api/media?id=P2" }] }).thumb,
+    "/api/media?id=P2"); // a shared link's own picture
+  assert.deepEqual(tile([{ kind: "link", url: "https://www.facebook.com/share/r/abc/", title: "Trail map" }]),
+    { kind: "link", label: "Trail map", detail: "facebook.com", url: "https://www.facebook.com/share/r/abc/", thumb: "" });
+  assert.equal(tile([{ kind: "link", url: "javascript:alert(1)", title: "x" }]).url, home);
+  assert.equal(tile([{ kind: "call", url: "", title: "Video call · 10 mins" }]).label, "Video call · 10 mins");
+  assert.equal(tile([{ kind: "call", url: "", title: "" }]).label, "Call");
+  // Stored before media was kept: read from the line itself.
+  assert.equal(tile([], { body_text: "One audio file attached" }).label, "Voice message");
+  assert.equal(tile([], { body_text: "One file attached" }).label, "File");
+  assert.equal(tile([], { body_text: "One rich content attachment attached" }).label, "Shared content");
+  assert.equal(tile([], { body_text: "One image attached" }), undefined);
+  assert.deepEqual(mediaTiles({ source: "gmail", body_text: "One file attached" }, home), []);
 });
 
 test("accountKindLabel: each known kind has its own label, unknown falls back to Gmail", () => {
@@ -91,11 +222,22 @@ function makeNode(tag) {
       contains(c) { return classes.has(c); },
       toggle(c, force) { const on = force === undefined ? !classes.has(c) : !!force; if (on) classes.add(c); else classes.delete(c); return on; },
     },
-    appendChild(c) { this.children.push(c); return c; },
-    remove() {},
+    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    remove() {
+      const p = this.parentNode;
+      if (p && Array.isArray(p.children)) { const i = p.children.indexOf(this); if (i >= 0) p.children.splice(i, 1); }
+      this.parentNode = null;
+    },
+    focus() {},
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
-    addEventListener() {},
+    addEventListener(type, fn) { (this._listeners || (this._listeners = {}))[type] = fn; },
+    // Fire the latest click handler so a test can exercise a toolbar button's behaviour (the arming of a live
+    // Delete/Report-spam confirm), not just its label/disabled state.
+    click() {
+      const fn = this._listeners && this._listeners.click;
+      if (fn) fn({ stopPropagation() {}, preventDefault() {}, currentTarget: this, target: this });
+    },
   };
 }
 function walkNodes(node, out) {
@@ -108,43 +250,186 @@ function allButtons(root) { return walkNodes(root).filter((n) => n.tagName === "
 function buttonNamed(root, name) {
   return allButtons(root).find((b) => b.title === name || b.getAttribute("aria-label") === name);
 }
+function buttonByClass(root, cls) {
+  return allButtons(root).find((b) => (b.className || "").indexOf(cls) >= 0);
+}
 
 // A minimal DOM and the cross-file collaborators the render path invokes. The source predicates are
 // the REAL ones (so the gating is genuinely exercised); the rest are inert stubs -- they only build
 // throwaway nodes we never assert on.
+const docBody = makeNode("body");
 global.document = {
   createElement: makeNode,
   createElementNS: (_ns, tag) => makeNode(tag),
   createTextNode: (t) => ({ nodeType: 3, tagName: "#text", textContent: String(t) }),
   createDocumentFragment: () => makeNode("#fragment"),
   documentElement: makeNode("html"),
+  body: docBody,
+  getElementById: (id) => walkNodes(docBody).find((n) => n.id === id) || null,
+  addEventListener() {},
+  removeEventListener() {},
 };
 global.window = { print() {}, open() {}, addEventListener() {} };
 global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
+global.bentoControlReason = controlReason;
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
+global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
+global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)
+global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
+global.bentoMediaTiles = mediaTiles; // real
+global.bentoIsAttachmentLine = isAttachmentLine; // real
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
 global.isOwnMessage = () => false;
+global.isArchivedView = () => false;
 global.selfInitial = () => "S";
 global.addAvatarPhoto = (av) => av;
 global.labelChipRow = () => global.el("div");
 global.formatDetailDate = () => "";
 global.parseDate = () => null;
+global.isArchivedView = () => false; // the toolbar reads this to decide whether to offer Move to Inbox
 global.allThreads = [];
+global.searchResults = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
-const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
+const { textSendsToShow, textTrouble } = require("../../web/static/app-texts.js");
+const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
-  assert.equal(buttonNamed(card, "React (coming soon)"), undefined);
+  assert.equal(buttonNamed(card, "React"), undefined);
 });
 
-test("thread card: the React button is shown for a chat message (Slack)", () => {
-  const card = renderMessageCard({ source: "slack", from_name: "Bob" }, true, false);
-  assert.ok(buttonNamed(card, "React (coming soon)"), "the Slack card should render the react icon");
+test("thread card: a Messenger video is a still under a play badge that opens in Messenger, once (a2795 media)", () => {
+  const was = global.currentThread;
+  global.currentThread = { thread_id: "messenger:42", source: "messenger", e2ee: true, account: "", messages: [] };
+  const card = renderMessageCard({ source: "messenger", from_name: "Sam", body_text: "One video attached",
+    media: [{ kind: "video", url: "", title: "" }], photos: [{ id: "P1", url: "/api/media?id=P1" }] }, true, false);
+  global.currentThread = was;
+  const nodes = walkNodes(card);
+  const tile = nodes.find((n) => n.tagName === "a" && /bento-msg__media--video/.test(n.className));
+  assert.equal(tile.href, "https://www.messenger.com/e2ee/t/42/");
+  assert.equal(tile.rel, "noopener noreferrer");
+  assert.deepEqual(nodes.filter((n) => n.tagName === "img").map((n) => n.src), ["/api/media?id=P1"]); // not drawn twice
+  assert.ok(walkNodes(tile).some((n) => n.icon === "video"));
+  // The body is the tile alone: Messenger's "One video attached" line is not repeated above it.
+  assert.equal(nodes.filter((n) => n.className === "bento-message__body").length, 0);
+});
+
+test("thread card (Slack): React offers six emoji and Reply is live", () => {
+  const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2" }, true, false);
+  for (const name of ["React", "Reply", "React \u{1F44D}", "React \u2764\uFE0F", "React \u2705"]) {
+    const button = buttonNamed(card, name);
+    assert.ok(button && !button.disabled, name);
+  }
+});
+
+test("thread card: More is greyed with its reason on every source, since there is nothing behind it", () => {
+  for (const source of ["gmail", "slack", "messenger", "messages"]) {
+    const more = buttonNamed(renderMessageCard({ source, from_name: "Bob", message_id: source + ":M1" }, true, false),
+      "More \u2014 Bento has no other actions for a single message");
+    assert.ok(more && more.disabled && /no other actions/.test(more.title), source);
+  }
+});
+
+test("thread card (Slack): a pill Bento offers is clickable, his own removes, and any other is inert", () => {
+  const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2", reactions: [
+    { emoji: "\u2764\uFE0F", count: 2, mine: true }, { emoji: ":parrot:", count: 1 }] }, true, false);
+  assert.ok(buttonNamed(card, "Remove reaction \u2764\uFE0F"));
+  assert.equal(buttonNamed(card, "React :parrot:"), undefined);
+});
+
+test("markThreadReadOnOpen: opening marks Slack read, but never Messenger", () => {
+  const saved = { all: global.allThreads, nav: global.nav, side: global.renderSidebar, view: global.applyCurrentView, fetch: global.fetch };
+  const posts = [];
+  global.renderSidebar = () => null;
+  global.applyCurrentView = () => null;
+  global.nav = { accounts: [] };
+  global.fetch = (url, opts) => { posts.push({ url, body: JSON.parse(opts.body) }); return Promise.resolve({ ok: true }); };
+  try {
+    global.allThreads = ["slack", "messenger"].map((source) =>
+      ({ thread_id: source + ":1", source, unread: true, account: "" }));
+    global.allThreads.forEach((t) => markThreadReadOnOpen(t.thread_id));
+    assert.deepEqual(global.allThreads.map((t) => t.unread), [false, true]);
+    assert.deepEqual(posts.map((p) => p.body), [{ action: "read", thread_ids: ["slack:1"] }]);
+  } finally {
+    global.allThreads = saved.all; global.nav = saved.nav; global.renderSidebar = saved.side;
+    global.applyCurrentView = saved.view; global.fetch = saved.fetch;
+  }
+});
+
+test("thread toolbar (Slack): Mark unread is greyed with its reason on a channel, live on a DM", () => {
+  const unreadIn = (chip) => {
+    global.currentThread = { thread_id: "slack:x", source: "slack", chip, messages: [{ source: "slack", chip }] };
+    return messageToolbar();
+  };
+  const greyed = buttonNamed(unreadIn("#general"),
+    "Mark unread — Slack only reports read state for DMs and group DMs, so Bento can't mark a channel unread");
+  assert.ok(greyed && greyed.disabled);
+  global.allThreads = [{ thread_id: "slack:x", unread: true }];
+  assert.ok(buttonNamed(unreadIn("#general"), greyed.getAttribute("aria-label")).disabled, "an unread channel too");
+  global.allThreads = [];
+  for (const chip of ["DM", "Group DM"]) {
+    const live = buttonNamed(unreadIn(chip), "Mark unread");
+    assert.ok(live && !live.disabled, chip);
+  }
+});
+
+function nodesWithClass(root, cls) {
+  return walkNodes(root).filter((n) => String(n.className || "").split(/\s+/).indexOf(cls) !== -1);
+}
+
+test("thread card: the email-style \"to …\" recipient line is hidden on a Messages (text) bubble", () => {
+  global.currentThread = { thread_id: "messages:t1", source: "messages", account: "", messages: [{ source: "messages" }] };
+  const card = renderMessageCard(
+    { source: "messages", from_name: "Bob", recipients: { to: [{ name: "Scott", address: "+15551234567" }] } },
+    true, false
+  );
+  assert.equal(nodesWithClass(card, "bento-msg__meta").length, 0, "Messages bubbles omit the meta/recipient button");
+  assert.equal(nodesWithClass(card, "bento-msg__to").length, 0, "Messages bubbles omit the \"to …\" line");
+});
+
+test("thread card: Slack keeps the \"to …\" recipient line (the shared email-shaped presentation, a2769)", () => {
+  // Only Google Messages drops the line; Slack and Gmail keep it, so Slack's "to <DM member>" stays.
+  global.currentThread = { thread_id: "slack:t1", source: "slack", account: "", messages: [{ source: "slack" }] };
+  const card = renderMessageCard(
+    { source: "slack", from_name: "Bob", recipients: { to: [{ name: "Jparrish", address: "U123" }] } },
+    true, false
+  );
+  assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "Slack bubbles keep the \"to …\" line");
+});
+
+test("thread card: the email-style \"to …\" recipient line still renders on a Gmail bubble with a recipient", () => {
+  global.currentThread = { thread_id: "gmail:t1", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
+  const card = renderMessageCard(
+    { source: "gmail", from_name: "Alice", from_address: "a@example.com", recipients: { to: [{ name: "Scott", address: "scott@x.com" }] } },
+    true, false
+  );
+  assert.equal(nodesWithClass(card, "bento-msg__meta").length, 1, "email bubbles keep the meta/recipient button");
+  assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "email bubbles keep the \"to …\" line");
+});
+
+test("thread card (Gmail): each attached file is a named link that opens in a new tab", () => {
+  const files = [{ name: "report.pdf", url: "/api/attachment?id=gmail%3Am1&n=0" }, { name: "a.png", url: "/api/attachment?id=gmail%3Am1&n=1" }];
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files }, true, false);
+  const links = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") links.push(c); walk(c); }); })(card);
+  assert.deepEqual(links.map((l) => [l.textContent, l.href, l.target]),
+    files.map((f) => [f.name, f.url, "_blank"]));
+});
+
+test("thread card (Gmail): a file Bento couldn't hold is named, and says where it is instead of opening empty", () => {
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files: [{ name: "film.mov", url: "" }] }, true, false);
+  const shown = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") shown.push(c); walk(c); }); })(card);
+  assert.deepEqual(shown.map((n) => [n.textContent, n.href]), [["film.mov (too big for Bento; open in Gmail)", ""]]);
+  // The files are the whole message: Bento has it all, so it doesn't send him to Gmail for the text.
+  const said = [];
+  (function walk(n) { said.push(n.textContent || ""); (n.childNodes || n.children || []).forEach(walk); })(card);
+  assert.match(said.join(" "), /\(no message text\)/);
+  assert.doesNotMatch(said.join(" "), /Only the preview was captured/);
 });
 
 test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
@@ -166,16 +451,150 @@ test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Ad
   assert.ok(archive && !archive.disabled, "Archive stays enabled");
 });
 
-test("thread toolbar (chat): Report spam is greyed with a specific reason, on inline and overflow paths", () => {
-  global.currentThread = { thread_id: "messenger:t1", source: "messenger", account: "", messages: [{ source: "messenger" }] };
+test("thread toolbar (Messenger non-e2ee): Report spam is greyed with the encrypted-only reason, both paths", () => {
+  global.currentThread = { thread_id: "messenger:t1", source: "messenger", account: "", e2ee: false, messages: [{ source: "messenger" }] };
   const toolbar = messageToolbar();
-  // Only Gmail mail can be reported as spam, so a chat source greys it -- with that reason -- on both
-  // the inline secondary button and the narrow-screen overflow item.
+  // A non-e2ee Messenger chat can't be reported, so it greys with ITS reason on both the inline secondary
+  // button and the narrow-screen overflow item -- never hidden.
   const spams = allButtons(toolbar).filter(
-    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
+    (b) => b.getAttribute("aria-label") === "Report spam — Messenger only takes spam reports on encrypted chats"
   );
   assert.ok(spams.length >= 2, "Report spam is greyed on both the inline and overflow paths");
   assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
+});
+
+test("thread toolbar (archived): Move to Inbox shows for Gmail and every chat source, only in the Archived view", () => {
+  const offered = (source) => {
+    global.currentThread = { thread_id: source + ":t9", source: source, account: "", messages: [{ source: source }] };
+    return !!buttonNamed(messageToolbar(), "Move to Inbox");
+  };
+  const sources = ["gmail", "slack", "messages", "messenger"];
+  assert.deepEqual(sources.map(offered), [false, false, false, false]);
+  global.isArchivedView = () => true;
+  try {
+    assert.deepEqual(sources.map(offered), [true, true, true, true]);
+  } finally {
+    global.isArchivedView = () => false;
+  }
+});
+
+test("thread toolbar (Messenger e2ee): Report spam is a real, enabled action", () => {
+  global.currentThread = { thread_id: "messenger:t2", source: "messenger", account: "", e2ee: true, messages: [{ source: "messenger" }] };
+  const spam = buttonNamed(messageToolbar(), "Report spam");
+  assert.ok(spam && !spam.disabled, "Report spam is enabled for an e2ee Messenger chat");
+});
+
+test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason", () => {
+  global.currentThread = { thread_id: "slack:c1", source: "slack", account: "", messages: [{ source: "slack" }] };
+  const spams = allButtons(messageToolbar()).filter(
+    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
+  );
+  assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
+});
+
+test("thread toolbar: no Mute or Unmute, on any source", () => {
+  for (const source of ["messenger", "gmail", "slack"]) {
+    global.currentThread = { thread_id: source + ":t1", source, messages: [{ source }] };
+    assert.deepEqual(allButtons(messageToolbar()).filter((b) => /mute/i.test(b.getAttribute("aria-label") || "")), []);
+  }
+});
+
+// M24/M25: Delete chat / Report spam on Messenger go through an IN-PAGE confirm modal (never window.confirm,
+// which blocks the Chrome automation). Only the modal's red confirm button arms the action (confirmLive ->
+// confirm_live in the POST), lifting the global dry-run for just that one chat.
+function withArmingStubs(run) {
+  const saved = {
+    appSettings: global.appSettings, doThreadAction: global.doThreadAction,
+    exitThread: global.exitThread, currentThread: global.currentThread,
+  };
+  const calls = [];
+  global.doThreadAction = function (verb, ids, value, opts) { calls.push({ verb: verb, ids: ids, opts: opts || {} }); };
+  global.exitThread = function () { return null; }; // closing the thread view is irrelevant to the assertion
+  try { run(calls); } finally {
+    global.appSettings = saved.appSettings; global.doThreadAction = saved.doThreadAction;
+    global.exitThread = saved.exitThread; global.currentThread = saved.currentThread;
+  }
+}
+
+test("thread toolbar: one button offers Mark read on an unread thread and Mark unread on a read one (a2795)", () => {
+  withArmingStubs(function (calls) {
+    const open = (unread) => {
+      global.currentThread = { thread_id: "messenger:t9", source: "messenger", unread, messages: [{ source: "messenger" }] };
+      const named = allButtons(messageToolbar()).map((b) => b.getAttribute("aria-label")).filter((n) => /^Mark /.test(n || ""));
+      assert.equal(named.length, 1, "one button, never both");
+      return buttonNamed(messageToolbar(), named[0]);
+    };
+    const press = (unread) => { open(unread).click(); return calls.pop(); };
+    // Opened from outside the loaded list: the thread's own copy decides.
+    assert.deepEqual([press(true).verb, press(false).verb], ["read", "unread"]);
+    assert.equal(open(true).getAttribute("aria-label"), "Mark read");
+    // The list row changes on the click, so it wins over a copy fetched before it, in either list.
+    for (const list of ["allThreads", "searchResults"]) {
+      global[list] = [{ thread_id: "messenger:t9", unread: true }];
+      assert.deepEqual(press(false), { verb: "read", ids: ["messenger:t9"], opts: {} }, list);
+      global[list][0].unread = false;
+      assert.equal(press(true).verb, "unread", list);
+      global[list] = [];
+    }
+  });
+});
+
+test("thread toolbar (Messenger): Delete chat opens an in-page confirm; its red button arms the live action", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } }; // mirror on -> the real "Delete chat"
+    global.currentThread = { thread_id: "messenger:t5", source: "messenger", title: "Pat", e2ee: true, messages: [{ source: "messenger" }] };
+    buttonNamed(messageToolbar(), "Delete chat").click();
+    assert.equal(calls.length, 0, "nothing happens until the modal is confirmed (not a native confirm)");
+    const modal = document.getElementById("bento-confirm");
+    assert.ok(modal, "an in-page confirm modal opened");
+    const body = walkNodes(modal).find((n) => (n.className || "") === "bento-confirm__body");
+    assert.match(body.textContent, /Delete chat with Pat in Messenger/); // names the conversation
+    buttonByClass(modal, "pf-m-danger").click(); // the red confirm
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].verb, "delete");
+    assert.deepEqual(calls[0].ids, ["messenger:t5"]);
+    assert.equal(calls[0].opts.confirmLive, true); // armed
+    assert.equal(document.getElementById("bento-confirm"), null); // modal closed after confirming
+  });
+});
+
+test("thread toolbar (Messenger): Cancel on the confirm modal does nothing and closes it", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } };
+    global.currentThread = { thread_id: "messenger:t8", source: "messenger", title: "Sam", e2ee: true, messages: [{ source: "messenger" }] };
+    buttonNamed(messageToolbar(), "Delete chat").click();
+    buttonByClass(document.getElementById("bento-confirm"), "pf-m-secondary").click(); // Cancel
+    assert.equal(calls.length, 0, "Cancel never acts");
+    assert.equal(document.getElementById("bento-confirm"), null); // and closes the modal
+  });
+});
+
+test("thread toolbar (Messenger e2ee): Report spam's confirm names the chat and arms the live action", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } };
+    global.currentThread = { thread_id: "messenger:t6", source: "messenger", title: "Sam", e2ee: true, messages: [{ source: "messenger" }] };
+    buttonNamed(messageToolbar(), "Report spam").click();
+    const modal = document.getElementById("bento-confirm");
+    assert.ok(modal);
+    const body = walkNodes(modal).find((n) => (n.className || "") === "bento-confirm__body");
+    assert.match(body.textContent, /Report Sam as spam to Meta/);
+    buttonByClass(modal, "pf-m-danger").click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].verb, "spam");
+    assert.equal(calls[0].opts.confirmLive, true); // armed
+  });
+});
+
+test("thread toolbar (Gmail): Delete is Bento-local trash -- no modal, never armed live", () => {
+  withArmingStubs(function (calls) {
+    global.appSettings = { messenger_mirror: { enabled: true } };
+    global.currentThread = { thread_id: "gmail:g5", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
+    buttonNamed(messageToolbar(), "Delete").click();
+    assert.equal(document.getElementById("bento-confirm"), null); // reversible: no confirm modal
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].verb, "trash");
+    assert.ok(!calls[0].opts.confirmLive); // not an armed live mirror
+  });
 });
 
 test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {
@@ -186,4 +605,199 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   // No account -> no authuser query; no id -> no link.
   assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
+});
+
+test("addReaction: on Slack his other reactions stay, as Slack allows several", () => {
+  assert.deepEqual(addReaction([{ emoji: "\u{1F440}", count: 1, mine: true }], "\u2705", true),
+    [{ emoji: "\u{1F440}", count: 1, mine: true }, { emoji: "\u2705", count: 1, mine: true }]);
+});
+
+test("addReaction: marks the emoji mine and replaces my previous reaction (one per person), never mutates (a2795 C02)", () => {
+  // A brand-new emoji becomes mine at count 1; an existing OTHERS' pill is left as it is.
+  const base = [{ emoji: "👍", count: 2 }];
+  const added = addReaction(base, "❤");
+  assert.deepEqual(added, [{ emoji: "👍", count: 2 }, { emoji: "❤", count: 1, mine: true }]);
+  assert.deepEqual(base, [{ emoji: "👍", count: 2 }]); // input untouched
+  // Joining an emoji others already left: bump its count and mark it mine.
+  assert.deepEqual(addReaction([{ emoji: "👍", count: 2 }], "👍"), [{ emoji: "👍", count: 3, mine: true }]);
+  // Messenger allows one reaction per person: a NEW reaction replaces my previous -- dropping the old pill
+  // when I was its only reactor, decrementing it when others also had it.
+  assert.deepEqual(addReaction([{ emoji: "😆", count: 1, mine: true }], "👍"),
+    [{ emoji: "👍", count: 1, mine: true }]);
+  assert.deepEqual(addReaction([{ emoji: "😆", count: 2, mine: true }], "👍"),
+    [{ emoji: "😆", count: 1 }, { emoji: "👍", count: 1, mine: true }]);
+  // Defensive: no list / no emoji.
+  assert.deepEqual(addReaction(null, "👍"), [{ emoji: "👍", count: 1, mine: true }]);
+  assert.deepEqual(addReaction([{ emoji: "😮", count: 1 }], ""), [{ emoji: "😮", count: 1 }]);
+});
+
+test("removeReaction: decrements my reaction and drops my ownership, keeps a shared pill, never mutates (batch 10/C02)", () => {
+  // Shared pill (count 2 incl. me): removing mine leaves count 1, no longer mine, and keeps the pill.
+  const base = [{ emoji: "👍", count: 2, mine: true }, { emoji: "❤", count: 1 }];
+  const removed = removeReaction(base, "👍");
+  assert.deepEqual(removed, [{ emoji: "👍", count: 1 }, { emoji: "❤", count: 1 }]);
+  assert.deepEqual(base, [{ emoji: "👍", count: 2, mine: true }, { emoji: "❤", count: 1 }]); // input untouched
+  // My own solo pill -> dropped entirely.
+  assert.deepEqual(removeReaction([{ emoji: "👍", count: 1, mine: true }], "👍"), []);
+  // Not present -> unchanged; no list / no emoji is safe.
+  assert.deepEqual(removeReaction(base, "😮"), [{ emoji: "👍", count: 2, mine: true }, { emoji: "❤", count: 1 }]);
+  assert.deepEqual(removeReaction(null, "👍"), []);
+  assert.deepEqual(removeReaction(base, ""), [{ emoji: "👍", count: 2, mine: true }, { emoji: "❤", count: 1 }]);
+});
+
+test("reactionIsMine: only an own-flagged reaction is a removal; a scraped aggregate pill is not (batch 12)", () => {
+  // Clicking an emoji Scott himself reacted with (mine) toggles off; clicking someone else's aggregate adds.
+  assert.equal(reactionIsMine([{ emoji: "👍", count: 1, mine: true }], "👍"), true);
+  assert.equal(reactionIsMine([{ emoji: "👍", count: 3 }], "👍"), false); // aggregate, not his -> add, not remove
+  assert.equal(reactionIsMine([{ emoji: "❤", count: 1, mine: true }], "👍"), false); // different emoji
+  assert.equal(reactionIsMine(null, "👍"), false);
+  assert.equal(reactionIsMine([{ emoji: "👍", count: 1, mine: true }], ""), false);
+});
+
+// a2795 phone 3-way bug: a cached thread detail carried messages from OTHER threads (a pre-fix server had
+// mis-grouped them and the cache never dropped them), so the reader showed one thread's title, a second
+// thread's newest-message subtitle, and a third thread's message cards. detailOwnMessages keeps only the
+// messages whose own id names this thread, so the header, subtitle and cards can't come from three threads.
+
+test("detailOwnMessages: drops a foreign Messenger message, keeps the thread's own and the underivable", () => {
+  const detail = {
+    thread_id: "messenger:1000000000000003",
+    source: "messenger",
+    messages: [
+      { message_id: "messenger:M1000000000000005_rtwb1j" },   // foreign (another chat) -> dropped (the cards)
+      { message_id: "messenger:M1000000000000003_own1" },      // this thread -> kept
+      { message_id: "messenger:M1000000000000004_jivt7n" },    // foreign (another chat) -> dropped (the subtitle)
+      { message_id: "messenger:L1000000000000003" },           // this thread's list row -> kept
+    ],
+  };
+  const own = detailOwnMessages(detail);
+  assert.deepEqual(own.map(function (m) { return m.message_id; }),
+    ["messenger:M1000000000000003_own1", "messenger:L1000000000000003"]);
+});
+
+test("detailOwnMessages: an explicit per-message thread_id is honoured over the id derivation", () => {
+  const detail = { thread_id: "messenger:9", messages: [
+    { message_id: "messenger:M1_x", thread_id: "messenger:9" },   // explicitly this thread -> kept
+    { message_id: "messenger:M9_y", thread_id: "messenger:8" },   // explicitly another -> dropped
+  ] };
+  assert.deepEqual(detailOwnMessages(detail).map(function (m) { return m.message_id; }), ["messenger:M1_x"]);
+});
+
+test("detailOwnMessages: a Gmail detail is never filtered (ids don't encode a thread)", () => {
+  const detail = { thread_id: "gmail:t1", source: "gmail",
+    messages: [{ message_id: "gmail:a" }, { message_id: "gmail:b" }] };
+  assert.equal(detailOwnMessages(detail).length, 2);
+});
+
+test("detailOwnMessages: no thread_id -> returned as-is (nothing to validate against)", () => {
+  const detail = { messages: [{ message_id: "messenger:M1_x" }] };
+  assert.equal(detailOwnMessages(detail).length, 1);
+});
+
+// a2795 flow 1b: Scott toggles an open thread to Original, a background delta repaints the detail, and the
+// view must NOT snap back to the account's Summary default. viewTabForPaint models show()'s tab decision:
+// a repaint of the already-open thread (sameOpen) keeps the current tab; only a fresh open takes the default.
+test("viewTabForPaint: a live repaint of the open thread keeps the reader's chosen tab (no snap-back)", () => {
+  // Fresh open of a Summary-default account: no prior thread rendered -> takes the default.
+  assert.equal(viewTabForPaint(false, true, "summary", "summary"), "summary");
+  // Reader toggles to Original (current tab is now "original"); a delta fires a repaint of the SAME thread.
+  assert.equal(viewTabForPaint(true, true, "original", "summary"), "original");
+});
+
+test("viewTabForPaint: a genuinely fresh open takes the account's default tab", () => {
+  assert.equal(viewTabForPaint(false, true, "original", "summary"), "summary");
+});
+
+test("viewTabForPaint: no AI forces Original regardless of chosen tab or default", () => {
+  assert.equal(viewTabForPaint(true, false, "summary", "summary"), "original");
+  assert.equal(viewTabForPaint(false, false, "summary", "summary"), "original");
+});
+
+// a2795 media: the thread view drops a mirror's attachment placeholder when it has the image to show instead.
+test("isMediaPlaceholder: matches the image-attachment placeholders a mirror invents", () => {
+  for (const s of ["One image attached", "one photo attached", "3 photos attached", "A sticker attached",
+    "One GIF attached", "One video attached", "  2 images attached  "]) {
+    assert.ok(isMediaPlaceholder(s), s);
+  }
+});
+
+test("isMediaPlaceholder: a real caption, or a non-image attachment, is NOT a placeholder (kept)", () => {
+  for (const s of ["look at this photo!", "One rich content attachment attached", "One file attached",
+    "One voice message attached", "the image is attached to the email", "", "attached"]) {
+    assert.ok(!isMediaPlaceholder(s), s);
+  }
+});
+
+test("thread card (text): Reply and React work on a real text and are greyed with the reason on a preview (a2819)", () => {
+  const preview = { source: "messages", from_name: "Pat", message_id: "messages:Lc1_x" };
+  const greyed = renderMessageCard(preview, true, false);
+  for (const name of ["Reply — " + controlReason("messages", "reply", preview.message_id), "React — " + controlReason("messages", "react", preview.message_id)]) {
+    const button = buttonNamed(greyed, name);
+    assert.ok(button && button.disabled, name);
+  }
+  const card = renderMessageCard({ ...preview, message_id: "messages:Mc1_x", reactions: [{ emoji: "❤", count: 1 }, { emoji: "🎉", count: 1 }] }, true, false);
+  assert.ok(buttonNamed(card, "Reply") && !buttonNamed(card, "Reply").disabled);
+  assert.ok(buttonNamed(card, "React 😂"), "Google Messages' own six");
+  assert.equal(buttonNamed(card, "React 😆"), undefined, "not Messenger's");
+  assert.equal(allButtons(card).filter((b) => b.getAttribute("aria-label") === "React ❤").length, 2, "the pill and the picker");
+  assert.equal(buttonNamed(card, "React 🎉"), undefined, "an emoji outside the six can be seen, not pressed");
+  const sms = renderMessageCard({ ...preview, message_id: "messages:Mc1_y", sms: true }, true, false);
+  const noQuote = buttonNamed(sms, "Reply — A plain SMS text can't be quoted; use the box below");
+  assert.ok(noQuote && noQuote.disabled);
+  assert.ok(buttonNamed(sms, "React 😂"), "Google Messages offers reactions on SMS");
+  assert.equal(controlReason("slack", "reply"), "");
+  assert.equal(controlReason("slack", "react"), "");
+  for (const control of ["reply", "react"]) assert.match(controlReason("messages", control, "messages:Mc1_~get_x"), /isn't downloaded yet/);
+});
+
+const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
+
+test("label picker: an account's own labels and Bento-only ones, never another Gmail account's (a2821)", () => {
+  const saved = { nav: global.nav, labels: global.labels };
+  global.labels = [{ id: 1, path: "Mine" }, { id: 2, path: "Theirs" }, { id: 3, path: "Bento" }];
+  global.nav = { accounts: [
+    { address: "a@example.com", labels: [{ id: 1, path: "Mine", mirror_pending: true }] },
+    { address: "b@example.com", labels: [{ id: 2, path: "Theirs" }, { id: 3, path: "Bento", local_only: true }] },
+    { address: "slack", labels: [] },
+  ] };
+  const offered = (account) => pickerLabelsForAccount(account).map((l) => l.path);
+  assert.deepEqual(offered("a@example.com"), ["Mine", "Bento"]);
+  assert.equal(pickerLabelsForAccount("a@example.com")[0].mirror_pending, true, "the account's own flags are kept");
+  assert.equal(pickerLabelsForAccount("a@example.com")[1].local_only, true);
+  assert.deepEqual(offered("b@example.com"), ["Theirs", "Bento"]);
+  assert.deepEqual(offered("slack"), ["Bento"]);
+  assert.deepEqual(offered(""), ["Bento"], "mixed or unknown accounts get only what works anywhere");
+  Object.assign(global, saved);
+});
+
+test("thread toolbar (texts): Open in Google Messages asks the extension, never a new window (a2819)", () => {
+  const asked = [];
+  global.showInGoogleMessages = (tid) => asked.push(tid);
+  global.currentThread = { thread_id: "messages:c1", source: "messages", account: "messages", messages: [{ source: "messages" }] };
+  const button = buttonNamed(messageToolbar(), "Open in Google Messages");
+  assert.ok(button && !button.disabled);
+  button.click();
+  assert.deepEqual(asked, ["messages:c1"]);
+});
+
+test("a text that may have gone is never called Not sent (a2819)", () => {
+  for (const why of ["couldn't confirm it was sent; check Google Messages before trying again",
+    "no answer from Google Messages; check it before trying again",
+    "no report from the extension; check Google Messages before retrying"]) {
+    assert.equal(textTrouble(why), "Not confirmed: " + why);
+  }
+  assert.equal(textTrouble("Google Messages isn't open in Chrome; not sent"), "Not sent: Google Messages isn't open in Chrome");
+  assert.equal(textTrouble(""), "Not sent");
+});
+
+test("a text waiting in Bento gives way only to a new line of its own in the conversation (a2819)", () => {
+  const line = (id, body, from = "self") => ({ message_id: id, body_text: body, from_address: from });
+  const before = [line("1", "ok")];
+  const first = { body: "ok", before };
+  const second = { body: "ok", before };
+  const there = [line("1", "ok"), line("2", "ok", "+1")];
+  assert.deepEqual(textSendsToShow([first], there), [first], "an old ok, or theirs, is not this one");
+  assert.deepEqual(textSendsToShow([first, second], [...there, line("3", "ok\n")]), [second], "one line stands for one text");
+  const reloaded = { body: "ok", state: "failed" };
+  assert.deepEqual(textSendsToShow([reloaded], [...there, line("3", "ok")]), [reloaded], "a failed one stays until he deals with it");
 });

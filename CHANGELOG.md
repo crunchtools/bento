@@ -7,6 +7,10 @@ user's side (constitution R1).
 
 ## [Unreleased]
 
+### Changed
+
+- The design now records which actions stay in Bento and which also reach the platform: snooze is Bento's own except in Gmail, while archive and read state go to every platform that has them.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

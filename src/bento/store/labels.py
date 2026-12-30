@@ -15,6 +15,8 @@ from ._constants import (
     ACTION_LABEL_PATHS,
     CATEGORY_PATHS,
     CUSTOMER_LABEL_PREFIX,
+    GMAIL_FOLDER_CHECK_MAX,
+    GMAIL_FOLDER_LABELS,
     RESERVED_FOLDER_PATHS,
     RESERVED_LABEL_PATHS,
     UNSET,
@@ -43,6 +45,11 @@ class LabelsMixin(_Base):
     # ---- labels -------------------------------------------------------------
 
     def _row_to_label(self, row: sqlite3.Row) -> LabelRow:
+        # local_only is only present on the labels_for_account query; absent elsewhere -> False.
+        # (sqlite3.Row membership tests values, not columns, so check the column name list.)
+        columns = row.keys()
+        has_local_only = "local_only" in columns
+        has_mirror_pending = "mirror_pending" in columns
         return LabelRow(
             id=int(row["id"]),
             name=str(row["name"]),
@@ -50,6 +57,8 @@ class LabelsMixin(_Base):
             color=str(row["color"]),
             path=str(row["path"]),
             count=int(row["count"]),
+            local_only=bool(row["local_only"]) if has_local_only else False,
+            mirror_pending=bool(row["mirror_pending"]) if has_mirror_pending else False,
         )
 
     def _get_label(self, label_id: int) -> LabelRow | None:
@@ -113,13 +122,24 @@ class LabelsMixin(_Base):
                 SELECT l.id, l.name, l.parent_id, l.color, l.path,
                        (SELECT COUNT(DISTINCT m.thread_id)
                           FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
-                         WHERE ml.label_id = l.id AND m.account = ?) AS count
+                         WHERE ml.label_id = l.id AND m.account = ?) AS count,
+                       -- Bento-only here: no Gmail source for this account, so applying it never
+                       -- mirrors to Gmail (matches the _queue_relabel_locked mirror criterion).
+                       (NOT EXISTS (SELECT 1 FROM label_sources s
+                                     WHERE s.label_id = l.id AND s.source = 'gmail' AND s.account = ?)) AS local_only,
+                       -- Has a Gmail source for this account that Bento TRIED to resolve and couldn't
+                       -- (empty label: no mail carries it, so the id can't be found by search).
+                       -- Applying it stays Bento-local -- no mirror is queued -- until the id is known.
+                       -- A never-tried label is not flagged: the extension resolves it live at apply time.
+                       (EXISTS (SELECT 1 FROM label_sources s
+                                 WHERE s.label_id = l.id AND s.source = 'gmail' AND s.account = ?
+                                   AND s.gmail_label_id IS NULL AND s.gmail_id_tried_at != '')) AS mirror_pending
                 FROM labels l
                 WHERE l.id IN (SELECT id FROM base)
                    OR EXISTS (SELECT 1 FROM base b WHERE b.path LIKE l.path || '/%')
                 ORDER BY l.path
                 """,
-                (address, address, address),
+                (address, address, address, address, address),
             )
             if label.path not in RESERVED_LABEL_PATHS
         ]
@@ -495,18 +515,86 @@ class LabelsMixin(_Base):
                 f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
                 (message_id, source, *reserved),
             )
-            # One parameterised insert per source label (via executemany) keeps the SQL
-            # static: no formatted "IN (...)" list, nothing interpolated into the statement.
+            # One parameterised insert per source label (via executemany): only ? placeholders are
+            # formatted into the statement, never a value.
             # label_sources is keyed (source, account, source_label_id): the SAME source id maps
             # to a different Bento label per account, so scope the SELECT to the message's OWN
             # account (from the messages table) or a message in account A picks up account B's label.
             self._conn.executemany(
-                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"  # noqa: S608 — only ? placeholders are interpolated; values are bound params
                 " SELECT ?, label_id FROM label_sources WHERE source = ? AND source_label_id = ?"
-                " AND account = (SELECT account FROM messages WHERE message_id = ?)",
-                [(message_id, source, source_label_id, message_id) for source_label_id in source_label_ids],
+                " AND account = (SELECT account FROM messages WHERE message_id = ?)"
+                f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
+                [(message_id, source, source_label_id, message_id, *reserved) for source_label_id in source_label_ids],
             )
             self._conn.commit()
+
+    def set_gmail_folders(
+        self, account: str, folders: dict[str, list[str]], floor: str | None = None
+    ) -> tuple[int, list[str]]:
+        """Put ``account``'s mail in the Spam, Trash and Sent folders Gmail has it in. ``folders`` maps a
+        Gmail message id (hex) to the folders its own labels put it in, for every message a full read
+        saw. Only those messages change: one Gmail didn't show proves nothing, since it may have been
+        purged. An early extension filed rows by the page address, which moves before the list redraws,
+        so each folder got the previous one's mail (drafts under Spam, spam under Trash) and nothing
+        ever put it right (a2821).
+
+        A thread with an action of Bento's own in flight, or finished in the last 10 minutes, is skipped:
+        Gmail's read may predate it. Mail from the account's own address stays in Sent (see
+        label_own_mail_sent). Returns how many labels changed, and up to GMAIL_FOLDER_CHECK_MAX message
+        ids filed as Sent but written by someone else that this read didn't cover, to look up. Only ones
+        newer than ``floor``, the sync window: the read lists all sent mail in it, so each is settled by
+        one lookup, while older mail from another of Scott's addresses would be asked about forever."""
+        with self._lock:
+            label_ids = {path: self._label_id_locked(path) for path in GMAIL_FOLDER_LABELS}
+            busy = {
+                str(row["thread_id"])
+                for row in self._conn.execute(
+                    "SELECT thread_id FROM actions WHERE account = ? AND (state IN ('queued', 'sent')"
+                    " OR updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))",
+                    (account,),
+                )
+            }
+            stored = self._conn.execute(
+                "SELECT message_id, thread_id, LOWER(from_address) = LOWER(account) AS own,"
+                " COALESCE(NULLIF(ts_utc, ''), received_at) >= ? AS in_window FROM messages"
+                " WHERE account = ? AND source = 'gmail'",
+                (floor or "", account),
+            ).fetchall()
+            changed = 0
+            to_check: list[str] = []
+            for path, label_id in label_ids.items():
+                if label_id is None:
+                    continue
+                filed = {
+                    str(row["message_id"])
+                    for row in self._conn.execute(
+                        "SELECT message_id FROM message_labels WHERE label_id = ?", (label_id,)
+                    )
+                }
+                for row in stored:
+                    message_id = str(row["message_id"])
+                    seen = folders.get(message_id.removeprefix("gmail:"))
+                    kept_sent = path == "Sent" and bool(row["own"])
+                    if seen is None:
+                        if path == "Sent" and message_id in filed and row["in_window"] and not kept_sent:
+                            to_check.append(message_id.removeprefix("gmail:"))
+                        continue
+                    if str(row["thread_id"]) in busy or (path in seen) == (message_id in filed):
+                        continue
+                    if path in seen:
+                        self._conn.execute(
+                            "INSERT INTO message_labels (message_id, label_id) VALUES (?, ?)", (message_id, label_id)
+                        )
+                    elif kept_sent:
+                        continue
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?", (message_id, label_id)
+                        )
+                    changed += 1
+            self._conn.commit()
+        return changed, to_check[:GMAIL_FOLDER_CHECK_MAX]
 
     @staticmethod
     def _source_id_behind(thread_id: str, source: str) -> str | None:
@@ -530,3 +618,18 @@ class LabelsMixin(_Base):
         thread. The extension locates the conversation by this id in the open Messages tab to mirror
         an archive/read back (Messages step 3). A derived id (never minted for Messages) is excluded."""
         return cls._source_id_behind(thread_id, "messages")
+
+    @classmethod
+    def _messenger_thread_id(cls, thread_id: str) -> str | None:
+        """The Facebook Messenger conversation id behind a Bento thread id, or None for a non-Messenger
+        thread. The extension locates the conversation by this id (its /t/<id> or /e2ee/t/<id> row) in the
+        open Messenger tab to mirror an archive/mark-unread back. A derived id is excluded."""
+        return cls._source_id_behind(thread_id, "messenger")
+
+    @classmethod
+    def _slack_conversation_id(cls, thread_id: str) -> str | None:
+        """The Slack conversation id behind a DM or group DM's Bento thread id, or None for anything else.
+        A channel thread is keyed by its root ts (it holds a "."), and Slack keeps read state for a whole
+        channel, not for one of its threads, so there is nothing there to mark."""
+        conv = cls._source_id_behind(thread_id, "slack")
+        return conv if conv and "." not in conv else None

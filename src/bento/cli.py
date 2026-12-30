@@ -22,6 +22,7 @@ import dataclasses
 import importlib.util
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -42,6 +43,23 @@ log = logging.getLogger("bento")
 # How often the --loop scheduler runs a pass, and how many messages `measure` scores.
 DEFAULT_INTERVAL_SECONDS = 900
 DEFAULT_SAMPLE_SIZE = 300
+
+# The part of an email address before its @, written plainly or as in a web address.
+_MAILBOX = re.compile(r"[\w.+=~-]+(?=(?:@|%40)[\w-]+\.)", re.IGNORECASE)
+
+
+class _PrivateFormatter(logging.Formatter):
+    """Leaves nobody's address in the log: only its domain, which still tells two accounts apart. It works
+    on the finished line, so a traceback or a line some library wrote is covered too."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _MAILBOX.sub("***", super().format(record))
+
+
+def _set_up_logging(verbose: bool) -> None:
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_PrivateFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[handler])
 
 
 def _positive_int(value: str) -> int:
@@ -82,11 +100,7 @@ def _resolve_asset_dir(explicit: str | None, env_var: str, container_default: st
 
 
 def _run_serve(args: argparse.Namespace) -> int:
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stderr,
-    )
+    _set_up_logging(args.verbose)
     try:
         config = Config.load(args.config)
     except (ConfigError, OSError, ValueError):
@@ -172,11 +186,7 @@ def _prepare(args: argparse.Namespace) -> _Runtime:
 
 
 def _run_draft(args: argparse.Namespace) -> int:
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stderr,
-    )
+    _set_up_logging(args.verbose)
     try:
         rt = _prepare(args)
     except (ConfigError, OSError, ValueError):

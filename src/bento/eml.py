@@ -28,13 +28,18 @@ from html.parser import HTMLParser
 log = logging.getLogger("bento.eml")
 
 #: The sources a message can come from; the inbox marks each item by its source.
-KNOWN_SOURCES = ("gmail", "slack", "messages", "messenger", "linkedin")
+KNOWN_SOURCES = ("gmail", "slack", "messages", "messenger")
 DEFAULT_SOURCE = "gmail"
 
 #: The only image MIME types Bento accepts and serves for message photos. Passive raster formats only:
 #: SVG (image/svg+xml) can carry active script and would be stored same-origin XSS when the media
 #: endpoint serves it, so it is deliberately excluded here, at ingest and at serve.
 SAFE_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+#: The attachments a Messenger bubble can name that are not plain pictures.
+MEDIA_KINDS = ("video", "audio", "file", "link", "call")
+MEDIA_MAX_PER_MESSAGE = 10
+MEDIA_MAX_URL = 2000
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,33 @@ class IngestMessage:
     #: an origin and no credential is used. ``store`` writes the bytes to the media table and keeps
     #: ``{id, mime}`` refs on the row; ``data`` is NEVER logged. ``()`` when none.
     photos: tuple[dict[str, str], ...] = ()
+    #: The profile photo Messenger draws beside this row, in the same shape and with the same rule: the sender's
+    #: on a message, the chat's own on its list row. At most one; ``()`` when none was drawn.
+    avatar: tuple[dict[str, str], ...] = ()
+    #: Messenger message-request class: '' (ordinary), 'request' (the "You may know" folder) or 'spam'
+    #: (the Spam tab). A non-'' value keeps the thread out of the main inbox and the unread counts; it
+    #: shows only under the Messenger Requests filter. Any other value is coerced to '' on ingest.
+    request: str = ""
+    #: Whether this is an end-to-end-encrypted Messenger conversation (its links are ``/e2ee/t/<id>``).
+    #: Messenger only takes a spam REPORT on an e2ee chat, so the UI greys "Report spam" off a non-e2ee
+    #: thread and the server refuses the action on one. False for every other source. Best-effort scrape.
+    e2ee: bool = False
+    #: The text of the message this one replies to (Messenger "You replied to …" / a quoted bubble), so the
+    #: reader can show a small quote above the reply. "" when not a reply. Best-effort scrape.
+    reply_to: str = ""
+    #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
+    #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
+    media: tuple[dict[str, str], ...] = ()
+    #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
+    #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
+    supersedes: str = ""
+    #: Whether Google Messages carried this bubble as plain SMS/MMS, which it offers no Reply on.
+    sms: bool = False
+    #: Whether this row came from a full bubble harvest that actually inspected the reaction area (Messenger
+    #: open-thread read). When True, an empty ``reactions`` is authoritative -- Scott took the reaction off --
+    #: and clears a stale stored value; when False (a list-summary row, or any thinner scrape) an empty value
+    #: preserves the stored reactions instead of blanking them (batch 11). Not stored; a transient ingest hint.
+    reactions_read: bool = False
 
     @classmethod
     def from_json(cls, raw: object, default_source: str = DEFAULT_SOURCE) -> IngestMessage:
@@ -152,6 +184,14 @@ class IngestMessage:
             permalink=text("permalink"),
             avatar_url=text("avatar_url"),
             photos=_photos_from_json(raw.get("photos")),
+            avatar=_photos_from_json([{"id": "face", **face}] if isinstance(face := raw.get("avatar"), dict) else None),
+            request=text("request") if text("request") in ("request", "spam") else "",
+            e2ee=bool(raw.get("e2ee")),
+            reply_to=text("reply_to"),
+            media=media_from_json(raw.get("media")),
+            supersedes=text("supersedes"),
+            sms=bool(raw.get("sms")),
+            reactions_read=bool(raw.get("reactions_read")),
         )
 
     def display_body(self) -> str:
@@ -180,6 +220,20 @@ def _photos_from_json(value: object) -> tuple[dict[str, str], ...]:
         if not (isinstance(b64, str) and b64):
             continue
         out.append({"id": mid, "mime": mime, "data": b64})
+    return tuple(out)
+
+
+def media_from_json(value: object) -> tuple[dict[str, str], ...]:
+    """A ``media`` list from an ingest batch or the stored column, coerced to clean ``{kind, url, title}``
+    entries. Drops an unknown kind, blanks any url that is not http(s), and never raises."""
+    out: list[dict[str, str]] = []
+    for item in value[:MEDIA_MAX_PER_MESSAGE] if isinstance(value, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in MEDIA_KINDS:
+            continue
+        url, title = item.get("url"), item.get("title")
+        safe = isinstance(url, str) and len(url) <= MEDIA_MAX_URL and url.lower().startswith(("http://", "https://"))
+        words = title[:300] if isinstance(title, str) else ""
+        out.append({"kind": item["kind"], "url": str(url) if safe else "", "title": words})
     return tuple(out)
 
 
@@ -507,6 +561,62 @@ def attachment_note(raw: str) -> str:
         if n
     ]
     return ", ".join(parts)
+
+
+@dataclass(frozen=True)
+class Attachment:
+    """One file attached to a message: its name, declared type and position in the source."""
+
+    index: int
+    name: str
+    content_type: str
+    #: False when the message was too big for one request and the extension left this file's contents out.
+    kept: bool = True
+
+
+def _attachment_parts(raw: str) -> list[tuple[Attachment, EmailMessage]]:
+    """The parts of a ``.eml`` a mail reader lists as files, each with what is shown of it. An image the
+    body itself places (an inline part with a Content-ID, like a signature logo) is part of the text, so
+    it is left out. In a message with no text nothing places it, so it is a file like any other: a phone
+    sends photos that way."""
+    if not raw.strip():
+        return []
+    found: list[tuple[Attachment, EmailMessage]] = []
+    try:
+        parts = list(message_from_string(raw, _class=EmailMessage, policy=policy.default).walk())
+        has_text = any(
+            p.get_content_type() in ("text/plain", "text/html")
+            and not p.get_filename()
+            and str(p.get_payload()).strip()
+            for p in parts
+        )
+        for part in parts:
+            if part.is_multipart() or part.get_content_type() == _REACTION_CONTENT_TYPE:
+                continue
+            named_file = bool(part.get_filename()) and not (has_text and part.get("Content-ID"))
+            if part.get_content_disposition() == "attachment" or named_file:
+                kept = bool(str(part.get_payload()).strip())
+                name = part.get_filename() or f"attachment {len(found) + 1}"
+                found.append((Attachment(len(found), name, part.get_content_type(), kept=kept), part))
+    except (ValueError, TypeError, LookupError, UnicodeError) as exc:
+        log.warning("could not read attachments from .eml: %s", exc)
+        return []
+    return found
+
+
+def list_attachments(raw: str) -> list[Attachment]:
+    """Every file attached to a message, in source order, for the reader's list of names."""
+    return [shown for shown, _ in _attachment_parts(raw)]
+
+
+def attachment_bytes(raw: str, index: int) -> tuple[Attachment, bytes] | None:
+    """The ``index``-th attached file and its decoded bytes, or None when there is no such file."""
+    parts = _attachment_parts(raw)
+    if not 0 <= index < len(parts):
+        return None
+    shown, part = parts[index]
+    file_bytes = part.get_payload(decode=True)
+    return (shown, file_bytes) if isinstance(file_bytes, bytes) else None
 
 
 def parse_eml(raw: str) -> ParsedEml | None:

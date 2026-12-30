@@ -98,6 +98,26 @@ test("flow 1: opening a thread shows the detail view", async ({ page }) => {
   await expect(page.locator('.bento-mtoolbar .bento-back-btn')).toBeVisible();
 });
 
+test.describe("held sidebar", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 1c: a reloaded conversation opens without waiting for the sidebar", async ({ page }) => {
+    await openList(page);
+    await page.locator("li.bento-thread").first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    const title = await page.locator("#detail-title").innerText();
+    // The folder counts are held back until the end: the thread in the address must not need them.
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/folders", async (route) => { await held; await route.continue(); });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    await expect(page.locator("#detail-title")).toHaveText(title);
+    const sidebar = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/folders");
+    release();
+    await sidebar;
+  });
+});
+
 test("flow 1b: dark mode recolors the email body in the sandboxed frame, light mode does not", async ({ page }) => {
   await openList(page);
   // Start in light mode: the parent must NOT carry the PatternFly dark class.
@@ -179,7 +199,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   // Match the Slack DM by its own text, not the shared "DM" chip (the Messages DM carries one too).
   const slackRow = page
     .locator("li.bento-thread")
-    .filter({ hasText: /Rhenshal|ping on the thing|on it, sending/i })
+    .filter({ hasText: /Jparrish|ping on the thing|on it, sending/i })
     .first();
   await expect(slackRow).toBeVisible(); // the Slack DM row must actually exist
   await slackRow.click();
@@ -264,6 +284,43 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
     .toBe(true);
 });
 
+test("flow 4b: labelling from search results keeps the search; from the inbox it reloads the list", async ({ page }) => {
+  await openList(page);
+  const lists = []; // each list the page asks for: the search's words, or null for the inbox
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (url.pathname === "/api/threads" && r.method() === "GET") lists.push(url.searchParams.get("q"));
+  });
+  const applyLabel = async () => {
+    await page.locator(".bento-listbar__range").click(); // move focus off the search box before the keys
+    await page.keyboard.press("j");
+    await expect.poll(() => page.locator("li.bento-thread.is-cursor").count()).toBeGreaterThan(0);
+    await page.keyboard.press("l");
+    await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+    await page.locator("#picker-list .bento-picker__row", { hasText: "Acme" }).locator("input").click();
+    // The picker's close refreshes the label counts either way: once those are back, the list was asked for or not.
+    const counts = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/labels");
+    await page.click(".bento-picker__apply");
+    await counts;
+    await expect.poll(() => hidden(page, "#label-picker-view")).toBe(true);
+  };
+
+  await page.fill("#search-input", "body text");
+  await page.press("#search-input", "Enter");
+  await expect.poll(() => lists).toEqual(["body text"]);
+  await expect(page.locator("li.bento-thread").first()).toBeVisible();
+  const found = await rowCount(page);
+  await applyLabel();
+  expect(lists).toEqual(["body text"]);
+  expect(await rowCount(page)).toBe(found);
+
+  await page.fill("#search-input", ""); // leaves the search
+  await expect.poll(() => lists.length).toBe(1);
+  await expect.poll(() => total(page)).toBeGreaterThan(0);
+  await applyLabel();
+  await expect.poll(() => lists).toEqual(["body text", null]);
+});
+
 test("flow 5: Summary / Original toggle flips and keeps the body rendered", async ({ page }) => {
   await stabilizeOpenThread(page); // keep a background sync from re-rendering the open thread mid-toggle
   await openList(page);
@@ -300,6 +357,13 @@ test("flow 6: selecting several rows and bulk-archiving removes them", async ({ 
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0 - 2);
 });
 
+test("flow 6b: the list's More button is greyed and says why", async ({ page }) => {
+  await openList(page);
+  const more = page.locator(".bento-listbar__left").getByRole("button", { name: /^More/ });
+  await expect(more).toBeDisabled();
+  await expect(more).toHaveAttribute("title", /no other actions/);
+});
+
 test("flow 7: the detail view opens at phone width", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openList(page);
@@ -316,11 +380,11 @@ async function openThreadMatching(page, re) {
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
 }
 
-// Google Messages is read-only, but it is still presented exactly like a Gmail thread: the same
-// email-shaped header with a "to …" recipients line (the contact), no participants row above the
-// first message, and the same toolbar (Archive/Delete/Move to). The ONE difference is send: a text
-// has no bottom reply pills and no per-message Reply. Settings must also name the account "Messages".
-test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped but read-only", async ({ page }) => {
+// Google Messages is presented like a Gmail thread -- email-shaped header, no participants row above the first
+// message, the same toolbar (Archive/Delete/Move to) -- with two differences: send (a text has a message box
+// instead of the bottom reply pills) and the recipients line (a text drops the email-style "to …" line, which on
+// a text just reads "to me"; a2807). Settings must also name the account "Messages".
+test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped with a text box", async ({ page }) => {
   await openList(page);
 
   // Settings → Accounts names the Messages account "Messages".
@@ -336,36 +400,51 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   // Open the Messages conversation.
   await openThreadMatching(page, /no worries, see you then|running late|Jordan/i);
   await expect(page.locator("#detail-view")).toContainText(/running late|no worries, see you then/i);
+  // Opening it marked it read, through the action that Google Messages mirrors.
+  const jordan = new URL(page.url()).hash.replace("#thread/", "").split("&")[0];
+  expect(decodeURIComponent(jordan)).toMatch(/^messages:/);
+  await expect.poll(() => page.evaluate((tid) => fetch("/api/threads?limit=200").then((r) => r.json())
+    .then((d) => d.threads.find((t) => t.thread_id === tid).unread), decodeURIComponent(jordan))).toBeFalsy();
 
-  // Email-shaped, like Gmail: a "to …" header line naming the text's contact (not the fallback "to …"),
-  // and NO separate participants row. Asserted on the newest card, which opens expanded — earlier cards
-  // collapse and hide their "to" line (a2793).
-  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").last()).toBeVisible();
-  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Jordan");
+  // Email-shaped, like Gmail, but a text drops the "to …" recipients line (on a text it just reads
+  // "to me"; a2807) and, like every thread, has NO separate participants row.
+  await expect(page.locator("#detail-content .bento-msg__to")).toHaveCount(0);
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
-  // Read-only: no bottom reply pills and no per-message Reply control.
+  // No email reply pills; each text has its own Reply and React, and the box is under the conversation.
   await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(0);
-  await expect(page.locator('#detail-view [aria-label="Reply"], #detail-view [title="Reply"]'))
-    .toHaveCount(0);
-  // But the email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
+  await expect(page.locator('#detail-view .bento-msg [aria-label="Reply"]')).toHaveCount(2);
+  await expect(page.locator('#detail-view .bento-msg [aria-label="React"]')).toHaveCount(2);
+  // The email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+});
+
+// a2807: Compose offers the Messages account in the From picker, but greyed out with a reason -- you
+// can't send a text from Bento, so it must be unselectable, never a From that only fails on Send
+// (Scott's rule: unsupported is greyed out, never broken).
+test("flow 9b: Compose greys out the read-only Messages account in the From picker", async ({ page }) => {
+  await openList(page);
+  await page.locator("#compose-btn").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  const readOnlyOpt = page.locator("#editor-from option", { hasText: /read-only, can't send/i });
+  await expect(readOnlyOpt).toHaveCount(1);  // the Messages account is listed...
+  await expect(readOnlyOpt).toBeDisabled();  // ...but greyed out, so a compose can't be sent from it
 });
 
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
 // reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
 // members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)
 test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page }) => {
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
 
   // Same header shape as Gmail: a "to …" line naming the DM member (not the fallback "to …"), and no
   // separate participants row. Asserted on the newest card, which opens expanded — earlier cards
   // collapse and hide their "to" line (a2793).
   await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").last()).toBeVisible();
-  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Rhenshal");
+  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Jparrish");
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
   // Slack can send: bottom reply pills (Reply only — no Reply all / Forward) and a per-message Reply.
@@ -394,12 +473,13 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
 });
 
 // The point of a2769: the three sources read as one presentation. Open a Gmail, a Slack and a
-// Messages thread and confirm each draws the same header shape (avatar + sender + "to …" line) and
-// the same toolbar — only the reply box differs (present for Gmail and Slack, absent for Messages).
+// Messages thread and confirm each draws the same header shape (avatar + sender, same toolbar).
+// Gmail and Slack also carry the "to …" line; Messages drops it (a text's reads "to me"; a2807), so
+// that assertion is skipped there. Only the reply box otherwise differs (absent for Messages).
 test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", async ({ page }) => {
   const openers = [
     { name: "gmail", re: null, canSend: true },
-    { name: "slack", re: /Rhenshal|ping on the thing|on it, sending/i, canSend: true },
+    { name: "slack", re: /Jparrish|ping on the thing|on it, sending/i, canSend: true },
     { name: "messages", re: /no worries, see you then|running late|Jordan/i, canSend: false },
   ];
   for (const o of openers) {
@@ -410,11 +490,12 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
       await page.locator("li.bento-thread").first().click();
       await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
     }
-    // Shared header shape: avatar, sender name and a "to …" line on the newest message.
+    // Shared header shape: avatar, sender name, and -- on Gmail and Slack -- a "to …" line.
     const card = page.locator("#detail-content .bento-msg").last();
     await expect(card.locator(".bento-msg__avatar")).toBeVisible();
     await expect(card.locator(".bento-msg__name")).toBeVisible();
-    await expect(card.locator(".bento-msg__meta .bento-msg__to")).toContainText(/^to /);
+    if (o.name === "messages") await expect(card.locator(".bento-msg__to")).toHaveCount(0);
+    else await expect(card.locator(".bento-msg__meta .bento-msg__to")).toContainText(/^to /);
     // Shared toolbar chrome.
     await expect(page.locator(".bento-mtoolbar .bento-back-btn")).toBeVisible();
     await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
@@ -429,7 +510,7 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
 // placeholder was the bug Scott saw on channel posts and texts).
 test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no 'to' line", async ({ page }) => {
   await stabilizeOpenThread(page); // keep a background sync from collapsing the card we expand
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   const cards = page.locator("#detail-content .bento-msg");
   await expect.poll(() => cards.count()).toBe(2);
   const oldest = cards.first(); // "ping on the thing" -- collapses
@@ -476,7 +557,7 @@ test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no
 // its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded.
 test("flow 17: collapsed cards hold at mobile width", async ({ page }) => {
   await page.setViewportSize({ width: 400, height: 844 });
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   const cards = page.locator("#detail-content .bento-msg");
   await expect.poll(() => cards.count()).toBe(2);
   await expect(cards.last()).toHaveClass(/is-open/);
@@ -514,7 +595,7 @@ test("flow 13: r/a/f shortcuts respect send capability per source", async ({ pag
 
   // Slack: r opens a reply (Slack can send); a and f stay no-ops (no Slack equivalent). The follow-up
   // r in each proof confirms the handler was live, so a/f genuinely did nothing.
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   await expectNoOp(page, "a", () => expectReplyOpens(page));
   await expectNoOp(page, "f", () => expectReplyOpens(page));
 
@@ -604,6 +685,62 @@ test("flow 9: a delete the server does not record warns and restores the convers
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
 });
 
+// Regression (a2795): Scott archived a chat and it kept coming back. The archive is held for the undo window,
+// and any list loaded meanwhile is the server's copy, which still has the row.
+test.describe("held archive", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  const archiveFirst = async (page) => {
+    const id = await page.evaluate(() => allThreads[0].thread_id);
+    await page.evaluate((x) => doThreadAction("archive", [x]), id);
+    return id;
+  };
+  const listed = (page, id) => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+
+  test("flow 9b: an archived row stays gone through a refresh, and Undo still brings it back", async ({ page }) => {
+    await page.clock.install();
+    await openList(page);
+    const t0 = await total(page);
+    const id = await archiveFirst(page);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(false);
+    await expect.poll(() => total(page)).toBe(t0 - 1);
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect.poll(() => total(page)).toBe(t0);
+    expect(await listed(page, id)).toBe(true);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(true);
+  });
+
+  test("flow 9c: a list asked for before the archive was recorded can't bring the row back", async ({ page }) => {
+    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
+      : route.continue()));
+    await page.clock.install();
+    await openList(page);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/threads?**", async (route) => {
+      const resp = await route.fetch();
+      await held;
+      await route.fulfill({ response: resp });
+    });
+    const id = await archiveFirst(page);
+    await page.evaluate(() => { window.slowLoad = loadThreads(); });
+    const posted = page.waitForResponse((r) => r.url().endsWith("/api/actions"));
+    await page.clock.fastForward(9_000);
+    await posted;
+    await expect.poll(() => page.evaluate(() => unsettledActions[0].settledAt)).toBeGreaterThan(0);
+    release();
+    await page.evaluate(() => window.slowLoad);
+    expect(await listed(page, id)).toBe(false);
+    // Asked again once it is settled, the server's answer stands (here it recorded nothing). Wait past the 3s a
+    // background delta still counts as older than the action.
+    await page.clock.fastForward(5_000);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(true);
+  });
+});
+
 // Regression (a2766): the other way a commit can fail -- the server refuses the POST with a 5xx.
 // fetch does not reject on an HTTP error status, so without the resp.ok check the refusal is
 // swallowed exactly like the applied:0 case. Guard that a refused POST also warns and restores.
@@ -630,6 +767,37 @@ test("flow 10: a delete the server refuses (5xx) warns and restores the conversa
   const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
   await expect(toast).toContainText(/couldn't apply/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});
+
+// Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must
+// hear of it on a later poll, say so, and put the conversation back.
+test.describe("late failure", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 10b: a delete that fails later warns and puts the conversation back", async ({ page }) => {
+    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
+      : route.continue()));
+    let failed = false;
+    await page.route("**/api/actions/failures**", (route) => {
+      const since = new URL(route.request().url()).searchParams.get("since");
+      const failures = failed && since === "early" ? [{ id: 484, action: "delete", thread_id: "messenger:42", result: "x" }] : [];
+      return route.fulfill({ status: 200, contentType: "application/json",
+        body: JSON.stringify({ failures, cursor: failures.length ? "late" : "early" }) });
+    });
+    await page.clock.install();
+    await openList(page);
+    const t0 = await total(page);
+    await page.locator("li.bento-thread").first().click();
+    await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
+    await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
+    await page.clock.fastForward(30_000); // past the undo window, and past a poll that has nothing to say
+    await expect(page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger")).toHaveCount(0);
+    failed = true;
+    await page.clock.fastForward(25_000);
+    const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
+    await expect(toast).toContainText(/couldn't delete that chat.*back in your inbox/i, { timeout: 15_000 });
+    await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+  });
 });
 
 // Regression: on desktop (>= 48rem) an open thread must scroll. #detail-view is a grid item
@@ -915,4 +1083,124 @@ test("flow offline: a new deploy is picked up on the next load, dropping the sta
     .toBe(true);
   // And the freshly cached shell still runs: the inbox paints after the swap.
   await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
+});
+
+// Opening a Messenger chat leaves it unread, so the toolbar has to offer the way to mark it read (a2795).
+test("flow 23: an unread Messenger chat stays unread when opened, and its toolbar marks it read", async ({ page }) => {
+  await page.clock.install(); // the action is held behind the undo window, as in flow 8
+  const markRead = page.locator('.bento-mtoolbar button[aria-label="Mark read"]');
+  const markUnread = page.locator('.bento-mtoolbar button[aria-label="Mark unread"]');
+  const unread = () => page.evaluate(() => fetch("/api/threads/messenger%3A7001").then((r) => r.json()).then((t) => t.unread));
+  const openChat = async () => {
+    await openList(page);
+    await page.fill("#search-input", "Unreadchat");
+    await page.press("#search-input", "Enter");
+    await page.locator("li.bento-thread").filter({ hasText: "Unreadchat" }).first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  };
+  await openChat();
+  await expect(markRead).toHaveCount(1);
+  await expect(markUnread).toHaveCount(0);
+  expect(await unread()).toBe(true);
+  await markRead.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
+  await page.clock.fastForward(9_000);
+  await expect.poll(unread).toBe(false);
+  await openChat();
+  await expect(markUnread).toHaveCount(1);
+  await expect(markRead).toHaveCount(0);
+});
+
+test("flow 24: closing a Gmail reply hands its last words to Gmail's Drafts, and discarding takes them out", async ({ page }) => {
+  await openList(page);
+  await page.locator("li.bento-thread", { hasText: "Subject number" }).first().click();
+  // ?v=: these are the extension's endpoints, which stall a caller that isn't a current extension.
+  const waiting = () => page.evaluate(() => fetch("/api/gmail-drafts/pending?account=test@example.com&v=9999")
+    .then((res) => res.json()).then((data) => data.drafts.map((d) => [d.body, d.discard])));
+  const reply = () => page.locator('#detail-view [aria-label="Reply"]').last().click();
+  await reply();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  expect(await waiting()).toEqual([]); // nothing goes while Scott is still writing
+  await page.locator("#editor-body").pressSequentially("typed just before closing");
+  await page.keyboard.press("Escape"); // sooner than the autosave
+  await expect.poll(waiting).toEqual([["typed just before closing", false]]);
+  await reply(); // picks the same draft up again
+  await expect(page.locator("#editor-body")).toHaveValue("typed just before closing");
+  await page.locator("#editor-discard").click();
+  await expect.poll(async () => (await waiting()).every(([, discard]) => discard)).toBe(true);
+});
+
+// Last, because it adds a message to a conversation the flows above count.
+test("flow 18: a Slack reply shows in its thread as it is sent, then as itself (a2805)", async ({ page }) => {
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
+  await page.locator('#detail-view [aria-label="Reply"]').last().click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  await page.fill("#editor-body", "sent from the editor & back");
+  await page.click("#editor-send");
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+  const sending = page.locator("#detail-content .bento-msg--pending");
+  await expect(sending).toHaveCount(1);
+  await expect(sending).toContainText("sent from the editor & back");
+  await expect(sending).toContainText("Sending…");
+
+  // The extension reads it back from Slack: the message itself takes the bubble's place.
+  const ts = Date.now() / 1000;
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const resp = await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
+    source_message_id: String(ts), source_thread_id: "D0ABC456", from_name: "Scott", from_address: "self", to: "Jparrish",
+    subject: "sent from the editor", body_text: "sent from the editor &amp; back", chip: "DM", ts }] } });
+  expect((await resp.json()).stored).toBe(1);
+  await expect(sending).toHaveCount(0, { timeout: 60_000 });
+  await expect(page.locator("#detail-content .bento-msg").last()).toContainText("sent from the editor");
+});
+
+// Texting from Bento (a2819): the test plays the extension, first failing the send, then delivering it.
+test("flow 22: a text that didn't go says why and survives a reload, and Retry sends it", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("messages:c-solo"));
+  const input = page.getByRole("textbox", { name: "Text message" });
+  await expect(input).toBeVisible();
+  await input.fill("on my way");
+  await page.getByRole("button", { name: "Reply", exact: true }).last().click(); // his words stay, the bar appears
+  await expect(page.locator(".bento-chatcompose__replybar")).toContainText("Replying to");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("on my way");
+  await input.press("Enter");
+  await expect(page.locator(".bento-chatcompose__replybar")).toHaveCount(0);
+  const bubble = page.locator(".bento-textsend");
+  await expect(bubble).toContainText("Handing it to Google Messages…");
+  await expect(input).toHaveValue("");
+  // ?v=: these are the extension's endpoints, which stall a caller that isn't a current extension.
+  const api = (path, body) => page.evaluate(([to, data]) => fetch(to, data && {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  }).then((res) => res.json()), [path, body]);
+  const deliver = async (outcome) => {
+    let sends = [];
+    await expect.poll(async () => {
+      sends = (await api("/api/sends/pending?account=messages&v=9999")).sends;
+      return sends.map((draft) => [draft.source, draft.thread_id, draft.body, !!draft.reply_to_message_id]);
+    }).toEqual([["messages", "messages:c-solo", "on my way", true]]);
+    await expect(bubble).toContainText("Waiting for you to press Send in Google Messages");
+    await api("/api/sends/report?v=9999", { results: [{ id: sends[0].id, ...outcome }] });
+  };
+  await deliver({ ok: false, error: "Google Messages isn't open in Chrome; not sent" });
+  await expect(bubble).toContainText("Not sent: Google Messages isn't open");
+  await page.reload();
+  await expect(bubble).toContainText("Not sent: Google Messages isn't open");
+  await bubble.getByRole("button", { name: "Edit" }).click();
+  await expect(input).toHaveValue("on my way");
+  await expect(page.locator(".bento-chatcompose__replybar")).toContainText("Replying to"); // still a reply
+  await expect(bubble).toHaveCount(0);
+  await input.press("Enter");
+  await deliver({ ok: false, error: "not sent" });
+  await expect(bubble).toContainText("Not sent: not sent");
+  await input.fill("second text"); // written while the first still sits there unsent
+  await input.press("Enter");
+  await expect.poll(async () => (await api("/api/drafts")).drafts.map((d) => [d.body, d.state]))
+    .toEqual(expect.arrayContaining([["on my way", "draft"], ["second text", "queued"]]));
+  const second = (await api("/api/drafts")).drafts.find((d) => d.body === "second text");
+  await page.evaluate((id) => fetch(`/api/drafts/${id}`, { method: "DELETE" }), second.id);
+  await page.reload();
+  await bubble.getByRole("button", { name: "Retry" }).click();
+  await deliver({ ok: true });
+  await expect(bubble).toContainText("Sent");
 });

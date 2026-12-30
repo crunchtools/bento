@@ -276,13 +276,15 @@ test("gmailScrapeCounts: counts rows seen, parsed, and skipped by coarse reason"
     "parsed",
     "malformed_row",
     "no_subject_or_sender",
+    "draft",
   ]);
   assert.deepEqual(counts, {
-    seen: 6,
+    seen: 7,
     parsed: 3,
-    skipped: 3,
+    skipped: 4,
     skipped_no_subject_or_sender: 2,
     skipped_malformed_row: 1,
+    skipped_draft: 1,
   });
   // seen == parsed + skipped, always: no row is both kept and dropped or neither.
   assert.equal(counts.seen, counts.parsed + counts.skipped);
@@ -313,7 +315,7 @@ test("gmailScrapeCounts: the tally is counts-only -- no content can leak into th
   // the function never echoes its input, so no name, address, id or message text can ride into the diag.
   const counts = tally(["parsed", "sensitive@example.com", "Re: secret subject"]);
   assert.deepEqual(Object.keys(counts).sort(), [
-    "parsed", "seen", "skipped", "skipped_malformed_row", "skipped_no_subject_or_sender",
+    "parsed", "seen", "skipped", "skipped_draft", "skipped_malformed_row", "skipped_no_subject_or_sender",
   ]);
   Object.values(counts).forEach(function (v) { assert.equal(typeof v, "number"); });
   assert.equal(counts.seen, 3);
@@ -321,7 +323,7 @@ test("gmailScrapeCounts: the tally is counts-only -- no content can leak into th
 });
 
 test("gmailScrapeCounts: empty, missing, or non-array input is safe and never throws", () => {
-  const zero = { seen: 0, parsed: 0, skipped: 0, skipped_no_subject_or_sender: 0, skipped_malformed_row: 0 };
+  const zero = { seen: 0, parsed: 0, skipped: 0, skipped_no_subject_or_sender: 0, skipped_malformed_row: 0, skipped_draft: 0 };
   assert.deepEqual(tally([]), zero);
   assert.deepEqual(tally(undefined), zero);
   assert.deepEqual(tally(null), zero);
@@ -334,6 +336,179 @@ test("gmailCountOutcome: folds a row in place and returns the same object (no pe
   assert.equal(same, counts, "increments the caller's object in place rather than allocating");
   gmailCountOutcome(counts, "no_subject_or_sender");
   assert.deepEqual(counts, {
-    seen: 2, parsed: 1, skipped: 1, skipped_no_subject_or_sender: 1, skipped_malformed_row: 0,
+    seen: 2, parsed: 1, skipped: 1, skipped_no_subject_or_sender: 1, skipped_malformed_row: 0, skipped_draft: 0,
   });
+});
+
+const { bodyLanded } = require("../../extension/chrome/content.js");
+
+// --- bodyLanded: the "did the typed body reach the compose" check -----------------------------
+// The live bug (a2809): a reply reported "body did not land in the compose" because the insert left
+// no caret in the editor. The insert now tries three paths and uses this check to pick a fallback;
+// fillCompose uses the same check to report the failure, so both agree on what "landed" means.
+test("bodyLanded: an empty or whitespace body always counts as landed (nothing to type)", () => {
+  assert.equal(bodyLanded("", "whatever Gmail shows"), true);
+  assert.equal(bodyLanded("   \n ", ""), true);
+  assert.equal(bodyLanded(undefined, ""), true);
+});
+
+test("bodyLanded: true only when the body's first chunk appears in what the editor shows", () => {
+  assert.equal(bodyLanded("Hello Scott, here is the update", "Hello Scott, here is the update\n> quoted"), true);
+  assert.equal(bodyLanded("Hello Scott, here is the update", ""), false);
+  assert.equal(bodyLanded("Hello Scott, here is the update", "> quoted original only"), false);
+});
+
+test("bodyLanded: matches on the leading 24 chars, tolerating editor reflow of the tail", () => {
+  const body = "This is the first sentence and then a lot more text that Gmail may rewrap.";
+  assert.equal(bodyLanded(body, "This is the first senten"), true, "first 24 chars present");
+  assert.equal(bodyLanded(body, "This is the first se"), false, "truncated before 24 chars");
+});
+
+const { gmailSearchHash } = require("../../extension/chrome/content.js");
+
+// --- gmailSearchHash: the fallback search when a reply target's list row isn't drawn -----------
+// Gmail no longer opens a conversation from a legacy-hex hash, so a reply clicks the list row; when
+// the row isn't rendered we search by subject and click the result row whose legacy id matches.
+test("gmailSearchHash: builds an exact-subject Gmail search hash", () => {
+  assert.equal(gmailSearchHash("Hello there"), "#search/" + encodeURIComponent('subject:"Hello there"'));
+});
+
+test("gmailSearchHash: no subject means no search (empty string, not a bare search)", () => {
+  assert.equal(gmailSearchHash(""), "");
+  assert.equal(gmailSearchHash("   "), "");
+  assert.equal(gmailSearchHash(undefined), "");
+});
+
+test("gmailSearchHash: strips quotes so they can't break out of the subject phrase", () => {
+  assert.equal(gmailSearchHash('a "quoted" word'), "#search/" + encodeURIComponent('subject:"a quoted word"'));
+});
+
+const { pickControl } = require("../../extension/chrome/content.js");
+
+// --- pickControl: match reply/reply-all/forward by text, not Gmail's unstable class letters -------
+// Live finding (a2821): on a one-recipient thread the footer is Reply + Forward (no Reply all), and
+// the bk* class letter that used to mean "Reply all" is Forward there. Match on visible text instead.
+const SELF_THREAD = [{ text: "Reply", aria: "" }, { text: "Forward", aria: "" }];
+const FULL_THREAD = [{ text: "Reply", aria: "" }, { text: "Reply all", aria: "" }, { text: "Forward", aria: "" }];
+
+test("pickControl: forward matches the Forward control, not whatever is second", () => {
+  assert.deepEqual(pickControl(SELF_THREAD, "forward"), { index: 1, kind: "forward", fallback: false });
+  assert.deepEqual(pickControl(FULL_THREAD, "forward"), { index: 2, kind: "forward", fallback: false });
+});
+
+test("pickControl: reply never grabs 'Reply all' (exact text, not a prefix)", () => {
+  assert.deepEqual(pickControl(FULL_THREAD, "reply"), { index: 0, kind: "reply", fallback: false });
+  assert.deepEqual(pickControl(FULL_THREAD, "reply_all"), { index: 1, kind: "reply_all", fallback: false });
+});
+
+test("pickControl: reply_all falls back to Reply when there is no Reply all control (one recipient)", () => {
+  assert.deepEqual(pickControl(SELF_THREAD, "reply_all", true), { index: 0, kind: "reply", fallback: true });
+});
+
+test("pickControl: reply_all to several people never quietly becomes Reply", () => {
+  assert.deepEqual(pickControl(SELF_THREAD, "reply_all", false), { index: -1, kind: "reply_all", fallback: false });
+});
+
+test("pickControl: no match returns index -1 (caller reports honestly)", () => {
+  assert.deepEqual(pickControl([{ text: "Archive", aria: "" }], "forward"), { index: -1, kind: "forward", fallback: false });
+  assert.deepEqual(pickControl([], "reply"), { index: -1, kind: "reply", fallback: false });
+});
+
+test("pickControl: aria-label is honoured when a layout sets one, case-folded", () => {
+  assert.deepEqual(pickControl([{ text: "", aria: "Forward" }], "forward"), { index: 0, kind: "forward", fallback: false });
+});
+
+test("pickControl: the last text match wins (footer controls sit after per-message ones)", () => {
+  const dupes = [{ text: "Reply", aria: "" }, { text: "Reply", aria: "" }, { text: "Forward", aria: "" }];
+  assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
+});
+
+const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText, recipients, sendProblem, fitSource } = require("../../extension/chrome/content.js");
+
+// --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
+// Gmail applies a label change only to the message ids named, so an archive must name EVERY message
+// of the thread (fetched fresh), and the confirm must prove the change on every one.
+
+test("confirmMutate archive: not done while ANY named message still carries ^i", () => {
+  const change = { add: [], remove: ["^i"] };
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: [] }, { hex: "m2", labels: ["^i"] }]).ok, false);
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: [] }, { hex: "m2", labels: [] }]).ok, true);
+});
+
+test("confirmMutate: a read that doesn't hold the thread is never a pass", () => {
+  assert.equal(confirmMutate(["m1"], { add: [], remove: ["^i"] }, []).ok, false);
+  assert.equal(confirmMutate(["m1"], { add: ["^t"], remove: [] }, [{ hex: "other", labels: ["^t"] }]).ok, false);
+});
+
+test("confirmMutate: mail that arrived after the change was sent can't fail it", () => {
+  const after = [{ hex: "m1", labels: [] }, { hex: "new", labels: ["^i", "^u"] }];
+  assert.equal(confirmMutate(["m1"], { add: [], remove: ["^i"] }, after).ok, true);
+});
+
+test("confirmMutate: an added label must be on every received message", () => {
+  const change = { add: ["^t"], remove: [] };
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: ["^t"] }, { hex: "m2", labels: ["^t"] }]).ok, true);
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: ["^t"] }, { hex: "m2", labels: [] }]).ok, false);
+});
+
+test("confirmMutate: Scott's own sent copy may lack an added label, but not every message", () => {
+  const change = { add: ["^u"], remove: [] };
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: ["^u"] }, { hex: "m2", labels: ["^f"] }]).ok, true);
+  assert.equal(confirmMutate(["m2"], change, [{ hex: "m2", labels: ["^f"] }]).ok, false);
+});
+
+test("gmailWindowQuery: the minute around the time a Gmail id carries, anywhere", () => {
+  const sec = Math.floor(Number(BigInt("0x1a2c43cf139689bc") >> 20n) / 1000);
+  assert.equal(gmailWindowQuery("1a2c43cf139689bc"), `in:anywhere after:${sec - 60} before:${sec + 60}`);
+  assert.equal(new Date(sec * 1000).getUTCFullYear(), 2026);
+  assert.equal(gmailWindowQuery("not-an-id"), "");
+  assert.equal(gmailWindowQuery(""), "");
+});
+
+test("gmailFolders: a message's folders come from its own labels, and none is an answer", () => {
+  assert.deepEqual(gmailFolders([
+    { hex: "a", labels: ["^all", "^s"] }, { hex: "b", labels: ["^k", "^f"] }, { hex: "c", labels: ["^i", "^x_3"] },
+  ]), { a: ["Spam"], b: ["Trash", "Sent"], c: [] });
+});
+
+test("draftHtml: text stays text, so nothing in a reply can become markup in Gmail", () => {
+  assert.equal(draftHtml('a & <img src=x onerror="y">\r\n\r\nb'),
+    '<div dir="ltr"><div>a &amp; &lt;img src=x onerror="y"&gt;</div><div><br></div><div>b</div></div>');
+  assert.equal(draftHtml(""), '<div dir="ltr"><div><br></div></div>');
+});
+
+test("sameText: line breaks and spacing don't matter, words do", () => {
+  assert.ok(sameText("One\n\ntwo ", "One two"));
+  assert.ok(!sameText("One two", "One two three")); // his added words are never taken for Bento's
+});
+
+test("recipients: each address once, and nothing at all when an entry isn't one", () => {
+  assert.deepEqual(recipients('"Lee, Kim" <kim@example.com>, bob@example.com; Bob <BOB@example.com>,'), ["kim@example.com", "bob@example.com"]);
+  assert.deepEqual(recipients('"not@this.one" <ann@example.com>'), ["ann@example.com"]);
+  assert.deepEqual(recipients(" "), []);
+  for (const line of ["Kim", "ann@example.com, Kim", "ann@", "ann@example.com bob@example.com", "Ann <>"]) assert.equal(recipients(line), null);
+});
+
+test("sendProblem: only exactly the people and the subject Bento shows may be sent", () => {
+  const draft = { to: "Ann <ann@example.com>", cc: "bob@example.com, cy@example.com", subject: "Re: Plans" };
+  const ok = { to: ["Ann@example.com"], cc: ["cy@example.com", "bob@example.com"], bcc: [], subject: "Re:  Plans" };
+  assert.equal(sendProblem(draft, ok), "");
+  for (const off of [{ to: [] }, { to: ["ann@example.com", "eve@example.com"] }, { cc: ["bob@example.com"] }, { bcc: ["eve@example.com"] }]) {
+    assert.match(sendProblem(draft, { ...ok, ...off }), /aren't the ones Bento shows/);
+  }
+  for (const box of ["to", "cc", "bcc"]) assert.match(sendProblem(draft, { ...ok, [box]: null }), /couldn't read/);
+  assert.notEqual(sendProblem({ ...draft, cc: "Kim" }, ok), "");
+  for (const subject of [null, "", "Re: Plan"]) assert.match(sendProblem(draft, { ...ok, subject }), /subject in Gmail isn't/);
+});
+
+test("fitSource: a message too big for Bento loses its biggest files' contents, never its text or their names", () => {
+  const file = (name, lines) => `--b\r\nContent-Disposition: attachment; filename="${name}"\r\n\r\n` + ("A".repeat(76) + "\r\n").repeat(lines) + "QUJD\r\n";
+  const eml = "Subject: s\r\n\r\n--b\r\n\r\nThe words\r\n" + file("big.mov", 200) + file("small.pdf", 20) + "--b--";
+  const size = (s) => Buffer.byteLength(JSON.stringify(s));
+  assert.equal(fitSource(eml, size(eml)), eml);
+  const cut = fitSource(eml, size(eml) - 1);
+  assert.equal(cut, eml.replace(("A".repeat(76) + "\r\n").repeat(200) + "QUJD\r\n", ""));
+  const least = fitSource(eml, 400);
+  assert.ok(size(least) <= 400 && /The words/.test(least) && /big\.mov/.test(least) && /small\.pdf/.test(least) && !/AAAA/.test(least));
+  assert.equal(fitSource("words ".repeat(200), 400), ""); // all text: nothing to leave out
 });
