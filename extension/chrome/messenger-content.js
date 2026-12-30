@@ -1064,9 +1064,10 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // Pure-helper require under node (tests) skips all browser wiring.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoMessengerStarted) return;
-  window.__bentoMessengerStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoMessengerStarted === window.Bento) return;
+  window.__bentoMessengerStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;
@@ -3041,8 +3042,7 @@ function bentoMsgrReactionItem(menu, emoji) {
           var mid = articleMid(art);
           if (mid && !/^\d+$/.test(mid)) known[mid] = true; // a bare number is a passing id
         });
-        var pressedAt = Date.now();
-        var since = Math.floor(pressedAt / 1000) - SEND_CLOCK_SLACK_S;
+        var since = Math.floor(Date.now() / 1000) - SEND_CLOCK_SLACK_S;
         var already = sentBubbles(known, since).sending; // the same words, sent by him just now
         ["keydown", "keypress", "keyup"].forEach(function (t) {
           box.dispatchEvent(new KeyboardEvent(t, { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 }));
@@ -3053,10 +3053,8 @@ function bentoMsgrReactionItem(menu, emoji) {
           var found = showsChat() ? sentBubbles(known, since) : null;
           if (found && found.settled > already) return { ok: true, error: "" };
           if (++looks <= SEND_PROOF_MS / SEND_PROOF_POLL_MS) return bgTick(SEND_PROOF_POLL_MS).then(look);
-          // Enter did nothing: the full wait has passed (a lost worker cuts it short), every word is still in the box
-          // and the chat shows no such message, not even one on its way.
-          if (found && !found.settled && !found.sending && Date.now() - pressedAt >= SEND_PROOF_MS
-            && sameBox() && composerWords(box) === words) {
+          // Enter did nothing: every word is still in the box and the chat shows no such message, not even one on its way.
+          if (found && !found.settled && !found.sending && sameBox() && composerWords(box) === words) {
             selectComposerContents(box);
             document.execCommand("delete", false);
             return { ok: false, error: "Messenger did not accept the send" };

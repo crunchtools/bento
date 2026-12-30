@@ -271,6 +271,7 @@ class LabelsMixin(_Base):
             keys = [(int(r["id"]),) for r in rows]
             # One parameterised delete per id (via executemany) keeps the SQL static -- no
             # formatted "IN (...)" list, so nothing is interpolated into the statement.
+            self._conn.because("label deleted")
             self._conn.executemany("DELETE FROM message_labels WHERE label_id = ?", keys)
             self._conn.executemany("DELETE FROM label_sources WHERE label_id = ?", keys)
             self._conn.executemany("DELETE FROM labels WHERE id = ?", keys)
@@ -294,6 +295,8 @@ class LabelsMixin(_Base):
             ).fetchone()
             if msg is None:
                 return None
+            mark = self._history_mark_locked()
+            self._conn.because("label edit")
             removed_ids = [
                 label_id
                 for label_id in remove_ids
@@ -317,6 +320,7 @@ class LabelsMixin(_Base):
             # Scott's rule (mirrors inbox-tagger): applying a customer label clears the four triage
             # action labels -- the thread is now filed under a customer, out of the triage flow.
             if customer_applied:
+                self._conn.because("label strip")
                 removed_here: list[str] = []
                 for path in ACTION_LABEL_PATHS:
                     lid = self._label_id_locked(path)
@@ -335,8 +339,12 @@ class LabelsMixin(_Base):
                 # Mirror the strip into Gmail via a thread-level delabel action (deduped/merged across
                 # the picker's per-message loop). Gmail only; Slack has no Gmail labels to strip.
                 if removed_here and str(msg["source"]) == "gmail":
-                    self._queue_delabel_locked(str(msg["thread_id"]), str(msg["account"]), message_id, removed_here)
-            self._queue_relabel_locked(msg, message_id, added_ids, removed_ids)
+                    delabel = self._queue_delabel_locked(
+                        str(msg["thread_id"]), str(msg["account"]), message_id, removed_here
+                    )
+                    self._settle_cause_locked(mark, "label strip", delabel)
+            relabel = self._queue_relabel_locked(msg, message_id, added_ids, removed_ids)
+            self._settle_cause_locked(mark, "label edit", relabel)
             rows = self._conn.execute(
                 "SELECT label_id FROM message_labels WHERE message_id = ? ORDER BY label_id",
                 (message_id,),
@@ -509,23 +517,38 @@ class LabelsMixin(_Base):
         reserved = tuple(RESERVED_LABEL_PATHS)
         reserved_ph = ",".join("?" for _ in reserved)
         with self._lock:
-            self._conn.execute(
-                "DELETE FROM message_labels WHERE message_id = ? AND label_id IN"  # noqa: S608 — only ? placeholders are interpolated; values are bound params
-                " (SELECT label_id FROM label_sources WHERE source = ?)"
-                f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
-                (message_id, source, *reserved),
-            )
-            # One parameterised insert per source label (via executemany): only ? placeholders are
-            # formatted into the statement, never a value.
+            have = {
+                int(row["label_id"])
+                for row in self._conn.execute(
+                    "SELECT label_id FROM message_labels WHERE message_id = ? AND label_id IN"  # noqa: S608 — only ? placeholders are interpolated; values are bound params
+                    " (SELECT label_id FROM label_sources WHERE source = ?)"
+                    f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
+                    (message_id, source, *reserved),
+                )
+            }
             # label_sources is keyed (source, account, source_label_id): the SAME source id maps
             # to a different Bento label per account, so scope the SELECT to the message's OWN
             # account (from the messages table) or a message in account A picks up account B's label.
+            want = {
+                int(row["label_id"])
+                for source_label_id in source_label_ids
+                for row in self._conn.execute(
+                    "SELECT label_id FROM label_sources WHERE source = ? AND source_label_id = ?"  # noqa: S608 — only ? placeholders are interpolated; values are bound params
+                    " AND account = (SELECT account FROM messages WHERE message_id = ?)"
+                    f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
+                    (source, source_label_id, message_id, *reserved),
+                )
+            }
+            if want == have:
+                return  # every read lands here for a label nobody touched: write nothing, log nothing
+            self._conn.because("ingest")
             self._conn.executemany(
-                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"  # noqa: S608 — only ? placeholders are interpolated; values are bound params
-                " SELECT ?, label_id FROM label_sources WHERE source = ? AND source_label_id = ?"
-                " AND account = (SELECT account FROM messages WHERE message_id = ?)"
-                f" AND label_id NOT IN (SELECT id FROM labels WHERE path IN ({reserved_ph}))",
-                [(message_id, source, source_label_id, message_id, *reserved) for source_label_id in source_label_ids],
+                "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                [(message_id, label_id) for label_id in have - want],
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)",
+                [(message_id, label_id) for label_id in want - have],
             )
             self._conn.commit()
 
@@ -582,6 +605,7 @@ class LabelsMixin(_Base):
                         continue
                     if str(row["thread_id"]) in busy or (path in seen) == (message_id in filed):
                         continue
+                    self._conn.because("folder read")
                     if path in seen:
                         self._conn.execute(
                             "INSERT INTO message_labels (message_id, label_id) VALUES (?, ?)", (message_id, label_id)

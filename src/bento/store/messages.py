@@ -362,6 +362,7 @@ class MessagesMixin(_Base):
             # exactly one thread forever. Refuse the WHOLE batch of any thread whose incoming bubble suffix already
             # belongs to a DIFFERENT stored thread (good and contaminated rows arrive together). One JOIN over a
             # temp table, not a SELECT per message. M bubbles only (L rows have no suffix). Log the ids, never text.
+            self._conn.because("ingest")
             refused_threads: set[str] = set()
             collisions: dict[str, list[str]] = {}
             msgr_bubbles: list[tuple[str, str, str]] = []  # (message_id, thread_id, suffix) for incoming M bubbles
@@ -1029,6 +1030,7 @@ class MessagesMixin(_Base):
             # accept this row. Count each heal -- if a row keeps colliding past _BODY_COLLISION_LIMIT the
             # two really are one message under two keys (a true duplicate), so it backs off the worklist
             # instead of retrying every cycle.
+            self._conn.because("body fetch")
             thread_id = str(existing["thread_id"])
             collisions = int(existing["body_collisions"])
             if parsed.message_id:
@@ -1125,6 +1127,8 @@ class MessagesMixin(_Base):
                     "   GROUP BY thread_id, eml HAVING COUNT(*) > 1)"
                 ).fetchall()
             ]
+            if victims:
+                self._conn.because("migration")
             for mid in victims:
                 self._conn.execute(
                     "UPDATE messages SET body_text = '', body_html = '', eml = '', files_only = 0,"
@@ -1187,6 +1191,7 @@ class MessagesMixin(_Base):
                 ):
                     continue  # already in step; nothing to rewrite
                 mid = str(row["message_id"])
+                self._conn.because("migration")
                 self._conn.execute(
                     "UPDATE messages SET from_name = ?, from_address = ?, to_line = ?, ts_utc = ?,"
                     " expected_count = ? WHERE message_id = ?",
@@ -1412,9 +1417,10 @@ class MessagesMixin(_Base):
 
     def _delete_message_rows_locked(self, message_id: str) -> None:
         """Delete one message and its dependent rows (labels, and the FTS index when enabled). The caller
-        holds the lock and will commit. The single place the message/label/FTS delete-triple lives."""
-        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (message_id,))
+        holds the lock and will commit. The single place the message/label/FTS delete-triple lives. Labels go
+        first, while the history can still see whose they were."""
         self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (message_id,))
+        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (message_id,))
         if self._fts:
             self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
 
@@ -1444,6 +1450,7 @@ class MessagesMixin(_Base):
                 ).fetchone()
                 if row is None:
                     continue
+                self._conn.because("gmail reminder")
                 self._delete_message_rows_locked(message_id)
                 self._mark_thread_departed_locked(str(row["thread_id"]), account)
                 removed += 1
@@ -1501,6 +1508,7 @@ class MessagesMixin(_Base):
         ghosts = [g for g in self.gmail_ghost_candidates(account, floor) if g["id"] in hex_ids]
         with self._lock:
             for ghost in ghosts:
+                self._conn.because("gmail former draft")
                 self._delete_message_rows_locked(f"gmail:{ghost['id']}")
                 self._mark_thread_departed_locked(f"gmail:{ghost['thread']}", account)
             self._conn.commit()
@@ -1574,6 +1582,7 @@ class MessagesMixin(_Base):
                 if row["message_id"] not in kept and start <= (_ts_seconds(str(row["ts_utc"])) or -1.0) < end
             ]
             for message_id in gone:
+                self._conn.because("picture downloaded")
                 self._delete_message_rows_locked(message_id)
             self._conn.commit()
         return len(gone)

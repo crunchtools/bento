@@ -70,6 +70,10 @@ _SUMMARY_BATCH = 4
 
 _SUMMARY_TICK_SECONDS = 20
 
+#: How often the message history drops what is past its keep time, and how soon it tries again after a busy database.
+_HISTORY_PRUNE_SECONDS = 24 * 60 * 60
+_HISTORY_RETRY_SECONDS = 60 * 60
+
 _SUMMARY_COOLDOWN_SECONDS = 3600
 
 # Newsletters digested per background tick, and per Summary-tab open (each is a model call plus a
