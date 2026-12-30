@@ -264,6 +264,43 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
     .toBe(true);
 });
 
+test("flow 4b: labelling from search results keeps the search; from the inbox it reloads the list", async ({ page }) => {
+  await openList(page);
+  const lists = []; // each list the page asks for: the search's words, or null for the inbox
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (url.pathname === "/api/threads" && r.method() === "GET") lists.push(url.searchParams.get("q"));
+  });
+  const applyLabel = async () => {
+    await page.locator(".bento-listbar__range").click(); // move focus off the search box before the keys
+    await page.keyboard.press("j");
+    await expect.poll(() => page.locator("li.bento-thread.is-cursor").count()).toBeGreaterThan(0);
+    await page.keyboard.press("l");
+    await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+    await page.locator("#picker-list .bento-picker__row", { hasText: "Acme" }).locator("input").click();
+    // The picker's close refreshes the label counts either way: once those are back, the list was asked for or not.
+    const counts = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/labels");
+    await page.click(".bento-picker__apply");
+    await counts;
+    await expect.poll(() => hidden(page, "#label-picker-view")).toBe(true);
+  };
+
+  await page.fill("#search-input", "body text");
+  await page.press("#search-input", "Enter");
+  await expect.poll(() => lists).toEqual(["body text"]);
+  await expect(page.locator("li.bento-thread").first()).toBeVisible();
+  const found = await rowCount(page);
+  await applyLabel();
+  expect(lists).toEqual(["body text"]);
+  expect(await rowCount(page)).toBe(found);
+
+  await page.fill("#search-input", ""); // leaves the search
+  await expect.poll(() => lists.length).toBe(1);
+  await expect.poll(() => total(page)).toBeGreaterThan(0);
+  await applyLabel();
+  await expect.poll(() => lists).toEqual(["body text", null]);
+});
+
 test("flow 5: Summary / Original toggle flips and keeps the body rendered", async ({ page }) => {
   await stabilizeOpenThread(page); // keep a background sync from re-rendering the open thread mid-toggle
   await openList(page);

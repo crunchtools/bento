@@ -13,8 +13,14 @@ const DRAFT = { id: 1, kind: "reply", source: "gmail", account: "me@x.com", gmai
 
 // Runs in the page. ``open`` is the draft already in the conversation's reply box; ``stuck`` makes the boxes
 // ignore typing; ``swap`` is a wrong suggestion Gmail takes instead of what was typed; ``fixedSubject`` makes
-// the subject go back to Gmail's own; ``unlisted`` shows the conversation only once a search by date finds it.
-function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }) {
+// the subject go back to Gmail's own; ``unlisted`` is the search the conversation is shown only after, "never" for
+// none; ``dead`` makes its row do nothing; ``controls`` are the reply buttons Gmail draws.
+function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, dead, controls }) {
+  if (dead || unlisted === "never") { // Bento waits these out: let the page's clock run ten times as fast
+    const [now, later, began] = [Date.now, window.setTimeout, Date.now()];
+    Date.now = () => began + (now() - began) * 10;
+    window.setTimeout = (fn, ms) => later(fn, ms / 10);
+  }
   window.sent = [];
   window.discarded = [];
   Object.defineProperty(document, "hidden", { get: () => true });
@@ -66,14 +72,16 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
     (dialog ? document.body : main).append(cell);
   };
 
-  main.querySelector("tr").addEventListener("click", () => {
+  main.querySelector("tr:last-child").addEventListener("click", () => {
+    if (dead) return;
     main.innerHTML = `<h2 data-legacy-thread-id="${thread}">Plans</h2><div tabindex="1"><span email="stranger@x.com">Stranger</span></div>`;
     if (open) window.compose(open);
     else window.controls();
   });
   window.controls = () => {
-    for (const kind of ["Reply", "Reply all", "Forward"]) {
-      const control = make(`<span class="ams">${kind}</span>`);
+    for (const drawn of controls || ["Reply", "Reply all", "Forward"].map((kind) => `<span class="ams">${kind}</span>`)) {
+      const control = make(drawn);
+      const kind = control.textContent;
       control.addEventListener("click", () => window.compose({ subject: "Re: Plans", ...(kind === "Forward" ? {} : defaults) }));
       main.append(control);
     }
@@ -81,7 +89,7 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
   const listed = main.querySelector("table");
   if (unlisted) {
     listed.remove();
-    window.addEventListener("hashchange", () => { if (/after%3A\d+/.test(location.hash) && !main.children.length) main.append(listed); });
+    window.addEventListener("hashchange", () => { if (location.hash.includes(unlisted) && !main.children.length) main.append(listed); });
   }
   document.querySelector('[gh="cm"]').addEventListener("click", () => window.compose({}, true));
 }
@@ -90,7 +98,7 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
 // ids of the drafts thrown away. ``saved`` is Gmail's drafts list, [{native, ts}]; ``cut`` says it isn't whole.
 async function send(page, draft, { saved = [], cut = false, ...gmail } = {}) {
   await page.route("https://mail.google.com/**", (route) => route.fulfill({ contentType: "text/html",
-    body: `<body><div gh="cm" role="button">Compose</div><div role="main"><table><tr><td><span data-legacy-thread-id="${THREAD}">Plans</span></td></tr></table></div></body>` }));
+    body: `<body><div gh="cm" role="button">Compose</div><div role="main"><table><tr onclick="window.sent.push('the wrong conversation')"><td><span data-legacy-thread-id="1a2c43cf00000000">Plans</span></td></tr><tr><td><span data-legacy-thread-id="${THREAD}">Plans</span></td></tr></table></div></body>` }));
   await page.goto("about:blank"); // the same address again would keep the last send's page
   await page.goto("https://mail.google.com/mail/u/0/#inbox");
   await page.evaluate(standIn, { thread: THREAD, defaults: { to: ["ann@x.com"] }, ...gmail });
@@ -188,9 +196,35 @@ test("a message goes with exactly the subject Bento shows, or not at all", async
     const out = await send(page, { kind, subject: "New plans" });
     expect([out.result.ok, out.sent[0].subject]).toEqual([true, "New plans"]);
   }
-  const found = await send(page, { subject: "New plans" }, { unlisted: true }); // no search by that subject finds it
+  const found = await send(page, { subject: "New plans" }, { unlisted: "after%3A" }); // no search by that subject finds it
   expect([found.result.ok, found.sent[0].subject]).toEqual([true, "New plans"]);
   notSent(await send(page, { subject: "New plans" }, { fixedSubject: true }), /subject in Gmail isn't/);
+});
+
+test("a conversation is opened by its own row, found by its subject if need be, or the reply isn't sent", async ({ context }) => {
+  const right = [[["ann@x.com"], []]];
+  await together(context, [
+    [{}, {}],
+    [{}, { unlisted: "subject%3A%22Re%3A%20Plans%22" }],
+  ], (out) => expect(sentTo(out)).toEqual(right));
+  await together(context, [
+    [{}, { unlisted: "never" }, /could not find the conversation/],
+    [{ subject: "" }, { unlisted: "never" }, /could not find the conversation/],
+    [{}, { dead: true }, /found the conversation row but it did not open/],
+  ], (out, _page, why) => notSent(out, why));
+});
+
+test("the reply button is found by its words wherever Gmail draws it, and never guessed", async ({ context }) => {
+  const buttons = (...names) => names.map((name) => `<div role="button">${name}</div>`);
+  await together(context, [
+    [{}, { controls: buttons("Reply", "Forward") }],
+    [{}, { controls: ['<div role="link" aria-label="Reply"></div>'] }],
+    [{ kind: "reply_all" }, { controls: buttons("Reply", "Forward") }], // to one person, Gmail has no Reply all
+  ], (out) => expect(sentTo(out)).toEqual([[["ann@x.com"], []]]));
+  await together(context, [
+    [{ kind: "reply_all", cc: "bob@x.com" }, { controls: ['<span class="ams">Reply</span>'] }, /no reply_all control found \(controls: Reply\)/],
+    [{}, { controls: buttons("Antworten") }, /no reply control found \(controls: none of 2 buttons\)/],
+  ], (out, _page, why) => notSent(out, why));
 });
 
 test("a refused message leaves nothing of Bento's in Gmail, and nobody else's draft is touched", async ({ page, context }) => {

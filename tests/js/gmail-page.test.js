@@ -62,7 +62,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   Object.assign(XHR.prototype, {
     open(_method, url) { this.url = url; },
     setRequestHeader() {},
-    addEventListener() {},
+    addEventListener(_type, fn) { this.loaded = fn; },
     send(body) {
       const payload = JSON.parse(body);
       if (/\/i\/bv/.test(this.url)) {
@@ -101,6 +101,15 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   own.setRequestHeader("X-Framework-Xsrf-Token", "t");
   own.send("[]");
   page.posts.length = 0; // from here on, only what Bento sends
+  // Gmail gets an answer to a request of its own.
+  page.gmailHears = (text) => {
+    const xhr = new XHR();
+    xhr.open("POST", "https://mail.google.com/sync/u/0/i/s?c=2");
+    xhr.send("[]");
+    page.posts.pop(); // that one was Gmail's, not Bento's
+    xhr.responseText = text;
+    xhr.loaded();
+  };
   page.ask = (message) => new Promise((resolve) => { page.listeners.forEach((fn) => fn(message, null, (r) => resolve(plain(r)))); });
   page.act = async (action) => (await page.ask({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, ...action }] })).results[0];
   return page;
@@ -174,6 +183,18 @@ test("a message Gmail merely doesn't show is not called gone", async () => {
     { ok: true, gone: [], here: [GHOST] });
   // A draft that was the whole conversation takes it along when it goes.
   assert.deepEqual(await findGone({ mail: [] }, true), { ok: true, gone: [GHOST], here: [] });
+});
+
+test("what Gmail's own answers hold is counted across them, each label once, and handed on", async () => {
+  const page = gmailPage({ mail: [], find: () => false });
+  const first = JSON.stringify([["^x_7", "Archives"], ["^x_9", "Customers/Acme"], ["^x_9"]]);
+  const second = JSON.stringify([["^x_9", "Customers/Acme"], ["^x_11"]]); // the last names no label
+  const broken = ")]}' ^x_7 ^x_12";
+  [first, second, broken, ""].forEach(page.gmailHears);
+  const { ids, observer } = await page.ask({ type: "BENTO_RESOLVE_LABELS", paths: ["Archives"], known: {} });
+  assert.deepEqual(ids, { Archives: "^x_7", "Customers/Acme": "^x_9" });
+  assert.deepEqual(observer, { responses: 3, bytes: (first + second + broken).length, xIds: 4, pairs: 2 });
+  assert.deepEqual(page.posts, []); // it knew the label already, so Gmail was asked nothing
 });
 
 test("archive takes the reminder out of Gmail's inbox too, or the conversation would stay there", async () => {

@@ -401,9 +401,10 @@ test("drainSends: a Slack draft still routes to the open Slack tab", async () =>
 // Drive learnLabelIds with a fake server and a fake Gmail tab; returns what was asked and posted.
 async function learnLabels(toLearn, tabAnswer) {
   const worker = loadWorkerRecording([]);
-  const seen = { posts: [], asked: null };
+  const seen = { posts: [], asked: null, diag: {} };
   worker.bentoFetch = (url, opts) => {
     if (url.startsWith("/api/gmail-labels/ids")) seen.posts.push(JSON.parse(opts.body));
+    if (url === "/api/diag") { const { type, ...fields } = JSON.parse(opts.body); seen.diag[type] = fields; }
     const body = url.startsWith("/api/gmail-labels/to-learn") ? toLearn : { recorded: 1 };
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
   };
@@ -424,6 +425,16 @@ test("learnLabelIds: every id the tab saw is posted, not only the few the server
 test("learnLabelIds: an id Bento learned wrongly is corrected even with nothing left to learn", async () => {
   const seen = await learnLabels({ paths: [], known: { Travel: "^x_1" } }, { ids: { Travel: "^x_8" } });
   assert.deepEqual(seen.posts.map((p) => p.label_ids), [{ Travel: "^x_8" }]);
+});
+
+test("learnLabelIds: the tab's counts reach the worker's diagnostic, and no answer reads as zeros", async () => {
+  const answer = { ids: { Empty: "^x_2", Known: "^x_1" }, observer: { responses: 3, bytes: 120, xIds: 4, pairs: 2 } };
+  const { diag } = await learnLabels({ paths: ["Empty"], known: { Known: "^x_1" } }, answer);
+  assert.deepEqual(diag["gmail-labels-observer"],
+    { account: "you@example.com", responses: 3, bytes: 120, xIds: 4, extracted: 2, posted: 1, accepted: 1 });
+  const silent = await learnLabels({ paths: ["Empty"], known: {} }, undefined);
+  assert.deepEqual(silent.diag["gmail-labels-observer"],
+    { account: "you@example.com", responses: 0, bytes: 0, xIds: 0, extracted: 0, posted: 0, accepted: 0 });
 });
 
 test("learnLabelIds: a tab that knows nothing new posts nothing", async () => {
