@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS action_attempts (
     action_id     INTEGER NOT NULL,
     thread_id     TEXT NOT NULL,
     account       TEXT NOT NULL,
-    outcome       TEXT NOT NULL,             -- done | refused | held | rolled back | no report
+    outcome       TEXT NOT NULL,             -- done | refused | held | rolled back | no report | late
     error         TEXT NOT NULL DEFAULT '',
     labels_before TEXT NOT NULL DEFAULT '',  -- Gmail only: JSON {message hex: [label id]}, '' when not read
     labels_after  TEXT NOT NULL DEFAULT ''

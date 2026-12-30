@@ -276,11 +276,13 @@ CREATE TABLE IF NOT EXISTS actions (
                                                    -- The ACTION_RETRY_WINDOW ages from here, not created_at, so an
                                                    -- action that sat queued through a Messages-mirror transport hold
                                                    -- (dry_run, or no tab open) is not age-failed on its first tab-wait.
+    turn          INTEGER NOT NULL DEFAULT 0,      -- goes up each time it is handed out; a report names its own
     result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_actions_state ON actions(state);
+CREATE INDEX IF NOT EXISTS idx_actions_state_when ON actions(state, updated_at);
 -- Item 6 dry-run log: what the Gmail @-label mirror WOULD have stripped, as the extension reported
 -- it while dry_run is on. Lets Scott see from his phone what turning it On would do before he flips
 -- it. One row per observed thread; kept to the most recent handful per account (older rows pruned).
@@ -346,6 +348,8 @@ CREATE TABLE IF NOT EXISTS drafts (
     reply_to_message_id TEXT NOT NULL DEFAULT '',
     state           TEXT NOT NULL DEFAULT 'draft',  -- draft | queued | sending | sent | failed
     send_token      TEXT NOT NULL DEFAULT '',   -- one-time arm token; send_draft requires it
+    turn            INTEGER NOT NULL DEFAULT 0, -- goes up each time it is handed out; a report names its own
+    maybe_sent      INTEGER NOT NULL DEFAULT 0, -- 1 when a send that was never confirmed may have gone out
     result          TEXT NOT NULL DEFAULT '',   -- error detail when a send fails
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL

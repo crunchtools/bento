@@ -156,6 +156,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "self_avatar": {"source": "name", "letter": ""},
 }
 
+#: An action still on its way to the site, or that landed in the last 10 minutes: what the site showed may predate it.
+_ACTION_IN_FLIGHT = (
+    "(state IN ('queued', 'sent') OR (state = 'done'"
+    " AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))"
+)
+#: Those actions, oldest first, of the kinds in the one parameter: a JSON list, '[]' for any kind.
+_ACTIONS_IN_FLIGHT = (
+    "SELECT thread_id, state, undo FROM actions WHERE (?1 = '[]' OR action IN (SELECT value FROM json_each(?1)))"  # noqa: S608 -- a fixed fragment, bound values
+    f" AND {_ACTION_IN_FLIGHT} ORDER BY id"
+)
+
 #: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.
 #: Threads snoozed and not yet due. Inbox views and counts leave these out.
 _SNOOZED_NOW = "(SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))"

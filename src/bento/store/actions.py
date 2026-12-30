@@ -13,6 +13,7 @@ from bento.emoji import apply_own_reaction
 from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
 
 from ._constants import (
+    _ACTIONS_IN_FLIGHT,
     _GMAIL_USER_LABEL_ID,
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
@@ -22,7 +23,7 @@ from ._constants import (
     GMAIL_LABEL_LEARN_MAX,
     RESERVED_LABEL_PATHS,
 )
-from ._rows import _action_retry_backoff, slack_conv_from_permalink
+from ._rows import _action_retry_backoff, failure_counts, slack_conv_from_permalink
 
 #: The error of a try the extension never reported on, and of a Messages mirror probe that clicked nothing.
 _NO_REPORT = "no report from the extension"
@@ -103,6 +104,15 @@ class ActionsMixin(_Base):
         ("messenger:", ("archive", "unarchive")),
         ("linkedin:", ("archive", "unarchive")),
     )
+
+    def _mid_change_locked(self, *actions: str, landed: bool = True) -> set[str]:
+        """The threads Bento is changing with one of these ``actions`` (any, when none is named), or did in the last
+        10 minutes. What a site showed may have been read before the change, so everything that stores what a site
+        showed asks here first and leaves these alone; a later read settles them. ``landed`` is false for the chat
+        pages, which redraw at once: when a change is there, what they show counts again. The caller holds the
+        lock."""
+        rows = self._conn.execute(_ACTIONS_IN_FLIGHT, (json.dumps(actions),))
+        return {str(row["thread_id"]) for row in rows if landed or str(row["state"]) != "done"}
 
     def _same_matter_locked(self, action: str, thread_id: str, after: int = 0) -> list[sqlite3.Row]:
         """The actions on the chat that settle the same thing as ``action`` and still count (waiting, on their way or
@@ -500,7 +510,7 @@ class ActionsMixin(_Base):
         endpoint. Returns the action's id. The caller holds the lock."""
         now = datetime.now(UTC).isoformat()
         existing = self._conn.execute(
-            "SELECT id, undo FROM actions WHERE thread_id = ? AND action = 'delabel'"
+            "SELECT id, undo, turn FROM actions WHERE thread_id = ? AND action = 'delabel'"
             " AND state IN ('queued', 'sent') ORDER BY id DESC LIMIT 1",
             (thread_id,),
         ).fetchone()
@@ -512,6 +522,8 @@ class ActionsMixin(_Base):
                 if message_id not in mids:
                     mids.append(message_id)
             # Re-queue so a merge after it was handed out is re-sent with the fuller label set.
+            if int(existing["turn"]):
+                undo["merged_at_turn"] = int(existing["turn"])  # a report up to that one is not about these
             self._conn.execute(
                 "UPDATE actions SET undo = ?, state = 'queued', updated_at = ? WHERE id = ?",
                 (json.dumps(undo), now, int(existing["id"])),
@@ -579,7 +591,7 @@ class ActionsMixin(_Base):
             return None
         now = datetime.now(UTC).isoformat()
         existing = self._conn.execute(
-            "SELECT id, undo FROM actions WHERE thread_id = ? AND action = 'relabel'"
+            "SELECT id, undo, turn FROM actions WHERE thread_id = ? AND action = 'relabel'"
             " AND state = 'queued' ORDER BY id DESC LIMIT 1",
             (thread_id,),
         ).fetchone()
@@ -598,6 +610,8 @@ class ActionsMixin(_Base):
         undo["added_labels"] = added = {path: mids for path, mids in added.items() if mids}
         undo["removed_labels"] = removed = {path: mids for path, mids in removed.items() if mids}
         if existing is not None:
+            if int(existing["turn"]):
+                undo["merged_at_turn"] = int(existing["turn"])  # a report up to that one is not about these
             # Nothing left to send: close it out rather than hand Gmail an empty change.
             no_change = not added and not removed
             self._conn.execute(
@@ -679,14 +693,14 @@ class ActionsMixin(_Base):
         messenger_dry_run = bool((settings.get("messenger_mirror") or {}).get("dry_run", True))
         with self._tx() as now:
             rows = self._conn.execute(
-                "SELECT id, action, thread_id, gmail_thread_ids, undo FROM actions"
+                "SELECT id, action, thread_id, gmail_thread_ids, undo, turn + 1 AS turn FROM actions"
                 " WHERE state = 'queued' AND account = ? AND (retry_after = '' OR retry_after <= ?)"
                 " ORDER BY id ASC",
                 (account, now),
             ).fetchall()
             ids = [int(r["id"]) for r in rows]
             self._conn.executemany(
-                "UPDATE actions SET state = 'sent', updated_at = ? WHERE id = ?",
+                "UPDATE actions SET state = 'sent', turn = turn + 1, updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
             known_ids = self._known_gmail_label_ids_locked(account)
@@ -696,6 +710,7 @@ class ActionsMixin(_Base):
             gmail_thread_ids = json.loads(r["gmail_thread_ids"] or "[]")
             entry = {
                 "id": int(r["id"]),
+                "turn": int(r["turn"]),
                 "action": str(r["action"]),
                 "thread_id": str(r["thread_id"]),
                 "gmail_thread_ids": gmail_thread_ids,
@@ -978,15 +993,7 @@ class ActionsMixin(_Base):
                 if str(row["path"]) not in skipped_paths
             }
             owned = set(mapping.values())
-            in_flight = {
-                str(row["thread_id"])
-                for row in self._conn.execute(
-                    "SELECT thread_id FROM actions WHERE account = ? AND action IN ('relabel', 'delabel')"
-                    " AND (state IN ('queued', 'sent') OR (state = 'done'"
-                    " AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))",
-                    (account,),
-                )
-            }
+            in_flight = self._mid_change_locked("relabel", "delabel")
             changed = 0
             for message_id, gmail_ids in labels_by_message.items():
                 row = self._conn.execute(
@@ -1110,18 +1117,24 @@ class ActionsMixin(_Base):
                 (account, account),
             )
 
-    def note_messages_mirror_dryrun(self, action_id: int, probe: dict[str, Any]) -> dict[str, Any] | None:
+    def note_messages_mirror_dryrun(
+        self, action_id: int, probe: dict[str, Any], turn: int | None = None
+    ) -> dict[str, Any] | None:
         """Record a Messages mirror dry-run probe AND keep its action queued, in one step. A dry-run
         probe is not an outcome: the extension found (or failed to find) the control it would click but
         did NOT click, so the action neither completes nor rolls back -- it goes back to 'queued' so the
         proof refreshes each cycle and, once Prime turns dry_run off, the same action is clicked for real.
-        Attempts are NOT bumped, so a later real refusal still has its full retry budget. Returns a small
-        summary, or None for an unknown id."""
+        Attempts are NOT bumped, so a later real refusal still has its full retry budget. ``turn`` as in
+        ``complete_action``. Returns a small summary, or None for an unknown id."""
         self.record_messages_mirror_dryrun(action_id, probe)
         with self._tx() as now:
-            row = self._conn.execute("SELECT action, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT action, thread_id, state, turn FROM actions WHERE id = ?", (action_id,)
+            ).fetchone()
             if row is None:
                 return None
+            if not failure_counts(row, turn, "sent"):
+                return self._late_report_locked(action_id, row, _DRY_RUN)
             # The probe repeats every cycle for as long as dry_run is on, so only the first of a run is logged.
             last = self._conn.execute(
                 "SELECT error FROM action_attempts WHERE action_id = ? ORDER BY id DESC LIMIT 1", (action_id,)
@@ -1183,21 +1196,49 @@ class ActionsMixin(_Base):
                 requeued += 1
         return requeued
 
+    def _late_report_locked(
+        self, action_id: int, row: sqlite3.Row, said: str, labels: dict[str, dict[str, list[str]]] | None = None
+    ) -> dict[str, Any]:
+        """Log a report that came too late to change anything. Returns the action's summary as it stands. The caller
+        holds the lock and commits."""
+        self._record_attempt_locked(action_id, "late", said, labels)
+        return {
+            "id": action_id,
+            "state": str(row["state"]),
+            "action": str(row["action"]),
+            "thread_id": str(row["thread_id"]),
+        }
+
     def complete_action(
-        self, action_id: int, ok: bool, error: str = "", labels: dict[str, dict[str, list[str]]] | None = None
+        self,
+        action_id: int,
+        ok: bool,
+        error: str = "",
+        labels: dict[str, dict[str, list[str]]] | None = None,
+        turn: int | None = None,
     ) -> dict[str, Any] | None:
         """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done. Otherwise
         Gmail refused: put it back in the queue up to ACTION_MAX_ATTEMPTS tries, then roll Bento back
         from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
         ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
-        ``labels`` is what Gmail showed before and after the try (see clean_label_ids). Returns a small summary, or
-        None for an unknown id."""
+        ``labels`` is what Gmail showed before and after the try (see clean_label_ids).
+
+        ``turn`` is the try the report is for (None from an extension too old to say). A try Bento stopped waiting
+        for can still report: that it landed counts, however late, unless Bento has already rolled back or the action
+        has since been given more to do. That it didn't land counts only from the try now out, or the second try,
+        finding nothing left to do, would undo what the first one did (a2828).
+        Returns a small summary, or None for an unknown id."""
         with self._tx() as now:
             row = self._conn.execute(
-                "SELECT action, thread_id, undo, attempts FROM actions WHERE id = ?", (action_id,)
+                "SELECT action, thread_id, undo, attempts, state, turn FROM actions WHERE id = ?", (action_id,)
             ).fetchone()
             if row is None:
                 return None
+            undo = json.loads(row["undo"] or "{}")
+            did = int(row["turn"]) if turn is None else turn
+            landed = str(row["state"]) not in ("done", "failed") and did > undo.get("merged_at_turn", -1)
+            if not (landed if ok else failure_counts(row, turn, "sent")):
+                return self._late_report_locked(action_id, row, "it landed" if ok else error, labels)
             outcome = "done" if ok else "no report" if error == _NO_REPORT else "refused"
             gave_way = None if ok else self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
@@ -1214,7 +1255,7 @@ class ActionsMixin(_Base):
             self._record_attempt_locked(action_id, outcome, error, labels)
             if state == "failed":
                 self._conn.because(f"rollback of action {action_id}")
-                self._rollback_locked(json.loads(row["undo"] or "{}"))
+                self._rollback_locked(undo)
             # A refusal (or success) clears any transient backoff: the action is acted on now.
             self._conn.execute(
                 "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ? WHERE id = ?",
@@ -1228,6 +1269,7 @@ class ActionsMixin(_Base):
         why: str = "",
         labels: dict[str, dict[str, list[str]]] | None = None,
         reported: bool = True,
+        turn: int | None = None,
     ) -> dict[str, Any] | None:
         """Record that the account's tab was not ready, so the action's batch was never even
         attempted. Hold it pending with a backoff that grows each time, instead of spending one of
@@ -1239,15 +1281,18 @@ class ActionsMixin(_Base):
         moment it finally waits on a tab for the first time. Then roll Bento back and fail it with a
         reason the UI can show. ``why`` is what the page said it is waiting for, kept in place of the
         general reason when given, ``labels`` what Gmail showed (see clean_label_ids), and ``reported`` is false
-        when the extension never answered at all. Returns a small summary, or None for an unknown id."""
+        when the extension never answered at all. ``turn`` as in ``complete_action``. Returns a small summary, or
+        None for an unknown id."""
         with self._tx() as now:
             now_dt = datetime.fromisoformat(now)
             row = self._conn.execute(
-                "SELECT action, thread_id, undo, retries, held_since FROM actions WHERE id = ?",
+                "SELECT action, thread_id, undo, retries, held_since, state, turn FROM actions WHERE id = ?",
                 (action_id,),
             ).fetchone()
             if row is None:
                 return None
+            if not failure_counts(row, turn, "sent"):
+                return self._late_report_locked(action_id, row, why, labels)
             outcome = "held" if reported else "no report"
             gave_way = self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
@@ -1386,7 +1431,7 @@ class ActionsMixin(_Base):
         cutoff = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT).isoformat()
         with self._lock:
             unreported = self._conn.execute(
-                "SELECT id, account, thread_id FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
+                "SELECT id, account, thread_id, turn FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
             ).fetchall()
         for row in unreported:
             # A Messages mirror action handed out but never reported is a transport/timing miss (a dropped
@@ -1394,9 +1439,9 @@ class ActionsMixin(_Base):
             # backoff so it retries, rather than spending a terminal try toward failed-and-rolled-back.
             # A Slack mark or reaction is the same: the extension looks before it clicks, so twice is harmless.
             if str(row["account"]) == "messages" or str(row["thread_id"]).startswith("slack:"):
-                self.hold_action_not_ready(int(row["id"]), reported=False)
+                self.hold_action_not_ready(int(row["id"]), reported=False, turn=int(row["turn"]))
             else:
-                self.complete_action(int(row["id"]), ok=False, error=_NO_REPORT)
+                self.complete_action(int(row["id"]), ok=False, error=_NO_REPORT, turn=int(row["turn"]))
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(

@@ -249,9 +249,10 @@ class InboxMixin(_Base):
                     " AND m.thread_id NOT IN (SELECT thread_id FROM messages"
                     " WHERE source = 'messenger' AND (unread = 1"
                     " OR COALESCE(NULLIF(ts_utc, ''), received_at) >= ?))"
-                    # keep a thread that took an action in the last ten minutes
-                    " AND m.thread_id NOT IN (SELECT thread_id FROM actions WHERE updated_at >= ?)",
-                    [account, *seen, cutoff, cutoff],
+                    # keep a thread that took an action in the last ten minutes, or has one still on its way
+                    " AND m.thread_id NOT IN (SELECT thread_id FROM actions WHERE updated_at >= ?)"
+                    " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
+                    [account, *seen, cutoff, cutoff, json.dumps(sorted(self._mid_change_locked()))],
                 ).fetchall()
             ]
             if not victims:
@@ -461,23 +462,15 @@ class InboxMixin(_Base):
             else:
                 # Gmail: a 'user:%' row is normally kept out so a truth pass never undoes Scott's own
                 # archive. But a confirmed, complete in:inbox pass IS Gmail's inbox truth: once that
-                # archive is older than the lag window AND no archive/trash action is still in flight for
-                # the thread (Bento has given up making it stick, or Gmail accepted it and silently kept
-                # the thread), a thread Gmail KEEPS listing has beaten Bento's stale archive -- let Gmail
-                # win and re-add it (a2800). The trailing 10-minute guard still holds for same-change lag:
-                # Gmail's search lags a change by seconds, and a message of a just-archived thread Bento
-                # had not seen yet arrives as a new row with no 'user:' reason to stop it.
+                # archive is older than the lag window and Bento is no longer trying to make it stick, a
+                # thread Gmail KEEPS listing has beaten Bento's stale archive -- let Gmail win and re-add
+                # it (a2800). ``leaving`` below also stops a message of a just-archived thread Bento had
+                # not seen yet, which arrives as a new row with no 'user:' reason.
                 archive_guard = (
-                    " AND ("
-                    " (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%')"
-                    " OR (inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')"
-                    " AND thread_id NOT IN (SELECT thread_id FROM actions"
-                    " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent')))"
-                    " )"
-                    " AND thread_id NOT IN (SELECT thread_id FROM actions"
-                    " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent', 'done')"
-                    " AND created_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
+                    " AND (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%'"
+                    " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
                 )
+            leaving = self._mid_change_locked("archive", "trash", "spam") if source == "gmail" else set()
             # A DOM-scraped chat (Messages/Messenger/LinkedIn) posts its WHOLE drawn conversation list as
             # the seen set, so a conversation still listed is in the inbox however old it is -- the age
             # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL
@@ -490,18 +483,13 @@ class InboxMixin(_Base):
                 " WHERE account = ? AND source = ? AND in_inbox = 0"
                 + (" AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?" if add_floored else "")
                 + archive_guard
-                + " AND message_id IN (SELECT mid FROM _inbox_truth)",
-                [now, account, source, floor] if add_floored else [now, account, source],
+                + " AND message_id IN (SELECT mid FROM _inbox_truth)"
+                " AND thread_id NOT IN (SELECT value FROM json_each(?))",
+                [now, account, source, *([floor] if add_floored else []), json.dumps(sorted(leaving))],
             ).rowcount
-            # A Gmail thread Scott just moved back to the inbox stays there while that change is on its way,
+            # A thread Scott just moved back to the inbox stays there while that change is on its way,
             # as this read may predate it.
-            returning = (
-                " AND thread_id NOT IN (SELECT thread_id FROM actions WHERE action = 'unarchive'"
-                " AND (state IN ('queued', 'sent')"
-                " OR (state = 'done' AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))))"
-                if source == "gmail"
-                else ""
-            )
+            returning = json.dumps(sorted(self._mid_change_locked("unarchive")))
             removed = 0
             if remove:
                 removed = self._conn.execute(
@@ -513,8 +501,9 @@ class InboxMixin(_Base):
                     # A note-to-self / self-DM is in the inbox on its own identity, not because a sweep
                     # saw it (Slack's "to:me" union never matches a self-DM), so it must never be swept
                     # out. Scott still archives it the normal way (that sets in_inbox=0 directly). (a2813)
-                    f" AND NOT {_CHAT_SELF_ROW}" + returning,
-                    [now, account, source, floor],
+                    f" AND NOT {_CHAT_SELF_ROW}"
+                    " AND thread_id NOT IN (SELECT value FROM json_each(?))",
+                    [now, account, source, floor, returning],
                 ).rowcount
             # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels
             # (@Action/@Waiting/@Read/@FYI, his inbox-only rule) and every inbox category (the tabs,
@@ -558,9 +547,10 @@ class InboxMixin(_Base):
             self._conn.because("slack sidebar read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_unread (tid TEXT PRIMARY KEY, want INTEGER)")
             self._conn.executemany("INSERT OR REPLACE INTO _slack_unread (tid, want) VALUES (?, ?)", want_by_tid)
+            marked = self._mid_change_locked("read", "unread", landed=False)
             self._conn.execute(
-                "DELETE FROM _slack_unread WHERE tid IN (SELECT thread_id FROM actions"
-                " WHERE action IN ('read', 'unread') AND state IN ('queued', 'sent'))"
+                "DELETE FROM _slack_unread WHERE tid IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(marked)),),
             )
             lit = self._conn.execute(
                 "UPDATE messages SET unread = 1 WHERE source = 'slack' AND unread <> 1"
@@ -631,7 +621,9 @@ class InboxMixin(_Base):
         and unlink every OTHER in-window row of this account from it. Unlike categories this is not
         inbox-bound (a label lives on any mail). Guarded to a GMAIL-SOURCED, non-reserved label so it
         never disturbs reserved folder/category labels or manual Bento-only labels. An empty confirmed
-        set clears the label (a label with no mail in the window). Returns (added, removed)."""
+        set clears the label (a label with no mail in the window). A thread whose labels Bento itself is changing,
+        or just changed, is left alone: a page-through is long, and may have begun before the change (a2828).
+        Returns (added, removed)."""
         if not floor:
             return (0, 0)
         if label_path in RESERVED_LABEL_PATHS:
@@ -650,6 +642,7 @@ class InboxMixin(_Base):
             self._conn.because("label read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _label_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _label_truth")
+            changing = json.dumps(sorted(self._mid_change_locked("relabel", "delabel")))
             if seen:
                 self._conn.executemany("INSERT OR IGNORE INTO _label_truth (mid) VALUES (?)", [(m,) for m in seen])
             added = self._conn.execute(
@@ -657,16 +650,18 @@ class InboxMixin(_Base):
                 " SELECT m.message_id, ? FROM messages m"
                 " WHERE m.account = ? AND m.source = ?"
                 " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
-                " AND m.message_id IN (SELECT mid FROM _label_truth)",
-                [label_id, account, source, floor],
+                " AND m.message_id IN (SELECT mid FROM _label_truth)"
+                " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
+                [label_id, account, source, floor, changing],
             ).rowcount
             removed = self._conn.execute(
                 "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
                 " SELECT m.message_id FROM messages m"
                 " WHERE m.account = ? AND m.source = ?"
                 " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
-                " AND m.message_id NOT IN (SELECT mid FROM _label_truth))",
-                [label_id, account, source, floor],
+                " AND m.message_id NOT IN (SELECT mid FROM _label_truth)"
+                " AND m.thread_id NOT IN (SELECT value FROM json_each(?)))",
+                [label_id, account, source, floor, changing],
             ).rowcount
             self._conn.execute("DELETE FROM _label_truth")
         return (added, removed)

@@ -635,6 +635,16 @@ def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "mes
     return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else ""
 
 
+def predates_own_reaction(scraped: str, stored: str, emoji: str, remove: bool) -> bool:
+    """Whether a read of a message's reactions looks older than Scott's own click on ``emoji``, which ``stored``
+    already shows: it still has the one he took off, or not yet the one he put on. Pure."""
+
+    def count(reactions: str) -> int:
+        return sum(_reaction_count(entry) for entry in reactions_to_list(reactions) if entry.get("emoji") == emoji)
+
+    return count(scraped) > count(stored) if remove else count(scraped) < count(stored)
+
+
 def preserve_own_reactions(scraped: str, existing: str) -> str:
     """Carry Scott's ``mine`` flag from the ``existing`` stored reactions onto a freshly ``scraped`` aggregate
     (a2795): a full bubble harvest reports only aggregate counts, with no ownership, so overwriting with it

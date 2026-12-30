@@ -157,6 +157,13 @@ def _do(store: Store, verb: str, thread: str) -> None:
         assert store.perform_action(verb, thread, confirm_live=thread.startswith("linkedin:"))
 
 
+def _hand_out(store: Store) -> None:
+    """The extension takes what is waiting, a held action's wait being over."""
+    store._conn.execute("UPDATE actions SET retry_after = ''")
+    store._conn.commit()
+    store.pending_actions(_ME)
+
+
 def _as_before_the_history(store: Store) -> None:
     """Take the history back out, as a database an earlier version made is."""
     triggers = [f"history_{field}" for field in (*_TRACKED, "deleted", "label_added", "label_removed", "label_changed")]
@@ -217,8 +224,9 @@ def test_a_rolled_back_verb_leaves_a_trail_back_to_the_state_before_it(store: St
     after, middle = _state(store), _mark(store)
     ids = [r["id"] for r in store._conn.execute("SELECT id FROM actions WHERE state <> 'local'")]
     for action_id in ids:
-        while store.complete_action(action_id, ok=False, error="refused")["state"] != "failed":
-            pass
+        for _ in range(3):
+            _hand_out(store)
+            store.complete_action(action_id, ok=False, error="refused")
     assert _rebuilt(store, middle) == after
     assert _rebuilt(store, start) == before
     assert {r["cause"] for r in _history(store, middle)} <= {f"rollback of action {i}" for i in ids}
@@ -439,18 +447,22 @@ def test_each_try_of_an_action_is_kept_with_its_outcome(store: Store) -> None:
     thread = _conversation(store, "gmail")
     summary = store.perform_action("archive", thread)
     assert summary is not None
+    _hand_out(store)
     store.hold_action_not_ready(summary["id"])
     for _ in range(3):
+        _hand_out(store)
         store.complete_action(summary["id"], ok=False, error="Gmail answered 500")
     done = store.perform_action("star", thread)
     assert done is not None
     store.complete_action(done["id"], ok=True)
+    store.complete_action(done["id"], ok=False, error="already starred")
     assert _attempts(store) == [
         ("held", "waiting for the Gmail tab to be ready"),
         ("refused", "Gmail answered 500"),
         ("refused", "Gmail answered 500"),
         ("rolled back", "Gmail answered 500"),
         ("done", ""),
+        ("late", "already starred"),
     ]
 
 
@@ -480,6 +492,7 @@ def test_a_repeating_dry_run_is_logged_once(store: Store) -> None:
     summary = store.perform_action("archive", thread)
     assert summary is not None
     for _ in range(3):
+        _hand_out(store)
         store.note_messages_mirror_dryrun(summary["id"], {"found": True})
     assert _attempts(store) == [("held", "dry run: nothing was clicked")]
 
@@ -490,6 +503,7 @@ def test_gmails_labels_before_and_after_are_kept_whatever_the_outcome(
 ) -> None:
     summary = store.perform_action("archive", _conversation(store, "gmail"))
     assert summary is not None
+    _hand_out(store)
     labels = {"before": {"a1": ["^i", "^x_3"]}, "after": {"a1": ["^x_3"]}}
     body = json.dumps({"results": [{"id": summary["id"], "gmail_labels": labels, **result}]}).encode()
     assert _app(store, tmp_path).handle("POST", "/api/actions/report", None, body).status == 200
@@ -613,6 +627,7 @@ def db(tmp_path: Path) -> Path:
     assert action is not None
     labels = {"before": {"a1": ["^i"]}, "after": {"a1": ["^i"]}}
     for _ in range(3):
+        _hand_out(store)
         store.complete_action(action["id"], ok=False, error="no", labels=labels)
     store._conn.execute("UPDATE messages SET body_text = 'other', subject = 'Changed' WHERE message_id = 'gmail:a2'")
     store._conn.commit()
@@ -799,6 +814,7 @@ def test_nothing_of_a_message_reaches_the_log(tmp_path: Path, caplog: pytest.Log
         action = store.perform_action("trash", thread)
         assert action is not None
         for _ in range(3):
+            _hand_out(store)
             store.complete_action(action["id"], ok=False, error="no")
         store._conn.execute("UPDATE messages SET subject = 'Changed', body_text = 'other'")
         store._conn.commit()
