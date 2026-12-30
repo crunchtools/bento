@@ -276,6 +276,7 @@ function bentoReactionIsMine(reactions, emoji) {
 function bentoControlReason(source, control, messageId, sms) {
   if (source !== "messages") return "";
   if (sms && control === "reply") return "A plain SMS text can't be quoted; use the box below";
+  if (/^messages:M.*_~get_/.test(messageId || "")) return "This picture message isn't downloaded yet; open Google Messages to get it";
   if (!/^messages:L/.test(messageId || "")) return "";
   return control === "reply" ? "Bento has only a preview of this text so far; use the box below"
     : "Bento has only a preview of this text so far";

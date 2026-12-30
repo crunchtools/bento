@@ -1722,3 +1722,17 @@ path = "src/bento/store/drafts.py"
 pattern = "create_draft"
 justification = "False match on shape, not a copy: create_draft coerces a draft's fields, resumes an unsent draft or inserts a new one, while InboxMixin.get_thread reads one thread and its messages. They share only the store's lock-then-SELECT outline, on different tables, with nothing to factor out."
 classification = "gourmand_bug"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "leaveConv"
+justification = "Not single-use: the history walk is also handed it by reference (its env's leave), which the detector doesn't count as a call. Both close the open conversation the same way."
+classification = "gourmand_bug"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "drop_downloaded_stand_ins"
+justification = "The detector matched the shape every row-by-row removal shares: guard, select a thread's rows, delete some. What decides a removal is different: _collapse_messenger_bubble_twins pairs two rows of one Messenger message by sender, body and time, while this one takes the page's list of pictures still waiting and the time it covers."
+classification = "by_design"
