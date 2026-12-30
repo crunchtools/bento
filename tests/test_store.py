@@ -361,9 +361,9 @@ def test_linkedin_row_reingest_rewrites_attribution(store: Store) -> None:
                 source="linkedin",
                 source_message_id="L2-abc_h1",
                 source_thread_id="2-abc",
-                from_name="Ned Porter, Scott McCarty",  # the buggy joined list
+                from_name="Ned Porter, Owen Keller",  # the buggy joined list
                 to="me",
-                subject="Ned Porter, Scott McCarty",
+                subject="Ned Porter, Owen Keller",
                 snippet="see you then",
                 ts=1_700_000_000.0,
             )
@@ -388,7 +388,7 @@ def test_linkedin_row_reingest_rewrites_attribution(store: Store) -> None:
     assert detail is not None
     assert detail.messages[0].from_name == "Ned Porter"  # the corrected sender wins
     assert detail.messages[0].to == "Ned Porter"  # Scott no longer on the to-line
-    assert "Scott McCarty" not in (detail.title or "")  # and the thread title is the counterpart only
+    assert "Owen Keller" not in (detail.title or "")  # and the thread title is the counterpart only
 
 
 def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:

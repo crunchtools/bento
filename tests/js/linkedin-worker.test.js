@@ -92,10 +92,10 @@ test("the conversation already open isn't loaded again, and a message to nobody 
   assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true], [4, false]]);
 });
 
-test("with no LinkedIn tab a send fails and says so, and an action isn't even taken off the queue", async () => {
+test("with no LinkedIn tab a send is held and says why, and an action isn't even taken off the queue", async () => {
   const worker = loadWorker({ tab: null, sends: [draft], actions: [{ id: 5, action: "archive", thread_id: "linkedin:2-ann==" }] });
   await worker.drainSends();
-  assert.deepEqual(results(worker.log).map((r) => [r.ok, r.retry, r.error]), [[false, false, "LinkedIn messaging isn't open in Chrome; not sent"]]);
+  assert.deepEqual(results(worker.log).map((r) => [r.ok, r.retry, r.error]), [[false, true, "LinkedIn messaging isn't open in Chrome"]]);
   await worker.drainActions();
   assert.equal(worker.log.fetched.some((f) => f.startsWith("actions/pending?")), false);
 });
@@ -115,8 +115,8 @@ test("a tab that dies on the job is never asked twice", async () => {
   await worker.drainSends();
   assert.equal(worker.log.jobs.length, 1);
   const [r] = results(worker.log);
-  assert.deepEqual([r.ok, r.retry], [false, false]);
-  assert.match(r.error, /check LinkedIn before trying again/);
+  assert.deepEqual([r.ok, r.retry, r.maybe_sent], [false, false, true]);
+  assert.match(r.error, /check LinkedIn before trying again$/);
 });
 
 test("a page load mid-job: an action or an untyped message is tried again, one that may have gone is not", async () => {
@@ -125,12 +125,21 @@ test("a page load mid-job: an action or an untyped message is tried again, one t
   assert.deepEqual(results(action.log).map((r) => [r.id, r.ok, r.retry]), [[5, false, true]]);
   const untyped = loadWorker({ run: () => GONE, sends: [draft] });
   await untyped.drainSends();
-  assert.deepEqual(results(untyped.log).map((r) => [r.ok, r.retry]), [[false, true]]);
+  assert.deepEqual(results(untyped.log).map((r) => [r.ok, r.retry, "maybe_sent" in r]), [[false, true, false]]);
   const typed = loadWorker({ run: (job, tab, type) => { type(); return GONE; }, sends: [draft] });
   await typed.drainSends();
-  assert.deepEqual(results(typed.log).map((r) => [r.ok, r.retry]), [[false, false]]);
+  assert.deepEqual(results(typed.log).map((r) => [r.ok, r.retry, r.maybe_sent]), [[false, false, true]]);
   assert.match(results(typed.log)[0].error, /check LinkedIn before trying again/);
   assert.deepEqual([action, untyped, typed].map((w) => w.log.jobs.length), [1, 1, 1]);
+});
+
+test("what the page says of a message that may have gone reaches Bento, and the page gets the whole draft", async () => {
+  const said = { ok: false, retry: false, maybe_sent: true, error: "couldn't confirm it was sent; check LinkedIn before trying again" };
+  const worker = loadWorker({ sends: [{ ...draft, turn: 4 }], run: () => said });
+  await worker.drainSends();
+  const [{ id, copy_gone, ...told }] = results(worker.log);
+  assert.deepEqual(told, said);
+  assert.equal(worker.log.jobs[0].job.draft.turn, 4);
 });
 
 test("each action is done and reported by itself, and archiving still brings the tab home", async () => {

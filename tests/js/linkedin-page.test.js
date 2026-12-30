@@ -74,7 +74,7 @@ const PEOPLE = { ann: "Ann Archer", bob: "Bob Baker", cat: "Cat Cole" };
 
 function conversation(cid, who, last, more) {
   return { entityUrn: convUrn(cid), unreadCount: 0, read: true, groupChat: who.length > 1, categories: ["INBOX", "PRIMARY_INBOX"],
-    conversationParticipants: [person(ME, "Scott McCarty"), ...who.map((w) => person(w, PEOPLE[w]))], messages: { elements: [last] }, ...more };
+    conversationParticipants: [person(ME, "Owen Keller"), ...who.map((w) => person(w, PEOPLE[w]))], messages: { elements: [last] }, ...more };
 }
 
 // Opens the page on 2-ann==. ``quirks`` turns on ways the real one can differ.
@@ -108,13 +108,13 @@ async function openPage(quirks = {}) {
     const words = page.box.own;
     const cid = at_();
     if (!words || quirks.enter === "ignored") return;
-    page.box.own = quoteBar.own = "";
+    if (!quirks.lateClear) page.box.own = quoteBar.own = "";
     if (quirks.offline) return;
     const id = "s" + ++page.drafts;
     const made = message(cid, id, ME, words, page.now);
     page.posted = (page.posted || []).concat({ cid, words, quoted: page.quoted });
-    (threads[cid] = threads[cid] || []).push(made);
-    later(600, () => { if (!quirks.silent) emit("created", { value: { ...made, sender: undefined } }); });
+    if (!quirks.undrawn) (threads[cid] = threads[cid] || []).push(made);
+    later(quirks.lateClear || 600, () => { if (quirks.lateClear) page.box.own = quoteBar.own = ""; if (!quirks.silent) emit("created", { value: { ...made, sender: undefined } }); });
   }
   // Another chat open on the same page, as LinkedIn's floating Messaging window does it: the same parts under the
   // same class names. Anything typed or pressed in it is a message or a change to the wrong person.
@@ -283,7 +283,7 @@ async function openPage(quirks = {}) {
           return;
         }
         if (m.type === "BENTO_LOOKBACK") { cb(page.lookback); return; }
-        if (m.type === "BENTO_LI_TYPING") { page.typing = (page.typing || []).concat({ id: m.id, box: page.box.own }); if (quirks.workerGone) { cb(); return; } }
+        if (m.type === "BENTO_LI_TYPING") { page.typing = (page.typing || []).concat({ id: m.id, box: page.box.own }); if (quirks.ownerTypes) page.box.own = "owner words"; if (quirks.workerGone) { cb(); return; } }
         if (m.type === "BENTO_DIAG") page.diags.push(m.diag);
         if (m.type === "BENTO_INBOX_TRUTH") page.truths.push(m.ids);
         if (cb) cb({ ok: true });
@@ -354,7 +354,7 @@ test("a conversation whose people aren't known yet waits, and is never filed as 
 test("someone LinkedIn once sends without a name keeps the one it gave before, or gets it when it comes", async () => {
   const page = await openPage();
   const bare = (id) => { const p = person(id, "x y"); Object.assign(p.participantType.member, { firstName: null, lastName: null }); return p; };
-  const again = (cid, who) => ({ data: { elements: [{ entityUrn: convUrn(cid), conversationParticipants: [person(ME, "Scott McCarty"), who] }] } });
+  const again = (cid, who) => ({ data: { elements: [{ entityUrn: convUrn(cid), conversationParticipants: [person(ME, "Owen Keller"), who] }] } });
   const seen = () => { page.sent.length = 0; page.emit("messages", { data: { elements: [message("2-ann==", "z" + page.now, "ann", "Now " + page.now, page.now)] } }); };
   page.emit("conversations", again("2-ann==", bare("ann")));
   seen();
@@ -465,8 +465,40 @@ test("a send nobody confirms says so, and is never pressed twice", async () => {
   const page = await openPage({ offline: true });
   const answer = await page.run(send("2-ann==", "Hello?"));
   assert.deepEqual([answer.ok, answer.retry], [false, false]);
-  assert.match(answer.error, /couldn't confirm it was sent; check LinkedIn/);
+  assert.match(answer.error, /couldn't confirm it was sent; check LinkedIn before trying again$/);
+  assert.equal(answer.maybe_sent, true);
   assert.equal(page.submits, undefined);
+});
+
+for (const lateClear of [1000, 1500, 3000]) {
+  test("Enter taken, the words leaving the box only " + lateClear + " ms later: posted once", async () => {
+    const page = await openPage({ lateClear, undrawn: true });
+    const answer = await page.run(send("2-ann==", "Hello"));
+    assert.deepEqual([page.posted.length, page.submits], [1, undefined]);
+    assert.deepEqual([answer.ok, answer.maybe_sent], [true, undefined]);
+  });
+}
+
+test("Enter taken and nothing coming of it: the form isn't asked too, and it may have gone out", async () => {
+  const page = await openPage({ enter: "ignored" });
+  const answer = await page.run(send("2-ann==", "Hello"));
+  assert.deepEqual([answer.ok, answer.retry, answer.maybe_sent, page.submits], [false, false, true, undefined]);
+});
+
+test("words he types just before Bento would are left alone, and the message waits", async () => {
+  const page = await openPage({ ownerTypes: true });
+  const answer = await page.run(send("2-ann==", "Hello"));
+  assert.deepEqual([answer.ok, answer.retry, answer.maybe_sent, page.box.own, page.posted], [false, true, undefined, "owner words", undefined]);
+});
+
+test("words he adds to Bento's are not cleared away, and nothing is sent", async () => {
+  const page = await openPage();
+  const job = page.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Hello") });
+  while (!page.box.own) await page.pass(50);
+  page.box.own += " and mine";
+  await page.pass(60000);
+  assert.deepEqual([job().ok, job().retry, job().maybe_sent, page.box.own, page.posted], [false, false, undefined, "Hello and mine", undefined]);
+  assert.match(job().error, /not sent$/);
 });
 
 test("words the box doesn't take whole are cleared and not sent", async () => {
@@ -929,11 +961,10 @@ test("an unknown page further up stops the walk there, and what was marked below
 });
 
 test("with the conversation gone from the page, another chat's words are never taken for proof of a send", async () => {
-  const page = await openPage({ silent: true });
+  const page = await openPage({ silent: true, undrawn: true });
   page.floats = [{ cid: "2-cat==", cls: ".msg-overlay-conversation-bubble" }];
   const job = page.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Same words") });
   while (!page.posted) await page.pass(100);
-  page.threads["2-ann=="].pop(); // not shown as sent
   page.pane = "2-none==";
   page.threads["2-cat=="].push(message("2-cat==", "9same", ME, "Same words", page.now));
   page.floats = [{ cid: "2-cat==", cls: ".msg-overlay-conversation-bubble" }];
@@ -976,11 +1007,10 @@ test("a send is still confirmed after many others in the same tab", async () => 
   const page = await openPage();
   for (let i = 0; i < 30; i++) page.emit("created", { value: message("2-bob==", "many" + i, ME, "Again", page.now + i) });
   assert.equal((await page.run(send("2-ann==", "Once more"))).ok, true);
-  const unproven = await openPage({ silent: true });
+  const unproven = await openPage({ silent: true, undrawn: true }); // neither shown as sent nor said to be
   for (let i = 0; i < 30; i++) unproven.emit("created", { value: message("2-ann==", "old" + i, ME, "Once more", unproven.now + i) });
   const job = unproven.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Once more") });
   while (!unproven.posted) await unproven.pass(100);
-  unproven.threads["2-ann=="].pop(); // not shown as sent, and LinkedIn never says it was
   await unproven.pass(60000);
   assert.equal(job().ok, false, "earlier ones are no proof of this one");
 });

@@ -106,9 +106,9 @@ function bentoLiDateFromTs(ts) {
 // --- Marker-based JSON walk ---------------------------------------------------------------------------
 // Walk the parsed GraphQL JSON recursively and hand every plain OBJECT node (not arrays) to onNode. A
 // WeakSet guards against the cyclic references voyager's normalised store can contain. onNode throwing on
-// one node never aborts the walk; bentoLiWalk.failures counts it for the diagnostic. ``skip`` names a key not to go
-// into. DOM-free.
-bentoLiWalk.failures = 0;
+// one node never aborts the walk; bentoLiWalk.failures counts it by the kind of error, for the diagnostic. ``skip`` names a
+// key not to go into. DOM-free.
+bentoLiWalk.failures = {};
 function bentoLiWalk(json, onNode, skip) {
   var seen = typeof WeakSet !== "undefined" ? new WeakSet() : null;
   (function visit(node) {
@@ -121,8 +121,8 @@ function bentoLiWalk(json, onNode, skip) {
       try {
         onNode(node);
       } catch (e) {
-        void e;
-        bentoLiWalk.failures++;
+        var kind = String((e && e.name) || "unknown").replace(/[^A-Za-z]/g, "");
+        bentoLiWalk.failures[kind] = (bentoLiWalk.failures[kind] || 0) + 1;
       }
     }
     for (var k in node) {
@@ -634,7 +634,7 @@ function bentoLiRow(f) {
 // name+snippet+ts, so a new message resurfaces the conversation while a re-observation keeps the id (never
 // resurrecting one archived in Bento). The server (store/inbox.py get_thread) renders from the contract:
 // from_name is the ACTUAL latest sender -- "me" for Scott, else conv.senderName, NEVER the joined list
-// (the live bug: a 1:1's from_name "Ned Porter, Scott McCarty"); from_address "self" for Scott else "";
+// (the live bug: a 1:1's from_name named both of them); from_address "self" for Scott else "";
 // to_line the COUNTERPARTS joined (self excluded) or "me" when none, as the server reads the other party
 // from it, so it must never contain Scott.
 function bentoLiConversationRow(conv) {
@@ -757,6 +757,7 @@ function bentoLiScrapeDiag(d) {
   var diag = { type: "linkedin-scrape" };
   ["conversations", "messages", "unread", "newerRows", "parseFailures"].forEach(function (k) { diag[k] = d[k] || 0; });
   for (var kind in d.observed || {}) diag["heard_" + kind] = d.observed[kind];
+  for (var error in d.unreadable || {}) diag["unreadable_" + error] = d.unreadable[error];
   diag.sawSelfId = !!d.sawSelfId;
   diag.selfProven = !!d.selfProven;
   return diag;
@@ -1073,7 +1074,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     });
     sendDiag(bentoLiScrapeDiag({
       conversations: convs.length, messages: messages.size, unread: unread, newerRows: newerRows, observed: observed,
-      sawSelfId: !!selfId, selfProven: selfProven, parseFailures: parseFailures + bentoLiWalk.failures
+      sawSelfId: !!selfId, selfProven: selfProven, parseFailures: parseFailures, unreadable: bentoLiWalk.failures
     }));
     var inboxIds = bentoLiInboxIds(convs, openConvId());
     if (inboxIds.length) postInboxTruth(inboxIds);

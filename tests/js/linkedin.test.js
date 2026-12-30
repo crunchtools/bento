@@ -35,7 +35,7 @@ const {
 } = require("../../extension/chrome/linkedin-content.js");
 
 // --- synthetic voyager fixtures -----------------------------------------------------------------------
-// Self is "ACoAAself" (Scott McCarty). CRUCIALLY, Scott is NOT discoverable as "the first tuple element
+// Self is "ACoAAself" (Owen Keller). CRUCIALLY, Scott is NOT discoverable as "the first tuple element
 // of a conversation urn" (the old, broken heuristic): the only robust signal in these fixtures is that
 // Scott is a PARTICIPANT in every conversation, while each counterpart appears in only one. These
 // fixtures reproduce the two live /api/threads failures and prove the fix.
@@ -80,14 +80,14 @@ const CONVOS = {
           entityUrn: "urn:li:msg_conversation:(urn:li:fsd_profile:ACoAAned,2-ned==)",
           unreadCount: 2,
           groupChat: false,
-          conversationParticipants: [member("Ned", "Porter", "ACoAAned"), member("Scott", "McCarty", "ACoAAself")],
+          conversationParticipants: [member("Ned", "Porter", "ACoAAned"), member("Owen", "Keller", "ACoAAself")],
           messages: { elements: [msg("hi there", 1766966400000, "ACoAAned", "2-ned==")] },
         },
         {
           entityUrn: "urn:li:msg_conversation:(urn:li:fsd_profile:ACoAAself,2-alice==)",
           unreadCount: 0,
           groupChat: false,
-          conversationParticipants: [member("Alice", "Ames", "ACoAAalice"), member("Scott", "McCarty", "ACoAAself")],
+          conversationParticipants: [member("Alice", "Ames", "ACoAAalice"), member("Owen", "Keller", "ACoAAself")],
           messages: { elements: [msg("on my way", 1766970000000, "ACoAAself", "2-alice==")] },
         },
         {
@@ -97,7 +97,7 @@ const CONVOS = {
           conversationParticipants: [
             member("Bob", "Roe", "ACoAAbob"),
             member("Carol", "Poe", "ACoAAcarol"),
-            member("Scott", "McCarty", "ACoAAself"),
+            member("Owen", "Keller", "ACoAAself"),
           ],
           messages: { elements: [msg("team sync?", 1766973600000, "ACoAAbob", "2-grp==")] },
         },
@@ -219,7 +219,7 @@ test("walk: visits every plain OBJECT node (not arrays), survives a throw, handl
 test("memberNameMap: maps each member id to its display name, first non-empty winning", () => {
   const map = memberNameMap(CONVOS);
   assert.equal(map.ACoAAned, "Ned Porter");
-  assert.equal(map.ACoAAself, "Scott McCarty");
+  assert.equal(map.ACoAAself, "Owen Keller");
   assert.equal(map.ACoAAalice, "Alice Ames");
   assert.equal(map.ACoAAbob, "Bob Roe");
   assert.equal(map.ACoAAcarol, "Carol Poe");
@@ -252,7 +252,7 @@ test("selfIdCommon: no clear winner (no repeated participant) returns '' rather 
         elements: [
           {
             entityUrn: "urn:li:msg_conversation:(urn:li:fsd_profile:ACoAAned,2-j==)",
-            conversationParticipants: [member("Ned", "Porter", "ACoAAned"), member("Scott", "McCarty", "ACoAAself")],
+            conversationParticipants: [member("Ned", "Porter", "ACoAAned"), member("Owen", "Keller", "ACoAAself")],
           },
         ],
       },
@@ -279,7 +279,7 @@ test("parseConversations: the Ned 1:1 excludes Scott -- counterparts, name, send
   const convs = parseConversations(CONVOS, "ACoAAself", map);
   const ned = convs.find((c) => c.id === "2-ned==");
   assert.deepEqual(ned.counterparts, ["Ned Porter"]); // Scott excluded
-  assert.equal(ned.name, "Ned Porter"); // NOT "Ned Porter, Scott McCarty"
+  assert.equal(ned.name, "Ned Porter"); // NOT "Ned Porter, Owen Keller"
   assert.equal(ned.group, false);
   assert.equal(ned.unread, true);
   assert.equal(ned.snippet, "hi there");
@@ -292,7 +292,7 @@ test("parseConversations: a Scott-latest 1:1 is outgoing but still names the OTH
   const alice = convs.find((c) => c.id === "2-alice==");
   assert.equal(alice.outgoing, true); // latest preview is Scott's
   assert.deepEqual(alice.counterparts, ["Alice Ames"]); // Scott excluded even when he is the sender
-  assert.equal(alice.senderName, "Scott McCarty");
+  assert.equal(alice.senderName, "Owen Keller");
 });
 
 test("parseConversations: the RENAMED wrapper still parses; a group has both others and is detected", () => {
@@ -312,20 +312,20 @@ test("conversationRow: INCOMING 1:1 -> from_name is the real sender, from_addres
   assert.equal(row.source_thread_id, "2-ned==");
   assert.equal(row.chip, "DM");
   assert.equal(row.unread, true);
-  assert.equal(row.from_name, "Ned Porter"); // the live bug was "Ned Porter, Scott McCarty"
+  assert.equal(row.from_name, "Ned Porter"); // the live bug was "Ned Porter, Owen Keller"
   assert.equal(row.from_address, "");
-  assert.equal(row.to, "Ned Porter"); // counterparts, never "Scott McCarty"
-  assert.ok(!row.to.includes("Scott"));
+  assert.equal(row.to, "Ned Porter"); // counterparts, never "Owen Keller"
+  assert.ok(!row.to.includes("Owen"));
   assert.ok(row.source_message_id.startsWith("L") && !row.source_message_id.includes(":"));
 });
 
 test("conversationRow: Scott-latest -> from_name 'me', from_address 'self', to the counterpart (not Scott)", () => {
   const alice = parseConversations(CONVOS, "ACoAAself", memberNameMap(CONVOS)).find((c) => c.id === "2-alice==");
   const row = conversationRow(alice);
-  assert.equal(row.from_name, "me"); // the live bug showed "Scott McCarty" as the other party
+  assert.equal(row.from_name, "me"); // the live bug showed "Owen Keller" as the other party
   assert.equal(row.from_address, "self");
   assert.equal(row.to, "Alice Ames");
-  assert.ok(!row.to.includes("Scott"));
+  assert.ok(!row.to.includes("Owen"));
 });
 
 test("conversationRow: a GROUP -> chip 'Group DM', to-line joins both others (Scott excluded)", () => {
@@ -333,7 +333,7 @@ test("conversationRow: a GROUP -> chip 'Group DM', to-line joins both others (Sc
   const row = conversationRow(grp);
   assert.equal(row.chip, "Group DM");
   assert.equal(row.to, "Bob Roe, Carol Poe");
-  assert.ok(!row.to.includes("Scott"));
+  assert.ok(!row.to.includes("Owen"));
 });
 
 test("conversationRow: a self-only conversation (no counterparts) sends to 'me'", () => {
@@ -343,11 +343,11 @@ test("conversationRow: a self-only conversation (no counterparts) sends to 'me'"
 });
 
 test("parseConversations: a page and a nameless member are named, and only Scott's own chat is alone", () => {
-  const scott = member("Scott", "McCarty", "ACoAAself");
+  const owner = member("Owen", "Keller", "ACoAAself");
   const page = { hostIdentityUrn: "urn:li:fsd_company:9", participantType: { member: null, organization: { name: { text: "Acme" } } } };
   const nameless = { hostIdentityUrn: "urn:li:fsd_profile:ACoAAgone", participantType: { member: { distance: "OUT_OF_NETWORK" } } };
   const conv = (id, people) => ({ entityUrn: "urn:li:msg_conversation:(urn:li:fsd_profile:ACoAAself," + id + ")", conversationParticipants: people });
-  const found = parseConversations([conv("2-a", [scott, page]), conv("2-b", [scott, nameless]), conv("2-c", [scott]), conv("2-d")], "ACoAAself", {});
+  const found = parseConversations([conv("2-a", [owner, page]), conv("2-b", [owner, nameless]), conv("2-c", [owner]), conv("2-d")], "ACoAAself", {});
   assert.deepEqual(found.map((c) => [c.name, c.alone]), [["Acme", false], ["LinkedIn Member", false], ["", true], ["", false]]);
 });
 
@@ -387,7 +387,7 @@ test("parseMessages: body, ts, cid, senderName via the map, and self vs incoming
   assert.equal(mine.cid, "2-ned==");
   assert.equal(mine.body, "my reply");
   assert.equal(mine.senderId, "ACoAAself");
-  assert.equal(mine.senderName, "Scott McCarty");
+  assert.equal(mine.senderName, "Owen Keller");
   assert.equal(mine.outgoing, true);
 
   const hers = msgs[1];
@@ -414,10 +414,10 @@ test("messageRow: INCOMING carries the REAL sender's name (not the list); outgoi
   assert.ok(mine.source_message_id.startsWith("M") && !mine.source_message_id.includes(":"));
 
   const hers = messageRow(msgs[1], cps, false);
-  assert.equal(hers.from_name, "Ned Porter"); // the actual sender via the map, NOT "Ned Porter, Scott McCarty"
+  assert.equal(hers.from_name, "Ned Porter"); // the actual sender via the map, NOT "Ned Porter, Owen Keller"
   assert.equal(hers.from_address, "");
   assert.equal(hers.to, "Ned Porter");
-  assert.ok(!hers.from_name.includes("Scott"));
+  assert.ok(!hers.from_name.includes("Owen"));
 });
 
 test("messageRow: null for an empty body or missing cid; id stable and distinct per message; group chip", () => {
@@ -436,9 +436,18 @@ test("messageRow: null for an empty body or missing cid; id stable and distinct 
 // ---- the content-free diagnostic ---------------------------------------------------------------------
 
 test("walk: a node its reader can't take is counted", () => {
-  const before = walk.failures;
-  walk({ a: { bad: true }, b: { bad: false } }, (node) => { if (node.bad) throw new Error("unreadable"); });
-  assert.equal(walk.failures, before + 1);
+  const before = walk.failures.TypeError || 0;
+  walk({ a: { bad: true }, b: { bad: false } }, (node) => { if (node.bad) throw new TypeError("secret words"); });
+  assert.equal(walk.failures.TypeError, before + 1);
+  assert.deepEqual(Object.entries(scrapeDiag({ unreadable: { TypeError: 2 } })).filter(([k]) => /unreadable/.test(k)), [["unreadable_TypeError", 2]]);
+});
+
+test("parseMessages: reactions as LinkedIn lists them, whose they are, and silence told apart from none", () => {
+  const of = (reactionSummaries) => parseMessages({ data: { m: { ...msg("hey", 1766966400000, "ACoAAned", "2-ned=="), reactionSummaries } } }, "ACoAAself", {})[0].reactions;
+  assert.deepEqual(JSON.parse(of([{ emoji: "👍", count: 2, viewerReacted: true }, { emoji: "👏", count: 1, viewerReacted: false }, { emoji: "😮", count: 0 }])),
+    [{ emoji: "👍", count: 2, mine: true }, { emoji: "👏", count: 1 }]);
+  assert.equal(of([]), "");
+  assert.equal(of(undefined), undefined);
 });
 
 test("scrapeDiag: counts and flags only -- no name, text or urn anywhere", () => {

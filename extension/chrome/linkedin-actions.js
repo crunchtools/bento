@@ -84,6 +84,7 @@ function bentoLiCollect(mark, at, oldest, ended) {
  * @param {Object<string, number>} misses  conversation id -> how often it wouldn't open, or showed a message
  *     Bento didn't know
  * @param {number} cutoff  the oldest time Bento keeps, 0 for all of it
+ * @returns {Object[]} up to three of ``convs``, unchanged, in the order to open them
  */
 function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   var MOST = 3; // conversations a pass; the next pass is minutes away
@@ -117,7 +118,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   var SEND_CONFIRM_MS = 15 * 1000;
   var SAVE_MS = 5 * 1000; // the page shows a change before it has saved it, and leaving sooner can undo it
   var IDLE_MS = 60 * 1000; // how long after Scott's last touch the tab counts as free
-  var UNSURE_SENT = "couldn't confirm it was sent; check LinkedIn before trying again";
+  var BOX_IN_USE = "there is an unsent message in LinkedIn's own box";
   var working = ""; // what is running in this tab, "" when nothing is
   var wanted = false; // the worker has something of Scott's to do: the walk gives way
   var lastTouch = 0;
@@ -219,7 +220,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   function busyWith() {
     if (working) return "another change is still running in the LinkedIn tab";
     if (document.hasFocus() && Date.now() - lastTouch < IDLE_MS) return "waiting until you're not using the LinkedIn tab";
-    if (page.composers().some(Bento.text)) return "there is an unsent message in LinkedIn's own box";
+    if (page.composers().some(Bento.text)) return BOX_IN_USE;
     return "";
   }
 
@@ -232,29 +233,39 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   }
 
   var DONE = { ok: true, retry: false, error: "" };
+  // Send was pressed and nothing proves what came of it: never tried again by itself.
+  var MAYBE_SENT = { ok: false, retry: false, maybe_sent: true, error: "couldn't confirm it was sent; check LinkedIn before trying again" };
 
   // ---- Typing and sending ----------------------------------------------------------------------------------
-  function emptyBox(box) {
-    box.focus();
-    if (document.activeElement !== box) return;
-    window.getSelection().selectAllChildren(box);
-    document.execCommand("delete", false, null);
-  }
-
-  // Typing goes wherever the cursor is, so nothing is typed unless it is in this box.
+  // Typing goes wherever the cursor is, so nothing is typed unless it is in this box. Returns the box's text after it.
   function typeInto(box, words) {
     box.focus();
-    if (document.activeElement !== box) return;
+    if (document.activeElement !== box) return Bento.text(box);
     window.getSelection().selectAllChildren(box);
     window.getSelection().collapseToEnd();
     words.split("\n").forEach(function (line, i) {
       if (i) document.execCommand("insertLineBreak", false, null);
       if (line) document.execCommand("insertText", false, line);
     });
+    return Bento.text(box);
+  }
+
+  // Take back what Bento typed, if the box still holds that and nothing else. Returns whether the
+  // box is rid of it: words Scott has added there are his, and stay.
+  function takeBack(box, typed) {
+    if (typed && Bento.text(box) === typed) {
+      box.focus();
+      if (document.activeElement === box) {
+        window.getSelection().selectAllChildren(box);
+        document.execCommand("delete", false, null);
+      }
+    }
+    return !Bento.text(box);
   }
 
   // Send what is in the box, whichever way this account is set to. With LinkedIn's "Press Enter to Send" on there
-  // is no Send button. If Enter leaves the words sitting in the box, nothing went, and the form is asked itself.
+  // is no Send button. The form is asked itself only if the page took no notice of Enter at all: once it has taken it,
+  // the words may stay in the box until a slow answer comes, and asking again would post them twice.
   function pressSend(box, letters) {
     var form = box.closest("form");
     var buttons = all(form, "button.msg-form__send-button, button.msg-form__send-btn").filter(drawn);
@@ -265,9 +276,10 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     }
     var before = page.createdCount();
     var enter = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
-    var ignored = box.dispatchEvent(new KeyboardEvent("keydown", enter)); // false when the page took it
-    if (ignored) box.dispatchEvent(new KeyboardEvent("keypress", enter));
-    box.dispatchEvent(new KeyboardEvent("keyup", enter));
+    var taken = !box.dispatchEvent(new KeyboardEvent("keydown", enter)); // false when the page took it
+    if (!taken) taken = !box.dispatchEvent(new KeyboardEvent("keypress", enter));
+    if (!box.dispatchEvent(new KeyboardEvent("keyup", enter))) taken = true;
+    if (taken) return Promise.resolve(true);
     return wait(3 * STEP_MS).then(function () {
       if (box.isConnected && bentoLiLetters(Bento.text(box)) === letters && page.createdCount() === before) form.requestSubmit();
       return true;
@@ -333,33 +345,35 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
       return until(8 * 1000, function () { return composer(cid); }).then(function (box) {
         if (!box) return fail("LinkedIn has no message box in this conversation; not sent");
         return tellTyping(draft.id).then(function () {
-          if (!showing(cid)) return false;
-          typeInto(box, words);
-          return wait(2 * STEP_MS).then(function () { return true; });
-        }).then(function (typed) {
-          if (!typed) return fail("LinkedIn moved to another conversation; not sent");
+          // All in one step with the typing: still this conversation, and nobody's words in the box.
+          if (!showing(cid) || composer(cid) !== box) return later("LinkedIn moved to another conversation");
+          if (Bento.text(box)) return later(BOX_IN_USE);
+          var typed = typeInto(box, words);
+          return wait(2 * STEP_MS).then(function () { return press(box, typed); });
+        });
+        function press(box, typed) {
           // Looked at again at the last moment: the right conversation, and exactly his words.
           if (!showing(cid) || bentoLiLetters(Bento.text(box)) !== letters) {
-            emptyBox(box);
-            return fail("LinkedIn didn't take the text; not sent");
+            return fail(takeBack(box, typed) ? "LinkedIn didn't take the text; not sent"
+              : "there were other words in LinkedIn's box, and Bento's may still be there too; not sent");
           }
           var known = bubblesOf(cid).map(function (b) { return b.urn; });
           var before = page.createdCount();
           pressed = true;
           return pressSend(box, letters).then(function (went) {
             if (!went) {
-              emptyBox(box);
+              takeBack(box, typed);
               return fail("LinkedIn's Send button isn't ready; not sent");
             }
             return until(SEND_CONFIRM_MS, function () {
               return sentProof(cid, letters, before, known);
-            }).then(function (proof) { return proof ? DONE : fail(UNSURE_SENT); });
+            }).then(function (proof) { return proof ? DONE : MAYBE_SENT; });
           });
-        });
+        }
       });
     }).catch(function (err) {
       console.warn("Bento: LinkedIn send stopped", err.name);
-      return fail(pressed ? UNSURE_SENT : "LinkedIn didn't respond as expected; not sent");
+      return pressed ? MAYBE_SENT : fail("LinkedIn didn't respond as expected; not sent");
     });
   }
 

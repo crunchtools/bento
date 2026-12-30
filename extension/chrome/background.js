@@ -1717,10 +1717,16 @@ let linkedinTurn = Promise.resolve();
 function onLinkedinTab(job) {
   const turn = linkedinTurn.then(() => driveLinkedinTab(job)).catch((err) => {
     console.warn("Bento: LinkedIn job failed", err);
-    return { ok: false, retry: false, error: "the LinkedIn tab stopped responding; check LinkedIn before trying again" };
+    return maybeOnLinkedin(job, "the LinkedIn tab stopped responding");
   });
   linkedinTurn = turn;
   return turn;
+}
+
+// The answer when nobody knows what became of a job: a message may have gone out, so it is never sent again by itself.
+function maybeOnLinkedin(job, why) {
+  const answer = { ok: false, retry: false, error: why + "; check LinkedIn before trying again" };
+  return job.draft ? { ...answer, maybe_sent: true } : answer;
 }
 
 async function driveLinkedinTab(job) {
@@ -1731,7 +1737,7 @@ async function driveLinkedinTab(job) {
     await sleep(1000);
     found = await findLinkedinTab(cid);
   }
-  if (!found) return { ok: false, retry: !job.draft, error: "LinkedIn messaging isn't open in Chrome" + (job.draft ? "; not sent" : "") };
+  if (!found) return { ok: false, retry: true, error: "LinkedIn messaging isn't open in Chrome" };
   if (!/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
   if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
   const tabId = found.tab.id;
@@ -1748,7 +1754,7 @@ async function driveLinkedinTab(job) {
   // merely slow could still send, and one that typed may have sent.
   const again = !job.draft || (lost && !typedDrafts.has(job.draft.id));
   const answer = resp || (again ? { ok: false, retry: true, error: "waiting for the LinkedIn tab to load" }
-    : { ok: false, retry: false, error: "no answer from the LinkedIn tab; check LinkedIn before trying again" });
+    : maybeOnLinkedin(job, "no answer from the LinkedIn tab"));
   workerDiag("linkedin-job", { kind_send: job.draft ? 1 : 0, moved: moved ? 1 : 0, ok: answer.ok ? 1 : 0, retry: answer.retry ? 1 : 0 });
   // Back to where it was, unless Scott has used it meanwhile. (Archiving moves it on by itself.)
   if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
@@ -1836,7 +1842,8 @@ async function drainSends() {
           // Fail it explicitly instead -- a terminal failure (no retry), matching the greyed-out UI.
           r = { ok: false, retry: false, error: "sending isn't supported for this account yet" };
         }
-        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error, copy_gone: !!r.copy_gone });
+        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error, copy_gone: !!r.copy_gone,
+          ...(r.maybe_sent ? { maybe_sent: true } : {}) });
       }
       if (gmailTabs.has(address) && results.some((r) => r.ok && !r.retry)) sweepAfterGmailSend = true;
       if (results.length) await reportActionResults(results, SENDS_REPORT_PATH);
