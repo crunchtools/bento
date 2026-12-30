@@ -62,7 +62,8 @@ function loadApi(answers, lookback = 14, o = {}) {
       else if (!gone) relayed.push(m);
     }, onMessage: { addListener: (fn) => heard.push(fn) } },
     storage: storage = { local: {
-      get: async (keys) => Object.fromEntries((keys === null ? Object.keys(stored) : [].concat(keys)).filter((k) => k in stored).map((k) => [k, plain(stored[k])])),
+      getKeys: async () => Object.keys(stored),
+      get: async (keys) => Object.fromEntries([].concat(keys).filter((k) => k in stored).map((k) => [k, plain(stored[k])])),
       set: async (items) => { if (!gone) Object.assign(stored, plain(items)); },
       remove: async (keys) => { if (!gone) [].concat(keys).forEach((key) => delete stored[key]); },
     } },

@@ -247,7 +247,7 @@ function slackPage(opts) {
     observe() { observers.add(this); }
     disconnect() { observers.delete(this); }
   }
-  vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, MutationObserver, MouseEvent: FakeMouseEvent,
+  vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, Date: o.Date || Date, MutationObserver, MouseEvent: FakeMouseEvent,
     Event: FakeMouseEvent, HTMLInputElement: FakeInput }));
   const page = {
     main, pane, sent, observers, location, openThread, relayed, root, document, use: (e) => windowListeners.keydown(e),
@@ -389,6 +389,30 @@ test("send: words it had to leave behind are taken out when that conversation is
   page.mutate(() => { back.editor.ownText = "hello there"; }); // the same words again are his own
   assert.equal(back.editor.ownText, "hello there");
   assert.equal(page.observers.size, 0);
+});
+
+test("send: words left behind that can't be taken out yet are tried again, but not at every change (a2829)", () => {
+  const clock = { now: Date.now() };
+  const page = slackPage({ conv: DM, enableButtons: false, Date: { now: () => clock.now } });
+  page.send({ slack_channel: DM });
+  page.moveTo("D0OTHER99", "");
+  page.cancel();
+  let dialog = true; // keeps the focus to itself
+  let tries = 0;
+  const back = page.moveTo("D0OTHER99", "");
+  Object.defineProperty(page.document, "activeElement", { get: () => (dialog ? page.root : back.editor) });
+  const { focus } = back.editor;
+  back.editor.focus = () => { tries += 1; focus(); };
+  page.mutate(() => {
+    page.location.pathname = "/client/E0GRID01/" + DM;
+    back.editor.ownText = "hello there";
+  });
+  page.mutate(() => {});
+  assert.deepEqual([tries, back.editor.ownText], [1, "hello there"]);
+  dialog = false;
+  clock.now += 1000;
+  page.mutate(() => {});
+  assert.deepEqual([tries, back.editor.ownText, page.observers.size], [2, "", 0]);
 });
 
 test("send: words left behind are not looked for once Scott types there, or Bento sends there again (a2829)", () => {

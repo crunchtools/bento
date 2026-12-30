@@ -660,9 +660,11 @@ function bentoSlackRowUnread(row) {
   // as his draft, so they are taken out when he next opens that conversation (``place``: its id, or a thread's root).
   // Not once he has typed there, or Bento sends there again, or after an hour: from then on such words are his.
   var LEFT_BEHIND_MS = 3600000;
+  var LEFT_BEHIND_AGAIN_MS = 1000; // between tries: a dialog may be keeping the focus, and must not be fought for it
   var leftBehind = new Set();
   function takeOutLater(place, body) {
     var until = Date.now() + LEFT_BEHIND_MS;
+    var nextTry = 0;
     var observer = new MutationObserver(look);
     function isOpen() { return !bentoSlackThreadGuard(place, currentThreadRootTs(), conversationId()); }
     function drop() {
@@ -673,7 +675,11 @@ function bentoSlackRowUnread(row) {
       if (Date.now() > until) { drop(); return; }
       var box = isOpen() && slackComposer(bentoSlackWantsThread(place));
       if (!box || !composerHasContent(box)) return; // Slack may not have put the words back yet
-      if (bentoSlackTextLanded(body, box.innerText, true)) replaceText(box, "");
+      if (bentoSlackTextLanded(body, box.innerText, true)) {
+        if (Date.now() < nextTry) return;
+        nextTry = Date.now() + LEFT_BEHIND_AGAIN_MS;
+        if (!replaceText(box, "") || composerHasContent(box)) return; // still there: the next change tries again
+      }
       drop();
     }
     var left = { place: place, drop: drop, typedThere: function () { if (isOpen()) drop(); } };

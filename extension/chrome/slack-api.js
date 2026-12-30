@@ -1151,8 +1151,9 @@
 
   // Each with the ``key`` it is stored under. Those no longer looked for are cleared away.
   async function sentConversations() {
-    var all = await chrome.storage.local.get(null);
-    var keys = Object.keys(all).filter(function (key) { return key.indexOf(SENT_KEYS) === 0; });
+    var keys = (await chrome.storage.local.getKeys()).filter(function (key) { return key.indexOf(SENT_KEYS) === 0; });
+    if (!keys.length) return [];
+    var all = await chrome.storage.local.get(keys);
     var isDue = function (key) { return Date.now() - all[key].at < SENT_KEEP_MS; };
     var old = keys.filter(function (key) { return !isDue(key); });
     if (old.length) await chrome.storage.local.remove(old);
