@@ -294,6 +294,20 @@ upgrade (§4, §4-backends).
   product works for a friend with nothing but a Gmail account and a Vertex
   project.
 
+### 3.5 What Bento keeps, and what it passes on (decided 2026-12-30)
+
+Snooze and mute are Bento's own functions, not the messaging platform's.
+
+| Action | Where it takes effect |
+|---|---|
+| **Snooze / unsnooze** | In Bento for every source. Also in Gmail, the one source with a snooze of its own: a thread snoozed in Bento is snoozed in Gmail until the same time. |
+| **Archive / unarchive, read / unread** | In Bento and on the platform, wherever the platform has the control, so a phone and Bento agree. Slack has no archive for a conversation, so there it stays in Bento. |
+| **Send, reply, react** | On the platform. A source without all three is not fully supported. |
+| **Mute** | Low priority, since snooze covers most of the need. If it is added it gets no button of its own: it is a checkbox in the Snooze dialog, lasts until unmuted, and ends when the snooze does. |
+
+Snooze does not fully replace mute. A new message wakes a snoozed conversation
+early, as in Gmail, so a busy group chat comes back as soon as someone posts.
+
 ---
 
 ## 4. Pluggable backends
