@@ -138,6 +138,44 @@ def test_thread_page_size_setting_is_clamped(app: BentoApp) -> None:
     assert len(detail["messages"]) == webserver._THREAD_PAGE_MIN
 
 
+def test_search_finds_matching_mail_and_excludes_the_rest(app: BentoApp) -> None:
+    # /api/threads?q= searches ALL stored mail (not just the loaded view) and flags the response
+    # search:true -- the contract the web app's search view and its result-row actions depend on.
+    if not app._store._fts:
+        pytest.skip("text search needs SQLite FTS5, absent in this build")
+    _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": "Quarterly budget review",
+                "body_text": "the numbers are inside",
+                "source_thread_id": "TB",
+            },
+            {
+                "from_name": "Bob",
+                "from_address": "b@example.com",
+                "subject": "Lunch plans",
+                "body_text": "tacos on friday",
+                "source_thread_id": "TL",
+            },
+        ],
+    )
+    data = json.loads(app.handle("GET", "/api/threads?q=budget", None, b"").body)
+    assert data["search"] is True
+    subjects = [t["subject"] for t in data["threads"]]
+    assert "Quarterly budget review" in subjects
+    assert "Lunch plans" not in subjects
+
+
+def test_blank_query_is_not_a_search(app: BentoApp) -> None:
+    # A whitespace-only q falls through to the normal folder view, never the search branch, so the
+    # view doesn't flip to an empty search result on a stray space.
+    data = json.loads(app.handle("GET", "/api/threads?q=%20%20", None, b"").body)
+    assert "search" not in data
+
+
 def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
     # The UI builder codes against a `timestamp` field (ISO-8601 UTC) on each thread row
     # and each message in the detail. A Slack ts flows through to both.
