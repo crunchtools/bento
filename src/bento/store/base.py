@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from bento import store
 
 from ._search import _slack_cid_from_permalink
+from ._search_index import ensure_rows, forget_deleted
 from .history import HistoryConnection
 
 log = logging.getLogger("bento.store")
@@ -58,6 +59,7 @@ class StoreBase(_Base):
                 self._conn.executescript(store._FTS_SCHEMA)
                 self._fts = True
                 self._migrate_fts()
+                ensure_rows(self._conn)
             except sqlite3.OperationalError:
                 # A SQLite without the FTS5 module: the store still works, just unindexed.
                 self._fts = False
@@ -355,6 +357,8 @@ class StoreBase(_Base):
             if self._fts:
                 self._conn.execute("DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM _victims)")
             self._conn.execute("DELETE FROM messages WHERE message_id IN (SELECT message_id FROM _victims)")
+            if self._fts:
+                forget_deleted(self._conn)
             self._conn.execute("DROP TABLE _victims")
             for thread_id, account in touched:
                 self._mark_thread_departed_locked(thread_id, account)
