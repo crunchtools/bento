@@ -421,7 +421,7 @@ test("pickControl: the last text match wins (footer controls sit after per-messa
   assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
 });
 
-const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText, recipients, recipientProblem } = require("../../extension/chrome/content.js");
+const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText, recipients, recipientProblem, fitSource } = require("../../extension/chrome/content.js");
 
 // --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
 // Gmail applies a label change only to the message ids named, so an archive must name EVERY message
@@ -496,4 +496,16 @@ test("recipientProblem: only exactly the people Bento shows may be sent to", () 
   }
   for (const box of ["to", "cc", "bcc"]) assert.match(recipientProblem(draft, { ...ok, [box]: null }), /couldn't read/);
   assert.notEqual(recipientProblem({ ...draft, cc: "Kim" }, ok), "");
+});
+
+test("fitSource: a message too big for Bento loses its biggest files' contents, never its text or their names", () => {
+  const file = (name, lines) => `--b\r\nContent-Disposition: attachment; filename="${name}"\r\n\r\n` + ("A".repeat(76) + "\r\n").repeat(lines) + "QUJD\r\n";
+  const eml = "Subject: s\r\n\r\n--b\r\n\r\nThe words\r\n" + file("big.mov", 200) + file("small.pdf", 20) + "--b--";
+  const size = (s) => Buffer.byteLength(JSON.stringify(s));
+  assert.equal(fitSource(eml, size(eml)), eml);
+  const cut = fitSource(eml, size(eml) - 1);
+  assert.equal(cut, eml.replace(("A".repeat(76) + "\r\n").repeat(200) + "QUJD\r\n", ""));
+  const least = fitSource(eml, 400);
+  assert.ok(size(least) <= 400 && /The words/.test(least) && /big\.mov/.test(least) && /small\.pdf/.test(least) && !/AAAA/.test(least));
+  assert.equal(fitSource("words ".repeat(200), 400), ""); // all text: nothing to leave out
 });

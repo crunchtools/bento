@@ -99,6 +99,8 @@ const BODIES_PENDING_ACCOUNTS_PATH = "/api/bodies/pending-accounts";
 const BODIES_PENDING_PATH = "/api/bodies/pending";
 const BODIES_REPORT_PATH = "/api/bodies/report";
 const BODIES_FETCH_TIMEOUT_MS = 180000;
+// Room for the request's own wrapping and its list of misses under the server's MAX_BODY_BYTES (25 MB).
+const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
 
 // Sender photos are harvested from users.info during the Slack backfill (BENTO_EMAIL_AVATARS relay)
 // and reported here. A per-address lookupByEmail is unavailable to this token type, so the harvest
@@ -708,6 +710,33 @@ function sendBackfill(tabId, bodies) {
   });
 }
 
+// Send message sources to Bento in as many requests as their size needs: it refuses a whole request over its
+// limit, and every message in it with it. The content script has already cut any single source to fit.
+async function reportBodies(address, bodies, misses) {
+  const batches = [[]];
+  let bytes = 0;
+  for (const item of bodies) {
+    const size = new TextEncoder().encode(JSON.stringify(item)).length;
+    if (bytes && bytes + size > BODIES_REPORT_MAX_BYTES) {
+      batches.push([]);
+      bytes = 0;
+    }
+    batches[batches.length - 1].push(item);
+    bytes += size;
+  }
+  for (const [i, batch] of batches.entries()) {
+    const res = await bentoFetch(BODIES_REPORT_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // ``misses`` are rows fetched but unfillable (no usable source): reported so the server backs
+      // them off after a few tries rather than re-handing them out forever (the empty-body loop).
+      body: JSON.stringify({ account: address, bodies: batch, misses: i ? [] : misses })
+    });
+    // Not lost: the server hands these messages out again until it has their text.
+    if (!res.ok) console.warn("Bento: " + batch.length + " message bodies refused with " + res.status);
+  }
+}
+
 // Pull one batch of bodyless messages for this account, fetch their source in the open tab, and
 // report what came back. Returns true to keep going, false to ask the caller to back off: a 429, or
 // an empty run (fetches attempted but nothing usable came back) means Gmail is pushing back.
@@ -728,13 +757,7 @@ async function backfillForAccount(tabId, address) {
   const misses = Array.isArray(r.misses) ? r.misses : [];
   if (r.bodies.length || misses.length) {
     try {
-      await bentoFetch(BODIES_REPORT_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // ``misses`` are rows fetched but unfillable (no usable source): reported so the server backs
-        // them off after a few tries rather than re-handing them out forever (the empty-body loop).
-        body: JSON.stringify({ account: address, bodies: r.bodies, misses: misses })
-      });
+      await reportBodies(address, r.bodies, misses);
     } catch (err) {
       console.warn("Bento: body-backfill report failed", err);
     }

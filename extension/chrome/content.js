@@ -248,6 +248,40 @@ function bentoDraftStep(want, copy, whole, now) {
   return want.saved_ms ? "left" : "create";
 }
 
+// How many bytes a value takes in a request to Bento. Escaping makes it more than the text itself.
+function bentoWireBytes(value) { return new TextEncoder().encode(JSON.stringify(value)).length; }
+
+// A message's source cut to ``maxBytes`` on the wire: its biggest encoded files are emptied, one at a time,
+// until it fits. The text and every file's name stay. "" when even that isn't enough. Pure, node-tested.
+function bentoFitSource(eml, maxBytes) {
+  var over = bentoWireBytes(eml) - maxBytes;
+  if (over <= 0) return eml;
+  var runs = []; // each stretch of base64 lines, [start, end)
+  var start = -1;
+  for (var at = 0; at < eml.length;) {
+    var next = eml.indexOf("\n", at) + 1 || eml.length;
+    var full = /^[A-Za-z0-9+/]{40,}={0,2}\r?\n?$/.test(eml.slice(at, next));
+    if (full && start < 0) start = at;
+    if (start >= 0 && (!full || next === eml.length)) {
+      // The stretch ends with one shorter line, or none.
+      var tail = full || /^[A-Za-z0-9+/]+={0,2}\r?\n?$/.test(eml.slice(at, next));
+      runs.push([start, tail ? next : at]);
+      start = -1;
+    }
+    at = next;
+  }
+  var dropped = [];
+  runs.sort(function (a, b) { return (b[1] - b[0]) - (a[1] - a[0]); }).forEach(function (run) {
+    if (over <= 0) return;
+    dropped.push(run);
+    over -= bentoWireBytes(eml.slice(run[0], run[1])) - 2; // less the two quotes
+  });
+  if (over > 0) return "";
+  return dropped.sort(function (a, b) { return b[0] - a[0]; }).reduce(function (text, run) {
+    return text.slice(0, run[0]) + text.slice(run[1]);
+  }, eml);
+}
+
 // A plain-text reply as the HTML Gmail's own editor makes of it: one block per line, nothing live. Pure.
 function bentoDraftHtml(text) {
   var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n").map(function (line) {
@@ -737,6 +771,12 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
+  // One source goes to Bento whole up to BODY_MAX_BYTES (its limit is 25 MB a request), and a batch stops at
+  // BODY_BATCH_MAX_BYTES, because Chrome drops a message to the worker over 64 MB. A row left out for that
+  // is not a miss: it stays on the server's list for a later batch.
+  var BODY_MAX_BYTES = 23 * 1024 * 1024;
+  var BODY_BATCH_MAX_BYTES = 48 * 1024 * 1024;
+
   // Backfill real RFC 822 source for messages Bento already holds but only has a composed
   // shell for (body_text == ''). The worker hands us a small batch of {message_id, thread_hex};
   // we fetch each via the SAME om path on-open uses, keying the permmsgid on the row's OWN
@@ -746,6 +786,7 @@ var BENTO_ACTION_LABELS = {
   function backfillBodies(bodies) {
     return resolveIk().then(function (ik) {
       var out = [];
+      var outBytes = 0;
       var misses = [];
       var attempted = 0;
       var rateLimited = false;
@@ -801,7 +842,12 @@ var BENTO_ACTION_LABELS = {
               if (raw.ok && looksLikeRawSource(raw.text)) {
                 // Report the id we keyed the fetch on alongside the source, so the server logs it
                 // next to the Message-ID it parses back -- the proof that each row fetched its own.
-                out.push({ message_id: item.message_id, sent_id: sentId, eml: raw.text });
+                var eml = bentoFitSource(raw.text, BODY_MAX_BYTES);
+                if (!eml) return tryNext(); // all text and still too big: a miss
+                var bytes = bentoWireBytes(eml);
+                if (outBytes + bytes > BODY_BATCH_MAX_BYTES) return;
+                outBytes += bytes;
+                out.push({ message_id: item.message_id, sent_id: sentId, eml: eml });
                 return;
               }
               return tryNext();
@@ -2168,6 +2214,7 @@ if (typeof module !== "undefined" && module.exports) {
     isReminder: bentoIsReminder,
     draftStep: bentoDraftStep,
     draftHtml: bentoDraftHtml,
+    fitSource: bentoFitSource,
     sameText: bentoSameText,
     confirmMutate: bentoConfirmMutate,
     actionLabels: BENTO_ACTION_LABELS

@@ -516,6 +516,8 @@ class Attachment:
     index: int
     name: str
     content_type: str
+    #: False when the message was too big for one request and the extension left this file's contents out.
+    kept: bool = True
 
 
 def _attachment_parts(raw: str) -> list[EmailMessage]:
@@ -540,7 +542,12 @@ def _attachment_parts(raw: str) -> list[EmailMessage]:
 def list_attachments(raw: str) -> list[Attachment]:
     """Every file attached to a message, in source order, for the reader's list of names."""
     return [
-        Attachment(i, part.get_filename() or f"attachment {i + 1}", part.get_content_type())
+        Attachment(
+            i,
+            part.get_filename() or f"attachment {i + 1}",
+            part.get_content_type(),
+            kept=part.is_multipart() or bool(str(part.get_payload()).strip()),
+        )
         for i, part in enumerate(_attachment_parts(raw))
     ]
 

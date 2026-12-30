@@ -246,7 +246,10 @@ class ThreadsMixin(_Base):
                     "attachments": m.attachments,
                     # Each attached file by name, with the Bento url that opens it.
                     "files": [
-                        {"name": f.name, "url": f"/api/attachment?id={quote(m.message_id, safe='')}&n={f.index}"}
+                        {
+                            "name": f.name,
+                            "url": f"/api/attachment?id={quote(m.message_id, safe='')}&n={f.index}" if f.kept else "",
+                        }
                         for f in (list_attachments(m.eml) if m.source == "gmail" else [])
                     ],
                     # Photos (Messages step 3): each stored media ref as a Bento-served url the reader

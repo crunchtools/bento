@@ -92,7 +92,7 @@ function loadWorkerRecording(calls) {
       body: opts && opts.body ? JSON.parse(opts.body) : null });
     return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -274,7 +274,7 @@ function loadApplyWorker(pending, throwForId) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -360,7 +360,7 @@ function loadSendsWorker(accounts, sendsByAccount, opts) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) =>
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
@@ -471,4 +471,20 @@ test("drainGmailDrafts: writes only where the account's tab is open, and stops a
   assert.deepEqual(plain(asked), [1, 2, 3].map((id) => [7, "BENTO_SYNC_GMAIL_DRAFT", id]));
   assert.deepEqual(reports.map((r) => [r.id, r.outcome, r.stamp_ms]), [[2, "saved", 102], [3, "failed", 103]]);
   assert.ok(fetched.every((url) => url.startsWith("/api/gmail-drafts/") && !url.includes("closed")));
+});
+
+test("reportBodies: message sources go in requests the server takes, and none is left out", async () => {
+  const limits = fs.readFileSync(path.join(EXT, "../../src/bento/webserver/_constants.py"), "utf8");
+  const serverMax = Number(/MAX_BODY_BYTES = (\d+) \* 1024 \* 1024/.exec(limits)[1]) * 1024 * 1024;
+  const calls = [];
+  const worker = loadWorkerRecording(calls);
+  const item = (id, mb) => ({ message_id: id, sent_id: "s", eml: "x".repeat(mb * 1024 * 1024) });
+  await worker.reportBodies("me@x.com", [item("a", 10), item("b", 10), item("c", 10), item("d", 23), item("e", 1)], ["m1"]);
+  const sent = calls.filter((c) => c.path.endsWith("/api/bodies/report")).map((c) => c.body);
+  assert.deepEqual(sent.map((b) => b.bodies.map((m) => m.message_id)), [["a", "b"], ["c"], ["d"], ["e"]]);
+  assert.deepEqual(sent.map((b) => b.misses), [["m1"], [], [], []]); // counted once
+  for (const body of sent) assert.ok(Buffer.byteLength(JSON.stringify(body)) < serverMax);
+  calls.length = 0;
+  await worker.reportBodies("me@x.com", [], ["m2"]);
+  assert.deepEqual(calls.map((c) => [c.body.bodies, c.body.misses]), [[[], ["m2"]]]);
 });

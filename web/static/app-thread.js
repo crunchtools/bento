@@ -530,6 +530,10 @@
     if (m.files && m.files.length) {
       const files = el("div", "bento-msg__files");
       m.files.forEach(function (f) {
+        if (!f.url) { // the message was too big for Bento to hold its files
+          files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in Gmail)"));
+          return;
+        }
         const link = el("a", "bento-msg__file", f.name);
         link.href = f.url;
         link.target = "_blank";

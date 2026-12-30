@@ -191,6 +191,13 @@ test("thread card (Gmail): each attached file is a named link that opens in a ne
     files.map((f) => [f.name, f.url, "_blank"]));
 });
 
+test("thread card (Gmail): a file Bento couldn't hold is named, and says where it is instead of opening empty", () => {
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files: [{ name: "film.mov", url: "" }] }, true, false);
+  const shown = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") shown.push(c); walk(c); }); })(card);
+  assert.deepEqual(shown.map((n) => [n.textContent, n.href]), [["film.mov (too big for Bento; open in Gmail)", ""]]);
+});
+
 test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
   global.currentThread = { thread_id: "gmail:abc", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
   const toolbar = messageToolbar();

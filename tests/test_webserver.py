@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import re
@@ -269,6 +270,16 @@ def test_gmail_attachments_are_listed_by_name_and_open(app: BentoApp) -> None:
     assert page.content_type == "application/octet-stream"
     assert page.extra_headers["Content-Disposition"].startswith("attachment;")
     assert page.extra_headers["X-Content-Type-Options"] == "nosniff"
+
+    # Too big for one request: the extension leaves the file's contents out and keeps its name.
+    emptied = mail.as_string().replace(base64.b64encode(b"%PDF-1.7 x").decode(), "")
+    app._store.set_message_body("gmail:m1", emptied)
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:t1", None, b"").body)
+    assert [(f["name"], bool(f["url"])) for f in detail["messages"][0]["files"]] == [
+        ("Q3 report é.pdf", False),
+        ("chart.png", True),
+        ("page.html", True),
+    ]
 
     for bad in ("id=gmail:m1&n=9", "id=gmail:m1&n=-1", "id=gmail:m1&n=x", "id=gmail:nope&n=0", ""):
         assert app.handle("GET", "/api/attachment?" + bad, None, b"").status == 404
