@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from bento.store import Store, _lock
-from bento.store._constants import _UNSUMMARISED_SQL
+from bento.store._constants import _BODILESS_ACCOUNTS_SQL, _UNSUMMARISED_SQL
 
 
 @pytest.fixture
@@ -37,6 +37,11 @@ def test_the_lock_is_released_when_its_holder_fails(store: Store) -> None:
 def test_looking_for_messages_to_summarise_does_not_read_the_whole_table(store: Store) -> None:
     plan = " ".join(row["detail"] for row in store._conn.execute("EXPLAIN QUERY PLAN " + _UNSUMMARISED_SQL, (5,)))
     assert "idx_messages_unsummarised" in plan
+
+
+def test_looking_for_accounts_missing_bodies_does_not_read_the_whole_table(store: Store) -> None:
+    plan = " ".join(row["detail"] for row in store._conn.execute("EXPLAIN QUERY PLAN " + _BODILESS_ACCOUNTS_SQL))
+    assert "idx_messages_bodiless" in plan
 
 
 def test_the_account_label_tree_counts_every_label_in_one_pass(store: Store) -> None:

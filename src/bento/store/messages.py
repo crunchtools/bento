@@ -16,6 +16,7 @@ from bento.emoji import demojize_to_unicode, normalize_reactions, predates_own_r
 
 from ._constants import (
     _ACTIONS_IN_FLIGHT,
+    _BODILESS_ACCOUNTS_SQL,
     _BODY_COLLISION_LIMIT,
     _BODY_MISS_LIMIT,
     _ENUM_PENDING_SQL_ACCOUNT,
@@ -1390,10 +1391,7 @@ class MessagesMixin(_Base):
         """The Gmail accounts with any message still missing a body, so the extension opens a tab
         only when there is work. Empty once the backfill has caught up."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT account FROM messages WHERE source = 'gmail' AND files_only = 0"
-                " AND TRIM(COALESCE(body_text, '')) = '' AND account <> ''"
-            ).fetchall()
+            rows = self._conn.execute(_BODILESS_ACCOUNTS_SQL).fetchall()
         return [str(row["account"]) for row in rows]
 
     def body_backfill_stats(self) -> dict[str, int]:

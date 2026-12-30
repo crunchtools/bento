@@ -2088,6 +2088,7 @@ def test_mail_given_up_on_is_asked_for_once_more_after_the_upgrade(tmp_path: Pat
         "worker@example.com", [IngestMessage(source="gmail", source_message_id="pics", source_thread_id=_THREAD_HEX)]
     )
     old._conn.execute("DROP TRIGGER history_deleted")  # which that version did not have either
+    old._conn.execute("DROP INDEX idx_messages_bodiless")
     old._conn.execute("ALTER TABLE messages DROP COLUMN files_only")  # as an earlier version left it
     old._conn.execute("UPDATE messages SET body_misses = ?", (_BODY_MISS_LIMIT,))
     old._conn.commit()

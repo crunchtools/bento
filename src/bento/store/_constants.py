@@ -501,6 +501,11 @@ _ENUM_PENDING_SQL_ACCOUNT = (
     " GROUP BY thread_id HAVING want > have ORDER BY recent DESC, thread_id LIMIT ?"
 )
 
+# A Gmail message still missing its text, whose accounts are asked for on every pass. Same words in both, as below.
+_BODILESS = "source = 'gmail' AND files_only = 0 AND TRIM(COALESCE(body_text, '')) = ''"
+_BODILESS_INDEX = "CREATE INDEX IF NOT EXISTS idx_messages_bodiless ON messages(account) WHERE " + _BODILESS
+_BODILESS_ACCOUNTS_SQL = "SELECT DISTINCT account FROM messages WHERE " + _BODILESS + " AND account <> ''"  # noqa: S608
+
 # A message with a body and no summary yet. The index and the query must say it in the same words, or SQLite reads the
 # whole table instead.
 _UNSUMMARISED = "TRIM(COALESCE(body_text, '')) <> '' AND TRIM(COALESCE(summary, '')) = ''"

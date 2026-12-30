@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 # did when the whole store lived in one module.
 from bento import store
 
-from ._constants import _UNSUMMARISED_INDEX
+from ._constants import _BODILESS_INDEX, _UNSUMMARISED_INDEX
 from ._lock import StoreLock
 from ._search import _slack_cid_from_permalink
 from ._search_index import ensure_rows, forget_deleted
@@ -344,6 +344,7 @@ class StoreBase(_Base):
         )
         # The summariser asks every few seconds and nearly always finds nothing. Holds only the rows still waiting.
         self._conn.execute(_UNSUMMARISED_INDEX)
+        self._conn.execute(_BODILESS_INDEX)
 
     def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is

@@ -862,6 +862,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var created = []; // {n, cid, letters} for the last messages LinkedIn confirmed creating in this tab
   var createdCount = 0; // how many it ever did, each one's ``n``
   var CREATED_KEPT = 20;
+  var changes = []; // {n, verb, category, names} for the last changes to conversations LinkedIn accepted in this tab
+  var changeCount = 0; // how many it ever did, each one's ``n``
+  var CHANGES_KEPT = 20;
   var rowsSeen = Object.create(null); // for bentoLiFollowRows
   var selfId = "";
   var selfProven = false; // from the page itself, not the best guess
@@ -908,6 +911,39 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     while (messages.size > MAX_MESSAGES) messages.delete(messages.keys().next().value);
   }
 
+  // His own change to conversations, accepted by LinkedIn: {url, body}. A read mark is {entities: {<conversation urn>:
+  // {patch: {$set: {read}}}}}; archiving adds the category ARCHIVE to the conversationUrns, and moving back removes it.
+  function hearChange(call) {
+    var body = JSON.parse(call.body || "{}");
+    var entities = body.entities || {};
+    for (var urn in entities) {
+      var marked = convNodes[bentoLiThreadIdFromUrn(urn)];
+      var set = ((entities[urn] || {}).patch || {}).$set || {};
+      if (marked && typeof set.read === "boolean") bentoLiMergeConversation(marked, { read: set.read, unreadCount: set.read ? 0 : 1 });
+    }
+    if (body.entities) return;
+    var verb = (/[?&]action=(\w+)/.exec(call.url) || [])[1] || "";
+    changes.push({ n: ++changeCount, verb: verb, category: body.category || "", names: decodeURIComponent(call.url) + " " + call.body });
+    if (changes.length > CHANGES_KEPT) changes.shift();
+    if (verb !== "addCategory" && verb !== "removeCategory") return;
+    (body.conversationUrns || []).forEach(function (each) {
+      var conv = convNodes[bentoLiThreadIdFromUrn(each)];
+      if (!conv) return;
+      var others = (conv.categories || []).filter(function (c) { return c !== body.category; });
+      conv.categories = verb === "addCategory" ? others.concat(body.category) : others;
+    });
+  }
+
+  // Whether LinkedIn accepted this change to this conversation after the first ``since`` changes. Its call to delete
+  // one isn't known by name: any change to it that isn't a mark or a category will do.
+  function accepted(verb, cid, since) {
+    return changes.some(function (c) {
+      if (c.n <= since || c.names.indexOf(cid) < 0) return false;
+      if (verb === "delete") return !/Category$/.test(c.verb);
+      return c.category === "ARCHIVE" && c.verb === (verb === "archive" ? "addCategory" : "removeCategory");
+    });
+  }
+
   // Only same-window messages carrying our tag are accepted; one that doesn't parse is counted, never thrown.
   window.addEventListener("message", function (e) {
     var d = e.data;
@@ -917,20 +953,13 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     var json;
     try {
       json = JSON.parse(d.body);
+      if (d.kind === "marked") hearChange(json);
     } catch (err) {
       void err;
       parseFailures++;
       return;
     }
-    if (d.kind === "marked") {
-      // His own change to conversations: {entities: {<conversation urn>: {patch: {$set: {read}}}}}.
-      var entities = json.entities || {};
-      for (var urn in entities) {
-        var conv = convNodes[bentoLiThreadIdFromUrn(urn)];
-        var set = ((entities[urn] || {}).patch || {}).$set || {};
-        if (conv && typeof set.read === "boolean") bentoLiMergeConversation(conv, { read: set.read, unreadCount: set.read ? 0 : 1 });
-      }
-    } else {
+    if (d.kind !== "marked") {
       if (!selfProven) {
         var sure = bentoLiSelfIdFromDistance(json);
         selfId = sure || selfId || bentoLiResolveSelfId(json);
@@ -1096,6 +1125,10 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     bubbles: bubbles,
     created: created,
     createdCount: function () { return createdCount; },
+    accepted: accepted,
+    changeCount: function () { return changeCount; },
+    knows: function (cid) { return !!convNodes[cid]; },
+    forget: function (cid) { delete convNodes[cid]; },
     timeOf: function (urn) { return messages.has(urn) ? messages.get(urn).ts : Infinity; },
     conversationOf: function (urn) { return messages.has(urn) ? messages.get(urn).cid : ""; },
     messagesIn: function (cid) { return Array.from(messages.values()).filter(function (m) { return m.cid === cid; }); }
