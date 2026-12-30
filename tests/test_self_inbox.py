@@ -228,3 +228,22 @@ def test_collected_history_from_a_contact_is_never_unread(store: Store) -> None:
     bubble = {"source": "messages", "source_message_id": "Mcid_a_1", "source_thread_id": "cid_a", "from_name": "Alex"}
     store.upsert_messages(MESSAGES_ACCOUNT, [IngestMessage.from_json(bubble, "messages")])
     assert not any(row.unread for row in store.list_threads(source="messages"))
+
+
+def test_a_text_conversation_under_his_own_name_is_his_unless_someone_else_speaks_in_it(store: Store) -> None:
+    sent = IngestMessage(
+        source="gmail", source_message_id="g1", from_name="Jordan Lee", from_address=_GMAIL, to="a@example.com"
+    )
+    store.upsert_account("gmail", _GMAIL)
+    store.upsert_messages(_GMAIL, [sent])
+
+    def named(thread: str, mid: str, **over: str) -> IngestMessage:
+        line = _chat(f"{mid[0]}{thread}_{mid}", source="messages", thread=thread, from_address="self", to="Jordan Lee")
+        return replace(line, **over)
+
+    store.upsert_messages(MESSAGES_ACCOUNT, [named("own", "Lx"), named("own", "M1")])
+    # A namesake who has answered, in this batch or before it, is a contact.
+    theirs = {"from_name": "Jordan Lee", "from_address": "", "to": ""}
+    store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx"), named("son", "M2", **theirs)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx", snippet="later", body_text="later")])
+    assert _inbox_ids(store, "messages") == {"messages:own"}

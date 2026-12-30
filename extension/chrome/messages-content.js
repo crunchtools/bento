@@ -856,7 +856,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
       row: link && { cid: pane.cid, name: name, group: !!q(item, "mws-group-avatar"), shared: sameName.length > 1 },
       selected: Array.prototype.map.call(
         document.querySelectorAll("a[data-e2e-conversation].selected, a[data-e2e-conversation][aria-selected='true']"),
-        function (a) { return attr(a, "data-e2e-conversation"); }
+        rowId
       ),
       pane: pane, proven: proven, composer: attr(composerEl(), "aria-label"), now: Date.now()
     });
@@ -1166,6 +1166,9 @@ function bentoMsgWalkHistory(env, convs, marks) {
       bubbles: bubbles,
       unproven: unproven,
       seen: {
+        openInAttributes: document.querySelectorAll("a[data-e2e-conversation='" + openConvId().replace(/[^\w=%.-]/g, "") + "']").length,
+        openInLinks: rowFor(openConvId()) ? 1 : 0,
+        openIsNew: openConvId() === "new" ? 1 : 0,
         selectedRows: document.querySelectorAll("a[data-e2e-conversation].selected").length,
         composerNamesSomeone: BENTO_MSG_COMPOSER_RE.test(attr(composerEl(), "aria-label")) ? 1 : 0
       },
@@ -1557,9 +1560,15 @@ function bentoMsgWalkHistory(env, convs, marks) {
     return err;
   }
 
+  // A list row's conversation, from its link: the same id its Bento thread carries. Its data attribute only
+  // stands in for a missing link.
+  function rowId(a) {
+    return bentoMsgConvIdFromHref(attr(a, "href")) || attr(a, "data-e2e-conversation");
+  }
+
   function rowFor(cid) {
     var rows = document.querySelectorAll("a[data-e2e-conversation]");
-    for (var i = 0; i < rows.length; i++) if (attr(rows[i], "data-e2e-conversation") === cid) return rows[i];
+    for (var i = 0; i < rows.length; i++) if (rowId(rows[i]) === cid) return rows[i];
     return null;
   }
 
@@ -1592,7 +1601,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
     return Array.prototype.map.call(document.querySelectorAll("a[data-e2e-conversation]"), function (a) {
       var item = a.closest("mws-conversation-list-item") || a;
       return {
-        cid: attr(a, "data-e2e-conversation"),
+        cid: rowId(a),
         latest: bentoMsgHash(text(q(item, "mws-conversation-snippet"))),
         unread: attr(a, "data-e2e-is-unread") === "true"
       };

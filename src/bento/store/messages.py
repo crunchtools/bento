@@ -189,6 +189,24 @@ class MessagesMixin(_Base):
             _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
         )
 
+    def _own_text_threads_locked(self, messages: list[IngestMessage], self_name: str) -> set[str]:
+        """The Google Messages threads in this batch that are Scott texting himself (a2819). The page names that
+        conversation "You", or after his own contact card. A name alone proves nothing, a contact can share it,
+        so a thread where anyone else has said a line, here or in the store, is never his. The list row ("L…")
+        is a preview, not someone speaking."""
+        named = {
+            f"messages:{m.source_thread_id}"
+            for m in messages
+            if m.source == "messages" and m.from_address == "self" and m.to.strip().casefold() == self_name.casefold()
+        }
+        for m in messages:
+            if m.source == "messages" and m.from_address != "self" and not (m.source_message_id or "").startswith("L"):
+                named.discard(f"messages:{m.source_thread_id}")
+        others = (
+            "SELECT 1 FROM messages WHERE thread_id = ? AND from_address != 'self' AND message_id LIKE 'messages:M%'"
+        )
+        return {tid for tid in named if self._conn.execute(others + " LIMIT 1", (tid,)).fetchone() is None}
+
     def _misfiled_messages_threads_locked(self, account: str, messages: list[IngestMessage]) -> set[str]:
         """The Google Messages threads in this batch whose bubbles already belong to a DIFFERENT stored
         conversation (a2819). A bubble id is ``messages:M<conversation>_<suffix>`` and the suffix hashes
@@ -238,8 +256,15 @@ class MessagesMixin(_Base):
         received_at = datetime.now(UTC).isoformat()
         threads: set[str] = set()
         new_count = 0
+        # Read before the lock, which self_identity() takes itself.
+        text_self_name = (
+            self.self_identity()["name"]
+            if any(m.source == "messages" and m.from_address == "self" for m in messages)
+            else ""
+        )
         with self._lock:
             misfiled = self._misfiled_messages_threads_locked(account, messages)
+            own_texts = self._own_text_threads_locked(messages, text_self_name) if text_self_name else set()
             stored = 0
             for message in messages:
                 message_id = derive_message_id(account, message)
@@ -290,6 +315,8 @@ class MessagesMixin(_Base):
                 # received text as 'me' like Gmail. A Slack DM/group DM is left for the API backfill and
                 # the one-off migration to name from resolved members. See _derive_chat_to_line.
                 to_line = _derive_chat_to_line(message.source, chip, from_address, to_line)
+                if from_address == "self" and thread_id in own_texts:
+                    to_line = "me"
                 # Source permalink ('Open in Slack'): preserve-on-empty, so a reply re-scrape that
                 # carries none never blanks a permalink an earlier search match supplied.
                 permalink = _keep(projected.permalink, existing, "permalink")

@@ -33,7 +33,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   };
   const rows = () => convs.map((c) => {
     const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)] });
-    const link = node({ "data-e2e-conversation": c.cid, href: "/web/conversations/" + c.cid, "data-e2e-is-unread": String(!!c.unread) });
+    const link = node({ "data-e2e-conversation": c.attrId || c.cid, href: "/web/conversations/" + c.cid, "data-e2e-is-unread": String(!!c.unread) });
     item.querySelector = ((q) => (sel) => (sel === "a[href]" ? link : q(sel)))(item.querySelector);
     link.closest = () => item;
     link.click = () => { page.clicked.push(c.cid); page.open(c.cid); };
@@ -313,4 +313,11 @@ test("a photo with no words is stored as Photo at the time of the text above it,
   assert.deepEqual(rest, [], "a photo with nothing above to date it waits for a later look");
   assert.deepEqual([photo.body_text, photo.ts], ["Photo", text.ts]);
   assert.deepEqual(JSON.parse(JSON.stringify(text.reactions)), [{ emoji: "👍", count: 2 }]);
+});
+
+test("a row whose data attribute differs from its link is still known by its link", async () => {
+  const page = await openPage([{ cid: "a", attrId: "other", name: "Alex", last: "hi", ids: ["m1"] }]);
+  page.sync();
+  await page.run(1000);
+  assert.deepEqual(page.filed(), ["a:hi m1"]);
 });
