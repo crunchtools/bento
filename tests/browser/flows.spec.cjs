@@ -948,6 +948,14 @@ test("flow 22: a text that didn't go says why and survives a reload, and Retry s
   await expect(bubble).toHaveCount(0);
   await input.press("Enter");
   await deliver({ ok: false, error: "not sent" });
+  await expect(bubble).toContainText("Not sent: not sent");
+  await input.fill("second text"); // written while the first still sits there unsent
+  await input.press("Enter");
+  await expect.poll(async () => (await api("/api/drafts")).drafts.map((d) => [d.body, d.state]))
+    .toEqual(expect.arrayContaining([["on my way", "draft"], ["second text", "queued"]]));
+  const second = (await api("/api/drafts")).drafts.find((d) => d.body === "second text");
+  await page.evaluate((id) => fetch(`/api/drafts/${id}`, { method: "DELETE" }), second.id);
+  await page.reload();
   await bubble.getByRole("button", { name: "Retry" }).click();
   await deliver({ ok: true });
   await expect(bubble).toContainText("Sent");

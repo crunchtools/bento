@@ -333,3 +333,24 @@ test("drainSends: a text with no Google Messages tab open fails plainly and neve
   assert.deepEqual(reports.map((r) => [r.id, r.ok, r.retry]), [[5, false, false]]);
   assert.match(reports[0].error, /not sent$/);
 });
+
+test("sendMessagesDraft: hands the text to the open tab once and passes on its answer; silence is never retried", async () => {
+  const send = async (answer) => {
+    const worker = loadWorker([{ id: 4 }], {});
+    const sent = [];
+    worker.setTimeout = (fn, ms) => setTimeout(fn, Math.min(ms, 20));
+    worker.chrome.tabs.sendMessage = (tabId, message, callback) => {
+      if (message.type === "BENTO_PING") { callback({ ok: true }); return; }
+      sent.push([tabId, message.type, message.draft.id]);
+      if (answer) callback(answer);
+    };
+    const reply = await worker.sendMessagesDraft({ id: 5, body: "hi" });
+    assert.deepEqual(sent, [[4, "BENTO_SEND_MESSAGES", 5]]);
+    return reply;
+  };
+  const waiting = { ok: false, retry: true, error: "waiting" };
+  assert.equal(await send(waiting), waiting);
+  const silent = await send(null);
+  assert.deepEqual([silent.ok, !!silent.retry], [false, false]);
+  assert.match(silent.error, /check it before trying again/);
+});

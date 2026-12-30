@@ -92,7 +92,11 @@
     drawTextSends(tid);
     try {
       if (!send.id) {
-        send.id = (await postJSON("/api/drafts", { kind: "reply", thread_id: tid, body: send.body })).id;
+        // "compose", not "reply": each text is its own draft, and an unsent one must never be picked up again
+        // in its place, or his old words would go out instead of these.
+        const draft = await postJSON("/api/drafts", { kind: "compose", thread_id: tid, body: send.body });
+        if (draft.body !== send.body) throw new Error("the draft holds other words");
+        send.id = draft.id;
       }
       const armed = await postJSON("/api/drafts/" + send.id + "/arm", {});
       await postJSON("/api/drafts/" + send.id + "/send", { token: armed.token });
