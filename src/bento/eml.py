@@ -28,7 +28,7 @@ from html.parser import HTMLParser
 log = logging.getLogger("bento.eml")
 
 #: The sources a message can come from; the inbox marks each item by its source.
-KNOWN_SOURCES = ("gmail", "slack", "messages", "messenger")
+KNOWN_SOURCES = ("gmail", "slack", "messages", "messenger", "linkedin")
 DEFAULT_SOURCE = "gmail"
 
 #: The only image MIME types Bento accepts and serves for message photos. Passive raster formats only:

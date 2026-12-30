@@ -84,7 +84,7 @@ def _rebuilt(store: Store, mark: int) -> State:
 
 def _conversation(store: Store, source: str) -> str:
     """One conversation whose messages differ in every way an action could flatten."""
-    prefix = {"messenger": "M77_", "messages": "M77_"}.get(source, "")
+    prefix = {"messenger": "M77_", "messages": "M77_", "linkedin": "M77_"}.get(source, "")
     ids = {"gmail": ["a1", "a2", "a3"], "slack": ["1700000001.000100", "1700000002.000100", "1700000003.000100"]}
     messages = [
         IngestMessage(
@@ -149,7 +149,10 @@ def _first_source_id(store: Store) -> str:
 
 
 def _do(store: Store, verb: str, thread: str) -> None:
-    assert _SPECIAL[verb](store, thread) if verb in _SPECIAL else store.perform_action(verb, thread)
+    if verb in _SPECIAL:
+        assert _SPECIAL[verb](store, thread)
+    else:  # LinkedIn refuses to delete a conversation unless Scott confirmed it
+        assert store.perform_action(verb, thread, confirm_live=thread.startswith("linkedin:"))
 
 
 def _as_before_the_history(store: Store) -> None:
@@ -169,6 +172,7 @@ _VERBS = [
         for verb in ("archive", "unarchive", "read", "unread", "mute", "unmute", "delete", "spam", "react")
     ),
     *(("slack", verb) for verb in ("archive", "unarchive", "trash", "read", "unread", "star", "react")),
+    *(("linkedin", verb) for verb in ("archive", "unarchive", "read", "unread", "mute", "unmute", "delete", "react")),
 ]
 _UNDO = {
     "archive": "unarchive",
@@ -338,7 +342,7 @@ def test_every_background_read_names_itself(store: Store) -> None:
 
 
 def _inbox(source: str, count: int) -> bytes:
-    prefix = "M9_" if source in ("messages", "messenger") else ""
+    prefix = "M9_" if source in ("messages", "messenger", "linkedin") else ""
     return json.dumps(
         {
             "source": source,
@@ -372,7 +376,7 @@ def _app(store: Store, tmp_path: Path) -> BentoApp:
     return BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
 
 
-@pytest.mark.parametrize("source", ["gmail", "slack", "messages", "messenger"])
+@pytest.mark.parametrize("source", ["gmail", "slack", "messages", "messenger", "linkedin"])
 def test_reading_an_unchanged_inbox_writes_no_history(store: Store, tmp_path: Path, source: str) -> None:
     app = _app(store, tmp_path)
     store.upsert_account(source, _ME)

@@ -627,6 +627,67 @@ function bentoSlackRowUnread(row) {
   var activeSend = null;
   var activeAct = null;
 
+  // When Scott last typed or clicked in this tab himself, and how often (Bento's own events are not trusted ones).
+  var lastUsed = 0;
+  var uses = 0;
+  ["keydown", "pointerdown", "wheel"].forEach(function (type) {
+    window.addEventListener(type, function (e) {
+      if (!e.isTrusted) return;
+      lastUsed = Date.now();
+      uses++;
+      if (type === "keydown") leftBehind.forEach(function (left) { left.typedThere(); });
+    }, { capture: true, passive: true });
+  });
+  var IN_USE_MS = 30000;
+  function inUse() {
+    return document.hasFocus() && Date.now() - lastUsed < IN_USE_MS;
+  }
+
+  // Put ``value`` in a message box in place of what it holds, or empty it. The typing goes to whatever has the
+  // focus, and a box Slack has taken off the page can't take it: so only once this box has it, checked in the same
+  // step. False when it hasn't, and nothing was touched. After emptying one, the focus goes back to where it was.
+  function replaceText(box, value) {
+    var before = document.activeElement;
+    box.focus();
+    if (!box.isConnected || !box.contains(document.activeElement)) return false;
+    document.execCommand("selectAll", false, null);
+    document.execCommand(value ? "insertText" : "delete", false, value || null);
+    if (!value && before && before !== box) before.focus();
+    return true;
+  }
+
+  // Bento's words in message boxes Scott had moved away from before they could be taken out. Slack keeps them there
+  // as his draft, so they are taken out when he next opens that conversation (``place``: its id, or a thread's root).
+  // Not once he has typed there, or Bento sends there again, or after an hour: from then on such words are his.
+  var LEFT_BEHIND_MS = 3600000;
+  var LEFT_BEHIND_AGAIN_MS = 1000; // between tries: a dialog may be keeping the focus, and must not be fought for it
+  var leftBehind = new Set();
+  function takeOutLater(place, body) {
+    var until = Date.now() + LEFT_BEHIND_MS;
+    var nextTry = 0;
+    var observer = new MutationObserver(look);
+    function isOpen() { return !bentoSlackThreadGuard(place, currentThreadRootTs(), conversationId()); }
+    function drop() {
+      observer.disconnect();
+      leftBehind.delete(left);
+    }
+    function look() {
+      if (Date.now() > until) { drop(); return; }
+      var box = isOpen() && slackComposer(bentoSlackWantsThread(place));
+      if (!box || !composerHasContent(box)) return; // Slack may not have put the words back yet
+      if (bentoSlackTextLanded(body, box.innerText, true)) {
+        if (Date.now() < nextTry) return;
+        nextTry = Date.now() + LEFT_BEHIND_AGAIN_MS;
+        if (!replaceText(box, "") || composerHasContent(box)) return; // still there: the next change tries again
+      }
+      drop();
+    }
+    var left = { place: place, drop: drop, typedThere: function () { if (isOpen()) drop(); } };
+    leftBehind.add(left);
+    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    look();
+  }
+
   // Send one draft through the page's composer: open -> typed -> pressed -> cleared. Every step is taken
   // when Slack's DOM changes, never on a page timer: Chrome slows timers in a hidden tab, by up to a
   // minute, which could let a send the worker had already reported as failed go out afterwards. The worker
@@ -640,26 +701,39 @@ function bentoSlackRowUnread(row) {
     var diag = { editorFound: 0, textVerified: 0, sendClicked: 0, composerCleared: 0 };
     var stage = "open";
     var box = null;
+    var place = want; // where it was typed: a draft from before ``want`` was filled in doesn't say
+    var landed = false; // whether any of the text showed in the box
+    var usesBefore = 0; // Scott's own use of the tab, up to when Bento typed
     var done = false;
     var stepping = false;
     var observer = new MutationObserver(function () { step(); });
 
-    function finish(ok, error) {
+    // ``maybe_sent``: Send may have been pressed, by Bento or by Scott, and nothing showed that it went. ``retry``:
+    // nothing was typed, and it is to be tried again later.
+    function finish(ok, error, retry) {
       if (done) return;
       done = true;
       observer.disconnect();
       if (activeSend === job) activeSend = null;
-      // Typed but never sent: take our own text back out, so it isn't left for Scott to send by accident.
-      if (stage === "typed" && box && bentoSlackTextLanded(body, box.innerText, composerHasContent(box))) {
-        replaceText("");
+      var reply = { ok: ok, error: error, diag: diag };
+      if (retry) reply.retry = true;
+      if (stage === "pressed" && !ok) reply.maybe_sent = true;
+      if (stage === "typed") {
+        // Take Bento's words back out, so they aren't left for Scott to send by accident. Never anything of his: the
+        // box holds the whole text, or, if he hasn't touched the tab since, a part of it. Otherwise it has been
+        // changed or emptied, and he may have sent them.
+        var has = composerHasContent(box);
+        var his = !bentoSlackTextLanded(body, box.innerText, has) &&
+          (uses !== usesBefore || bentoSlackTextCore(body).indexOf(bentoSlackTextCore(box.innerText)) < 0);
+        if (has ? his : landed) {
+          reply.error = "Slack's message box changed before Bento could press Send; check Slack before retrying";
+          reply.maybe_sent = true;
+        } else if (has && !(replaceText(box, "") && !composerHasContent(box))) {
+          reply.error = "Slack moved on while sending; nothing was sent, but its words may still be in that conversation's message box";
+          takeOutLater(place, body);
+        }
       }
-      respond({ ok: ok, error: error, diag: diag });
-    }
-
-    function replaceText(value) {
-      box.focus();
-      document.execCommand("selectAll", false, null);
-      document.execCommand(value ? "insertText" : "delete", false, value || null);
+      respond(reply);
     }
 
     function advance() {
@@ -682,12 +756,16 @@ function bentoSlackRowUnread(row) {
         box = slackComposer(wantsThread);
         if (!box) return;
         diag.editorFound = 1;
+        if (inUse()) { finish(false, "Slack is in use", true); return; }
         if (composerHasContent(box) && !bentoSlackTextLanded(body, box.innerText, true)) {
           finish(false, "that Slack conversation has unsent text in it; send or clear it in Slack first");
           return;
         }
+        if (!replaceText(box, body)) return;
         stage = "typed";
-        replaceText(body);
+        place = want || conversationId();
+        landed = composerHasContent(box);
+        usesBefore = uses;
       }
       if (slackComposer(wantsThread) !== box) { finish(false, "Slack moved while sending; nothing was sent"); return; }
       if (!bentoSlackTextLanded(body, box.innerText, composerHasContent(box))) return;
@@ -718,19 +796,13 @@ function bentoSlackRowUnread(row) {
       cancel: function () { finish(false, bentoSlackStageError(stage)); }
     };
     activeSend = job;
+    leftBehind.forEach(function (left) { if (left.place === want) left.drop(); });
     observer.observe(document.documentElement, {
       childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ["aria-disabled", "disabled", "data-qa"]
     });
     step();
   }
-
-  // When Scott last typed or clicked in this tab himself (Bento's own events are not trusted ones).
-  var lastUsed = 0;
-  ["keydown", "pointerdown", "wheel"].forEach(function (type) {
-    window.addEventListener(type, function (e) { if (e.isTrusted) lastUsed = Date.now(); }, { capture: true, passive: true });
-  });
-  var IN_USE_MS = 30000;
 
   // Slack draws a message's toolbar only while the pointer is over its content. False when it has none yet.
   function hoverMessage(message) {
@@ -775,9 +847,11 @@ function bentoSlackRowUnread(row) {
   // Mark the open conversation ``cid`` read or unread, driven by Slack's DOM changes like a send.
   // Read: opening it is what marks it, so wait until it is drawn and its sidebar row agrees. Unread: the
   // newest message's own menu, More actions > Mark unread. That menu also holds Delete, so only the one
-  // control named mark_unread, and labelled so, is ever clicked.
+  // control named mark_unread, and labelled so, is ever clicked. The menu closing proves nothing: it is done when
+  // the sidebar shows the conversation unread. Slack may draw the open one as read all the same, so then this says
+  // that it ``clicked``, and the worker looks again from somewhere else.
   function runSlackMark(id, cid, read, deadline, respond) {
-    var diag = { menuOpened: 0, marked: 0 };
+    var diag = { menuOpened: 0, clicked: 0, marked: 0 };
     var stage = "open";
 
     function newestMessage() {
@@ -799,21 +873,27 @@ function bentoSlackRowUnread(row) {
       }
       var item = document.querySelectorAll('[data-qa="mark_unread"]');
       if (stage === "clicked") {
-        if (item.length) return; // Slack closes the menu when it takes the click
-        diag.marked = 1;
-        finish(true, "");
+        if (item.length) return; // the menu is still open
+        diag.marked = sidebarUnread(cid) === true ? 1 : 0;
+        finish(diag.marked === 1, diag.marked ? "" : "Slack didn't show it unread");
         return;
       }
       if (stage === "menu") {
         if (!item.length) return;
         if (item.length > 1 || !/^mark unread/i.test(text(item[0]))) { finish(false, "Slack's Mark unread control wasn't recognised"); return; }
         diag.menuOpened = 1;
+        diag.clicked = 1;
         stage = "clicked";
         item[0].click();
         return;
       }
       var more = q(newest, '[data-qa="more_message_actions"]');
-      if (more) { stage = "menu"; more.click(); return; }
+      if (more) {
+        if (item.length) return; // a menu that is already open is another message's
+        stage = "menu";
+        more.click();
+        return;
+      }
       if (stage === "open") {
         if (hoverMessage(newest)) stage = "hovered";
       }
@@ -888,7 +968,7 @@ function bentoSlackRowUnread(row) {
     if (message.type === "BENTO_SLACK_LOOK") {
       sendResponse({ open: conversationId() === message.cid, unread: sidebarUnread(message.cid),
         sized: window.innerWidth > 0 && window.innerHeight > 0,
-        reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || (document.hasFocus() && Date.now() - lastUsed < IN_USE_MS) });
+        reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || inUse() });
       return;
     }
     if (message.type === "BENTO_SLACK_MARK") {

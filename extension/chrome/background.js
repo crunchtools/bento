@@ -74,6 +74,9 @@ const MESSAGES_MATCH = "https://messages.google.com/*";
 // web client -- no archive, no mark-read, no send -- so it is deliberately absent from drainActions.
 // Unlike Messages there is no pairing to evict (#46), so reloading its tab is safe, like Slack's.
 const MESSENGER_MATCH = "https://www.messenger.com/*";
+// LinkedIn is read from the data its own page loads, and driven for what Scott does in Bento (onLinkedinTab).
+// Like Messenger there is no pairing to evict, so reloading its tab is safe.
+const LINKEDIN_MATCH = "https://www.linkedin.com/messaging/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
@@ -121,6 +124,11 @@ const SLACK_SETTLE_MS = 2500;
 const SLACK_RETURN_TIMEOUT_MS = 10000;
 // A read/unread mark or a reaction, once the conversation is open.
 const SLACK_ACT_TIMEOUT_MS = 15000;
+// A Slack send that had to wait is tried again this soon, not at the next alarm. Under the 30s after which Chrome
+// may stop an idle worker.
+const SLACK_SEND_AGAIN_MS = 20000;
+// How often, a second apart, to look for a conversation just marked unread in the sidebar of a page that has just loaded.
+const SLACK_UNREAD_LOOKS = 10;
 const SENDS_REPORT_PATH = "/api/sends/report";
 
 const BODIES_PENDING_ACCOUNTS_PATH = "/api/bodies/pending-accounts";
@@ -288,6 +296,8 @@ const MESSAGES_ACCOUNT = "messages";
 // The one Messenger account (matches messenger-content.js MESSENGER_ACCOUNT and the server's account
 // id). Read-only: it is never drained to a tab, so it only ever names the account for the filter below.
 const MESSENGER_ACCOUNT = "messenger";
+// The one LinkedIn account (matches linkedin-content.js LINKEDIN_ACCOUNT and the server's account id).
+const LINKEDIN_ACCOUNT = "linkedin";
 
 // What ``start(done)`` hands to done, or ``otherwise`` when it hasn't within ``ms``: a stuck tab never holds the queue.
 function within(ms, otherwise, start) {
@@ -1028,7 +1038,7 @@ async function drainActionsOnce() {
   if (!accounts.length) return;
   try {
     // Gmail accounts drain in their own signed-in Gmail tabs; the Messages and Messenger accounts drain in
-    // the tab Scott already has open (their own apply path). A skipped account's actions stay queued (held), never fetched, so a
+    // the tab Scott already has open (their own apply path), and so does LinkedIn. A skipped account's actions stay queued (held), never fetched, so a
     // closed tab never fails them (the hold contract).
     const gmailAccounts = accounts.filter((a) => a.indexOf("@") >= 0);
     if (gmailAccounts.length) {
@@ -1052,8 +1062,9 @@ async function drainActionsOnce() {
       // not one tab for the whole batch -- is what makes the writes land (a2795 live-QE #12).
       await drainMessengerActions(MESSENGER_ACCOUNT);
     }
+    if (accounts.includes(LINKEDIN_ACCOUNT)) await drainLinkedinActions();
     // What is left is a Slack workspace. Last, because each mark waits on Slack loading a conversation.
-    const chatAccounts = [MESSAGES_ACCOUNT, MESSENGER_ACCOUNT];
+    const chatAccounts = [MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT];
     for (const address of accounts.filter((a) => a.indexOf("@") < 0 && !chatAccounts.includes(a))) {
       await drainSlackActions(address);
     }
@@ -1224,11 +1235,11 @@ async function pokeSlack(type, account) {
   return taken;
 }
 
-// The Messenger drafts whose words a tab has said it is about to type. The page waits for this answer before it
+// The Messenger and LinkedIn drafts whose words a tab has said it is about to type. The page waits for this answer before it
 // types, so a draft that isn't here was never typed.
 const typedDrafts = new Set();
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-  if (!message || message.type !== "BENTO_MSGR_TYPING") return;
+  if (!message || (message.type !== "BENTO_MSGR_TYPING" && message.type !== "BENTO_LI_TYPING")) return;
   typedDrafts.add(message.id);
   sendResponse({ ok: true });
 });
@@ -1382,34 +1393,46 @@ async function slackSendViaTab(tabId, draft, deadline) {
   if (answer.absent && (await injectSlackScripts(tabId))) answer = await messageTab(tabId, message, timeoutMs);
   if (answer.absent) return { ok: false, error: "Slack tab unreachable; nothing was sent" };
   const resp = answer.resp;
-  if (!resp) return { ok: false, error: "no answer from the Slack tab; check Slack before retrying" };
-  return { ok: !!resp.ok, error: resp.error || "", diag: resp.diag, maybe_sent: maybeSent(resp) };
+  if (!resp) return { ok: false, maybe_sent: true, error: "no answer from the Slack tab; check Slack before retrying" };
+  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), diag: resp.diag };
 }
 
 // Send one Slack draft (best-effort, verifies, fails safe). Bento opens the draft's conversation in the
 // Slack tab itself -- Scott never pre-opens a thread -- has the content script type and send it, then
 // returns the tab to where it was. A send that does not confirm within SLACK_SEND_TIMEOUT_MS is CALLED
 // OFF in the tab, not merely given up on here, and goes back to a draft with the reason: a message
-// reported as failed must not go out later, when Scott may already have retried it.
+// reported as failed must not go out later, when Scott may already have retried it. ``retry``: Slack was in use or
+// being read, so nothing was typed and the draft waits. ``maybe_sent``: it may have gone out, and nothing showed that
+// it did.
 async function sendSlackDraft(draft) {
   const sent = await onSlackTab((visit) => sendOnSlackTab(draft, visit));
+  if (sent.retry) sendAgainSoon();
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
   if (!sent.ok || !draft.slack_conv_id || !(isThread || draft.slack_channel === draft.slack_conv_id)) return sent;
   // Have it read back into Bento, and anything new with it. The conversation is written down first: the tab is
   // on its way back to where it was, and the page that takes the request may not be the last (slack-api.js
-  // looks at the list each time it loads). Only ids are kept, until they are read. The message has gone out:
-  // whatever goes wrong here must not make it look unsent, or it would be sent again.
+  // looks at what is written down each time it loads, and strikes it out). Only ids are kept, until they are read.
+  // Each send is an entry of its own, since a list that worker and page both rewrote could lose one. The message has
+  // gone out: whatever goes wrong here must not make it look unsent, or it would be sent again.
   try {
-    const { bentoSlackSent = [] } = await chrome.storage.local.get("bentoSlackSent");
-    // One not read back within the hour is no longer looked for (SENT_KEEP_MS in slack-api.js), so it goes.
-    const waiting = bentoSlackSent.filter((s) => Date.now() - s.at < 3600000);
-    await chrome.storage.local.set({ bentoSlackSent: waiting.concat({ account: draft.account,
-      cid: draft.slack_conv_id, root: isThread ? draft.slack_channel : "", at: Date.now() }) });
+    const at = Date.now();
+    await chrome.storage.local.set({ ["bentoSlackSent:" + draft.id + ":" + at]: { account: draft.account,
+      cid: draft.slack_conv_id, root: isThread ? draft.slack_channel : "", at: at } });
   } catch (err) {
     workerDiag("slack-readback", { ok: false, error: String(err) }); // the next light read may still find it
   }
   readSlackLightly(draft.account);
   return sent;
+}
+
+// Try the sends that had to wait again shortly: one look for all of them.
+let sendingAgain = null;
+function sendAgainSoon() {
+  if (sendingAgain) return;
+  sendingAgain = setTimeout(() => {
+    sendingAgain = null;
+    drainSends();
+  }, SLACK_SEND_AGAIN_MS);
 }
 
 // Ask for the light read once the Slack tab is free: a send or a mark moving it would cut the read off.
@@ -1426,7 +1449,11 @@ async function sendOnSlackTab(draft, visit) {
   };
   const finish = (r) => {
     workerDiag("slack-send", Object.assign(diag, r.diag));
-    return { ok: r.ok, error: r.error || "", retry: false, maybe_sent: maybeSent(r) };
+    return { ok: r.ok, error: r.error || "", retry: !!r.retry, maybe_sent: maybeSent(r) };
+  };
+  const hold = (reason) => {
+    diag.hold = SLACK_HOLDS[reason];
+    return finish({ ok: false, retry: true, error: reason });
   };
   const deadline = Date.now() + SLACK_SEND_TIMEOUT_MS; // finding the tab counts too
   const conv = draft.slack_conv_id || "";
@@ -1441,12 +1468,14 @@ async function sendOnSlackTab(draft, visit) {
   if (isThread && look && !look.sized) {
     return finish({ ok: false, error: "Slack can't open a thread in a tab that hasn't been shown yet; open the Slack tab once, then send again" });
   }
+  if (look && look.busy) return hold("Slack is in use");
   const priorUrl = tab.url || "";
   const team = slackWorkspaceOf(priorUrl);
   diag.teamFound = team ? 1 : 0;
   const target = slackDeepLink(team, draft);
   const openConv = ((priorUrl.match(/\/client\/[^/]+\/([A-Z0-9]+)/i) || [])[1] || "");
   const navigated = !!target && (isThread || openConv !== conv);
+  if (navigated && look && look.reading) return hold("Slack is being read"); // going elsewhere would cut the read off
 
   const drive = async () => {
     if (navigated) {
@@ -1465,7 +1494,7 @@ async function sendOnSlackTab(draft, visit) {
   if (!r) {
     chrome.tabs.sendMessage(tab.id, { type: "BENTO_CANCEL_SLACK", job: "send", id: draft.id }, () => { void chrome.runtime.lastError; });
     r = await Promise.race([sending, sleep(SLACK_CANCEL_GRACE_MS)])
-      || { ok: false, error: "Slack send timed out; check Slack before retrying" };
+      || { ok: false, maybe_sent: true, error: "Slack send timed out; check Slack before retrying" };
   }
   if (navigated && priorUrl) visit.returning = returnSlackTab(tab.id, conv, priorUrl, r.ok);
   return finish(r);
@@ -1478,7 +1507,8 @@ const SLACK_REACTION_NAMES = { "\u{1F44D}": "+1", "\u2764": "heart", "\u{1F602}"
 // Why a try was held, as the number the diagnostic carries.
 const SLACK_HOLDS = { "no open Slack tab": 1, "no answer from the Slack tab": 2, "Slack is in use": 3,
   "no Slack workspace open in the tab": 4, "Slack didn't finish loading": 5, "Slack went quiet": 6,
-  "Slack didn't take it in time": 7, "waiting: open the Slack tab in Chrome once": 8, "Slack is being read": 9 }; // "waiting: " is shown to Scott
+  "Slack didn't take it in time": 7, "waiting: open the Slack tab in Chrome once": 8, "Slack is being read": 9,
+  "waiting: Slack only shows a conversation as unread once another one is open": 10 }; // "waiting: " is shown to Scott
 
 // Do in Slack one thing done in Bento: mark a DM or group DM read or unread, or add or remove a reaction.
 // All of them need the conversation open, so the tab is taken there and back. It is left alone when Slack
@@ -1513,6 +1543,8 @@ async function actOnSlackTab(action, visit) {
     return finish({ ok: true });
   }
   const priorUrl = tab.url || "";
+  let left = null;
+  const leave = () => left || (left = returnSlackTab(tab.id, conv, priorUrl, true)); // once, whoever asks first
   // A message to react to is opened as a thread, its own if it isn't in one: that shows it however old it is, and
   // its conversation beside it, which is where the page reacts when the message is drawn there.
   // Slack's link to a message in its conversation won't do, since Slack ignores it when its last view was To-dos.
@@ -1523,7 +1555,7 @@ async function actOnSlackTab(action, visit) {
     if (look.reading) return hold("Slack is being read"); // going elsewhere would cut the read off
     diag.navIssued = 1;
     if (!(await navigateTab(tab.id, target, SLACK_SEND_TIMEOUT_MS))) return hold("Slack didn't finish loading");
-    if (reacting || !look.open) visit.returning = visit.done.then(() => returnSlackTab(tab.id, conv, priorUrl, true));
+    if (reacting || !look.open) visit.returning = visit.done.then(leave);
   }
   const request = reacting
     ? { type: "BENTO_SLACK_REACT", cid: conv, root: root, ts: action.source_message_id,
@@ -1538,11 +1570,33 @@ async function actOnSlackTab(action, visit) {
   }, SLACK_ACT_TIMEOUT_MS);
   const { resp } = await asked;
   clearTimeout(callOff);
+  if (resp && !resp.ok && resp.diag && resp.diag.clicked) {
+    // Mark unread was clicked, and Slack doesn't show it: it may draw the conversation it is on as read all the same.
+    // So the tab goes back first, and then the sidebar has the last word.
+    Object.assign(diag, resp.diag);
+    if (visit.returning) await leave();
+    const shown = await slackShowsUnread(tab.id, conv, visit.returning ? SLACK_UNREAD_LOOKS : 1);
+    if (shown.unread === true) return finish({ ok: true, diag: { marked: 1 } });
+    if (shown.open) return hold("waiting: Slack only shows a conversation as unread once another one is open");
+    return finish({ ok: false, error: "Slack didn't show it unread" }); // Bento tries it again, a few times
+  }
   if (resp && !resp.calledOff) return finish(resp);
   if (resp) Object.assign(diag, resp.diag);
   diag.strayed = (await tabUrl(tab.id)).indexOf("/" + conv) === -1 ? 1 : 0; // Slack opened something else
   if (!resp) return hold("Slack went quiet");
   return hold(reacting && !look.sized ? unseen : "Slack didn't take it in time");
+}
+
+// What a Slack page says of a conversation, asked until its sidebar shows it unread or ``looks`` have been had: a page
+// that has just loaded takes a moment to draw it.
+async function slackShowsUnread(tabId, conv, looks) {
+  let look = {};
+  for (let i = 0; i < looks; i += 1) {
+    if (i) await sleep(1000);
+    look = (await messageTab(tabId, { type: "BENTO_SLACK_LOOK", cid: conv }, PING_TIMEOUT_MS)).resp || {};
+    if (look.unread === true || look.open) break;
+  }
+  return look;
 }
 
 // Sends, marks and reactions all drive the one Slack tab, so they take turns, and a turn lasts until the tab is back
@@ -1589,9 +1643,11 @@ async function drainSlackActions(address) {
   }
 }
 
-// Put the Slack tab back where it was, unless Scott has since moved it somewhere else himself.
+// Put the Slack tab back where it was, unless Scott has since moved it somewhere else himself, or is using it there.
 async function returnSlackTab(tabId, conv, priorUrl, sent) {
   if (sent) await sleep(SLACK_SETTLE_MS);
+  const { resp } = await messageTab(tabId, { type: "BENTO_SLACK_LOOK", cid: conv }, PING_TIMEOUT_MS);
+  if (resp && resp.busy) return;
   if ((await tabUrl(tabId)).indexOf("/" + conv) !== -1) await navigateTab(tabId, priorUrl, SLACK_RETURN_TIMEOUT_MS);
 }
 
@@ -1659,7 +1715,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 });
 
 // How many days back Bento keeps an account's messages (0 = all of them), or null when it can't say: the
-// account is new, or Bento is down. The Slack history search asks before every run.
+// account is new, or Bento is down. The Slack history search and the LinkedIn history walk ask before every run.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_LOOKBACK") return undefined;
   bentoFetch("/api/accounts").then((res) => res.json()).then((listed) => {
@@ -1754,6 +1810,113 @@ chrome.runtime.onMessage.addListener(function (message) {
   return undefined;
 });
 
+// ---- LinkedIn -------------------------------------------------------------------------------------------
+// Everything Bento does on LinkedIn goes through a messaging tab Scott has open; none is ever opened. A job is handed
+// to one tab only: if that one falls silent, no other gets it, since a message may already have gone. The tab is
+// taken to the conversation, linkedin-actions.js does the job there, and the tab goes back.
+const LINKEDIN_THREADS = "https://www.linkedin.com/messaging/thread/";
+const LINKEDIN_LOAD_TIMEOUT_MS = 30 * 1000;
+const LINKEDIN_YIELD_MS = 20 * 1000; // how long the history walk may take to give the tab up
+const LINKEDIN_JOB_TIMEOUT_MS = 90 * 1000; // past linkedin-actions.js's own worst case: then the tab has died
+
+// Every LinkedIn tab whose script answers in time, as {tab, look: {open, busy, walking, front}}. One that doesn't
+// (Chrome froze it, or it runs an old script) can't be given anything. Asking changes nothing in the tab.
+async function lookAtLinkedinTabs() {
+  const tabs = (await chrome.tabs.query({ url: LINKEDIN_MATCH })).filter((t) => !t.discarded);
+  const looked = await Promise.all(tabs.map((tab) =>
+    messageTab(tab.id, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS).then(({ resp }) => ({ tab, look: resp }))));
+  return looked.filter((t) => t.look);
+}
+
+// Have one LinkedIn tab, and only one, go on collecting history: a free one, best not the tab on his screen. While
+// one is still at it nothing starts. The tabs themselves say so, so nothing goes stale when one is closed or Chrome
+// stops this worker. One pick at a time: a second poke must not ask before the first has told its tab.
+let linkedinPicking = false;
+async function startLinkedinWalk() {
+  if (linkedinPicking) return;
+  linkedinPicking = true;
+  try {
+    const tabs = await lookAtLinkedinTabs();
+    if (tabs.some((t) => t.look.walking)) return;
+    const free = tabs.filter((t) => t.look.open && !t.look.busy && !t.look.front).sort((a, b) => !!a.tab.active - !!b.tab.active);
+    for (const { tab } of free) {
+      const { resp } = await messageTab(tab.id, { type: "BENTO_LI_WALK", before: Date.now() + PING_TIMEOUT_MS }, PING_TIMEOUT_MS);
+      if (!resp || resp.started) return; // no answer: it may have started
+    }
+  } finally {
+    linkedinPicking = false;
+  }
+}
+
+// The LinkedIn tab to do a job in, or null: a free one with the conversation open, another free one, best not the tab
+// on his screen, then one walking through history, which is asked to give way, and only then one he is using.
+async function findLinkedinTab(cid) {
+  const rank = ({ tab, look }) => (look.walking ? 3 : look.busy ? 4 : look.open === cid ? 0 : tab.active ? 2 : 1);
+  const [best] = (await lookAtLinkedinTabs()).sort((a, b) => rank(a) - rank(b));
+  if (best && cid && best.look.walking) await messageTab(best.tab.id, { type: "BENTO_LI_LOOK", wanted: true }, PING_TIMEOUT_MS);
+  return best || null;
+}
+
+// Do one job, {draft} or {action}, in the LinkedIn tab, one at a time. Resolves {ok, retry, error}.
+let linkedinTurn = Promise.resolve();
+function onLinkedinTab(job) {
+  const turn = linkedinTurn.then(() => driveLinkedinTab(job)).catch((err) => {
+    console.warn("Bento: LinkedIn job failed", err);
+    return maybeOnLinkedin(job, "the LinkedIn tab stopped responding");
+  });
+  linkedinTurn = turn;
+  return turn;
+}
+
+// The answer when nobody knows what became of a job: a message may have gone out, so it is never sent again by itself.
+function maybeOnLinkedin(job, why) {
+  const answer = { ok: false, retry: false, error: why + "; check LinkedIn before trying again" };
+  return job.draft ? { ...answer, maybe_sent: true } : answer;
+}
+
+async function driveLinkedinTab(job) {
+  const cid = String((job.draft || job.action).thread_id || "").replace(/^linkedin:/, "");
+  const patience = Date.now() + LINKEDIN_YIELD_MS;
+  let found = await findLinkedinTab(cid);
+  while (found && found.look.busy && Date.now() < patience) {
+    await sleep(1000);
+    found = await findLinkedinTab(cid);
+  }
+  if (!found) return { ok: false, retry: true, error: "LinkedIn messaging isn't open in Chrome" };
+  if (!/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
+  if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
+  const tabId = found.tab.id;
+  const moved = found.look.open !== cid;
+  if (moved) {
+    const loaded = await navigateTab(tabId, LINKEDIN_THREADS + cid + "/", LINKEDIN_LOAD_TIMEOUT_MS);
+    const until = Date.now() + PING_TIMEOUT_MS * 4;
+    while (loaded && Date.now() < until && !(await messageTab(tabId, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS)).resp) await sleep(500);
+  }
+  if (job.draft) typedDrafts.delete(job.draft.id);
+  const { resp, lost } = await messageTab(tabId, { type: "BENTO_LI_RUN", job: job }, LINKEDIN_JOB_TIMEOUT_MS);
+  // A page load ends the script and loses the answer. An action is tried again, since it first looks whether it is
+  // already so. A message is only when the script is known to be gone and never came to typing it: a script that is
+  // merely slow could still send, and one that typed may have sent.
+  const again = !job.draft || (lost && !typedDrafts.has(job.draft.id));
+  const answer = resp || (again ? { ok: false, retry: true, error: "waiting for the LinkedIn tab to load" }
+    : maybeOnLinkedin(job, "no answer from the LinkedIn tab"));
+  workerDiag("linkedin-job", { kind_send: job.draft ? 1 : 0, moved: moved ? 1 : 0, ok: answer.ok ? 1 : 0, retry: answer.retry ? 1 : 0 });
+  // Back to where it was, unless Scott has used it meanwhile. (Archiving moves it on by itself.)
+  if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
+  return answer;
+}
+
+// With no LinkedIn tab open nothing is fetched, so the actions stay queued in Bento until there is one.
+async function drainLinkedinActions() {
+  if (!(await findLinkedinTab())) return;
+  const res = await bentoFetch(ACTIONS_PENDING_PATH + "?account=" + encodeURIComponent(LINKEDIN_ACCOUNT));
+  if (!res.ok) return;
+  for (const action of (await res.json()).actions || []) {
+    const r = await onLinkedinTab({ action: action });
+    await reportActionResults([{ id: action.id, ok: r.ok, retry: !!r.retry, error: r.error || "" }]);
+  }
+}
+
 // Drain queued sends: Slack through the open Slack tab's composer, Gmail through the account's
 // open Gmail tab. A Gmail account with no open tab is not asked for its sends, so they stay queued.
 async function drainSends() {
@@ -1812,6 +1975,8 @@ async function drainSendsOnce() {
           } else {
             r = await sendMessengerDraft(tabId, draft);
           }
+        } else if (address === LINKEDIN_ACCOUNT) {
+          r = await onLinkedinTab({ draft: draft });
         } else if (draft.source === "slack") {
           r = await sendSlackDraft(draft);
         } else if (address === MESSAGES_ACCOUNT) {
@@ -1895,7 +2060,8 @@ function showBadge(badgeText, color) {
 // toolbar action and the periodic alarm. (The phone-refresh wake no longer goes
 // through here: each content script holds its own long-poll and scrapes itself.)
 function requestScrape(manual) {
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH] }, function (tabs) {
+  if (!manual) startLinkedinWalk();
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
     for (let i = 0; i < tabs.length; i++) {
       const tab = tabs[i];
       const url = tab.url || "";
@@ -1906,6 +2072,8 @@ function requestScrape(manual) {
         files = ["common.js", "messages-content.js"];
       } else if (/messenger\.com/.test(url)) {
         files = ["common.js", "messenger-content.js"];
+      } else if (/linkedin\.com\/messaging/.test(url)) {
+        files = ["common.js", "linkedin-content.js", "linkedin-actions.js"];
       } else {
         files = ["common.js", "content.js"];
       }
@@ -1938,8 +2106,8 @@ function requestScrape(manual) {
 // A content script has scraped a batch: POST it to Bento.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_BATCH") return;
-  // The tab hears back only once Bento has answered, so it can re-send a batch that was lost, and the Messages
-  // history walk marks a conversation collected only when it is stored.
+  // The tab hears back only once Bento has answered, so it can re-send a batch that was lost, and the Messages and
+  // LinkedIn history walks mark as collected only what is stored.
   const payload = {
     account: message.account || "",
     account_name: message.account_name || "",
@@ -2095,11 +2263,13 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 
 // Each platform's tabs, and how many tries in a row to load a sleeping one again. Google Messages: none, it can
 // break the phone pairing (#46). Gmail: one, since tabs loading by themselves once got the account locked.
+// ``ping`` is a question its page answers at once and that changes nothing, to tell whether a frozen one still does.
 const BENTO_TABS = {
-  gmail: { match: GMAIL_MATCH, tries: 1 },
-  slack: { match: SLACK_MATCH, tries: 3 },
+  gmail: { match: GMAIL_MATCH, tries: 1, ping: "BENTO_WHOAMI" },
+  slack: { match: SLACK_MATCH, tries: 3, ping: "BENTO_SLACK_LOOK" },
   messages: { match: MESSAGES_MATCH, tries: 0 },
-  messenger: { match: MESSENGER_MATCH, tries: 3 },
+  messenger: { match: MESSENGER_MATCH, tries: 3, ping: "BENTO_MSGR_PROBE" },
+  linkedin: { match: LINKEDIN_MATCH, tries: 3, ping: "BENTO_LI_LOOK" },
 };
 const SLACK_LOADED_MS = 15 * 1000; // past slack-api.js's own settling time, and well inside a worker's idle life
 
@@ -2114,16 +2284,29 @@ function tabDiag(platform, counts) {
   workerDiag("tab-awake", Object.assign({ ["tabs_" + platform]: 1 }, counts));
 }
 
-// Look after one platform's tabs, once an alarm: all of them together, but Gmail's by account, since each is read
-// through a tab of its own. A sleeping tab can't say whose it is; the account's number in its address can.
-// While any is awake, one is kept, the first, which is the one Bento uses (each costs memory): Chrome is asked not to
-// drop it, which it forgets when it restarts, and the page not to let itself be frozen (BENTO_KEEP_RUNNING).
-// When all are asleep, one is loaded again where it is, never in front, up to so many tries in a row. It has no page,
-// so nothing Scott typed can be lost, but he may have just clicked it: it is asked again first.
-// ``wake`` is false when a page has only just loaded: that is no reason to load another.
+// Load a tab again where it is, never in front, if it is still ``stopped`` when looked at just before: Scott may have
+// just clicked it. Resolves whether it was.
+async function reloadStopped(platform, id, stopped) {
+  if (!(await stopped(await chrome.tabs.get(id)))) return false;
+  await chrome.tabs.reload(id);
+  await chrome.tabs.update(id, { autoDiscardable: false });
+  if (platform === "slack") readSlackOnceLoaded();
+  return true;
+}
+
+// Whether a tab is frozen (its page is there, but Chrome runs nothing in it), and not one Scott is looking at.
+async function isFrozenUnseen(tab) {
+  return tab.frozen === true && !(tab.active && (await chrome.windows.get(tab.windowId)).focused);
+}
+
+// Look after one platform's tabs, once an alarm; Gmail's by account, which a sleeping tab shows only in its address.
+// One that is awake is kept so, the one Bento uses (each costs memory). Chrome forgets that when it restarts.
+// When all are asleep, one is loaded again, up to so many tries in a row: it has no page, so nothing typed is lost.
+// When all that are awake are frozen and the kept one doesn't answer, nothing gets through. Slack saves what is typed as
+// a draft, so its tab is loaded again too, once no job is using it; the others are only logged, as words could be lost.
+// Slack's trouble is logged at every alarm. ``wake`` is false when a page has only just loaded: no reason to load another.
 async function tendTabs(platform, wake) {
-  const { match, tries: allowed } = BENTO_TABS[platform];
-  const keepLoaded = { autoDiscardable: false };
+  const { match, tries: allowed, ping } = BENTO_TABS[platform];
   const groups = new Map();
   for (const tab of await chrome.tabs.query({ url: match })) {
     const [mailbox] = /\/mail\/u\/\d+(?:\/d\/[^/?#]+)?/.exec(tab.url || "") || [""];
@@ -2136,27 +2319,32 @@ async function tendTabs(platform, wake) {
       const { [key]: tries = 0 } = await chrome.storage.session.get(key);
       const awake = tabs.filter((tab) => !isAsleep(tab));
       if (awake.length) {
-        if (tries) await chrome.storage.session.remove(key);
         const running = awake.filter((tab) => !tab.frozen);
         const usable = running.length ? running : awake;
         const kept = usable.find((tab) => tab.autoDiscardable === false);
         const { id } = kept || usable[0];
         if (platform !== "messages") chrome.tabs.sendMessage(id, { type: "BENTO_KEEP_RUNNING" }, () => { void chrome.runtime.lastError; });
-        if (kept) continue;
-        await chrome.tabs.update(id, keepLoaded);
-        tabDiag(platform, { kept: 1, awake: awake.length, frozen: awake.length - running.length });
+        if (!kept) {
+          await chrome.tabs.update(id, { autoDiscardable: false });
+          tabDiag(platform, { kept: 1, awake: awake.length, frozen: awake.length - running.length });
+        }
+        if (!running.length && !wake) continue;
+        if (running.length || !ping || (await messageTab(id, { type: ping }, PING_TIMEOUT_MS)).resp) {
+          if (tries) await chrome.storage.session.remove(key);
+          continue;
+        }
+        let reloaded = false;
+        if (platform === "slack") {
+          await chrome.storage.session.set({ [key]: tries + 1 });
+          reloaded = tries < allowed && await onSlackTab(() => reloadStopped(platform, id, isFrozenUnseen));
+        }
+        tabDiag(platform, { silent: 1, frozen: awake.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
         continue;
       }
-      if (!wake || tries > allowed) continue; // after the last try it has said so already
+      if (!wake || (tries > allowed && platform !== "slack")) continue; // after the last try it has said so already
       await chrome.storage.session.set({ [key]: tries + 1 });
-      const { id } = tabs[0];
-      const reload = tries < allowed && isAsleep(await chrome.tabs.get(id));
-      if (reload) {
-        await chrome.tabs.reload(id);
-        await chrome.tabs.update(id, keepLoaded);
-        if (platform === "slack") readSlackOnceLoaded();
-      }
-      tabDiag(platform, { asleep: tabs.length, reloaded: reload ? 1 : 0, tries_before: tries });
+      const reloaded = tries < allowed && await reloadStopped(platform, tabs[0].id, isAsleep);
+      tabDiag(platform, { asleep: tabs.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
     } catch (err) {
       tabDiag(platform, { failed: 1, error: String(err) }); // a tab closed in the meantime, say
     }
@@ -2284,15 +2472,15 @@ chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH] }, function (tabs) {
   });
 });
 
-// After a new build loads, replace the orphaned content scripts in open tabs. Mail, Slack and Messenger tabs
-// reload. Google Messages tabs never do (that can evict Scott's phone pairing, #46): the check at
+// After a new build loads, replace the orphaned content scripts in open tabs. Mail, Slack, Messenger and
+// LinkedIn tabs reload. Google Messages tabs never do (that can evict Scott's phone pairing, #46): the check at
 // every worker start, below, puts their scripts back in place. Runs once per worker,
 // on the self-reload flag or onInstalled "update" (which covers the chrome://extensions Reload button).
 let tabsRefreshed = false;
 function refreshOpenTabs() {
   if (tabsRefreshed) return;
   tabsRefreshed = true;
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH] }, function (tabs) {
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
     (tabs || []).forEach(function (tab) {
       if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab
       chrome.tabs.reload(tab.id, function () { void chrome.runtime.lastError; });

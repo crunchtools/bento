@@ -37,7 +37,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value)); // out of the worker
 
 const settle = () => new Promise(setImmediate);
 
-const SOURCES = ["gmail", "slack", "messages", "messenger"];
+const SOURCES = ["gmail", "slack", "messages", "messenger", "linkedin"];
 
 test("a batch is answered only once Bento has, with what it stored, whatever the source", async () => {
   for (const source of SOURCES) {

@@ -210,9 +210,12 @@ function slackPage(opts) {
   const windowListeners = {};
   let focused = null;
   let started = null;
-  [main, pane].forEach((c) => { c.editor.focus = () => { focused = c; }; });
+  // As in a browser: a box no longer on the page can't take the focus, and typing goes to whatever has it.
+  const focusable = (c) => { c.editor.focus = () => { if (c.editor.isConnected) focused = c; }; return c; };
+  [main, pane].forEach(focusable);
   const document = {
     title: "general", documentElement: root, hasFocus: () => !!o.focused,
+    get activeElement() { return focused ? focused.editor : root; },
     querySelector: (sel) => root.querySelector(sel),
     querySelectorAll: (sel) => root.querySelectorAll(sel),
     execCommand: (cmd, _ui, value) => {
@@ -244,10 +247,10 @@ function slackPage(opts) {
     observe() { observers.add(this); }
     disconnect() { observers.delete(this); }
   }
-  vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, MutationObserver, MouseEvent: FakeMouseEvent,
+  vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, Date: o.Date || Date, MutationObserver, MouseEvent: FakeMouseEvent,
     Event: FakeMouseEvent, HTMLInputElement: FakeInput }));
   const page = {
-    main, pane, sent, observers, location, openThread, relayed, root, use: (e) => windowListeners.keydown(e),
+    main, pane, sent, observers, location, openThread, relayed, root, document, use: (e) => windowListeners.keydown(e),
     mutate: (fn) => { fn(); [...observers].forEach((ob) => ob.fn()); },
     tell: (message) => { let reply; listeners.forEach((fn) => fn(message, {}, (r) => { reply = r; })); return reply; },
     listen: (message, respond) => listeners.forEach((fn) => fn(message, {}, respond)),
@@ -258,6 +261,20 @@ function slackPage(opts) {
       return got;
     },
     scrape: () => started(),
+    // Scott goes to another conversation: Slack takes this one's message box off the page and draws the other's,
+    // with ``words`` in it, his or the draft Slack kept. ``show`` puts a box already drawn once back on the page.
+    moveTo: (conv, words, show) => {
+      const box = show || focusable(composer(conv, sent));
+      page.mutate(() => {
+        root.querySelector('[data-qa="message_input"]').parentElement.remove();
+        root.append(box.el);
+        location.pathname = "/client/E0GRID01/" + conv;
+        box.editor.focus();
+        box.editor.ownText = words;
+      });
+      return box;
+    },
+    cancel: () => page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 }),
   };
   return page;
 }
@@ -332,7 +349,7 @@ test("send: text that only partly landed is not sent", () => {
   page.mutate(() => {});
   page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
   assert.match(got.reply.error, /nothing was sent/);
-  assert.deepEqual(page.sent, []);
+  assert.deepEqual([page.sent, page.main.editor.ownText], [[], ""]); // nor is the part left behind
 });
 
 test("send: a cancel before the button is pressed takes Bento's text back out of Slack", () => {
@@ -341,7 +358,126 @@ test("send: a cancel before the button is pressed takes Bento's text back out of
   assert.equal(page.main.editor.ownText, "hello there");
   page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
   assert.match(got.reply.error, /nothing was sent/);
+  assert.equal(got.reply.maybe_sent, undefined);
   assert.equal(page.main.editor.ownText, "");
+});
+
+// Slack is slow to take the text (Send stays grey), so there is time for Scott to do something in between.
+const slowSend = () => {
+  const page = slackPage({ conv: DM, enableButtons: false });
+  const got = page.send({ slack_channel: DM });
+  assert.equal(page.main.editor.ownText, "hello there");
+  return { page, got };
+};
+
+test("send: called off once Scott is typing in another conversation, it leaves HIS words alone (a2829)", () => {
+  const { page, got } = slowSend();
+  const other = page.moveTo("D0OTHER99", "my own half-typed reply");
+  assert.equal(got.reply, null);
+  page.cancel();
+  assert.equal(other.editor.ownText, "my own half-typed reply");
+  assert.match(got.reply.error, /nothing was sent, but its words may still be in that conversation's message box/);
+  assert.deepEqual([got.reply.ok, got.reply.maybe_sent, page.sent], [false, undefined, []]);
+});
+
+test("send: words it had to leave behind are taken out when that conversation is next open (a2829)", () => {
+  const { page } = slowSend();
+  page.moveTo("D0OTHER99", "my own half-typed reply");
+  page.cancel();
+  const back = page.moveTo(DM, "hello there"); // Slack kept them as that conversation's draft
+  assert.equal(back.editor.ownText, "");
+  page.mutate(() => { back.editor.ownText = "hello there"; }); // the same words again are his own
+  assert.equal(back.editor.ownText, "hello there");
+  assert.equal(page.observers.size, 0);
+});
+
+test("send: words left behind that can't be taken out yet are tried again, but not at every change (a2829)", () => {
+  const clock = { now: Date.now() };
+  const page = slackPage({ conv: DM, enableButtons: false, Date: { now: () => clock.now } });
+  page.send({ slack_channel: DM });
+  page.moveTo("D0OTHER99", "");
+  page.cancel();
+  let dialog = true; // keeps the focus to itself
+  let tries = 0;
+  const back = page.moveTo("D0OTHER99", "");
+  Object.defineProperty(page.document, "activeElement", { get: () => (dialog ? page.root : back.editor) });
+  const { focus } = back.editor;
+  back.editor.focus = () => { tries += 1; focus(); };
+  page.mutate(() => {
+    page.location.pathname = "/client/E0GRID01/" + DM;
+    back.editor.ownText = "hello there";
+  });
+  page.mutate(() => {});
+  assert.deepEqual([tries, back.editor.ownText], [1, "hello there"]);
+  dialog = false;
+  clock.now += 1000;
+  page.mutate(() => {});
+  assert.deepEqual([tries, back.editor.ownText, page.observers.size], [2, "", 0]);
+});
+
+test("send: words left behind are not looked for once Scott types there, or Bento sends there again (a2829)", () => {
+  const typed = slowSend().page;
+  typed.moveTo("D0OTHER99", "");
+  typed.cancel();
+  const back = typed.moveTo(DM, ""); // Slack kept nothing
+  typed.use({ isTrusted: true });
+  typed.mutate(() => { back.editor.ownText = "hello there"; });
+  assert.equal(back.editor.ownText, "hello there");
+  const again = slowSend().page;
+  again.moveTo("D0OTHER99", "");
+  again.cancel();
+  again.send({ slack_channel: DM }); // waits for the conversation
+  const box = again.moveTo(DM, "");
+  assert.equal(box.editor.ownText, "hello there");
+  again.mutate(() => {});
+  assert.equal(box.editor.ownText, "hello there");
+});
+
+test("send: a message box that won't take the focus is never typed in or cleared (a2829)", () => {
+  const page = slackPage({ conv: DM });
+  const search = page.moveTo(DM, "what Scott is typing");
+  page.root.append(page.main.el);
+  search.el.children[0].attrs["data-qa"] = "search"; // somewhere else on the page, and it keeps the focus
+  page.main.editor.focus = () => {};
+  const got = page.send({ slack_channel: DM });
+  page.mutate(() => {});
+  page.cancel();
+  assert.deepEqual([search.editor.ownText, page.main.editor.ownText, page.sent], ["what Scott is typing", "", []]);
+  assert.match(got.reply.error, /nothing was sent/);
+});
+
+test("send: taking its words out gives the focus back to where Scott was typing (a2829)", () => {
+  const { page } = slowSend();
+  const search = page.root.append(new Node({ tag: "input", "data-qa": "search" }));
+  let typing = true;
+  const box = page.main.editor;
+  search.focus = () => { typing = true; };
+  const { focus } = box;
+  box.focus = () => { typing = false; focus(); };
+  Object.defineProperty(page.document, "activeElement", { get: () => (typing ? search : box) });
+  page.cancel();
+  assert.deepEqual([box.ownText, typing], ["", true]);
+});
+
+test("send: a box Scott typed in after Bento is left as it is, and may have gone out (a2829)", () => {
+  // He added to it, cut it short, pressed Enter himself, or dictated without touching a key.
+  for (const [now, key] of [["hello there and mine", true], ["hello", true], ["", true], ["my own words", false]]) {
+    const { page, got } = slowSend();
+    if (key) page.use({ isTrusted: true });
+    page.mutate(() => { page.main.editor.ownText = now; });
+    page.cancel();
+    assert.equal(page.main.editor.ownText, now);
+    assert.deepEqual([got.reply.ok, got.reply.maybe_sent], [false, true]);
+    assert.match(got.reply.error, /check Slack before retrying$/);
+  }
+});
+
+test("send: waits, typing nothing, while Scott is using the tab (a2829)", () => {
+  const page = slackPage({ conv: DM, focused: true });
+  page.use({ isTrusted: true });
+  const got = page.send({ slack_channel: DM });
+  assert.deepEqual([got.reply.ok, got.reply.retry, got.reply.error], [false, true, "Slack is in use"]);
+  assert.deepEqual([page.main.editor.ownText, page.sent, page.observers.size], ["", [], 0]);
 });
 
 test("send: pressed but never cleared is reported as unconfirmed, not sent", () => {
@@ -352,6 +488,7 @@ test("send: pressed but never cleared is reported as unconfirmed, not sent", () 
   assert.equal(got.reply, null);
   page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
   assert.match(got.reply.error, /check Slack before retrying/);
+  assert.equal(got.reply.maybe_sent, true);
   assert.equal(page.sent.length, 1);
 });
 
@@ -440,12 +577,12 @@ test("sidebar: the open conversation's row counts only when unread, as Slack alw
 // --- marking a conversation read or unread --------------------------------------------------------------
 
 // A message whose toolbar is drawn on hover and whose menu opens on click, as Slack's do.
-function menuMessage(page, clicks, label) {
+function menuMessage(page, clicks, label, onClick) {
   const content = new Node({ "data-qa": "message_content" });
   const el = page.root.append(new Node({ "data-qa": "message_container" }, [content]));
   const item = (qa, text) => {
     const node = new Node({ "data-qa": qa, text });
-    node.click = () => { clicks.push(qa); menu.remove(); };
+    node.click = () => { clicks.push(qa); menu.remove(); if (onClick) onClick(); };
     return node;
   };
   const menu = new Node({ role: "menu" }, [item("mark_unread", label || "Mark unreadU"), item("delete_message", "Delete message")]);
@@ -461,15 +598,40 @@ const mark = (page, read, deadline) => {
 };
 
 test("mark unread: the newest message's own Mark unread item is clicked, and only that", () => {
-  const page = slackPage({ conv: DM });
+  const row = sidebarRow(DM);
+  const page = slackPage({ conv: DM, sidebar: row });
   const clicks = [];
   menuMessage(page, []); // an older message, never touched
-  menuMessage(page, clicks);
+  menuMessage(page, clicks, "", () => { row.children[0].className += " p-channel_sidebar__channel--unread"; });
   const got = mark(page, false);
   for (let i = 0; i < 4; i++) page.mutate(() => {});
   assert.deepEqual(clicks, ["mark_unread"]);
   assert.equal(got.reply.ok, true);
   assert.equal(page.observers.size, 0);
+});
+
+test("mark unread: the menu closing is not proof; only the sidebar showing it unread is (a2829)", () => {
+  for (const sidebar of [sidebarRow(DM), undefined]) { // still drawn read, or not listed
+    const page = slackPage({ conv: DM, sidebar });
+    const clicks = [];
+    menuMessage(page, clicks);
+    const got = mark(page, false);
+    for (let i = 0; i < 4; i++) page.mutate(() => {});
+    assert.deepEqual(clicks, ["mark_unread"]);
+    assert.deepEqual([got.reply.ok, got.reply.diag.clicked, got.reply.diag.marked], [false, 1, 0]);
+  }
+});
+
+test("mark unread: a menu that was already open belongs to another message, and is left alone (a2829)", () => {
+  const page = slackPage({ conv: DM });
+  const [his, clicks] = [[], []];
+  const item = new Node({ "data-qa": "mark_unread", text: "Mark unreadU" });
+  item.click = () => his.push("mark_unread");
+  page.root.append(item);
+  menuMessage(page, clicks);
+  const got = mark(page, false);
+  for (let i = 0; i < 4; i++) page.mutate(() => {});
+  assert.deepEqual([his, clicks, got.reply], [[], [], null]);
 });
 
 test("mark unread: a control that isn't labelled Mark unread is never clicked", () => {
