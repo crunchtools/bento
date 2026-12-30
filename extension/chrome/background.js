@@ -1851,6 +1851,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     labels: Array.isArray(message.labels) ? message.labels : [],
     view: typeof message.view === "string" ? message.view : ""
   };
+  if (message.undownloaded) payload.undownloaded = message.undownloaded;
   bentoFetch(INGEST_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2030,7 +2031,8 @@ async function tendTabs(platform, wake) {
   const groups = new Map();
   for (const tab of await chrome.tabs.query({ url: match })) {
     const [mailbox] = /\/mail\/u\/\d+(?:\/d\/[^/?#]+)?/.exec(tab.url || "") || [""];
-    groups.set(mailbox, [...(groups.get(mailbox) || []), tab]);
+    if (!groups.has(mailbox)) groups.set(mailbox, []);
+    groups.get(mailbox).push(tab);
   }
   for (const [mailbox, tabs] of groups) {
     const key = "bentoWakeTries_" + platform + mailbox;

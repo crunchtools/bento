@@ -87,7 +87,7 @@ function loadApi(answers, lookback = 14, o = {}) {
     try { payload = Object.assign({ ok: true }, answers[method] ? answers[method](params) : {}); }
     catch (e) { payload = { ok: false, error: e.message }; }
     if (answers[method] && payload[HANGS]) opts.signal.addEventListener("abort", () => reject(opts.signal.reason));
-    else if (!gone) resolve({ ok: true, status: 200, json: async () => payload });
+    else if (!gone) resolve({ ok: !payload.failed, status: payload.failed || 200, json: async () => payload });
   });
   class PageDate extends Date {
     constructor(...args) { super(...(args.length ? args : [clock.now])); }
@@ -174,6 +174,26 @@ test("backfill: a search cut off at the page cap, or run without Scott's id, onl
   const nobody = loadApi(Object.assign({}, healthy, { "auth.test": () => { throw new Error("internal_error"); } }));
   await nobody.api.backfill();
   assert.equal(nobody.truth()[0].removals, false);
+});
+
+test("backfill: a failure reading his user groups only adds and is asked again; a refusal is taken as none", async () => {
+  let groups = () => ({ failed: 500 });
+  const slack = loadApi(Object.assign({}, healthy, { "usergroups.list": () => groups() }));
+  const read = async () => {
+    slack.queries.length = 0;
+    await slack.api.backfill();
+    return [slack.truth().at(-1).removals, slack.queries.filter((q) => q.includes("<!subteam^S0MINE>")).length];
+  };
+  assert.deepEqual(await read(), [false, 0]);
+  groups = () => ({ usergroups: [{ id: "S0MINE", users: ["U0ME"] }, { id: "S0OTHER", users: ["U0ALEX"] }] });
+  assert.deepEqual(await read(), [true, 1]);
+  assert.ok(!slack.queries.some((q) => q.includes("S0OTHER")));
+
+  const refused = loadApi(Object.assign({}, healthy, { "usergroups.list": () => { throw new Error("missing_scope"); } }));
+  await refused.api.backfill();
+  await refused.api.backfill();
+  assert.deepEqual(refused.truth().map((t) => t.removals), [true, true]);
+  assert.equal(refused.calls.filter((c) => c === "usergroups.list").length, 1);
 });
 
 test("backfill: a request during a run joins it instead of doubling the calls to Slack", async () => {

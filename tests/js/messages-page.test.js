@@ -23,8 +23,8 @@ const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id
 
 class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
 
-async function openPage(convs, { focused = false, account = "On", stores = () => true, background = false, composer = true } = {}) {
-  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [] };
+async function openPage(convs, { focused = false, account = "On", stores = () => true, background = false, composer = true, session = {} } = {}) {
+  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [], session };
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
   page.observers = [];
@@ -65,6 +65,10 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     if (id.startsWith("photo")) return Object.assign(node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-IMAGE-MESSAGE-PART" }] }));
     const drawBadge = (leaving) => Object.assign(node({}, { "[data-e2e-reaction-emoji]": [node({}, null, "👍")] }, "👍 2"),
       { closest: (sel) => (sel === ".leaving" && leaving ? {} : null) });
+    // A picture message nobody has downloaded: a button, no words, and a label that gives its time.
+    if (id.startsWith("mms")) return node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-AWAITING-DOWNLOAD-PART" }],
+      "mws-awaiting-download-part": [node({})], button: [{ click: () => assert.fail("the script pressed Download") }],
+      "[aria-label]": [node({ "aria-label": "Someone said: MMS. Received on December 29, 2026 at 2:40 PM." })] });
     // Emoji alone are drawn as an animation: the words are only in the label.
     const animated = id.startsWith("emoji");
     const minute = (id.match(/@(\d\d)/) || [])[1] || "34"; // "m1@35" was sent at 2:35
@@ -157,6 +161,8 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     // A hidden tab: Chrome wakes its own timers once a minute.
     setTimeout: (fn, ms) => later(background ? Math.max(ms, 60000) : ms, fn), clearTimeout: () => undefined,
     fetch: () => new Promise(() => undefined),
+    // The tab's own storage, which outlasts an extension reload.
+    sessionStorage: { getItem: (k) => page.session[k] ?? null, setItem: (k, v) => { page.session[k] = v; }, removeItem: (k) => { delete page.session[k]; } },
     MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
     chrome: {
       runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
@@ -174,10 +180,11 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
           const ok = stores();
           if (ok === null) { reply(); return; } // the worker died before answering
           if (ok) page.batches.push(...m.messages);
+          (page.undownloaded ||= []).push(m.undownloaded);
           reply(ok ? { ok, stored: m.messages.length } : { ok });
         } },
-      storage: { local: { get: async () => ({ bentoMessagesWalked3: { ...page.marks }, bentoMessagesFinished2: { ...page.finished } }),
-        set: async (o) => { page.marks = o.bentoMessagesWalked3; page.finished = o.bentoMessagesFinished2; } } },
+      storage: { local: { get: async () => ({ bentoMessagesWalked3: { ...page.marks }, bentoMessagesFinished3: { ...page.finished } }),
+        set: async (o) => { page.marks = o.bentoMessagesWalked3; page.finished = o.bentoMessagesFinished3; } } },
     },
   });
   context.window = context;
@@ -667,6 +674,34 @@ test("a photo with no words is stored as Photo at the time of the text above it,
   await covered.run(1000);
   const after = covered.batches.find((m) => m.source_message_id[0] === "M");
   assert.deepEqual([[...after.reactions], after.reactions_read], [[], true]);
+});
+
+test("a picture message nobody has downloaded shows as one at its own time, and every batch says which still wait", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m0@30", "m1@35", "mms1", "m2@45"] }]);
+  page.sync();
+  await page.run(1000);
+  const waiting = page.batches.find((m) => m.source_message_id.startsWith("Ma_~get_"));
+  assert.match(waiting.body_text, /^Picture message, not downloaded/);
+  assert.equal(new Date(waiting.ts * 1000).getMinutes(), 40);
+  const said = page.undownloaded.at(-1);
+  assert.deepEqual([said.conversation, [...said.ids], said.until], ["a", [waiting.source_message_id.slice("Ma_~get_".length)], null]);
+  assert.equal(new Date(said.from * 1000).getMinutes(), 31, "the minute it begins in may be cut off");
+});
+
+test("a conversation the walk opened is closed after an extension reload cut it off, one of Scott's never", async () => {
+  const cut = await openPage(CONVS());
+  cut.leave();
+  await cut.run(1000);
+  cut.walk();
+  while (!cut.clicked.length) await cut.run(100);
+  assert.equal(Object.values(cut.session)[0], cut.at, "noted as soon as it is open");
+  const at = [{ cid: cut.at, name: "Alex", last: "hi", ids: ["m1"] }];
+  const fresh = await openPage(at, { session: { ...cut.session } }); // the new script, in the same tab
+  assert.deepEqual([fresh.at, fresh.session], ["new", {}]);
+  cut.touch(); // he clicked into it, before the reload or after
+  assert.deepEqual(cut.session, {});
+  assert.equal((await openPage(at, { session: {} })).at, at[0].cid);
+  assert.equal((await openPage(at, { session: { bentoWalkOpened: "elsewhere" } })).at, at[0].cid, "he went on to another one");
 });
 
 test("a row whose data attribute differs from its link is still known by its link", async () => {

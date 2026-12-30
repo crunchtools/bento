@@ -400,6 +400,7 @@ if (typeof module !== "undefined" && module.exports) {
             account_name: scraped.account_name || "",
             messages: fresh,
             labels: scraped.labels || [],
+            undownloaded: scraped.undownloaded || null,
             view: scraped.view || "",
             // reconcile:false on a paged inbox page -- the sweep reconciles once at the end
             // over the complete set, so no single page archives the rest.
