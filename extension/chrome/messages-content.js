@@ -1684,6 +1684,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // Focus can't say he is using the tab: a window left in front keeps it for good. A copy that starts in a
   // focused tab can't know when he last touched it, so it takes that as just now.
   var lastTouch = document.hasFocus() ? Date.now() : 0;
+  var handsOn = 0; // how many times he has pressed a key or the mouse
 
   // Watch the pane between scrapes too: a switch must be seen while the old bubbles are still drawn.
   var paneWatch = new MutationObserver(function () {
@@ -1731,6 +1732,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     document.addEventListener(type, function (e) {
       if (!e.isTrusted) return;
       lastTouch = Date.now();
+      if (type !== "wheel" && type !== "input") handsOn++; // Bento's own edit of the box counts as trusted input too
       markOpened(""); // whatever is open now is where he wants to be
     }, true);
   });
@@ -2190,15 +2192,17 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         return proveOpen().cid === cid && composerEl() === box && attr(box, "aria-label") === label;
       }
       if (!sameBox() || text(box)) return Promise.resolve(false);
+      var before = handsOn;
       return chrome.runtime.sendMessage({ type: "BENTO_TYPE_MESSAGES", words: body, conversation: cid, label: label }).catch(function (err) {
         void err; // the worker went away: look at the box instead
         return false;
       }).then(function (pasted) {
         return waitFor(function () { return text(box); }, SEND_TAKEN_MS).then(function (there) {
           var typed = !there && sameBox() && takeFocus(box) && document.execCommand("insertText", false, body) !== false;
-          // Words that aren't exactly the ones asked for are Bento's only when it has just put them there.
+          // Words that aren't exactly the ones asked for are Bento's only when it has just put them there and he hasn't
+          // touched a key since: some may be his, and what is Bento's gets erased when this goes wrong.
           var now = text(composerEl());
-          if (letters(now) === letters(body) || ((pasted || typed) && sameBox())) placed = now;
+          if (letters(now) === letters(body) || ((pasted || typed) && handsOn === before && sameBox())) placed = now;
           else if (pasted && openConvId() !== cid) leftWords[cid] = text(box) || body;
           return waitFor(ready, SEND_TAKEN_MS);
         });

@@ -148,7 +148,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     execCommand: (what, _ui, words) => {
       const at = document.activeElement;
       if (at && what === "insertText") at.textContent = page.typed ? page.typed(words) : words;
-      if (at && what === "delete") at.textContent = "";
+      if (at && what === "delete" && !page.stuckWords) at.textContent = "";
     },
     body: { dispatchEvent: (e) => { if (e.key === "Escape") { page.escapes = (page.escapes || 0) + 1; closePicker(); } } }, documentElement: {}, addEventListener: (type, fn) => { if (type === "keydown") page.touch = () => fn({ isTrusted: true }); }, hasFocus: () => focused,
     activeElement: null,
@@ -1045,6 +1045,25 @@ test("switching conversations as the words go in never puts them in the other on
     assert.match(reply.error, /; not sent$/);
     assert.deepEqual([page.at, page.box.textContent], ["a", "a line to Alex"]);
   }
+});
+
+test("what he types right behind Bento's words, before Bento has looked, is never erased", async () => {
+  for (const noPaste of [false, true]) {
+    const page = Object.assign(await openPage(CONVS()), { noPaste });
+    page.typed = (words) => { page.touch(); return words + ", see you"; };
+    const reply = await page.prepare({ thread_id: "messages:b", body: "on my way" });
+    assert.match(reply.error, /; not sent$/);
+    assert.equal(page.box.textContent, "on my way, see you");
+  }
+});
+
+test("words that won't come back out of the box are not called unsent", async () => {
+  const page = Object.assign(await openPage(CONVS()), { stuckWords: true });
+  assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
+  await page.run(9 * 60000);
+  assert.deepEqual([page.outcomes.length, page.outcomes[0][1], page.outcomes[0][3]], [1, false, "maybe sent"]);
+  assert.match(page.outcomes[0][2], UNCONFIRMED);
+  assert.equal(page.box.textContent, "on my way");
 });
 
 test("words of his own waiting in the very conversation he texts from Bento stay as they are", async () => {
