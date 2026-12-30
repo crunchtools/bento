@@ -760,14 +760,17 @@ test("sendMessengerDraft: once the words may have gone, it is never sent again o
   for (const answers of [["typed"], [null, "typed"]]) {
     const outcome = await messengerSend(answers);
     assert.equal(outcome.asks, answers.length);
-    assert.deepEqual([outcome.ok, !!outcome.retry], [false, false]);
+    assert.deepEqual([outcome.ok, !!outcome.retry, outcome.maybe_sent], [false, false, true]);
     assert.match(outcome.error, /check it before sending again/);
   }
+  const unsure = await messengerSend([{ ok: false, maybe_sent: true, error: "check Messenger before retrying" }]);
+  assert.deepEqual([unsure.ok, unsure.retry, unsure.maybe_sent, unsure.asks], [false, false, true, 1]);
 });
 
 test("sendMessengerDraft: the page's own wait or failure is passed on", async () => {
   const held = await messengerSend([{ ok: false, retry: true, error: "waiting" }]);
   assert.deepEqual([held.ok, held.retry, held.error, held.asks], [false, true, "waiting", 1]);
+  assert.ok(!held.maybe_sent);
 });
 
 test("an unarchive goes to the tab already on the Archived list, and is asked again when the page load loses it", async () => {
@@ -1008,7 +1011,7 @@ test("a Slack tab without scripts is given all of them, the reader too, when it 
     cb();
     worker.chrome.runtime.lastError = undefined;
   };
-  worker.requestScrape(false);
+  worker.requestScrape(true); // by hand, so LinkedIn's history walk isn't started too
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
   assert.deepEqual(put, [manifest.content_scripts.find((c) => c.matches[0].includes("slack")).js]);
 });
@@ -1315,7 +1318,7 @@ test("sendGmailInTab: what the Gmail tab says about its own copy reaches the ser
 // --- One awake tab per platform (a2805) ---
 
 const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.com/", messages: "https://messages.google.com/",
-  messenger: "https://www.messenger.com/" };
+  messenger: "https://www.messenger.com/", linkedin: "https://www.linkedin.com/messaging/" };
 
 // A worker over ``tabs`` ({id, on: platform, ...Chrome's own fields}). ``log`` has what was asked of Chrome;
 // ``stays`` keeps a reloaded tab as it was; ``clicked`` wakes a tab between the look and the reload, and
@@ -1380,7 +1383,7 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
     ready: (tab) => heard.forEach((fn) => fn({ type: "BENTO_PAGE_READY" }, { tab: { url: TAB_URLS[tab.on], ...tab } }, noop)) };
 }
 const tendAll = (worker) => Promise.all(Object.keys(TAB_URLS).map((platform) => worker.tendTabs(platform, true)));
-const RELOADABLE = ["gmail", "slack", "messenger"];
+const RELOADABLE = ["gmail", "slack", "messenger", "linkedin"];
 
 test("an alarm keeps one awake tab per platform from being put to sleep, and asks only once", async () => {
   const tabs = Object.keys(TAB_URLS).flatMap((on, i) => [
@@ -1388,12 +1391,12 @@ test("an alarm keeps one awake tab per platform from being put to sleep, and ask
   const { log, alarm } = tabWorker(tabs);
   alarm();
   await settle();
-  assert.deepEqual(log.updates, [3, 13, 23, 33].map((id) => [id, { autoDiscardable: false }]));
+  assert.deepEqual(log.updates, [3, 13, 23, 33, 43].map((id) => [id, { autoDiscardable: false }]));
   alarm();
   await settle();
-  assert.equal(log.updates.length, 4);
+  assert.equal(log.updates.length, 5);
   assert.deepEqual([log.reloads, log.created], [[], 0]);
-  assert.deepEqual(log.running, [3, 13, 33, 3, 13, 33]); // told each time not to let itself be frozen; never Google Messages
+  assert.deepEqual(log.running, [3, 13, 33, 43, 3, 13, 33, 43]); // told each time not to let itself be frozen; never Google Messages
 });
 
 test("a live tab is never reloaded, even one that is frozen or beside a sleeping one", async () => {
@@ -1482,8 +1485,8 @@ test("a frozen Slack tab is not reloaded under a send that is using it (a2829)",
   assert.deepEqual(log.reloads, [1]);
 });
 
-test("a frozen Gmail or Messenger tab that doesn't answer is only logged, and Google Messages isn't even asked (a2829)", async () => {
-  for (const on of ["gmail", "messenger", "messages"]) {
+test("a frozen Gmail, Messenger or LinkedIn tab that doesn't answer is only logged, and Google Messages isn't even asked (a2829)", async () => {
+  for (const on of ["gmail", "messenger", "linkedin", "messages"]) {
     const { worker, log } = tabWorker([frozenTab(1, on)], { silent: true });
     for (let i = 0; i < 5; i += 1) await worker.tendTabs(on, true);
     assert.deepEqual([log.reloads, log.updates], [[], []], on);

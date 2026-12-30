@@ -651,6 +651,13 @@ class LabelsMixin(_Base):
         return cls._source_id_behind(thread_id, "messenger")
 
     @classmethod
+    def _linkedin_thread_id(cls, thread_id: str) -> str | None:
+        """The LinkedIn conversation id behind a Bento thread id (``linkedin:<id>`` -> ``<id>``), or None
+        for a non-LinkedIn or derived thread. The extension locates the conversation by this id in the open
+        LinkedIn tab to mirror an archive/read/mute/delete back (a2820)."""
+        return cls._source_id_behind(thread_id, "linkedin")
+
+    @classmethod
     def _slack_conversation_id(cls, thread_id: str) -> str | None:
         """The Slack conversation id behind a DM or group DM's Bento thread id, or None for anything else.
         A channel thread is keyed by its root ts (it holds a "."), and Slack keeps read state for a whole

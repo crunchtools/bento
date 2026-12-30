@@ -506,7 +506,7 @@ def test_read_and_unread_mirror_carry_the_target_state(store: Store) -> None:
     assert pending[0]["messages_thread_id"] == _CID
 
 
-_CHATS = ("messages", "messenger")
+_CHATS = ("messages", "messenger", "linkedin")
 
 
 def _chat(store: Store, source: str, *, unread: bool = False) -> str:
@@ -595,8 +595,8 @@ def test_archived_again_while_the_first_archive_is_on_its_way_ends_archived(stor
     assert _inbox_ids(store) == []
 
 
-def test_an_archive_is_not_folded_into_one_a_sent_unarchive_will_undo(store: Store) -> None:
-    source = "messenger"
+@pytest.mark.parametrize("source", ["messenger", "linkedin"])
+def test_an_archive_is_not_folded_into_one_a_sent_unarchive_will_undo(store: Store, source: str) -> None:
     tid = _chat(store, source)
     first = _act(store, "archive", tid)
     _going_out(store, source)

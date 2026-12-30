@@ -24,21 +24,28 @@
 // Pure, DOM-free source/kind helpers at module scope (outside the IIFE), exported under the node
 // guard so tests/js can cover them like the extension modules.
 //
-// A "chat" source is a conversation mirror (Slack, Google Messages, Facebook Messenger), not mail:
+// A "chat" source is a conversation mirror (Slack, Google Messages, Facebook Messenger, LinkedIn), not mail:
 // own-message detection by the 'self' sender, the Original tab by default, and the same vocabulary
 // tags a message's `source` and an account's `kind`. The thread view itself is drawn the same email
 // shape for every source (one sender header with a "to …" line, same layout, same toolbar); this
 // predicate only decides the few things a chat mirror genuinely lacks (an email address, a subject).
 function bentoIsChatSource(sourceOrKind) {
-  return sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger";
+  return sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger" || sourceOrKind === "linkedin";
 }
 
 // Whether Bento can send into a source. The capability split in the thread view: Gmail and Slack take a
-// reply/draft, and Facebook Messenger takes a reply too (typed into its Lexical composer via the open tab,
-// the same sends channel as Slack). Google Messages has its own message box under
-// the conversation (app-texts.js) instead of the editor. Everything presentational is identical regardless.
+// reply/draft, and Facebook Messenger and LinkedIn take a reply too (typed into their own composer via the
+// open tab, the same sends channel as Slack). Only Google Messages has its own message box under the
+// conversation (app-texts.js) instead of the editor, so it alone cannot send through here. Everything
+// presentational is identical regardless.
 function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages";
+}
+
+// Whether what is done to a chat of this source in Bento goes out to the site too. Google Messages also has a dry run.
+function bentoMirrorOn(source, settings) {
+  const mirror = (settings || {})[source + "_mirror"];
+  return !!(mirror && mirror.enabled) && !(source === "messages" && mirror.dry_run);
 }
 
 // The thread toolbar's delete control for a source. Only when the Messenger mirror is ON can Bento really
@@ -46,18 +53,36 @@ function bentoSourceCanSend(sourceOrKind) {
 // use the "delete" verb, and ask an explicit confirm. Otherwise -- any other source, or Messenger with the
 // mirror off -- Delete is Bento-local trash: reversible (the undo toast is enough), plain label, no confirm.
 // Gating the scary confirm on the mirror keeps it honest: it never promises a Messenger delete Bento can't do.
-function bentoDeleteControl(sourceOrKind, messengerMirrorOn, name) {
-  if (sourceOrKind === "messenger" && messengerMirrorOn) {
+// A text is never deleted in Google Messages: with its mirror on, Delete archives it there, and says so (a2789).
+function bentoDeleteControl(sourceOrKind, mirrorOn, name) {
+  if (sourceOrKind === "messages" && mirrorOn) {
+    return { label: "Delete here, archive in Google Messages", verb: "trash", confirm: "" };
+  }
+  if (sourceOrKind === "messenger" && mirrorOn) {
     const who = name ? " with " + name : "";
     return { label: "Delete chat", verb: "delete", confirm: "Delete chat" + who + " in Messenger. This can't be undone." };
   }
+  // LinkedIn's "Delete chat" is irreversible and has no mirror toggle, so it is always the real delete
+  // (verb "delete") behind a confirm; the server refuses a LinkedIn delete unless that confirm armed it.
+  if (sourceOrKind === "linkedin") {
+    const who = name ? " with " + name : "";
+    return { label: "Delete chat", verb: "delete", confirm: "Delete chat" + who + " in LinkedIn. This can't be undone." };
+  }
   return { label: "Delete", verb: "trash", confirm: "" };
+}
+
+// What the "Moved to Trash" message adds when every conversation is a text that gets archived in Google Messages.
+// Worded as still to come: it goes out once Undo has passed.
+function bentoTrashNote(verb, threadIds, mirrorOn) {
+  const texts = threadIds.every(function (id) { return id.startsWith("messages:"); });
+  if (verb !== "trash" || !texts || !mirrorOn) return "";
+  return "; archives " + (threadIds.length === 1 ? "it" : "them") + " in Google Messages";
 }
 
 // The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
 // the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
 // is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
-// other chat source (Slack, Messages) cannot report spam at all, so it is greyed with that reason. Greying
+// other chat source (Slack, Messages) is greyed with its own reason. Greying
 // (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
 function bentoReportSpamControl(source, e2ee, name) {
   if (source === "messenger") {
@@ -66,7 +91,15 @@ function bentoReportSpamControl(source, e2ee, name) {
       ? { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." }
       : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
   }
-  if (source === "slack" || source === "messages") {
+  if (source === "linkedin") {
+    // LinkedIn has its own Report / Block on a conversation; Bento never drives it, so point there.
+    return { active: false, reason: "report it in LinkedIn, with its own Report / Block" };
+  }
+  if (source === "messages") {
+    // Google Messages has its own Block & report spam; Bento never drives it, so point there.
+    return { active: false, reason: "report it in Google Messages, with its own Block & report spam" };
+  }
+  if (source === "slack") {
     return { active: false, reason: "only Gmail mail can be reported as spam" };
   }
   return { active: true, verb: "spam", confirm: "" }; // Gmail (and any mail source): a normal spam report
@@ -102,6 +135,17 @@ function bentoDetailOwnMessages(detail) {
     const mm = /^(messenger):[LM](\d+)/.exec(String(m.message_id || ""));
     return !mm || mm[1] + ":" + mm[2] === tid; // underivable (Gmail/Slack) -> trust the server grouping
   });
+}
+
+// The linkedin.com URL for an open LinkedIn thread, or "" for any other source. The thread_id is
+// "linkedin:<cid>" where cid is exactly the /messaging/thread/<cid>/ URL fragment (the conversation urn's
+// colon-free tail), so the link is a direct rebuild of it. Drives the toolbar's "Open in LinkedIn". Pure.
+function bentoLinkedinThreadUrl(thread) {
+  if (!thread || thread.source !== "linkedin") return "";
+  var tid = String(thread.thread_id || "");
+  var cid = tid.indexOf("linkedin:") === 0 ? tid.slice("linkedin:".length) : tid;
+  if (!cid) return "";
+  return "https://www.linkedin.com/messaging/thread/" + cid + "/";
 }
 
 // The tab show() should display when it (re)paints a thread's detail. A LIVE re-render of the thread already
@@ -154,7 +198,8 @@ function bentoPendingToShow(pending, serverMessages) {
 // handled (``known``). Returns pending entries. Pure (a2795 M19).
 function bentoFailedSends(drafts, threadId, known) {
   return (drafts || []).filter(function (d) {
-    return d && d.source === "messenger" && d.kind === "reply" && d.thread_id === threadId && d.state === "draft"
+    return d && (d.source === "messenger" || d.source === "linkedin") && d.kind === "reply"
+      && d.thread_id === threadId && d.state === "draft"
       && d.result && (d.body || "").trim() && !known.has(d.id);
   }).map(function (d) {
     return { id: "pending:draft-" + d.id, draftId: d.id, body: d.body, failed: true, why: d.result,
@@ -279,6 +324,13 @@ function bentoReactionIsMine(reactions, emoji) {
 // this, so a control that can't work says why instead of vanishing or swallowing the click. ``sms``: the text
 // went as plain SMS, which Google Messages can react to but not quote.
 function bentoControlReason(source, control, messageId, sms) {
+  if (source === "linkedin") {
+    // A real LinkedIn bubble can be replied to and reacted to; only the list-PREVIEW row (a "linkedin:L" id,
+    // not yet a harvested bubble) can't, so it alone is greyed with a "why" (like Google Messages below).
+    if ((control !== "reply" && control !== "react") || !/^linkedin:L/.test(messageId || "")) return "";
+    return control === "reply" ? "Bento has only a preview of this message so far; use the box below"
+      : "Bento has only a preview of this message so far";
+  }
   if (source !== "messages") return "";
   if (sms && control === "reply") return "A plain SMS text can't be quoted; use the box below";
   if (/^messages:M.*_~get_/.test(messageId || "")) return "This picture message isn't downloaded yet; open Google Messages to get it";
@@ -292,6 +344,7 @@ function bentoAccountKindLabel(kind) {
   if (kind === "slack") return "Slack";
   if (kind === "messages") return "Messages";
   if (kind === "messenger") return "Messenger";
+  if (kind === "linkedin") return "LinkedIn";
   return "Gmail";
 }
 
@@ -313,6 +366,21 @@ function bentoSelfInitial(source, letter, identityName, address) {
     ? (addr.split("@")[0] || addr)
     : (name || addr.split("@")[0] || addr);
   return (basis.replace(/^[^A-Za-z0-9]+/, "").charAt(0) || "?").toUpperCase();
+}
+
+// Resolve a LinkedIn compose's To name to the conversation it must go INTO. A name is NOT an identity on
+// LinkedIn (many people share one), so a new message may only land in an EXISTING conversation: an unknown
+// name, or an ambiguous one (a shared name the recipients list returned with an empty thread_id), is refused
+// with a "why" and the editor stays open -- never a guessed thread (a2820). Matched returns its thread_id.
+// Pure and DOM-free so tests can cover it.
+function bentoLinkedinComposeTarget(name, recipients) {
+  const want = String(name || "").trim().toLowerCase();
+  const match = (recipients || []).find(function (r) { return String(r && r.name || "").toLowerCase() === want; });
+  if (!match) return { error: "Pick someone you already have a LinkedIn conversation with." };
+  if (!match.thread_id) {
+    return { error: "More than one LinkedIn conversation has that name. Open the right one and write there." };
+  }
+  return { thread_id: match.thread_id };
 }
 
 // The avatar initial's text colour for a #rrggbb background, picked so it stays readable: compare the
@@ -343,9 +411,13 @@ if (typeof module !== "undefined" && module.exports) {
     controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
     deleteControl: bentoDeleteControl,
+    mirrorOn: bentoMirrorOn,
+    trashNote: bentoTrashNote,
     reportSpamControl: bentoReportSpamControl,
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,
+    linkedinThreadUrl: bentoLinkedinThreadUrl,
+    linkedinComposeTarget: bentoLinkedinComposeTarget,
     viewTabForPaint: bentoViewTabForPaint,
     isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,

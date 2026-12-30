@@ -602,6 +602,7 @@ def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "mes
     decrement it (the new reaction REPLACES the old one, a2795 C02). On Slack his other reactions stay: there
     one person may add several to a message. On remove, decrement that emoji and
     drop the entry at zero. A missing emoji on remove, or a malformed store, leaves the set unchanged.
+    On Slack and LinkedIn his other reactions stay: there one person may add several to a message.
     Returns the new compact JSON ("" when empty). Pure; the harvested bubble reconciles it later."""
     emoji = (emoji or "").strip()
     out: list[dict[str, object]] = []
@@ -621,7 +622,7 @@ def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "mes
             elif not entry.get("mine"):
                 entry["count"] = count + 1
                 entry["mine"] = True
-        elif source != "slack" and not remove and entry.get("mine"):
+        elif source not in ("slack", "linkedin") and not remove and entry.get("mine"):
             # His one reaction moves to the new emoji: clear the old ownership and its count, dropping the
             # pill if he was the only one on it.
             entry.pop("mine", None)

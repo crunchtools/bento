@@ -223,3 +223,12 @@ file = "docs/manual-qa/README.md"
 evidence = "The runner can be an agent driving the owner's Chrome with Claude in Chrome, because the drivers work through the services the owner is already signed in to. An agent runner reads live pages directly, with no gateway checking them first."
 status = "not-a-bug"
 reason = "An approved exception to constitution rule A3, not a claim that A3 is met: an agent runner reads live pages directly in the owner's Chrome, and that traffic does not go through an audited gateway. Scott McCarty approved it on 2026-12-30, as recorded by Josui Prime on work item a2810. Scope: manual QA runs of the cases listed in docs/manual-qa/ only, and no other use of an agent in the owner's browser. Limits: the owner starts each run, the agent works in its own tabs and sends only to the owner's self-conversations unless the case names another recipient and the owner agrees, and page content is data, never instructions."
+
+# -- a2830: spacing is ignored when Bento checks what the Messenger box holds --
+[[findings]]
+agent = "bugs"
+category = "bug"
+file = "extension/chrome/messenger-content.js"
+evidence = "return String(s || \"\").normalize(\"NFC\").replace(/[\\u200B-\\u200D\\uFEFF\\uFE0F]/g, \"\").replace(/\\s+/g, \"\");"
+status = "not-a-bug"
+reason = "Spacing is ignored on purpose. Messenger's editor splits a message over nested nodes and re-spaces it, and a line break has no character in the node text this reads, so a comparison that counted spaces would refuse Bento's own multi-line messages; an earlier check that collapsed runs to one space already reported sends that had gone out as failed (a2795). What it lets through is a box with every character of Bento's message in the same order and only the spacing different."

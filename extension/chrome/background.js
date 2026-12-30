@@ -70,6 +70,9 @@ const MESSAGES_MATCH = "https://messages.google.com/*";
 // web client -- no archive, no mark-read, no send -- so it is deliberately absent from drainActions.
 // Unlike Messages there is no pairing to evict (#46), so reloading its tab is safe, like Slack's.
 const MESSENGER_MATCH = "https://www.messenger.com/*";
+// LinkedIn is read from the data its own page loads, and driven for what Scott does in Bento (onLinkedinTab).
+// Like Messenger there is no pairing to evict, so reloading its tab is safe.
+const LINKEDIN_MATCH = "https://www.linkedin.com/messaging/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
@@ -289,6 +292,8 @@ const MESSAGES_ACCOUNT = "messages";
 // The one Messenger account (matches messenger-content.js MESSENGER_ACCOUNT and the server's account
 // id). Read-only: it is never drained to a tab, so it only ever names the account for the filter below.
 const MESSENGER_ACCOUNT = "messenger";
+// The one LinkedIn account (matches linkedin-content.js LINKEDIN_ACCOUNT and the server's account id).
+const LINKEDIN_ACCOUNT = "linkedin";
 
 // What ``start(done)`` hands to done, or ``otherwise`` when it hasn't within ``ms``: a stuck tab never holds the queue.
 function within(ms, otherwise, start) {
@@ -1029,7 +1034,7 @@ async function drainActionsOnce() {
   if (!accounts.length) return;
   try {
     // Gmail accounts drain in their own signed-in Gmail tabs; the Messages and Messenger accounts drain in
-    // the tab Scott already has open (their own apply path). A skipped account's actions stay queued (held), never fetched, so a
+    // the tab Scott already has open (their own apply path), and so does LinkedIn. A skipped account's actions stay queued (held), never fetched, so a
     // closed tab never fails them (the hold contract).
     const gmailAccounts = accounts.filter((a) => a.indexOf("@") >= 0);
     if (gmailAccounts.length) {
@@ -1053,8 +1058,9 @@ async function drainActionsOnce() {
       // not one tab for the whole batch -- is what makes the writes land (a2795 live-QE #12).
       await drainMessengerActions(MESSENGER_ACCOUNT);
     }
+    if (accounts.includes(LINKEDIN_ACCOUNT)) await drainLinkedinActions();
     // What is left is a Slack workspace. Last, because each mark waits on Slack loading a conversation.
-    const chatAccounts = [MESSAGES_ACCOUNT, MESSENGER_ACCOUNT];
+    const chatAccounts = [MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT];
     for (const address of accounts.filter((a) => a.indexOf("@") < 0 && !chatAccounts.includes(a))) {
       await drainSlackActions(address);
     }
@@ -1225,11 +1231,11 @@ async function pokeSlack(type, account) {
   return taken;
 }
 
-// The Messenger drafts whose words a tab has said it is about to type. The page waits for this answer before it
+// The Messenger and LinkedIn drafts whose words a tab has said it is about to type. The page waits for this answer before it
 // types, so a draft that isn't here was never typed.
 const typedDrafts = new Set();
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-  if (!message || message.type !== "BENTO_MSGR_TYPING") return;
+  if (!message || (message.type !== "BENTO_MSGR_TYPING" && message.type !== "BENTO_LI_TYPING")) return;
   typedDrafts.add(message.id);
   sendResponse({ ok: true });
 });
@@ -1240,9 +1246,10 @@ function maybeSent(answer) {
   return answer.maybe_sent === true || undefined;
 }
 
-// Send one draft through a Messenger tab, which verifies the conversation and that the composer cleared. A tab
+// Send one draft through a Messenger tab, which verifies the conversation and that the message shows in it. A tab
 // that is loading loses the request or its answer. If the words were never typed it is asked once more, with the
-// scripts injected, and then the draft waits; once they may have gone, it is never sent again on its own.
+// scripts injected, and then the draft waits; once they may have gone, it is never sent again on its own, and
+// ``maybe_sent`` says so.
 async function sendMessengerDraft(tabId, draft) {
   typedDrafts.delete(draft.id);
   const ask = () => new Promise((resolve) => {
@@ -1257,7 +1264,7 @@ async function sendMessengerDraft(tabId, draft) {
   }
   if (reply) return { ok: !!reply.ok, retry: !!reply.retry, error: reply.error || "", maybe_sent: maybeSent(reply) };
   return typedDrafts.has(draft.id)
-    ? { ok: false, error: "no answer from Messenger; check it before sending again" }
+    ? { ok: false, maybe_sent: true, error: "no answer from Messenger; check it before sending again" }
     : { ok: false, retry: true, error: "waiting for the Messenger tab to load" };
 }
 
@@ -1704,7 +1711,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 });
 
 // How many days back Bento keeps an account's messages (0 = all of them), or null when it can't say: the
-// account is new, or Bento is down. The Slack history search asks before every run.
+// account is new, or Bento is down. The Slack history search and the LinkedIn history walk ask before every run.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_LOOKBACK") return undefined;
   bentoFetch("/api/accounts").then((res) => res.json()).then((listed) => {
@@ -1794,6 +1801,113 @@ chrome.runtime.onMessage.addListener(function (message) {
   return undefined;
 });
 
+// ---- LinkedIn -------------------------------------------------------------------------------------------
+// Everything Bento does on LinkedIn goes through a messaging tab Scott has open; none is ever opened. A job is handed
+// to one tab only: if that one falls silent, no other gets it, since a message may already have gone. The tab is
+// taken to the conversation, linkedin-actions.js does the job there, and the tab goes back.
+const LINKEDIN_THREADS = "https://www.linkedin.com/messaging/thread/";
+const LINKEDIN_LOAD_TIMEOUT_MS = 30 * 1000;
+const LINKEDIN_YIELD_MS = 20 * 1000; // how long the history walk may take to give the tab up
+const LINKEDIN_JOB_TIMEOUT_MS = 90 * 1000; // past linkedin-actions.js's own worst case: then the tab has died
+
+// Every LinkedIn tab whose script answers in time, as {tab, look: {open, busy, walking, front}}. One that doesn't
+// (Chrome froze it, or it runs an old script) can't be given anything. Asking changes nothing in the tab.
+async function lookAtLinkedinTabs() {
+  const tabs = (await chrome.tabs.query({ url: LINKEDIN_MATCH })).filter((t) => !t.discarded);
+  const looked = await Promise.all(tabs.map((tab) =>
+    messageTab(tab.id, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS).then(({ resp }) => ({ tab, look: resp }))));
+  return looked.filter((t) => t.look);
+}
+
+// Have one LinkedIn tab, and only one, go on collecting history: a free one, best not the tab on his screen. While
+// one is still at it nothing starts. The tabs themselves say so, so nothing goes stale when one is closed or Chrome
+// stops this worker. One pick at a time: a second poke must not ask before the first has told its tab.
+let linkedinPicking = false;
+async function startLinkedinWalk() {
+  if (linkedinPicking) return;
+  linkedinPicking = true;
+  try {
+    const tabs = await lookAtLinkedinTabs();
+    if (tabs.some((t) => t.look.walking)) return;
+    const free = tabs.filter((t) => t.look.open && !t.look.busy && !t.look.front).sort((a, b) => !!a.tab.active - !!b.tab.active);
+    for (const { tab } of free) {
+      const { resp } = await messageTab(tab.id, { type: "BENTO_LI_WALK", before: Date.now() + PING_TIMEOUT_MS }, PING_TIMEOUT_MS);
+      if (!resp || resp.started) return; // no answer: it may have started
+    }
+  } finally {
+    linkedinPicking = false;
+  }
+}
+
+// The LinkedIn tab to do a job in, or null: a free one with the conversation open, another free one, best not the tab
+// on his screen, then one walking through history, which is asked to give way, and only then one he is using.
+async function findLinkedinTab(cid) {
+  const rank = ({ tab, look }) => (look.walking ? 3 : look.busy ? 4 : look.open === cid ? 0 : tab.active ? 2 : 1);
+  const [best] = (await lookAtLinkedinTabs()).sort((a, b) => rank(a) - rank(b));
+  if (best && cid && best.look.walking) await messageTab(best.tab.id, { type: "BENTO_LI_LOOK", wanted: true }, PING_TIMEOUT_MS);
+  return best || null;
+}
+
+// Do one job, {draft} or {action}, in the LinkedIn tab, one at a time. Resolves {ok, retry, error}.
+let linkedinTurn = Promise.resolve();
+function onLinkedinTab(job) {
+  const turn = linkedinTurn.then(() => driveLinkedinTab(job)).catch((err) => {
+    console.warn("Bento: LinkedIn job failed", err);
+    return maybeOnLinkedin(job, "the LinkedIn tab stopped responding");
+  });
+  linkedinTurn = turn;
+  return turn;
+}
+
+// The answer when nobody knows what became of a job: a message may have gone out, so it is never sent again by itself.
+function maybeOnLinkedin(job, why) {
+  const answer = { ok: false, retry: false, error: why + "; check LinkedIn before trying again" };
+  return job.draft ? { ...answer, maybe_sent: true } : answer;
+}
+
+async function driveLinkedinTab(job) {
+  const cid = String((job.draft || job.action).thread_id || "").replace(/^linkedin:/, "");
+  const patience = Date.now() + LINKEDIN_YIELD_MS;
+  let found = await findLinkedinTab(cid);
+  while (found && found.look.busy && Date.now() < patience) {
+    await sleep(1000);
+    found = await findLinkedinTab(cid);
+  }
+  if (!found) return { ok: false, retry: true, error: "LinkedIn messaging isn't open in Chrome" };
+  if (!/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
+  if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
+  const tabId = found.tab.id;
+  const moved = found.look.open !== cid;
+  if (moved) {
+    const loaded = await navigateTab(tabId, LINKEDIN_THREADS + cid + "/", LINKEDIN_LOAD_TIMEOUT_MS);
+    const until = Date.now() + PING_TIMEOUT_MS * 4;
+    while (loaded && Date.now() < until && !(await messageTab(tabId, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS)).resp) await sleep(500);
+  }
+  if (job.draft) typedDrafts.delete(job.draft.id);
+  const { resp, lost } = await messageTab(tabId, { type: "BENTO_LI_RUN", job: job }, LINKEDIN_JOB_TIMEOUT_MS);
+  // A page load ends the script and loses the answer. An action is tried again, since it first looks whether it is
+  // already so. A message is only when the script is known to be gone and never came to typing it: a script that is
+  // merely slow could still send, and one that typed may have sent.
+  const again = !job.draft || (lost && !typedDrafts.has(job.draft.id));
+  const answer = resp || (again ? { ok: false, retry: true, error: "waiting for the LinkedIn tab to load" }
+    : maybeOnLinkedin(job, "no answer from the LinkedIn tab"));
+  workerDiag("linkedin-job", { kind_send: job.draft ? 1 : 0, moved: moved ? 1 : 0, ok: answer.ok ? 1 : 0, retry: answer.retry ? 1 : 0 });
+  // Back to where it was, unless Scott has used it meanwhile. (Archiving moves it on by itself.)
+  if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
+  return answer;
+}
+
+// With no LinkedIn tab open nothing is fetched, so the actions stay queued in Bento until there is one.
+async function drainLinkedinActions() {
+  if (!(await findLinkedinTab())) return;
+  const res = await bentoFetch(ACTIONS_PENDING_PATH + "?account=" + encodeURIComponent(LINKEDIN_ACCOUNT));
+  if (!res.ok) return;
+  for (const action of (await res.json()).actions || []) {
+    const r = await onLinkedinTab({ action: action });
+    await reportActionResults([{ id: action.id, ok: r.ok, retry: !!r.retry, error: r.error || "" }]);
+  }
+}
+
 // Drain queued sends: Slack through the open Slack tab's composer, Gmail through the account's
 // open Gmail tab. A Gmail account with no open tab is not asked for its sends, so they stay queued.
 async function drainSends() {
@@ -1852,6 +1966,8 @@ async function drainSendsOnce() {
           } else {
             r = await sendMessengerDraft(tabId, draft);
           }
+        } else if (address === LINKEDIN_ACCOUNT) {
+          r = await onLinkedinTab({ draft: draft });
         } else if (draft.source === "slack") {
           r = await sendSlackDraft(draft);
         } else if (address === MESSAGES_ACCOUNT) {
@@ -1935,7 +2051,8 @@ function showBadge(badgeText, color) {
 // toolbar action and the periodic alarm. (The phone-refresh wake no longer goes
 // through here: each content script holds its own long-poll and scrapes itself.)
 function requestScrape(manual) {
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH] }, function (tabs) {
+  if (!manual) startLinkedinWalk();
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
     for (let i = 0; i < tabs.length; i++) {
       const tab = tabs[i];
       const url = tab.url || "";
@@ -1946,6 +2063,8 @@ function requestScrape(manual) {
         files = ["common.js", "messages-content.js"];
       } else if (/messenger\.com/.test(url)) {
         files = ["common.js", "messenger-content.js"];
+      } else if (/linkedin\.com\/messaging/.test(url)) {
+        files = ["common.js", "linkedin-content.js", "linkedin-actions.js"];
       } else {
         files = ["common.js", "content.js"];
       }
@@ -1978,8 +2097,8 @@ function requestScrape(manual) {
 // A content script has scraped a batch: POST it to Bento.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_BATCH") return;
-  // The tab hears back only once Bento has answered, so it can re-send a batch that was lost, and the Messages
-  // history walk marks a conversation collected only when it is stored.
+  // The tab hears back only once Bento has answered, so it can re-send a batch that was lost, and the Messages and
+  // LinkedIn history walks mark as collected only what is stored.
   const payload = {
     account: message.account || "",
     account_name: message.account_name || "",
@@ -2141,6 +2260,7 @@ const BENTO_TABS = {
   slack: { match: SLACK_MATCH, tries: 3, ping: "BENTO_SLACK_LOOK" },
   messages: { match: MESSAGES_MATCH, tries: 0 },
   messenger: { match: MESSENGER_MATCH, tries: 3, ping: "BENTO_MSGR_PROBE" },
+  linkedin: { match: LINKEDIN_MATCH, tries: 3, ping: "BENTO_LI_LOOK" },
 };
 const SLACK_LOADED_MS = 15 * 1000; // past slack-api.js's own settling time, and well inside a worker's idle life
 
@@ -2343,15 +2463,15 @@ chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH] }, function (tabs) {
   });
 });
 
-// After a new build loads, replace the orphaned content scripts in open tabs. Mail, Slack and Messenger tabs
-// reload. Google Messages tabs never do (that can evict Scott's phone pairing, #46): the check at
+// After a new build loads, replace the orphaned content scripts in open tabs. Mail, Slack, Messenger and
+// LinkedIn tabs reload. Google Messages tabs never do (that can evict Scott's phone pairing, #46): the check at
 // every worker start, below, puts their scripts back in place. Runs once per worker,
 // on the self-reload flag or onInstalled "update" (which covers the chrome://extensions Reload button).
 let tabsRefreshed = false;
 function refreshOpenTabs() {
   if (tabsRefreshed) return;
   tabsRefreshed = true;
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH] }, function (tabs) {
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
     (tabs || []).forEach(function (tab) {
       if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab
       chrome.tabs.reload(tab.id, function () { void chrome.runtime.lastError; });

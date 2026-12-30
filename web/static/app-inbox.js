@@ -252,7 +252,8 @@
       doThreadAction("archive", [thread.thread_id]);
     });
     actions.appendChild(archiveBtn);
-    const deleteBtn = hoverActionButton(svgIcon("delete"), "Delete");
+    const deleteBtn = hoverActionButton(svgIcon("delete"),
+      thread.source === "messages" ? bentoDeleteControl("messages", bentoMirrorOn("messages", appSettings)).label : "Delete");
     deleteBtn.addEventListener("click", function (e) {
       e.stopPropagation();
       doThreadAction("trash", [thread.thread_id]);
@@ -278,7 +279,8 @@
         e.stopPropagation();
         openLabelPickerForThreadRow(thread, e.currentTarget || (e.target && e.target.closest("button")));
       },
-      thread.source === "messenger" ? "Messenger has no labels or folders" : ""
+      thread.source === "messenger" ? "Messenger has no labels or folders"
+        : thread.source === "linkedin" ? "LinkedIn has no labels or folders" : ""
     );
     actions.appendChild(editBtn);
     end.appendChild(actions);

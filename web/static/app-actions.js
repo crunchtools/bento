@@ -93,14 +93,15 @@
     }, list);
   }
 
-  function actionToast(verb, n) {
+  function actionToast(verb, threadIds) {
+    const n = threadIds.length;
     const noun = n === 1 ? "conversation" : "conversations";
     const label = {
       archive: "Archived", unarchive: "Moved to Inbox", trash: "Moved to Trash", read: "Marked read",
       unread: "Marked unread", star: "Starred", unstar: "Unstarred", delete: "Deleted",
       spam: "Reported as spam", mute: "Muted", unmute: "Unmuted",
     }[verb] || "Done";
-    return label + " " + n + " " + noun;
+    return label + " " + n + " " + noun + bentoTrashNote(verb, threadIds, bentoMirrorOn("messages", appSettings));
   }
 
   // ---- Undoable, hold-then-commit actions (Gmail's undo toast) ----------------
@@ -230,7 +231,7 @@
       confirmLive: !!opts.confirmLive,
     };
     // "Archived N conversations · Undo" — the toast lingers through the undo window.
-    showToast(opts.toastText || actionToast(verb, ids.length), "success",
+    showToast(opts.toastText || actionToast(verb, ids), "success",
       { label: "Undo", onClick: undoPendingAction });
   }
 

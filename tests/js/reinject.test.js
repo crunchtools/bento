@@ -138,8 +138,8 @@ test("a copy left by a build that predates the liveness check does not block the
   assert.deepEqual(page.polls, ["2.0"]);
 });
 
-test("scripts put back into a Gmail, Slack or Messenger tab answer again, once each (a2832)", () => {
-  const others = ["content.js", "slack-content.js", "slack-api.js", "messenger-content.js"];
+test("scripts put back into a Gmail, Slack, Messenger or LinkedIn tab answer again, once each (a2832)", () => {
+  const others = ["content.js", "slack-content.js", "slack-api.js", "messenger-content.js", "linkedin-content.js", "linkedin-actions.js"];
   for (const { js } of manifest.content_scripts.filter((script) => script.js.includes("common.js"))) {
     const scripts = js.filter((name) => others.includes(name));
     if (!scripts.length) continue; // Google Messages, above
