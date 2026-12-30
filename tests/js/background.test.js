@@ -320,6 +320,72 @@ test("Messages apply survives one action whose probe throws and keeps draining t
   assert.equal(byId[3].dry_run, true);
 });
 
+// A worker that keeps every runtime.onMessage listener it registers, so a message can be dispatched to
+// them directly, and whose fetch records each request (path without the version tag, parsed body). The
+// relay listeners are fire-and-forget (no sendResponse), so the test drives them and then asserts the POST.
+function loadListenerWorker(calls) {
+  const noop = () => undefined;
+  const listeners = [];
+  const chrome = {
+    runtime: {
+      onMessage: { addListener: (fn) => listeners.push(fn) },
+      onInstalled: { addListener: noop },
+      lastError: undefined,
+      reload: noop,
+    },
+    alarms: { create: noop, onAlarm: { addListener: noop } },
+    action: { onClicked: { addListener: noop } },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    tabs: { query: (filter, cb) => cb([]), sendMessage: noop, reload: noop },
+  };
+  const fetch = (url, opts) => {
+    const path = String(url).replace(/[?&]v=[^&]*/, "");
+    calls.push({ method: (opts && opts.method) || "GET", path: path,
+      body: opts && opts.body ? JSON.parse(opts.body) : null });
+    return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  context.importScripts = (name) => {
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  };
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return { listeners, dispatch: (m) => listeners.forEach((fn) => fn(m)) };
+}
+
+function slackUnreadCalls(calls) {
+  return calls.filter((c) => c.path.endsWith("/api/slack-unread"));
+}
+
+test("BENTO_SLACK_UNREAD relays the sidebar read state to the server as a POST", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  dispatch({ type: "BENTO_SLACK_UNREAD", rows: [{ cid: "D0ABC123", unread: true }], complete: true });
+  await Promise.resolve(); // let the relay's bentoFetch promise settle
+  const relay = slackUnreadCalls(calls);
+  assert.equal(relay.length, 1);
+  assert.equal(relay[0].method, "POST");
+  assert.deepEqual(relay[0].body, { rows: [{ cid: "D0ABC123", unread: true }], complete: true });
+});
+
+test("BENTO_SLACK_UNREAD forwards complete=false (missed scrape) so the server skips, never clears", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  // Sidebar not found: rows absent -> relayed as [], complete coerced to false.
+  dispatch({ type: "BENTO_SLACK_UNREAD", complete: false });
+  await Promise.resolve();
+  const relay = slackUnreadCalls(calls);
+  assert.equal(relay.length, 1);
+  assert.deepEqual(relay[0].body, { rows: [], complete: false });
+});
+
+test("a message of another type never hits the slack-unread endpoint", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  dispatch({ type: "BENTO_SOMETHING_ELSE", rows: [{ cid: "D0ABC123", unread: true }] });
+  await Promise.resolve();
+  assert.deepEqual(slackUnreadCalls(calls), []);
+});
+
 // A worker with no Gmail tabs and one Slack tab, recording which message types the Slack tab is sent.
 // Lets us assert whether syncInboxes pokes the read-only Slack web-API backfill (BENTO_SLACK_BACKFILL).
 // The Slack DOM scrape only sees the open conversation, so a sweep that skipped the backfill left Slack
