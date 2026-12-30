@@ -47,6 +47,11 @@ log = logging.getLogger("bento.store")
 
 #: A Google Messages list time precise to the minute or hour ("10:17 PM", "5 min", "Now"), not just a day.
 _CLOCK_OR_AGE_RE = re.compile(r":|\b(now|mins?|minutes?|hrs?|hours?)\b", re.IGNORECASE)
+#: Messenger's own wording for something Scott sent that has no text, which carries no "You: " for the collector to
+#: read. Matched whole, so a contact's "You sent the wrong file" stays the contact's.
+_MESSENGER_OWN_NOTICE_RE = re.compile(
+    r"You sent (?:an?|\d+) (?:photo|video|GIF|sticker|voice message|audio|attachment|file|link|location)s?\.?"
+)
 
 
 def _ts_seconds(value: str) -> float | None:
@@ -200,6 +205,28 @@ class MessagesMixin(_Base):
                 projected.from_name,
                 projected.from_address,
                 projected.to,
+                _keep(projected.date, existing, "date_raw"),
+                self._finest_time(message, projected.date, existing),
+            )
+        # A Messenger list row is the same one rewritten row, so its sender follows the line too (a2825). A scrape
+        # that read no line leaves the stored one, and so its sender; every line of the self-chat is Scott's.
+        if (
+            message.source == "messenger"
+            and (message.source_message_id or "").startswith("L")
+            and (
+                existing is None
+                or (
+                    message.snippet
+                    and not is_self_addressed("messenger", str(existing["from_address"]), "", str(existing["to_line"]))
+                )
+            )
+        ):
+            to_line = _keep(projected.to, existing, "to_line")
+            own = projected.from_address == "self" or _MESSENGER_OWN_NOTICE_RE.fullmatch(message.snippet)
+            return (
+                "me" if own else projected.from_name or to_line,
+                "self" if own else projected.from_address,
+                to_line,
                 _keep(projected.date, existing, "date_raw"),
                 self._finest_time(message, projected.date, existing),
             )

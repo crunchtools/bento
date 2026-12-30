@@ -247,6 +247,9 @@ WHERE m.rowid = (
                             AND NOT (p.source = 'messenger' AND p.date_raw <> '' AND p.date_raw NOT LIKE '%:%'
                                      AND NOT (p.date_raw GLOB '[0-9]*m' OR p.date_raw GLOB '[0-9]*h')))
            THEN '' ELSE COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
+      -- At the same time the message itself outranks the list row previewing it: only the message knows its
+      -- sender when the row was made from an open chat, whose preview has no "You: " (a2825).
+      c.message_id LIKE 'messenger:L%' ASC,
       c.rowid DESC LIMIT 1
 ){clauses}
 ORDER BY timestamp DESC, m.rowid DESC

@@ -99,6 +99,20 @@ def _messenger_title_and_participants(rows: Sequence[Any]) -> tuple[str, tuple[s
     return conv, participants
 
 
+def _messenger_name_column(rows: Sequence[Any]) -> tuple[str, ...]:
+    """The inbox list's names for one Messenger thread, oldest row first. When Scott is the only sender
+    stored, the conversation's own name (on every row's to_line) says who he wrote to, so the row never reads
+    as a bare "me" (a2825). His note-to-self chat, the one with a line addressed to "me", stays "me"."""
+    participants = _messenger_title_and_participants(rows)[1]
+    if participants != ("me",):
+        return participants
+    own_to = [str(r["to_line"]).strip() for r in rows if str(r["from_address"]) == "self"]
+    if any(name.casefold() == "me" for name in own_to):
+        return participants
+    contact = next((name for name in reversed(own_to) if name), "")
+    return (contact, "me") if contact else participants
+
+
 class InboxMixin(_Base):
     """Inbox truth and reading: inbox/category/label reconciliation, listing, search, sync, and detail."""
 
@@ -767,7 +781,9 @@ class InboxMixin(_Base):
                 " MAX(CASE WHEN m.from_address = 'self' AND TRIM(LOWER(m.to_line)) = 'me' THEN 1 ELSE 0 END)"
                 "   AS self_addr,"
                 " (SELECT l.from_name FROM messages l WHERE l.thread_id = m.thread_id"
-                "    AND l.message_id LIKE 'messenger:L%' AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
+                # When the latest line is Scott's the L-row is his ("me"), and conv_name below names the chat.
+                "    AND l.message_id LIKE 'messenger:L%' AND l.from_address <> 'self'"
+                "    AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
                 # The conversation's own header name, carried on every bubble's to_line (what get_thread uses
                 # as the title) -- this is the GROUP name for a group, and the only name a group has (its
                 # members are participants, not the title), so without it named groups were dropped (a2795 M03).
@@ -1115,7 +1131,7 @@ class InboxMixin(_Base):
             # Messenger folds first names into full names and drops the conversation name (which the
             # generic name column would otherwise show, since the 'messenger:L…' row's sender IS it).
             if tid_rows and str(tid_rows[0]["source"]) == "messenger":
-                out[tid] = _messenger_title_and_participants(tid_rows)[1]
+                out[tid] = _messenger_name_column(tid_rows)
             else:
                 out[tid] = _name_column(tid_rows)
         return out
