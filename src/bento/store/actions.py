@@ -595,13 +595,13 @@ class ActionsMixin(_Base):
             }
         return still
 
-    def last_hold_ends(self) -> str | None:
-        """When the last of the actions never handed out may go out: '' for at once, None when there are none."""
+    def dues(self) -> list[str]:
+        """When each of the actions never handed out may go out, '' for at once."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT MAX(retry_after) FROM actions WHERE state = 'queued' AND turn = 0"
-            ).fetchone()
-        return None if row[0] is None else str(row[0])
+            rows = self._conn.execute(
+                "SELECT DISTINCT retry_after FROM actions WHERE state = 'queued' AND turn = 0"
+            ).fetchall()
+        return [str(row["retry_after"]) for row in rows]
 
     def queue_messenger_react(
         self, thread_id: str, source_message_id: str, emoji: str, actor: str = "web", remove: bool = False

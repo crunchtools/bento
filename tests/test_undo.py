@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,40 @@ def test_an_action_held_through_a_restart_still_goes_out_on_time(
     assert not restarted._drain_on_connect
     assert restarted._sync.wait_for_request(timeout=10)
     assert len(_handed_out(app._store)) == 1
+
+
+def test_a_restart_wakes_for_every_hold_not_just_the_last(
+    app: BentoApp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for seconds, thread in ((0.3, _THREADS["gmail"]), (60, _THREADS["slack"])):
+        monkeypatch.setattr(_actions, "ACTION_UNDO_WINDOW", timedelta(seconds=seconds))
+        _press(app, "read", _seed(app, thread))
+    restarted = BentoApp(app._store, web_dir=tmp_path, extension_dir=tmp_path, version="9.9.9")
+    assert restarted._sync.wait_for_request(timeout=5)
+
+
+def test_actions_due_together_share_a_wake(app: BentoApp) -> None:
+    now = datetime.now(UTC)
+    app._wake_for([(now + timedelta(seconds=s)).isoformat() for s in (3.4, 3.5, 3.6, 9.5)])
+    assert [round(at - time.monotonic(), 1) for at in app._sync._alarms] == [3.6, 9.5]
+
+
+def test_a_bulk_press_that_breaks_partway_keeps_and_reports_what_was_saved(
+    app: BentoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads = [_seed(app, f"gmail:{n}", names=(f"b{n}",)) for n in range(3)]
+    whole = app._store.perform_action
+
+    def busy_at_the_second(action: str, thread: str, **how: Any) -> dict[str, Any] | None:
+        if thread == threads[1]:
+            raise sqlite3.OperationalError("database is locked")
+        return whole(action, thread, **how)
+
+    monkeypatch.setattr(app._store, "perform_action", busy_at_the_second)
+    answer = _post(app, "/api/actions", action="archive", thread_ids=threads, hold=True)
+    assert (answer["applied"], [a["thread_id"] for a in answer["actions"]]) == (1, threads[:1])
+    assert len(app._sync._alarms) == 1  # the one that was saved still gets its wake
+    assert _undo(app, answer["actions"][0]["id"])["refused"] == []
 
 
 def test_an_action_nobody_can_undo_goes_out_at_once(app: BentoApp) -> None:
@@ -404,6 +439,17 @@ def test_the_first_action_goes_out_promptly_when_its_own_wake_has_passed(app: Be
     _window_passes(app._store)
     [two] = _press(app, "unread", thread)
     app._sync._alarms.clear()  # both went by while the second held the first back
+    _undo(app, two)
+    assert app._sync._request_gen == 1
+    assert [a["action"] for a in _handed_out(app._store)] == ["read"]
+
+
+def test_a_revived_action_does_not_wait_for_another_conversation(app: BentoApp) -> None:
+    thread = _seed(app, _THREADS["slack"])
+    _press(app, "read", thread)
+    _window_passes(app._store)
+    [two] = _press(app, "unread", thread)
+    _press(app, "archive", _seed(app, _THREADS["gmail"]))  # held for a while yet
     _undo(app, two)
     assert app._sync._request_gen == 1
     assert [a["action"] for a in _handed_out(app._store)] == ["read"]

@@ -189,26 +189,30 @@
         return new Promise(function (resolve) { setTimeout(resolve, RESEND_AFTER_MS); })
           .then(function () { return postKept("/api/actions", payload); });
       });
-      // A conversation the server could not act on (re-keyed by a sync, say) is missing from the count. Reload, so
-      // the mail comes back rather than staying gone.
-      if ((saved.applied || 0) < p.threadIds.length) {
-        failAction(p, "Bento couldn't find " + (p.threadIds.length === 1 ? "that conversation" : "some of them"), false);
+      // A conversation the server could not act on (re-keyed by a sync, say) is missing from the count.
+      const wanted = p.threadIds.length;
+      const missed = wanted - (saved.applied || 0);
+      if (missed > 0) {
+        const which = missed < wanted ? " to " + missed + " of " + wanted + " conversations" : "";
+        failAction(p, "Couldn't apply that action" + which + " — restored. Bento couldn't save it.", true);
       }
       p.unsettled.settledAt = Date.now();
       return saved.actions || [];
     } catch (err) {
       console.warn("Bento: applying action failed", err);
-      failAction(p, err.message, true);
+      failAction(p, "Couldn't apply that action" + (err.unanswered ? " — restored. " : ": ") + err.message + ".",
+        !err.unanswered);
       return [];
     }
   }
 
-  // ``none``: the server recorded none of it, so the lists on screen can go back without asking it.
-  function failAction(p, why, none) {
+  // Show the list as the server has it and say what went wrong. ``answered`` is false when the server can't be
+  // reached: the rows then go back by themselves. An answer may still have saved some of them, so it is asked again.
+  function failAction(p, said, answered) {
     dropUnsettled(p.unsettled);
     if (undoable === p) { clearTimeout(p.timer); undoable = null; }
-    if (!none || !putListsBack(p.snapshot)) reloadLists();
-    showToast("Couldn't apply that action — restored. " + why + ".", "danger");
+    if (answered || !putListsBack(p.snapshot)) reloadLists();
+    showToast(said, "danger");
   }
 
   // Take the action back: the list at once, then the server. When the server refuses, the list goes back to what

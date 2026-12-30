@@ -7,7 +7,7 @@ import json
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 # summarize_message is resolved off the package namespace (the monkeypatch seam).
 from bento import webserver
@@ -313,25 +313,32 @@ class ActionsMixin(_Base):
             hold=ACTION_UNDO_WINDOW if parsed.get("hold") is True else timedelta(0),
             key=key if isinstance(key, str) else "",
         )
-        results = [
-            summary
-            for tid in thread_ids
-            if (summary := self._store.perform_action(action, tid, actor="web", confirm_live=confirm_live, press=press))
-            is not None
-        ]
+        results: list[dict[str, Any]] = []
+        for tid in thread_ids:
+            try:
+                saved = self._store.perform_action(action, tid, actor="web", confirm_live=confirm_live, press=press)
+            except sqlite3.Error as exc:
+                # The ones before it are saved and will go out, so answer for them. The short count tells the page.
+                log.warning(
+                    "action %s stopped after %d of %d thread(s): %s", action, len(results), len(thread_ids), exc
+                )
+                break
+            if saved is not None:
+                results.append(saved)
         self._wake_for([r["due"] for r in results if r["state"] == "queued"])
         log.info("action %s applied to %d thread(s)", action, len(results))
         return _json(200, {"applied": len(results), "actions": results}, origin)
 
     def _wake_for(self, dues: list[str]) -> None:
         """Nudge the extension's parked long-poll for queued actions that may go out at these times ('' for at once),
-        so a background tab drains them promptly instead of at the next poll."""
+        so a background tab drains them promptly instead of at the next poll. Those due within the same second share
+        a wake, at the last of them."""
         now = datetime.now(UTC)
         waits = [(datetime.fromisoformat(due) - now).total_seconds() if due else 0.0 for due in dues]
         if any(wait <= 0 for wait in waits):
             self._sync.poke()
-        if any(wait > 0 for wait in waits):
-            self._sync.poke_in(max(waits))
+        for wait in {int(wait): wait for wait in sorted(waits) if wait > 0}.values():
+            self._sync.poke_in(wait)
 
     def _actions_undo(self, origin: str | None, body: bytes) -> Response:
         """Scott pressed Undo: ``{ids}``, the action ids his press returned -> ``{undone: [id], refused: [{id,
@@ -346,9 +353,8 @@ class ActionsMixin(_Base):
         undone = [o["id"] for o in outcomes if o["outcome"] == "undone"]
         refused = [{"id": o["id"], "reason": o["outcome"]} for o in outcomes if o["outcome"] != "undone"]
         # An older action the undone one had replaced waits again, and its own wake may have passed meanwhile.
-        ends = self._store.last_hold_ends()
-        if undone and ends is not None:
-            self._wake_for([ends])
+        if undone:
+            self._wake_for(self._store.dues())
         log.info("undo: %d action(s) taken back, %d refused", len(undone), len(refused))
         return _json(200, {"undone": undone, "refused": refused}, origin)
 

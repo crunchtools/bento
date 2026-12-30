@@ -870,15 +870,22 @@ test.describe("held archive", () => {
   }
 
   test("flow 9c: a list asked for before the archive was recorded can't bring the row back", async ({ page }) => {
-    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
-      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
-      : route.continue()));
+    // The archive is answered only once the list has been asked for: the other way round, the list is the newer word
+    // and this server, which records nothing, still has the row. A change feed landing in between would hide that.
+    let listAsked;
+    const asked = new Promise((resolve) => { listAsked = resolve; });
+    await page.route("**/api/sync?**", (route) => route.abort());
+    await page.route("**/api/actions", async (route) => {
+      await asked;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) });
+    });
     await page.clock.install();
     await openList(page);
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     await page.route("**/api/threads?**", async (route) => {
       const resp = await route.fetch();
+      listAsked();
       await held;
       await route.fulfill({ response: resp });
     });
@@ -920,6 +927,23 @@ test("flow 10: a delete the server refuses (5xx) warns and restores the conversa
   const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
   await expect(toast).toContainText(/couldn't apply.*boom/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});
+
+// A bulk press can break partway: some conversations are saved, and the answer is still an error. The list must then
+// show what the server has, not put every row back.
+test("flow 10a: after an error from the server the list shows what was saved", async ({ page }) => {
+  await page.route("**/api/actions", async (route) => {
+    await route.fetch(); // saved, all the same
+    await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+  });
+  await openList(page);
+  const id = await page.evaluate(() => allThreads[0].thread_id);
+  await page.evaluate((x) => doThreadAction("archive", [x]), id);
+  await expect(page.locator("#bento-toast")).toContainText(/couldn't apply.*boom/i);
+  await expect.poll(() => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id)).toBe(false);
+  await page.unroute("**/api/actions");
+  await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+    body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
 });
 
 // Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must
