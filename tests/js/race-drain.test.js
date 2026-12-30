@@ -172,6 +172,21 @@ test("an action the Gmail tab's last answer leaves out is held, not forgotten", 
   assert.deepEqual(w.reports.map((r) => [r.id, r.ok, !!r.retry]), [[1, true, false], [2, false, true]]);
 });
 
+test("every Gmail report names the try it was handed out for, late or not (a2828)", async () => {
+  const w = loadWorker({ actions: [[{ ...act(1), turn: 3 }, { ...act(2), turn: 5 }, act(3)]] });
+  const round = w.worker.drainActions();
+  await settle();
+  const [{ batch, lose }] = w.asked;
+  w.tell({ type: "BENTO_ACTIONS_DONE", batch, done: [{ action: { ...act(1), turn: 3 }, result: { id: 1, ok: true } }] });
+  lose();
+  await round;
+  // Heard after the worker gave up on the batch, so only the page still knows which try it was.
+  w.tell({ type: "BENTO_ACTIONS_DONE", batch, done: [{ action: { ...act(2), turn: 5 }, result: { id: 2, ok: true } }] });
+  await settle();
+  assert.deepEqual(plain(w.reports).map((r) => [r.id, r.ok, r.turn]),
+    [[1, true, 3], [2, false, 5], [3, false, undefined], [2, true, 5]]);
+});
+
 test("a Gmail batch is given up on only after a silence, not for being long", async () => {
   const w = loadWorker({ actions: [[act(1), act(2), act(3)]] });
   w.worker.drainActions();

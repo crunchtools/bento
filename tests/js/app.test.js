@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -384,7 +384,8 @@ global.allThreads = [];
 global.searchResults = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
-const { textSendsToShow, textTrouble } = require("../../web/static/app-texts.js");
+global.bentoSendTrouble = sendTrouble; // real helper under test (shared failed-send wording)
+const { textSendsToShow, textSendBubble, queueText } = require("../../web/static/app-texts.js");
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
@@ -952,14 +953,49 @@ test("thread toolbar (texts): Open in Google Messages asks the extension, never 
   assert.deepEqual(asked, ["messages:c1"]);
 });
 
-test("a text that may have gone is never called Not sent (a2819)", () => {
-  for (const why of ["couldn't confirm it was sent; check Google Messages before trying again",
-    "no answer from Google Messages; check it before trying again",
-    "no report from the extension; check Google Messages before retrying"]) {
-    assert.equal(textTrouble(why), "Not confirmed: " + why);
-  }
-  assert.equal(textTrouble("Google Messages isn't open in Chrome; not sent"), "Not sent: Google Messages isn't open in Chrome");
-  assert.equal(textTrouble(""), "Not sent");
+test("sendTrouble: a send that may have gone reads Check first, never Not sent/Couldn't send (a2828)", () => {
+  // The wording now turns on the server's maybe_sent field, not on the reason's phrasing.
+  assert.equal(sendTrouble(true, "no report from the extension"), "Check first: no report from the extension");
+  assert.equal(sendTrouble(false, "the tab was closed"), "Not sent: the tab was closed");
+  assert.equal(sendTrouble(true, ""), "Check first: it may already have been sent");
+  assert.equal(sendTrouble(false, ""), "Not sent");
+  assert.equal(sendTrouble(false, "the tab was closed; not sent"), "Not sent: the tab was closed"); // trailing marker trimmed
+});
+
+test("failedSends: a restored bubble carries maybe_sent so its Retry warns and confirms (a2828)", () => {
+  const base = { source: "messenger", kind: "reply", thread_id: "messenger:42", state: "draft",
+    result: "no reply box", body: "hi" };
+  const back = failedSends([
+    Object.assign({ id: 1, maybe_sent: true, updated_at: "2026-12-30T10:00:00+00:00" }, base),
+    Object.assign({ id: 2, maybe_sent: false, updated_at: "2026-12-30T10:01:00+00:00" }, base),
+  ], "messenger:42", new Set());
+  assert.deepEqual(back.map((p) => [p.draftId, p.maybeSent]), [[1, true], [2, false]]);
+});
+
+test("a text bubble that may have gone warns and labels Retry 'Try again (may arrive twice)' (a2828)", () => {
+  const failed = (over) => textSendBubble("messages:c1", Object.assign({ state: "failed", body: "hi",
+    why: "no report from the extension" }, over));
+  const statusOf = (b) => walkNodes(b).find((n) => (n.className || "").indexOf("bento-textsend__status") >= 0);
+  const maybe = failed({ maybe_sent: true });
+  assert.equal(statusOf(maybe).textContent, "Check first: no report from the extension");
+  assert.equal(allButtons(maybe)[0].textContent, "Try again (may arrive twice)"); // the label IS the confirmation
+  const plain = failed({ maybe_sent: false });
+  assert.equal(statusOf(plain).textContent, "Not sent: no report from the extension");
+  assert.equal(allButtons(plain)[0].textContent, "Retry");
+});
+
+test("queueText: a maybe_sent text arms with confirm_resend; a plain one does not (a2828)", async () => {
+  const calls = [];
+  const wasPost = global.postJSON, wasThread = global.currentThread;
+  // The arm is the first POST for a draft that already has an id; throw there, so we capture its body and
+  // never fall through to the follow-up poll.
+  global.postJSON = async (url, body) => { calls.push([url, body]); throw new Error("stop after arm"); };
+  global.currentThread = null;
+  await queueText("messages:c1", { id: 7, body: "hi", maybe_sent: true });
+  await queueText("messages:c1", { id: 8, body: "yo", maybe_sent: false });
+  global.postJSON = wasPost; global.currentThread = wasThread;
+  const arms = calls.filter(([u]) => /\/arm$/.test(u));
+  assert.deepEqual(arms, [["/api/drafts/7/arm", { confirm_resend: true }], ["/api/drafts/8/arm", {}]]);
 });
 
 test("a text waiting in Bento gives way only to a new line of its own in the conversation (a2819)", () => {

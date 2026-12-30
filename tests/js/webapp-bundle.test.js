@@ -15,6 +15,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { sendTrouble } = require("../../web/static/app.js");
 
 const STATIC_DIR = path.join(__dirname, "..", "..", "web", "static");
 
@@ -62,4 +63,29 @@ test("a failed send is announced within seconds of being known, once, and the wa
   now = 121000;
   tick();
   assert.deepEqual([seen.asked, seen.stopped], [1, 1]);
+});
+
+test("a send that may already have gone is toasted 'Check first', with an Open button not Retry (a2828)", async () => {
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("let sendFailureCursor"), source.indexOf("const SEND_WATCH_MS"))
+    + source.slice(source.indexOf("const SEND_WATCH_MS")).split("\n  }\n")[0] + "\n  }\nwatchSend();";
+  const seen = { toasts: [] };
+  let now = 0;
+  let tick;
+  let failures = [];
+  vm.runInContext(code, vm.createContext({
+    console, encodeURIComponent, Date: { now: () => now },
+    setInterval: (fn) => { tick = fn; return 1; },
+    clearInterval: () => undefined,
+    getJSON: async () => ({ cursor: "c", failures: failures.splice(0) }),
+    markPendingSendFailed: () => undefined,
+    openDraftById: () => undefined,
+    bentoSendTrouble: sendTrouble,
+    showToast: (text, variant, action) => seen.toasts.push({ text: text, label: action && action.label }),
+  }), { filename: "app-actions.js" });
+  now = 100000;
+  failures = [{ id: 7, source: "slack", result: "no reply box; check it first", maybe_sent: true }];
+  tick();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(seen.toasts, [{ text: "Check first: no reply box; check it first", label: "Open" }]);
 });

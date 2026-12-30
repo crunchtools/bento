@@ -332,7 +332,7 @@
   function draftStateText(d) {
     if (d.state === "sending") return d.source === "messages" ? TEXT_WAITING : "Sending now…";
     if (d.state === "queued") return "Waiting to send" + (d.result ? ": " + d.result : "");
-    if (d.result) return d.source === "messages" ? textTrouble(d.result) : "Not sent: " + d.result;
+    if (d.result || d.maybe_sent) return bentoSendTrouble(d.maybe_sent, d.result);
     return "Not sent yet";
   }
 
@@ -350,7 +350,7 @@
         : (d.to ? "To " + d.to : "No recipient");
       open.appendChild(el("div", "bento-draft__head", d.subject || "(no subject)"));
       open.appendChild(el("div", "bento-draft__meta", who + " · from " + d.account));
-      const failed = d.state === "draft" && !!d.result;
+      const failed = d.state === "draft" && (!!d.result || d.maybe_sent);
       open.appendChild(el("div", "bento-draft__state" + (failed ? " bento-draft__state--failed" : ""),
         draftStateText(d)));
       open.disabled = d.state !== "draft";
@@ -366,7 +366,7 @@
         }));
       } else if (d.state === "draft") {
         actions.appendChild(draftButton("Discard", function () {
-          return fetch("/api/drafts/" + d.id, { method: "DELETE" });
+          return deleteDraft(d.id);
         }));
       }
       li.appendChild(actions);

@@ -149,7 +149,7 @@ test("what the page says of a message that may have gone reaches Bento, and the 
   const worker = loadWorker({ sends: [{ ...draft, turn: 4 }], run: () => said });
   await worker.drainSends();
   const [{ id, copy_gone, ...told }] = results(worker.log);
-  assert.deepEqual(told, said);
+  assert.deepEqual(told, { ...said, turn: 4 });
   assert.equal(worker.log.jobs[0].job.draft.turn, 4);
 });
 
@@ -159,6 +159,17 @@ test("each action is done and reported by itself, and archiving still brings the
   await worker.drainActions();
   assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok, r.error]), [[5, true, ""], [6, false, "no"]]);
   assert.deepEqual(worker.log.visited.map((u) => u.slice(THREADS.length)), ["2-ann==/", "2-home==/", "2-bob==/", "2-home==/"]);
+});
+
+test("every LinkedIn report names the try it was handed out for, whatever became of it (a2828)", async () => {
+  const mute = { action: "mute", thread_id: draft.thread_id };
+  const acts = [{ ...mute, id: 1, turn: 2 }, { ...mute, id: 2, turn: 7 }, { ...mute, id: 3 }];
+  const doing = loadWorker({ actions: acts, run: (job) => ({ 1: { ok: true }, 2: GONE, 3: { ok: false, error: "no" } })[job.action.id] });
+  await doing.drainActions();
+  assert.deepEqual(results(doing.log).map((r) => [r.id, r.ok, r.turn]), [[1, true, 2], [2, false, 7], [3, false, undefined]]);
+  const sending = loadWorker({ run: () => null, sends: [{ ...draft, turn: 5 }] }); // the tab fell silent
+  await sending.drainSends();
+  assert.deepEqual(results(sending.log).map((r) => [r.maybe_sent, r.turn]), [[true, 5]]);
 });
 
 test("a tab he used while the job ran is left where he took it", async () => {

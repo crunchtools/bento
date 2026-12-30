@@ -2243,7 +2243,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       applying++; // holds the history walk off this tab
       return (proveOpen().cid === cid ? Promise.resolve() : openConv(cid)).then(fill).finally(function () { applying--; });
     }).then(function (reply) {
-      if (reply.ok) awaitPress(draft.id, cid, body, placed, quoting);
+      if (reply.ok) awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
       return reply;
     }).catch(function (err) {
       return no(err.code === "RowNotDrawn" ? "that conversation isn't near the top of the list in Google Messages"
@@ -2259,7 +2259,8 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // The words are in the box and the press is his. Watch, touching nothing, and tell Bento once: sent, when the text
   // shows up in the conversation; otherwise why not, with Bento's words taken back out of the box. ``maybe_sent`` goes
   // along whenever he may have pressed Send: only his words still sitting there untouched prove that he didn't.
-  function awaitPress(id, cid, body, placed, quoting) {
+  // ``turn`` is the send's own, kept from the prepare, so the server can tell this late report from a newer try.
+  function awaitPress(id, turn, cid, body, placed, quoting) {
     function drawn() { return Array.prototype.slice.call(document.querySelectorAll("mws-message-wrapper")); }
     var known = drawn().map(function (w) { return attr(w, "msg-id"); });
     var until = Date.now() + SEND_WAIT_MS;
@@ -2304,6 +2305,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         outcome.error = end.why + (untouched ? "; not sent" : CHECK_FIRST);
         if (!untouched) outcome.maybe_sent = true;
       }
+      if (Number.isInteger(turn)) outcome.turn = turn; // only when the server handed one out
       chrome.runtime.sendMessage(outcome, function () { void chrome.runtime.lastError; });
     }
     look();

@@ -40,6 +40,8 @@
   function noteDraftState(send, draft) {
     send.state = draft.state === "draft" ? "failed" : draft.state;
     send.why = draft.result || "";
+    // From the server, not the wording: true means a send that may already have gone, so Retry warns (a2828).
+    send.maybe_sent = !!draft.maybe_sent;
   }
 
   function drawTextSends(tid) {
@@ -48,22 +50,12 @@
     (textSends[tid] || []).forEach(function (send) { textArea.list.appendChild(textSendBubble(tid, send)); });
   }
 
-  // Whether a failed text may have gone after all: every such reason asks him to check Google Messages first.
-  function textMayHaveGone(why) {
-    return /; check (it|Google Messages) before /.test(why || "");
-  }
-
-  // What went wrong with a text. Never "Not sent" for one that may have gone.
-  function textTrouble(why) {
-    return (textMayHaveGone(why) ? "Not confirmed" : "Not sent") + (why ? ": " + why.replace(/; not sent$/, "") : "");
-  }
-
   // One text on its way, or one that didn't go, with the reason and what he can do about it.
   function textSendBubble(tid, send) {
     const failed = send.state === "failed";
     const bubble = el("div", "bento-textsend" + (failed ? " bento-textsend--failed" : ""));
     bubble.appendChild(el("div", "bento-textsend__body", send.body));
-    const status = failed ? textTrouble(send.why)
+    const status = failed ? bentoSendTrouble(send.maybe_sent, send.why)
       : send.state === "sent" ? "Sent"
         : (send.state === "sending" ? TEXT_WAITING + " " : "Handing it to Google Messages… ") + (send.why || "");
     const line = el("div", "bento-textsend__status", status);
@@ -81,10 +73,9 @@
       textSends[tid] = textSends[tid].filter(function (s) { return s !== send; });
       drawTextSends(tid);
       if (!send.id) return;
-      fetch("/api/drafts/" + send.id, { method: "DELETE" })
-        .catch(function (err) { console.warn("Bento: discarding a text failed", err); });
+      deleteDraft(send.id).catch(function (err) { console.warn("Bento: discarding a text failed", err); });
     }
-    action(textMayHaveGone(send.why) ? "Try again (may arrive twice)" : "Retry", function () { queueText(tid, send); });
+    action(send.maybe_sent ? "Try again (may arrive twice)" : "Retry", function () { queueText(tid, send); });
     action("Edit", function () {
       discard();
       if (!textArea || textArea.tid !== tid) return;
@@ -117,7 +108,8 @@
         if (draft.body !== send.body || draft.reply_to_message_id !== quotedId) throw new Error("the draft holds something else");
         send.id = draft.id;
       }
-      const armed = await postJSON("/api/drafts/" + send.id + "/arm", {});
+      // A maybe_sent text arms only behind confirm_resend; the "Try again" button he pressed is that confirm (a2828).
+      const armed = await postJSON("/api/drafts/" + send.id + "/arm", send.maybe_sent ? { confirm_resend: true } : {});
       await postJSON("/api/drafts/" + send.id + "/send", { token: armed.token });
     } catch (err) {
       console.warn("Bento: queueing a text failed", err);
@@ -231,5 +223,5 @@
 
 // Test-only surface (node), same guard as app-thread.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { textSendsToShow, textComposer, textTrouble };
+  module.exports = { textSendsToShow, textComposer, textSendBubble, queueText };
 }

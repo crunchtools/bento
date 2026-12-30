@@ -700,6 +700,16 @@ async function oneAtATime(work) {
   }
 }
 
+// Stamp each result with the `turn` of the handed-out item it reports (matched by id), so the server
+// can tell a late report of an old try from the current one. The turn comes from the very item handed
+// out for THIS try -- never a global id->turn map -- so an old try still reports its OLD turn after the
+// same id has been handed out again. An item with no integer turn (an older server) is left without the key.
+function stampTurns(results, items) {
+  const turns = new Map();
+  (items || []).forEach((it) => { if (it && Number.isInteger(it.turn)) turns.set(it.id, it.turn); });
+  return (results || []).map((r) => (turns.has(r.id) ? Object.assign({}, r, { turn: turns.get(r.id) }) : r));
+}
+
 // POST per-action outcomes to the server. Best-effort: a dropped report leaves the actions 'sent' and the
 // next drain re-reports them after the server's reclaim window, so there is nothing to recover here. Shared
 // by the row-menu apply path, the Messenger react path and the sends (their own ``path``; one never reported
@@ -745,13 +755,13 @@ async function applyForAccount(tabId, address, oneByOne = false) {
   // ride BENTO_APPLY_ACTIONS. Only Messenger and Messages queue reacts.
   const reacts = actions.filter((a) => a.action === "react");
   const rest = actions.filter((a) => a.action !== "react");
-  for (const react of reacts) await reportActionResults(await sendReact(tabId, react));
+  for (const react of reacts) await reportActionResults(stampTurns(await sendReact(tabId, react), [react]));
   if (!rest.length) return;
   if (!oneByOne) {
     await applyInGmail(tabId, rest);
     return;
   }
-  for (const action of rest) await reportActionResults(await sendApply(tabId, [action]));
+  for (const action of rest) await reportActionResults(stampTurns(await sendApply(tabId, [action]), [action]));
 }
 
 // The conversation id out of a Messenger thread_id ("messenger:<cid>" -> "<cid>").
@@ -852,9 +862,9 @@ async function drainMessengerActions(address) {
     if (tabId === undefined) {
       // No open tab shows this conversation -> hold it (retry), never fail. Numeric-only diag.
       workerDiag("messenger-route", { step: "no-tab", react: isReact ? 1 : 0, tabCount: tabs.length });
-      await reportActionResults([
+      await reportActionResults(stampTurns([
         { id: action.id, ok: false, retry: true, error: "no open Messenger tab shows this conversation" },
-      ]);
+      ], [action]));
       continue;
     }
     // Which tab was chosen, so a wrong-tab route is visible without logging any content (a2795 live-QE #16b).
@@ -865,7 +875,7 @@ async function drainMessengerActions(address) {
       hasGrid: chosen && chosen.hasGrid ? 1 : 0, rowFound: chosen && chosen.rowCids.has(cid) ? 1 : 0,
     });
     if (isReact) {
-      await reportActionResults(await sendReact(tabId, action));
+      await reportActionResults(stampTurns(await sendReact(tabId, action), [action]));
     } else {
       // Hold on a transport miss (like the Messages mirror): a dry-run or a reload race must not fail-and-
       // roll-back a Messenger write on a dropped reply.
@@ -875,7 +885,7 @@ async function drainMessengerActions(address) {
         await injectMessenger(tabId);
         results = await sendApply(tabId, [action]);
       }
-      await reportActionResults(results);
+      await reportActionResults(stampTurns(results, [action]));
     }
   }
 }
@@ -979,7 +989,7 @@ async function applyInGmail(tabId, actions) {
     const close = (results) => {
       clearTimeout(timer);
       gmailBatches.delete(batch);
-      resolve(reportGmailResults(results));
+      resolve(reportGmailResults(stampTurns(results, actions)));
     };
     const miss = (reason) => close(heldResults([...waiting.values()], reason));
     const heard = () => {
@@ -1013,7 +1023,7 @@ chrome.runtime.onMessage.addListener(function (message) {
     counted.forEach(({ action }) => open.waiting.delete(action.id));
     open.heard();
   }
-  reportGmailResults(counted.map(({ result }) => result));
+  reportGmailResults(counted.flatMap(({ action, result }) => stampTurns([result], [action])));
   return undefined;
 });
 
@@ -1639,7 +1649,7 @@ async function drainSlackActions(address) {
   }
   for (const action of actions) {
     const result = await onSlackTab((visit) => actOnSlackTab(Object.assign({ account: address }, action), visit));
-    await reportActionResults([result]);
+    await reportActionResults(stampTurns([result], [action]));
   }
 }
 
@@ -1788,8 +1798,11 @@ async function prepareMessagesDraft(draft) {
 // What became of a text once it was waiting for his press.
 chrome.runtime.onMessage.addListener(function (message, sender) {
   if (!message || message.type !== "BENTO_TEXT_OUTCOME" || !sender.tab) return undefined;
-  reportActionResults([{ id: message.id, ok: message.ok === true, retry: false, error: message.error,
-    maybe_sent: maybeSent(message) }], SENDS_REPORT_PATH);
+  // The tab echoes the draft's turn alongside its id (it kept it from the prepare); pass it on.
+  reportActionResults(stampTurns(
+    [{ id: message.id, ok: message.ok === true, retry: false, error: message.error, maybe_sent: maybeSent(message) }],
+    [{ id: message.id, turn: message.turn }]
+  ), SENDS_REPORT_PATH);
   return undefined;
 });
 
@@ -1913,7 +1926,7 @@ async function drainLinkedinActions() {
   if (!res.ok) return;
   for (const action of (await res.json()).actions || []) {
     const r = await onLinkedinTab({ action: action });
-    await reportActionResults([{ id: action.id, ok: r.ok, retry: !!r.retry, error: r.error || "" }]);
+    await reportActionResults(stampTurns([{ id: action.id, ok: r.ok, retry: !!r.retry, error: r.error || "" }], [action]));
   }
 }
 
@@ -1993,7 +2006,7 @@ async function drainSendsOnce() {
           maybe_sent: maybeSent(r) });
       }
       if (gmailTabs.has(address) && results.some((r) => r.ok && !r.retry)) sweepAfterGmailSend = true;
-      if (results.length) await reportActionResults(results, SENDS_REPORT_PATH);
+      if (results.length) await reportActionResults(stampTurns(results, sends), SENDS_REPORT_PATH);
     }
   } catch (err) {
     console.warn("Bento: send drain failed", err);

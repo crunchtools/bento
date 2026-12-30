@@ -7,11 +7,28 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
+// A tiny DOM node, enough for the toast showToast builds (deleteDraft's 409 path uses it).
+function makeNode(tag) {
+  return {
+    tagName: String(tag), className: "", textContent: "", id: "", children: [],
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, addEventListener() {},
+    appendChild(c) { this.children.push(c); return c; },
+  };
+}
+function flatten(node, out) {
+  out = out || [];
+  if (!node || !node.children) return out;
+  for (const c of node.children) { out.push(c); flatten(c, out); }
+  return out;
+}
+
 global.window = { matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }) };
 global.localStorage = { getItem: () => null, setItem() {} };
-global.document = { documentElement: { classList: { toggle() {} } }, querySelector: () => null };
+global.document = { documentElement: { classList: { toggle() {} } }, querySelector: () => null,
+  getElementById: () => null, createElement: makeNode, body: makeNode("body") };
 
-const { formatListDate, parseDate } = require("../../web/static/app-helpers.js");
+const { formatListDate, parseDate, deleteDraft } = require("../../web/static/app-helpers.js");
 
 const now = new Date();
 const midnightToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
@@ -46,4 +63,20 @@ test("parseDate: parses a value or returns null for empty/invalid", () => {
   assert.equal(parseDate(""), null);
   assert.equal(parseDate(null), null);
   assert.equal(parseDate("not a date"), null);
+});
+
+test("deleteDraft: a 409 (already being sent) is announced and resolves false, so a discard can't look done (a2828)", async () => {
+  global.fetch = async () => ({ status: 409, ok: false });
+  global.document.body = makeNode("body");
+  const gone = await deleteDraft("d1");
+  assert.equal(gone, false); // refused: the caller must NOT treat it as deleted
+  assert.ok(flatten(global.document.body).some((n) => /already being sent/.test(n.textContent || "")),
+    "the toast says plainly it is already being sent");
+});
+
+test("deleteDraft: a normal delete resolves true and says nothing (a2828)", async () => {
+  global.fetch = async () => ({ status: 200, ok: true });
+  global.document.body = makeNode("body");
+  assert.equal(await deleteDraft("d2"), true);
+  assert.equal(flatten(global.document.body).length, 0, "no toast on a clean delete");
 });

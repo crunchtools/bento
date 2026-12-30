@@ -1217,7 +1217,7 @@
     const idblock = el("div", "bento-msg__idblock");
     const nameRow = el("div", "bento-msg__namerow");
     nameRow.appendChild(el("span", "bento-msg__name", "me"));
-    nameRow.appendChild(el("span", "bento-msg__pending-tag", p.failed ? "Not sent" + (p.why ? ": " + p.why : "") : "Sending…"));
+    nameRow.appendChild(el("span", "bento-msg__pending-tag", p.failed ? bentoSendTrouble(p.maybeSent, p.why) : "Sending…"));
     idblock.appendChild(nameRow);
     head.appendChild(idblock);
     card.appendChild(head);
@@ -1225,10 +1225,12 @@
     body.appendChild(el("div", "bento-msg__text", p.body));
     // A failed send keeps its draft (never orphaned): offer Retry (re-send it), Edit (open it in the editor),
     // and Dismiss (delete it). Only when we know the draft id -- a failure before the draft was created has
-    // nothing to act on, so it just reads "Not sent" (a2795 M19).
+    // nothing to act on, so it just reads "Not sent" (a2795 M19). A maybeSent one labels Retry with the warning,
+    // and pressing it confirms the re-arm (a2828).
     if (p.failed && p.draftId) {
       const actions = el("div", "bento-msg__pending-actions");
-      actions.appendChild(pendingSendAction("Retry", function () { retryPendingSend(p); }));
+      actions.appendChild(pendingSendAction(p.maybeSent ? "Try again (may arrive twice)" : "Retry",
+        function () { retryPendingSend(p); }));
       actions.appendChild(pendingSendAction("Edit", function () {
         openDraftById(p.draftId);
         removePending(p); // the editor owns the draft now
@@ -1256,12 +1258,12 @@
   // A queued chat send the extension later failed to deliver (pollSendFailures): flip its still-showing
   // pending bubble to "Not sent" so the failure shows ON the message, not only as a toast, and the bubble's
   // Retry/Edit/Dismiss become available (a2795 M19). No-op if the bubble was already reconciled or dismissed.
-  function markPendingSendFailed(draftId, why) {
+  function markPendingSendFailed(draftId, why, maybeSent) {
     if (!draftId) return;
     let hit = false;
     Object.keys(pendingByThread).forEach(function (tid) {
       (pendingByThread[tid] || []).forEach(function (e) {
-        if (e.draftId === draftId) { e.failed = true; e.why = why || ""; hit = true; }
+        if (e.draftId === draftId) { e.failed = true; e.why = why || ""; e.maybeSent = !!maybeSent; hit = true; }
       });
     });
     if (hit && currentThread) renderDetailBody();
@@ -1289,7 +1291,8 @@
     p.failed = false;
     p.ts = Date.now() / 1000;
     renderDetailBody();
-    retryChatDraft(p.draftId).catch(function (err) {
+    // maybeSent means the labelled Retry he pressed confirms the resend, so the re-arm carries confirm_resend (a2828).
+    retryChatDraft(p.draftId, p.maybeSent).catch(function (err) {
       console.warn("Bento: chat resend failed", err);
       p.failed = true;
       showToast("Still couldn't send that message.", "danger");
