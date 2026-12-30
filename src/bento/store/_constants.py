@@ -169,6 +169,12 @@ _ACTIONS_IN_FLIGHT = (
 #: The same for one thread, the second parameter: cheap enough to ask for every row of a batch.
 _THREAD_ACTIONS_IN_FLIGHT = _ACTIONS_IN_FLIGHT.replace("WHERE ", "WHERE thread_id = ?2 AND ", 1)
 
+#: The threads with an action Undo is still on offer for, at the time in the one parameter.
+_UNDO_OFFERED = (
+    "(SELECT thread_id FROM actions WHERE state IN ('queued', 'local') AND turn = 0 AND prior != ''"
+    " AND retry_after > ?)"
+)
+
 #: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.
 #: Threads snoozed and not yet due. Inbox views and counts leave these out.
 _SNOOZED_NOW = "(SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))"
@@ -370,6 +376,9 @@ _BODY_MISS_LIMIT = 3
 # Times a REFUSED Gmail write (the tab tried and Gmail said no) is sent again before Bento gives
 # up, rolls its own change back and lets Gmail win.
 ACTION_MAX_ATTEMPTS = 3
+#: How long an action pressed in the web app waits before the extension may have it, so Undo can still take it
+#: back. The page's Undo button lasts as long, counted from the press, so it is gone before this ends.
+ACTION_UNDO_WINDOW = timedelta(seconds=8)
 # A "Gmail tab not ready" result is transient, not a refusal: the whole batch could not even be
 # attempted (the account's tab is still loading or signed out). Such a result holds the action
 # pending on its OWN budget -- separate from the refusal attempts above -- and backs off, so a tab

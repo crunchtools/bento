@@ -223,9 +223,16 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
     await page.click(".bento-mtoolbar .bento-back-btn");
     await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
   }
-  await expect(
-    page.locator("li.bento-thread").filter({ hasText: /ping on the thing|on it, sending/i }),
-  ).toHaveCount(0);
+  const moved = page.locator("li.bento-thread").filter({ hasText: /ping on the thing|on it, sending/i });
+  await expect(moved).toHaveCount(0);
+
+  // Undo brings it back and takes the label off again, on the server too.
+  const unlabelled = page.waitForResponse((r) => /\/api\/messages\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
+    && r.request().postDataJSON().remove.length > 0);
+  await page.locator("#bento-toast").getByText("Undo").click();
+  expect((await unlabelled).status()).toBe(200);
+  await openList(page);
+  await expect(moved).toHaveCount(1);
 });
 
 test("flow 4: label picker applies on Apply and discards on Esc", async ({ page }) => {
@@ -345,7 +352,7 @@ test("flow 5: Summary / Original toggle flips and keeps the body rendered", asyn
   await expect.poll(bodyText).toBe(summaryText);
 });
 
-test("flow 6: selecting several rows and bulk-archiving removes them", async ({ page }) => {
+test("flow 6: selecting several rows and bulk-archiving removes them, and one Undo brings them back", async ({ page }) => {
   await openList(page);
   const t0 = await total(page);
   const cbs = page.locator(".bento-thread__cb");
@@ -355,6 +362,11 @@ test("flow 6: selecting several rows and bulk-archiving removes them", async ({ 
   await expect(page.locator(".bento-listbar__selactions")).toHaveClass(/is-shown/);
   await page.click('button[aria-label="Archive selected"]');
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0 - 2);
+  const undone = page.waitForResponse((r) => r.url().endsWith("/api/actions/undo"));
+  await page.locator("#bento-toast").getByText("Undo").click();
+  expect((await (await undone).json()).undone.length).toBe(2);
+  await openList(page);
+  expect(await total(page)).toBe(t0);
 });
 
 test("flow 6b: the list's More button is greyed and says why", async ({ page }) => {
@@ -624,16 +636,10 @@ test("flow 15: the list names who a one-line chat is with, never a bare 'me'", a
   await expect(slackRow.locator(".bento-thread__names")).toHaveText("Devin, me");
 });
 
-// Move-to is a composite: it labels the thread AND archives it. The label commits at once, but the
-// archive rides the undo window, so a dropped archive leaves the thread labelled-but-still-in-inbox
-// (the mail bounces back). Guard that the archive is actually POSTed, not just removed from the view.
+// Move-to is a composite: it labels the thread AND archives it. A dropped archive leaves the thread
+// labelled-but-still-in-inbox (the mail bounces back). Guard that the archive is actually POSTed, not just
+// removed from the view.
 test("flow 8: Move-to POSTs an archive action, not just a label", async ({ page }) => {
-  // The archive is HELD behind the undo window (a wall-clock setTimeout) and only POSTs when it
-  // elapses. A loaded host starves that timer, so a real-time wait for the commit is inherently racy.
-  // Drive the undo window with a fake clock: the commit fires when we advance time, not when the host
-  // happens to schedule the timer, so the POST is asserted deterministically. (This exercises the same
-  // commit path; it just takes the host's scheduling jitter out of the loop.)
-  await page.clock.install();
   const actionPosts = [];
   page.on("request", (req) => {
     if (req.method() === "POST" && new URL(req.url()).pathname === "/api/actions") {
@@ -645,48 +651,43 @@ test("flow 8: Move-to POSTs an archive action, not just a label", async ({ page 
   await page.locator('button[aria-label="Move to"]').click();
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
   await page.locator(".bento-picker__row--move").first().click();
-  // Advance past the undo window so the held archive commits.
-  await page.clock.fastForward(9_000);
   await expect
     .poll(() => actionPosts.filter((b) => b.action === "archive").length, { timeout: 15_000 })
     .toBeGreaterThan(0);
 });
 
 // Regression (a2766): a delete the server could not record (it returns 200 with applied:0 -- e.g. the
-// thread was re-keyed by a sync between the optimistic removal and the commit) must NOT look like a
-// success. The row is removed optimistically; if the short count is swallowed, the mail silently
-// stays gone from the list yet bounces back on the next sync with no warning. Guard that the commit
+// thread was re-keyed by a sync just before) must NOT look like a success. The row is removed optimistically; if the short count is swallowed, the mail silently
+// stays gone from the list yet bounces back on the next sync with no warning. Guard that the page
 // surfaces a danger toast and reloads so the conversation comes back.
 test("flow 9: a delete the server does not record warns and restores the conversation", async ({ page }) => {
-  // Intercept the commit so the server records nothing, as a stale/re-keyed thread id would.
-  await page.route("**/api/actions", (route) => {
+  // Intercept the POST so the server records nothing, as a stale/re-keyed thread id would. Hold the answer until
+  // the row has been seen to leave.
+  let answer;
+  const seen = new Promise((resolve) => { answer = resolve; });
+  await page.route("**/api/actions", async (route) => {
     if (route.request().method() !== "POST") return route.continue();
+    await seen;
     return route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ applied: 0, actions: [] }),
     });
   });
-  // The delete is held behind the undo window (a wall-clock timer) and only commits when it elapses.
-  // A loaded host starves that timer, so drive it with a fake clock: the commit fires when we advance
-  // time, not on the host's scheduling, making the warn-and-restore deterministic.
-  await page.clock.install();
   await openList(page);
   const t0 = await total(page);
   // Delete (trash) the first conversation: it leaves the list optimistically.
   await page.locator("li.bento-thread").first().click();
   await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
   await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
-  // Advance past the undo window so the held delete commits; the server records 0, so the app must
-  // warn and reload, bringing the conversation back.
-  await page.clock.fastForward(9_000);
+  answer(); // the server records 0, so the app must warn and reload, bringing the conversation back
   const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
   await expect(toast).toContainText(/restored/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
 });
 
-// Regression (a2795): Scott archived a chat and it kept coming back. The archive is held for the undo window,
-// and any list loaded meanwhile is the server's copy, which still has the row.
+// Regression (a2795): Scott archived a chat and it kept coming back: a list asked for before the server had the
+// archive still has the row. And (a2834) leaving Bento while Undo was on offer lost the archive.
 test.describe("held archive", () => {
   test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
   const archiveFirst = async (page) => {
@@ -695,6 +696,9 @@ test.describe("held archive", () => {
     return id;
   };
   const listed = (page, id) => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+  // Whether the server has it in the inbox, whatever the page shows.
+  const onServer = (page, id) => page.evaluate(async (x) =>
+    (await (await fetch("/api/threads?limit=200")).json()).threads.some((t) => t.thread_id === x), id);
 
   test("flow 9b: an archived row stays gone through a refresh, and Undo still brings it back", async ({ page }) => {
     await page.clock.install();
@@ -707,28 +711,186 @@ test.describe("held archive", () => {
     await page.locator("#bento-toast").getByText("Undo").click();
     await expect.poll(() => total(page)).toBe(t0);
     expect(await listed(page, id)).toBe(true);
+    await expect.poll(() => onServer(page, id)).toBe(true);
     await page.evaluate(() => loadThreads());
     expect(await listed(page, id)).toBe(true);
   });
 
+  for (const [how, leave] of [
+    ["reloading", (page) => page.reload()],
+    ["going elsewhere", (page) => page.goto("about:blank")],
+    ["closing the tab", (page) => page.close()],
+  ]) {
+    test(`flow 9d: an archive survives ${how} right after the press`, async ({ page, context }) => {
+      await openList(page);
+      const id = await archiveFirst(page);
+      await leave(page);
+      const other = await context.newPage();
+      await openList(other);
+      await expect.poll(() => onServer(other, id)).toBe(false);
+      // Put it back for the flows after this one.
+      await other.evaluate((x) => fetch("/api/actions", { method: "POST",
+        body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+    });
+  }
+
+  test("flow 9e: an Undo that comes too late says so and leaves the row gone", async ({ page }) => {
+    await openList(page);
+    const id = await archiveFirst(page);
+    await expect.poll(() => onServer(page, id)).toBe(false);
+    await page.route("**/api/actions/undo", (route) => route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ undone: [], refused: route.request().postDataJSON().ids.map((x) => ({ id: x, reason: "sent" })) }) }));
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect(page.locator("#bento-toast")).toContainText(/too late to undo/i);
+    await expect.poll(() => listed(page, id)).toBe(false);
+    await page.unroute("**/api/actions/undo");
+    await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+      body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+  });
+
+  test("flow 9f: a POST that never got through is sent again as the same press, then the row comes back", async ({ page }) => {
+    const keys = [];
+    await page.route("**/api/actions", (route) => {
+      keys.push(route.request().postDataJSON().client_key);
+      return route.abort();
+    });
+    await openList(page);
+    const id = await archiveFirst(page);
+    expect(await listed(page, id)).toBe(false);
+    await expect(page.locator("#bento-toast")).toContainText(/couldn't apply.*can't be reached/i);
+    expect(await listed(page, id)).toBe(true);
+    expect(keys.length).toBe(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  test("flow 9i: a POST whose answer was lost is sent again, applies once, and can be undone", async ({ page }) => {
+    const posts = [];
+    await page.route("**/api/actions", async (route) => {
+      const resp = await route.fetch(); // the server has it either way
+      posts.push({ key: route.request().postDataJSON().client_key, ids: (await resp.json()).actions.map((a) => a.id) });
+      return posts.length === 1 ? route.abort() : route.fulfill({ response: resp });
+    });
+    await openList(page);
+    const id = await archiveFirst(page);
+    await expect.poll(() => posts.length).toBe(2);
+    expect(posts[1]).toEqual(posts[0]);
+    const undone = page.waitForResponse((r) => r.url().endsWith("/api/actions/undo"));
+    await page.locator("#bento-toast").getByText("Undo").click();
+    expect((await (await undone).json()).undone).toEqual(posts[0].ids);
+    expect(await onServer(page, id)).toBe(true);
+    expect(await listed(page, id)).toBe(true);
+  });
+
+  for (const [how, fail, says] of [
+    ["never gets through", (route) => route.abort(), /couldn't undo.*can't be reached/i],
+    ["breaks the server", (route) => route.fulfill({ status: 500, contentType: "application/json",
+      body: JSON.stringify({ error: "boom" }) }), /couldn't undo.*boom/i],
+  ]) {
+    test(`flow 9j: an Undo that ${how} says so and shows what the server has`, async ({ page }) => {
+      await page.route("**/api/actions/undo", fail);
+      await openList(page);
+      const id = await archiveFirst(page);
+      await expect.poll(() => onServer(page, id)).toBe(false);
+      await page.locator("#bento-toast").getByText("Undo").click();
+      await expect(page.locator("#bento-toast")).toContainText(says);
+      await expect.poll(() => listed(page, id)).toBe(false);
+      await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+        body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+    });
+  }
+
+  test("flow 9k: a bulk Move to undone in part keeps its label only where it stayed moved", async ({ page }) => {
+    // The server hears of the first conversation only; the answer calls the other one too late.
+    await page.route("**/api/actions/undo", async (route) => {
+      const [first, late] = route.request().postDataJSON().ids;
+      const resp = await route.fetch({ postData: JSON.stringify({ ids: [first] }) });
+      const answer = await resp.json();
+      await route.fulfill({ response: resp, json: { ...answer, refused: [{ id: late, reason: "sent" }] } });
+    });
+    const labelsOf = (id) => page.evaluate(async (x) => {
+      const thread = await (await fetch("/api/threads/" + encodeURIComponent(x))).json();
+      return [...new Set(thread.messages.flatMap((m) => m.labels.map((l) => l.id)))].sort((a, b) => a - b);
+    }, id);
+    await openList(page);
+    const ids = await page.evaluate(() =>
+      allThreads.filter((t) => t.source === "gmail").slice(0, 2).map((t) => t.thread_id));
+    const before = [await labelsOf(ids[0]), await labelsOf(ids[1])];
+    await page.evaluate((x) => { doMoveTo(x); }, ids);
+    await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+    await page.locator(".bento-picker__row--move", { hasText: "Acme" }).click(); // archiving takes a triage label off again
+    await expect.poll(() => onServer(page, ids[1])).toBe(false);
+    const moved = await labelsOf(ids[1]);
+    expect(moved).not.toEqual(before[1]);
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect(page.locator("#bento-toast")).toContainText(/too late to undo for 1 of 2/i);
+    await expect.poll(() => labelsOf(ids[0])).toEqual(before[0]);
+    expect(await onServer(page, ids[0])).toBe(true);
+    expect(await labelsOf(ids[1])).toEqual(moved);
+    expect(await onServer(page, ids[1])).toBe(false);
+  });
+
+  test("flow 9g: two quick actions both reach the server, and Undo takes back only the second", async ({ page }) => {
+    await openList(page);
+    const [first, second] = await page.evaluate(() => {
+      const ids = allThreads.slice(0, 2).map((t) => t.thread_id);
+      ids.forEach((x) => doThreadAction("archive", [x]));
+      return ids;
+    });
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect.poll(() => onServer(page, first)).toBe(false);
+    await expect.poll(() => onServer(page, second)).toBe(true);
+    expect(await listed(page, first)).toBe(false);
+    expect(await listed(page, second)).toBe(true);
+    await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+      body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), first);
+  });
+
+  for (const back of [true, false]) {
+    test(`flow 9h: a change feed from before the Undo can't take the row away; the next one ${back ? "agrees" : "says it did leave"}`, async ({ page }) => {
+      await page.route("**/api/sync?**", (route) => route.abort()); // only the feeds below
+      await page.clock.install();
+      await openList(page);
+      const id = await archiveFirst(page);
+      await page.locator("#bento-toast").getByText("Undo").click();
+      const feed = (gone, threads) => page.evaluate(([g, t]) =>
+        onCacheDelta({ threads: allThreads.filter((x) => t.includes(x.thread_id)), tombstones: { threads: g } }), [gone, threads]);
+      await feed([id], []);
+      expect(await listed(page, id)).toBe(true);
+      await expect.poll(() => onServer(page, id)).toBe(true);
+      await feed([], []); // too soon to tell
+      expect(await listed(page, id)).toBe(true);
+      await page.clock.fastForward(6_000);
+      // An Undo the feed hadn't heard of is in the next one. Otherwise another device archived it after the Undo.
+      await feed([], back ? [id] : []);
+      expect(await listed(page, id)).toBe(back);
+      await feed([], []);
+      expect(await listed(page, id)).toBe(back);
+    });
+  }
+
   test("flow 9c: a list asked for before the archive was recorded can't bring the row back", async ({ page }) => {
-    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
-      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
-      : route.continue()));
+    // The archive is answered only once the list has been asked for: the other way round, the list is the newer word
+    // and this server, which records nothing, still has the row. A change feed landing in between would hide that.
+    let listAsked;
+    const asked = new Promise((resolve) => { listAsked = resolve; });
+    await page.route("**/api/sync?**", (route) => route.abort());
+    await page.route("**/api/actions", async (route) => {
+      await asked;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) });
+    });
     await page.clock.install();
     await openList(page);
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     await page.route("**/api/threads?**", async (route) => {
       const resp = await route.fetch();
+      listAsked();
       await held;
       await route.fulfill({ response: resp });
     });
     const id = await archiveFirst(page);
     await page.evaluate(() => { window.slowLoad = loadThreads(); });
-    const posted = page.waitForResponse((r) => r.url().endsWith("/api/actions"));
-    await page.clock.fastForward(9_000);
-    await posted;
     await expect.poll(() => page.evaluate(() => unsettledActions[0].settledAt)).toBeGreaterThan(0);
     release();
     await page.evaluate(() => window.slowLoad);
@@ -741,32 +903,47 @@ test.describe("held archive", () => {
   });
 });
 
-// Regression (a2766): the other way a commit can fail -- the server refuses the POST with a 5xx.
+// Regression (a2766): the other way a POST can fail -- the server refuses the POST with a 5xx.
 // fetch does not reject on an HTTP error status, so without the resp.ok check the refusal is
 // swallowed exactly like the applied:0 case. Guard that a refused POST also warns and restores.
 test("flow 10: a delete the server refuses (5xx) warns and restores the conversation", async ({ page }) => {
-  await page.route("**/api/actions", (route) => {
+  let answer;
+  const seen = new Promise((resolve) => { answer = resolve; });
+  await page.route("**/api/actions", async (route) => {
     if (route.request().method() !== "POST") return route.continue();
+    await seen;
     return route.fulfill({
       status: 500,
       contentType: "application/json",
       body: JSON.stringify({ error: "boom" }),
     });
   });
-  // Drive the undo window with a fake clock (see flow 9): the commit fires on our time advance, not on
-  // the loaded host's timer scheduling, so the warn-and-restore is deterministic.
-  await page.clock.install();
   await openList(page);
   const t0 = await total(page);
   await page.locator("li.bento-thread").first().click();
   await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
   await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
-  // Advance past the undo window so the held delete commits; the server refuses, so the app must warn
-  // and reload.
-  await page.clock.fastForward(9_000);
+  answer(); // the server refuses, so the app must warn, say why, and put it back
   const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
-  await expect(toast).toContainText(/couldn't apply/i, { timeout: 15_000 });
+  await expect(toast).toContainText(/couldn't apply.*boom/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});
+
+// A bulk press can break partway: some conversations are saved, and the answer is still an error. The list must then
+// show what the server has, not put every row back.
+test("flow 10a: after an error from the server the list shows what was saved", async ({ page }) => {
+  await page.route("**/api/actions", async (route) => {
+    await route.fetch(); // saved, all the same
+    await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+  });
+  await openList(page);
+  const id = await page.evaluate(() => allThreads[0].thread_id);
+  await page.evaluate((x) => doThreadAction("archive", [x]), id);
+  await expect(page.locator("#bento-toast")).toContainText(/couldn't apply.*boom/i);
+  await expect.poll(() => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id)).toBe(false);
+  await page.unroute("**/api/actions");
+  await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+    body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
 });
 
 // Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must

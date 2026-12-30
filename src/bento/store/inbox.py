@@ -26,6 +26,7 @@ from ._constants import (
     _THREAD_PAGE_BEFORE_SQL,
     _THREAD_PAGE_NEWEST_SQL,
     _THREAD_ROW_SELECT,
+    _UNDO_OFFERED,
     _VISIBLE_THREAD,
     _WOKE_AT,
     _YMK_REQUEST_THREADS,
@@ -517,8 +518,11 @@ class InboxMixin(_Base):
                 "DELETE FROM message_labels WHERE label_id IN"  # noqa: S608 -- bound values
                 f" (SELECT id FROM labels WHERE path IN ({strip_ph}))"
                 " AND message_id IN (SELECT message_id FROM messages"
-                " WHERE account = ? AND source = ? AND in_inbox = 0)",
-                (*strip_paths, account, source),
+                " WHERE account = ? AND source = ? AND in_inbox = 0)"
+                # Undo may still bring this one back, tab and all; a later read strips it.
+                " AND message_id NOT IN (SELECT message_id FROM messages"
+                f" WHERE thread_id IN {_UNDO_OFFERED})",
+                (*strip_paths, account, source, now),
             )
             self._conn.execute("DELETE FROM _inbox_truth")
         return (added, removed)

@@ -6,8 +6,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from bento.emoji import apply_own_reaction
 from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
@@ -36,6 +36,28 @@ if TYPE_CHECKING:
     _Base = StoreProtocol
 else:
     _Base = object
+
+
+class Press(NamedTuple):
+    """How an action was asked for."""
+
+    #: How long Undo is on offer. Until then the extension doesn't get the action.
+    hold: timedelta = timedelta(0)
+    #: The page's own name for this press. The same one again changes nothing.
+    key: str = ""
+
+
+def _action_summary(row: sqlite3.Row) -> dict[str, Any]:
+    """What the HTTP layer needs to know of an action. ``due`` is when it may go out, '' for at once."""
+    return {
+        "id": int(row["id"]),
+        "action": str(row["action"]),
+        "thread_id": str(row["thread_id"]),
+        "account": str(row["account"]),
+        "gmail_thread_ids": json.loads(row["gmail_thread_ids"] or "[]"),
+        "state": str(row["state"]),
+        "due": str(row["retry_after"]),
+    }
 
 
 class ActionsMixin(_Base):
@@ -106,6 +128,14 @@ class ActionsMixin(_Base):
         ("linkedin:", ("archive", "unarchive")),
     )
 
+    #: The actions that decide the same thing about a conversation, whatever its source.
+    _MATTERS: tuple[tuple[str, ...], ...] = (
+        ("archive", "unarchive", "trash", "delete", "spam"),
+        ("read", "unread"),
+        ("star", "unstar"),
+        ("mute", "unmute"),
+    )
+
     def _mid_change_locked(self, *actions: str, landed: bool = True) -> set[str]:
         """The threads Bento is changing with one of these ``actions`` (any, when none is named), or did in the last
         10 minutes. What a site showed may have been read before the change, so everything that stores what a site
@@ -128,7 +158,7 @@ class ActionsMixin(_Base):
             (verbs for prefix, verbs in self._OPPOSITES if thread_id.startswith(prefix) and action in verbs), ()
         )
         rows = self._conn.execute(
-            "SELECT id, action, undo, state FROM actions WHERE thread_id = ? AND id > ?"
+            "SELECT id, action, undo, state, result, retry_after, prior FROM actions WHERE thread_id = ? AND id > ?"
             " AND state IN ('queued', 'sent', 'done') AND result != 'superseded' ORDER BY id ASC",
             (thread_id, after),
         ).fetchall()
@@ -141,14 +171,76 @@ class ActionsMixin(_Base):
             (now, action_id),
         )
 
-    def _drop_opposites_locked(self, action: str, thread_id: str, undo: dict[str, Any], now: str) -> None:
+    @staticmethod
+    def _as_it_waits(row: sqlite3.Row) -> dict[str, Any]:
+        """A waiting action as Undo puts it back, should the one about to replace it be undone."""
+        return {key: row[key] for key in ("id", "state", "result", "retry_after")}
+
+    def _drop_opposites_locked(
+        self, action: str, thread_id: str, undo: dict[str, Any], now: str
+    ) -> list[dict[str, Any]]:
         """Drop the opposite actions on the chat that are still waiting to go out, now that ``action`` is to go
         instead. ``undo`` takes over the oldest one's snapshot: the site never saw any of them, so should the new
-        action fail, that is the state to go back to. The caller holds the lock."""
+        action fail, that is the state to go back to. Returns those dropped (see ``_as_it_waits``). The caller holds
+        the lock."""
+        dropped = []
         for row in reversed(self._same_matter_locked(action, thread_id)):
             if str(row["state"]) == "queued" and str(row["action"]) != action:
                 undo.update(json.loads(row["undo"] or "{}"))
+                dropped.append(self._as_it_waits(row))
                 self._supersede_locked(int(row["id"]), now)
+        return dropped
+
+    def _drop_read_marks_locked(self, thread_id: str, now: str) -> list[dict[str, Any]]:
+        """Drop the chat's read marks still waiting to go out: only the latest does. Returns them (see
+        ``_as_it_waits``). The caller holds the lock."""
+        waiting = self._conn.execute(
+            "SELECT id, state, result, retry_after FROM actions WHERE thread_id = ?"
+            " AND action IN ('read', 'unread') AND state = 'queued'",
+            (thread_id,),
+        ).fetchall()
+        self._conn.executemany(
+            "UPDATE actions SET state = 'local', updated_at = ? WHERE id = ?", [(now, int(r["id"])) for r in waiting]
+        )
+        return [self._as_it_waits(row) for row in waiting]
+
+    def _pressed_before_locked(self, key: str, thread_id: str) -> dict[str, Any] | None:
+        """The action an earlier POST of the same press made on this thread, None on the first. The caller holds the
+        lock."""
+        row = self._conn.execute(
+            "SELECT * FROM actions WHERE thread_id = ? AND client_key = ? AND client_key != ''", (thread_id, key)
+        ).fetchone()
+        return None if row is None else _action_summary(row)
+
+    def _join_twin_locked(
+        self, twin: sqlite3.Row, undo: dict[str, Any], replaced: list[dict[str, Any]], now: str
+    ) -> str:
+        """A held action whose twin (the same one on the same chat) hasn't finished. The site must see one of them,
+        and Undo must take back this press alone, so a twin the site can't have acted on gives way, to be put back by
+        Undo, and any other stays while this press remains a change in Bento only. Returns this action's state. The
+        caller holds the lock."""
+        was = json.loads(twin["undo"] or "{}")
+        # A confirmed delete or spam report after an unconfirmed one: that was a dry run, so it clicked nothing.
+        arming = bool(undo.get("armed_live")) and not was.get("armed_live")
+        if str(twin["state"]) == "queued" and (arming or not int(twin["turn"])):
+            undo.update(was)
+            replaced.append(self._as_it_waits(twin))
+            self._supersede_locked(int(twin["id"]), now)
+            return "queued"
+        return "queued" if arming else "local"
+
+    def _due_locked(self, thread_id: str, state: str, hold: timedelta, now: str) -> str:
+        """When a new action on the thread may go out, '' for at once: when its own hold ends, and never before an
+        older one still held, or that one would land last and win. The caller holds the lock."""
+        own = (datetime.fromisoformat(now) + hold).isoformat() if hold else ""
+        if state != "queued":
+            return own
+        older = self._conn.execute(
+            "SELECT MAX(retry_after) FROM actions WHERE thread_id = ? AND state = 'queued' AND turn = 0"
+            " AND retry_after > ?",
+            (thread_id, now),
+        ).fetchone()[0]
+        return max(own, str(older or ""))
 
     def _gave_way_locked(self, action_id: int, row: sqlite3.Row, now: str) -> dict[str, Any] | None:
         """Drop an action that came back without landing when a newer one on its chat has replaced it, rather than try
@@ -160,12 +252,24 @@ class ActionsMixin(_Base):
             return None
         if str(newer[0]["state"]) != "done":
             undo = {**json.loads(newer[0]["undo"] or "{}"), **json.loads(row["undo"] or "{}")}
-            self._conn.execute("UPDATE actions SET undo = ? WHERE id = ?", (json.dumps(undo), int(newer[0]["id"])))
+            prior = str(newer[0]["prior"])
+            if prior:  # should the newer one be undone, this one is tried again
+                held = json.loads(prior)
+                held["replaced"].append({"id": action_id, "state": "queued", "result": "", "retry_after": ""})
+                prior = json.dumps(held)
+            self._conn.execute(
+                "UPDATE actions SET undo = ?, prior = ? WHERE id = ?", (json.dumps(undo), prior, int(newer[0]["id"]))
+            )
         self._supersede_locked(action_id, now)
         return {"id": action_id, "state": "done", "action": action, "thread_id": thread_id}
 
     def perform_action(  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
-        self, action: str, thread_id: str, actor: str = "web", confirm_live: bool = False
+        self,
+        action: str,
+        thread_id: str,
+        actor: str = "web",
+        confirm_live: bool = False,
+        press: Press = Press(),  # noqa: B008 -- immutable
     ) -> dict[str, Any] | None:
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
@@ -177,7 +281,10 @@ class ActionsMixin(_Base):
         is still on (every other queued action keeps probing). It is the server side of the
         web toolbar's explicit confirm dialog, honoured ONLY for delete/spam on a Messenger
         thread with the mirror enabled; ignored for any other verb or source. It never touches
-        the global flag, so arming one chat's delete does not take the whole mirror live."""
+        the global flag, so arming one chat's delete does not take the whole mirror live.
+
+        ``press`` says how long Undo is on offer (see ``undo_actions``) and names the press, so a POST that is sent
+        twice applies once."""
         if action not in self._ACTIONS:
             return None
         # Read the mirror flags BEFORE the lock (get_settings takes it; the lock is not reentrant). Both
@@ -186,8 +293,11 @@ class ActionsMixin(_Base):
         messages_mirror = bool((settings.get("messages_mirror") or {}).get("enabled", False))
         messenger_mirror = bool((settings.get("messenger_mirror") or {}).get("enabled", False))
         with self._tx() as now:
+            done_before = self._pressed_before_locked(press.key, thread_id)
+            if done_before is not None:
+                return done_before
             rows = self._conn.execute(
-                "SELECT message_id, in_inbox, unread, account, source, archived_at, e2ee"
+                "SELECT message_id, in_inbox, unread, account, source, archived_at, e2ee, inbox_reason"
                 " FROM messages WHERE thread_id = ?",
                 (thread_id,),
             ).fetchall()
@@ -338,16 +448,18 @@ class ActionsMixin(_Base):
                 and changed
             ):
                 state = "queued"
+            # What Undo goes back to: the conversation as this press found it, and the waiting actions it replaces.
+            # ``undo`` is for a refusal, and may reach further back.
+            found = dict(undo)
+            if "in_inbox" in undo:
+                found["inbox_reason"] = {str(r["message_id"]): str(r["inbox_reason"]) for r in rows}
+            replaced: list[dict[str, Any]] = []
             # Only the latest read mark goes out, so marking unread then read again doesn't visit the chat twice,
             # and a retried older mark can't land after a newer one.
             if state == "queued" and source in ("slack", "messenger", "linkedin") and action in ("read", "unread"):
-                self._conn.execute(
-                    "UPDATE actions SET state = 'local', updated_at = ? WHERE thread_id = ?"
-                    " AND action IN ('read', 'unread') AND state = 'queued'",
-                    (now, thread_id),
-                )
+                replaced += self._drop_read_marks_locked(thread_id, now)
             if state == "queued":
-                self._drop_opposites_locked(action, thread_id, undo, now)
+                replaced += self._drop_opposites_locked(action, thread_id, undo, now)
             # Arm this one irreversible Messenger mirror (Delete chat / Report spam) to go live despite the
             # global dry_run, when the web toolbar's confirm was cleared. Rides in undo (read back in
             # pending_actions); never flips the global flag (a2795 M24/M25, Prime live-QE).
@@ -363,11 +475,15 @@ class ActionsMixin(_Base):
                 source == "messenger" or (source == "linkedin" and action in self._LINKEDIN_MIRROR_ACTIONS)
             ):
                 dup = self._conn.execute(
-                    "SELECT id, undo FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
+                    "SELECT * FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
                     " ORDER BY id DESC LIMIT 1",
                     (thread_id, action),
                 ).fetchone()
-                if dup is not None and not self._same_matter_locked(action, thread_id, after=int(dup["id"])):
+                if dup is not None and self._same_matter_locked(action, thread_id, after=int(dup["id"])):
+                    dup = None
+                if dup is not None and press.hold:
+                    state = self._join_twin_locked(dup, undo, replaced, now)
+                elif dup is not None:
                     # A fresh confirm upgrades the in-flight delete/spam to live, so re-confirming an already
                     # queued one still arms it rather than being silently swallowed by the collapse.
                     if armed_live:
@@ -378,17 +494,12 @@ class ActionsMixin(_Base):
                             (json.dumps(dup_undo), now, int(dup["id"])),
                         )
                     self._settle_cause_locked(mark, "action", int(dup["id"]))
-                    return {
-                        "id": int(dup["id"]),
-                        "action": action,
-                        "thread_id": thread_id,
-                        "account": account,
-                        "gmail_thread_ids": gmail_thread_ids,
-                        "state": "queued",
-                    }
+                    return {**_action_summary(dup), "state": "queued"}
+            due = self._due_locked(thread_id, state, press.hold, now)
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
-                " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                " undo, state, retry_after, client_key, prior, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     actor,
                     action,
@@ -397,6 +508,9 @@ class ActionsMixin(_Base):
                     json.dumps(gmail_thread_ids),
                     json.dumps(undo),
                     state,
+                    due,
+                    press.key,
+                    json.dumps({"found": found, "replaced": replaced}) if press.hold else "",
                     now,
                     now,
                 ),
@@ -412,7 +526,82 @@ class ActionsMixin(_Base):
             "account": account,
             "gmail_thread_ids": gmail_thread_ids,
             "state": state,
+            "due": due,
         }
+
+    def undo_actions(self, action_ids: list[int]) -> list[dict[str, Any]]:
+        """Take back held actions, for Scott's Undo: ``{"id", "outcome"}`` for each. 'undone' (now or already): the
+        conversation is as the press found it and nothing will go out. 'sent': too late, the extension has had it.
+        'changed': something newer settled the same thing since, and that stands. 'unknown': no such action.
+        Newest first, so several on one conversation come off in turn."""
+        with self._tx() as now:
+            return [
+                {"id": action_id, "outcome": self._undo_action_locked(action_id, now)}
+                for action_id in sorted(set(action_ids), reverse=True)
+            ]
+
+    def _undo_action_locked(self, action_id: int, now: str) -> str:
+        """Take back one action; returns its outcome (see ``undo_actions``). The caller holds the lock."""
+        row = self._conn.execute("SELECT * FROM actions WHERE id = ?", (action_id,)).fetchone()
+        if row is None:
+            return "unknown"
+        state, action = str(row["state"]), str(row["action"])
+        if state == "undone":
+            return state
+        if str(row["result"]) == "superseded":
+            return "changed"
+        if state not in ("queued", "local") or int(row["turn"]) or not row["prior"]:
+            return "sent"
+        verbs = next(verbs for verbs in self._MATTERS if action in verbs)
+        newer = self._conn.execute(
+            "SELECT 1 FROM actions WHERE thread_id = ? AND id > ? AND state NOT IN ('undone', 'failed')"
+            " AND result != 'superseded' AND action IN (SELECT value FROM json_each(?))",
+            (row["thread_id"], action_id, json.dumps(verbs)),
+        ).fetchone()
+        if newer is not None:
+            return "changed"
+        prior = json.loads(row["prior"])
+        self._conn.because(f"undo of action {action_id}")
+        self._rollback_locked(self._as_left_locked(action, str(row["created_at"]), prior["found"]))
+        self._conn.executemany(
+            "UPDATE actions SET state = :state, result = :result, retry_after = :retry_after WHERE id = :id",
+            prior["replaced"],
+        )
+        self._conn.execute(
+            "UPDATE actions SET state = 'undone', retry_after = '', prior = '', updated_at = ? WHERE id = ?",
+            (now, action_id),
+        )
+        return "undone"
+
+    def _as_left_locked(self, action: str, at: str, found: dict[str, Any]) -> dict[str, Any]:
+        """``found``, less every value that is no longer the one ``action`` left ``at`` that time: something newer
+        changed it. The caller holds the lock."""
+        left = {
+            "in_inbox": int(action == "unarchive"),
+            "archived_at": "" if action == "unarchive" else at,
+            "unread": int(action == "unread"),
+        }
+        still: dict[str, Any] = dict(found)
+        for field in left.keys() & found.keys():
+            rows = self._conn.execute(
+                "SELECT message_id, in_inbox, archived_at, unread, inbox_reason FROM messages"
+                " WHERE message_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(found[field])),),
+            )
+            still[field] = {
+                str(row["message_id"]): found[field][row["message_id"]]
+                for row in rows
+                if row[field] == left[field] and (field != "in_inbox" or row["inbox_reason"] == f"user:{action}")
+            }
+        return still
+
+    def dues(self) -> list[str]:
+        """When each of the actions never handed out may go out, '' for at once."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT retry_after FROM actions WHERE state = 'queued' AND turn = 0"
+            ).fetchall()
+        return [str(row["retry_after"]) for row in rows]
 
     def queue_messenger_react(
         self, thread_id: str, source_message_id: str, emoji: str, actor: str = "web", remove: bool = False
@@ -707,7 +896,7 @@ class ActionsMixin(_Base):
             ).fetchall()
             ids = [int(r["id"]) for r in rows]
             self._conn.executemany(
-                "UPDATE actions SET state = 'sent', turn = turn + 1, updated_at = ? WHERE id = ?",
+                "UPDATE actions SET state = 'sent', turn = turn + 1, prior = '', updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
             known_ids = self._known_gmail_label_ids_locked(account)
@@ -1367,11 +1556,11 @@ class ActionsMixin(_Base):
                 "INSERT INTO snoozes (thread_id, until, created_at) VALUES (?,?,?)",
                 [(restore["thread_id"], until, created) for until, created in restore["prior"]],
             )
+        reasons = undo.get("inbox_reason") or {}  # only Undo has them: a refusal is a reason of its own
         for mid, val in (undo.get("in_inbox") or {}).items():
             self._conn.execute(
-                "UPDATE messages SET in_inbox = ?, inbox_reason = 'rollback',"
-                " inbox_changed_at = ? WHERE message_id = ?",
-                (int(val), now, mid),
+                "UPDATE messages SET in_inbox = ?, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
+                (int(val), reasons.get(mid, "rollback"), now, mid),
             )
         for mid, val in (undo.get("unread") or {}).items():
             self._conn.execute("UPDATE messages SET unread = ? WHERE message_id = ?", (int(val), mid))

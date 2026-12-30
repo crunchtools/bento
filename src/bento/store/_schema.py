@@ -268,15 +268,18 @@ CREATE TABLE IF NOT EXISTS actions (
     account       TEXT NOT NULL DEFAULT '',
     gmail_thread_ids TEXT NOT NULL DEFAULT '[]',   -- JSON: Gmail thread ids to action
     undo          TEXT NOT NULL DEFAULT '{}',      -- JSON snapshot for rollback
-    state         TEXT NOT NULL DEFAULT 'queued',  -- queued|sent|done|failed|local
+    state         TEXT NOT NULL DEFAULT 'queued',  -- queued|sent|done|failed|local|undone
     attempts      INTEGER NOT NULL DEFAULT 0,      -- Gmail REFUSALS that came back; failed at ACTION_MAX_ATTEMPTS
     retries       INTEGER NOT NULL DEFAULT 0,      -- transient holds (tab not ready); failed at ACTION_MAX_RETRIES
-    retry_after   TEXT NOT NULL DEFAULT '',        -- a transient hold is not handed out again before this (backoff)
+    retry_after   TEXT NOT NULL DEFAULT '',        -- not handed out before this: the Undo window, then a backoff
     held_since    TEXT NOT NULL DEFAULT '',        -- when tab-not-ready holding FIRST began; '' until the first hold.
                                                    -- The ACTION_RETRY_WINDOW ages from here, not created_at, so an
                                                    -- action that sat queued through a Messages-mirror transport hold
                                                    -- (dry_run, or no tab open) is not age-failed on its first tab-wait.
     turn          INTEGER NOT NULL DEFAULT 0,      -- goes up each time it is handed out; a report names its own
+    client_key    TEXT NOT NULL DEFAULT '',        -- the page's name for one press, so a repeated POST applies once
+    prior         TEXT NOT NULL DEFAULT '',        -- JSON: what Undo goes back to (see _undo_action_locked); '' once
+                                                   -- handed out, or when it was never offered
     result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL

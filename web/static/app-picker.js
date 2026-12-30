@@ -411,16 +411,19 @@
     // Gather each target thread's messages (id + current labels) so the label applies across the whole
     // conversation, as the label picker does.
     let messages = [];
+    const threadOf = new Map(); // message id -> its thread, for Undo
     // Scope the picker to one account when every target shares it; a mixed set falls back to all labels.
     const accounts = new Set();
     if (currentThread && ids.length === 1 && currentThread.thread_id === ids[0]) {
       messages = currentThread.messages || [];
+      messages.forEach(function (m) { threadOf.set(m.message_id, ids[0]); });
       if (currentThread.account) accounts.add(currentThread.account);
     } else {
       for (let i = 0; i < ids.length; i++) {
         try {
           const d = await getJSON("/api/threads/" + encodeURIComponent(ids[i]));
           messages = messages.concat(d.messages || []);
+          (d.messages || []).forEach(function (m) { threadOf.set(m.message_id, ids[i]); });
           if (d && d.account) accounts.add(d.account);
         } catch (e) { console.warn("Bento: skipping a thread that could not be loaded", e); }
       }
@@ -438,7 +441,9 @@
           (move.name ? " to “" + move.name + "”" : "");
         doThreadAction("archive", ids, null, {
           toastText: toastText,
-          onUndoExtra: function () { undoLabelChange(move.snap, move.added); },
+          onUndoExtra: function (undone) {
+            undoLabelChange(move.snap.filter(function (s) { return undone.includes(threadOf.get(s.id)); }), move.added);
+          },
         });
         if (currentThread) exitThread();
       },
