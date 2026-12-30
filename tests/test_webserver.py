@@ -3095,3 +3095,18 @@ def test_a_slack_message_still_being_sent_is_not_stored(app: BentoApp) -> None:
     assert [str(row["message_id"]) for row in stored] == [f"slack:{int(now)}.939919"]
     # Other sources' ids have their own shapes.
     assert _post(app, "/api/ingest", batch | {"source": "messages", "messages": [rows[1]]})["stored"] == 1
+
+
+def test_only_the_long_poll_refusal_of_an_old_extension_is_held(
+    app: BentoApp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Held posts took all six of Chrome's connections, so the version check that would have updated the
+    # extension waited behind them and Bento collected nothing for eight minutes.
+    (tmp_path / "ext" / "manifest.json").write_text('{"version": "0.7.1"}', encoding="utf-8")
+    held: list[float] = []
+    monkeypatch.setattr("bento.webserver._dispatch.time.sleep", held.append)
+    for path in ("/api/ingest", "/api/diag", "/api/inbox-truth"):
+        assert app.handle("POST", path + "?v=0.7.0", None, b"{}").status == 426
+    assert held == []
+    assert app.handle("GET", "/api/sync/wait?v=0.7.0", None, b"").status == 426
+    assert held == [webserver.STALE_HOLD_SECONDS]

@@ -133,13 +133,15 @@ class AppBase(_Base):
             # Stale-copy refusal: an extension older than the served build is turned away from the
             # extension endpoints with 426, so old logic (destructive sweeps, old reconcile) can't
             # act. The extension treats 426 as "reload yourself". /api/version stays open so an
-            # outdated copy can still learn the current version. We HOLD the refusal for a minute
-            # first: an orphaned content script can't upgrade itself and would otherwise re-poll the
-            # instant it's refused, spinning ~100 requests in three minutes. One slow 426 instead.
+            # outdated copy can still learn the current version. A refused long-poll is HELD for a
+            # minute first: an orphaned content script can't upgrade itself and would otherwise re-poll
+            # the instant it's refused. Everything else is refused at once: held, a few posts take all
+            # six of Chrome's connections, and the check that would upgrade the extension waits behind them.
             if path in _GATED_EXT_PATHS:
                 outdated = self._outdated_response(version, origin)
                 if outdated is not None:
-                    time.sleep(STALE_HOLD_SECONDS)
+                    if path == "/api/sync/wait":
+                        time.sleep(STALE_HOLD_SECONDS)
                     return outdated
             routes: dict[str, Callable[[], Response]] = {
                 "GET": lambda: self._get(path, query),
