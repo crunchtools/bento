@@ -910,10 +910,9 @@
     // ``appSettings`` is a cross-file global in the browser; guard with typeof so the toolbar also renders
     // under the Node unit tests (which load this module alone, where the identifier is undeclared).
     const settings = typeof appSettings !== "undefined" ? appSettings : null;
-    const messengerMirrorOn = !!(settings && settings.messenger_mirror && settings.messenger_mirror.enabled);
     // The conversation's display name, to name it in the confirm modal ("Delete chat with <name> …").
     const threadTitle = ((currentThread && (currentThread.title || currentThread.subject)) || "").trim();
-    const del = bentoDeleteControl(currentThread && currentThread.source, messengerMirrorOn, threadTitle);
+    const del = bentoDeleteControl(threadSource, bentoMirrorOn(threadSource, settings), threadTitle);
     left.appendChild(act("delete", del.label, function () {
       if (!tid) return;
       // A reversible local trash goes straight through; the irreversible Messenger "Delete chat" takes an

@@ -1729,3 +1729,17 @@ path = "src/bento/store/messages.py"
 pattern = "drop_downloaded_stand_ins"
 justification = "The detector matched the shape every row-by-row removal shares: guard, select a thread's rows, delete some. What decides a removal is different: _collapse_messenger_bubble_twins pairs two rows of one Messenger message by sender, body and time, while this one takes the page's list of pictures still waiting and the time it covers."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrSameMessage"
+justification = "The rule that decides whether a bubble is the message Bento sent, and so whether a send is called sent. Pure, exported and tested on its own for that reason."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "showsPerson"
+justification = "Genuinely multi-use: called from chatIsOpen before a new message is typed, and passed by reference to typeAndSend to check the chat after it is sent. The scan counts only the direct call."
+classification = "by_design"

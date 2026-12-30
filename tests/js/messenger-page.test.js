@@ -47,6 +47,7 @@ class Node {
   add(kid) { kid.parentElement = this; this.kids.push(kid); return kid; }
   remove() { this.parentElement.kids = this.parentElement.kids.filter((k) => k !== this); this.parentElement = null; }
   get children() { return this.kids; }
+  get isConnected() { return this.tag === "html" || (!!this.parentElement && this.parentElement.kids.includes(this) && this.parentElement.isConnected); }
   get childNodes() { return this.words ? [{ textContent: this.words }, ...this.kids] : this.kids; }
   get textContent() { return (this.words || "") + this.kids.map((k) => k.textContent).join(""); }
   get all() { return this.kids.flatMap((k) => [k, ...k.all]); }
@@ -55,7 +56,7 @@ class Node {
   querySelectorAll(selector) { return this.all.filter((el) => matches(el, selector)); }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   closest(selector) { return matches(this, selector) ? this : this.parentElement && this.parentElement.closest(selector); }
-  getClientRects() { return [{}]; }
+  getClientRects() { return this.hidden ? [] : [{}]; }
   getBoundingClientRect() { return { width: this.wide || 0 }; }
   click() { this.dispatchEvent({ type: "click" }); }
   dispatchEvent(event) {
@@ -68,7 +69,7 @@ class Node {
 }
 
 function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false, sweeps = false,
-  storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, requests = { know: [], spam: [] }, dress = null } = {}) {
+  storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, sentMs = 300, requests = { know: [], spam: [] }, dress = null } = {}) {
   const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [],
     kept, broken: { get: storageFails }, visits: [], opened: [], sent: [], batched: [], typing: true };
   const later = (ms, fn) => page.gone || page.timers.push({ at: page.now + (ms || 0), fn });
@@ -146,8 +147,9 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     grid.querySelectorAll("a").forEach((a) => { delete a.attrs["aria-current"]; });
     grid.querySelector(`a[href="/t/${cid}"]`).attrs["aria-current"] = "page";
     main.kids = [];
-    const log = main.add(new Node("div", { "aria-label": "Messages in conversation with Someone " + cid }));
+    const log = main.add(new Node("div", { role: "log", "aria-label": "Messages in conversation with Someone " + cid }));
     log.add(new Node("div", { role: "article" }));
+    (page.said[cid] || []).forEach((bubble) => log.add(bubble));
     main.add(page.composer(cid));
   };
   page.open = (cid) => {
@@ -155,14 +157,31 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     context.location.pathname = "/t/" + cid;
     page.show(cid);
   };
+  // What he has said in each chat. A sent message is drawn at once under a passing id, and gets its lasting one when
+  // Messenger has it, ``sentMs`` later (never, with ``sentMs`` null).
+  page.said = {};
+  page.bubble = (id, text, { from = "You", at = page.now } = {}) => {
+    const clock = new Date(at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    return new Node("div", { role: "article", "data-message-id": id }, [new Node("div", { "aria-label": `At ${clock}, ${from}: ${text}` })]);
+  };
+  page.say = (to, text) => {
+    const bubble = page.bubble(String(900 + page.sent.length), text);
+    (page.said[to] = page.said[to] || []).push(bubble);
+    const log = main.querySelector('[role="log"]');
+    if (log) log.add(bubble);
+    if (sentMs !== null) later(sentMs, () => { bubble.attrs["data-message-id"] = "mid.sent" + page.sent.length; });
+  };
   page.composer = (to) => {
     const box = new Node("div", { role: "textbox", contenteditable: "true" }, [""]);
     Object.defineProperty(box, "innerText", { get: () => box.words });
     box.focus = () => { page.box = box; };
     box.dispatchEvent = (e) => {
       if (e.type !== "keydown" || e.key !== "Enter" || !box.words || !main.kids.includes(box)) return;
+      if (page.ignoresEnter) return;
       page.sent.push([to, box.words]);
+      page.say(to, box.words);
       box.words = "";
+      if (page.onSent) page.onSent(box);
     };
     return box;
   };
@@ -258,7 +277,7 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     getElementById: () => null, dispatchEvent: (e) => { if (e.key === "Escape" && page.closeMenu) page.closeMenu(); },
     createElement: (tag) => { const el = new Node(tag, {}, [], () => page.go(el.href)); el.style = {}; return el; },
     createRange: () => ({ selectNodeContents: () => undefined }),
-    execCommand: (command, ui, words) => { page.box.words = words; },
+    execCommand: (command, ui, words) => { if (!page.deaf) page.box.words = words || ""; },
   });
   body.appendChild = (el) => body.add(el);
   class FakeDate extends Date {
@@ -543,6 +562,113 @@ test("send: nothing is typed unless the worker heard it was about to be, and the
   }
 });
 
+// Run ``patch`` on chat 42's box each time Messenger draws it (the send opens the chat first).
+function onBox(page, patch) {
+  const show = page.show;
+  page.show = (cid) => { show(cid); if (cid === "42") patch(page.body.querySelector('[role="main"] [role="textbox"]')); };
+}
+// Run ``then`` 200ms after Bento starts on the box, while it is still waiting to press Enter.
+const whileTyping = (page, then) => onBox(page, (box) => {
+  const focus = box.focus;
+  box.focus = () => { focus(); page.later(200, () => then(box)); };
+});
+
+test("send: when he opens another chat before Enter, nothing is pressed, and the next try sends it once (a2830)", async () => {
+  const page = openPage();
+  let left;
+  whileTyping(page, (box) => { left = left || box; if (left === box) page.show("41"); });
+  const outcome = await page.send();
+  assert.deepEqual([outcome.ok, outcome.retry, outcome.maybe_sent], [false, true, undefined]);
+  assert.deepEqual(page.sent, []);
+  onBox(page, (box) => { if (box !== left) box.words = left.words; }); // Messenger keeps each chat's unsent words
+  assert.deepEqual(await page.send(), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", "hello"]]);
+});
+
+test("send: a box redrawn before Enter is not pressed (a2830)", async () => {
+  const page = openPage();
+  let drawn = 0;
+  whileTyping(page, () => { if (!drawn++) page.show("42"); });
+  const outcome = await page.send();
+  assert.deepEqual([outcome.ok, outcome.retry, page.sent], [false, true, []]);
+});
+
+test("send: a message that went is sent, whatever he types next (a2830)", async () => {
+  const page = openPage();
+  page.onSent = (box) => page.later(300, () => { box.words = "k"; });
+  assert.deepEqual(await page.send(), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", "hello"]]);
+});
+
+test("send: with no proof it went, it may have gone: never sent, never a plain failure, never retried (a2830)", async () => {
+  const away = openPage();
+  away.onSent = () => away.show("41"); // he leaves before the message settles
+  const stuck = openPage({ sentMs: null }); // still sending when Bento stops looking
+  const swallowed = openPage();
+  swallowed.say = () => undefined; // the box emptied and no message appeared
+  const old = openPage();
+  old.say = () => undefined;
+  old.said["42"] = [old.bubble("mid.old", "hello")]; // he had said the same thing before
+  const theirs = openPage();
+  theirs.say = (to) => theirs.body.querySelector('[role="log"]').add(theirs.bubble("mid.new", "hello", { from: "Someone " + to }));
+  const late = openPage();
+  late.say = () => late.later(500, () => late.body.querySelector('[role="log"]')
+    .add(late.bubble("mid.older", "hello", { at: late.now - 3600000 }))); // history drawn late
+  const broken = openPage(); // the page can't be read any more
+  broken.onSent = () => { broken.body.querySelector('[role="log"]').querySelectorAll = () => { throw new Error("gone"); }; };
+  for (const [what, page] of Object.entries({ away, stuck, swallowed, old, theirs, late, broken })) {
+    const outcome = await page.send();
+    assert.deepEqual([outcome.ok, !!outcome.retry, outcome.maybe_sent], [false, false, true], what);
+    assert.match(outcome.error, /may have gone out; check Messenger before retrying$/, what);
+    assert.equal(page.sent.length, 1, what);
+  }
+});
+
+test("send: the same words sent twice are two messages (a2830)", async () => {
+  const page = openPage();
+  assert.equal((await page.send()).ok, true);
+  assert.equal((await page.send({ id: 8 })).ok, true);
+  assert.equal(page.sent.length, 2);
+});
+
+test("send: a message that talks about sending is not taken for one still on its way (a2830)", async () => {
+  const page = openPage();
+  assert.deepEqual(await page.send({ body: "I'm sending it now" }), { ok: true, error: "" });
+});
+
+test("send: an Enter Messenger ignores is a plain failure, and Bento takes its words back out (a2830)", async () => {
+  const page = openPage();
+  page.ignoresEnter = true;
+  const outcome = await page.send();
+  assert.deepEqual([outcome.ok, !!outcome.retry, outcome.maybe_sent, page.box.words], [false, false, undefined, ""]);
+  assert.match(outcome.error, /did not accept the send/);
+});
+
+test("send: words he has in the box are left alone, and the send waits (a2830)", async () => {
+  const page = openPage();
+  onBox(page, (box) => { box.words = "I was about to say"; });
+  const outcome = await page.send();
+  assert.deepEqual([outcome.ok, outcome.retry, page.sent], [false, true, []]);
+  assert.equal(page.body.querySelector('[role="textbox"]').words, "I was about to say");
+  const reply = openWithBubbles();
+  const box = reply.body.querySelector('[role="textbox"]');
+  box.words = "I was about to say";
+  assert.equal((await reply.send({ reply_to_message_id: stored("mid.2") })).retry, true);
+  assert.deepEqual([reply.quoted, reply.sent, box.words], [[], [], "I was about to say"], "nor turned into a reply");
+});
+
+test("send: what he types while Bento is typing is never sent (a2830)", async () => {
+  const alone = openPage(); // Bento's own words never made it into the box
+  alone.deaf = true;
+  whileTyping(alone, (box) => { box.words = "wai"; });
+  const mixed = openPage();
+  whileTyping(mixed, (box) => { box.words += " wai"; });
+  const [first, second] = [await alone.send(), await mixed.send()];
+  assert.deepEqual([first.ok, first.retry, alone.sent, alone.box.words], [false, true, [], "wai"]);
+  // Held, it would go out a second time once he sent the two together by hand.
+  assert.deepEqual([second.ok, !!second.retry, second.maybe_sent, mixed.sent, mixed.box.words], [false, false, undefined, [], "hello wai"]);
+});
+
 const unarchive = { action: "unarchive" };
 
 test("unarchive: going to the Archived list reloads the page, and the next ask finishes there and goes back", async () => {
@@ -657,6 +783,23 @@ test("send: nothing is typed when picking the person opens no chat", async () =>
   newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]]], opens: false });
   assert.match((await page.send(compose)).error, /didn't open a chat/);
   assert.deepEqual([page.picked, page.sent, page.aborted], [["sam.jpg"], [], 1]);
+});
+
+test("send: a new message he is writing himself is neither typed over nor deleted (a2830)", async () => {
+  const page = openPage();
+  newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]]] });
+  const composer = page.composer;
+  page.composer = (to) => { const box = composer(to); box.words = "his own"; return box; };
+  const outcome = await page.send(compose);
+  assert.deepEqual([outcome.ok, outcome.retry, page.sent, page.aborted], [false, true, [], 0]);
+});
+
+test("send: a new message that may have gone is not cleared away (a2830)", async () => {
+  const page = openPage();
+  page.say = () => undefined;
+  newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]]] });
+  const outcome = await page.send(compose);
+  assert.deepEqual([outcome.ok, outcome.maybe_sent, page.sent.length, page.aborted], [false, true, 1, 0]);
 });
 
 test("requests visit: its slot is kept where Messenger can't wipe it, and an unreadable slot means no visit", async () => {
@@ -876,4 +1019,88 @@ test("react: only a change is pressed, on that very bubble, and the menu never s
   assert.deepEqual(await react({ mine: { "mid.2": laugh } }, { remove: true }), [true, []], "nothing of his to take back");
   assert.deepEqual(await react({ mine: { "mid.2": thumb }, sticky: true }, { remove: true }), [false, pressed], "still shown");
   assert.deepEqual(await react({}, { source_message_id: stored("mid.9") }), [false, []]);
+});
+
+test("react: the emoji is picked only from this message's own menu, and done only once it shows there (a2830)", async () => {
+  const thumb = "\u{1F44D}";
+  const react = async (page) => {
+    let reply;
+    const sent = { thread_id: "messenger:42", source_message_id: stored("mid.2"), emoji: thumb, dry_run: false, remove: false };
+    page.listeners.forEach((fn) => fn({ type: "BENTO_REACT_MESSENGER", react: sent }, null, (r) => { reply = r; }));
+    await page.run(20000);
+    return reply;
+  };
+  const picker = (page, i) => page.bubbles[i].querySelector('[aria-label="React with an emoji"]');
+  // Another message's menu is open and stays; this message's button opens nothing.
+  const other = openWithBubbles();
+  picker(other, 0).click();
+  other.closeMenu = null;
+  picker(other, 1).press = () => undefined;
+  assert.equal((await react(other)).ok, false);
+  assert.deepEqual(other.toggled, []);
+  // A menu Messenger left behind, hidden, is passed over for the one that opens.
+  const stale = openWithBubbles();
+  picker(stale, 0).click();
+  stale.body.querySelector('[role="menu"]').hidden = true;
+  stale.closeMenu = null;
+  assert.equal((await react(stale)).ok, true);
+  assert.deepEqual(stale.toggled, [["mid.2", thumb]]);
+  // Two menus appear at once: the button's own name for its menu decides, and without one nothing is picked.
+  for (const named of [true, false]) {
+    const two = openWithBubbles();
+    const [first, second] = [picker(two, 0), picker(two, 1)];
+    const open = second.press;
+    second.press = () => {
+      first.click();
+      open();
+      const menus = two.body.querySelectorAll('[role="menu"]');
+      menus.forEach((menu, i) => { menu.attrs.id = "menu" + i; });
+      if (named) second.attrs["aria-controls"] = "menu1";
+      two.closeMenu = () => menus.forEach((menu) => menu.parentElement && menu.remove());
+    };
+    assert.equal((await react(two)).ok, named);
+    assert.deepEqual(two.toggled, named ? [["mid.2", thumb]] : []);
+  }
+  // The page can't be read any more once it was pressed: that is answered too, and not as done.
+  const broken = openWithBubbles();
+  const press = picker(broken, 1).press;
+  picker(broken, 1).press = () => {
+    press();
+    const item = broken.body.querySelector('[role="menuitemradio"]');
+    item.press = () => {
+      const bubble = broken.bubbles[1];
+      const read = bubble.querySelectorAll;
+      let failed = false; // once, on the reaction being looked for
+      bubble.querySelectorAll = (selector) => {
+        if (failed || !selector.includes("react")) return read.call(bubble, selector);
+        failed = true;
+        throw new Error("gone");
+      };
+    };
+  };
+  assert.equal((await react(broken) || {}).ok, false);
+  // Pressed, but it never shows on the message.
+  const lost = openWithBubbles({ sticky: true });
+  assert.equal((await react(lost)).ok, false);
+  assert.deepEqual(lost.toggled, [["mid.2", thumb]]);
+  // Someone else's thumb was there already, so the menu's tick is what proves his.
+  for (const sticky of [false, true]) {
+    const shared = openWithBubbles({ sticky });
+    shared.bubbles[1].add(new Node("div", { "aria-label": thumb + " reaction from Pat Lee" }));
+    assert.equal((await react(shared)).ok, !sticky);
+    assert.deepEqual(shared.toggled, [["mid.2", thumb]]);
+  }
+});
+
+test("react: a reaction taken back is not called gone when he has left the chat (a2830)", async () => {
+  const thumb = "\u{1F44D}";
+  const page = openWithBubbles({ mine: { "mid.2": thumb }, sticky: true });
+  const picker = page.bubbles[1].querySelector('[aria-label="React with an emoji"]');
+  const open = picker.press;
+  picker.press = () => { open(); page.later(200, () => page.show("41")); };
+  let reply;
+  const sent = { thread_id: "messenger:42", source_message_id: stored("mid.2"), emoji: thumb, dry_run: false, remove: true };
+  page.listeners.forEach((fn) => fn({ type: "BENTO_REACT_MESSENGER", react: sent }, null, (r) => { reply = r; }));
+  await page.run(20000);
+  assert.deepEqual([page.toggled, reply.ok], [[["mid.2", thumb]], false]);
 });

@@ -252,7 +252,8 @@
       doThreadAction("archive", [thread.thread_id]);
     });
     actions.appendChild(archiveBtn);
-    const deleteBtn = hoverActionButton(svgIcon("delete"), "Delete");
+    const deleteBtn = hoverActionButton(svgIcon("delete"),
+      thread.source === "messages" ? bentoDeleteControl("messages", bentoMirrorOn("messages", appSettings)).label : "Delete");
     deleteBtn.addEventListener("click", function (e) {
       e.stopPropagation();
       doThreadAction("trash", [thread.thread_id]);
