@@ -1,0 +1,2 @@
+Fixed
+Marking a Slack conversation unread in Bento now sticks. Because Slack has no way for Bento to write the unread state back, a background sync from Slack's sidebar used to clear your mark within seconds. Now a conversation you marked unread stays lit until Slack itself shows a newer message in it — new activity wins, your mark wins until then — the same rule Bento already uses for archiving a chat.

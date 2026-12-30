@@ -57,7 +57,8 @@ class ActionsMixin(_Base):
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT message_id, in_inbox, unread, account, source, archived_at FROM messages WHERE thread_id = ?",
+                "SELECT message_id, in_inbox, unread, account, source, archived_at,"
+                " unread_reason, unread_changed_at FROM messages WHERE thread_id = ?",
                 (thread_id,),
             ).fetchall()
             if not rows:
@@ -105,6 +106,17 @@ class ActionsMixin(_Base):
                     "UPDATE messages SET unread = ? WHERE message_id = ?",
                     [(target, mid) for mid in message_ids],
                 )
+                # Slack has no server-side unread Bento can write, so a Bento mark is local. Stamp it
+                # ('user:unread'/'user:read' + now) so set_slack_unread's clear keeps a marked-unread
+                # thread lit until Slack shows a message newer than the mark -- new activity wins (item 5).
+                # A later mark-read overwrites the reason, lifting the pin at once. Snapshot for rollback.
+                if source == "slack":
+                    undo["unread_reason"] = {str(r["message_id"]): str(r["unread_reason"] or "") for r in rows}
+                    undo["unread_changed_at"] = {str(r["message_id"]): str(r["unread_changed_at"] or "") for r in rows}
+                    self._conn.executemany(
+                        "UPDATE messages SET unread_reason = ?, unread_changed_at = ? WHERE message_id = ?",
+                        [(f"user:{action}", now, mid) for mid in message_ids],
+                    )
             if action == "star":
                 undo["removed_star"] = self._add_label_to_messages_locked("Starred", message_ids)
             if action == "unstar":
@@ -890,6 +902,14 @@ class ActionsMixin(_Base):
             )
         for mid, val in (undo.get("unread") or {}).items():
             self._conn.execute("UPDATE messages SET unread = ? WHERE message_id = ?", (int(val), mid))
+        # Restore the Slack Bento-local unread stamp a rolled-back mark read/unread had set, so the
+        # pin a mark created does not outlive the mark.
+        reason_undo = undo.get("unread_reason") or {}
+        for mid, val in reason_undo.items():
+            self._conn.execute(
+                "UPDATE messages SET unread_reason = ?, unread_changed_at = ? WHERE message_id = ?",
+                (str(val), str((undo.get("unread_changed_at") or {}).get(mid, "")), mid),
+            )
         # Restore the Slack Bento-local archive stamp a rolled-back archive had set.
         for mid, val in (undo.get("archived_at") or {}).items():
             self._conn.execute("UPDATE messages SET archived_at = ? WHERE message_id = ?", (str(val), mid))

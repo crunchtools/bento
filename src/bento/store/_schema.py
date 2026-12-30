@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS messages (
     inbox_changed_at TEXT NOT NULL DEFAULT '',
     -- 1 when the source shows the message as unread (drives the bold list treatment).
     unread       INTEGER NOT NULL DEFAULT 0,
+    -- Why ``unread`` last changed and when (ISO-8601), mirroring inbox_reason/at. 'user:unread' /
+    -- 'user:read' stamp a mark Scott made in Bento; '' is the source's own read-state. Slack has no
+    -- server-side unread Bento can write, so a Bento mark is local: set_slack_unread's clear keeps a
+    -- 'user:unread' thread lit until Slack shows a message newer than the mark (new activity wins).
+    -- Added to existing dbs by the migration in Store.__init__.
+    unread_reason TEXT NOT NULL DEFAULT '',
+    unread_changed_at TEXT NOT NULL DEFAULT '',
     -- Emoji reactions as a JSON string [{"emoji","count"}], shortcodes already demojized to
     -- Unicode on write; '' when the message has none. Added to existing dbs by the migration.
     reactions    TEXT NOT NULL DEFAULT '',

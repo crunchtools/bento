@@ -320,7 +320,12 @@ class InboxMixin(_Base):
         account id mismatch does not matter, and ONLY conversations the sidebar listed are touched (a
         conversation scrolled out of view keeps its last-known state rather than being wrongly cleared).
         A DM / group DM maps to one thread; a channel's thread rows are keyed by root ts, not the channel
-        id, so a channel sidebar entry simply matches nothing. Returns (lit, cleared)."""
+        id, so a channel sidebar entry simply matches nothing. Returns (lit, cleared).
+
+        Bento's own mark-unread wins over the sidebar: a thread Scott marked unread in Bento
+        (``unread_reason = 'user:unread'``) is NOT cleared while the sidebar shows it read, until Slack
+        shows a message newer than the mark -- then the mark is stale and the sidebar truth wins again
+        (item 5). This is the unread twin of the Bento-local archive guard in set_inbox_truth."""
         want_by_tid = [(f"slack:{cid}", 1 if is_unread else 0) for cid, is_unread in rows if cid]
         if not want_by_tid:
             return (0, 0)
@@ -338,6 +343,15 @@ class InboxMixin(_Base):
             cleared = self._conn.execute(
                 "UPDATE messages SET unread = 0 WHERE source = 'slack' AND unread <> 0"
                 " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
+                # Keep a Bento mark-unread lit until Slack shows NEW activity past the mark: protect the
+                # thread while a 'user:unread' row's stamp is at or after the thread's newest message ts.
+                " AND NOT EXISTS ("
+                " SELECT 1 FROM messages p WHERE p.thread_id = messages.thread_id"
+                " AND p.source = 'slack' AND p.unread_reason = 'user:unread'"
+                " AND p.unread_changed_at >= ("
+                " SELECT MAX(COALESCE(NULLIF(n.ts_utc, ''), n.received_at))"
+                " FROM messages n WHERE n.thread_id = messages.thread_id AND n.source = 'slack')"
+                ")"
             ).rowcount
             self._conn.execute("DELETE FROM _slack_unread")
             self._conn.commit()

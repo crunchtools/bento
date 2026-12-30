@@ -88,6 +88,10 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE messages ADD COLUMN in_inbox INTEGER NOT NULL DEFAULT 1")
         if "unread" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
+        if "unread_reason" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN unread_reason TEXT NOT NULL DEFAULT ''")
+        if "unread_changed_at" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN unread_changed_at TEXT NOT NULL DEFAULT ''")
         if "inbox_reason" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN inbox_reason TEXT NOT NULL DEFAULT ''")
         if "inbox_changed_at" not in columns:

@@ -3019,3 +3019,69 @@ def test_set_slack_unread_mixed_and_consecutive_calls(store: Store) -> None:
     assert store.set_slack_unread([]) == (0, 0)
     assert store.set_slack_unread([("D2", True), ("D2", True)]) == (1, 0)
     assert _slack_unread_by_thread(store)["slack:D2"] == 1
+
+
+def _slack_msg_ts(cid: str, body: str, ts: float) -> IngestMessage:
+    # A second Slack message in a conversation: distinct content (own derived id) and an explicit ts.
+    return IngestMessage(
+        subject=f"hi {cid}",
+        from_address="a@example.com",
+        snippet=body,
+        source="slack",
+        source_thread_id=cid,
+        ts=ts,
+    )
+
+
+def _unread_reason_of(store: Store, tid: str) -> set[str]:
+    return {
+        str(r[0])
+        for r in store._conn.execute("SELECT DISTINCT unread_reason FROM messages WHERE thread_id = ?", (tid,))
+    }
+
+
+def test_slack_mark_unread_wins_over_the_sidebar_until_new_activity(store: Store) -> None:
+    # Item 5: a conversation Scott marked unread in Bento stays lit even when Slack's sidebar reports it
+    # read, until Slack shows a message newer than the mark -- then the mark is stale and the sidebar wins.
+    store.upsert_messages("workspace", [_slack_msg("D1")])
+    store.perform_action("unread", "slack:D1")
+    assert _slack_unread_by_thread(store) == {"slack:D1": 1}
+    assert _unread_reason_of(store, "slack:D1") == {"user:unread"}
+
+    # Sidebar says read, but the mark is fresh and no newer message exists: protected, not cleared.
+    assert store.set_slack_unread([("D1", False)]) == (0, 0)
+    assert _slack_unread_by_thread(store)["slack:D1"] == 1
+
+    # A message newer than the mark arrives (far-future ts). Now the mark is stale: the next sidebar
+    # "read" clears the thread (the one still-lit row -- the pinned original -- flips to 0).
+    store.upsert_messages("workspace", [_slack_msg_ts("D1", "later", 4102444800.0)])
+    assert store.set_slack_unread([("D1", False)]) == (0, 1)
+    assert _slack_unread_by_thread(store)["slack:D1"] == 0
+
+
+def test_slack_mark_read_lifts_the_pin_so_a_later_sidebar_read_sticks(store: Store) -> None:
+    # Marking the same conversation read in Bento overwrites the 'user:unread' stamp, so the pin is gone
+    # and a sidebar "read" is honoured normally afterwards (no stale protection left behind).
+    store.upsert_messages("workspace", [_slack_msg("D1")])
+    store.perform_action("unread", "slack:D1")
+    store.perform_action("read", "slack:D1")
+    assert _slack_unread_by_thread(store)["slack:D1"] == 0
+    assert _unread_reason_of(store, "slack:D1") == {"user:read"}
+    # Slack later lights it, then shows it read: with no 'user:unread' pin, the clear applies as usual.
+    assert store.set_slack_unread([("D1", True)]) == (1, 0)
+    assert store.set_slack_unread([("D1", False)]) == (0, 1)
+    assert _slack_unread_by_thread(store)["slack:D1"] == 0
+
+
+def test_rollback_of_a_slack_mark_unread_removes_the_pin(store: Store) -> None:
+    # A rolled-back mark-unread restores the prior unread state AND clears the pin it set, so a thread
+    # whose mark was undone is not left protected by a stale 'user:unread'.
+    store.upsert_messages("workspace", [_slack_msg("D1")])
+    action = store.perform_action("unread", "slack:D1")
+    assert action is not None
+    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals -> rollback from the undo snapshot
+        store.complete_action(action["id"], ok=False, error="refused")
+    assert _slack_unread_by_thread(store)["slack:D1"] == 0
+    assert _unread_reason_of(store, "slack:D1") == {""}
+    # With the pin gone, a sidebar "read" is honoured (nothing to protect; nothing to clear either).
+    assert store.set_slack_unread([("D1", False)]) == (0, 0)
