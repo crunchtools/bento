@@ -499,7 +499,10 @@ class SyncMixin(_Base):
         return _json(200, self._store.gmail_labels_to_learn(account))
 
     def _gmail_label_ids(self, origin: str | None, body: bytes) -> Response:
-        """The extension reports Gmail label ids it learned for one account: {account, label_ids}."""
+        """The extension reports Gmail label ids it learned for one account: {account, label_ids}, where
+        label_ids is {label path: '^x_N'}. Replies {recorded, offered}: offered is how many ids came in,
+        recorded how many matched one of the account's Gmail labels and were stored, so recorded is the
+        lower number whenever Gmail has a label Bento doesn't."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -508,8 +511,6 @@ class SyncMixin(_Base):
         if not isinstance(account, str) or not account or not isinstance(label_ids, dict):
             return _json(400, {"error": "account and label_ids are required"}, origin)
         accepted = self._store.record_account_gmail_label_ids(account, label_ids)
-        # ``recorded`` is rows actually cached (a name with no matching Gmail label row updates none), so
-        # the extension's observer diagnostic can show accepted vs posted. ``offered`` is what it sent.
         return _json(200, {"recorded": accepted, "offered": len(label_ids)}, origin)
 
     def _sync_request(self, origin: str | None) -> Response:

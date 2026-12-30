@@ -568,3 +568,7 @@
     renderPicker();
   }
 
+// Test-only surface (node); the browser never sees it, same guard as app-thread.js.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { pickerLabelsForAccount };
+}

@@ -82,6 +82,10 @@ function scanLabelCatalog(root) {
   // scans before the content script is listening still hands over what it found. No label name or id
   // reaches the console.
   var labelCatalog = {};
+  var catalogWhole = false; // the catalog holds every label, because Bento asked Gmail for the list
+  // What Gmail posts to "s" when it starts with an empty cache; the answer holds every user label. Gmail
+  // often starts from its cache and never sends it, so a tab can stay open for days without the list.
+  var CATALOG_REQUEST = [[1, null, null, 0], null, [1, null, null, null, [null, 25], null, 1], [null, 0, null, 0], 1];
   // Content-free observability for the scan (a2821): top-level COUNTS only, never a name, an id or any
   // body. The content script reads these (gm "labels") and the worker logs them so a reload shows where
   // the chain breaks -- 0 responses means the hook never saw Gmail's stream, ids but 0 pairs means the
@@ -322,12 +326,22 @@ function scanLabelCatalog(root) {
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
     // content-free observer counts. The content script hands every pair to the worker, so a label a
     // search can't resolve (an empty one) still gets its id, and forwards the counts to the worker
-    // diagnostic. A plain read of accumulated state; sends nothing to Gmail.
-    labels: function () {
+    // diagnostic. ``ask`` first requests the whole list from Gmail, one read per page load; without it
+    // nothing is sent. ``whole`` in the reply means a label missing from pairs is not in Gmail.
+    labels: function (req) {
+      if (req.ask && !catalogWhole) {
+        return post("s", CATALOG_REQUEST).then(function (resp) {
+          if (resp.status !== 200) return { status: resp.status, error: resp.error || "label list failed" };
+          labelCatalog = scanLabelCatalog(JSON.parse(resp.text));
+          catalogWhole = true;
+          return HANDLERS.labels({});
+        });
+      }
       var pairs = {};
       Object.keys(labelCatalog).forEach(function (id) { pairs[labelCatalog[id]] = id; });
       return Promise.resolve({
         pairs: pairs,
+        whole: catalogWhole,
         stats: { responses: observerStats.responses, bytes: observerStats.bytes,
           xIds: Object.keys(xIdsSeen).length, pairs: observerStats.pairs }
       });

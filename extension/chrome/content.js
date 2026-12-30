@@ -216,9 +216,10 @@ function bentoGmailWindowQuery(hex) {
 // second control is Forward, not Reply all -- so match on each control's VISIBLE TEXT (case-folded),
 // not its classes. ``controls`` is [{text, aria}] in page order; returns {index, kind, fallback}. The
 // LAST text match wins (the footer controls sit after any per-message ones). Reply all with no Reply
-// all control is a one-recipient thread, where reply-all equals Reply: fall back to the Reply control
-// and flag it. index -1 when nothing matched. Pure and exported for node:test.
-function bentoPickControl(controls, kind) {
+// all control falls back to Reply only when the draft is known to go to one person (``oneRecipient``),
+// where the two are the same; otherwise the reply would silently lose people, so nothing is picked.
+// index -1 when nothing matched. Pure and exported for node:test.
+function bentoPickControl(controls, kind, oneRecipient) {
   var labels = { reply: "reply", reply_all: "reply all", forward: "forward" };
   var list = Array.isArray(controls) ? controls : [];
   function lastMatch(want) {
@@ -232,7 +233,7 @@ function bentoPickControl(controls, kind) {
   }
   var idx = lastMatch(labels[kind] || labels.reply);
   if (idx >= 0) return { index: idx, kind: kind, fallback: false };
-  if (kind === "reply_all") {
+  if (kind === "reply_all" && oneRecipient) {
     var ri = lastMatch(labels.reply);
     if (ri >= 0) return { index: ri, kind: "reply", fallback: true };
   }
@@ -1160,6 +1161,22 @@ var BENTO_ACTION_LABELS = {
   // One source of truth for the per-action Gmail label edits (see BENTO_ACTION_LABELS), shared with tests.
   var ACTION_LABELS = BENTO_ACTION_LABELS;
 
+  // The label ids Gmail's own list gives, over the ones already ``known``: {ids, whole, stats}. When one
+  // of ``paths`` is still missing, the page script asks Gmail for the whole list (once per page load).
+  // The list is Gmail's own, so it wins over an id learned earlier by search. ``whole`` means Gmail has
+  // no label by a name that is not in it, so searching for one is a waste.
+  function gmailLabelIds(paths, known) {
+    function merged(seen) {
+      return { ids: Object.assign({}, known, (seen && seen.pairs) || {}), whole: !!(seen && seen.whole),
+        stats: (seen && seen.stats) || null };
+    }
+    return gm("labels").then(function (seen) {
+      var have = merged(seen);
+      if (have.whole || paths.every(function (p) { return have.ids[p]; })) return have;
+      return gm("labels", { ask: true }).then(function (asked) { return asked.pairs ? merged(asked) : have; });
+    });
+  }
+
   // Gmail's internal id ('^x_N') for each of ``paths``, starting from ``known`` (the ids the server
   // already holds for this account). An unknown path is found by searching for it (one request each,
   // one at a time) and taking the user label every returned thread carries; if more than one does,
@@ -1245,11 +1262,8 @@ var BENTO_ACTION_LABELS = {
       Object.assign(known, s.action.label_ids || {});
     });
     var paths = addPaths.concat(removePaths);
-    // Ids Gmail's own stream gave this tab first, so a label Bento has not learned yet needs no search.
-    var seeded = paths.length ? gm("labels").then(function (seen) {
-      return Object.assign(known, (seen && seen.pairs) || {});
-    }) : Promise.resolve(known);
-    return seeded.then(function (ids) { return resolveLabelIds(paths, ids); }).then(function (resolved) {
+    var listed = paths.length ? gmailLabelIds(paths, known) : Promise.resolve({ ids: known });
+    return listed.then(function (list) { return resolveLabelIds(paths, list.ids); }).then(function (resolved) {
       function idsOf(paths) {
         return paths.map(function (p) { return resolved.ids[p]; }).filter(Boolean);
       }
@@ -1600,17 +1614,19 @@ var BENTO_ACTION_LABELS = {
       document.querySelectorAll('span.ams'),
       function (n) { return (n.textContent || "").trim().slice(0, 16) || n.className; }
     );
-    return seen.slice(-8).join("|") || "none";
+    return seen.slice(-8).join("|") || "none of " + document.querySelectorAll(CONTROL_SELECTOR).length + " buttons";
   }
 
   // Find the DOM control for a draft kind: match among the ams-class footer controls by text first
   // (the stable anchor), widening to role=link/button only if none matched. Returns {el, pick} or null.
-  function findControl(kind) {
+  function findControl(draft) {
+    var kind = draft.kind;
+    var oneRecipient = !String(draft.cc || "").trim() && !/[,;]/.test(String(draft.to || "").trim().replace(/,$/, ""));
     var ams = Array.prototype.slice.call(document.querySelectorAll("span.ams"));
-    var pick = bentoPickControl(ams.map(controlDesc), kind);
+    var pick = bentoPickControl(ams.map(controlDesc), kind, oneRecipient);
     if (pick.index >= 0) return { el: ams[pick.index], pick: pick };
     var wide = Array.prototype.slice.call(document.querySelectorAll(CONTROL_SELECTOR));
-    var pick2 = bentoPickControl(wide.map(controlDesc), kind);
+    var pick2 = bentoPickControl(wide.map(controlDesc), kind, oneRecipient);
     if (pick2.index >= 0) return { el: wide[pick2.index], pick: pick2 };
     return null;
   }
@@ -1677,7 +1693,7 @@ var BENTO_ACTION_LABELS = {
     if (!/^[0-9a-f]+$/i.test(hex)) return Promise.resolve({ why: "no Gmail thread for this draft" });
     return openConversation(hex, draft.subject || "").then(function (res) {
       if (!res.ok) return { why: res.why || "the conversation did not open in the Gmail tab" };
-      return waitFor(function () { return findControl(draft.kind); }, 4000).then(function (found) {
+      return waitFor(function () { return findControl(draft); }, 4000).then(function (found) {
         if (!found) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
         press(found.el);
         return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
@@ -1846,15 +1862,12 @@ var BENTO_ACTION_LABELS = {
       return true; // async response
     }
     if (message.type === "BENTO_RESOLVE_LABELS") {
-      // Every label id Gmail's own sync stream gave this tab (gm "labels"), empty labels included, for
-      // no request at all. Only a label the server asked about (at most five per full read) that is not
-      // there costs a search. The stream is Gmail's own catalog, so it wins over an id learned earlier
-      // by search.
+      // Every label id Gmail's own list gives, empty labels included. Only when the list can't be had
+      // does a label the server asked about (at most five per full read) cost a search.
       var learnPaths = Array.isArray(message.paths) ? message.paths.slice(0, 5) : [];
-      gm("labels").then(function (seen) {
-        var catalog = (seen && seen.pairs) || {};
-        return resolveLabelIds(learnPaths, Object.assign({}, message.known || {}, catalog)).then(function (r) {
-          sendResponse({ ids: r.ids, observer: (seen && seen.stats) || null });
+      gmailLabelIds(learnPaths, message.known || {}).then(function (list) {
+        return resolveLabelIds(list.whole ? [] : learnPaths, list.ids).then(function (r) {
+          sendResponse({ ids: r.ids, observer: list.stats });
         });
       }).catch(function (err) {
         console.warn("Bento: label learning failed", err);

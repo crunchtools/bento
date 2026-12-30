@@ -400,7 +400,11 @@ test("pickControl: reply never grabs 'Reply all' (exact text, not a prefix)", ()
 });
 
 test("pickControl: reply_all falls back to Reply when there is no Reply all control (one recipient)", () => {
-  assert.deepEqual(pickControl(SELF_THREAD, "reply_all"), { index: 0, kind: "reply", fallback: true });
+  assert.deepEqual(pickControl(SELF_THREAD, "reply_all", true), { index: 0, kind: "reply", fallback: true });
+});
+
+test("pickControl: reply_all to several people never quietly becomes Reply", () => {
+  assert.deepEqual(pickControl(SELF_THREAD, "reply_all", false), { index: -1, kind: "reply_all", fallback: false });
 });
 
 test("pickControl: no match returns index -1 (caller reports honestly)", () => {

@@ -230,3 +230,23 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
 });
+
+const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
+
+test("label picker: an account's own labels and Bento-only ones, never another Gmail account's (a2821)", () => {
+  const saved = { nav: global.nav, labels: global.labels };
+  global.labels = [{ id: 1, path: "Mine" }, { id: 2, path: "Theirs" }, { id: 3, path: "Bento" }];
+  global.nav = { accounts: [
+    { address: "a@example.com", labels: [{ id: 1, path: "Mine", mirror_pending: true }] },
+    { address: "b@example.com", labels: [{ id: 2, path: "Theirs" }, { id: 3, path: "Bento", local_only: true }] },
+    { address: "slack", labels: [] },
+  ] };
+  const offered = (account) => pickerLabelsForAccount(account).map((l) => l.path);
+  assert.deepEqual(offered("a@example.com"), ["Mine", "Bento"]);
+  assert.equal(pickerLabelsForAccount("a@example.com")[0].mirror_pending, true, "the account's own flags are kept");
+  assert.equal(pickerLabelsForAccount("a@example.com")[1].local_only, true);
+  assert.deepEqual(offered("b@example.com"), ["Theirs", "Bento"]);
+  assert.deepEqual(offered("slack"), ["Bento"]);
+  assert.deepEqual(offered(""), ["Bento"], "mixed or unknown accounts get only what works anywhere");
+  Object.assign(global, saved);
+});
