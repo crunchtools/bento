@@ -140,27 +140,26 @@ test("a chat reply that fails while its bubble is showing: the button says what 
 });
 
 test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's Delete chat, never Trash", () => {
-  // The page's own action code, run with stand-ins for the list, the confirm and the held action.
+  // The page's own action code, run with stand-ins for the list and the confirm; the actions it goes on to take
+  // are caught instead of run.
   const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
   const code = source.slice(source.indexOf("  function chatDelete"), source.indexOf("  // ---- Keyboard shortcuts"));
-  const seen = { asked: [], held: [], toasts: [] };
+  const seen = { asked: [], acted: [], toasts: [] };
   const ctx = vm.createContext({
     allThreads: [{ thread_id: "linkedin:2-a==", title: "Ann" }], searchResults: [], appSettings: {},
     bentoDeleteControl: deleteControl, bentoMirrorOn: () => true,
     bentoConfirmDialog: (opts) => seen.asked.push(opts),
-    showToast: (text) => seen.toasts.push(text), commitPendingAction: () => undefined,
-    captureActionSnapshot: () => ({}), trackUnsettled: () => undefined, applyActionLocally: () => undefined,
-    selectedIds: new Set(), applyCurrentView: () => undefined, setTimeout: () => 1, UNDO_WINDOW_MS: 8000,
-    actionToast: () => "", undoPendingAction: () => undefined, hideToast: () => undefined, pendingAction: null,
+    showToast: (text) => seen.toasts.push(text), seen: seen,
   });
-  vm.runInContext(code + "\nthis.act = doThreadAction; this.held = () => pendingAction;", ctx);
+  vm.runInContext(code + "\nthis.act = doThreadAction;" +
+    "\ndoThreadAction = function (verb, ids, value, opts) { seen.acted.push([verb, ids, !!(opts && opts.confirmLive)]); };", ctx);
   ctx.act("trash", ["linkedin:2-a=="]);
-  assert.equal(ctx.held(), null, "nothing held until the red button");
+  assert.equal(seen.acted.length, 0, "nothing sent until the red button");
   assert.match(seen.asked[0].body, /Ann in LinkedIn/);
   seen.asked[0].onConfirm();
-  assert.deepEqual([ctx.held().verb, ctx.held().confirmLive], ["delete", true]);
+  assert.deepEqual(seen.acted.at(-1), ["delete", ["linkedin:2-a=="], true]);
   // A mail beside a chat: the mail is trashed and the chat is left for its own Delete chat.
   ctx.act("trash", ["gmail:1", "linkedin:2-a=="]);
-  assert.deepEqual([ctx.held().verb, ctx.held().threadIds, seen.asked.length], ["trash", ["gmail:1"], 1]);
+  assert.deepEqual([seen.acted.at(-1), seen.asked.length], [["trash", ["gmail:1"], false], 1]);
   assert.match(seen.toasts.at(-1), /one at a time/);
 });
