@@ -322,6 +322,11 @@ class StoreBase(_Base):
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
         # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+        # Holds every column that scan reads, so a poll never walks past the message bodies.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_change_feed"
+            " ON messages(account, thread_id, ts_utc, received_at, inbox_changed_at)"
+        )
 
     def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is

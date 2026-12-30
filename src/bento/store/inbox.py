@@ -787,11 +787,10 @@ class InboxMixin(_Base):
                 " WHERE ml.label_id = ?)"
             )
             params.append(label_id)
-        params.append(limit)
         with self._lock:
             rows = self._conn.execute(
                 _THREAD_ROW_SELECT.format(clauses=clauses, tail="LIMIT ?"),
-                params,
+                [*params, *params, limit],
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
@@ -1034,16 +1033,16 @@ class InboxMixin(_Base):
             if window:
                 inbox_filter += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
                 params.append(window)
-        params.append(page + 1)  # +1 row probes whether another page follows; it is never returned
+        clauses = f" AND m.account IN ({account_ph}) AND {self._CHANGE_INSTANT} > ?{inbox_filter}"
         scan = (
             f"SELECT m.thread_id AS thread_id, {self._CHANGE_INSTANT} AS ci,"  # noqa: S608 -- fixed fragments; the only interpolations are placeholder lists and vetted SQL constants above
             " COALESCE(NULLIF(m.ts_utc, ''), m.received_at) AS activity,"
             f" {_VISIBLE_THREAD} AS visible FROM messages m"
-            f" WHERE {_LATEST_ROW} AND m.account IN ({account_ph}) AND {self._CHANGE_INSTANT} > ?"
-            f"{inbox_filter} ORDER BY ci ASC, m.rowid ASC LIMIT ?"
+            f" WHERE {_LATEST_ROW.format(clauses=clauses)}{clauses} ORDER BY ci ASC, m.rowid ASC LIMIT ?"
         )
         with self._lock:
-            rows = self._conn.execute(scan, params).fetchall()
+            # The clauses stand twice in the scan. The +1 row probes whether another page follows; it is never returned.
+            rows = self._conn.execute(scan, [*params, *params, page + 1]).fetchall()
             has_more = len(rows) > page
             rows = rows[:page]
             upsert_ids: list[str] = []
@@ -1086,12 +1085,12 @@ class InboxMixin(_Base):
                 id_ph = ",".join("?" for _ in upsert_ids)
                 up_rows = self._conn.execute(
                     _THREAD_ROW_SELECT.format(clauses=f" AND m.thread_id IN ({id_ph})", tail=""),
-                    upsert_ids,
+                    [*upsert_ids, *upsert_ids],
                 ).fetchall()
                 upserts = self._rows_to_threadrows(up_rows)
         return upserts, tombstones, next_cursor
 
-    def search_threads(  # noqa: C901, PLR0912, PLR0915 -- search_threads assembles SQL across independent filter facets
+    def search_threads(  # noqa: C901, PLR0912 -- search_threads assembles SQL across independent filter facets
         self, q: str, accounts: list[str] | None = None, limit: int = 100, offset: int = 0
     ) -> list[ThreadRow]:
         """Full-text + operator search across ALL stored mail (every account and source), returned
@@ -1178,12 +1177,10 @@ class InboxMixin(_Base):
                 " JOIN labels l ON l.id = ml.label_id WHERE LOWER(l.path) LIKE ?)"
             )
             params.append("%" + sub + "%")
-        params.append(limit)
-        params.append(offset)
         with self._lock:
             rows = self._conn.execute(
                 _THREAD_ROW_SELECT.format(clauses=clauses, tail="LIMIT ? OFFSET ?"),
-                params,
+                [*params, *params, limit, offset],
             ).fetchall()
             return self._rows_to_threadrows(rows)
 

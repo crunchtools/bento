@@ -127,7 +127,7 @@ class SnoozesMixin(_Base):
         with self._lock:
             rows = self._conn.execute(
                 _THREAD_ROW_SELECT.format(clauses=clauses, tail="LIMIT ?"),
-                [*accounts, max(1, min(limit, 1000))],
+                [*accounts, *accounts, max(1, min(limit, 1000))],
             ).fetchall()
             return self._rows_to_threadrows(rows)
 

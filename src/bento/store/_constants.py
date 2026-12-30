@@ -186,9 +186,12 @@ _WOKE_AT = (
 
 #: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
 #: thread's newest message" and "is this thread in the inbox" exactly once.
+#: ``{clauses}`` takes the query's own conditions on ``m``. They narrow the threads first and the newest row is
+#: picked once per thread: picking it for every message sorts a long chat once per message in it.
 _LATEST_ROW = (
-    "m.rowid = (SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id"
+    "m.rowid IN (SELECT (SELECT c.rowid FROM messages c WHERE c.thread_id = t.thread_id"
     " ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)"
+    " FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t)"
 )
 _IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
 _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
@@ -240,7 +243,8 @@ _CHAT_PREVIEW_HIDDEN = (
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
-# row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound.
+# row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound, and the
+# clauses' values twice: they stand once where the threads are chosen and once on the row (see _LATEST_ROW).
 _THREAD_ROW_SELECT = """
 SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.request, m.e2ee,
@@ -281,8 +285,8 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
            WHERE c2.thread_id = m.thread_id AND l2.path = 'Starred'
        ) AS starred
 FROM messages m
-WHERE m.rowid = (
-    SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id
+WHERE m.rowid IN (SELECT (
+    SELECT c.rowid FROM messages c WHERE c.thread_id = t.thread_id
     -- Pick the thread's representative row by time, but DEMOTE a coarse Messenger list-summary row (its time
     -- came from an Nd/Nw/Ny or weekday/date age label, with no clock) when the thread also holds a PRECISE
     -- row (a real bubble with a clock, or an Nm/Nh preview): a coarse "1w" placeholder must not override a
@@ -302,7 +306,7 @@ WHERE m.rowid = (
       -- sender when the row was made from an open chat, whose preview has no "You: " (a2825).
       c.message_id LIKE 'messenger:L%' ASC,
       c.rowid DESC LIMIT 1
-){clauses}
+) FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t){clauses}
 ORDER BY timestamp DESC, m.rowid DESC
 {tail}
 """.replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN)
