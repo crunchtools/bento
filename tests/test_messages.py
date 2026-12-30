@@ -272,7 +272,7 @@ def test_freshly_ingested_text_is_out_of_the_inbox_until_set_inbox_truth(store: 
 
 def test_listed_conversation_older_than_the_floor_still_enters_the_inbox(store: Store) -> None:
     # The Messages list is the whole truth: a conversation Google still lists is in the inbox even when it
-    # is OLDER than the sync-window floor (the live gap -- Marianne/Thom/Levi sat out with 'label-ingest').
+    # is OLDER than the sync-window floor (seen live: such chats sat out).
     # The floor still gates removal, never the add, for a full-list DOM source.
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="old but listed", ts=_PAST_TS)])
     newer_floor = "2024-06-01T00:00:00+00:00"  # AFTER the row's ts, so a floored add would skip it
