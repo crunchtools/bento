@@ -128,6 +128,80 @@ test("bgTick: falls back to a page timer when there is no worker channel, so a w
   }
 });
 
+test("bgTick: a worker that goes away before it answers leaves the page to time the wait itself (a2832)", async () => {
+  const [realSetTimeout, realChrome] = [global.setTimeout, global.chrome];
+  const waits = [];
+  global.setTimeout = (fn, ms) => { waits.push(ms); fn(); };
+  global.chrome = { runtime: { sendMessage: (_message, cb) => {
+    global.chrome.runtime.lastError = { message: "The message port closed before a response was received." };
+    cb();
+  } } };
+  try {
+    await bgTick(900);
+    assert.deepEqual(waits, [900]); // not over at once, which would judge a send before the page had shown it
+  } finally {
+    [global.setTimeout, global.chrome] = [realSetTimeout, realChrome];
+  }
+});
+
+// A page of ``source`` showing ``rows``: ``sync`` reads it once more, and ``batches`` are what went to the worker,
+// each answered with the next of ``answers`` (undefined: the worker went away). ``fetched`` are the rows enriched.
+function openSource(source, rows, answers) {
+  const page = { batches: [], fetched: [] };
+  const noop = () => undefined;
+  const runtime = { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: noop }, sendMessage: (message, cb) => {
+    if (message.type !== "BENTO_BATCH") return;
+    page.batches.push(JSON.parse(JSON.stringify(message.messages)));
+    cb(answers.shift());
+  } };
+  const context = vm.createContext({
+    console, URL, location: { hostname: "example.com" }, document: { documentElement: {} }, chrome: { runtime },
+    setTimeout: noop, clearTimeout: noop, fetch: () => new Promise(noop),
+    MutationObserver: function () { this.observe = noop; this.disconnect = noop; },
+  });
+  context.window = context;
+  vm.runInContext(fs.readFileSync(COMMON, "utf8"), context);
+  context.Bento.start(source, () => ({ account: "a", messages: rows.map((row) => ({ ...row, eml: "" })) }), async (fresh) => {
+    fresh.forEach((row) => { page.fetched.push(row.source_message_id); row.eml = row.source_message_id === "m2" ? "" : row.source || "source"; });
+  });
+  page.sync = async () => { context.Bento.syncNow(); await new Promise(setImmediate); };
+  return page;
+}
+
+test("rows Bento didn't store are sent again on the next pass, whatever the source, and stored ones aren't (a2832)", async () => {
+  for (const source of ["gmail", "slack", "messages", "messenger"]) {
+    const page = openSource(source, [{ source_message_id: "m1" }], [{ ok: false }, undefined, { ok: true, stored: 1 }]);
+    for (let i = 0; i < 5; i += 1) await page.sync();
+    assert.equal(page.batches.length, 3, source);
+  }
+});
+
+test("sending lost Gmail rows again doesn't ask Gmail for their source again (a2832)", async () => {
+  const rows = [{ source_message_id: "m1" }, { source_message_id: "m2" }]; // Gmail gives no source for the second
+  const page = openSource("gmail", rows, [{ ok: false }, { ok: false }, { ok: true, stored: 3 }]);
+  await page.sync();
+  await page.sync();
+  rows.push({ source_message_id: "m3" });
+  await page.sync();
+  assert.deepEqual(page.fetched, ["m1", "m2", "m3"]);
+  assert.deepEqual(page.batches[2].map((row) => row.eml), ["source", "", "source"]);
+});
+
+test("while Bento stays down, a Gmail tab keeps only so much source and so many rows (a2832)", async () => {
+  const big = "x".repeat(20 * 1024 * 1024);
+  const rows = [{ source_message_id: "a", source: big }, { source_message_id: "b", source: big }];
+  const page = openSource("gmail", rows, []);
+  await page.sync();
+  await page.sync();
+  assert.deepEqual(page.batches[1].map((row) => row.eml.length), [big.length, 0]); // the second goes without
+  assert.deepEqual(page.fetched, ["a", "b"]); // but isn't asked for again
+  rows.splice(0, 2, ...Array.from({ length: 1000 }, (_, i) => ({ source_message_id: "m" + (i + 10) })));
+  await page.sync();
+  rows.splice(0, 1000, { source_message_id: "a" });
+  await page.sync();
+  assert.equal(page.fetched.filter((id) => id === "a").length, 2); // the oldest was let go
+});
+
 test("photoSrc: only a same-origin blob:/data: image is capturable; an http(s) CDN src is skipped (a2795)", () => {
   // The shared inline-media capture only ever fetches what the app already decrypted in page (blob:/data:),
   // never a cross-origin CDN URL -- so no SSRF/credentialed-fetch/tainted-canvas surface.

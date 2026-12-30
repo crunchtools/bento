@@ -14,21 +14,48 @@ const DRAFT = { id: 1, kind: "reply", source: "gmail", account: "me@example.com"
 // Runs in the page. ``open`` is the draft already in the conversation's reply box; ``stuck`` makes the boxes
 // ignore typing; ``swap`` is a wrong suggestion Gmail takes instead of what was typed; ``fixedSubject`` makes
 // the subject go back to Gmail's own; ``unlisted`` is the search the conversation is shown only after, "never" for
-// none; ``dead`` makes its row do nothing; ``controls`` are the reply buttons Gmail draws.
-function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, dead, controls }) {
-  if (dead || unlisted === "never") { // Bento waits these out: let the page's clock run ten times as fast
+// none; ``dead`` makes its row do nothing; ``controls`` are the reply buttons Gmail draws; ``deaf`` makes Send do
+// nothing. ``worker`` is Bento's: it "answers", "refuses" when asked about pressing Send, or is "gone". ``look`` is
+// when Scott opens the tab: once the reply box is "open", or as Bento asks to "press"; with ``types`` he types there.
+// ``edit`` is the body changing at that last moment. ``slow`` stops the page's own timers, as in a long-hidden tab.
+// ``again`` asks for the same message a second time while the first is under way.
+function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, dead, controls, deaf, worker = "answers", look, types, edit, slow }) {
+  if (dead || deaf || unlisted === "never") { // Bento waits these out: let the page's clock run ten times as fast
     const [now, later, began] = [Date.now, window.setTimeout, Date.now()];
     Date.now = () => began + (now() - began) * 10;
     window.setTimeout = (fn, ms) => later(fn, ms / 10);
   }
   window.sent = [];
   window.discarded = [];
-  Object.defineProperty(document, "hidden", { get: () => true });
+  let hidden = true;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  const later = window.setTimeout.bind(window);
+  if (slow) window.setTimeout = (fn, ms) => later(fn, ms >= 8000 ? ms : 60000);
+  window.tick = (ms) => new Promise((done) => later(done, ms)); // the worker's clock, never slowed
+  const opensTab = () => {
+    hidden = false;
+    const editor = document.querySelector("[g_editable]");
+    // Playwright can't press a key at this exact moment, so the listener is handed one marked as his.
+    if (types) window.his.forEach((fn) => fn({ type: "keydown", isTrusted: true, target: editor }));
+  };
+  window.his = [];
+  const listen = document.addEventListener.bind(document);
+  document.addEventListener = (type, fn, how) => { if (type === "keydown") window.his.push(fn); listen(type, fn, how); };
   document.hasFocus = () => false;
   ["focus", "blur", "focusin", "focusout"].forEach((type) => // a hidden tab gets no real focus events
     window.addEventListener(type, (e) => { if (e.isTrusted) e.stopImmediatePropagation(); }, true));
   window.heard = [];
-  window.chrome = { runtime: { lastError: null, sendMessage() {}, onMessage: { addListener: (fn) => window.heard.push(fn) } } };
+  window.asked = [];
+  const sendMessage = (message, reply) => {
+    if (message.type !== "BENTO_GMAIL_PRESSING") return;
+    window.asked.push(message.attempt);
+    if (look === "press") opensTab();
+    if (edit) document.querySelector("[g_editable]").innerText += edit;
+    window.chrome.runtime.lastError = worker === "gone" ? { message: "The message port closed" } : null;
+    reply(worker === "gone" ? undefined : { ok: worker === "answers" });
+    window.chrome.runtime.lastError = null;
+  };
+  window.chrome = { runtime: { lastError: null, sendMessage, onMessage: { addListener: (fn) => window.heard.push(fn) } } };
   const main = document.querySelector('[role="main"]');
   const make = (html) => { const t = document.createElement("template"); t.innerHTML = html; return t.content.firstElementChild; };
   const people = (cell, name) => [...cell.querySelectorAll(`div[name="${name}"] [role="option"]`)].map((c) => c.dataset.hovercardId);
@@ -66,10 +93,12 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted, 
     title.value = subject;
     if (fixedSubject) title.addEventListener("input", () => { title.value = subject; });
     cell.querySelector("[data-tooltip='Send']").addEventListener("click", () => {
+      if (deaf) return;
       window.sent.push({ to: people(cell, "to"), cc: people(cell, "cc"), subject: title.value, body: cell.querySelector("[g_editable]").innerText });
       cell.remove();
     });
     (dialog ? document.body : main).append(cell);
+    if (look === "open") opensTab();
   };
 
   main.querySelector("tr:last-child").addEventListener("click", () => {
@@ -102,15 +131,18 @@ async function send(page, draft, { saved = [], cut = false, ...gmail } = {}) {
   await page.goto("about:blank"); // the same address again would keep the last send's page
   await page.goto("https://mail.google.com/mail/u/0/#inbox");
   await page.evaluate(standIn, { thread: THREAD, defaults: { to: ["ann@example.com"] }, ...gmail });
-  await page.evaluate(() => { window.Bento = { q: (el, sel) => el.querySelector(sel), attr: () => "", text: () => "", start() {} }; });
+  await page.evaluate(() => { window.Bento = { q: (el, sel) => el.querySelector(sel), attr: () => "", text: () => "", start() {}, bgTick: window.tick }; });
   await page.evaluate(([messages, whole]) => window.addEventListener("message", ({ data }) => { // Gmail's sync service
     if (data.bento !== "gm-req") return;
     const answer = data.kind === "list" ? { status: 200, whole, threads: [{ messages }] } : {};
     window.postMessage({ bento: "gm-resp", id: data.id, ...answer }, location.origin);
   }), [saved, !cut]);
   await page.addScriptTag({ content: fs.readFileSync(path.join(EXTENSION, "content.js"), "utf8") });
-  const result = await page.evaluate((d) => new Promise((resolve) =>
-    window.heard.forEach((fn) => fn({ type: "BENTO_SEND_GMAIL", draft: d }, null, resolve))), { ...DRAFT, ...draft });
+  const result = await page.evaluate(([d, again]) => new Promise((resolve) => {
+    const ask = (attempt, answer) => window.heard.forEach((fn) => fn({ type: "BENTO_SEND_GMAIL", attempt, draft: d }, null, answer));
+    ask("a1", resolve);
+    if (again) ask("a2", (second) => { window.second = second; });
+  }), [{ ...DRAFT, ...draft }, gmail.again]);
   return { result, ...await page.evaluate(() => ({ sent: window.sent, discarded: window.discarded })) };
 }
 // Several sends at once, each in a page of its own: a refusal takes seconds to be sure of.
@@ -170,6 +202,53 @@ test("Bento's own unchanged copy in Gmail is sent as it is, or replaced when the
   const refused = await send(page, edited, { open: OPEN, saved: SAVED, swap: "kimberly@example.com" });
   notSent(refused, /aren't the ones Bento shows/);
   expect([refused.result.copy_gone, refused.discarded]).toEqual([true, [HELD.id, "msg-a:r7"]]);
+});
+
+test("Send is pressed only with the worker's word that this try still stands, and with the words Bento wrote (a2832)", async ({ context }) => {
+  const out = await send(await context.newPage(), {});
+  expect(sentTo(out).length).toBe(1);
+  await together(context, [
+    [{}, { worker: "refuses" }, /took too long/], // the worker gave up on it: the message is in the queue again
+    [{}, { worker: "gone" }, /took too long/],
+    [{}, { edit: " or not" }, /message in Gmail changed/],
+  ], (refused, _page, why) => {
+    notSent(refused, why);
+    expect([refused.result.maybe_sent, refused.discarded]).toEqual([undefined, ["msg-a:r7"]]);
+  });
+});
+
+test("once Scott opens the tab Bento stops: what it wrote is cleared away and the message waits (a2832)", async ({ context }) => {
+  await together(context, [[{}, { look: "open" }], [{}, { look: "press" }], [{ kind: "compose" }, { look: "press" }]], (out) => {
+    expect(out).toEqual({ result: { ok: false, retry: true, error: "Gmail tab is in view" }, sent: [], discarded: ["msg-a:r7"] });
+  });
+  // Bento's own copy, already in Gmail, stays where it was.
+  await together(context, [[{ gmail_copy: true, gmail_copy_held: HELD }, { open: OPEN, saved: SAVED, look: "press" }]], (out) => {
+    expect([out.result.retry, out.sent, out.discarded]).toEqual([true, [], []]);
+  });
+});
+
+test("a message Scott typed in is his to finish: not sent, not thrown away, not tried again (a2832)", async ({ context }) => {
+  await together(context, [[{}, { look: "press", types: true }]], async (out, page) => {
+    notSent(out, /you opened Gmail while Bento was writing it; an unfinished draft is left in Gmail/);
+    expect(out.discarded).toEqual([]);
+    await expect(page.locator("[g_editable]")).toHaveCount(1);
+  });
+});
+
+test("a second try waits while the first is still under way in the tab (a2832)", async ({ page }) => {
+  expect(sentTo(await send(page, {}, { again: true })).length).toBe(1);
+  expect(await page.evaluate(() => [window.second.ok, window.second.retry])).toEqual([false, true]);
+});
+
+test("a Send that Gmail never confirms may have gone out, and says so (a2832)", async ({ page }) => {
+  const { result } = await send(page, {}, { deaf: true });
+  expect(result).toEqual({ ok: false, maybe_sent: true, error: "Gmail did not confirm the send; check Sent before retrying" });
+});
+
+test("a send doesn't depend on the page's own timers, which Chrome slows in a long-hidden tab (a2832)", async ({ page }) => {
+  const began = Date.now();
+  expect(sentTo(await send(page, {}, { slow: true })).length).toBe(1);
+  expect(Date.now() - began).toBeLessThan(20000);
 });
 
 test("a draft in Gmail that differs in anything from what Bento put there is left alone", async ({ context }) => {
