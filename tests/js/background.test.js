@@ -311,17 +311,11 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 
 test("sendApply holds (retry:true), never fails, when the Messages tab has no listener", async () => {
   const worker = loadMessagesWorker([], {});
-  const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }], true);
+  const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }]);
   assert.deepEqual(plain(results), [
     { id: 10, ok: false, retry: true, error: "no response from tab" },
     { id: 11, ok: false, retry: true, error: "no response from tab" },
   ]);
-});
-
-test("sendApply still fails (no retry) for Gmail on no response, so Bento rolls back", async () => {
-  const worker = loadMessagesWorker([], {});
-  const results = await worker.sendApply(99, [{ id: 10 }], false);
-  assert.deepEqual(plain(results), [{ id: 10, ok: false, error: "no response from tab" }]);
 });
 
 // A worker for the Messages apply path: one open Messages tab that answers the ping and replies a dry-run

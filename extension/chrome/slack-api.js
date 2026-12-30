@@ -17,7 +17,8 @@
 
 (function () {
   "use strict";
-  if (window.BentoSlackApi) return;
+  // Once per Bento copy, like slack-content.js: the one an extension reload left behind can't reach the worker.
+  if (window.BentoSlackApi && window.BentoSlackApi.startedWith === window.Bento) return;
 
   // The ONLY methods the wrapper will call. Everything else -- every write -- is refused.
   var ALLOWED = {
@@ -1275,6 +1276,7 @@
   }
 
   window.BentoSlackApi = {
+    startedWith: window.Bento,
     probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, call: call, allTeams: allTeams,
     // Whether a read is under way in this page, which taking the page elsewhere would cut off.
     reading: function () { return !!(_running || _light); },
