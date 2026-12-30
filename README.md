@@ -141,7 +141,7 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   a text show inline in the reader, and archiving or read-marking a text can mirror back into
   the Messages web client (a setting, off by default) through the tab you already have open.
   While you aren't using that tab, Bento opens your conversations in it one at a time to collect their
-  history, but never one with unread texts.
+  history, but never one with unread texts. Turning the Google Messages account off in Settings stops it.
   Bento never sends a text and never opens or reloads that tab (it has one web session); text
   and phone numbers never reach a log, and text summaries use the personal model only. See
   `specs/002-google-messages/`. **Messenger is read-only**: your conversations come into Bento

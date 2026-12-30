@@ -345,6 +345,7 @@ function bentoMsgRemovalSkipKey(reason) {
  * @param {{floor: (number|null), reason: string}} d.removal  the removal pass result (bentoMsgRemovalPass)
  * @param {Object} [d.bubbles]      open-thread bubble counts {seen,text,withId,timed,skippedNoText,skippedTimeOnly}
  * @param {string} [d.unproven]     why the open conversation could not be proven (bentoMsgProvenConv)
+ * @param {Object} [d.seen]         counts describing the pane, added only when it could not be proven
  * @param {number} d.open           1 when a conversation is open, else 0
  * @param {string} d.host           location.host of the scraped tab
  * @param {Date} [d.now]            injectable "now" for the coarse floor age; defaults to new Date()
@@ -379,6 +380,7 @@ function bentoMsgScrapeDiag(d) {
     diag.bubblesSkippedTimeOnly = b.skippedTimeOnly || 0;
   }
   // Why the open conversation was not read this time, as a key: an unproven pane harvests nothing.
+  if (o.unproven) Object.assign(diag, o.seen);
   if (o.unproven) diag["openSkip" + o.unproven.split("-").map(function (w) { return w.charAt(0).toUpperCase() + w.slice(1); }).join("")] = true;
   var removal = o.removal;
   if (removal && removal.floor !== null && removal.floor !== undefined) {
@@ -638,10 +640,11 @@ var BENTO_MSG_COMPOSER_RE = /\bmessage to (.+)$/i;
  * Always required: the address names a listed conversation; the pane has sat still for MESSAGES_SETTLE_MS;
  * none of its bubbles were on screen under the previous conversation, unless this one was already proven to
  * own them (a quick there-and-back); and in a one-to-one chat the compose box names nobody else. Then one
- * positive proof: this conversation is the one selected in the list, or a switch was witnessed (new bubbles
- * replaced the old) and the compose box names this person. A background tab can leave the old row selected.
+ * positive proof: this conversation is the one selected in the list, or the pane's own compose box names it
+ * and no other listed conversation shares that name. (A background tab can leave the old row selected.)
  *
- * @param {Object} f  {row: {cid, name, group}|null, selected: [cid], pane, proven, composer, now}
+ * @param {Object} f  {row: {cid, name, group, shared}|null, selected: [cid], pane, proven, composer, now};
+ *   ``shared`` is true when another listed conversation has the same name
  * @returns {{cid: string, name: string, group: boolean, reason: string}} cid is "" whenever reason is set
  */
 function bentoMsgProvenConv(f) {
@@ -659,18 +662,25 @@ function bentoMsgProvenConv(f) {
   var named = !!to && !!norm(row.name) && to[1] === norm(row.name);
   if (to && !row.group && !named) return no("composer-mismatch");
   var selected = f.selected.length === 1 && f.selected[0] === row.cid;
-  var switched = f.pane.stale.length > 0 && f.pane.ids.length > 0;
-  if (!owned && !selected && !(switched && named)) return no("unconfirmed");
+  if (!owned && !selected && !(named && !row.shared)) return no("unconfirmed");
   return { cid: row.cid, name: row.name, group: !!row.group, reason: "" };
 }
 
-// The history walk (a2819). Scott's call: always collect history, opening conversations one at a time and
-// returning to where he was. An UNREAD conversation is never opened, not even to return to it: that would
-// mark a text read on his phone that he hasn't seen. A later pass collects it once he has read it, so
-// unread is checked again right before every open. ``marks`` is the persisted high-water mark per
-// conversation ({cid: latest line seen}). Stops the moment he is using the tab, and harvests only what the
-// page PROVES is the conversation it asked for. A conversation that failed to open, or that Bento didn't
-// store, is not marked. All DOM and timing sit behind ``env``. Resolves counts only.
+/**
+ * The history walk (a2819). Scott's call: always collect history, opening conversations one at a time and
+ * returning to where he was. An UNREAD conversation is never opened, not even to return to it: that would
+ * mark a text read on his phone that he hasn't seen. A later pass collects it once he has read it, so unread
+ * is checked again right before every open. Harvests only what the page PROVES is the conversation it asked
+ * for. Stops when he uses the tab, and at the first conversation it can't prove or Bento doesn't store.
+ *
+ * @param {Object} env  the page, all DOM and timing: busy() and isUnread(cid) return booleans; provenCid()
+ *   the proven open conversation or ""; open(cid), harvest(cid) (resolves whether Bento stored it all),
+ *   settle() and saveMarks(marks) return promises
+ * @param {Array<{cid: string, latest: string, unread: boolean}>} convs  the listed conversations, in order
+ * @param {Object<string, string>} marks  the last ``latest`` collected per conversation; updated in place
+ * @returns {Promise<{opened: number, leftUnread: number, unproven: number, unsaved: number}>} counts only;
+ *   rejects with the first error from open, harvest or saveMarks, after going back
+ */
 var MESSAGES_WALK_MAX = 5;
 function bentoMsgWalkHistory(env, convs, marks) {
   var out = { opened: 0, leftUnread: 0, unproven: 0, unsaved: 0 };
@@ -686,7 +696,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
   function goBack() { return env.busy() || env.isUnread(start) ? Promise.resolve() : env.open(start); }
   return todo.reduce(function (chain, c) {
     return chain.then(function () {
-      if (env.busy() || out.unproven) return undefined;
+      if (env.busy() || out.unproven || out.unsaved) return undefined;
       if (env.isUnread(c.cid)) { out.leftUnread++; return undefined; }
       return env.open(c.cid).then(function () {
         // Go no further: another click now could land while this conversation is still on its way in.
@@ -793,8 +803,12 @@ function bentoMsgWalkHistory(env, convs, marks) {
     notePane();
     var link = rowFor(pane.cid);
     var item = link && (link.closest("mws-conversation-list-item") || link);
+    var name = itemName(item);
+    var sameName = Array.prototype.filter.call(document.querySelectorAll("mws-conversation-list-item"), function (other) {
+      return itemName(other) === name;
+    });
     var proof = bentoMsgProvenConv({
-      row: link && { cid: pane.cid, name: itemName(item), group: !!q(item, "mws-group-avatar") },
+      row: link && { cid: pane.cid, name: name, group: !!q(item, "mws-group-avatar"), shared: sameName.length > 1 },
       selected: Array.prototype.map.call(
         document.querySelectorAll("a[data-e2e-conversation].selected, a[data-e2e-conversation][aria-selected='true']"),
         function (a) { return attr(a, "data-e2e-conversation"); }
@@ -1082,6 +1096,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
       removal: removal,
       bubbles: bubbles,
       unproven: unproven,
+      seen: {
+        selectedRows: document.querySelectorAll("a[data-e2e-conversation].selected").length,
+        composerNamesSomeone: BENTO_MSG_COMPOSER_RE.test(attr(composerEl(), "aria-label")) ? 1 : 0
+      },
       open: openConvId() ? 1 : 0,
       host: location.host,
       now: new Date()
@@ -1445,7 +1463,6 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // --- The history walk's page side (see bentoMsgWalkHistory) ---
   var WALK_OPEN_MS = 10 * 1000;        // give up on a conversation that hasn't opened by now
   var WALK_IDLE_MS = 60 * 1000;        // how long after Scott's last touch the tab counts as free
-  var WALK_SERVER_URL = "http://127.0.0.1:8765/api/version";
   var WALK_MARKS_KEY = "bentoMessagesWalked";
   var walking = false;
   var walkMisses = Object.create(null); // cid -> opens that couldn't be proven, so those are tried last
@@ -1541,9 +1558,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
     walkDiag(tick);
     if (gate) return;
     walking = true;
-    // Only while Bento is there to store what is read, or a conversation would be marked for nothing.
-    fetch(WALK_SERVER_URL).then(function (res) {
-      if (!res.ok) throw walkError("BentoDown");
+    // The switch that stops the walk is the Google Messages account's own, in Bento's Settings: off, nothing
+    // is opened. The worker asks, because the server never answers this page about accounts.
+    chrome.runtime.sendMessage({ type: "BENTO_ACCOUNT_STATE", account: MESSAGES_ACCOUNT }).then(function (state) {
+      if (state !== "On") throw walkError(state || "BentoDown");
       return chrome.storage.local.get(WALK_MARKS_KEY);
     }).then(function (saved) {
       return bentoMsgWalkHistory({
@@ -1552,11 +1570,14 @@ function bentoMsgWalkHistory(env, convs, marks) {
         isUnread: function (cid) { var row = rowFor(cid); return !!row && attr(row, "data-e2e-is-unread") === "true"; },
         open: openConv,
         // forceAll: an earlier pass may have sent these rows already without Bento storing them.
-        harvest: function () {
+        harvest: function (cid) {
           return Promise.race([
             new Promise(function (resolve) { Bento.syncNow({ forceAll: true, onStored: resolve }); }),
             wait(WALK_OPEN_MS).then(function () { return false; })
-          ]);
+          ]).then(function (stored) {
+            if (!stored) walkMisses[cid] = (walkMisses[cid] || 0) + 1;
+            return stored;
+          });
         },
         settle: function () { return wait(MESSAGES_SETTLE_MS); },
         saveMarks: function (marks) { var o = {}; o[WALK_MARKS_KEY] = marks; return chrome.storage.local.set(o); }
@@ -1564,8 +1585,9 @@ function bentoMsgWalkHistory(env, convs, marks) {
     }).then(
       function (r) { return { opened: r.opened, leftUnread: r.leftUnread, unproven: r.unproven, unsaved: r.unsaved, failed: 0 }; },
       function (err) { // a code of ours or the error's class, never its text
-        var counts = { failed: 1 };
-        counts["failed" + (err.code || err.name)] = true;
+        var gate = err.code === "Off" || err.code === "BentoDown";
+        var counts = { failed: gate ? 0 : 1 };
+        counts[(gate ? "gateAccount" : "failed") + (err.code || err.name)] = true;
         return counts;
       }
     ).then(function (counts) {

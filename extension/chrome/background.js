@@ -828,6 +828,22 @@ function sendGmailInTab(tabId, draft) {
   });
 }
 
+// Whether an account is switched on in Bento's Settings: "On", "Off", or "BentoDown" when it can't be asked.
+// The Messages history walk checks before opening anything, so that switch stops it.
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_ACCOUNT_STATE") return undefined;
+  bentoFetch("/api/accounts").then((res) => res.json()).then(
+    (listed) => {
+      const found = listed.accounts.find((account) => account.address === message.account);
+      sendResponse(found && found.enabled && found.status === "approved" ? "On" : "Off");
+    }
+  ).catch((err) => {
+    console.warn("Bento: could not read the account switch", err);
+    sendResponse("BentoDown");
+  });
+  return true;
+});
+
 // Drain queued sends: Slack through the open Slack tab's composer, Gmail through the account's
 // open Gmail tab. A Gmail account with no open tab is not asked for its sends, so they stay queued.
 async function drainSends() {

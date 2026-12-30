@@ -556,7 +556,23 @@ def test_a_new_text_repeating_an_older_one_still_shows(store: Store) -> None:
         return replace(_text(mid, ts=ts), snippet=words, body_text=words)
 
     history = [line(f"M{_CID}_1", "ok", _PAST_TS), line(f"M{_CID}_2", "see you", _PAST_TS + 60)]
-    store.upsert_messages(MESSAGES_ACCOUNT, [*history, line(f"L{_CID}_x", "ok", _PAST_TS + 120)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [*history, line(f"L{_CID}_x", "ok", _PAST_TS + 7200)])
     detail = store.get_thread(f"messages:{_CID}")
     assert detail is not None
     assert [m.message_id for m in detail.messages][-1] == f"messages:L{_CID}_x"
+
+
+def test_a_new_text_repeating_the_latest_one_shows_too(store: Store) -> None:
+    def line(mid: str, ts: float) -> IngestMessage:
+        return replace(_text(mid, ts=ts), snippet="ok", body_text="ok")
+
+    def shown() -> int:
+        detail = store.get_thread(f"messages:{_CID}")
+        assert detail is not None
+        return len(detail.messages)
+
+    # The list's rounded time for the very same line must not show it twice.
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_1", _PAST_TS), line(f"L{_CID}_x", _PAST_TS + 1800)])
+    assert shown() == 1
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"L{_CID}_x", _PAST_TS + 86400)])
+    assert shown() == 2

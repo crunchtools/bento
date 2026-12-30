@@ -802,7 +802,6 @@ const B = { cid: "b", name: "Sam", group: false };
 // The pane after each [cid, ids] step, one second apart.
 const paneAfter = (...steps) => steps.reduce((pane, [cid, ids], i) => paneNote(pane, cid, ids, i * 1000), null);
 const prove = (over) => p(Object.assign({ row: B, selected: ["b"], pane: paneAfter(["b", ["m9"]]), proven: null, composer: "", now: 99000 }, over));
-const SWITCHED = paneAfter(["a", ["m1"]], ["b", ["m1"]], ["b", ["m9"]]); // a's bubbles were replaced
 const TO_SAM = "Type an RCS message to Sam";
 
 test("proven: the address's conversation is selected and its pane has settled", () => {
@@ -812,11 +811,13 @@ test("proven: the address's conversation is selected and its pane has settled", 
   assert.equal(prove({ row: number, composer: "Type an SMS message to +1\u00a0555" }).cid, "b");
 });
 
-test("proven in a background tab: the old row stays selected, but the switch was seen and names this person", () => {
-  assert.equal(prove({ selected: ["a"], pane: SWITCHED, composer: TO_SAM }).cid, "b");
-  // Either half alone is not enough.
-  assert.equal(prove({ selected: ["a"], pane: SWITCHED }).reason, "unconfirmed");
-  assert.equal(prove({ selected: ["a"], composer: TO_SAM }).reason, "unconfirmed");
+test("proven in a background tab: the old row stays selected, but the compose box names this person", () => {
+  assert.equal(prove({ selected: ["a"], composer: TO_SAM }).cid, "b");
+  assert.equal(prove({ selected: ["a"] }).reason, "unconfirmed");
+  // Two people called Sam: the name alone can't say which.
+  const row = Object.assign({ shared: true }, B);
+  assert.equal(prove({ row, selected: ["a"], composer: TO_SAM }).reason, "unconfirmed");
+  assert.equal(prove({ row, composer: TO_SAM }).cid, "b");
 });
 
 test("mid-switch states harvest nothing", () => {
@@ -840,7 +841,7 @@ test("a group's compose box may name it differently, so it never vetoes, and nev
   const row = { cid: "b", name: "Sam, Alex", group: true };
   const composer = "Type an RCS message to group";
   assert.equal(prove({ row, composer }).group, true);
-  assert.equal(prove({ row, composer, selected: ["a"], pane: SWITCHED }).reason, "unconfirmed");
+  assert.equal(prove({ row, composer, selected: ["a"] }).reason, "unconfirmed");
 });
 
 // --- the history walk (a2819) ---
@@ -958,11 +959,11 @@ test("messageRow: a bubble the page gave no id is marked weak, one with an id is
   assert.doesNotMatch(messageRow({ cid: "c", body: "ok", rawId: "x=y" }, NOW).source_message_id, /~/);
 });
 
-test("walk: a conversation Bento didn't store is not marked, and the rest still go ahead", async () => {
+test("walk: a conversation Bento didn't store is not marked, and nothing more is opened", async () => {
   const env = walkEnv({ harvest: (cid) => Promise.resolve(cid !== "a") });
   const marks = {};
-  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, leftUnread: 1, unproven: 0, unsaved: 1 });
-  assert.deepEqual(marks, { c: "3" });
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 1, leftUnread: 1, unproven: 0, unsaved: 1 });
+  assert.deepEqual(marks, {});
 });
 
 test("messageRow: a collected bubble carries no unread flag, so history can't arrive unread", () => {

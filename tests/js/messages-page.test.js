@@ -18,7 +18,7 @@ function node(attrs, kids, words) {
     querySelector: (sel) => found(sel)[0] || null, querySelectorAll: found };
 }
 
-async function openPage(convs, { focused = false, serverUp = true, stores = () => true, background = false, composer = true } = {}) {
+async function openPage(convs, { focused = false, account = "On", stores = () => true, background = false, composer = true } = {}) {
   const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [] };
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
@@ -64,11 +64,12 @@ async function openPage(convs, { focused = false, serverUp = true, stores = () =
     console, URL, document, Date: FakeDate,
     location: { hostname: "messages.google.com", host: "messages.google.com", get pathname() { return "/web/conversations/" + page.at; } },
     setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined,
-    fetch: (url) => (url.endsWith("/api/version") ? Promise.resolve({ ok: serverUp }) : new Promise(() => undefined)),
+    fetch: () => new Promise(() => undefined),
     MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
     chrome: {
       runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
         sendMessage: (m, reply) => {
+          if (m.type === "BENTO_ACCOUNT_STATE") return Promise.resolve(account);
           if (m.diag) page.diags.push(m.diag);
           if (m.type !== "BENTO_BATCH") return;
           const ok = stores();
@@ -133,13 +134,13 @@ test("the walk collects read conversations, never opens the unread one, and goes
   assert.deepEqual(page.clicked, ["b", "a", "c", "a"]);
 });
 
-test("the walk stays put while Scott is in the tab or Bento is down", async () => {
-  for (const state of [{ focused: true }, { serverUp: false }]) {
+test("the walk opens nothing while Scott is in the tab, the account is switched off, or Bento is down", async () => {
+  for (const state of [{ focused: true }, { account: "Off" }, { account: "BentoDown" }]) {
     const page = await openPage(CONVS(), state);
     page.walk();
     await page.run(20000);
     assert.deepEqual(page.clicked, []);
-    assert.equal(page.diags.some((d) => d.failedBentoDown), state.serverUp === false);
+    assert.equal(page.diags.some((d) => d["gateAccount" + state.account]), "account" in state);
   }
 });
 

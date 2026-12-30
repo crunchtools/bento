@@ -11,8 +11,8 @@ const vm = require("node:vm");
 
 const EXT = path.join(__dirname, "../../extension/chrome");
 
-// Hands one batch from `source` to the real worker, whose request to Bento ends as `ingest` does.
-function submit(source, ingest) {
+// Hands one message to the real worker, whose request to `path` ends as `answer` does.
+function ask(message, path_, answer) {
   const noop = () => undefined;
   const listeners = [];
   const chrome = {
@@ -23,14 +23,16 @@ function submit(source, ingest) {
     tabs: { query: (_filter, callback) => callback([]) },
   };
   const context = vm.createContext({ chrome, console, setTimeout: noop, clearTimeout: noop, URL,
-    fetch: (url) => (url.includes("/api/ingest") ? ingest() : new Promise(noop)) });
+    fetch: (url) => (url.includes(path_) ? answer() : new Promise(noop)) });
   context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   context.importScripts("background.js");
   const replies = [];
-  const message = { type: "BENTO_BATCH", source, account: source, messages: [{}] };
-  const kept = listeners.map((fn) => fn(message, {}, (reply) => replies.push({ ...reply }))).includes(true);
+  const kept = listeners.map((fn) => fn(message, {}, (reply) => replies.push(reply))).includes(true);
   return { replies, kept };
 }
+
+const submit = (source, ingest) => ask({ type: "BENTO_BATCH", source, account: source, messages: [{}] }, "/api/ingest", ingest);
+const plain = (value) => JSON.parse(JSON.stringify(value)); // out of the worker's own realm
 
 const settle = () => new Promise(setImmediate);
 
@@ -41,18 +43,32 @@ test("a Messages batch is answered only once Bento has, with what it stored", as
   assert.deepEqual([replies, kept], [[], true]);
   finish({ status: 200, json: async () => ({ stored: 1, new: 0 }) });
   await settle();
-  assert.deepEqual(replies, [{ ok: true, stored: 1 }]);
+  assert.deepEqual(plain(replies), [{ ok: true, stored: 1 }]);
 });
 
 test("a Messages batch Bento refused, or never received, is reported lost", async () => {
   for (const ingest of [async () => ({ status: 500 }), async () => { throw new Error("down"); }]) {
     const { replies } = submit("messages", ingest);
     await settle();
-    assert.deepEqual(replies, [{ ok: false }]);
+    assert.deepEqual(plain(replies), [{ ok: false }]);
   }
 });
 
 test("any other source is answered at once", () => {
   const { replies, kept } = submit("slack", () => new Promise(() => undefined));
-  assert.deepEqual([replies, kept], [[{ ok: true }], false]);
+  assert.deepEqual([plain(replies), kept], [[{ ok: true }], false]);
+});
+
+test("the account switch the history walk obeys: only an approved, enabled account is On", async () => {
+  const state = async (answer) => {
+    const { replies } = ask({ type: "BENTO_ACCOUNT_STATE", account: "messages" }, "/api/accounts", answer);
+    await settle();
+    return replies[0];
+  };
+  const listed = (over) => async () => ({ status: 200, json: async () => ({ accounts: [{ address: "messages", enabled: true, status: "approved", ...over }] }) });
+  assert.equal(await state(listed({})), "On");
+  assert.equal(await state(listed({ enabled: false })), "Off");
+  assert.equal(await state(listed({ status: "pending" })), "Off");
+  assert.equal(await state(listed({ address: "other" })), "Off");
+  assert.equal(await state(async () => { throw new Error("down"); }), "BentoDown");
 });
