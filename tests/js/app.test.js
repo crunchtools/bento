@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -43,6 +43,15 @@ test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, 
     assert.equal(c.verb, "trash"); // Bento-local trash, reversible via the undo toast
     assert.equal(c.confirm, ""); // no confirm needed
   }
+});
+
+test("trashNote: says texts are archived in Google Messages, only when they will be", () => {
+  const texts = ["messages:c1", "messages:c2"];
+  assert.equal(trashNote("trash", ["messages:c1"], true), "; archives it in Google Messages");
+  assert.equal(trashNote("trash", texts, true), "; archives them in Google Messages");
+  assert.equal(trashNote("trash", texts, false), ""); // the mirror is off, or a dry run (mirrorOn's own test)
+  assert.equal(trashNote("trash", ["messages:c1", "gmail:t1"], true), "");
+  assert.equal(trashNote("archive", texts, true), "");
 });
 
 test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ a reason otherwise", () => {

@@ -64,6 +64,14 @@ function bentoDeleteControl(sourceOrKind, mirrorOn, name) {
   return { label: "Delete", verb: "trash", confirm: "" };
 }
 
+// What the "Moved to Trash" message adds when every conversation is a text that gets archived in Google Messages.
+// Worded as still to come: it goes out once Undo has passed.
+function bentoTrashNote(verb, threadIds, mirrorOn) {
+  const texts = threadIds.every(function (id) { return id.startsWith("messages:"); });
+  if (verb !== "trash" || !texts || !mirrorOn) return "";
+  return "; archives " + (threadIds.length === 1 ? "it" : "them") + " in Google Messages";
+}
+
 // The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
 // the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
 // is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
@@ -358,6 +366,7 @@ if (typeof module !== "undefined" && module.exports) {
     accountKindLabel: bentoAccountKindLabel,
     deleteControl: bentoDeleteControl,
     mirrorOn: bentoMirrorOn,
+    trashNote: bentoTrashNote,
     reportSpamControl: bentoReportSpamControl,
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,

@@ -101,10 +101,7 @@
       unread: "Marked unread", star: "Starred", unstar: "Unstarred", delete: "Deleted",
       spam: "Reported as spam", mute: "Muted", unmute: "Unmuted",
     }[verb] || "Done";
-    const texts = threadIds.every(function (id) { return id.startsWith("messages:"); });
-    return label + " " + n + " " + noun
-      + (verb === "trash" && texts && bentoMirrorOn("messages", appSettings)
-        ? "; archives " + (n === 1 ? "it" : "them") + " in Google Messages" : ""); // it goes out once Undo has passed
+    return label + " " + n + " " + noun + bentoTrashNote(verb, threadIds, bentoMirrorOn("messages", appSettings));
   }
 
   // ---- Undoable, hold-then-commit actions (Gmail's undo toast) ----------------
