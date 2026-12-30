@@ -18,7 +18,7 @@ function node(attrs, kids, words) {
     querySelector: (sel) => found(sel)[0] || null, querySelectorAll: found };
 }
 
-async function openPage(convs, { focused = false, serverUp = true, stores = () => true } = {}) {
+async function openPage(convs, { focused = false, serverUp = true, stores = () => true, background = false, composer = true } = {}) {
   const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [] };
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
@@ -27,7 +27,7 @@ async function openPage(convs, { focused = false, serverUp = true, stores = () =
     page.at = cid;
     changed();
     later(redrawMs, () => { page.drawn = cid; changed(); });
-    later(redrawMs + 40, () => { page.selected = cid; });
+    if (!background) later(redrawMs + 40, () => { page.selected = cid; });
   };
   const rows = () => convs.map((c) => {
     const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)] });
@@ -48,6 +48,7 @@ async function openPage(convs, { focused = false, serverUp = true, stores = () =
       if (sel === "mws-conversation-list-item") return rows().map((r) => r.item);
       if (sel === "a[data-e2e-conversation]") return rows().map((r) => r.link);
       if (sel.startsWith("a[data-e2e-conversation].selected")) return rows().filter((r) => r.c.cid === page.selected).map((r) => r.link);
+      if (sel.startsWith("[aria-label*=")) return composer ? [node({ "aria-label": "Type an RCS message to " + convs.find((c) => c.cid === page.drawn).name })] : [];
       return sel.startsWith("mws-message-wrapper") ? bubbles() : [];
     },
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
@@ -157,4 +158,35 @@ test("texts Bento failed to store are sent again, and their conversation is not 
   page.walk();
   await page.run(20000);
   assert.deepEqual(Object.keys(page.marks), ["b"]);
+});
+
+const walks = (page) => page.diags.filter((d) => d.type === "messages-walk");
+
+test("in a background tab, where the selected row never catches up, the walk still collects and files correctly", async () => {
+  const page = await openPage(CONVS(), { background: true });
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(page.clicked, ["b", "a"]);
+  assert.deepEqual(Object.keys(page.marks), ["b"]);
+  assert.ok(page.filed().includes("b:hi b1"));
+  assert.deepEqual(misfiled(page), []);
+  assert.deepEqual(walks(page).map((d) => [d.ran, d.done, d.opened]), [[1, undefined, undefined], [undefined, 1, 1]]);
+});
+
+test("a background tab whose compose box names nobody collects nothing rather than guess", async () => {
+  const page = await openPage(CONVS(), { background: true, composer: false });
+  page.walk();
+  await page.run(60000);
+  assert.deepEqual(page.marks, {});
+  assert.deepEqual(page.filed().filter((row) => row.startsWith("b:")), []);
+});
+
+test("every walk tick says why it didn't run, including while one is still running", async () => {
+  const using = await openPage(CONVS(), { focused: true });
+  using.walk();
+  assert.equal(walks(using)[0].gateFocused, true);
+  const page = await openPage(CONVS());
+  page.walk();
+  page.walk();
+  assert.equal(walks(page)[1].gateRunning, true);
 });

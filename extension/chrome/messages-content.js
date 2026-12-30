@@ -628,30 +628,39 @@ function bentoMsgPaneNote(pane, cid, ids, nowMs) {
   return { cid: cid, ids: ids, stale: moved ? p.ids : p.stale, since: nowMs };
 }
 
-// Which conversation the open pane REALLY shows, or why that can't be proven (a2819). The address and the
-// pane do not change together, so filing bubbles by address alone can put one person's texts in another's
-// thread (Messenger misfiled ~450 rows that way). All of these must hold: exactly one list row is selected
-// and it is the address's conversation; the pane has sat still for MESSAGES_SETTLE_MS; none of its bubbles
-// were on screen under the previous conversation, unless this same conversation was already proven to own
-// them (a quick there-and-back); and in a one-to-one chat the compose box doesn't name someone else.
-// ``f`` is {selected: [{cid, name, group}], pane, proven, composer, now}. Returns {cid, name, group, reason};
-// with a reason, cid is "" and the caller harvests nothing. Pure.
+// "Type an RCS message to <name>" on the compose box.
 var BENTO_MSG_COMPOSER_RE = /\bmessage to (.+)$/i;
+/**
+ * Which conversation the open pane REALLY shows, or why that can't be proven (a2819). The address and the
+ * pane don't change together, so filing by address alone can put one person's texts in another's thread
+ * (Messenger misfiled ~450 rows that way).
+ *
+ * Always required: the address names a listed conversation; the pane has sat still for MESSAGES_SETTLE_MS;
+ * none of its bubbles were on screen under the previous conversation, unless this one was already proven to
+ * own them (a quick there-and-back); and in a one-to-one chat the compose box names nobody else. Then one
+ * positive proof: this conversation is the one selected in the list, or a switch was witnessed (new bubbles
+ * replaced the old) and the compose box names this person. A background tab can leave the old row selected.
+ *
+ * @param {Object} f  {row: {cid, name, group}|null, selected: [cid], pane, proven, composer, now}
+ * @returns {{cid: string, name: string, group: boolean, reason: string}} cid is "" whenever reason is set
+ */
 function bentoMsgProvenConv(f) {
   function no(reason) { return { cid: "", name: "", group: false, reason: reason }; }
   // Names carry invisible direction marks around phone numbers; compare what a reader sees.
   function norm(s) { return String(s || "").replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").replace(/\s+/g, " ").trim(); }
-  function overlaps(a, b) { return a.some(function (id) { return b.indexOf(id) >= 0; }); }
+  function overlaps(a, b) { var known = new Set(b); return a.some(function (id) { return known.has(id); }); }
   if (!f.pane || !f.pane.cid) return no("nothing-open");
-  if (!f.selected.length) return no("no-selected-row");
-  var row = f.selected[0];
-  if (f.selected.length > 1) return no("many-selected-rows");
-  if (row.cid !== f.pane.cid) return no("address-mismatch");
+  var row = f.row;
+  if (!row) return no("not-listed");
   if (f.now - f.pane.since < MESSAGES_SETTLE_MS) return no("settling");
   var owned = f.proven && f.proven.cid === row.cid && overlaps(f.pane.ids, f.proven.ids);
   if (!owned && overlaps(f.pane.ids, f.pane.stale)) return no("previous-bubbles");
   var to = norm(f.composer).match(BENTO_MSG_COMPOSER_RE);
-  if (to && !row.group && norm(row.name) && to[1] !== norm(row.name)) return no("composer-mismatch");
+  var named = !!to && !!norm(row.name) && to[1] === norm(row.name);
+  if (to && !row.group && !named) return no("composer-mismatch");
+  var selected = f.selected.length === 1 && f.selected[0] === row.cid;
+  var switched = f.pane.stale.length > 0 && f.pane.ids.length > 0;
+  if (!owned && !selected && !(switched && named)) return no("unconfirmed");
   return { cid: row.cid, name: row.name, group: !!row.group, reason: "" };
 }
 
@@ -677,9 +686,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
   function goBack() { return env.busy() || env.isUnread(start) ? Promise.resolve() : env.open(start); }
   return todo.reduce(function (chain, c) {
     return chain.then(function () {
-      if (env.busy()) return undefined;
+      if (env.busy() || out.unproven) return undefined;
       if (env.isUnread(c.cid)) { out.leftUnread++; return undefined; }
       return env.open(c.cid).then(function () {
+        // Go no further: another click now could land while this conversation is still on its way in.
         if (env.provenCid() !== c.cid) { out.unproven++; return undefined; }
         return env.harvest(c.cid).then(function (stored) {
           out.opened++;
@@ -780,15 +790,15 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // The conversation the page proves is open right now, or the reason it can't.
   function proveOpen() {
     notePane();
-    var selected = Array.prototype.map.call(
-      document.querySelectorAll("a[data-e2e-conversation].selected, a[data-e2e-conversation][aria-selected='true']"),
-      function (a) {
-        var item = a.closest("mws-conversation-list-item") || a;
-        return { cid: attr(a, "data-e2e-conversation"), name: itemName(item), group: !!q(item, "mws-group-avatar") };
-      }
-    );
+    var link = rowFor(pane.cid);
+    var item = link && (link.closest("mws-conversation-list-item") || link);
     var proof = bentoMsgProvenConv({
-      selected: selected, pane: pane, proven: proven, composer: attr(composerEl(), "aria-label"), now: Date.now()
+      row: link && { cid: pane.cid, name: itemName(item), group: !!q(item, "mws-group-avatar") },
+      selected: Array.prototype.map.call(
+        document.querySelectorAll("a[data-e2e-conversation].selected, a[data-e2e-conversation][aria-selected='true']"),
+        function (a) { return attr(a, "data-e2e-conversation"); }
+      ),
+      pane: pane, proven: proven, composer: attr(composerEl(), "aria-label"), now: Date.now()
     });
     if (proof.cid) proven = { cid: proof.cid, ids: pane.ids };
     return proof;
@@ -1438,6 +1448,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
   var WALK_SERVER_URL = "http://127.0.0.1:8765/api/version";
   var WALK_MARKS_KEY = "bentoMessagesWalked";
   var walking = false;
+  var walkMisses = Object.create(null); // cid -> opens that couldn't be proven, so those are tried last
   var lastTouch = 0;
 
   // Watch the pane between scrapes too: a switch must be seen while the old bubbles are still drawn.
@@ -1462,10 +1473,26 @@ function bentoMsgWalkHistory(env, convs, marks) {
   }
 
   // Scott is using the tab, has an unsent text typed in it, or an archive/read action is running here.
-  function tabBusy() {
+  // Says which as a diagnostic key, "" when the tab is free.
+  function busyWith() {
     var box = composerEl();
-    var draft = box ? box.value || text(box) : "";
-    return !Bento.alive() || applying > 0 || !!draft || document.hasFocus() || Date.now() - lastTouch < WALK_IDLE_MS;
+    if (!Bento.alive()) return "Orphaned";
+    if (applying > 0) return "Action";
+    if (box && (box.value || text(box))) return "Draft";
+    if (document.hasFocus()) return "Focused";
+    return Date.now() - lastTouch < WALK_IDLE_MS ? "Touched" : "";
+  }
+
+  function tabBusy() {
+    return !!busyWith();
+  }
+
+  // One line per tick on why the walk ran or didn't, so a skip or a stuck pass is never silent.
+  function walkDiag(counts) {
+    if (!Bento.alive()) return;
+    counts.type = "messages-walk";
+    counts.host = location.host;
+    chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: counts }, function () { void chrome.runtime.lastError; });
   }
 
   // The drawn conversations. ``latest`` is a hash of the latest line, so the saved marks hold no text; the
@@ -1488,14 +1515,25 @@ function bentoMsgWalkHistory(env, convs, marks) {
     row.click(); // the app's own router switches in place: no page load, no new tab
     return (function poll() {
       return wait(MESSAGES_SETTLE_MS).then(function () {
-        return proveOpen().cid === cid || Date.now() > deadline ? undefined : poll();
+        if (proveOpen().cid === cid) return undefined;
+        if (Date.now() <= deadline) return poll();
+        walkMisses[cid] = (walkMisses[cid] || 0) + 1;
+        return undefined;
       });
     })();
   }
 
   function runWalk() {
     if (!Bento.alive()) { clearInterval(walkTimer); paneWatch.disconnect(); return; }
-    if (walking) return;
+    var gate = walking ? "Running" : busyWith();
+    if (!gate) {
+      var here = proveOpen();
+      if (!here.cid) gate = "Unproven";
+    }
+    var tick = { ran: gate ? 0 : 1, hidden: document.hidden ? 1 : 0 };
+    if (gate) tick["gate" + gate] = true;
+    walkDiag(tick);
+    if (gate) return;
     walking = true;
     // Only while Bento is there to store what is read, or a conversation would be marked for nothing.
     fetch(WALK_SERVER_URL).then(function (res) {
@@ -1516,16 +1554,14 @@ function bentoMsgWalkHistory(env, convs, marks) {
         },
         settle: function () { return wait(MESSAGES_SETTLE_MS); },
         saveMarks: function (marks) { var o = {}; o[WALK_MARKS_KEY] = marks; return chrome.storage.local.set(o); }
-      }, drawnConvs(), saved[WALK_MARKS_KEY] || {});
+      }, drawnConvs().sort(function (a, b) { return (walkMisses[a.cid] || 0) - (walkMisses[b.cid] || 0); }), saved[WALK_MARKS_KEY] || {});
     }).then(
       function (r) { return { opened: r.opened, leftUnread: r.leftUnread, unproven: r.unproven, unsaved: r.unsaved, failed: 0 }; },
       function () { return { failed: 1 }; } // counted, never the error's text
     ).then(function (counts) {
       walking = false;
-      if (!Bento.alive()) return;
-      counts.type = "messages-walk";
-      counts.host = location.host;
-      chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: counts }, function () { void chrome.runtime.lastError; });
+      counts.done = 1;
+      walkDiag(counts);
     });
   }
   var walkTimer = setInterval(runWalk, WALK_EVERY_MS);

@@ -549,3 +549,14 @@ def test_a_new_text_shows_from_the_preview_until_its_own_bubble_is_stored(store:
     assert shown() == [f"messages:M{_CID}_old", f"messages:L{_CID}_x"]
     store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_new", "brand new", _PAST_TS + 60)])
     assert shown() == [f"messages:M{_CID}_old", f"messages:M{_CID}_new"]
+
+
+def test_a_new_text_repeating_an_older_one_still_shows(store: Store) -> None:
+    def line(mid: str, words: str, ts: float) -> IngestMessage:
+        return replace(_text(mid, ts=ts), snippet=words, body_text=words)
+
+    history = [line(f"M{_CID}_1", "ok", _PAST_TS), line(f"M{_CID}_2", "see you", _PAST_TS + 60)]
+    store.upsert_messages(MESSAGES_ACCOUNT, [*history, line(f"L{_CID}_x", "ok", _PAST_TS + 120)])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    assert [m.message_id for m in detail.messages][-1] == f"messages:L{_CID}_x"

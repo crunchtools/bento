@@ -801,34 +801,46 @@ const A = { cid: "a", name: "Alex", group: false };
 const B = { cid: "b", name: "Sam", group: false };
 // The pane after each [cid, ids] step, one second apart.
 const paneAfter = (...steps) => steps.reduce((pane, [cid, ids], i) => paneNote(pane, cid, ids, i * 1000), null);
-const prove = (over) => p(Object.assign({ selected: [B], pane: paneAfter(["b", ["m9"]]), proven: null, composer: "", now: 99000 }, over));
+const prove = (over) => p(Object.assign({ row: B, selected: ["b"], pane: paneAfter(["b", ["m9"]]), proven: null, composer: "", now: 99000 }, over));
+const SWITCHED = paneAfter(["a", ["m1"]], ["b", ["m1"]], ["b", ["m9"]]); // a's bubbles were replaced
+const TO_SAM = "Type an RCS message to Sam";
 
-test("proven: row, address and settled pane agree", () => {
+test("proven: the address's conversation is selected and its pane has settled", () => {
   assert.deepEqual(prove({}), { cid: "b", name: "Sam", group: false, reason: "" });
-  assert.equal(prove({ composer: "Type an RCS message to Sam" }).cid, "b");
-  assert.equal(prove({ selected: [{ cid: "b", name: "\u202a+1 555\u202c", group: false }], composer: "Type an RCS message to +1\u00a0555" }).cid, "b");
+  assert.equal(prove({ composer: TO_SAM }).cid, "b");
+  const number = { cid: "b", name: "\u202a+1 555\u202c", group: false };
+  assert.equal(prove({ row: number, composer: "Type an SMS message to +1\u00a0555" }).cid, "b");
+});
+
+test("proven in a background tab: the old row stays selected, but the switch was seen and names this person", () => {
+  assert.equal(prove({ selected: ["a"], pane: SWITCHED, composer: TO_SAM }).cid, "b");
+  // Either half alone is not enough.
+  assert.equal(prove({ selected: ["a"], pane: SWITCHED }).reason, "unconfirmed");
+  assert.equal(prove({ selected: ["a"], composer: TO_SAM }).reason, "unconfirmed");
 });
 
 test("mid-switch states harvest nothing", () => {
-  assert.equal(prove({ selected: [A] }).reason, "address-mismatch"); // the row's class lags the address
-  assert.equal(prove({ selected: [A, B] }).reason, "many-selected-rows");
-  assert.equal(prove({ selected: [] }).reason, "no-selected-row");
+  assert.equal(prove({ selected: ["a", "b"] }).reason, "unconfirmed");
+  assert.equal(prove({ selected: [] }).reason, "unconfirmed");
+  assert.equal(prove({ row: null }).reason, "not-listed");
   assert.equal(prove({ pane: paneAfter(["", []]) }).reason, "nothing-open");
   assert.equal(prove({ now: 400 }).reason, "settling");
   assert.equal(prove({ composer: "Type an RCS message to Alex" }).reason, "composer-mismatch");
   // The address moved on but the previous person's bubbles are still drawn, however long that lasts.
-  assert.equal(prove({ pane: paneAfter(["a", ["m1", "m2"]], ["b", ["m1", "m2"]]) }).reason, "previous-bubbles");
-  assert.equal(prove({ pane: paneAfter(["a", ["m1", "m2"]], ["b", ["m1", "m2"]], ["b", ["m9"]]) }).cid, "b");
+  assert.equal(prove({ pane: paneAfter(["a", ["m1", "m2"]], ["b", ["m1", "m2"]]), composer: TO_SAM }).reason, "previous-bubbles");
 });
 
 test("proven: a quick there-and-back whose bubbles never changed is still that conversation's", () => {
   const pane = paneAfter(["a", ["m1"]], ["b", ["m1"]], ["a", ["m1"]]);
-  assert.equal(prove({ selected: [A], pane }).reason, "previous-bubbles");
-  assert.equal(prove({ selected: [A], pane, proven: { cid: "a", ids: ["m1"] } }).cid, "a");
+  assert.equal(prove({ row: A, selected: ["a"], pane }).reason, "previous-bubbles");
+  assert.equal(prove({ row: A, selected: ["a"], pane, proven: { cid: "a", ids: ["m1"] } }).cid, "a");
 });
 
-test("a group's compose box may name it differently, so it never vetoes", () => {
-  assert.equal(prove({ selected: [{ cid: "b", name: "Sam, Alex", group: true }], composer: "Type an RCS message to group" }).group, true);
+test("a group's compose box may name it differently, so it never vetoes, and never proves by a wrong name", () => {
+  const row = { cid: "b", name: "Sam, Alex", group: true };
+  const composer = "Type an RCS message to group";
+  assert.equal(prove({ row, composer }).group, true);
+  assert.equal(prove({ row, composer, selected: ["a"], pane: SWITCHED }).reason, "unconfirmed");
 });
 
 // --- the history walk (a2819) ---
@@ -880,7 +892,8 @@ test("walk: an unread conversation is collected on the next pass after Scott rea
 test("walk: a conversation the page can't prove is never harvested or marked", async () => {
   const env = walkEnv({ open: (cid) => { env.log.push("open " + cid); return Promise.resolve(); } });
   const marks = {};
-  assert.equal((await walkHistory(env, [CONVS[0]], marks)).unproven, 1);
+  assert.equal((await walkHistory(env, CONVS, marks)).unproven, 1);
+  assert.deepEqual(env.log.filter((step) => step.startsWith("open")), ["open a", "open home"]); // and goes no further
   assert.deepEqual(marks, {});
   assert.ok(!env.log.includes("harvest a"));
 });
