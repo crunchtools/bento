@@ -3,8 +3,8 @@
 
 A code-reading report (Dolza 1 Max) suspected that after a FAILED Messenger send the next reply would
 resume and OVERWRITE the failed send's draft -- losing the failed words and making its Retry send the new
-ones. These tests pin the actual behaviour: every send gets its OWN draft (create_draft always inserts a
-new row; there is no resume-by-thread), and a failed send keeps its body, so the suspected data-integrity
+ones. These tests pin the actual behaviour: every chat send gets its OWN draft (only a Gmail reply resumes
+an unsent draft, a2821), and a failed send keeps its body, so the suspected data-integrity
 bug cannot occur.
 """
 
@@ -53,3 +53,21 @@ def test_a_failed_send_keeps_its_own_words_and_a_new_reply_does_not_overwrite_th
     assert retoken
     assert store.send_draft(d1["id"], retoken).get("state") == "queued"
     assert store.get_draft(d1["id"])["body"] == "first"
+
+
+def test_a_gmail_reply_resumes_the_most_recently_edited_unsent_draft(store: Store) -> None:
+    tid = "gmail:abc"
+    drafts = [store.create_draft("you@example.com", "gmail", "compose", thread_id=tid) for _ in range(2)]
+    with store._conn:  # two unsent replies on one thread, as before resuming existed
+        store._conn.execute("UPDATE drafts SET kind = 'reply'")
+        store._conn.execute("UPDATE drafts SET updated_at = '2026-01-02' WHERE id = ?", (drafts[0]["id"],))
+        store._conn.execute("UPDATE drafts SET updated_at = '2026-01-01' WHERE id = ?", (drafts[1]["id"],))
+    assert store.create_draft("you@example.com", "gmail", "reply", thread_id=tid)["id"] == drafts[0]["id"]
+
+
+def test_a_gmail_draft_armed_for_sending_is_not_resumed(store: Store) -> None:
+    armed = store.create_draft("you@example.com", "gmail", "reply", thread_id="gmail:abc", body="going out")
+    assert store.arm_draft(armed["id"])
+    again = store.create_draft("you@example.com", "gmail", "reply", thread_id="gmail:abc", body="new words")
+    assert again["id"] != armed["id"]
+    assert store.get_draft(armed["id"])["body"] == "going out"

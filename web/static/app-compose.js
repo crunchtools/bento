@@ -91,7 +91,9 @@
         ? "Sent through your open Messenger tab."
         : source === "messages"
           ? "Messages is read-only — you can't send texts from Bento."
-          : "";
+          : d.recipients_unread
+            ? "Bento hasn't read who else got this message; check To and Cc."
+            : "";
     editorTo.closest(".bento-editor__row").hidden = chat && !messengerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
@@ -163,6 +165,7 @@
 
   async function saveEditor() {
     if (!currentDraft) return null;
+    if (editorSaveTimer) { clearTimeout(editorSaveTimer); editorSaveTimer = null; }
     try {
       const d = await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, {
         account: editorFrom.value,
@@ -174,6 +177,7 @@
         subject: editorSubject.value,
         body: editorBody.value,
       });
+      if (!currentDraft || currentDraft.id !== d.id) return d; // the editor closed while this was saving
       currentDraft = d;
       editorStatus.textContent = "Saved";
       return d;
@@ -295,15 +299,25 @@
 
   async function discardEditor() {
     if (currentDraft) {
-      try { await fetch("/api/drafts/" + currentDraft.id, { method: "DELETE" }); } catch (e) { console.warn("Bento: draft delete failed", e); }
+      const gone = currentDraft.id;
+      if (editorSaveTimer) { clearTimeout(editorSaveTimer); editorSaveTimer = null; }
+      currentDraft = null;
+      try { await fetch("/api/drafts/" + gone, { method: "DELETE" }); } catch (e) { console.warn("Bento: draft delete failed", e); }
     }
     closeEditor();
   }
 
-  function closeEditor() {
-    if (editorSaveTimer) { clearTimeout(editorSaveTimer); editorSaveTimer = null; }
+  // Close the editor. Words typed since the last autosave are saved first, and then the server is told, so
+  // a Gmail reply's draft goes to Gmail's Drafts too.
+  async function closeEditor() {
+    const closing = currentDraft;
+    const saving = editorSaveTimer ? saveEditor() : null; // reads the fields now, before they are reused
     currentDraft = null;
     closeOverlay(editorView);
+    if (saving) await saving;
+    if (closing && closing.source === "gmail") {
+      try { await postJSON("/api/drafts/" + closing.id + "/close", {}); } catch (e) { showToast("Saved in Bento, but not in Gmail's Drafts.", "danger"); }
+    }
     loadDrafts();
   }
 

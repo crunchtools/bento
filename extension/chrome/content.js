@@ -20,7 +20,7 @@ function bentoNotReadyResults(actions) {
 // unsupported rather than silently dropping it into a merge.
 var BENTO_MERGEABLE_ACTIONS = {
   relabel: true, delabel: true, archive: true, trash: true,
-  read: true, unread: true, star: true, unstar: true, unsnooze: true
+  read: true, unread: true, star: true, unstar: true, unsnooze: true, unarchive: true
 };
 
 // Group an apply batch so every mergeable action on the SAME single Gmail thread applies as ONE
@@ -156,7 +156,8 @@ function bentoGmailScrapeCounts() {
     parsed: 0,
     skipped: 0,
     skipped_no_subject_or_sender: 0,
-    skipped_malformed_row: 0
+    skipped_malformed_row: 0,
+    skipped_draft: 0
   };
 }
 function bentoGmailCountOutcome(counts, outcome) {
@@ -165,7 +166,222 @@ function bentoGmailCountOutcome(counts, outcome) {
   counts.skipped += 1;
   if (outcome === "no_subject_or_sender") counts.skipped_no_subject_or_sender += 1;
   else if (outcome === "malformed_row") counts.skipped_malformed_row += 1;
+  else if (outcome === "draft") counts.skipped_draft += 1;
   return counts;
+}
+
+// Did the body Bento typed actually reach the editor? An empty body always "lands"; otherwise its
+// first chunk must appear in what the editor now shows. Pure and exported for node:test; shared by
+// the insert (to pick a fallback) and fillCompose (to report the failure).
+function bentoBodyLanded(body, got) {
+  var want = (body || "").trim();
+  if (!want) return true;
+  return (got || "").indexOf(want.slice(0, 24)) >= 0;
+}
+
+// Confirm a label change from a fresh read of the thread (a2821). ``named`` is the message hexes the
+// change named, so mail that arrived meanwhile can't fail it. Every one of them must have lost each
+// removed label. Each added label must be on every one that was received; Scott's own sent copies (^f)
+// may not take one, but at least one message must have it. A read that doesn't hold the thread proves
+// nothing, so it is never a pass. Pure, node-tested.
+function bentoConfirmMutate(named, change, messages) {
+  var remove = change && Array.isArray(change.remove) ? change.remove : [];
+  var add = change && Array.isArray(change.add) ? change.add : [];
+  var mine = (Array.isArray(messages) ? messages : []).filter(function (m) { return named.indexOf(m.hex) >= 0; });
+  if (!mine.length) return { ok: false, error: "Gmail no longer shows the thread, so the change is unconfirmed" };
+  function has(m, label) { return (m.labels || []).indexOf(label) >= 0; }
+  for (var i = 0; i < remove.length; i++) {
+    if (mine.some(function (m) { return has(m, remove[i]); })) {
+      return { ok: false, error: "Gmail still shows " + remove[i] + " on the thread" };
+    }
+  }
+  for (var j = 0; j < add.length; j++) {
+    var on = mine.filter(function (m) { return has(m, add[j]); });
+    if (!on.length || mine.some(function (m) { return !has(m, add[j]) && !has(m, "^f"); })) {
+      return { ok: false, error: "Gmail did not add " + add[j] + " to the whole thread" };
+    }
+  }
+  return { ok: true, error: "" };
+}
+
+// The Bento folders Gmail's own labels put each message of a read in: {hex: ["Spam"|"Trash"|"Sent"]},
+// with [] for a message in none of them. Read off the message, never off which list it was in. Pure
+// and exported for node:test.
+function bentoGmailFolders(messages) {
+  var folders = {};
+  messages.forEach(function (m) {
+    folders[m.hex] = [["^s", "Spam"], ["^k", "Trash"], ["^f", "Sent"]].filter(function (pair) {
+      return m.labels.indexOf(pair[0]) >= 0;
+    }).map(function (pair) { return pair[1]; });
+  });
+  return folders;
+}
+
+// The Gmail search for the minute around a message's legacy hex id: the id's high bits are the
+// millisecond Gmail filed it. "" when the id is not one.
+function bentoGmailMinute(where, hex) {
+  if (!/^[0-9a-f]{14,16}$/.test(hex || "")) return "";
+  var sec = Math.floor(Number(BigInt("0x" + hex) >> 20n) / 1000);
+  return where + " after:" + (sec - 60) + " before:" + (sec + 60);
+}
+
+// The Gmail search that finds one message anywhere (archive, trash and spam included) from its id
+// alone. Pure and exported for node:test.
+function bentoGmailWindowQuery(hex) { return bentoGmailMinute("in:anywhere", hex); }
+
+// Whether Gmail labels a message as the reminder it adds to a conversation when a snooze ends. That is
+// not mail, so Bento never stores it, but it holds the conversation in Gmail's inbox like any message, so
+// archive and trash must still cover it. Pure and exported for node:test.
+function bentoIsReminder(labels) { return Array.isArray(labels) && labels.indexOf("^t_r") >= 0; }
+
+// What to do about a draft Bento keeps a copy of in Gmail. ``want`` is the server's order {discard, saved_ms,
+// known_ms}; ``copy`` is that draft as Gmail has it now ({ts}) or null; ``whole`` says the drafts list wasn't
+// cut off. Gmail gives a draft a new time on each edit, so a time Bento didn't set means Scott changed it
+// there, and his version stays. "create", "update", "discard", "gone" (nothing left to discard), "left"
+// (Gmail's now, hands off) or "wait" (can't tell yet: a list lags a change by a moment). Pure, node-tested.
+var BENTO_DRAFT_LAG_MS = 60000;
+function bentoDraftStep(want, copy, whole, now) {
+  if (copy) {
+    if (want.known_ms.indexOf(copy.ts) < 0) return "left";
+    return want.discard ? "discard" : "update";
+  }
+  if (!whole || now - want.saved_ms < BENTO_DRAFT_LAG_MS) return "wait";
+  if (want.discard) return "gone";
+  return want.saved_ms ? "left" : "create";
+}
+
+// How many bytes a value takes in a request to Bento. Escaping makes it more than the text itself.
+function bentoWireBytes(value) { return new TextEncoder().encode(JSON.stringify(value)).length; }
+
+// A message's source cut to ``maxBytes`` on the wire: its biggest encoded files are emptied, one at a time,
+// until it fits. The text and every file's name stay. "" when even that isn't enough. Pure, node-tested.
+function bentoFitSource(eml, maxBytes) {
+  var over = bentoWireBytes(eml) - maxBytes;
+  if (over <= 0) return eml;
+  var runs = []; // each stretch of base64 lines, [start, end)
+  var start = -1;
+  for (var at = 0; at < eml.length;) {
+    var next = eml.indexOf("\n", at) + 1 || eml.length;
+    var full = /^[A-Za-z0-9+/]{40,}={0,2}\r?\n?$/.test(eml.slice(at, next));
+    if (full && start < 0) start = at;
+    if (start >= 0 && (!full || next === eml.length)) {
+      // The stretch ends with one shorter line, or none.
+      var tail = full || /^[A-Za-z0-9+/]+={0,2}\r?\n?$/.test(eml.slice(at, next));
+      runs.push([start, tail ? next : at]);
+      start = -1;
+    }
+    at = next;
+  }
+  var dropped = [];
+  runs.sort(function (a, b) { return (b[1] - b[0]) - (a[1] - a[0]); }).forEach(function (run) {
+    if (over <= 0) return;
+    dropped.push(run);
+    over -= bentoWireBytes(eml.slice(run[0], run[1])) - 2; // less the two quotes
+  });
+  if (over > 0) return "";
+  var kept = [];
+  var from = 0;
+  dropped.sort(function (a, b) { return a[0] - b[0]; }).forEach(function (run) {
+    kept.push(eml.slice(from, run[0]));
+    from = run[1];
+  });
+  return kept.join("") + eml.slice(from);
+}
+
+// A plain-text reply as the HTML Gmail's own editor makes of it: one block per line, nothing live. Pure.
+function bentoDraftHtml(text) {
+  var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n").map(function (line) {
+    return "<div>" + (line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") || "<br>") + "</div>";
+  });
+  return '<div dir="ltr">' + lines.join("") + "</div>";
+}
+
+// The same words, whatever the line breaks and spacing an editor made of them. Pure, node-tested.
+function bentoSameText(a, b) {
+  var flat = function (s) { return String(s || "").replace(/\s+/g, " ").trim(); };
+  return flat(a) === flat(b);
+}
+
+// The addresses in one of Bento's To or Cc lines ('"Lee, Kim" <kim@example.com>, bob@example.com'), each once, or null
+// when any entry has no usable address. Pure, node-tested.
+function bentoRecipients(line) {
+  var entries = String(line || "").match(/(?:"(?:[^"\\]|\\.)*"|<[^>]*>|[^,;])+/g) || [];
+  var found = [];
+  for (var i = 0; i < entries.length; i++) {
+    var entry = entries[i].trim();
+    if (!entry) continue;
+    var angled = /<([^<>]*)>$/.exec(entry);
+    var address = (angled ? angled[1] : entry).trim();
+    if (!/^[^\s@"<>(),;:]+@[^\s@"<>(),;:]+$/.test(address)) return null;
+    if (!bentoHasAddress(found, address)) found.push(address);
+  }
+  return found;
+}
+
+function bentoHasAddress(list, address) {
+  return list.some(function (other) { return other.toLowerCase() === address.toLowerCase(); });
+}
+
+// Whether two address lists name the same people. A list that couldn't be read (null) matches nothing. Pure.
+function bentoSamePeople(a, b) {
+  return !!a && !!b && a.length === b.length && a.every(function (address) { return bentoHasAddress(b, address); });
+}
+
+// Whether the draft in a compose (``shown``) is still exactly the copy Bento saved in Gmail (``held``): the same
+// draft, people, subject and words. Pure, node-tested.
+function bentoIsCopy(held, shown) {
+  return shown.id === held.id && !!shown.bcc && !shown.bcc.length && bentoSameText(held.subject, shown.subject) &&
+    bentoSameText(held.body, shown.body) && bentoSamePeople(bentoRecipients(held.to), shown.to) &&
+    bentoSamePeople(bentoRecipients(held.cc), shown.cc);
+}
+
+// Why a compose must not be sent, or "": ``shown`` is what Gmail has on it, {to, cc, bcc, subject}, each null
+// when it couldn't be read. It has to be exactly who and what Bento shows, and nobody in Bcc. Pure, node-tested.
+function bentoSendProblem(draft, shown) {
+  if (!shown.to || !shown.cc || !shown.bcc) return "Not sent: Bento couldn't read who Gmail would send this to";
+  var same = bentoSamePeople(bentoRecipients(draft.to), shown.to) && bentoSamePeople(bentoRecipients(draft.cc), shown.cc);
+  if (!same || shown.bcc.length) return "Not sent: the recipients in Gmail aren't the ones Bento shows";
+  return shown.subject !== null && bentoSameText(draft.subject, shown.subject) ? ""
+    : "Not sent: the subject in Gmail isn't the one Bento shows";
+}
+
+// Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
+// Gmail's class letters (bkH/bkG/bkI) are NOT stable across layouts -- on a one-recipient thread the
+// second control is Forward, not Reply all -- so match on each control's VISIBLE TEXT (case-folded),
+// not its classes. ``controls`` is [{text, aria}] in page order; returns {index, kind, fallback}. The
+// LAST text match wins (the footer controls sit after any per-message ones). Reply all with no Reply
+// all control falls back to Reply only when the draft is known to go to one person (``oneRecipient``),
+// where the two are the same; otherwise the reply would silently lose people, so nothing is picked.
+// index -1 when nothing matched. Pure and exported for node:test.
+function bentoPickControl(controls, kind, oneRecipient) {
+  var labels = { reply: "reply", reply_all: "reply all", forward: "forward" };
+  var list = Array.isArray(controls) ? controls : [];
+  function lastMatch(want) {
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i] || {};
+      if (String(c.text || "").trim().toLowerCase() === want ||
+          String(c.aria || "").trim().toLowerCase() === want) idx = i;
+    }
+    return idx;
+  }
+  var idx = lastMatch(labels[kind] || labels.reply);
+  if (idx >= 0) return { index: idx, kind: kind, fallback: false };
+  if (kind === "reply_all" && oneRecipient) {
+    var ri = lastMatch(labels.reply);
+    if (ri >= 0) return { index: ri, kind: "reply", fallback: true };
+  }
+  return { index: -1, kind: kind, fallback: false };
+}
+
+// The Gmail-search hash that surfaces a conversation we need to reply to when its list row isn't
+// drawn (another tab, or paged out). Searches by exact subject; the caller still clicks only the
+// result row whose legacy id matches, so the query just has to list the thread. "" when there is no
+// subject to search for. Pure and exported for node:test.
+function bentoGmailSearchHash(subject) {
+  var s = (subject || "").trim().replace(/"/g, "");
+  if (!s) return "";
+  return "#search/" + encodeURIComponent('subject:"' + s + '"');
 }
 
 // The Gmail system-label edits each mirrored action makes -- one source of truth the content script
@@ -173,6 +389,7 @@ function bentoGmailCountOutcome(counts, outcome) {
 // ^s and drops the thread from the inbox, same shape as trash.
 var BENTO_ACTION_LABELS = {
   archive: { add: [], remove: ["^i"] },
+  unarchive: { add: ["^i"], remove: [] },
   trash: { add: ["^k"], remove: ["^i", "^t_z"] },
   spam: { add: ["^s"], remove: ["^i", "^t_z"] },
   read: { add: [], remove: ["^u"] },
@@ -295,6 +512,9 @@ var BENTO_ACTION_LABELS = {
     var threadIdRaw = rowAttr(row, "data-thread-id");
     var legacyThreadHex = rowAttr(row, "data-legacy-thread-id");
     var legacyMsgHex = rowAttr(row, "data-legacy-last-message-id");
+    // The latest message that isn't a draft: a different one, or none, when the latest is. Without that id,
+    // Gmail's own "Draft" beside the senders says it.
+    var lastMail = row.querySelector("[data-legacy-last-non-draft-message-id]");
     // data-thread-id reads "#thread-f:<decimal>" (sometimes without the "#"); the
     // om permmsgid wants just that decimal.
     var fMatch = /thread-f:(\d+)/.exec(threadIdRaw || "");
@@ -303,6 +523,7 @@ var BENTO_ACTION_LABELS = {
       threadFDecimal: fMatch ? fMatch[1] : "",
       legacyThreadHex: legacyThreadHex,
       legacyMsgHex: legacyMsgHex,
+      isDraft: lastMail ? attr(lastMail, "data-legacy-last-non-draft-message-id") !== legacyMsgHex : !!q(row, ".yW .boq"),
       hasThreadId: !!threadIdRaw,
       hasLegacyThread: !!legacyThreadHex,
       hasLegacyMsg: !!legacyMsgHex
@@ -570,6 +791,12 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
+  // One source goes to Bento whole up to BODY_MAX_BYTES (its limit is 25 MB a request), and a batch stops at
+  // BODY_BATCH_MAX_BYTES, because Chrome drops a message to the worker over 64 MB. A row left out for that
+  // is not a miss: it stays on the server's list for a later batch.
+  var BODY_MAX_BYTES = 23 * 1024 * 1024;
+  var BODY_BATCH_MAX_BYTES = 48 * 1024 * 1024;
+
   // Backfill real RFC 822 source for messages Bento already holds but only has a composed
   // shell for (body_text == ''). The worker hands us a small batch of {message_id, thread_hex};
   // we fetch each via the SAME om path on-open uses, keying the permmsgid on the row's OWN
@@ -579,6 +806,7 @@ var BENTO_ACTION_LABELS = {
   function backfillBodies(bodies) {
     return resolveIk().then(function (ik) {
       var out = [];
+      var outBytes = 0;
       var misses = [];
       var attempted = 0;
       var rateLimited = false;
@@ -634,7 +862,12 @@ var BENTO_ACTION_LABELS = {
               if (raw.ok && looksLikeRawSource(raw.text)) {
                 // Report the id we keyed the fetch on alongside the source, so the server logs it
                 // next to the Message-ID it parses back -- the proof that each row fetched its own.
-                out.push({ message_id: item.message_id, sent_id: sentId, eml: raw.text });
+                var eml = bentoFitSource(raw.text, BODY_MAX_BYTES);
+                if (!eml) return tryNext(); // all text and still too big: a miss
+                var bytes = bentoWireBytes(eml);
+                if (outBytes + bytes > BODY_BATCH_MAX_BYTES) return;
+                outBytes += bytes;
+                out.push({ message_id: item.message_id, sent_id: sentId, eml: eml });
                 return;
               }
               return tryNext();
@@ -942,6 +1175,12 @@ var BENTO_ACTION_LABELS = {
         // the real legacy message id as source_message_id is what stops the
         // derived-id fallback and fixes de-dup, even if the om fetch later fails.
         var ids = readGmailIds(row);
+        // An unsent draft is the row's latest message, and its time and words are what the row shows: that is
+        // not mail. The conversation's real messages come from Gmail's own lists.
+        if (ids.isDraft) {
+          bentoGmailCountOutcome(counts, "draft");
+          continue;
+        }
         if (ids.hasThreadId) hadThreadId++;
         if (ids.hasLegacyThread) hadLegacyThread++;
         if (ids.hasLegacyMsg) hadLegacyMsg++;
@@ -1023,7 +1262,7 @@ var BENTO_ACTION_LABELS = {
   // never loaded.
   var SESSION_PROBE_MS = 1500;
   // One list request covers the inbox window; a result this full may have more, so it is incomplete.
-  var INBOX_LIST_MAX = 1000;
+  var INBOX_LIST_MAX = 249; // the most gmail-sync.js can read and still know whether there is more
   var gmSeq = 0;
 
   // Ask gmail-sync.js for one thing; resolves its reply, or {status: 0, error} on timeout.
@@ -1078,6 +1317,22 @@ var BENTO_ACTION_LABELS = {
   // Each Bento action as the Gmail labels it adds and removes on every message of the thread.
   // One source of truth for the per-action Gmail label edits (see BENTO_ACTION_LABELS), shared with tests.
   var ACTION_LABELS = BENTO_ACTION_LABELS;
+
+  // The label ids Gmail's own list gives, over the ones already ``known``: {ids, whole, stats}. When one
+  // of ``paths`` is still missing, the page script asks Gmail for the whole list (once per page load).
+  // The list is Gmail's own, so it wins over an id learned earlier by search. ``whole`` means Gmail has
+  // no label by a name that is not in it, so searching for one is a waste.
+  function gmailLabelIds(paths, known) {
+    function merged(seen) {
+      return { ids: Object.assign({}, known, (seen && seen.pairs) || {}), whole: !!(seen && seen.whole),
+        stats: (seen && seen.stats) || null };
+    }
+    return gm("labels").then(function (seen) {
+      var have = merged(seen);
+      if (have.whole || paths.every(function (p) { return have.ids[p]; })) return have;
+      return gm("labels", { ask: true }).then(function (asked) { return asked.pairs ? merged(asked) : have; });
+    });
+  }
 
   // Gmail's internal id ('^x_N') for each of ``paths``, starting from ``known`` (the ids the server
   // already holds for this account). An unknown path is found by searching for it (one request each,
@@ -1163,9 +1418,16 @@ var BENTO_ACTION_LABELS = {
       removePaths = removePaths.concat(s.removePaths);
       Object.assign(known, s.action.label_ids || {});
     });
-    return resolveLabelIds(addPaths.concat(removePaths), known).then(function (resolved) {
+    var paths = addPaths.concat(removePaths);
+    var listed = paths.length ? gmailLabelIds(paths, known) : Promise.resolve({ ids: known });
+    return listed.then(function (list) { return resolveLabelIds(paths, list.ids); }).then(function (resolved) {
       function idsOf(paths) {
         return paths.map(function (p) { return resolved.ids[p]; }).filter(Boolean);
+      }
+      function idsByPath(paths) {
+        var out = {};
+        paths.forEach(function (p) { if (resolved.ids[p]) out[p] = resolved.ids[p]; });
+        return out;
       }
       function resolvedAll(s) {
         return s.addPaths.concat(s.removePaths).every(function (p) { return resolved.ids[p]; });
@@ -1201,8 +1463,11 @@ var BENTO_ACTION_LABELS = {
             r = { id: s.action.id, ok: true, error: "" };
           } else {
             r = { id: s.action.id, ok: mutate.ok, error: mutate.ok ? "" : mutate.error };
+            // A read failure while targeting/confirming the whole thread (a2821) holds the action
+            // (retry) rather than burning an attempt toward a rollback of a change that may be correct.
+            if (!mutate.ok && mutate.retry) r.retry = true;
           }
-          if (s.action.action === "relabel") r.label_ids = resolved.ids;
+          if (s.action.action === "relabel") r.label_ids = idsByPath(s.addPaths.concat(s.removePaths));
           if (!livePaths && s.dryRunLabels) r.dry_run_labels = s.dryRunLabels;
           return r;
         });
@@ -1241,14 +1506,16 @@ var BENTO_ACTION_LABELS = {
   // names the thread's latest message as well as all of them.
   function snoozeThread(a) {
     var hex = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : [])[0];
-    var messages = ((a.gmail_messages || {})[hex] || [hex]).map(hexToDecimal).filter(Boolean);
-    var latest = hexToDecimal(a.gmail_latest_message || hex);
-    if (!hex || !latest || !messages.length || !a.wake_ms) {
+    if (!hexToDecimal(hex) || !a.wake_ms) {
       return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread or wake time to snooze" });
     }
-    var request = { thread: hexToDecimal(hex), messages: messages, latest: latest, wakeMs: a.wake_ms };
-    return sendToGmail(a, "snooze", request, 1).then(function (r) {
-      return { id: a.id, ok: r.ok, error: r.error };
+    return changeThread(a, hex, { add: ["^t_z"], remove: ["^i"] }, function (messages) {
+      var mail = messages.filter(function (m) { return !bentoIsReminder(m.labels); });
+      var latest = (mail.length ? mail : messages).reduce(function (x, m) { return m.ts > x.ts ? m : x; });
+      return sendToGmail(a, "snooze", { thread: hexToDecimal(hex), wakeMs: a.wake_ms,
+        messages: messages.map(function (m) { return hexToDecimal(m.hex); }), latest: hexToDecimal(latest.hex) }, 1);
+    }).then(function (r) {
+      return Object.assign({ id: a.id, ok: r.ok, error: r.error }, r.retry ? { retry: true } : {});
     });
   }
 
@@ -1273,24 +1540,65 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
-  // One mutate adding change.add and removing change.remove on every message of ``a``'s threads, with
-  // the result confirmed against the labels Gmail echoes back. Resolves a bare {ok, error}; applyGroup
-  // stamps the per-action ids. All of a group's actions target the same single thread, so one mutate
-  // carries the whole filing (label + archive) atomically.
+  // Every message Gmail holds for one thread, wherever the thread is: {ok, error, messages}. Looks in
+  // the minute the thread began, then the minutes of its oldest and newest stored messages (a thread's
+  // first message can be gone), then the inbox. ``messages`` is empty when Gmail shows it nowhere.
+  function readThread(hex, stored) {
+    var ids = dedupe([hex].concat(stored.slice(0, 1), stored.slice(-1)));
+    var queries = ids.map(bentoGmailWindowQuery).filter(Boolean).concat("in:inbox");
+    return queries.reduce(function (chain, query) {
+      return chain.then(function (found) {
+        if (!found.ok || found.messages.length) return found;
+        return readGmailList(query, 0).then(function (read) {
+          return { ok: read.ok, error: read.error,
+            messages: (read.messages || []).filter(function (m) { return m.thread === hex; }) };
+        });
+      });
+    }, Promise.resolve({ ok: true, error: "", messages: [] }));
+  }
+
+  // Change one WHOLE Gmail conversation, then prove it (a2821). Gmail applies a change to the message
+  // ids NAMED and ignores the rest, and answers 200 either way, while Bento stores only some of a
+  // thread's messages. So: read the thread fresh, let ``send(messages)`` change every message it has,
+  // read it again and confirm. A read failure holds the action (retry) rather than risk a partial; a
+  // confirm miss fails it, so the server never reports done on a change Gmail didn't make.
+  function changeThread(a, hex, change, send) {
+    var stored = ((a.gmail_messages || {})[hex] || []).filter(hexToDecimal);
+    return readThread(hex, stored).then(function (before) {
+      if (!before.ok) {
+        return { ok: false, retry: true, error: "couldn't read the thread to change it: " + before.error };
+      }
+      if (!before.messages.length) return { ok: false, error: "Gmail doesn't show this thread" };
+      return send(before.messages).then(function (sent) {
+        if (!sent.ok) return sent;
+        return readThread(hex, stored).then(function (after) {
+          if (!after.ok) {
+            return { ok: false, retry: true, error: "couldn't re-read to confirm the change: " + after.error };
+          }
+          var named = before.messages.map(function (m) { return m.hex; });
+          var verdict = bentoConfirmMutate(named, change, after.messages);
+          actionDiag({ step: "confirm", action: a.action, named: named.length, found: after.messages.length,
+            confirmed: verdict.ok });
+          return verdict;
+        });
+      });
+    });
+  }
+
+  // Apply a label change to each Gmail thread the action covers, stopping at the first that fails.
   function mutateThreads(a, change) {
-    var byThread = a.gmail_messages || {};
-    var changes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).map(function (hex) {
-      var messages = Array.isArray(byThread[hex]) && byThread[hex].length ? byThread[hex] : [hex];
-      return {
-        thread: hexToDecimal(hex),
-        messages: messages.map(hexToDecimal).filter(Boolean),
-        add: change.add,
-        remove: change.remove
-      };
-    }).filter(function (change) { return change.thread && change.messages.length; });
-    if (!changes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
-    var confirmSpec = { add: change.add, remove: change.remove, threads: changes.map(function (c) { return c.thread; }) };
-    return sendToGmail(a, "mutate", { changes: changes }, changes.length, confirmSpec);
+    var hexes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).filter(hexToDecimal);
+    if (!hexes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
+    return hexes.reduce(function (chain, hex) {
+      return chain.then(function (done) {
+        if (!done.ok) return done;
+        return changeThread(a, hex, change, function (messages) {
+          return sendToGmail(a, "mutate", { changes: [{ thread: hexToDecimal(hex),
+            messages: messages.map(function (m) { return hexToDecimal(m.hex); }),
+            add: change.add, remove: change.remove }] }, 1);
+        });
+      });
+    }, Promise.resolve({ ok: true, error: "" }));
   }
 
   // One /api/ingest row from a parsed sync message, shared by the inbox/sent read and the drafts read
@@ -1331,6 +1639,10 @@ var BENTO_ACTION_LABELS = {
       // Each message as {hex, labels} for the per-category truth and the category-shapes diag, both
       // derived once from this complete read by bentoInboxCategories.
       var cells = [];
+      // Each message with its thread and raw labels, so an action can mutate the WHOLE conversation
+      // and confirm the change against every message Gmail currently has (a2821).
+      var messages = [];
+      var reminders = []; // Gmail's snooze reminders: never stored, and taken out if they once were
       resp.threads.forEach(function (t) {
         var threadHex = decimalToHex(t.thread);
         t.messages.forEach(function (m) {
@@ -1338,12 +1650,15 @@ var BENTO_ACTION_LABELS = {
           if (!hex || !threadHex) return;
           ids.push(hex);
           cells.push({ hex: hex, labels: m.labels });
-          rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
+          messages.push({ thread: threadHex, hex: hex, ts: m.ts, labels: Array.isArray(m.labels) ? m.labels : [] });
+          if (bentoIsReminder(m.labels)) reminders.push(hex);
+          else rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
         });
       });
       var cats = bentoInboxCategories(cells);
-      return { ok: true, error: "", rows: rows, ids: ids, categories: cats.categories,
-        categoryShapes: cats.categoryShapes, complete: resp.threads.length < INBOX_LIST_MAX };
+      return { ok: true, error: "", rows: rows, ids: ids, messages: messages, folders: bentoGmailFolders(messages),
+        reminders: reminders, categories: cats.categories,
+        categoryShapes: cats.categoryShapes, complete: resp.whole === true };
     });
   }
 
@@ -1370,11 +1685,135 @@ var BENTO_ACTION_LABELS = {
           // message's own hex rather than drop the draft for lack of a thread.
           var threadHex = (t.thread && decimalToHex(t.thread)) || hex;
           ids.push(hex);
-          rows.push(gmailRow(t.subject, hex, threadHex, m, false));
+          // Gmail's own id for the draft, so Bento can tell a copy of its own draft from the rest.
+          rows.push(Object.assign(gmailRow(t.subject, hex, threadHex, m, false), { gmail_draft_id: m.native }));
         });
       });
-      return { ok: true, error: "", rows: rows, ids: ids,
-        complete: resp.threads.length < INBOX_LIST_MAX, shapes: resp.shapes || {} };
+      var folders = {};
+      ids.forEach(function (hex) { folders[hex] = []; }); // an unsent draft is in none of the others
+      return { ok: true, error: "", rows: rows, ids: ids, folders: folders,
+        complete: resp.whole === true, shapes: resp.shapes || {} };
+    });
+  }
+
+  // Which of these messages Gmail no longer has anywhere: {ok, gone, here}, by hex id. ``suspects`` is
+  // [{id, thread, draft}]. Not finding one is not proof by itself, so it is gone only when whole answers
+  // to the search for its minute show it neither as mail nor as a draft, and its conversation, found another
+  // way, is listed without it. A former ``draft`` may have been all there was, so that one needs no
+  // conversation. One in neither list is unsettled, and a failed read ends the round.
+  function findGone(suspects) {
+    return suspects.reduce(function (chain, s) {
+      return chain.then(function (found) {
+        var query = bentoGmailWindowQuery(s.id);
+        if (!found.ok || !query) return found;
+        return Promise.all([readGmailList(query, 0), gm("list", { query: query, count: INBOX_LIST_MAX, parse: "drafts" })])
+          .then(function (reads) {
+            var mail = reads[0];
+            var drafts = reads[1];
+            found.ok = mail.ok && drafts.status === 200;
+            if (!found.ok) return found;
+            var still = (drafts.threads || []).some(function (t) {
+              return t.messages.some(function (m) { return decimalToHex(m.id) === s.id; });
+            });
+            if (still || mail.ids.indexOf(s.id) >= 0) { found.here.push(s.id); return found; }
+            // The conversation came up, but not the message that matched: Gmail left some of it out.
+            var own = mail.messages.filter(function (m) { return m.thread === s.thread; });
+            var filed = Number(BigInt("0x" + s.id) >> 20n);
+            var explained = !own.length || own.some(function (m) { return Math.abs(m.ts - filed) < 61000; });
+            if (!mail.complete || drafts.whole !== true || !explained) return found;
+            return readThread(s.thread, []).then(function (thread) {
+              found.ok = thread.ok;
+              if (thread.messages.some(function (m) { return m.hex === s.id; })) found.here.push(s.id);
+              else if (thread.ok && (thread.messages.length || s.draft)) found.gone.push(s.id);
+              return found;
+            });
+          });
+      });
+    }, Promise.resolve({ ok: true, gone: [], here: [] }));
+  }
+
+  // Look up single messages by id, one search at a time: {ok, folders, reminders}. A message of ``hexes``
+  // Gmail doesn't show anywhere comes back in no folder, but one missing from a list that was cut off is left
+  // out: that proves nothing. ``suspects`` may be snooze reminders, which a search by date skips, so they are
+  // looked for by Gmail's reminder label; only the ones it returns come back. A failed read leaves the rest
+  // out too, and the server asks about whatever was left out again.
+  function readGmailMessages(hexes, suspects) {
+    var lookups = hexes.map(function (hex) { return { hex: hex, query: bentoGmailWindowQuery(hex) }; })
+      .concat(suspects.map(function (hex) { return { suspect: hex, query: bentoGmailMinute("label:^t_r", hex) }; }));
+    return lookups.reduce(function (chain, lookup) {
+      return chain.then(function (found) {
+        if (!found.ok || !lookup.query) return found;
+        return readGmailList(lookup.query, 0).then(function (read) {
+          found.ok = read.ok;
+          if (!read.ok) return found;
+          var shown = read.folders[lookup.hex];
+          if (lookup.hex && (shown || read.complete)) found.folders[lookup.hex] = shown || [];
+          else if (read.reminders.indexOf(lookup.suspect) >= 0) found.reminders.push(lookup.suspect);
+          return found;
+        });
+      });
+    }, Promise.resolve({ ok: true, folders: {}, reminders: [] }));
+  }
+
+  // --- Keeping a copy of Bento's unsent reply in Gmail's Drafts ---------------------------------
+  //
+  // Separate from sending on purpose: this makes sync requests only. It opens no compose, touches no
+  // control on the page, and gmail-sync.js can build nothing here but a draft.
+
+  // Every draft in Gmail now: {ok, whole, byId}, by Gmail's own draft id; ``whole`` false when some may be
+  // missing from the list.
+  function readDrafts(timeoutMs) {
+    return gm("list", { query: "in:draft", count: INBOX_LIST_MAX, parse: "drafts" }, timeoutMs).then(function (resp) {
+      var byId = {};
+      (resp.threads || []).forEach(function (t) {
+        t.messages.forEach(function (m) { byId[m.native] = m; });
+      });
+      return { ok: resp.status === 200, whole: resp.whole === true, byId: byId };
+    });
+  }
+
+  // The draft ``id`` as Gmail has it now: {ok, whole, copy}, copy null when it isn't listed.
+  function readDraftCopy(id) {
+    return readDrafts().then(function (drafts) {
+      return { ok: drafts.ok, whole: drafts.whole, copy: drafts.byId[id] || null };
+    });
+  }
+
+  // Carry out one order from the server on one copy: {outcome, error}, outcome as store.settle_gmail_draft
+  // has it, or "" to try again later. A change counts only once Gmail's list shows it.
+  function syncGmailDraft(want) {
+    function failed(why) { return { outcome: "failed", error: why }; }
+    // A half-typed address stays in Bento; Gmail gets the copy once the line is right.
+    var to = bentoRecipients(want.to);
+    var cc = bentoRecipients(want.cc);
+    if (!want.discard && (!to || !cc)) return Promise.resolve(failed("To or Cc has something that isn't an address"));
+    function write(op, parent) {
+      return gm("draft", { op: op, draft: want.gmail_id, thread: hexToDecimal(want.gmail_thread_id), parent: parent,
+        from: want.account, name: want.from_name, to: to, cc: cc,
+        subject: want.subject, html: bentoDraftHtml(want.body), length: want.body.length, ts: want.stamp_ms
+      }).then(function (resp) {
+        if (resp.status !== 200) return failed("Gmail answered " + resp.status + (resp.error ? ": " + resp.error : ""));
+        return readDraftCopy(want.gmail_id).then(function (after) {
+          if (!after.ok) return { outcome: "", error: "couldn't read the drafts back" };
+          var took = op === "discard" ? after.whole && !after.copy : !!after.copy && after.copy.ts === want.stamp_ms;
+          if (!took) return failed(op + ": Gmail's drafts don't show it");
+          return { outcome: op === "discard" ? "discarded" : "saved", error: "" };
+        });
+      });
+    }
+    return readDraftCopy(want.gmail_id).then(function (now) {
+      if (!now.ok) return { outcome: "", error: "couldn't read the drafts" };
+      var step = bentoDraftStep(want, now.copy, now.whole, Date.now());
+      if (step === "wait") return { outcome: "", error: "" };
+      if (step === "left") return { outcome: "left", error: "" };
+      if (step === "gone") return { outcome: "discarded", error: "" };
+      if (step === "discard") return write(step, "");
+      return readThread(want.gmail_thread_id, []).then(function (read) {
+        var mail = (read.messages || []).filter(function (m) { return !bentoIsReminder(m.labels); });
+        if (!read.ok) return { outcome: "", error: read.error };
+        if (!mail.length) return failed("the conversation isn't in Gmail");
+        return write(step, hexToDecimal(mail.reduce(function (x, m) { return m.ts > x.ts ? m : x; }).hex));
+      });
     });
   }
 
@@ -1385,16 +1824,18 @@ var BENTO_ACTION_LABELS = {
   // Reply all / Forward sets In-Reply-To / References. Success needs the compose to close or Gmail's
   // "Message sent"; after the Send click nothing is answered retry, since the mail may have gone out.
 
-  // The inline Reply / Reply-all / Forward controls at the foot of a conversation. The .ams.bk*
-  // classes are Gmail's long-stable markup; aria-label is the fallback.
-  var REPLY_CONTROLS = {
-    reply: ["span.ams.bkH", '[role="button"][aria-label^="Reply"]'],
-    reply_all: ["span.ams.bkG", '[role="button"][aria-label*="all"]'],
-    forward: ["span.ams.bkI", '[role="button"][aria-label^="Forward"]']
-  };
+  // The candidate inline Reply / Reply all / Forward controls at the foot of a conversation. ``ams``
+  // is Gmail's stable footer-control class (the bk* letter after it is not); role=link/button widens
+  // it for a future layout. bentoPickControl matches among these by visible text.
+  var CONTROL_SELECTOR = 'span.ams,[role="link"],[role="button"]';
   var COMPOSE_BODY = 'div[aria-label="Message Body"],div[g_editable="true"]';
   var SEND_BUTTON = '[role="button"][data-tooltip^="Send"],[role="button"][aria-label^="Send"]';
+  var OTHER_DRAFT = "Gmail has a different draft open in this conversation; finish or discard it there first";
+  var DRAFTS_READ_MS = 8000;
+  var SUBJECT_FIELD = 'input[name="subjectbox"]';
   var SEND_CONFIRM_MS = 15000;
+  // Never press Send so late that background.js has already told Bento it got no answer (GMAIL_SEND_TIMEOUT_MS).
+  var SEND_PREPARE_MS = 40000;
 
   // Gmail's controls answer the full mouse sequence, not a bare click().
   function press(el) {
@@ -1414,17 +1855,29 @@ var BENTO_ACTION_LABELS = {
 
   // Put text at the START of Gmail's contenteditable body, firing the events Gmail listens for. Never
   // select-all: a forward's body holds the forwarded message, and a compose may hold a signature.
+  //
+  // A collapsed caret must sit INSIDE the editor's content, not at the element boundary: focus()
+  // alone leaves no usable caret, so the insert went nowhere ("body did not land"). Try execCommand
+  // insertText (which can return true yet change nothing), then a beforeinput insertText, then a
+  // direct DOM insert -- each verified, so a path that claimed success but changed nothing falls through.
   function setEditableText(el, text) {
     el.focus();
     var range = document.createRange();
-    range.setStart(el, 0);
+    range.selectNodeContents(el);
     range.collapse(true);
     var selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    if (!document.execCommand("insertText", false, text)) {
+    var landed = document.execCommand("insertText", false, text);
+    function got() { return el.innerText || el.textContent || ""; }
+    if (!landed || !bentoBodyLanded(text, got())) {
+      el.dispatchEvent(new InputEvent("beforeinput", {
+        bubbles: true, cancelable: true, inputType: "insertText", data: text
+      }));
+    }
+    if (!bentoBodyLanded(text, got())) {
       el.insertBefore(document.createTextNode(text), el.firstChild);
-      el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
     }
   }
 
@@ -1438,20 +1891,92 @@ var BENTO_ACTION_LABELS = {
     return node && node.querySelectorAll(COMPOSE_BODY).length === 1 ? node : null;
   }
 
-  // The reply/forward controls Gmail is showing (their labels and classes, never message text), so a
-  // compose that won't open says what Bento had to choose from.
+  // A control's visible text and aria-label (Gmail's own UI words -- "Reply"/"Forward" -- never message
+  // text), the shape bentoPickControl matches on.
+  function controlDesc(el) {
+    return { text: (el.textContent || "").trim(), aria: el.getAttribute("aria-label") || "" };
+  }
+
+  // The footer controls Gmail is showing, by their text (and class as a backstop), so a compose that
+  // won't open says what Bento had to choose from. The ams-class controls first, then any extra text.
   function replyControlsSeen() {
     var seen = Array.prototype.map.call(
-      document.querySelectorAll('span.ams,[role="button"][aria-label*="eply" i],[role="button"][aria-label*="orward" i]'),
-      function (n) { return n.getAttribute("aria-label") || n.className; }
+      document.querySelectorAll('span.ams'),
+      function (n) { return (n.textContent || "").trim().slice(0, 16) || n.className; }
     );
-    return seen.slice(-8).join("|") || "none";
+    return seen.slice(-8).join("|") || "none of " + document.querySelectorAll(CONTROL_SELECTOR).length + " buttons";
+  }
+
+  // Find the DOM control for a draft kind: match among the ams-class footer controls by text first
+  // (the stable anchor), widening to role=link/button only if none matched. Returns {el, pick} or null.
+  function findControl(draft) {
+    var kind = draft.kind;
+    var oneRecipient = !String(draft.cc || "").trim() && !/[,;]/.test(String(draft.to || "").trim().replace(/,$/, ""));
+    var ams = Array.prototype.slice.call(document.querySelectorAll("span.ams"));
+    var pick = bentoPickControl(ams.map(controlDesc), kind, oneRecipient);
+    if (pick.index >= 0) return { el: ams[pick.index], pick: pick };
+    var wide = Array.prototype.slice.call(document.querySelectorAll(CONTROL_SELECTOR));
+    var pick2 = bentoPickControl(wide.map(controlDesc), kind, oneRecipient);
+    if (pick2.index >= 0) return { el: wide[pick2.index], pick: pick2 };
+    return null;
+  }
+
+  // The OPEN conversation's own subject header carries the legacy id -- its presence proves the
+  // thread is open, not merely listed.
+  function conversationHeader(hex) {
+    return q(document, 'h2[data-legacy-thread-id="' + hex + '"]');
+  }
+
+  // The clickable LIST row for a thread: an element carrying the legacy id that is not the open
+  // conversation's subject header. Returns the row container (tr / role=row) when there is one, so
+  // the real click lands on what Gmail's list handler listens to.
+  function conversationRow(hex) {
+    var nodes = document.querySelectorAll('[data-legacy-thread-id="' + hex + '"]');
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.tagName === "H2" || n.closest("h2")) continue;
+      return n.closest('tr,[role="row"]') || n;
+    }
+    return null;
+  }
+
+  // Open a conversation for reply/forward and PROVE it opened. Gmail no longer navigates to a
+  // legacy-hex hash (#all/<hex> changes the hash but leaves the list), so we real-click the list row
+  // carrying the stored legacy id; if it isn't drawn, search for the subject and click the result row
+  // whose legacy id matches. Resolves {ok:true} only once the conversation's own subject header shows
+  // -- never reply in a thread we didn't prove open. {why} otherwise.
+  function openConversation(hex, subject) {
+    if (conversationHeader(hex)) return Promise.resolve({ ok: true });
+    function clickRow() {
+      var row = conversationRow(hex);
+      if (!row) return Promise.resolve(false);
+      press(row);
+      return waitFor(function () { return conversationHeader(hex); }, 8000).then(function (h) { return !!h; });
+    }
+    return clickRow().then(function (opened) {
+      if (opened) return { ok: true };
+      function search(hash) {
+        if (!hash) return Promise.resolve(null);
+        location.hash = hash;
+        return waitFor(function () { return conversationRow(hex); }, 8000);
+      }
+      // By subject, then by when it began, since a reply's subject may have been edited.
+      var began = bentoGmailWindowQuery(hex);
+      return search(bentoGmailSearchHash(subject)).then(function (row) {
+        return row || search(began && "#search/" + encodeURIComponent(began));
+      }).then(function (row) {
+        if (!row) return { why: "could not find the conversation in the Gmail tab or by search" };
+        return clickRow().then(function (ok2) {
+          return ok2 ? { ok: true } : { why: "found the conversation row but it did not open" };
+        });
+      });
+    });
   }
 
   // Open the compose the draft needs: resolves {body} with its body element, or {why} it couldn't.
-  // A new message uses Gmail's Compose button; a reply opens the thread in place (#all/<hex>, no
-  // reload) and presses Reply / Reply all / Forward on its latest message.
-  function openCompose(draft) {
+  // A new message uses Gmail's Compose button; a reply opens the thread (by clicking its list row,
+  // not the dead hash route) and presses Reply / Reply all / Forward on its latest message.
+  function openCompose(draft, before) {
     if (draft.kind === "compose") {
       var button = q(document, '[gh="cm"]');
       if (button) press(button);
@@ -1462,35 +1987,52 @@ var BENTO_ACTION_LABELS = {
     }
     var hex = draft.gmail_thread_id || String(draft.thread_id || "").replace(/^gmail:/, "");
     if (!/^[0-9a-f]+$/i.test(hex)) return Promise.resolve({ why: "no Gmail thread for this draft" });
-    location.hash = "#all/" + hex;
-    var sels = (REPLY_CONTROLS[draft.kind] || REPLY_CONTROLS.reply).join(",");
-    return waitFor(function () { return q(document, 'h2[data-legacy-thread-id="' + hex + '"]'); }, 10000)
-      .then(function (opened) {
-        if (!opened) return { why: "the conversation did not open in the Gmail tab" };
-        return waitFor(function () { return q(document, sels); }, 4000).then(function (ctrl) {
-          if (!ctrl) return { why: "no " + draft.kind + " button found (controls: " + replyControlsSeen() + ")" };
-          var all = document.querySelectorAll(sels);
-          press(all[all.length - 1] || ctrl);
-          return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
-            return body ? { body: body }
-              : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
-          });
-        });
+    return openConversation(hex, draft.subject || "").then(function (res) {
+      if (!res.ok) return { why: res.why || "the conversation did not open in the Gmail tab" };
+      return waitFor(function () { return q(document, COMPOSE_BODY) || findControl(draft); }, 4000).then(function (found) {
+        return found && !found.el ? useOpenDraft(draft, found, before) : pressReply(draft, found);
       });
+    });
   }
 
-  // The whole compose a body sits in, recipients and subject included: a new message's dialog, else
-  // the widest ancestor still holding just this one compose body and no page chrome. The recipient
-  // rows sit above the body, outside the part composeOf() finds around the body and Send button.
+  // Press the Reply, Reply all or Forward ``control`` and wait for its box.
+  function pressReply(draft, control) {
+    if (!control) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
+    press(control.el);
+    return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
+      return body ? { body: body }
+        : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
+    });
+  }
+
+  // Gmail opens a conversation with its unsent draft already in the reply box. Bento's own copy is sent as it
+  // stands, or thrown away for a fresh reply when the draft has moved on in Bento. That takes proof that nobody
+  // changed it: Gmail stamps every edit with a new time (which also covers formatting and attachments), and the
+  // box must show what Bento saved. Any other draft there is not Bento's to send, add to or remove.
+  function useOpenDraft(draft, bodyEl, before) {
+    var held = draft.gmail_copy_held;
+    var listed = held && before.ok && before.byId[held.id];
+    if (!listed || listed.ts !== held.saved_ms) return { why: OTHER_DRAFT };
+    var compose = composeWindow(bodyEl, composeOf(bodyEl) || bodyEl);
+    return waitFor(function () { return bentoIsCopy(held, shownOn(compose, bodyEl)); }, 3000).then(function (same) {
+      if (!same) return { why: OTHER_DRAFT };
+      if (draft.gmail_copy) return { body: bodyEl, ready: true };
+      return discardCompose(compose, bodyEl).then(function (gone) {
+        if (!gone) return { why: "Bento couldn't take its own older copy of this reply out of Gmail; discard it there first" };
+        return waitFor(function () { return findControl(draft); }, 4000).then(function (control) {
+          return pressReply(draft, control);
+        }).then(function (opened) { return Object.assign({ copyGone: true }, opened); });
+      });
+    });
+  }
+
+  // The whole compose a body sits in, recipients and subject included: a new message's dialog, else the
+  // nearest ancestor that also holds the recipients, which sit above the part composeOf() finds. No wider,
+  // because the conversation around a reply is full of other people's addresses.
   function composeWindow(bodyEl, compose) {
-    var dialog = bodyEl.closest('[role="dialog"]');
-    if (dialog) return dialog;
-    var node = compose;
-    while (node.parentElement && node.parentElement.querySelectorAll(COMPOSE_BODY).length === 1 &&
-           !node.parentElement.querySelector('[role="main"],[role="navigation"],[role="search"]')) {
-      node = node.parentElement;
-    }
-    return node;
+    var node = bodyEl.closest('[role="dialog"]') || compose;
+    while (node && !node.querySelector('div[name="to"]')) node = node.parentElement;
+    return node && node.querySelectorAll(COMPOSE_BODY).length === 1 ? node : compose;
   }
 
   // The labels of a compose's input fields (Gmail's UI words, never what is typed in them), so a
@@ -1501,43 +2043,124 @@ var BENTO_ACTION_LABELS = {
     }).filter(Boolean).slice(0, 8).join("|");
   }
 
-  // Type a recipient list into the compose's To or Cc field (revealing Cc first). Resolves false
-  // when the field never appears; an empty value needs no field.
-  function fillRecipients(compose, name, value) {
-    if (!value) return Promise.resolve(true);
-    var sel = 'input[aria-label^="' + name + '" i],textarea[name="' + name + '"],input[name="' + name + '"],' +
-      '[name="' + name + '"] input';
-    var reveal = name === "cc" && !q(compose, sel) && q(compose, '[aria-label^="Add Cc" i],[data-tooltip^="Add Cc" i]');
-    if (reveal) press(reveal);
-    return waitFor(function () { return q(compose, sel); }, 3000).then(function (field) {
-      if (!field) return false;
-      field.focus();
-      setInputValue(field, value);
-      field.blur(); // Gmail turns the typed addresses into recipients when the field loses focus
-      return true;
+  // Gmail keeps To, Cc and Bcc each in a box of that name, one chip per person carrying the address, even
+  // while a reply shows only its one-line summary. Focus and typing are sent as events, since a hidden tab
+  // gets no real ones.
+  function recipientBox(compose, name) {
+    var boxes = compose.querySelectorAll('div[name="' + name + '"]');
+    return boxes.length === 1 ? boxes[0] : null;
+  }
+
+  // Who a compose has in one box, or null when that can't be told: no such box, a chip without an address,
+  // or words typed there that never became a chip.
+  function shownIn(compose, name) {
+    var box = recipientBox(compose, name);
+    if (!box) return null;
+    var typed = q(box, "input");
+    var people = Array.prototype.map.call(box.querySelectorAll('[role="option"]'), function (chip) {
+      return chip.getAttribute("data-hovercard-id") || "";
+    });
+    var readable = people.every(function (address) { return address.indexOf("@") > 0; });
+    return readable && !(typed && typed.value.trim()) ? people : null;
+  }
+
+  function focusOn(el) {
+    el.focus();
+    if (document.hasFocus()) return;
+    el.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    el.dispatchEvent(new FocusEvent("focus"));
+  }
+
+  function pressKey(el, key, code) {
+    ["keydown", "keypress", "keyup"].forEach(function (type) {
+      el.dispatchEvent(new KeyboardEvent(type, { key: key, code: key, keyCode: code, which: code, bubbles: true, cancelable: true }));
     });
   }
 
-  // Fill the opened compose: recipients and subject for a new message (To for a forward), then
-  // the body, checked to have landed. Resolves "" when ready to send, else what went wrong.
+  // Open a box for typing: a reply's one-line summary opens on focus, and Cc has its own button. Resolves
+  // the box's input, or null.
+  function recipientInput(compose, name) {
+    var to = recipientBox(compose, "to");
+    var line = q(compose, "span[email]");
+    var summary = line && line.closest("[tabindex]");
+    if (to && !to.offsetParent && summary && compose.contains(summary)) focusOn(summary);
+    var field = 'div[name="' + name + '"] input';
+    if (name === "cc" && !q(compose, field)) {
+      var reveal = q(compose, '[aria-label^="Add Cc" i],[data-tooltip^="Add Cc" i]');
+      if (reveal) press(reveal);
+    }
+    return waitFor(function () { return q(compose, field); }, 3000);
+  }
+
+  // Make one box hold exactly ``wanted``: take everyone out, then add them one at a time. Resolves false when
+  // the box can't be typed in. Whether it worked is judged later, from what Gmail then shows.
+  function setRecipients(compose, name, wanted) {
+    if (bentoSamePeople(wanted, shownIn(compose, name))) return Promise.resolve(true);
+    return recipientInput(compose, name).then(function (input) {
+      if (!input) return false;
+      var box = recipientBox(compose, name);
+      function count() { return box.querySelectorAll('[role="option"]').length; }
+      // Backspace in the empty field selects the last chip; Backspace on the list takes it out.
+      function clear() {
+        var before = count();
+        if (!before) return Promise.resolve(true);
+        focusOn(input);
+        pressKey(input, "Backspace", 8);
+        pressKey(q(box, '[role="listbox"]') || input, "Backspace", 8);
+        return waitFor(function () { return count() < before; }, 2000).then(function (gone) { return gone ? clear() : false; });
+      }
+      return clear().then(function (cleared) {
+        return cleared && wanted.reduce(function (chain, address) {
+          return chain.then(function () {
+            focusOn(input);
+            setInputValue(input, address);
+            pressKey(input, "Enter", 13);
+            return waitFor(function () { return bentoHasAddress(shownIn(compose, name) || [], address); }, 3000);
+          });
+        }, Promise.resolve()).then(function () { return true; });
+      });
+    });
+  }
+
+  // Fill the opened compose: exactly the To, Cc and subject Bento shows, then the body, checked to have
+  // landed. Resolves "" when filled, else what went wrong. Gmail starts a new conversation for a reply
+  // whose subject is changed, so a subject that already matches is left alone.
   function fillCompose(draft, compose, bodyEl) {
-    var isNew = draft.kind === "compose";
-    var to = isNew || draft.kind === "forward" ? draft.to : "";
-    return fillRecipients(compose, "to", to).then(function (toOk) {
-      if (!toOk) return "To field not found (fields: " + fieldLabels(compose) + ")";
-      return fillRecipients(compose, "cc", isNew ? draft.cc : "").then(function (ccOk) {
-        if (!ccOk) return "Cc field not found (fields: " + fieldLabels(compose) + ")";
-        var subject = q(compose, 'input[name="subjectbox"]');
-        if (isNew && draft.subject && !subject) return "Subject field not found";
-        if (isNew && draft.subject) setInputValue(subject, draft.subject);
+    return setRecipients(compose, "to", bentoRecipients(draft.to)).then(function (toOk) {
+      if (!toOk) return "To field not found or not editable (fields: " + fieldLabels(compose) + ")";
+      return setRecipients(compose, "cc", bentoRecipients(draft.cc)).then(function (ccOk) {
+        if (!ccOk) return "Cc field not found or not editable (fields: " + fieldLabels(compose) + ")";
+        var subject = q(compose, SUBJECT_FIELD);
+        if (!subject) return "Subject field not found";
+        if (!bentoSameText(subject.value, draft.subject)) setInputValue(subject, draft.subject || "");
         var body = draft.body || "";
         setEditableText(bodyEl, body);
         return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(function () {
           var got = bodyEl.innerText || bodyEl.textContent || "";
-          return body.trim() && got.indexOf(body.trim().slice(0, 24)) < 0 ? "body did not land in the compose" : "";
+          return bentoBodyLanded(body, got) ? "" : "body did not land in the compose";
         });
       });
     });
+  }
+
+  // Gmail's own id of the draft a compose holds, or "".
+  function draftIdOf(compose) {
+    var field = q(compose, 'input[name="draft"]');
+    return field ? field.value.replace(/^#/, "") : "";
+  }
+
+  // Everything a compose shows that Bento must be sure of: {id, to, cc, bcc, subject, body}.
+  function shownOn(compose, bodyEl) {
+    return { id: draftIdOf(compose), to: shownIn(compose, "to"), cc: shownIn(compose, "cc"), bcc: shownIn(compose, "bcc"),
+      subject: (q(compose, SUBJECT_FIELD) || { value: null }).value, body: bodyEl.innerText || bodyEl.textContent };
+  }
+
+  // Throw away the draft in a compose, by the compose's own button. Only for one proved to be Bento's.
+  function discardCompose(compose, bodyEl) {
+    var button = q(compose, '[aria-label^="Discard draft" i],[data-tooltip^="Discard draft" i]');
+    if (!button) return Promise.resolve(false);
+    press(button);
+    return waitFor(function () { return !document.contains(bodyEl); }, 4000);
   }
 
   // Send one Gmail draft from this tab. Resolves {ok, error} or, when now is not the moment,
@@ -1548,20 +2171,44 @@ var BENTO_ACTION_LABELS = {
     if (document.querySelector('[g_editable="true"]')) {
       return Promise.resolve({ ok: false, retry: true, error: "a compose is open in the Gmail tab" });
     }
+    var to = bentoRecipients(draft.to);
+    if (!to || !bentoRecipients(draft.cc)) {
+      return Promise.resolve({ ok: false, error: "Not sent: To or Cc has something that isn't an email address" });
+    }
+    if (!to.length) return Promise.resolve({ ok: false, error: "Not sent: there is nobody in To" });
+    var giveUpAt = Date.now() + SEND_PREPARE_MS;
     var savedHash = location.hash;
     function finish(result) {
       if (location.hash !== savedHash) location.hash = savedHash;
-      return gm("refresh").then(function () { return result; });
+      return gm("refresh").then(function () { return copyGone ? Object.assign({ copy_gone: true }, result) : result; });
     }
-    return openCompose(draft).then(function (opened) {
+    var before; // the drafts Gmail had before Bento opened anything
+    var copyGone = false; // Bento threw away its own older copy to make way for this send
+    return readDrafts(DRAFTS_READ_MS).then(function (drafts) {
+      before = drafts;
+      return openCompose(draft, before);
+    }).then(function (opened) {
+      copyGone = !!opened.copyGone;
       if (!opened.body) return { ok: false, error: opened.why };
       var bodyEl = opened.body;
       var inner = composeOf(bodyEl);
       if (!inner) return { ok: false, error: "Gmail compose opened but Bento couldn't find its Send button" };
       var compose = composeWindow(bodyEl, inner);
-      return fillCompose(draft, compose, bodyEl).then(function (problem) {
+      var id = draftIdOf(compose);
+      // Gmail can put an older draft in the box Bento asked for: that one is his, to leave alone.
+      if (!opened.ready && before.byId[id]) return { ok: false, error: OTHER_DRAFT };
+      var isBentos = !opened.ready && !!id && before.ok && before.whole;
+      return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (filled) {
+        // The last look before Send, whoever put the recipients there.
+        var problem = filled || bentoSendProblem(draft, shownOn(compose, bodyEl)) || (Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
         if (problem) {
-          // Close a new-message overlay (Gmail keeps it as a draft) so it can't block the next send.
+          // What Bento opened itself goes, or it would sit in Gmail's Drafts and block the next try.
+          if (isBentos && draftIdOf(compose) === id) {
+            return discardCompose(compose, bodyEl).then(function (gone) {
+              return { ok: false, error: problem + (gone ? "" : "; an unfinished draft is left in Gmail") };
+            });
+          }
+          // Otherwise only close a new-message overlay (Gmail keeps it as a draft), as it blocks the next send too.
           var close = q(compose, '[aria-label^="Save & close" i]');
           if (close) press(close);
           return { ok: false, error: problem };
@@ -1617,8 +2264,22 @@ var BENTO_ACTION_LABELS = {
       });
       return true; // async response
     }
-    if (message.type === "BENTO_READ_INBOX" || message.type === "BENTO_READ_SENT") {
-      var folderQuery = message.type === "BENTO_READ_SENT" ? "in:sent" : "in:inbox";
+    if (message.type === "BENTO_READ_MESSAGES") {
+      var few = function (list) { return Array.isArray(list) ? list.slice(0, 10) : []; };
+      readGmailMessages(few(message.ids), few(message.reminders)).then(sendResponse, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_FIND_GONE") {
+      findGone(message.suspects).then(sendResponse, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    var folderQuery = { BENTO_READ_INBOX: "in:inbox", BENTO_READ_SENT: "in:sent", BENTO_READ_SPAM: "in:spam",
+      BENTO_READ_TRASH: "in:trash" }[message.type];
+    if (folderQuery) {
       readGmailList(folderQuery, typeof message.cutoffMs === "number" ? message.cutoffMs : 0).then(function (r) {
         r.account = currentAccountAddress();
         sendResponse(r);
@@ -1637,13 +2298,29 @@ var BENTO_ACTION_LABELS = {
       return true; // async response
     }
     if (message.type === "BENTO_RESOLVE_LABELS") {
-      // Learn Gmail ids for the few labels the server asked about (at most five per full read).
+      // Every label id Gmail's own list gives, empty labels included. Only when the list can't be had
+      // does a label the server asked about (at most five per full read) cost a search.
       var learnPaths = Array.isArray(message.paths) ? message.paths.slice(0, 5) : [];
-      resolveLabelIds(learnPaths, message.known || {}).then(function (r) { sendResponse({ ids: r.ids }); });
+      gmailLabelIds(learnPaths, message.known || {}).then(function (list) {
+        return resolveLabelIds(list.whole ? [] : learnPaths, list.ids).then(function (r) {
+          sendResponse({ ids: r.ids, observer: list.stats });
+        });
+      }).catch(function (err) {
+        console.warn("Bento: label learning failed", err);
+        sendResponse({ ids: {}, observer: null }); // always answer, or the worker waits out its timeout
+      });
       return true; // async response
     }
     if (message.type === "BENTO_SEND_GMAIL") {
       sendGmailDraft(message.draft || {}).then(function (r) { sendResponse(r); });
+      return true; // async response
+    }
+    if (message.type === "BENTO_SYNC_GMAIL_DRAFT") {
+      syncGmailDraft(message.draft).then(function (r) {
+        // Only a reload shows the change in this tab, and a tab Scott is looking at is not reloaded for it.
+        if (document.hidden && (r.outcome === "saved" || r.outcome === "discarded")) gm("refresh");
+        return r;
+      }).then(sendResponse, function (err) { sendResponse({ outcome: "failed", error: String(err) }); });
       return true; // async response
     }
     if (message.type === "BENTO_BACKFILL_BODIES") {
@@ -1667,6 +2344,20 @@ if (typeof module !== "undefined" && module.exports) {
     confirmChange: bentoConfirmChange,
     gmailScrapeCounts: bentoGmailScrapeCounts,
     gmailCountOutcome: bentoGmailCountOutcome,
+    bodyLanded: bentoBodyLanded,
+    gmailSearchHash: bentoGmailSearchHash,
+    pickControl: bentoPickControl,
+    recipients: bentoRecipients,
+    sendProblem: bentoSendProblem,
+    isCopy: bentoIsCopy,
+    gmailWindowQuery: bentoGmailWindowQuery,
+    gmailFolders: bentoGmailFolders,
+    isReminder: bentoIsReminder,
+    draftStep: bentoDraftStep,
+    draftHtml: bentoDraftHtml,
+    fitSource: bentoFitSource,
+    sameText: bentoSameText,
+    confirmMutate: bentoConfirmMutate,
     actionLabels: BENTO_ACTION_LABELS
   };
 }

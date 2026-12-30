@@ -90,6 +90,12 @@ CREATE TABLE IF NOT EXISTS messages (
     -- JSON list of {kind, url, title}: the video, voice clip, file or shared link a Messenger bubble carries.
     -- '' when none. Added by migration.
     , media TEXT NOT NULL DEFAULT ''
+    -- 1 when this Gmail message's real source is stored and it holds files but no text, so its empty body is
+    -- the whole truth and the body backfill must not ask for it again. Added by migration.
+    , files_only INTEGER NOT NULL DEFAULT 0
+    -- 1 when this was a Gmail draft and no longer is: sent, edited (Gmail gives each edit a new id) or
+    -- discarded. Never filed as Sent, and removed once Gmail confirms it is gone. Added by migration.
+    , former_draft INTEGER NOT NULL DEFAULT 0
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a
@@ -361,6 +367,21 @@ CREATE TABLE IF NOT EXISTS thread_tombstones (
     deleted_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_thread_tombstones_feed ON thread_tombstones(account, deleted_at);
+
+-- The copy of an unsent Bento reply in Gmail's Drafts (a2821). Only drafts Bento made are ever in here, and it
+-- outlives the Bento draft until the copy has been discarded. See store/gmail_drafts.py.
+CREATE TABLE IF NOT EXISTS gmail_drafts (
+    id              INTEGER PRIMARY KEY,
+    draft_id        INTEGER UNIQUE,             -- the Bento draft; NULL once that is discarded or sent
+    account         TEXT NOT NULL,
+    gmail_thread_id TEXT NOT NULL,
+    gmail_id        TEXT NOT NULL UNIQUE,       -- Gmail's own id for it ("msg-a:r..."), which edits don't change
+    content         TEXT NOT NULL,              -- what Bento last wrote or will write: JSON [to, cc, subject, body]
+    state           TEXT NOT NULL DEFAULT 'save',  -- save | saved | discard | left | failed
+    turn            INTEGER NOT NULL DEFAULT 0, -- goes up with each change Scott makes
+    saved_ms        INTEGER NOT NULL DEFAULT 0, -- the time stamp Bento last gave it in Gmail
+    tried_ms        TEXT NOT NULL DEFAULT '[]'  -- JSON: stamps handed out since, for writes not reported back
+);
 """
 
 _FTS_SCHEMA = """

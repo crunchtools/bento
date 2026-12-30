@@ -109,6 +109,7 @@ from .accounts import AccountsMixin
 from .actions import ActionsMixin
 from .base import StoreBase
 from .drafts import DraftsMixin
+from .gmail_drafts import GmailDraftsMixin
 from .inbox import InboxMixin
 from .labels import LabelsMixin
 from .media import MediaMixin
@@ -127,6 +128,7 @@ class Store(
     LabelsMixin,
     ActionsMixin,
     DraftsMixin,
+    GmailDraftsMixin,
     StoreBase,
 ):
     """The SQLite-backed message store. One instance per process; thread-safe."""

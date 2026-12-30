@@ -186,16 +186,10 @@ def test_re_confirming_arms_an_already_queued_delete(store: Store) -> None:
     assert _pending_by_action(store)["delete"]["dry_run"] is False  # ...and upgraded to live
 
 
-def test_unarchive_is_refused_off_the_chat_sources(store: Store) -> None:
-    # Gmail's inbox membership is owned by its own label state, so Bento refuses a local unarchive there.
-    _, threads, _ = store.upsert_messages(
-        "you@example.com",
-        [
-            IngestMessage(
-                source="gmail", source_message_id="g1", from_address="a@b.com", subject="hi", source_thread_id="G1"
-            )
-        ],
-    )
+def test_unarchive_is_refused_where_nothing_could_put_the_thread_back(store: Store) -> None:
+    # A Gmail thread with no Gmail id can't be moved there, so the next inbox sweep would only take it out again.
+    unnamed = IngestMessage(source="gmail", from_address="a@b.com", subject="hi", body_text="x")
+    _, threads, _ = store.upsert_messages("you@example.com", [unnamed])
     assert store.perform_action("unarchive", next(iter(threads))) is None
 
 

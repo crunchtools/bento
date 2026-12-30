@@ -26,6 +26,7 @@ from ._constants import (
     _THREAD_PAGE_NEWEST_SQL,
     _THREAD_ROW_SELECT,
     _VISIBLE_THREAD,
+    _WOKE_AT,
     _YMK_REQUEST_THREADS,
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
@@ -482,6 +483,15 @@ class InboxMixin(_Base):
                 + " AND message_id IN (SELECT mid FROM _inbox_truth)",
                 [now, account, source, floor] if add_floored else [now, account, source],
             ).rowcount
+            # A Gmail thread Scott just moved back to the inbox stays there while that change is on its way,
+            # as this read may predate it.
+            returning = (
+                " AND thread_id NOT IN (SELECT thread_id FROM actions WHERE action = 'unarchive'"
+                " AND (state IN ('queued', 'sent')"
+                " OR (state = 'done' AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))))"
+                if source == "gmail"
+                else ""
+            )
             removed = 0
             if remove:
                 removed = self._conn.execute(
@@ -493,7 +503,7 @@ class InboxMixin(_Base):
                     # A note-to-self / self-DM is in the inbox on its own identity, not because a sweep
                     # saw it (Slack's "to:me" union never matches a self-DM), so it must never be swept
                     # out. Scott still archives it the normal way (that sets in_inbox=0 directly). (a2813)
-                    f" AND NOT {_CHAT_SELF_ROW}",
+                    f" AND NOT {_CHAT_SELF_ROW}" + returning,
                     [now, account, source, floor],
                 ).rowcount
             # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels
@@ -839,13 +849,26 @@ class InboxMixin(_Base):
     #: One thread's change instant: the newer of its latest message's time and its last inbox-
     #: membership change. ``m`` is the latest-message row (the _THREAD_ROW_SELECT / tombstone
     #: correlated subquery already pins one row per thread), so this reflects both new mail (a newer
-    #: row) and an archive/trash (inbox_changed_at bumped on every row, the latest included).
-    _CHANGE_INSTANT = "max(COALESCE(NULLIF(m.ts_utc, ''), m.received_at), m.inbox_changed_at)"
+    #: row) and an archive/trash (inbox_changed_at bumped on every row, the latest included). A snooze
+    #: that has run out changes the thread too, at the moment it did: nothing writes a row then, so
+    #: without it an open page never learned that the thread was back (a2821).
+    _CHANGE_INSTANT = f"max(COALESCE(NULLIF(m.ts_utc, ''), m.received_at), m.inbox_changed_at, {_WOKE_AT})"
 
     #: How many threads one GET /api/sync page delivers. The feed is keyset-paginated on the change
     #: instant, so a reset or a large backlog comes in pages rather than one unbounded response, and
     #: the per-page detail load is bounded to this many threads (no unbounded N+1).
     _SYNC_PAGE = 200
+
+    def _latest_wake_locked(self, accounts: list[str] | None) -> str:
+        """When the most recent of these accounts' finished snoozes ran out, '' for none. Part of the
+        feed's high-water mark, so a woken thread is reported once. The caller holds the lock."""
+        row = self._conn.execute(
+            "SELECT MAX(s.until) FROM snoozes s WHERE s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+            " AND EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = s.thread_id"
+            " AND (? OR m.account IN (SELECT value FROM json_each(?))))",
+            (accounts is None, json.dumps(accounts or [])),
+        ).fetchone()
+        return str(row[0] or "")
 
     def sync_cursor(self, accounts: list[str] | None = None) -> str:
         """The change feed's high-water mark: the newest change instant across the given accounts'
@@ -871,7 +894,8 @@ class InboxMixin(_Base):
                 f"SELECT MAX(deleted_at) FROM thread_tombstones{clause}",  # noqa: S608 -- same bound-placeholder clause
                 params,
             ).fetchone()
-        return max(str(row[0] or ""), str(tomb[0] or ""))
+            woke = self._latest_wake_locked(accounts)
+        return max(str(row[0] or ""), str(tomb[0] or ""), woke)
 
     def sync_delta(
         self,
@@ -955,7 +979,7 @@ class InboxMixin(_Base):
                     f" WHERE account IN ({account_ph})",
                     accounts,
                 ).fetchone()
-                next_cursor = max(str(caught[0] or ""), str(tomb_hw[0] or ""))
+                next_cursor = max(str(caught[0] or ""), str(tomb_hw[0] or ""), self._latest_wake_locked(accounts))
             upserts: list[ThreadRow] = []
             if upsert_ids:
                 id_ph = ",".join("?" for _ in upsert_ids)

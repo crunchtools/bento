@@ -28,6 +28,7 @@ from ._helpers import (
     _raw_source_labels,
     _resolve_chat_removal_floor,
     _str_param,
+    _strings,
 )
 
 if TYPE_CHECKING:
@@ -156,6 +157,8 @@ class SyncMixin(_Base):
         raw_messages = payload.get("messages", [])
         if not isinstance(raw_messages, list):
             return _json(400, {"error": "messages must be a list"}, origin)
+        copies = self._store.gmail_copies(account)  # Bento lists the originals already
+        raw_messages = [m for m in raw_messages if not (isinstance(m, dict) and str(m.get("gmail_draft_id")) in copies)]
         try:
             messages = [IngestMessage.from_json(item, default_source) for item in raw_messages]
         except (TypeError, ValueError) as exc:
@@ -483,6 +486,38 @@ class SyncMixin(_Base):
         log.info("drafts-truth %s: +%d, -%d, from a %d-id sweep", account, added, removed, len(ids))
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
 
+    def _gmail_folders(self, origin: str | None, body: bytes) -> Response:
+        """Which of Spam, Trash and Sent Gmail has each message in, from a full read:
+        {account, folders: {message hex: [folder, ...]}, reminders: [message hex, ...]}, where reminders
+        are the ones Gmail labels as snooze reminders, which are not mail and are taken out. Replies
+        {changed, check, reminders, ghosts}: check lists messages whose folder is in doubt and wasn't covered,
+        reminders ones that look like a reminder, and ghosts his own that may be a draft Gmail no longer has,
+        for the extension to look up. It posts those back too: gone for the ones Gmail no longer has, which are
+        removed, and here for the ones it does."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account = parsed.get("account")
+        raw_folders = parsed.get("folders")
+        if not isinstance(account, str) or not account or not isinstance(raw_folders, dict):
+            return _json(400, {"error": "account and folders are required"}, origin)
+        folders = {hex_id: names for hex_id, names in raw_folders.items() if isinstance(names, list)}
+        floor = self._window_since_for(account)
+        changed, check = self._store.set_gmail_folders(account, folders, floor=floor)
+        here = [hex_id for hex_id, names in folders.items() if "Sent" in names] + _strings(parsed.get("here"))
+        self._store.note_gmail_shown(here)
+        log.info("gmail folders: %d change(s) from %d message(s), %d to check", changed, len(folders), len(check))
+        removed = self._store.remove_gmail_reminders(account, _strings(parsed.get("reminders")))
+        candidates = self._store.gmail_reminder_candidates(account)
+        if removed or candidates:
+            log.info("gmail reminders: removed %d, %d more to confirm", removed, len(candidates))
+        removed = self._store.remove_gmail_ghosts(account, _strings(parsed.get("gone")), floor=floor)
+        ghosts = self._store.gmail_ghost_candidates(account, floor=floor)
+        if removed or ghosts:
+            log.info("gmail former drafts: removed %d, %d more to confirm", removed, len(ghosts))
+        reply = {"changed": changed, "check": check, "reminders": candidates, "ghosts": ghosts}
+        return _json(200, reply, origin)
+
     def _diag(self, origin: str | None, body: bytes) -> Response:
         """Accept a small privacy-safe diagnostics report from the extension (no message
         content), log a one-line summary of whatever keys it carried, and acknowledge. Nothing
@@ -573,7 +608,10 @@ class SyncMixin(_Base):
         return _json(200, self._store.gmail_labels_to_learn(account))
 
     def _gmail_label_ids(self, origin: str | None, body: bytes) -> Response:
-        """The extension reports Gmail label ids it learned for one account: {account, label_ids}."""
+        """The extension reports Gmail label ids it learned for one account: {account, label_ids}, where
+        label_ids is {label path: '^x_N'}. Replies {recorded, offered}: offered is how many ids came in,
+        recorded how many matched one of the account's Gmail labels and were stored, so recorded is the
+        lower number whenever Gmail has a label Bento doesn't."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -581,8 +619,8 @@ class SyncMixin(_Base):
         label_ids = parsed.get("label_ids")
         if not isinstance(account, str) or not account or not isinstance(label_ids, dict):
             return _json(400, {"error": "account and label_ids are required"}, origin)
-        self._store.record_account_gmail_label_ids(account, label_ids)
-        return _json(200, {"recorded": len(label_ids)}, origin)
+        accepted = self._store.record_account_gmail_label_ids(account, label_ids)
+        return _json(200, {"recorded": accepted, "offered": len(label_ids)}, origin)
 
     def _sync_request(self, origin: str | None) -> Response:
         """A phone Refresh: wake the extension and wait briefly for it to finish a scrape."""

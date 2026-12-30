@@ -411,6 +411,18 @@ body { margin: 0; }
   font-style: italic;
 }
 
+.bento-msg__files { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+.bento-msg__file {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  border-radius: 1rem;
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---- Settings form ------------------------------------------------------- */
 .bento-settings-form { max-width: 36rem; }
 .bento-settings__status {
@@ -622,6 +634,13 @@ body { margin: 0; }
 }
 .bento-picker__check { inline-size: 1rem; block-size: 1rem; margin: 0; flex: 0 0 auto; cursor: pointer; }
 .bento-picker__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bento-picker__hint {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  padding-inline-start: var(--pf-t--global--spacer--sm, 0.5rem);
+  font-size: var(--pf-t--global--font--size--xs, 0.75rem);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
 
 .bento-picker__head {
   display: flex;

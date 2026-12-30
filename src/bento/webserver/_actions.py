@@ -236,9 +236,26 @@ class ActionsMixin(_Base):
                 summary = self._store.complete_send(
                     raw_id, bool(item.get("ok")), error if isinstance(error, str) else ""
                 )
+                if item.get("copy_gone") is True and not item.get("ok"):
+                    self._store.forget_gmail_copy(raw_id)
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)
+
+    def _gmail_drafts_report(self, origin: str | None, body: bytes) -> Response:
+        """What became of one Gmail copy of a draft: {id, turn, outcome, stamp_ms, error}. See
+        store.settle_gmail_draft for the outcomes."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        numbers = [n for n in map(parsed.get, ("id", "turn", "stamp_ms")) if isinstance(n, int)]
+        outcome = parsed.get("outcome")
+        if not isinstance(outcome, str) or len(numbers) != 3:
+            return _json(400, {"error": "id, turn, stamp_ms and outcome are required"}, origin)
+        copy_id, turn, stamp_ms = numbers
+        known = self._store.settle_gmail_draft(copy_id, turn, outcome, stamp_ms)
+        log.info("gmail draft copy %d: %s%s", copy_id, outcome, f" ({parsed['error']})" if parsed.get("error") else "")
+        return _json(200, {"recorded": known}, origin)
 
     _ACTION_NAMES = (
         "archive",

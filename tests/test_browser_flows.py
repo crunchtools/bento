@@ -135,6 +135,7 @@ def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) ->
         "playwright.config.cjs",
         "bootstrap.cjs",
         "flows.spec.cjs",
+        "gmail.spec.cjs",
     ):
         src = BROWSER_DIR / name
         if src.exists():
@@ -143,6 +144,7 @@ def test_everyday_flows(bento_server: tuple[str, Path, Path], tmp_path: Path) ->
     env = dict(os.environ)
     env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"  # we supply Chromium via @sparticuz, not the CDN
     env["BENTO_BASE_URL"] = base_url
+    env["BENTO_EXTENSION_DIR"] = str(REPO_ROOT / "extension" / "chrome")
     # The offline "new deploy" flow writes a marker into the served web dir to force a fresh shell.
     env["BENTO_WEB_DIR"] = str(web_copy)
 
