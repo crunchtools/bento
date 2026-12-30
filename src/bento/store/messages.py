@@ -536,7 +536,6 @@ class MessagesMixin(_Base):
                         inbox_reason,
                         inbox_changed_at,
                         1 if became_self_addressed else unread,
-
                         reactions,
                         chip,
                         permalink,
