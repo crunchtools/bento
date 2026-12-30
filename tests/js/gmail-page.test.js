@@ -496,6 +496,7 @@ test("a refused change keeps its own outcome when the look afterwards fails too"
   assert.ok(page.lists.length > 1); // it did look
   assert.deepEqual([r.ok, r.retry, r.error], [false, undefined, refused.error]);
   assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] } });
+});
 
 test("once Bento has changed mail, rows drawn before it are not read as Gmail's word", async () => {
   const gmail = gmailPage({ mail: conversation("^i"), find: () => true });
