@@ -1665,6 +1665,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   // time it opens a conversation), so it never accumulated and the walk never fired (a2795 M22, Prime live-QE).
   var REQUESTS_WALK_INTERVAL_MS = 10 * 60 * 1000;
   var REQUESTS_WALK_TS_KEY = "bentoMsgrRequestsWalkAt";
+  var MSGR_RETURN_PATH_KEY = "bentoMsgrReturnPath"; // where a walk started, so a reload mid-walk can return there
+  var MSGR_WALK_PENDING_KEY = "bentoMsgrWalkPending"; // a requests walk is in flight across the /requests/ navigation
   // Scott's Messenger tab is ALWAYS a background tab, where Chrome's intensive timer throttling clamps a chained
   // setTimeout (depth >= 5) to ~once a MINUTE after 5 minutes hidden. Every poll below is such a chain, so one
   // walk-back pass stretched to tens of minutes -- past the watchdog, which freed ``backfilling`` mid-pass so the
@@ -1929,6 +1931,33 @@ function bentoMsgrReactionItem(menu, emoji) {
     try { a.click(); } catch (e) { void e; }
     if (a.remove) a.remove();
   }
+  // /requests/ and /archived/ are FULL navigations on messenger.com, so the content script that navigated there
+  // is destroyed -- a reload (Scott's, or the extension's self-reload), or the requests walk's own navigation,
+  // can leave the fresh script sitting on one of those views, which has NO Chats list, so every backfill tick
+  // gates on reason 4 for good: the tab is stranded (a2795 M22, Prime live). A walk persists where it started so
+  // the fresh script can return there; rescueStrandedView is the fallback that puts any other stranded tab back
+  // on the chat list.
+  function persistReturnPath(p) {
+    try { sessionStorage.setItem(MSGR_RETURN_PATH_KEY, p || "/"); } catch (e) { void e; }
+  }
+  function clearReturnPath() {
+    try { sessionStorage.removeItem(MSGR_RETURN_PATH_KEY); } catch (e) { void e; }
+  }
+  function requestsWalkPending() {
+    try { return sessionStorage.getItem(MSGR_WALK_PENDING_KEY) === "1"; } catch (e) { void e; return false; }
+  }
+  // Return a tab stranded on /requests/ or /archived/ to the chat list -- the persisted start, else "/" -- but
+  // only when it is safe: no Bento action is mid-flight, no requests walk is mid-resume (that returns on its own),
+  // and Scott isn't looking. Returns true if it navigated.
+  function rescueStrandedView() {
+    var stranded = location.pathname.indexOf("/requests") === 0 || location.pathname.indexOf("/archived") === 0;
+    if (!stranded || actionBusy || requestsWalkPending() || userViewing()) return false;
+    var back = "";
+    try { back = sessionStorage.getItem(MSGR_RETURN_PATH_KEY) || ""; } catch (e) { void e; }
+    clearReturnPath();
+    navTo(back && back.indexOf("/requests") !== 0 && back.indexOf("/archived") !== 0 ? back : "/");
+    return true;
+  }
   function archivedRowAnchor(cid) {
     var anchors = document.querySelectorAll('a[href*="/archived/t/"]');
     for (var i = 0; i < anchors.length; i++) {
@@ -1958,7 +1987,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         // the same tick (before the route lands) always missed and resolved null -> code 3 (Prime live-QE).
         if (!archivedViewReady()) {
           if (++ready >= ARCHIVED_READY_TICKS) { resolve(null); return; }
-          setTimeout(reach, BACKFILL_SETTLE_MS);
+          bgTick(BACKFILL_SETTLE_MS).then(reach);
           return;
         }
         var a = archivedRowAnchor(cid);
@@ -1969,7 +1998,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         }
         hops++;
         if (el) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
-        setTimeout(reach, BACKFILL_SETTLE_MS);
+        bgTick(BACKFILL_SETTLE_MS).then(reach);
       })();
     });
   }
@@ -1982,6 +2011,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   // grid other actions need).
   function driveUnarchive(cid, control, dryRun) {
     var startPath = location.pathname + location.search;
+    if (location.pathname.indexOf("/archived") !== 0) persistReturnPath(startPath); // reload-safety before navTo
     return waitArchivedRow(cid).then(function (a) {
       var row = a && a.closest ? a.closest('[role="row"]') : null;
       if (!row) return archivedViewReady() ? (dryRun ? 1 : 0) : 3; // row absent on a rendered list = already done
@@ -1991,30 +2021,35 @@ function bentoMsgrReactionItem(menu, emoji) {
         });
       } catch (e) { void e; }
       return new Promise(function (resolve) {
-        setTimeout(function () {
+        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
           var more = controlMatching(row, /^\s*more options for /i);
           if (!more || !realClick(more)) { resolve(4); return; }
-          setTimeout(function () {
+          bgTick(APPLY_MENU_SETTLE_MS).then(function () {
             var menu = q(document, '[role="menu"]');
             var item = menu ? controlMatching(menu, control.label, control.exclude) : null;
             if (!item) { closeMenu(); resolve(menu ? 2 : 4); return; }
             if (dryRun) { closeMenu(); resolve(1); return; } // found + label-checked, never click on dry-run
             resolve(realClick(item) ? 0 : 4);
-          }, APPLY_MENU_SETTLE_MS);
-        }, APPLY_MENU_SETTLE_MS);
+          });
+        });
       });
     }).then(function (code) {
       if (location.pathname.indexOf("/archived") === 0 && startPath.indexOf("/archived") !== 0) {
         navTo(startPath || "/"); // don't leave the tab parked on /archived/
       }
+      clearReturnPath(); // returned on its own; drop the reload safety-net
       return code;
     });
   }
 
-  // Return Scott to the conversation that was open when the sweep began (or leave the list view when none
-  // was). Clicks only that conversation's row.
+  // Return Scott to the conversation that was open when the sweep began. When none was open (he was on the chat
+  // list), the sweep's conversation-opens have left the tab on the last one, so navigate back to "/" to put the
+  // list back where he left it -- reported as restored (a2795 M22: restored=0 was this no-conversation case).
   function restoreConv(cid) {
-    if (!cid) return Promise.resolve(false);
+    if (!cid) {
+      if (openConvId()) navTo("/"); // a sweep opened chats off the list view -> return to the list
+      return Promise.resolve(true);
+    }
     var a = convAnchor(cid);
     if (!a) return Promise.resolve(false);
     try { a.click(); } catch (e) { void e; return Promise.resolve(false); }
@@ -2089,9 +2124,6 @@ function bentoMsgrReactionItem(menu, emoji) {
       return !last || Date.now() - last >= REQUESTS_WALK_INTERVAL_MS;
     } catch (e) { void e; return true; } // storage blocked -> don't let that permanently suppress the walk
   }
-  function markRequestsWalked() {
-    try { window.localStorage.setItem(REQUESTS_WALK_TS_KEY, String(Date.now())); } catch (e) { void e; }
-  }
   // Counts-only diag: whether the walk ran (posted/complete/count) or WHY it was skipped (a numeric reason, so
   // a run that never fires is diagnosable): 3 Scott viewing, 7 not due yet.
   function requestsWalkDiag(fields) {
@@ -2111,39 +2143,55 @@ function bentoMsgrReactionItem(menu, emoji) {
       function () { void chrome.runtime.lastError; }
     );
   }
-  // Navigate to /requests/ (only while Scott is away -- it moves his view), walk both tabs, post the authoritative
-  // {cid: class} map (complete only when BOTH tabs settled, so a partial walk never clears), and restore the tab.
-  function bentoMsgrRequestsWalk() {
-    if (userViewing()) return Promise.resolve({ posted: false });
-    var startPath = location.pathname + location.search;
-    function restore() {
-      if (location.pathname.indexOf("/requests") === 0) {
-        navTo(startPath && startPath.indexOf("/requests") !== 0 ? startPath : "/");
-      }
+  // Start a requests walk. /requests/ is a FULL navigation on messenger.com, so THIS script dies the moment we
+  // go there; the walk itself runs in the fresh script that loads on /requests/ (resumeRequestsWalk). So persist
+  // the intent and where to return, mark the slot (a failed resume won't re-trigger for the interval), beacon it,
+  // then navigate. Only ever called while Scott is away (a2795 M22, Prime live).
+  function triggerRequestsWalk() {
+    // Claim the cadence slot now (a failed resume won't re-trigger for the interval).
+    try { window.localStorage.setItem(REQUESTS_WALK_TS_KEY, String(Date.now())); } catch (e) { void e; }
+    persistReturnPath(location.pathname + location.search);
+    try { sessionStorage.setItem(MSGR_WALK_PENDING_KEY, "1"); } catch (e) { void e; }
+    requestsWalkDiag({ started: 1 }); // a started with no later posted localises a walk that died mid-/requests/
+    navTo("/requests/");
+  }
+
+  // Resume a pending requests walk in the fresh script the /requests/ navigation loaded. Waits for the grid (tab
+  // switches within /requests/ are same-page, so this script survives them), walks both tabs, posts the
+  // authoritative {cid: class} map (complete only when BOTH settled), then returns to the saved path. Every wait
+  // is bgTick-bounded and it ALWAYS clears the intent, so the tab is never left stranded. No-op unless a walk is
+  // pending, we are on /requests/, and Scott isn't looking.
+  function resumeRequestsWalk() {
+    if (!requestsWalkPending() || location.pathname.indexOf("/requests") !== 0) return;
+    var back = "";
+    try { back = sessionStorage.getItem(MSGR_RETURN_PATH_KEY) || ""; } catch (e) { void e; }
+    function finishWalk(fields, goBack) {
+      try { sessionStorage.removeItem(MSGR_WALK_PENDING_KEY); } catch (e) { void e; }
+      clearReturnPath();
+      requestsWalkDiag(fields);
+      if (goBack) navTo(back && back.indexOf("/requests") !== 0 ? back : "/");
     }
-    if (location.pathname.indexOf("/requests") !== 0) navTo("/requests/");
-    return new Promise(function (resolve) {
-      var ready = 0;
-      (function reach() {
-        if (userViewing()) { restore(); resolve({ posted: false }); return; } // Scott came back -- bail and restore
-        var rendered = location.pathname.indexOf("/requests") === 0
-          && !!(requestsGrid() || q(document, '[role="tablist"]')) && !requestsBusy();
-        if (!rendered) {
-          if (++ready >= REQUESTS_READY_TICKS) { restore(); resolve({ posted: false }); return; }
-          bgTick(BACKFILL_SETTLE_MS).then(reach);
-          return;
-        }
-        var map = Object.create(null);
-        walkRequestTab("you may know", "request", map).then(function (ok1) {
-          return walkRequestTab("spam", "spam", map).then(function (ok2) {
-            var complete = !!(ok1 && ok2);
-            postMessengerRequestsReconcile(map, complete);
-            restore();
-            resolve({ posted: true, complete: complete, count: Object.keys(map).length });
-          });
+    // Scott is looking at /requests/ now: drop the intent and leave him be (don't yank his view). If he leaves
+    // while the tab is still here, rescueStrandedView takes it home.
+    if (userViewing()) { finishWalk({ skipped: 3 }, false); return; }
+    var ready = 0;
+    (function reach() {
+      if (userViewing()) { finishWalk({ skipped: 3 }, false); return; }
+      var rendered = !!(requestsGrid() || q(document, '[role="tablist"]')) && !requestsBusy();
+      if (!rendered) {
+        if (++ready >= REQUESTS_READY_TICKS) { finishWalk({ posted: 0 }, true); return; } // never rendered -> go back
+        bgTick(BACKFILL_SETTLE_MS).then(reach);
+        return;
+      }
+      var map = Object.create(null);
+      walkRequestTab("you may know", "request", map).then(function (ok1) {
+        return walkRequestTab("spam", "spam", map).then(function (ok2) {
+          var complete = !!(ok1 && ok2);
+          postMessengerRequestsReconcile(map, complete);
+          finishWalk({ posted: 1, complete: complete ? 1 : 0, count: Object.keys(map).length }, true);
         });
-      })();
-    });
+      });
+    })();
   }
 
   // Counts-only gate diag: WHY a backfill tick did or didn't run, so a sweep that never fires is
@@ -2183,6 +2231,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     // -1 = proceed. An action running in this tab holds the backfill: a sweep that navigated away mid-action
     // would close the row menu / swap the open thread and break the write (a2795 live-QE #17).
     var reason = backfilling ? 1 : walkingBack ? 2 : userViewing() ? 3 : !listLinks().length ? 4 : actionBusy ? 6 : -1;
+    // A tick that finds no list because the tab is stranded on /requests/ or /archived/ (a reload landed there)
+    // navigates back to the chat list, so the next tick runs normally rather than gating on reason 4 forever.
+    if (reason === 4 && rescueStrandedView()) { backfillGate(4, 0); return; }
     if (reason >= 0) { backfillGate(reason, listLinks().length); return; }
     backfilling = true; // reserve locally so overlapping ticks don't double-claim
     backfillStartedAt = Date.now();
@@ -2233,10 +2284,11 @@ function bentoMsgrReactionItem(menu, emoji) {
         // The walk navigates to /requests/ and back, so it is rate-limited and always logs why it skipped.
         if (userViewing()) { requestsWalkDiag({ skipped: 3 }); return undefined; }
         if (!requestsWalkDue()) { requestsWalkDiag({ skipped: 7 }); return undefined; }
-        markRequestsWalked(); // claim the slot before walking so a next tick doesn't double-walk /requests/
-        return bentoMsgrRequestsWalk().then(function (rw) {
-          requestsWalkDiag({ posted: rw.posted ? 1 : 0, complete: rw.complete ? 1 : 0, count: rw.count || 0 });
-        });
+        // Navigating to /requests/ reloads the content script (full navigation), so the walk can't run here; it
+        // runs in the fresh script via resumeRequestsWalk. This only persists the intent and navigates -- THIS
+        // script is about to be torn down (a2795 M22, Prime live).
+        triggerRequestsWalk();
+        return undefined;
       });
     }).then(function () { backfilling = false; }, function (err) {
       backfilling = false;
@@ -2252,6 +2304,11 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
   setInterval(runBackfill, BACKFILL_INTERVAL_MS);
   setTimeout(runBackfill, 15000); // a first gate diag ~15s after load, not a minute and a half later
+  // This fresh script may be the one the requests-walk navigation loaded onto /requests/: resume the walk (read
+  // both tabs, post, return) if one is pending. Otherwise a reload may have stranded the tab on /requests/ or
+  // /archived/ -- take it back to the chat list. A just-loaded tab isn't throttled yet, so this 3s timer fires on
+  // time; resumeRequestsWalk's own waits are bgTick-bounded from there (a2795 M22, Prime live).
+  setTimeout(function () { resumeRequestsWalk(); rescueStrandedView(); }, 3000);
 
   // --- Write channel: the conversation's own row menu (archive / mark-unread / mute) ---------------
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
@@ -2345,9 +2402,9 @@ function bentoMsgrReactionItem(menu, emoji) {
         resolve(6);
         return;
       }
-      setTimeout(tryStep, APPLY_MENU_SETTLE_MS);
+      bgTick(APPLY_MENU_SETTLE_MS).then(tryStep);
     }
-    setTimeout(tryStep, APPLY_MENU_SETTLE_MS);
+    bgTick(APPLY_MENU_SETTLE_MS).then(tryStep);
   }
 
   // Drive one conversation's row-menu action, resolving a result CODE: 0 clicked, 1 found-not-clicked
@@ -2370,10 +2427,10 @@ function bentoMsgrReactionItem(menu, emoji) {
         });
       } catch (e) { void e; }
       return new Promise(function (resolve) {
-        setTimeout(function () {
+        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
           var more = controlMatching(row, /^\s*more options for /i);
           if (!more || !clickControl(more)) { resolve(4); return; }
-          setTimeout(function () {
+          bgTick(APPLY_MENU_SETTLE_MS).then(function () {
             var menu = q(document, '[role="menu"]');
             var item = menu ? controlMatching(menu, control.label, control.exclude) : null;
             if (!item) { closeMenu(); resolve(menu ? 2 : 4); return; }
@@ -2384,14 +2441,14 @@ function bentoMsgrReactionItem(menu, emoji) {
             if (!control.confirm) { resolve(0); return; }
             // A confirm-gated action (Delete chat): actuate the follow-up dialog's button, bounded. The
             // dry-run path above never reaches here, so a destructive confirm is only ever clicked for real.
-            setTimeout(function () {
+            bgTick(APPLY_MENU_SETTLE_MS).then(function () {
               var dialog = q(document, '[role="dialog"]');
               var btn = dialog ? controlMatching(dialog, control.confirm) : null;
               if (!btn) { closeMenu(); resolve(6); return; } // the menu item clicked but the confirm didn't appear
               resolve(clickControl(btn) ? 0 : 6);
-            }, APPLY_MENU_SETTLE_MS);
-          }, APPLY_MENU_SETTLE_MS);
-        }, APPLY_MENU_SETTLE_MS);
+            });
+          });
+        });
       }).then(function (code) { restoreScroll(); return code; });
     });
   }
@@ -2522,11 +2579,11 @@ function bentoMsgrReactionItem(menu, emoji) {
         ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
           try { art.dispatchEvent(new MouseEvent(t, { bubbles: true })); } catch (e) { void e; }
         });
-        setTimeout(function () {
+        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
           var btn = controlMatching(art, /^\s*reply\b/i); // "Reply" or "Reply to <name>", not "Replying"
           if (!btn || !clickControl(btn)) { resolve({ ok: false, error: "Messenger reply control not found" }); return; }
-          setTimeout(function () { typeAndSend().then(resolve); }, APPLY_MENU_SETTLE_MS);
-        }, APPLY_MENU_SETTLE_MS);
+          bgTick(APPLY_MENU_SETTLE_MS).then(function () { typeAndSend().then(resolve); });
+        });
       });
     }
     function typeAndSend() {
@@ -2543,12 +2600,12 @@ function bentoMsgrReactionItem(menu, emoji) {
           ["keydown", "keypress", "keyup"].forEach(function (t) {
             box.dispatchEvent(new KeyboardEvent(t, { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 }));
           });
-          setTimeout(function () {
+          bgTick(900).then(function () {
             var after = bentoMsgrNormText((messengerComposer() || {}).innerText || "");
             resolve(after ? { ok: false, error: "Messenger did not accept the send (composer not cleared)" } : { ok: true, error: "" });
-          }, 900);
+          });
         }
-        setTimeout(function () {
+        bgTick(400).then(function () {
           if (bentoMsgrComposerLanded(before, box.innerText || box.textContent || "", body)) { pressEnter(); return; }
           // execCommand didn't land: dispatch a beforeinput insertText intent, which Lexical also honours,
           // with the box contents still selected so it replaces rather than appends (a2795 C01 fallback).
@@ -2556,13 +2613,13 @@ function bentoMsgrReactionItem(menu, emoji) {
             selectComposerContents(box);
             box.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: body, bubbles: true, cancelable: true }));
           } catch (e) { void e; }
-          setTimeout(function () {
+          bgTick(300).then(function () {
             if (!bentoMsgrComposerLanded(before, box.innerText || box.textContent || "", body)) {
               resolve({ ok: false, error: "text did not land in the Messenger composer" }); return;
             }
             pressEnter();
-          }, 300);
-        }, 400);
+          });
+        });
       });
     }
     // M03 new message: no existing conversation, only a recipient NAME. Live New-message DOM (confirmed in
@@ -2595,13 +2652,13 @@ function bentoMsgrReactionItem(menu, emoji) {
           if (!field) {
             waited += NEW_CHAT_POLL_MS;
             if (waited >= NEW_CHAT_FIELD_WAIT_MS) { fail(resolve, "Messenger recipient search not found"); return; }
-            setTimeout(awaitField, NEW_CHAT_POLL_MS);
+            bgTick(NEW_CHAT_POLL_MS).then(awaitField);
             return;
           }
           field.focus();
           field.value = recipient;
           field.dispatchEvent(new Event("input", { bubbles: true }));
-          setTimeout(function () {
+          bgTick(LIST_WALK_SETTLE_MS).then(function () {
             var box = q(document, '[role="listbox"]');
             var opts = box ? box.querySelectorAll('[role="option"]') : [];
             var matches = [];
@@ -2613,13 +2670,13 @@ function bentoMsgrReactionItem(menu, emoji) {
               fail(resolve, "no single exact Messenger match for the recipient");
               return;
             }
-            setTimeout(function () {
+            bgTick(APPLY_MENU_SETTLE_MS).then(function () {
               typeAndSend().then(function (r) {
                 if (!r || !r.ok) abortDraft();
                 resolve(r);
               }, function () { fail(resolve, "could not send the new Messenger chat"); });
-            }, APPLY_MENU_SETTLE_MS);
-          }, LIST_WALK_SETTLE_MS);
+            });
+          });
         })();
       });
     }
@@ -2687,10 +2744,10 @@ function bentoMsgrReactionItem(menu, emoji) {
     // second Escape if the menu is still visible (the stuck-picker bug). Resolves with the computed result.
     function settle(resolve, result, ok, error) {
       closeMenu();
-      setTimeout(function () {
+      bgTick(APPLY_MENU_SETTLE_MS).then(function () {
         if (reactionsMenu()) closeMenu();
         resolve({ ok: ok, result: result, error: error || "" });
-      }, APPLY_MENU_SETTLE_MS);
+      });
     }
     function doReact() {
       var art = findArticleByMid(cid, smid);
@@ -2699,10 +2756,10 @@ function bentoMsgrReactionItem(menu, emoji) {
         ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
           try { art.dispatchEvent(new MouseEvent(t, { bubbles: true })); } catch (e) { void e; }
         });
-        setTimeout(function () {
+        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
           var btn = controlMatching(art, /^\s*react with an emoji\s*$/i);
           if (!btn || !clickControl(btn)) { settle(resolve, 4, false, "react control not found"); return; }
-          setTimeout(function () {
+          bgTick(APPLY_MENU_SETTLE_MS).then(function () {
             var found = bentoMsgrReactionItem(reactionsMenu(), emoji);
             if (!found) { settle(resolve, 3, false, "reaction not offered"); return; }
             if (remove) {
@@ -2710,19 +2767,19 @@ function bentoMsgrReactionItem(menu, emoji) {
               if (dry) { settle(resolve, 1, true, ""); return; } // found our checked reaction, no click
               if (!clickControl(found.item)) { settle(resolve, 3, false, "could not click the reaction"); return; }
               // Confirm the pill is gone before reporting success (Messenger toggled it off).
-              setTimeout(function () {
+              bgTick(APPLY_REACT_VERIFY_MS).then(function () {
                 var still = findArticleByMid(cid, smid);
                 var gone = (still ? articleReactions(still) : "").indexOf(emoji) === -1;
                 settle(resolve, gone ? 8 : 10, gone, gone ? "" : "reaction still shown after removal");
-              }, APPLY_REACT_VERIFY_MS);
+              });
               return;
             }
             if (found.checked) { settle(resolve, 2, true, ""); return; } // add: already reacted -> never unreact
             if (dry) { settle(resolve, 1, true, ""); return; } // found + verified, no click
             var ok = clickControl(found.item);
             settle(resolve, ok ? 0 : 3, ok, ok ? "" : "could not click the reaction");
-          }, APPLY_MENU_SETTLE_MS);
-        }, APPLY_MENU_SETTLE_MS);
+          });
+        });
       });
     }
     return withOpenConversation(cid, doReact, function () {
