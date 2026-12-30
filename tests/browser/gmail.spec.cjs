@@ -12,8 +12,9 @@ const DRAFT = { id: 1, kind: "reply", source: "gmail", account: "me@x.com", gmai
   to: "ann@x.com", cc: "", subject: "Re: Plans", body: "Sounds good" };
 
 // Runs in the page. ``open`` is the draft already in the conversation's reply box; ``stuck`` makes the boxes
-// ignore typing; ``swap`` is a wrong suggestion Gmail takes instead of what was typed.
-function standIn({ thread, defaults, open, stuck, swap }) {
+// ignore typing; ``swap`` is a wrong suggestion Gmail takes instead of what was typed; ``fixedSubject`` makes
+// the subject go back to Gmail's own; ``unlisted`` shows the conversation only once a search by date finds it.
+function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }) {
   window.sent = [];
   Object.defineProperty(document, "hidden", { get: () => true });
   document.hasFocus = () => false;
@@ -25,7 +26,7 @@ function standIn({ thread, defaults, open, stuck, swap }) {
   const make = (html) => { const t = document.createElement("template"); t.innerHTML = html; return t.content.firstElementChild; };
   const people = (cell, name) => [...cell.querySelectorAll(`div[name="${name}"] [role="option"]`)].map((c) => c.dataset.hovercardId);
 
-  window.compose = ({ to = [], cc = [], bcc = [], body = "" }, dialog) => {
+  window.compose = ({ to = [], cc = [], bcc = [], subject = "", body = "" }, dialog) => {
     const cell = make(`<div ${dialog ? 'role="dialog"' : ""}><div tabindex="1" class="line"><span email="${to[0] || ""}">x</span></div>
       <span role="link" aria-label="Add Cc recipients">Cc</span>
       ${["to", "cc", "bcc"].map((n) => `<div name="${n}" hidden><div role="listbox"></div></div>`).join("")}
@@ -52,8 +53,11 @@ function standIn({ thread, defaults, open, stuck, swap }) {
     cell.querySelector("[aria-label^='Add Cc']").addEventListener("click", () => { box("cc").hidden = false; typing("cc"); });
     Object.entries({ to, cc, bcc }).forEach(([name, list]) => list.forEach((a) => chip(name, a)));
     cell.querySelector("[g_editable]").innerText = body;
+    const title = cell.querySelector("[name=subjectbox]");
+    title.value = subject;
+    if (fixedSubject) title.addEventListener("input", () => { title.value = subject; });
     cell.querySelector("[data-tooltip='Send']").addEventListener("click", () => {
-      window.sent.push({ to: people(cell, "to"), cc: people(cell, "cc"), body: cell.querySelector("[g_editable]").innerText });
+      window.sent.push({ to: people(cell, "to"), cc: people(cell, "cc"), subject: title.value, body: cell.querySelector("[g_editable]").innerText });
       cell.remove();
     });
     (dialog ? document.body : main).append(cell);
@@ -64,10 +68,15 @@ function standIn({ thread, defaults, open, stuck, swap }) {
     if (open) { window.compose(open); return; }
     for (const kind of ["Reply", "Reply all", "Forward"]) {
       const control = make(`<span class="ams">${kind}</span>`);
-      control.addEventListener("click", () => window.compose(kind === "Forward" ? {} : defaults));
+      control.addEventListener("click", () => window.compose({ subject: "Re: Plans", ...(kind === "Forward" ? {} : defaults) }));
       main.append(control);
     }
   });
+  const listed = main.querySelector("table");
+  if (unlisted) {
+    listed.remove();
+    window.addEventListener("hashchange", () => { if (/after%3A\d+/.test(location.hash) && !main.children.length) main.append(listed); });
+  }
   document.querySelector('[gh="cm"]').addEventListener("click", () => window.compose({}, true));
 }
 
@@ -118,11 +127,23 @@ test("Send is not pressed when Gmail shows anyone else, or its recipients can't 
 });
 
 test("the copy already open in Gmail is sent only while its words and its people are Bento's", async ({ page }) => {
-  const open = { to: ["ann@x.com"], body: DRAFT.body };
+  const open = { to: ["ann@x.com"], subject: "Re: Plans", body: DRAFT.body };
   expect(sentTo(await send(page, { gmail_copy: true }, { open }))).toEqual([[["ann@x.com"], []]]);
   notSent(await send(page, { gmail_copy: true }, { open: { ...open, to: ["old@x.com"] } }), /aren't the ones Bento shows/);
   notSent(await send(page, { gmail_copy: true }, { open: { ...open, cc: ["old@x.com"] } }), /aren't the ones Bento shows/);
   notSent(await send(page, { gmail_copy: true }, { open: { ...open, to: [""] } }), /couldn't read who/);
   notSent(await send(page, { gmail_copy: false }, { open }), /different draft open/);
   expect(await page.locator("[g_editable]").innerText()).toBe(DRAFT.body); // his draft is still there, untouched
+});
+
+test("a message goes with exactly the subject Bento shows, or not at all", async ({ page }) => {
+  for (const kind of ["reply", "forward", "compose"]) {
+    const out = await send(page, { kind, subject: "New plans" });
+    expect([out.result.ok, out.sent[0].subject]).toEqual([true, "New plans"]);
+  }
+  const found = await send(page, { subject: "New plans" }, { unlisted: true }); // no search by that subject finds it
+  expect([found.result.ok, found.sent[0].subject]).toEqual([true, "New plans"]);
+  notSent(await send(page, { subject: "New plans" }, { fixedSubject: true }), /subject in Gmail isn't/);
+  const open = { to: ["ann@x.com"], subject: "Re: Old plans", body: DRAFT.body };
+  notSent(await send(page, { gmail_copy: true }, { open }), /subject in Gmail isn't/);
 });

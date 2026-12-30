@@ -321,12 +321,14 @@ function bentoSamePeople(a, b) {
   return !!a && !!b && a.length === b.length && a.every(function (address) { return bentoHasAddress(b, address); });
 }
 
-// Why a compose must not be sent, or "": ``shown`` is who Gmail has on it, {to, cc, bcc}, each a list or null
-// when it couldn't be read. It has to be exactly who Bento shows, and nobody in Bcc. Pure, node-tested.
-function bentoRecipientProblem(draft, shown) {
+// Why a compose must not be sent, or "": ``shown`` is what Gmail has on it, {to, cc, bcc, subject}, each null
+// when it couldn't be read. It has to be exactly who and what Bento shows, and nobody in Bcc. Pure, node-tested.
+function bentoSendProblem(draft, shown) {
   if (!shown.to || !shown.cc || !shown.bcc) return "Not sent: Bento couldn't read who Gmail would send this to";
   var same = bentoSamePeople(bentoRecipients(draft.to), shown.to) && bentoSamePeople(bentoRecipients(draft.cc), shown.cc);
-  return same && !shown.bcc.length ? "" : "Not sent: the recipients in Gmail aren't the ones Bento shows";
+  if (!same || shown.bcc.length) return "Not sent: the recipients in Gmail aren't the ones Bento shows";
+  return shown.subject !== null && bentoSameText(draft.subject, shown.subject) ? ""
+    : "Not sent: the subject in Gmail isn't the one Bento shows";
 }
 
 // Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
@@ -1758,6 +1760,7 @@ var BENTO_ACTION_LABELS = {
   var CONTROL_SELECTOR = 'span.ams,[role="link"],[role="button"]';
   var COMPOSE_BODY = 'div[aria-label="Message Body"],div[g_editable="true"]';
   var SEND_BUTTON = '[role="button"][data-tooltip^="Send"],[role="button"][aria-label^="Send"]';
+  var SUBJECT_FIELD = 'input[name="subjectbox"]';
   var SEND_CONFIRM_MS = 15000;
   // Never press Send so late that background.js has already told Bento it got no answer (GMAIL_SEND_TIMEOUT_MS).
   var SEND_PREPARE_MS = 40000;
@@ -1880,10 +1883,16 @@ var BENTO_ACTION_LABELS = {
     }
     return clickRow().then(function (opened) {
       if (opened) return { ok: true };
-      var hash = bentoGmailSearchHash(subject);
-      if (!hash) return { why: "the conversation isn't in the Gmail list and the draft has no subject to search for" };
-      location.hash = hash;
-      return waitFor(function () { return conversationRow(hex); }, 8000).then(function (row) {
+      function search(hash) {
+        if (!hash) return Promise.resolve(null);
+        location.hash = hash;
+        return waitFor(function () { return conversationRow(hex); }, 8000);
+      }
+      // By subject, then by when it began, since a reply's subject may have been edited.
+      var began = bentoGmailWindowQuery(hex);
+      return search(bentoGmailSearchHash(subject)).then(function (row) {
+        return row || search(began && "#search/" + encodeURIComponent(began));
+      }).then(function (row) {
         if (!row) return { why: "could not find the conversation in the Gmail tab or by search" };
         return clickRow().then(function (ok2) {
           return ok2 ? { ok: true } : { why: "found the conversation row but it did not open" };
@@ -2022,17 +2031,17 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
-  // Fill the opened compose: exactly the To and Cc Bento shows, the subject for a new message, then the
-  // body, checked to have landed. Resolves "" when filled, else what went wrong.
+  // Fill the opened compose: exactly the To, Cc and subject Bento shows, then the body, checked to have
+  // landed. Resolves "" when filled, else what went wrong. Gmail starts a new conversation for a reply
+  // whose subject is changed, so a subject that already matches is left alone.
   function fillCompose(draft, compose, bodyEl) {
     return setRecipients(compose, "to", bentoRecipients(draft.to)).then(function (toOk) {
       if (!toOk) return "To field not found or not editable (fields: " + fieldLabels(compose) + ")";
       return setRecipients(compose, "cc", bentoRecipients(draft.cc)).then(function (ccOk) {
         if (!ccOk) return "Cc field not found or not editable (fields: " + fieldLabels(compose) + ")";
-        var isNew = draft.kind === "compose";
-        var subject = q(compose, 'input[name="subjectbox"]');
-        if (isNew && draft.subject && !subject) return "Subject field not found";
-        if (isNew && draft.subject) setInputValue(subject, draft.subject);
+        var subject = q(compose, SUBJECT_FIELD);
+        if (!subject) return "Subject field not found";
+        if (!bentoSameText(subject.value, draft.subject)) setInputValue(subject, draft.subject || "");
         var body = draft.body || "";
         setEditableText(bodyEl, body);
         return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(function () {
@@ -2070,8 +2079,9 @@ var BENTO_ACTION_LABELS = {
       var compose = composeWindow(bodyEl, inner);
       return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (filled) {
         // The last look before Send, whoever put the recipients there.
-        var problem = filled || bentoRecipientProblem(draft, {
-          to: shownIn(compose, "to"), cc: shownIn(compose, "cc"), bcc: shownIn(compose, "bcc")
+        var problem = filled || bentoSendProblem(draft, {
+          to: shownIn(compose, "to"), cc: shownIn(compose, "cc"), bcc: shownIn(compose, "bcc"),
+          subject: (q(compose, SUBJECT_FIELD) || { value: null }).value
         }) || (Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
         if (problem) {
           // Close a new-message overlay (Gmail keeps it as a draft) so it can't block the next send.
@@ -2208,7 +2218,7 @@ if (typeof module !== "undefined" && module.exports) {
     gmailSearchHash: bentoGmailSearchHash,
     pickControl: bentoPickControl,
     recipients: bentoRecipients,
-    recipientProblem: bentoRecipientProblem,
+    sendProblem: bentoSendProblem,
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
     isReminder: bentoIsReminder,
