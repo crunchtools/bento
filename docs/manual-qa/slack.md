@@ -26,7 +26,7 @@ Cases marked **write** send something or change something in the account.
 
 **Pass when:** It posts once in your Slack self-DM, and Bento's Sending bubble turns into the real message.
 
-### SL-03: Reply in a channel thread (**write**)
+### SL-03: Reply in a thread (**write**)
 
 1. In your self-DM, start a thread on one of your messages from Slack.
 2. In Bento, reply in that thread.
