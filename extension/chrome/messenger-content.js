@@ -347,13 +347,15 @@ function bentoMsgrWords(s) {
   return String(s || "").normalize("NFC").replace(/[\u200B-\u200D\uFEFF\uFE0F]/g, "").replace(/\s+/g, "");
 }
 
-// Whether a bubble says what ``body`` does. Messenger draws *bold* without its marks and :) as an emoji, so the
-// same letters and digits are enough, and an emoticon on its own is any emoji on its own. Pure.
+// Whether a bubble says what ``body`` does. Messenger draws *bold* without its marks and :) as an emoji, so those are
+// left out on both sides and everything else must match. An emoticon on its own is any emoji on its own. Pure.
 function bentoMsgrSameMessage(bubble, body) {
   if (bentoMsgrWords(bubble) === bentoMsgrWords(body)) return true;
   if (/^[:;=<]\S{1,3}$/.test(bentoMsgrWords(body))) return /^\p{Extended_Pictographic}$/u.test(bentoMsgrWords(bubble));
-  function letters(s) { return String(s || "").normalize("NFC").replace(/[^\p{L}\p{N}]/gu, ""); }
-  return !!letters(body) && letters(bubble) === letters(body);
+  function plain(s) {
+    return bentoMsgrWords(String(s || "").replace(/(^|\s)[:;=<]\S{1,3}(?=\s|$)/g, " ").replace(/[*_~`]|\p{Extended_Pictographic}/gu, ""));
+  }
+  return !!plain(body) && plain(bubble) === plain(body);
 }
 
 // A day label ("Mon"/"Monday", "Dec 20", "Dec 20, YYYY", "12/20/26") to epoch SECONDS, or null. Extends

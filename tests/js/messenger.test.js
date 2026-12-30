@@ -1317,6 +1317,8 @@ test("words: the same words read the same however Messenger's editor spaces and 
 test("sameMessage: a bubble is matched as Messenger draws it, and never by an empty match (a2830)", () => {
   assert.equal(sameMessage("this is bold \u{1F642}", "this is *bold* :)"), true);
   assert.equal(sameMessage("this is bold too", "this is *bold*"), false);
+  assert.equal(sameMessage("great \u{1F600} see you", "great :D see you"), true);
+  assert.equal(sameMessage("hello?", "hello!"), false, "what Messenger doesn't change has to match");
   assert.equal(sameMessage("\u{1F44D}", "\u{1F44D}"), true);
   assert.equal(sameMessage("\u{1F606}", "\u{1F44D}"), false);
   // An emoticon on its own is drawn as an emoji; other punctuation is not, and one emoji is never another.
