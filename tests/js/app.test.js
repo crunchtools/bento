@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -523,4 +523,19 @@ test("viewTabForPaint: a genuinely fresh open takes the account's default tab", 
 test("viewTabForPaint: no AI forces Original regardless of chosen tab or default", () => {
   assert.equal(viewTabForPaint(true, false, "summary", "summary"), "original");
   assert.equal(viewTabForPaint(false, false, "summary", "summary"), "original");
+});
+
+// a2795 media: the thread view drops a mirror's attachment placeholder when it has the image to show instead.
+test("isMediaPlaceholder: matches the image-attachment placeholders a mirror invents", () => {
+  for (const s of ["One image attached", "one photo attached", "3 photos attached", "A sticker attached",
+    "One GIF attached", "One video attached", "  2 images attached  "]) {
+    assert.ok(isMediaPlaceholder(s), s);
+  }
+});
+
+test("isMediaPlaceholder: a real caption, or a non-image attachment, is NOT a placeholder (kept)", () => {
+  for (const s of ["look at this photo!", "One rich content attachment attached", "One file attached",
+    "One voice message attached", "the image is attached to the email", "", "attached"]) {
+    assert.ok(!isMediaPlaceholder(s), s);
+  }
 });

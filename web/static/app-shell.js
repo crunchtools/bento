@@ -579,19 +579,10 @@
   // worker only ever caches the static shell — never /api responses — so the
   // freshness line stays honest.
   if ("serviceWorker" in navigator) {
-    // A page that is ALREADY controlled, then sees the controller change, has just had a NEW worker take
-    // over after a deploy (sw.js skipWaiting()+claim()). Reload once so the whole page ends on the new
-    // worker's consistent asset set -- belt-and-suspenders over the ?v= build id, never a mixed bundle
-    // (a2795). Gated on an existing controller so the first-ever install (controller null -> set) does not
-    // reload, and on a one-shot flag so it can never loop.
-    if (navigator.serviceWorker.controller) {
-      let swRefreshing = false;
-      navigator.serviceWorker.addEventListener("controllerchange", function () {
-        if (swRefreshing) return;
-        swRefreshing = true;
-        window.location.reload();
-      });
-    }
+    // The ?v=<build id> on every script/stylesheet already guarantees a post-deploy load fetches a consistent
+    // all-new set (a new index.html requests new-versioned URLs that match no old cache entry), so NO
+    // controllerchange auto-reload is needed -- one would only double-reload after a deploy and, by navigating
+    // mid-update, race the page it is on (a2795).
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js").catch(function (err) {
         console.warn("Bento: service worker registration failed:", err);

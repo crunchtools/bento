@@ -114,6 +114,15 @@ function bentoViewTabForPaint(sameOpen, aiOn, currentTab, defaultTab) {
   return sameOpen ? currentTab : defaultTab;
 }
 
+// Whether a chat message's text is just the accessibility PLACEHOLDER a mirror invents for an attachment, e.g.
+// "One image attached" / "3 photos attached". Matches only the image KINDS (image/photo/picture/gif/sticker/
+// video), so a "rich content attachment" (link), "file"/"voice" placeholder, or a genuine caption is NOT a
+// match. The thread view drops this line when it has the picture to show instead (a2795 media). Pure.
+function bentoIsMediaPlaceholder(text) {
+  return /^(a|an|one|\d+)\s+(image|images|photo|photos|picture|pictures|gif|gifs|sticker|stickers|video|videos)\s+attached$/i
+    .test(String(text || "").trim());
+}
+
 // Which optimistic "pending" chat sends still need showing: the ones whose text has NOT yet turned up as a
 // real harvested message in the thread. After Scott sends a Messenger/Slack reply Bento shows it at once as a
 // pending bubble; once the extension harvests the real bubble (same body) the pending one is reconciled away
@@ -261,6 +270,7 @@ if (typeof module !== "undefined" && module.exports) {
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,
     viewTabForPaint: bentoViewTabForPaint,
+    isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,
     addReaction: bentoAddReaction,
     removeReaction: bentoRemoveReaction,

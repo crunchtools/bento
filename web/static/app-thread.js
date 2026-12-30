@@ -200,6 +200,11 @@
   // Render one message's body into `host`: the HTML email in a sandboxed iframe (auto-sized), or
   // the plain-text body when there's no usable HTML. Never injects HTML anywhere but the iframe.
   function renderMessageBody(m, host) {
+    // Once Bento renders the picture itself, the attachment placeholder ("One image attached") is redundant
+    // noise above it, so drop it when the message carries photos -- show only the image (a2795 media). Guarded
+    // by m.photos so a message without a captured image still shows its text, and by the KIND predicate so a
+    // genuine caption is never hidden.
+    if (m.photos && m.photos.length && bentoIsMediaPlaceholder(m.body_text)) return;
     const html = m.body_html || "";
     if (html && !looksLikeEscapedWrapper(html)) {
       const addr = (m.from_address || "").toLowerCase();

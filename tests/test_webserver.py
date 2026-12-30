@@ -465,6 +465,31 @@ def test_a_new_build_id_invalidates_every_cached_script(tmp_path: Path) -> None:
     assert set(v1).isdisjoint(v2)
 
 
+def test_static_index_html_is_build_stamped_like_root(app: BentoApp) -> None:
+    # a2795 offline regression: /static/index.html (what the SW precaches and the app navigates to) must be
+    # served through the SAME build-id substitution as "/", or its scripts carry the literal placeholder and
+    # miss the build-id-keyed precache offline -- a no-network reload then paints the shell but no inbox.
+    (app._web_dir / "index.html").write_text(_INDEX_SRC, encoding="utf-8")
+    (app._web_dir / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+    static = app.handle("GET", "/static/index.html", None, b"")
+    root = app.handle("GET", "/", None, b"")
+    assert static.status == 200
+    assert "__BENTO_BUILD__" not in static.body.decode("utf-8")  # the build id was substituted in
+    assert _versioned_urls(static.body) == _versioned_urls(root.body)  # identical versioned URLs to "/"
+
+
+def test_static_asset_version_is_not_counted_as_an_extension_copy(app: BentoApp) -> None:
+    # a2795 regression: the SW cache-buster ?v=<build id> on /static/ assets must NOT be recorded as an
+    # extension version -- otherwise Settings shows a phantom second "extension copy" that changes every build.
+    app.handle("GET", "/static/app.js?v=deadbeefcafe", None, b"")
+    info = json.loads(app.handle("GET", "/api/extension-info", None, b"").body)
+    assert "deadbeefcafe" not in info["versions_seen"]
+    # A genuine extension check-in (any non-/static endpoint tagged ?v=) is still recorded.
+    app.handle("GET", "/api/status?v=0.7.0", None, b"")
+    info2 = json.loads(app.handle("GET", "/api/extension-info", None, b"").body)
+    assert "0.7.0" in info2["versions_seen"]
+
+
 def test_extension_zip(app: BentoApp) -> None:
     r = app.handle("GET", "/extension/bento-chrome.zip", None, b"")
     assert r.status == 200

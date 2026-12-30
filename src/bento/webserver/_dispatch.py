@@ -113,8 +113,11 @@ class AppBase(_Base):
                 return Response(204, b"", "text/plain", _cors_headers(origin))
             # Record the extension version behind each request (the extension tags every call with
             # ?v=), so Settings can show which builds are live and the gate can refuse stale ones.
+            # EXCLUDE /static/ asset requests: those carry ?v=<shell build id> as the SW cache-buster
+            # (a2795 SW versioning), requested by the web page/worker and NEVER by the extension, so
+            # counting them would show the build id in Settings as a phantom extra extension copy.
             version = _str_param(query, "v", "")
-            if version:
+            if version and not path.startswith("/static/"):
                 self._ext_versions_seen[version] = datetime.now(UTC).isoformat()
                 # A current-version request is the heartbeat connection status reads from. Stamp it
                 # here (before the gate), so it reflects the live copy regardless of which endpoint
@@ -184,6 +187,11 @@ class AppBase(_Base):
     def _get(self, path: str, query: dict[str, list[str]]) -> Response:
         exact: dict[str, Callable[[], Response]] = {
             "/": self._index,
+            # index.html must be served through _index from BOTH paths so its ?v=<build id> asset URLs are
+            # stamped the same way (the SW precaches /static/index.html and the browser navigates to it): a raw
+            # /static/index.html would carry the literal ?v=__BENTO_BUILD__ and its scripts would miss the
+            # build-id-keyed precache offline, so a no-network reload painted the shell but no inbox (a2795).
+            "/static/index.html": self._index,
             # The service worker must be reachable at the root so its scope is the whole app; the
             # client registers "/sw.js". /static/sw.js resolves to the same handler so neither path
             # serves the raw, un-versioned file.
