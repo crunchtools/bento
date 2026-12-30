@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from bento.emoji import reactions_to_list
 
 from ._constants import (
+    _CHAT_PREVIEW_HIDDEN,
     _CHAT_SELF_ROW,
     _IN_INBOX,
     _LATEST_ROW,
@@ -456,11 +457,11 @@ class InboxMixin(_Base):
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _inbox_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _inbox_truth")
             self._conn.executemany("INSERT OR IGNORE INTO _inbox_truth (mid) VALUES (?)", [(m,) for m in seen])
-            # Archive guard. Slack / Messages / Messenger: Bento-local archive -- re-add only rows never
-            # archived or newer than their conversation's archive stamp, so a new message resurrects the
-            # conversation. Gmail: don't resurrect a row the user archived/trashed in Bento (inbox_reason
-            # 'user:…') WHILE Bento is still trying to make that archive stick in Gmail.
-            if source in ("slack", "messages", "messenger"):
+            # Archive guard. Slack / Messages / Messenger / LinkedIn: Bento-local archive -- re-add only
+            # rows never archived or newer than their conversation's archive stamp, so a new message
+            # resurrects the conversation. Gmail: don't resurrect a row the user archived/trashed in Bento
+            # (inbox_reason 'user:…') WHILE Bento is still trying to make that archive stick in Gmail.
+            if source in ("slack", "messages", "messenger", "linkedin"):
                 archive_guard = " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at)"
             else:
                 # Gmail: a 'user:%' row is normally kept out so a truth pass never undoes Scott's own
@@ -482,12 +483,12 @@ class InboxMixin(_Base):
                     " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent', 'done')"
                     " AND created_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
                 )
-            # A DOM-scraped chat (Messages/Messenger) posts its WHOLE drawn conversation list as the seen
-            # set, so a conversation Google still lists is in the inbox however old it is -- the age floor
-            # must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL below,
-            # so a virtualised old row is never swept. Gmail/Slack page a windowed search, so their ADD
-            # stays floored.
-            add_floored = source not in ("messages", "messenger")
+            # A DOM-scraped chat (Messages/Messenger/LinkedIn) posts its WHOLE drawn conversation list as
+            # the seen set, so a conversation still listed is in the inbox however old it is -- the age
+            # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL
+            # below, so a virtualised old row is never swept. Gmail/Slack page a windowed search, so their
+            # ADD stays floored.
+            add_floored = source not in ("messages", "messenger", "linkedin")
             added = self._conn.execute(
                 "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
                 " inbox_reason = 'inbox-truth', inbox_changed_at = ?"
@@ -801,14 +802,20 @@ class InboxMixin(_Base):
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
-    def messenger_recipients(self, limit: int = 2000) -> list[dict[str, object]]:
-        """Known Messenger conversations for the compose picker (a2795 M03), each {name, thread_id, group,
+    def messenger_recipients(self, limit: int = 2000, source: str = "messenger") -> list[dict[str, object]]:
+        """Known Messenger (or, with source="linkedin", LinkedIn) conversations for the compose picker
+        (a2795 M03, a2820). The LinkedIn branch returns the simpler {name, thread_id} shape; everything
+        below is the Messenger path.
+
+        Known Messenger conversations for the compose picker (a2795 M03), each {name, thread_id, group,
         self}. The name is the conversation's OWN name -- the L-summary row's from_name captured by the Chats
         walk, or the other party's name -- NEVER a message preview or body (a DM thread's row title is its last
         message text, which would leak message content into the picker). A thread with no resolvable name is
         dropped; the self-chat appears once as "<name> (you)". Deduped by name. Ordered newest-first and capped
         generously so the cap, if it ever bites, drops the OLDEST conversations rather than an arbitrary half
         (an un-ordered LIMIT silently dropped live groups like "Hikers")."""
+        if source == "linkedin":
+            return self._linkedin_recipients(limit)
         self_name = self.self_identity().get("name", "").strip()
         with self._lock:
             rows = self._conn.execute(
@@ -861,6 +868,52 @@ class InboxMixin(_Base):
             out.append(
                 {"name": name, "thread_id": str(row["tid"]), "group": str(row["chip"]) == "Group DM", "self": is_self}
             )
+        return out
+
+    def _linkedin_recipients(self, limit: int = 2000) -> list[dict[str, object]]:
+        """Known LinkedIn conversations for the compose To-picker (a2820), each {name, thread_id}. The name is
+        the other party/parties or group name, read from the latest L row exactly as the extension wrote it:
+        the counterparts joined (to_line) when that is not Bento's "me" alias, else the sender (from_name) --
+        neither ever Scott, so "me"/self is never offered. Rows chipped "Sponsored" (ads) are left out. When
+        two conversations share a name case-insensitively, the name is returned ONCE with thread_id "" so the
+        picker guesses no thread; the web refuses to send to that name, or to one not listed here."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT m.thread_id AS tid,"
+                " (SELECT c.to_line FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'linkedin'"
+                "    AND c.message_id LIKE 'linkedin:L%' ORDER BY c.rowid DESC LIMIT 1) AS to_line,"
+                " (SELECT c.from_name FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'linkedin'"
+                "    AND c.message_id LIKE 'linkedin:L%' ORDER BY c.rowid DESC LIMIT 1) AS from_name,"
+                " (SELECT c.chip FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'linkedin'"
+                "    AND c.message_id LIKE 'linkedin:L%' ORDER BY c.rowid DESC LIMIT 1) AS chip"
+                " FROM messages m WHERE m.source = 'linkedin' AND m.message_id LIKE 'linkedin:L%'"
+                " GROUP BY m.thread_id"
+                " ORDER BY MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at)) DESC LIMIT ?",
+                (max(1, min(limit, _MESSENGER_RECIPIENTS_HARD_CAP)),),
+            ).fetchall()
+        # Candidate (name, thread_id) per conversation; "me" and the empty name are never a recipient.
+        cands: list[tuple[str, str]] = []
+        for row in rows:
+            if str(row["chip"] or "") == "Sponsored":
+                continue
+            to_line = str(row["to_line"] or "").strip()
+            from_name = str(row["from_name"] or "").strip()
+            name = to_line if to_line and to_line.casefold() != "me" else from_name
+            if not name or name.casefold() == "me":
+                continue
+            cands.append((name, str(row["tid"])))
+        # A name shared by two+ conversations is ambiguous: offer it once with no thread so nothing is guessed.
+        counts: dict[str, int] = {}
+        for name, _tid in cands:
+            counts[name.casefold()] = counts.get(name.casefold(), 0) + 1
+        out: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for name, tid in cands:
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"name": name, "thread_id": "" if counts[key] > 1 else tid})
         return out
 
     def _rows_to_threadrows(self, rows: list[sqlite3.Row]) -> list[ThreadRow]:
@@ -1074,7 +1127,7 @@ class InboxMixin(_Base):
             )
             params.append(parsed["fts_match"])
         scope = parsed["account_scope"]
-        if scope in ("slack", "messages", "messenger"):
+        if scope in ("slack", "messages", "messenger", "linkedin"):
             # A single-source scope (one chat connector): filter to that source. The scope token is the
             # source name, validated against the allowlist in _search.py, and bound as a parameter.
             clauses += " AND m.source = ?"
@@ -1149,7 +1202,8 @@ class InboxMixin(_Base):
         party — the DM contact or group members from each line's recipients, or the channel
         chip for a channel only Scott posted in — then "me" when Scott took part. So a thread
         whose one stored line is Scott's own still lists the contact, never a bare "me"
-        (a2771). The caller holds the lock."""
+        (a2771). A list preview the open thread hides names nobody here either (a2820).
+        The caller holds the lock."""
         if not thread_ids:
             return {}
         ids = sorted(thread_ids)
@@ -1157,7 +1211,7 @@ class InboxMixin(_Base):
         rows = self._conn.execute(
             "SELECT thread_id, source, account, from_name, from_address, to_line, chip,"  # noqa: S608 -- bound values
             " COALESCE(NULLIF(ts_utc, ''), received_at) AS ts, rowid"
-            f" FROM messages WHERE thread_id IN ({placeholders})"
+            f" FROM messages WHERE thread_id IN ({placeholders}){_CHAT_PREVIEW_HIDDEN}"
             " ORDER BY ts ASC, rowid ASC",
             ids,
         ).fetchall()
@@ -1213,9 +1267,9 @@ class InboxMixin(_Base):
         # Title, matching the list row (_THREAD_ROW_SELECT): Gmail and Slack CHANNELS use the root
         # (earliest, rows[0]); Slack DM / Group DM (chip not '#…') use the other party's latest line.
         latest = rows[-1]
-        # Messages (SMS/RCS) and Messenger render exactly like a Slack DM/Group DM: no subject, the
-        # other party's latest line as the title, DM-style header. A chat conversation's chip is never '#…'.
-        is_dm_style = str(latest["source"]) in ("slack", "messages", "messenger") and not str(
+        # Messages (SMS/RCS), Messenger and LinkedIn render exactly like a Slack DM/Group DM: no subject,
+        # the other party's latest line as the title, DM-style header. A chat conversation's chip is never '#…'.
+        is_dm_style = str(latest["source"]) in ("slack", "messages", "messenger", "linkedin") and not str(
             latest["chip"]
         ).startswith("#")
         if is_dm_style:
@@ -1227,7 +1281,7 @@ class InboxMixin(_Base):
             # Gmail: the thread's subject -- the root's, or the first message that carries one.
             title = next((str(r["subject"]) for r in rows if str(r["subject"]).strip()), str(rows[0]["subject"]))
         participants: tuple[str, ...] = ()
-        if str(latest["source"]) in ("slack", "messages", "messenger"):
+        if str(latest["source"]) in ("slack", "messages", "messenger", "linkedin"):
             # Slack: the conversation (channel, or who the DM is with) then its line, so the header
             # says where this is, plus everyone who posted.
             participants = tuple(

@@ -508,14 +508,19 @@ class ThreadsMixin(_Base):
         except (TypeError, ValueError):
             return None
 
-    def _messenger_recipients(self) -> Response:
+    def _messenger_recipients(self, query: dict[str, list[str]]) -> Response:
         """Known Messenger conversations for the compose To-picker (a2795 M03): each as {name, thread_id,
         group, self}. Picking one sends into that existing thread; a name with no match goes through
         Messenger's own New-message search in the extension. Built from Bento's own threads, so it never leaks
         a search to Messenger just to populate the list. The name is the conversation's OWN name (the Chats
         walk's L-summary row), never a message preview -- the store method owns that distinction (a DM thread's
-        title IS its last message, and offering those would list message bodies as recipients)."""
-        return _json(200, {"recipients": self._store.messenger_recipients()})
+        title IS its last message, and offering those would list message bodies as recipients).
+
+        ``?source=linkedin`` returns the LinkedIn conversations instead, each {name, thread_id} (a2820);
+        the default is Messenger, unchanged."""
+        source = _str_param(query, "source", "messenger")
+        source = source if source in ("messenger", "linkedin") else "messenger"
+        return _json(200, {"recipients": self._store.messenger_recipients(source=source)})
 
     def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
         """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.
@@ -595,7 +600,7 @@ class ThreadsMixin(_Base):
         # thread still only carrying its list-summary row returns no detail), so a reply to a Messenger/Slack
         # thread is never stored as gmail and then routed out the wrong send path (a2795 C01).
         head = thread_id.split(":", 1)[0]
-        derived = head if head in ("gmail", "slack", "messages", "messenger") else ""
+        derived = head if head in ("gmail", "slack", "messages", "messenger", "linkedin") else ""
         account = pick("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
         # A reply/forward takes its source from the thread (pre). A compose has no thread, so derive the
         # source from the account's own kind -- a Messages/Messenger compose is stored with its own
@@ -646,7 +651,9 @@ class ThreadsMixin(_Base):
         # known source so the editor's mode and the send path follow the chosen account (a2795 M03).
         raw_source = parsed.get("source")
         if isinstance(raw_source, str):
-            fields["source"] = raw_source if raw_source in ("gmail", "slack", "messages", "messenger") else "gmail"
+            fields["source"] = (
+                raw_source if raw_source in ("gmail", "slack", "messages", "messenger", "linkedin") else "gmail"
+            )
         # thread_id resolution: a Messenger compose that matched an existing conversation sends into it (M03).
         raw_thread = parsed.get("thread_id")
         if isinstance(raw_thread, str):
@@ -754,7 +761,7 @@ class ThreadsMixin(_Base):
         has backed it). Counts honour the ACCOUNT's own lookback window."""
         since = self._window_since_for(address)
         if folder_id == "inbox":
-            if kind in ("slack", "messages", "messenger"):
+            if kind in ("slack", "messages", "messenger", "linkedin"):
                 return self._store.count_threads(inbox_only=True, since=since, accounts=[address])
             return self._store.count_primary_unread(address, "gmail", since=since)
         if folder_id == "allmail":
@@ -780,7 +787,9 @@ class ThreadsMixin(_Base):
                 continue
             addr = account.address
             folder_defs = (
-                self._SLACK_FOLDERS if account.kind in ("slack", "messages", "messenger") else self._ACCOUNT_FOLDERS
+                self._SLACK_FOLDERS
+                if account.kind in ("slack", "messages", "messenger", "linkedin")
+                else self._ACCOUNT_FOLDERS
             )
             folders = [
                 {

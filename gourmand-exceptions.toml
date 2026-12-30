@@ -1736,3 +1736,55 @@ path = "src/bento/store/messages.py"
 pattern = "drop_downloaded_stand_ins"
 justification = "The detector matched the shape every row-by-row removal shares: guard, select a thread's rows, delete some. What decides a removal is different: _collapse_messenger_bubble_twins pairs two rows of one Messenger message by sender, body and time, while this one takes the page's list of pictures still waiting and the time it covers."
 classification = "by_design"
+
+# ---- a2820 LinkedIn ----
+# linkedin-content.js OBSERVES the LinkedIn messaging tab's own voyager GraphQL (modelled on how
+# gmail-sync.js observes Gmail's requests and how Slack's read-only web path feeds ingest), rather than
+# scraping the churny DOM -- live testing showed the messaging DOM has no stable thread ids, no machine
+# timestamps, and a virtualised pane (a2820). linkedin-graphql.js is the MAIN-world, document_start observer
+# (fetch/XHR hook, zero added requests, credentials never read); linkedin-content.js is the isolated-world,
+# marker-based parser + ingest. What Scott does in Bento is done on the page by linkedin-actions.js. The exceptions below are anchored on the linkedin-content.js side the detector reported; the
+# shared row/ingest contract (source, colon-free source_message_id, thread grouping, DM/Group DM chip, the
+# add-only inbox-truth post, the content-free diag) is the cross-source model reused by design.
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "postInboxTruth"
+justification = "Posts the add-only inbox-truth membership to the worker (account/source/ids/complete/removals, optional floor); the identical post helper each read-only chat source carries, reused from the Messenger/Messages model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiConvIdFromHref"
+justification = "Exported, unit-tested pure helper and the SOLE DOM signal this observational source reads -- which conversation is open, parsed from /messaging/thread/<id>/ (a2820). Called once now (openConvId) only because the DOM scrape that used to call it from several places was replaced by the GraphQL observer; tests/js/linkedin.test.js covers it directly, and it is the one seam against a URL-shape change."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiNameOfMember"
+justification = "The one concept 'a display name out of a voyager member node' (firstName+lastName .text, else name.text/title.text), kept named so the marker-based participant walk reads cleanly and a renamed name-wrapper is fixed in one place. A pure sub-extractor feeding bentoLiParticipantNames; inlining its three name-shape fallbacks would bury the walk's intent (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiMemberNameMap"
+justification = "Exported, unit-tested pure parser: member id -> display name over any LinkedIn payload. Messages name their sender only by id, so every name Bento shows rests on it, and the live 'wrong name' bug is pinned by tests/js/linkedin.test.js against this function directly (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiSelfIdFromDistance"
+justification = "Exported pure rule: the one participant LinkedIn itself marks as at distance SELF. It is the proof, not the guess, of which sender is Scott, and the caller treats it differently from the heuristics for that reason, so it stays apart from bentoLiResolveSelfId (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiResolveSelfId"
+justification = "Exported, unit-tested order of preference for guessing which sender is Scott (an explicit viewer field, then the participant common to every conversation, else nobody). A wrong answer flips every message's direction, so tests/js/linkedin.test.js drives the order directly (a2820)."
+classification = "by_design"

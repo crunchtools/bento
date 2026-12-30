@@ -724,8 +724,8 @@ test("parseConvHeader: an UNNAMED group uses the DM 'about' prefix but names mul
   assert.deepEqual(parseConvHeader("Conversation information about Drew Palmer"),
     { group: false, name: "Drew Palmer" });
   // the "a participant" placeholder is stripped from the stored name on both header forms
-  assert.deepEqual(parseConvHeader("Conversation information about a participant, Denise, me"),
-    { group: true, name: "Denise, me" });
+  assert.deepEqual(parseConvHeader("Conversation information about a participant, Nadia, me"),
+    { group: true, name: "Nadia, me" });
 });
 
 test("hrefIsNavTrap: the left-rail nav links that also carry a thread id are excluded", () => {
@@ -808,8 +808,8 @@ test("isUnreadLabel: matches the live leaf-DIV / wrapper-SPAN shape, not just an
 test("isPlaceholderName / sanitizeNameList: 'a participant' is never a real name", () => {
   assert.equal(isPlaceholderName("a participant"), true);
   assert.equal(isPlaceholderName(" A Participant "), true);
-  assert.equal(isPlaceholderName("Denise"), false);
-  assert.equal(sanitizeNameList("a participant, Denise, me"), "Denise, me");
+  assert.equal(isPlaceholderName("Nadia"), false);
+  assert.equal(sanitizeNameList("a participant, Nadia, me"), "Nadia, me");
   assert.equal(sanitizeNameList("Drew Palmer"), "Drew Palmer"); // a single plain name passes through
   assert.equal(sanitizeNameList("a participant"), ""); // nothing real left
 });

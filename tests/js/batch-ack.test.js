@@ -37,9 +37,9 @@ const plain = (value) => JSON.parse(JSON.stringify(value)); // out of the worker
 
 const settle = () => new Promise(setImmediate);
 
-test("a Messages batch is answered only once Bento has, with what it stored", async () => {
+for (const source of ["messages", "linkedin"]) test("a " + source + " batch is answered only once Bento has, with what it stored", async () => {
   let finish;
-  const { replies, kept } = submit("messages", () => new Promise((resolve) => { finish = resolve; }));
+  const { replies, kept } = submit(source, () => new Promise((resolve) => { finish = resolve; }));
   await settle();
   assert.deepEqual([replies, kept], [[], true]);
   finish({ status: 200, json: async () => ({ stored: 1, new: 0 }) });

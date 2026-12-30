@@ -78,7 +78,7 @@ class StoreBase(_Base):
         self.ensure_first_message_rows()
         # Fill the recipient ('to') line on chat rows stored before the collectors recorded one --
         # Slack channel posts (shown by their #chip), group DMs whose members were unresolved, and
-        # older Messages/Messenger rows -- so the reader names who each message went to instead of
+        # older Messages/Messenger/LinkedIn rows -- so the reader names who each message went to instead of
         # 'to …'. Idempotent and self-limiting: a filled row no longer matches.
         self.backfill_chat_to_lines()
         # One-shot repair of the a2795 cross-thread contamination (runs after FTS is live so it can clean

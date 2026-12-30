@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from bento.emoji import apply_own_reaction
-from bento.models import MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
+from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
 
 from ._constants import (
     _GMAIL_USER_LABEL_ID,
@@ -77,13 +77,27 @@ class ActionsMixin(_Base):
         "spam",
     )
 
+    #: The LinkedIn actions Bento mirrors into the LinkedIn web client via the conversation's own row menu
+    #: (Archive/Unarchive, Mute/Unmute, "Delete chat"). No mirror toggle and no dry-run (unlike Messenger):
+    #: Bento is replacing the LinkedIn app, so these go out live the moment they are queued. read/unread are
+    #: NOT here -- they ride Slack's "only when something changed, only the latest" rule below. "Delete chat"
+    #: is irreversible on LinkedIn, so perform_action refuses it unless the web toolbar's confirm is cleared.
+    _LINKEDIN_MIRROR_ACTIONS: tuple[str, ...] = (
+        "archive",
+        "unarchive",
+        "mute",
+        "unmute",
+        "delete",
+    )
+
     #: Actions that undo each other at the source, where only the newest on a chat may go out: a retried older one
-    #: would land after it and leave the chat the wrong way round (a2819). Slack's read marks and Messenger's
-    #: follow the same idea in perform_action.
+    #: would land after it and leave the chat the wrong way round (a2819). Slack's read marks and Messenger's and
+    #: LinkedIn's follow the same idea in perform_action.
     _OPPOSITES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("messages:", ("archive", "trash", "unarchive")),
         ("messages:", ("read", "unread")),
         ("messenger:", ("archive", "unarchive")),
+        ("linkedin:", ("archive", "unarchive")),
     )
 
     def _same_matter_locked(self, action: str, thread_id: str, after: int = 0) -> list[sqlite3.Row]:
@@ -167,22 +181,30 @@ class ActionsMixin(_Base):
             # general action (Gmail reports spam too) but on Messenger is offered ONLY on an e2ee chat (its
             # report path exists only there), so a non-e2ee Messenger thread is refused, matching the web's
             # grey-out. Every other source reports spam normally.
-            if (action in ("mute", "unmute", "delete") and source != "messenger") or (
+            # mute/unmute/delete-chat exist on Messenger's AND LinkedIn's conversation menu, nowhere else.
+            if (action in ("mute", "unmute", "delete") and source not in ("messenger", "linkedin")) or (
                 action == "spam" and source == "messenger" and not int(rows[0]["e2ee"])
             ):
                 return None
-            # Messenger has no Trash; its destructive action is "Delete chat" (the delete verb). A Messenger
-            # 'trash' has no defined meaning and used to stamp a Trash label onto the conversation's L-summary
-            # row, which then hid the whole thread from the Archived and Trash views -- so refuse it, like star
-            # off a chat (a2795, Prime live-QE).
-            if action == "trash" and source == "messenger":
+            # Report spam has no LinkedIn mirror: LinkedIn's own Report/Block is its path, so refuse spam here.
+            if action == "spam" and source == "linkedin":
+                return None
+            # "Delete chat" is IRREVERSIBLE on LinkedIn (no restore), so refuse it unless the web toolbar's
+            # explicit confirm was cleared (confirm_live). Messenger's delete is reversible-ish and not gated.
+            if action == "delete" and source == "linkedin" and not confirm_live:
+                return None
+            # Messenger and LinkedIn have no Trash; their destructive action is "Delete chat" (the delete
+            # verb). A 'trash' has no defined meaning and used to stamp a Trash label onto the conversation's
+            # L-summary row, which then hid the whole thread from the Archived and Trash views -- so refuse
+            # it, like star off a chat (a2795, Prime live-QE).
+            if action == "trash" and source in ("messenger", "linkedin"):
                 return None
             # Unarchive ("Move to Inbox") undoes a Bento-local archive on the chat sources. Gmail's inbox is its
             # own label state, so there it is queued like an archive and Gmail puts the thread back; a Gmail
             # thread Bento can't name in Gmail is refused, since the next inbox sweep would only take it out
             # again. No other source has an archive to undo.
             if action == "unarchive" and (
-                source not in ("gmail", "slack", "messages", "messenger")
+                source not in ("gmail", "slack", "messages", "messenger", "linkedin")
                 or (source == "gmail" and self._gmail_thread_id(thread_id) is None)
             ):
                 return None
@@ -198,11 +220,11 @@ class ActionsMixin(_Base):
                     "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
                     [(f"user:{action}", now, mid) for mid in message_ids],
                 )
-                # Slack, Messages and Messenger have no server-side archive Bento mirrors (Messenger is
-                # read-only by design), so archive is Bento-local: stamp archived_at now, and their
-                # inbox-truth keeps the conversation out until a message newer than this arrives (see
+                # Slack, Messages, Messenger and LinkedIn archive is applied Bento-local (the extension
+                # mirror, where there is one, rides the queued action separately): stamp archived_at now, and
+                # their inbox-truth keeps the conversation out until a message newer than this arrives (see
                 # set_inbox_truth). Snapshot for rollback.
-                if source in ("slack", "messages", "messenger"):
+                if source in ("slack", "messages", "messenger", "linkedin"):
                     undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
                     self._conn.executemany(
                         "UPDATE messages SET archived_at = ? WHERE message_id = ?",
@@ -276,18 +298,28 @@ class ActionsMixin(_Base):
                 and self._messenger_thread_id(thread_id) is not None
             ):
                 state = "queued"
-            # Slack: a DM or group DM's read state is marked in Slack too, through the open Slack tab.
+            # LinkedIn mirror: same shape, driving the conversation's own row menu in the open LinkedIn tab.
+            # No toggle (unlike Messenger): Bento is replacing the LinkedIn app, so an archive/mute/delete
+            # goes out live the moment it is queued. read/unread fall through to the Slack rule just below.
+            if (
+                state == "local"
+                and source == "linkedin"
+                and action in self._LINKEDIN_MIRROR_ACTIONS
+                and self._linkedin_thread_id(thread_id) is not None
+            ):
+                state = "queued"
+            # Slack and LinkedIn: a DM or group DM's read state is marked at the source too, through its open tab.
             # Only a mark that changed something goes out, since each one moves that tab to the conversation.
             if (
                 state == "local"
                 and action in ("read", "unread")
-                and self._slack_conversation_id(thread_id) is not None
+                and (self._slack_conversation_id(thread_id) is not None or source == "linkedin")
                 and changed
             ):
                 state = "queued"
             # Only the latest read mark goes out, so marking unread then read again doesn't visit the chat twice,
             # and a retried older mark can't land after a newer one.
-            if state == "queued" and source in ("slack", "messenger") and action in ("read", "unread"):
+            if state == "queued" and source in ("slack", "messenger", "linkedin") and action in ("read", "unread"):
                 self._conn.execute(
                     "UPDATE actions SET state = 'local', updated_at = ? WHERE thread_id = ?"
                     " AND action IN ('read', 'unread') AND state = 'queued'",
@@ -301,11 +333,14 @@ class ActionsMixin(_Base):
             armed_live = confirm_live and state == "queued" and source == "messenger" and action in ("delete", "spam")
             if armed_live:
                 undo["armed_live"] = True
-            # Collapse a duplicate queued Messenger mirror action on the same thread+verb into the one already
-            # in flight: a second unarchive/mute/... while one is pending would otherwise each drive the tab
-            # (unarchive re-navigates it to /archived/ forever). The local effect above already re-applied
-            # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE).
-            if state == "queued" and source == "messenger":
+            # Collapse a duplicate queued Messenger/LinkedIn mirror action on the same thread+verb into the one
+            # already in flight: a second unarchive/mute/... while one is pending would otherwise each drive the
+            # tab (unarchive re-navigates it to /archived/ forever). The local effect above already re-applied
+            # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE). LinkedIn collapses only
+            # its mirror verbs; its read/unread are already deduped by the Slack rule above.
+            if state == "queued" and (
+                source == "messenger" or (source == "linkedin" and action in self._LINKEDIN_MIRROR_ACTIONS)
+            ):
                 dup = self._conn.execute(
                     "SELECT id, undo FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
                     " ORDER BY id DESC LIMIT 1",
@@ -361,11 +396,11 @@ class ActionsMixin(_Base):
     def queue_messenger_react(
         self, thread_id: str, source_message_id: str, emoji: str, actor: str = "web", remove: bool = False
     ) -> dict[str, Any] | None:
-        """Queue an emoji reaction to one Messenger or Slack message or Google Messages text for the extension
-        (a2795, a2805, a2819). A text's or Slack's reaction is always queued and never a dry run, like sending
-        one: it is one click on one message, and a pill that never left Bento would be a lie. For Messenger, a
-        reaction lives ONLY on Messenger -- there is no Bento-local state to change -- so this just records the
-        action and, when the mirror is on, queues it (rides dry_run until confirmed, exactly like the other
+        """Queue an emoji reaction to one Messenger, Slack, Google Messages or LinkedIn message for the extension
+        (a2795, a2805, a2819, a2820). A text's, Slack's or LinkedIn's reaction is always queued and never a dry
+        run, like sending one: it is one click on one message, and a pill that never left Bento would be a lie.
+        For Messenger, a reaction lives ONLY on Messenger -- there is no Bento-local state to change -- so this
+        just records the action and, when the mirror is on, queues it (rides dry_run until confirmed, like the other
         Messenger writes). ``remove`` queues an un-react (toggle Scott's own reaction off) rather than an add; the emoji
         still names which reaction to clear (batch 10). Returns None for an unknown emoji, a thread with no
         messages, or a thread of another source. The payload (which message, which emoji, add-or-remove) rides in
@@ -381,15 +416,22 @@ class ActionsMixin(_Base):
                 "messenger": MESSENGER_REACTIONS,
                 "messages": MESSAGES_REACTIONS,
                 "slack": SLACK_REACTIONS,
+                "linkedin": LINKEDIN_REACTIONS,
             }.get(source, ())
             # Where the extension finds a Slack message; {} for the other sources, None when it can't be found.
             place = self._slack_message_place_locked(thread_id, source_message_id) if source == "slack" else {}
+            # A LinkedIn preview row ("L…") is only the list copy of a line, not a real bubble -- there is no
+            # message to react to until the conversation is opened, so refuse it (a2820).
+            if source == "linkedin" and source_message_id.startswith("L"):
+                return None
             if emoji not in offered or not source_message_id or place is None:
                 return None
             full_mid = f"{source}:{source_message_id}"
             account = str(rows[0]["account"])
             mirrored = messenger_mirror and self._messenger_thread_id(thread_id) is not None
-            queued = source in ("messages", "slack") or mirrored
+            # LinkedIn, like Slack and Messages, always queues a react (never dry-run): it is one click on one
+            # message, and a pill that never left Bento would be a lie.
+            queued = source in ("messages", "slack", "linkedin") or mirrored
             state = "queued" if queued else "local"
             # Local-first (Scott's rule): change the stored pill now, and stash the prior value so a mirror
             # failure restores it via _rollback_locked. The harvested bubble reconciles it on the next read. The
@@ -699,22 +741,8 @@ class ActionsMixin(_Base):
                 entry["messages_mirror_dry_run"] = messages_mirror_dry_run
                 if entry["action"] in ("read", "unread"):
                     entry["read"] = entry["action"] == "read"
-                # Google Messages' archived rows carry no id: the name and latest line its list last showed
-                # are what the extension finds the conversation by. "me" is Bento's word: his own conversation is
-                # listed there under his name.
                 if entry["action"] == "unarchive":
-                    with self._lock:
-                        preview = self._conn.execute(
-                            "SELECT from_address, from_name, to_line, snippet FROM messages WHERE thread_id = ?"
-                            " AND message_id LIKE 'messages:L%' ORDER BY ts_utc DESC LIMIT 1",
-                            (entry["thread_id"],),
-                        ).fetchone()
-                    if preview is not None:
-                        name = str(preview["to_line" if str(preview["from_address"]) == "self" else "from_name"])
-                        entry.update(
-                            conversation_name=self.self_identity().get("name", "") if name == "me" else name,
-                            conversation_snippet=str(preview["snippet"]),
-                        )
+                    entry.update(self._messages_list_line(entry["thread_id"]))
             # Messenger mirror: the extension drives the conversation's own row menu ("Archive chat",
             # "Mark as unread") in the open Messenger tab, locating it by messenger_thread_id. dry_run on
             # means find and label-check the control but do not click (selector verification, no side effect).
@@ -725,6 +753,13 @@ class ActionsMixin(_Base):
                 # An armed Delete chat / Report spam (undo.armed_live, set by an explicit web confirm) rides
                 # LIVE even while the global mirror is still in dry-run; everything else obeys the flag.
                 entry["dry_run"] = messenger_dry_run and not bool(undo.get("armed_live"))
+            # LinkedIn mirror: the extension drives the conversation's own row menu (Archive/Mute/Delete) in
+            # the open LinkedIn tab, locating it by linkedin_thread_id (the id without the "linkedin:" prefix).
+            # No dry-run flag -- a queued LinkedIn action is live (a2820). The verb rides in entry["action"].
+            li_tid = self._linkedin_thread_id(entry["thread_id"])
+            if li_tid is not None:
+                entry["source"] = "linkedin"
+                entry["linkedin_thread_id"] = li_tid
             # A react names the target message and emoji (stashed in undo at queue time) so the
             # extension can find the bubble and pick the reaction.
             if entry["action"] == "react":
@@ -744,6 +779,24 @@ class ActionsMixin(_Base):
             }
             out.append(entry)
         return out
+
+    def _messages_list_line(self, thread_id: str) -> dict[str, str]:
+        """What the extension finds an archived Google Messages conversation by, since those rows carry no
+        id: the name and latest line its list last showed. "me" is Bento's word: his own conversation is listed
+        there under his name."""
+        with self._lock:
+            preview = self._conn.execute(
+                "SELECT from_address, from_name, to_line, snippet FROM messages WHERE thread_id = ?"
+                " AND message_id LIKE 'messages:L%' ORDER BY ts_utc DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+        if preview is None:
+            return {}
+        name = str(preview["to_line" if str(preview["from_address"]) == "self" else "from_name"])
+        return {
+            "conversation_name": self.self_identity().get("name", "") if name == "me" else name,
+            "conversation_snippet": str(preview["snippet"]),
+        }
 
     def _gmail_latest_message_hex(self, thread_id: str) -> str:
         """The Gmail message id (legacy hex) of the thread's newest message, or '' if it has none."""
