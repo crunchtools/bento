@@ -75,12 +75,136 @@ function bgTick(ms) {
   });
 }
 
+// --- Inline media capture (shared by every chat source) --------------------------------------------------
+// One conversation mirror renders an attachment's image in the page (the app already decrypted/drew it); Bento
+// reads those bytes and files them in its own media table so the reader shows them inline offline. The capture
+// is source-neutral -- Google Messages and Facebook Messenger share it (a2795) -- so it lives here, once.
+
+// One rendered image's src, but ONLY a same-origin blob:/data: one (what the app decrypted in page): an http(s)
+// CDN image is skipped rather than risk a cross-origin fetch or a tainted canvas. "" to skip. Used as a filter.
+function photoSrc(img) {
+  var src = img.currentSrc || img.src || "";
+  return /^(blob|data):/.test(src) ? src : "";
+}
+
+// Read one rendered image's bytes as base64 (no data: prefix) with its mime, capped at ``maxBytes``. Best-effort:
+// resolves null on anything not safely capturable (not an image, over-cap, fetch failed); never rejects, and
+// never logs a byte or a URL. No credential is ever used; only a blob:/data: src is ever fetched.
+function capturePhoto(img, maxBytes) {
+  return new Promise(function (resolve) {
+    fetch(photoSrc(img))
+      .then(function (r) { return r.ok ? r.blob() : null; })
+      .then(function (blob) {
+        if (!blob || !blob.type || blob.type.indexOf("image/") !== 0 || blob.size > maxBytes) {
+          resolve(null);
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var out = String(reader.result || "");
+          var comma = out.indexOf(",");
+          resolve(comma >= 0 ? { mime: blob.type, data: out.slice(comma + 1) } : null);
+        };
+        reader.onerror = function () { resolve(null); };
+        reader.readAsDataURL(blob);
+      })
+      .catch(function (err) { void err; resolve(null); });
+  });
+}
+
+// Counts-only diagnostic for a photo-capture pass: how many images were tried and how many yielded bytes, so a
+// broken capture path is observable without logging a URL or a byte. ``type`` names the source's pass.
+function sendPhotoDiag(type, attempted, captured, skipped) {
+  if (!attempted) return;
+  chrome.runtime.sendMessage(
+    {
+      type: "BENTO_DIAG",
+      diag: {
+        type: type,
+        attempted: attempted,
+        captured: captured,
+        failed: attempted - captured,
+        skipped: skipped || 0,
+        host: location.host
+      }
+    },
+    function () { void chrome.runtime.lastError; }
+  );
+}
+
+// enrich hook body shared by every source's scrape: attach captured image bytes to the rows about to be sent.
+// ``opts`` = {refs (map of source_message_id -> [img]), mediaId(id,index), maxPerMsg, maxPerBatch, maxBytes,
+// diagType, skipped}. Flattens to a task list capped per-message AND per-batch, captures SERIALLY so an
+// image-heavy sweep can't burst many simultaneous fetches, mutates rows in place, and always resolves so a
+// capture failure never drops the batch. A re-walk re-runs it, so stored messages pick up media (idempotent,
+// content-addressed). Counts-only: never a byte or a URL.
+function enrichPhotos(rows, opts) {
+  var tasks = [];
+  for (var i = 0; i < rows.length && tasks.length < opts.maxPerBatch; i++) {
+    var imgs = opts.refs[rows[i].source_message_id];
+    if (!imgs || !imgs.length) continue;
+    rows[i].photos = rows[i].photos || [];
+    var n = Math.min(imgs.length, opts.maxPerMsg);
+    for (var j = 0; j < n && tasks.length < opts.maxPerBatch; j++) {
+      tasks.push({ row: rows[i], img: imgs[j], index: j });
+    }
+  }
+  if (!tasks.length) return Promise.resolve();
+  var attempted = 0;
+  var captured = 0;
+  return tasks
+    .reduce(function (chain, t) {
+      return chain.then(function () {
+        attempted++;
+        return capturePhoto(t.img, opts.maxBytes).then(function (p) {
+          if (p) {
+            captured++;
+            t.row.photos.push({ id: opts.mediaId(t.row.source_message_id, t.index), mime: p.mime, data: p.data });
+          }
+        });
+      });
+    }, Promise.resolve())
+    .then(function () {
+      sendPhotoDiag(opts.diagType, attempted, captured, opts.skipped);
+      for (var k = 0; k < rows.length; k++) {
+        if (rows[k].photos && !rows[k].photos.length) delete rows[k].photos;
+      }
+    });
+}
+
+// Content-based fingerprint so we only forward new or changed rows. Google Messages adds the unread
+// flag, the sender and the reactions, which come and go on an old text: its one row per conversation is rewritten in place, so a text read on the phone
+// changes nothing else, and without the flag Bento kept showing it unread (a2819). Other sources keep the
+// shorter fingerprint, because a Gmail row that looks changed re-fetches its full source.
+function rowSignature(source, msg) {
+  var parts = [
+    source,
+    msg.source_message_id || "",
+    msg.subject || "",
+    msg.snippet || "",
+    msg.date || ""
+  ];
+  if (source === "messages") {
+    parts.push(msg.from_address || "", msg.unread ? "unread" : "", JSON.stringify(msg.reactions || []));
+  }
+  return parts.join("|");
+}
+
+// Whether an error means this content script was orphaned: the extension reloaded out from under it, so
+// every chrome.* call throws from now on and the script must stop for good.
+function isContextInvalidated(err) {
+  return /extension context invalidated/i.test(String((err && err.message) || err || ""));
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     planAfterPoll: planAfterPoll,
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
     bgTick: bgTick,
+    photoSrc: photoSrc,
+    capturePhoto: capturePhoto,
+    enrichPhotos: enrichPhotos,
   };
 }
 
@@ -417,6 +541,10 @@ if (typeof module !== "undefined" && module.exports) {
     q: q,
     controlMatching: controlMatching,
     bgTick: bgTick,
+    photoSrc: photoSrc,
+    capturePhoto: capturePhoto,
+    enrichPhotos: enrichPhotos,
+    alive: function () { return !orphaned && !isContextGone(); },
     start: start
   };
 })();

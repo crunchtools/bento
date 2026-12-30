@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS, bgTick } = require("../../extension/chrome/common.js");
+const { rowSignature, planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS, bgTick, photoSrc } = require("../../extension/chrome/common.js");
 
 test("planAfterPoll: a reload signal relays it, reloads the page, and stops polling", () => {
   // The fix: on reload we do NOT re-open the long-poll (that would orphan-die when the extension
@@ -122,4 +122,28 @@ test("bgTick: falls back to a page timer when there is no worker channel, so a w
   } finally {
     global.chrome = realChrome;
   }
+});
+
+test("photoSrc: only a same-origin blob:/data: image is capturable; an http(s) CDN src is skipped (a2795)", () => {
+  // The shared inline-media capture only ever fetches what the app already decrypted in page (blob:/data:),
+  // never a cross-origin CDN URL -- so no SSRF/credentialed-fetch/tainted-canvas surface.
+  assert.equal(photoSrc({ src: "blob:https://x/abc" }), "blob:https://x/abc");
+  assert.equal(photoSrc({ src: "data:image/png;base64,AAAA" }), "data:image/png;base64,AAAA");
+  assert.equal(photoSrc({ currentSrc: "blob:y", src: "https://cdn/z.jpg" }), "blob:y"); // currentSrc wins
+  assert.equal(photoSrc({ src: "https://cdn.example/photo.jpg" }), "");
+  assert.equal(photoSrc({ src: "" }), "");
+});
+
+test("rowSignature: a Messages row read elsewhere, or answered by Scott, is sent again; Gmail is unchanged", () => {
+  const row = { source_message_id: "La_1", subject: "s", snippet: "s", date: "Mon", from_address: "", unread: true };
+  const read = Object.assign({}, row, { unread: false });
+  const mine = Object.assign({}, row, { from_address: "self" });
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", read));
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", mine));
+  assert.equal(rowSignature("gmail", row), rowSignature("gmail", read));
+});
+
+test("rowSignature: a reaction added to or taken off an old text sends it again (a2819)", () => {
+  const row = { source_message_id: "Ma_1", reactions: [] };
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", { ...row, reactions: [{ emoji: "👍", count: 1 }] }));
 });

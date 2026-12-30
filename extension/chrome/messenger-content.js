@@ -83,6 +83,13 @@ function bentoMsgrHash(s) {
   return h.toString(36);
 }
 
+// A stable, COLON-FREE media id for the Nth image of a message, keyed on the message id + position (not the
+// blob: URL the app remints each render), so a re-scrape yields the same id and the server's INSERT-OR-IGNORE
+// keeps one copy. Mirrors messages-content's bentoMsgMediaId; shared "P" prefix, same media table (a2795).
+function bentoMsgrMediaId(sourceMessageId, index) {
+  return "P" + bentoMsgrHash(String(sourceMessageId || "") + "#" + String(index));
+}
+
 // The conversation id out of a Messenger "/t/<id>" or "/e2ee/t/<id>" href (or path). "" when absent.
 // Messenger threads are keyed on this id (a numeric thread id or a vanity username).
 function bentoMsgrConvIdFromHref(href) {
@@ -1398,6 +1405,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       parsed.push({
         mid: mid,
         info: info,
+        art: arts[a], // the article element, so the row loop can read its bubble images for media capture
         reactions: articleReactions(arts[a]),
         replyTo: articleReplyTo(arts[a]),
         pending: outgoing && articlePending(arts[a], true, mid), // a still-sending bubble is skipped (batch 15)
@@ -1459,7 +1467,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         counts.text++;
         var ts = bentoMsgrParseAriaTime(p.info.timeText);
         if (ts !== null) counts.timed++;
-        return bentoMsgrMessageRow({
+        var row = bentoMsgrMessageRow({
           cid: cid,
           body: body,
           sender: p.info.sender,
@@ -1472,6 +1480,15 @@ function bentoMsgrReactionItem(menu, emoji) {
           reactions: p.reactions,
           reply_to: p.replyTo
         });
+        // Stash this bubble's rendered images (Messenger already decrypted and drew them) against the row for
+        // enrichMessengerPhotos to read the bytes from -- images, GIFs and stickers all appear here (a2795 media).
+        if (row && p.art && p.art.querySelectorAll) {
+          var imgs = p.art.querySelectorAll("img");
+          var own = Array.prototype.filter.call(imgs, Bento.photoSrc);
+          msgrPhotosSkipped += imgs.length - own.length;
+          if (own.length) msgrPhotoRefs[row.source_message_id] = own;
+        }
+        return row;
       },
       function (row) {
         messages.push(row);
@@ -1569,10 +1586,37 @@ function bentoMsgrReactionItem(menu, emoji) {
     );
   }
 
+  // Photo capture caps, matching messages-content and the server's own re-cap: a first fence on a runaway
+  // scrape. Images, GIFs and stickers all render as an <img> in a Messenger bubble, so one path captures all
+  // three; a bubble's accessibility placeholder ("One image attached") stays as the body text (a2795 media).
+  var MSGR_MAX_PHOTOS_PER_MSG = 6;
+  var MSGR_MAX_PHOTOS_PER_BATCH = 24;
+  var MSGR_MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+  // The current render's bubble images, keyed by the row's source_message_id, for enrichMessengerPhotos to read
+  // bytes from; only valid for the pass that filled it, so scrapeMessenger resets it. Never holds bytes.
+  var msgrPhotoRefs = Object.create(null);
+  var msgrPhotosSkipped = 0; // images skipped as non-blob/data (a CDN src we never fetch cross-origin)
+
+  // enrich hook (the third arg to Bento.start): the shared, source-neutral capture (common.js) over this pass's
+  // stashed bubble images, keyed by our media id into the one media table shared with Google Messages (a2795).
+  function enrichMessengerPhotos(rows) {
+    return Bento.enrichPhotos(rows, {
+      refs: msgrPhotoRefs,
+      mediaId: bentoMsgrMediaId,
+      maxPerMsg: MSGR_MAX_PHOTOS_PER_MSG,
+      maxPerBatch: MSGR_MAX_PHOTOS_PER_BATCH,
+      maxBytes: MSGR_MAX_PHOTO_BYTES,
+      diagType: "messenger-photos",
+      skipped: msgrPhotosSkipped
+    });
+  }
+
   function scrapeMessenger() {
     var messages = [];
     var inboxIds = [];
     var listMeta = [];
+    msgrPhotosSkipped = 0;
+    msgrPhotoRefs = Object.create(null); // only the current render's bubble images are valid
     var links = listLinks();
     var fails = scrapeList(messages, inboxIds, listMeta, links);
     fails += scrapeRequests(messages); // the /requests/ grid, when Scott is on it (not inbox membership)
@@ -2827,12 +2871,13 @@ function bentoMsgrReactionItem(menu, emoji) {
     return true; // async response
   });
 
-  Bento.start("messenger", scrapeMessenger);
+  Bento.start("messenger", scrapeMessenger, enrichMessengerPhotos);
 })();
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     hash: bentoMsgrHash,
+    mediaId: bentoMsgrMediaId,
     convIdFromHref: bentoMsgrConvIdFromHref,
     hrefIsE2ee: bentoMsgrHrefIsE2ee,
     parseWhen: bentoMsgrParseWhen,

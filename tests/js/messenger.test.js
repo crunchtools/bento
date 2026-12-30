@@ -11,6 +11,7 @@ const assert = require("node:assert/strict");
 
 const {
   hash,
+  mediaId,
   convIdFromHref,
   hrefIsE2ee,
   parseWhen,
@@ -102,6 +103,16 @@ test("hash: NEVER contains a colon (the server splits ids at the first colon)", 
   for (const s of ["", "a", "::::", "a:b:c", "12/25/24", "a long sentence with spaces", "\x1f\x1f"]) {
     assert.ok(!hash(s).includes(":"), `hash(${JSON.stringify(s)}) contained a colon`);
   }
+});
+
+test("mediaId: stable per (message id, position), colon-free, position-keyed (a2795 media)", () => {
+  // A re-scrape of the same bubble's Nth image yields the same id, so the server's INSERT-OR-IGNORE keeps one
+  // copy; different positions (and different messages) get different ids; never a colon (set_inbox_truth splits).
+  assert.equal(mediaId("M8462_abc", 0), mediaId("M8462_abc", 0));
+  assert.notEqual(mediaId("M8462_abc", 0), mediaId("M8462_abc", 1));
+  assert.notEqual(mediaId("M8462_abc", 0), mediaId("M1708_xyz", 0));
+  assert.ok(mediaId("M8462_abc", 0).startsWith("P")); // shares the media "P" prefix with Google Messages
+  for (const s of ["", "M1:2:3", "weird\x1fseed"]) assert.ok(!mediaId(s, 0).includes(":"));
 });
 
 test("convIdFromHref: extracts <id> from a '/t/<id>/' Messenger URL", () => {
