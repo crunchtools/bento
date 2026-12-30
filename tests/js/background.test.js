@@ -12,6 +12,43 @@ const vm = require("node:vm");
 
 const EXT = path.join(__dirname, "../../extension/chrome");
 
+// A worker's timers, cleared once its test is over: some run for a minute, and node waits for every one.
+const pending = new Set();
+const workerTimeout = (fn, ms) => {
+  const timer = setTimeout(fn, ms);
+  pending.add(timer);
+  return timer;
+};
+test.afterEach(() => {
+  pending.forEach(clearTimeout);
+  pending.clear();
+});
+
+// A clock for a worker whose waits race each other: whatever is due first ends first, however busy the computer is.
+function inOrder() {
+  const due = [];
+  let now = 0;
+  let last = 0;
+  const turn = () => {
+    due.sort((a, b) => a.at - b.at || a.id - b.id);
+    const next = due.shift();
+    if (!next) return;
+    now = next.at;
+    next.fn();
+  };
+  return {
+    setTimeout: (fn, ms) => {
+      due.push({ id: ++last, at: now + (ms || 0), fn });
+      setImmediate(turn);
+      return last;
+    },
+    clearTimeout: (id) => {
+      const at = due.findIndex((timer) => timer.id === id);
+      if (at >= 0) due.splice(at, 1);
+    },
+  };
+}
+
 // A chrome whose tabs.query returns `tabs` and whose tabs.sendMessage answers WHOAMI from `replies`
 // (by tab id), in the order the tabs are listed. Every other chrome.* call is a no-op.
 function loadWorker(tabs, replies) {
@@ -34,7 +71,7 @@ function loadWorker(tabs, replies) {
       reload: noop,
     },
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch: noop });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, fetch: noop });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -80,7 +117,7 @@ test("openGmailTabs: tabs that don't answer are counted in the log, with how man
     if (silent) {
       const tell = worker.chrome.tabs.sendMessage;
       worker.chrome.tabs.sendMessage = (id, message, callback) => { if (id !== silent) tell(id, message, callback); };
-      worker.setTimeout = (fn) => setTimeout(fn, 5);
+      worker.setTimeout = (fn) => workerTimeout(fn, 5);
     }
     return [...(await worker.openGmailTabs()).values()];
   };
@@ -111,7 +148,7 @@ function loadWorkerRecording(calls) {
       body: opts && opts.body ? JSON.parse(opts.body) : null });
     return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -219,7 +256,7 @@ function loadMessagesWorker(tabs, answers) {
       reload: noop,
     },
   };
-  const hurried = (fn, ms) => setTimeout(fn, ms / 100);
+  const hurried = (fn, ms) => workerTimeout(fn, ms / 100);
   const context = vm.createContext({ chrome, console, setTimeout: hurried, clearTimeout, URL, fetch: () => new Promise(noop) });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
@@ -330,7 +367,7 @@ function loadApplyWorker(pending, throwForId) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -438,7 +475,7 @@ function loadListenerWorker(calls) {
       body: opts && opts.body ? JSON.parse(opts.body) : null });
     return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -564,7 +601,7 @@ function loadSweepWorker(slackSent, slackAsleep) {
     },
   };
   const fetch = () => Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({}) });
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -635,7 +672,7 @@ function loadSendsWorker(accounts, sendsByAccount, opts) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) =>
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
@@ -1339,7 +1376,7 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
     return { status: 200, ok: true, json: async () => ({}) };
   };
   // Only the wait for a loaded Slack page is held back, to be run by hand.
-  const later = (fn, ms) => (ms === 15000 ? log.timers.push(fn) : setTimeout(fn, ms === 2000 ? 2 : ms));
+  const later = (fn, ms) => (ms === 15000 ? log.timers.push(fn) : workerTimeout(fn, ms === 2000 ? 2 : ms));
   const context = vm.createContext({ chrome, console, setTimeout: later, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
@@ -1629,13 +1666,13 @@ test("the message box is filled in the page's own world, only in the tab that as
 // --- sendSlackDraft: the whole trip through the Slack tab ------------------------------------------------
 //
 // A worker with one or more Slack tabs. ``answer(message, reply)`` plays the content script. Navigation
-// commits at once unless ``o.stuck``. Worker clocks run 1000x fast, so 25s is 25ms.
+// commits at once unless ``o.stuck``. The worker's waits take no time, but end in the order they are due.
 function slackSendWorker(o) {
   const worker = loadWorker([], {});
   const log = { navs: [], sent: [], cancels: [], injected: 0, diags: [] };
   const tabs = o.tabs || [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
   const updated = new Set();
-  worker.setTimeout = (fn, ms) => setTimeout(fn, ms / 1000);
+  Object.assign(worker, inOrder());
   worker.workerDiag = (type, fields) => log.diags.push(Object.assign({ type }, fields));
   Object.assign(worker.chrome.tabs, {
     query: (_filter, cb) => cb(tabs),
