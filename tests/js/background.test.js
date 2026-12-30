@@ -12,6 +12,43 @@ const vm = require("node:vm");
 
 const EXT = path.join(__dirname, "../../extension/chrome");
 
+// A worker's timers, cleared once its test is over: some run for a minute, and node waits for every one.
+const pending = new Set();
+const workerTimeout = (fn, ms) => {
+  const timer = setTimeout(fn, ms);
+  pending.add(timer);
+  return timer;
+};
+test.afterEach(() => {
+  pending.forEach(clearTimeout);
+  pending.clear();
+});
+
+// A clock for a worker whose waits race each other: whatever is due first ends first, however busy the computer is.
+function inOrder() {
+  const due = [];
+  let now = 0;
+  let last = 0;
+  const turn = () => {
+    due.sort((a, b) => a.at - b.at || a.id - b.id);
+    const next = due.shift();
+    if (!next) return;
+    now = next.at;
+    next.fn();
+  };
+  return {
+    setTimeout: (fn, ms) => {
+      due.push({ id: ++last, at: now + (ms || 0), fn });
+      setImmediate(turn);
+      return last;
+    },
+    clearTimeout: (id) => {
+      const at = due.findIndex((timer) => timer.id === id);
+      if (at >= 0) due.splice(at, 1);
+    },
+  };
+}
+
 // A chrome whose tabs.query returns `tabs` and whose tabs.sendMessage answers WHOAMI from `replies`
 // (by tab id), in the order the tabs are listed. Every other chrome.* call is a no-op.
 function loadWorker(tabs, replies) {
@@ -34,7 +71,7 @@ function loadWorker(tabs, replies) {
       reload: noop,
     },
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch: noop });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, fetch: noop });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -80,7 +117,7 @@ test("openGmailTabs: tabs that don't answer are counted in the log, with how man
     if (silent) {
       const tell = worker.chrome.tabs.sendMessage;
       worker.chrome.tabs.sendMessage = (id, message, callback) => { if (id !== silent) tell(id, message, callback); };
-      worker.setTimeout = (fn) => setTimeout(fn, 5);
+      worker.setTimeout = (fn) => workerTimeout(fn, 5);
     }
     return [...(await worker.openGmailTabs()).values()];
   };
@@ -111,7 +148,7 @@ function loadWorkerRecording(calls) {
       body: opts && opts.body ? JSON.parse(opts.body) : null });
     return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -219,7 +256,7 @@ function loadMessagesWorker(tabs, answers) {
       reload: noop,
     },
   };
-  const hurried = (fn, ms) => setTimeout(fn, ms / 100);
+  const hurried = (fn, ms) => workerTimeout(fn, ms / 100);
   const context = vm.createContext({ chrome, console, setTimeout: hurried, clearTimeout, URL, fetch: () => new Promise(noop) });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
@@ -324,7 +361,7 @@ function loadApplyWorker(pending, throwForId) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -432,7 +469,7 @@ function loadListenerWorker(calls) {
       body: opts && opts.body ? JSON.parse(opts.body) : null });
     return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -558,7 +595,7 @@ function loadSweepWorker(slackSent, slackAsleep) {
     },
   };
   const fetch = () => Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({}) });
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -629,7 +666,7 @@ function loadSendsWorker(accounts, sendsByAccount, opts) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) =>
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
@@ -894,8 +931,89 @@ test("a Slack tab that is asleep or in use never blocks one that is free", async
   assert.deepEqual(await using(FOUR_TABS, mark), [4]);
   assert.deepEqual(await using(FOUR_TABS.slice(0, 3), mark), [3]);
   assert.deepEqual(await using(FOUR_TABS, send), [4]);
-  // A send Scott pressed is not held for a tab in use, only a mark is.
-  assert.deepEqual(await using(FOUR_TABS.slice(0, 2), send), [2]);
+  assert.deepEqual(await using(FOUR_TABS.slice(0, 3), send), [3]);
+});
+
+test("sendSlackDraft: waits while Scott is using Slack, or while going there would cut off a read, and looks again soon (a2829)", async () => {
+  const at = (conv) => [{ id: 7, url: "https://app.slack.com/client/E0GRID01/" + conv }];
+  const send = async (look, draft, conv) => {
+    let drains = 0;
+    const { worker, log } = slackSendWorker({ tabs: at(conv || "C0ELSEWHERE"), answer: (m, reply) => {
+      if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, ...look });
+      sendOk(m, reply);
+    } });
+    worker.drainSends = () => { drains += 1; };
+    const sent = await worker.sendSlackDraft(draft);
+    const moved = log.navs.length;
+    await settle();
+    return [sent.ok, sent.retry, sent.error, log.sent.length, moved, log.diags[0].hold, drains];
+  };
+  const inUse = [false, true, "Slack is in use", 0, 0, 3, 1];
+  const beingRead = [false, true, "Slack is being read", 0, 0, 9, 1];
+  assert.deepEqual(await send({ busy: true }, SLACK_DM), inUse);
+  assert.deepEqual(await send({ busy: true, open: true }, SLACK_DM, "D0ABC123"), inUse);
+  assert.deepEqual(await send({ reading: true }, SLACK_DM), beingRead);
+  assert.deepEqual(await send({ reading: true, open: true }, SLACK_THREAD, "C0CHAN99"), beingRead);
+  // Already there: nothing has to move, so a read isn't cut off.
+  assert.deepEqual(await send({ reading: true, open: true }, SLACK_DM, "D0ABC123"), [true, false, "", 1, 0, undefined, 0]);
+});
+
+test("sendSlackDraft: what the page says of a send is passed on, whether it waits or may have gone out (a2829)", async () => {
+  const outcome = async (said) => {
+    const { worker } = slackSendWorker({ answer: (m, reply) => { if (m.type === "BENTO_SEND_SLACK") reply(said); } });
+    worker.drainSends = () => undefined;
+    const { ok, retry, maybe_sent: maybe } = await worker.sendSlackDraft(SLACK_DM);
+    return [ok, retry, maybe];
+  };
+  assert.deepEqual(await outcome({ ok: false, retry: true, error: "Slack is in use" }), [false, true, undefined]);
+  assert.deepEqual(await outcome({ ok: false, maybe_sent: true, error: "check Slack before retrying" }), [false, false, true]);
+  assert.deepEqual(await outcome({ ok: false, error: "nothing was sent" }), [false, false, undefined]);
+  assert.deepEqual(await outcome(undefined), [false, false, true]); // it took the draft and went quiet
+});
+
+test("a Slack tab Scott has started using where Bento took it is not pulled away again (a2829)", async () => {
+  let there = false;
+  const { worker, log } = slackSendWorker({ answer: (m, reply) => {
+    if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, open: there, busy: there });
+    if (m.type === "BENTO_SEND_SLACK") { there = true; reply({ ok: true }); }
+  } });
+  assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true);
+  await settle();
+  assert.deepEqual(log.navs.map((u) => u.replace(/.*E0GRID01\//, "")), ["D0ABC123"]);
+});
+
+test("Slack mark unread: done only once the sidebar shows it, looked at from where the tab was (a2829)", async () => {
+  const outcome = async (shows, open) => {
+    let looks = 0;
+    const { worker, log } = slackSendWorker({ tabs: [{ id: 7, url: "https://app.slack.com/client/E0GRID01/" + (open ? "D0ABC123" : "C0ELSEWHERE") }],
+      answer: (m, reply) => {
+        if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, open: !!open, unread: log.navs.length < 2 || ++looks < 3 ? false : shows });
+        if (m.type === "BENTO_SLACK_MARK") reply({ ok: false, error: "not shown", diag: { clicked: 1, marked: 0 } });
+      } });
+    const r = await markIn(worker, Object.assign({ action: "unread" }, MARK));
+    await settle();
+    return [r.ok, r.retry, r.error, log.navs.length];
+  };
+  assert.deepEqual(await outcome(true), [true, false, "", 2]); // the sidebar takes a moment to be drawn
+  assert.deepEqual(await outcome(false), [false, false, "Slack didn't show it unread", 2]);
+  assert.deepEqual(await outcome(null), [false, false, "Slack didn't show it unread", 2]);
+  const waits = await outcome(false, true); // Slack draws the conversation it is on as read, so it can't be told
+  assert.deepEqual([waits[0], waits[1], waits[3]], [false, true, 0]);
+  assert.match(waits[2], /^waiting: /);
+});
+
+test("a Slack tab without scripts is given all of them, the reader too, when it is asked to scrape (a2829)", async () => {
+  const { worker } = slackSendWorker({ answer: () => undefined });
+  const put = [];
+  worker.chrome.scripting.executeScript = (what) => put.push(plain(what.files));
+  worker.chrome.tabs.sendMessage = (_id, _message, cb) => {
+    worker.chrome.runtime.lastError = { message: "Receiving end does not exist." };
+    cb();
+    worker.chrome.runtime.lastError = undefined;
+  };
+  worker.requestScrape(true); // by hand, so LinkedIn's history walk isn't started too
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
+  assert.deepEqual(put, [manifest.content_scripts.find((c) => c.matches[0].includes("slack")).js]);
 });
 
 test("Slack mark: a tab open since before an update gets its script back", async () => {
@@ -1203,9 +1321,10 @@ const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.
   messenger: "https://www.messenger.com/", linkedin: "https://www.linkedin.com/messaging/" };
 
 // A worker over ``tabs`` ({id, on: platform, ...Chrome's own fields}). ``log`` has what was asked of Chrome;
-// ``stays`` keeps a reloaded tab asleep; ``clicked`` wakes a tab between the look and the reload.
-function tabWorker(tabs, { stays, clicked } = {}) {
-  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], timers: [], created: 0 };
+// ``stays`` keeps a reloaded tab as it was; ``clicked`` wakes a tab between the look and the reload, and
+// ``turnedTo`` puts it in front of Scott then. ``silent``: a frozen tab doesn't answer.
+function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
+  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], asked: [], timers: [], created: 0 };
   const noop = () => undefined;
   const listener = { addListener: noop };
   const session = {};
@@ -1214,7 +1333,7 @@ function tabWorker(tabs, { stays, clicked } = {}) {
   let installed;
   const chrome = {
     runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: { addListener: (fn) => { installed = fn; } }, lastError: undefined, reload: noop,
-      getManifest: () => ({ version: "1" }) },
+      getManifest: () => ({ version: "1", content_scripts: [{ matches: ["https://messages.google.com/*"], js: [] }] }) },
     alarms: { get: noop, create: noop, onAlarm: { addListener: (fn) => { alarm = fn; } } },
     action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
     scripting: { executeScript: (_opts, cb) => cb && cb() },
@@ -1230,20 +1349,23 @@ function tabWorker(tabs, { stays, clicked } = {}) {
       },
       get: async (id) => {
         const tab = tabs.find((t) => t.id === id);
-        if (clicked) Object.assign(tab, { discarded: false, status: "loading" });
+        if (clicked) Object.assign(tab, { discarded: false, frozen: false, status: "loading" });
+        if (turnedTo) Object.assign(tab, { active: true });
         return tab;
       },
       update: async (id, change) => { log.updates.push([id, plain(change)]); Object.assign(tabs.find((t) => t.id === id), change); },
       reload: (id, cb) => {
         log.reloads.push(id);
-        if (!stays) Object.assign(tabs.find((t) => t.id === id), { discarded: false, status: "complete" });
+        if (!stays) Object.assign(tabs.find((t) => t.id === id), { discarded: false, frozen: false, status: "complete" });
         return cb ? cb() : Promise.resolve();
       },
       sendMessage: (id, message, cb) => { if (message.type === "BENTO_SLACK_LIGHT") log.slack.push([id, message.type]);
         if (message.type === "BENTO_KEEP_RUNNING") log.running.push(id);
-        if (cb) cb({ ok: true }); },
+        else if (message.type !== "BENTO_PING") log.asked.push(id); // but for the worker's own start-up check
+        if (cb && !(silent && (tabs.find((t) => t.id === id) || {}).frozen)) cb({ ok: true }); },
       create: () => { log.created += 1; },
     },
+    windows: { get: async () => ({ focused: turnedTo === "focused" }) },
   };
   const fetch = async (_url, opts) => {
     const body = opts && opts.body ? JSON.parse(opts.body) : {};
@@ -1251,7 +1373,7 @@ function tabWorker(tabs, { stays, clicked } = {}) {
     return { status: 200, ok: true, json: async () => ({}) };
   };
   // Only the wait for a loaded Slack page is held back, to be run by hand.
-  const later = (fn, ms) => (ms === 15000 ? log.timers.push(fn) : setTimeout(fn, ms));
+  const later = (fn, ms) => (ms === 15000 ? log.timers.push(fn) : workerTimeout(fn, ms === 2000 ? 2 : ms));
   const context = vm.createContext({ chrome, console, setTimeout: later, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
@@ -1309,6 +1431,70 @@ test("when the tab kept loaded is frozen, one that still runs is kept in its pla
   assert.deepEqual([log.updates.map(([id]) => id), log.running], [[2], [2]]);
 });
 
+const frozenTab = (id, on, more) => ({ id, on, frozen: true, autoDiscardable: false, status: "complete", ...more });
+
+test("Slack tabs that are all frozen and don't answer: one is loaded again where it is, then read (a2829)", async () => {
+  const { worker, log } = tabWorker([frozenTab(1, "slack"), frozenTab(2, "slack")], { silent: true });
+  await worker.tendTabs("slack", true);
+  assert.deepEqual([log.reloads, log.updates, log.created], [[1], [[1, { autoDiscardable: false }]], 0]); // never brought forward
+  assert.equal(log.timers.length, 1);
+  assert.deepEqual(log.diags.map((d) => [d.tabs_slack, d.silent, d.frozen, d.reloaded]), [[1, 1, 2, 1]]);
+  await worker.tendTabs("slack", true); // running again
+  assert.equal(log.reloads.length, 1);
+});
+
+test("a frozen Slack tab is left alone when it answers, when another runs, or when a page has only just loaded (a2829)", async () => {
+  const answering = tabWorker([frozenTab(1, "slack")]);
+  await answering.worker.tendTabs("slack", true);
+  const beside = tabWorker([frozenTab(1, "slack"), { id: 2, on: "slack" }], { silent: true });
+  await beside.worker.tendTabs("slack", true);
+  const justLoaded = tabWorker([frozenTab(1, "slack")], { silent: true });
+  await justLoaded.worker.tendTabs("slack", false);
+  for (const { log } of [answering, beside, justLoaded]) assert.deepEqual([log.reloads, log.timers.length], [[], 0]);
+});
+
+test("a frozen Slack tab Scott has just turned to is not reloaded; one in front of a window he isn't in is (a2829)", async () => {
+  for (const [option, reloads] of [[{ clicked: true }, []], [{ turnedTo: "focused" }, []], [{ turnedTo: "behind" }, [1]]]) {
+    const { worker, log } = tabWorker([frozenTab(1, "slack")], { silent: true, ...option });
+    await worker.tendTabs("slack", true);
+    assert.deepEqual(log.reloads, reloads, JSON.stringify(option));
+  }
+});
+
+test("a Slack tab that stays frozen is tried three times in a row, and said to be silent at every alarm (a2829)", async () => {
+  const tabs = [frozenTab(1, "slack")];
+  const { worker, log } = tabWorker(tabs, { silent: true, stays: true });
+  for (let i = 0; i < 5; i += 1) await worker.tendTabs("slack", true);
+  assert.deepEqual([log.reloads.length, log.diags.map((d) => d.reloaded)], [3, [1, 1, 1, 0, 0]]);
+  tabs[0].frozen = false; // Scott looked at it
+  await worker.tendTabs("slack", true);
+  tabs[0].frozen = true;
+  await worker.tendTabs("slack", true);
+  assert.equal(log.reloads.length, 4);
+});
+
+test("a frozen Slack tab is not reloaded under a send that is using it (a2829)", async () => {
+  const { worker, log } = tabWorker([frozenTab(1, "slack")], { silent: true });
+  let finishSend;
+  const sending = worker.onSlackTab(() => new Promise((resolve) => { finishSend = resolve; }));
+  const tending = worker.tendTabs("slack", true);
+  await settle();
+  assert.deepEqual(log.reloads, []);
+  finishSend();
+  await Promise.all([sending, tending]);
+  assert.deepEqual(log.reloads, [1]);
+});
+
+test("a frozen Gmail, Messenger or LinkedIn tab that doesn't answer is only logged, and Google Messages isn't even asked (a2829)", async () => {
+  for (const on of ["gmail", "messenger", "linkedin", "messages"]) {
+    const { worker, log } = tabWorker([frozenTab(1, on)], { silent: true });
+    for (let i = 0; i < 5; i += 1) await worker.tendTabs(on, true);
+    assert.deepEqual([log.reloads, log.updates], [[], []], on);
+    if (on === "messages") assert.deepEqual([log.asked, log.diags], [[], []]);
+    else assert.deepEqual(log.diags.map((d) => [d["tabs_" + on], d.silent, d.reloaded]), Array(5).fill([1, 1, 0]), on);
+  }
+});
+
 test("only one of several sleeping tabs is loaded again, in the background", async () => {
   for (const on of RELOADABLE) {
     const { worker, log } = tabWorker([1, 2, 3].map((id) => ({ id, on, discarded: true, status: "unloaded" })));
@@ -1341,7 +1527,7 @@ test("three tries in a row that leave no live tab, then it stops until there is 
   const { worker, log } = tabWorker(tabs, { stays: true });
   for (let i = 0; i < 6; i += 1) await tendAll(worker);
   assert.equal(log.reloads.length, 3);
-  assert.deepEqual(log.diags.map((d) => d.reloaded), [1, 1, 1, 0]);
+  assert.deepEqual(log.diags.map((d) => d.reloaded), [1, 1, 1, 0, 0, 0]); // said at every alarm for as long as it lasts
   Object.assign(tabs[0], { discarded: false, status: "complete" }); // Scott clicked it
   await tendAll(worker);
   Object.assign(tabs[0], { discarded: true, status: "unloaded" });
@@ -1506,13 +1692,13 @@ test("the paste itself refuses a box that is another conversation's by then, or 
 // --- sendSlackDraft: the whole trip through the Slack tab ------------------------------------------------
 //
 // A worker with one or more Slack tabs. ``answer(message, reply)`` plays the content script. Navigation
-// commits at once unless ``o.stuck``. Worker clocks run 1000x fast, so 25s is 25ms.
+// commits at once unless ``o.stuck``. The worker's waits take no time, but end in the order they are due.
 function slackSendWorker(o) {
   const worker = loadWorker([], {});
   const log = { navs: [], sent: [], cancels: [], injected: 0, diags: [] };
   const tabs = o.tabs || [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
   const updated = new Set();
-  worker.setTimeout = (fn, ms) => setTimeout(fn, ms / 1000);
+  Object.assign(worker, inOrder());
   worker.workerDiag = (type, fields) => log.diags.push(Object.assign({ type }, fields));
   Object.assign(worker.chrome.tabs, {
     query: (_filter, cb) => cb(tabs),
@@ -1548,6 +1734,7 @@ const SLACK_THREAD = { id: 3, account: "E0GRID01", slack_conv_id: "C0CHAN99", sl
 const SLACK_DM = { id: 4, account: "E0GRID01", slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" };
 const sendOk = (m, reply) => { if (m.type === "BENTO_SEND_SLACK") reply({ ok: true, diag: { composerCleared: 1 } }); };
 const settle = () => new Promise((r) => setTimeout(r, 30));
+const notedSends = (log) => Object.entries(log.stored).filter(([key]) => key.startsWith("bentoSlackSent:")).map(([, sent]) => sent);
 const LOOK = { open: false, unread: null, busy: false, sized: true }; // an idle tab, somewhere else
 
 test("sendSlackDraft: opens the thread, sends once, then puts the tab back", async () => {
@@ -1568,17 +1755,16 @@ test("a sent Slack message is read back once the tab is back where it was; one t
   const { worker, log } = slackSendWorker({ answer: (m, reply) => {
     sendOk(m, reply);
     if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
-    if (m.type === "BENTO_SLACK_LIGHT") { asked.push([log.navs.length, log.stored.bentoSlackSent.length]); reply({ ok: true }); }
+    if (m.type === "BENTO_SLACK_LIGHT") { asked.push([log.navs.length, notedSends(log).length]); reply({ ok: true }); }
   } });
-  log.stored.bentoSlackSent = [{ account: "E0GRID01", cid: "D0OLD", root: "", at: Date.now() - 3700000 }]; // too old to look for
   await worker.sendSlackDraft(SLACK_THREAD);
   await worker.sendSlackDraft(SLACK_DM);
   await settle();
-  assert.deepEqual(log.stored.bentoSlackSent.map(({ at, ...sent }) => sent), [
+  assert.deepEqual(notedSends(log).map(({ at, ...sent }) => sent), [
     { account: "E0GRID01", cid: "C0CHAN99", root: "1735241234.001200" }, { account: "E0GRID01", cid: "D0ABC123", root: "" }]);
   assert.ok(asked.length >= 1 && asked.every(([navs]) => navs % 2 === 0), "asked while the tab was away: " + JSON.stringify(asked));
   assert.equal(asked.at(-1)[1], 2);
-  worker.chrome.storage.local.get = async () => { throw new Error("storage is full"); };
+  worker.chrome.storage.local.set = async () => { throw new Error("storage is full"); };
   assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true); // it did go out, so it must not be sent again
   const failed = slackSendWorker({ answer: (m, reply) => {
     assert.notEqual(m.type, "BENTO_SLACK_LIGHT");
@@ -1586,7 +1772,7 @@ test("a sent Slack message is read back once the tab is back where it was; one t
   } });
   await failed.worker.sendSlackDraft(SLACK_DM);
   await settle();
-  assert.equal(failed.log.stored.bentoSlackSent, undefined);
+  assert.deepEqual(notedSends(failed.log), []);
 });
 
 test("every alarm asks Slack for the light read, and for the full one when it is due (a2805)", async () => {

@@ -23,8 +23,9 @@ Cases marked **write** send something or change something in the account.
 
 1. Open your self-DM in Bento.
 2. Type a message and press Send.
+3. Start typing something in another Slack conversation, then send a second message from Bento without finishing it.
 
-**Pass when:** It posts once in your Slack self-DM, and Bento's Sending bubble turns into the real message.
+**Pass when:** Each message posts once in your Slack self-DM, and Bento's Sending bubble turns into the real message. What you were typing in Slack is untouched, and none of Bento's text is left in a Slack message box.
 
 ### SL-03: Reply in a thread in your self-DM (**write**)
 
