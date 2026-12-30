@@ -34,3 +34,32 @@ test("web/static scripts share one scope with no duplicate top-level declaration
   // or any per-file syntax error, is an early SyntaxError thrown here.
   assert.doesNotThrow(() => new vm.Script(bundle, { filename: "web-static-bundle.js" }));
 });
+
+test("a failed send is announced within seconds of being known, once, and the watch ends", async () => {
+  // The page's own send-failure code, run with a stand-in clock, server and toast.
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("let sendFailureCursor"), source.indexOf("const SEND_WATCH_MS"))
+    + source.slice(source.indexOf("const SEND_WATCH_MS")).split("\n  }\n")[0] + "\n  }\nwatchSend();";
+  const seen = { toasts: [], asked: 0, stopped: 0 };
+  let now = 0;
+  let tick;
+  let failures = [];
+  vm.runInContext(code, vm.createContext({
+    console, encodeURIComponent, Date: { now: () => now },
+    setInterval: (fn, ms) => { assert.equal(ms, 3000); tick = fn; return 1; },
+    clearInterval: () => { seen.stopped += 1; },
+    getJSON: async () => { seen.asked += 1; return { cursor: "c", failures: failures.splice(0) }; },
+    markPendingSendFailed: () => undefined,
+    showToast: (text) => seen.toasts.push(text),
+  }), { filename: "app-actions.js" });
+  const settle = () => new Promise((r) => setImmediate(r));
+  now = 100000; // the extension was busy with another send first
+  failures = [{ id: 5, source: "slack", result: "nothing was sent" }];
+  tick();
+  tick(); // still waiting on the first answer: not asked again
+  await settle();
+  assert.deepEqual([seen.asked, seen.toasts], [1, ["Couldn't send: nothing was sent"]]);
+  now = 121000;
+  tick();
+  assert.deepEqual([seen.asked, seen.stopped], [1, 1]);
+});

@@ -8,6 +8,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -926,7 +927,7 @@ def test_migrate_rehomes_split_grid_group_dm(tmp_path: Path) -> None:
                         source_message_id=ts,
                         source_thread_id=ts,  # the bug: each message under its own ts
                         chip="#mpdm-lsample--mplaceholder--mccarty-1",
-                        permalink=f"https://x.slack.com/archives/C0CSXB2CMKL/p{ts.replace('.', '')}",
+                        permalink=f"https://x.slack.com/archives/C0CHAN77/p{ts.replace('.', '')}",
                     )
                 ],
             )
@@ -938,7 +939,7 @@ def test_migrate_rehomes_split_grid_group_dm(tmp_path: Path) -> None:
     s2 = Store(str(db))
     try:
         rows = s2._conn.execute("SELECT thread_id, chip FROM messages WHERE source = 'slack'").fetchall()
-        assert {r["thread_id"] for r in rows} == {"slack:C0CSXB2CMKL"}
+        assert {r["thread_id"] for r in rows} == {"slack:C0CHAN77"}
         assert {r["chip"] for r in rows} == {"Group DM"}
     finally:
         s2.close()
@@ -2697,6 +2698,25 @@ def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
     assert "check Gmail's Sent folder before retrying" in draft["result"]
 
 
+def test_an_unreported_text_says_to_check_google_messages(store: Store) -> None:
+    from bento.store import SEND_REPORT_TIMEOUT
+
+    draft_id = store.create_draft(account="messages", source="messages", kind="reply", body="hi")["id"]
+    token = store.arm_draft(draft_id)
+    assert token is not None
+    store.send_draft(draft_id, token)
+    assert [d["source"] for d in store.pending_sends("messages")] == ["messages"]
+    handed_out = (datetime.now(UTC) - SEND_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (handed_out, draft_id))
+    store.accounts_with_pending_sends()
+    draft = store.get_draft(draft_id)
+    assert draft is not None
+    assert "check Google Messages" in draft["result"]
+
+
+# ---- Gmail labels flowing back into Bento -------------------------------------------------
+
+
 def test_failed_draft_hint_is_rederived_to_the_drafts_own_source(store: Store) -> None:
     # A Slack draft left with a stale Gmail hint (written before the text was source-aware) reads back
     # pointing at Slack, not Gmail -- the display and Retry re-derive it from the draft's source (Prime QE).
@@ -2726,22 +2746,6 @@ def test_rederiving_the_hint_leaves_a_genuine_send_error_untouched(store: Store)
     draft = store.get_draft(draft_id)
     assert draft is not None
     assert draft["result"] == "text did not land in the Slack composer"
-
-
-def test_an_unreported_text_says_to_check_google_messages(store: Store) -> None:
-    from bento.store import SEND_REPORT_TIMEOUT
-
-    draft_id = store.create_draft(account="messages", source="messages", kind="reply", body="hi")["id"]
-    token = store.arm_draft(draft_id)
-    assert token is not None
-    store.send_draft(draft_id, token)
-    assert [d["source"] for d in store.pending_sends("messages")] == ["messages"]
-    handed_out = (datetime.now(UTC) - SEND_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
-    store._conn.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (handed_out, draft_id))
-    store.accounts_with_pending_sends()
-    draft = store.get_draft(draft_id)
-    assert draft is not None
-    assert "check Google Messages" in draft["result"]
 
 
 # ---- Gmail labels flowing back into Bento -------------------------------------------------
@@ -3144,13 +3148,11 @@ def test_sync_delta_paginates_without_dropping_threads(store: Store) -> None:
     assert set(seen) == ids  # every thread delivered across pages, none dropped
 
 
-def test_slack_columns_migrate_onto_a_preexisting_db(tmp_path: Path) -> None:
-    """A database from before the Slack read-state and send columns gains them, with its rows intact."""
+def test_slack_draft_column_migrates_onto_a_preexisting_db(tmp_path: Path) -> None:
+    """A database from before Bento opened the Slack conversation itself gains the column, drafts intact."""
     path = tmp_path / "old.db"
     Store(path).close()
     with sqlite3.connect(path) as conn:
-        conn.execute("ALTER TABLE messages DROP COLUMN unread_reason")
-        conn.execute("ALTER TABLE messages DROP COLUMN unread_changed_at")
         conn.execute("ALTER TABLE drafts DROP COLUMN slack_conv_id")
         conn.execute(
             "INSERT INTO drafts (account, source, body, created_at, updated_at)"
@@ -3159,8 +3161,6 @@ def test_slack_columns_migrate_onto_a_preexisting_db(tmp_path: Path) -> None:
     store = Store(path)
     draft = store.list_drafts()[0]
     assert (draft["body"], draft["slack_conv_id"]) == ("kept", "")
-    with sqlite3.connect(path) as conn:
-        assert {"unread_reason", "unread_changed_at"} <= {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     store.close()
 
 
@@ -3737,67 +3737,134 @@ def test_set_slack_unread_mixed_and_consecutive_calls(store: Store) -> None:
     assert _slack_unread_by_thread(store)["slack:D2"] == 1
 
 
-def _slack_msg_ts(cid: str, body: str, ts: float) -> IngestMessage:
-    # A second Slack message in a conversation: distinct content (own derived id) and an explicit ts.
-    return IngestMessage(
-        subject=f"hi {cid}",
-        from_address="a@example.com",
-        snippet=body,
-        source="slack",
-        source_thread_id=cid,
-        ts=ts,
-    )
-
-
-def _unread_reason_of(store: Store, tid: str) -> set[str]:
-    return {
-        str(r[0])
-        for r in store._conn.execute("SELECT DISTINCT unread_reason FROM messages WHERE thread_id = ?", (tid,))
-    }
-
-
-def test_slack_mark_unread_wins_over_the_sidebar_until_new_activity(store: Store) -> None:
-    # Item 5: a conversation Scott marked unread in Bento stays lit even when Slack's sidebar reports it
-    # read, until Slack shows a message newer than the mark -- then the mark is stale and the sidebar wins.
+def test_a_slack_mark_on_its_way_to_slack_is_not_undone_by_the_sidebar(store: Store) -> None:
     store.upsert_messages("workspace", [_slack_msg("D1")])
-    store.perform_action("unread", "slack:D1")
-    assert _slack_unread_by_thread(store) == {"slack:D1": 1}
-    assert _unread_reason_of(store, "slack:D1") == {"user:unread"}
-
-    # Sidebar says read, but the mark is fresh and no newer message exists: protected, not cleared.
-    assert store.set_slack_unread([("D1", False)]) == (0, 0)
-    assert _slack_unread_by_thread(store)["slack:D1"] == 1
-
-    # A message newer than the mark arrives (far-future ts). Now the mark is stale: the next sidebar
-    # "read" clears the thread (the one still-lit row -- the pinned original -- flips to 0).
-    store.upsert_messages("workspace", [_slack_msg_ts("D1", "later", 4102444800.0)])
-    assert store.set_slack_unread([("D1", False)]) == (0, 1)
-    assert _slack_unread_by_thread(store)["slack:D1"] == 0
+    action = store.perform_action("unread", "slack:D1")
+    assert action is not None and action["state"] == "queued"
+    assert store.set_slack_unread([("D1", False)]) == (0, 0)  # Slack hasn't heard yet: its "read" is stale
+    [entry] = store.pending_actions("workspace")
+    assert (entry["action"], entry["thread_id"]) == ("unread", "slack:D1")
+    assert store.set_slack_unread([("D1", False)]) == (0, 0)  # nor while the extension is at it
+    store.complete_action(action["id"], ok=True)
+    assert store.set_slack_unread([("D1", False)]) == (0, 1)  # Slack has it: reading it there counts again
 
 
-def test_slack_mark_read_lifts_the_pin_so_a_later_sidebar_read_sticks(store: Store) -> None:
-    # Marking the same conversation read in Bento overwrites the 'user:unread' stamp, so the pin is gone
-    # and a sidebar "read" is honoured normally afterwards (no stale protection left behind).
+def test_a_slack_read_mark_goes_out_and_the_stale_dot_does_not_come_back(store: Store) -> None:
+    store.upsert_messages("workspace", [_slack_msg("D1")])
+    store.set_slack_unread([("D1", True)])
+    store.perform_action("read", "slack:D1")
+    assert store.set_slack_unread([("D1", True)]) == (0, 0)
+    [entry] = store.pending_actions("workspace")
+    assert entry["action"] == "read"
+
+
+def test_only_the_latest_slack_mark_goes_out_and_only_if_it_changed_something(store: Store) -> None:
     store.upsert_messages("workspace", [_slack_msg("D1")])
     store.perform_action("unread", "slack:D1")
     store.perform_action("read", "slack:D1")
-    assert _slack_unread_by_thread(store)["slack:D1"] == 0
-    assert _unread_reason_of(store, "slack:D1") == {"user:read"}
-    # Slack later lights it, then shows it read: with no 'user:unread' pin, the clear applies as usual.
-    assert store.set_slack_unread([("D1", True)]) == (1, 0)
-    assert store.set_slack_unread([("D1", False)]) == (0, 1)
-    assert _slack_unread_by_thread(store)["slack:D1"] == 0
+    assert [e["action"] for e in store.pending_actions("workspace")] == ["read"]
+    again = store.perform_action("read", "slack:D1")
+    assert again is not None and again["state"] == "local"
 
 
-def test_rollback_of_a_slack_mark_unread_removes_the_pin(store: Store) -> None:
-    # A rolled-back mark-unread restores the prior unread state AND clears the pin it set, so a thread
-    # whose mark was undone is not left protected by a stale 'user:unread'.
+def test_a_slack_channel_thread_or_any_other_slack_action_stays_in_bento(store: Store) -> None:
+    store.upsert_messages("workspace", [_slack_msg("1735241234.001200"), _slack_msg("D1")])
+    for verb, tid in (("unread", "slack:1735241234.001200"), ("archive", "slack:D1"), ("star", "slack:D1")):
+        action = store.perform_action(verb, tid)
+        assert action is not None and action["state"] == "local", (verb, tid)
+
+
+def test_an_unreported_slack_mark_is_held_not_failed(store: Store) -> None:
+    from bento.store import ACTION_REPORT_TIMEOUT
+
     store.upsert_messages("workspace", [_slack_msg("D1")])
     action = store.perform_action("unread", "slack:D1")
     assert action is not None
-    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals -> rollback from the undo snapshot
+    store.pending_actions("workspace")
+    stale = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (stale, action["id"]))
+    store.accounts_with_pending_actions()
+    [row] = store._conn.execute("SELECT state, attempts, retries FROM actions WHERE id = ?", (action["id"],)).fetchall()
+    assert tuple(row) == ("queued", 0, 1)
+
+
+def test_a_slack_mark_slack_refuses_is_taken_back_in_bento(store: Store) -> None:
+    store.upsert_messages("workspace", [_slack_msg("D1")])
+    action = store.perform_action("unread", "slack:D1")
+    assert action is not None
+    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
         store.complete_action(action["id"], ok=False, error="refused")
     assert _slack_unread_by_thread(store)["slack:D1"] == 0
-    assert _unread_reason_of(store, "slack:D1") == {""}
-    # With the pin gone, a sidebar "read" is honoured (nothing to protect; nothing to clear either).
-    assert store.set_slack_unread([("D1", False)]) == (0, 0)
+
+
+def _slack_reactable(store: Store, tid: str, ts: str, permalink: str = "", **extra: Any) -> None:
+    store.upsert_messages(
+        "workspace",
+        [
+            IngestMessage(
+                subject="hi",
+                from_address="a@example.com",
+                source="slack",
+                source_message_id=ts,
+                source_thread_id=tid,
+                permalink=permalink,
+                **extra,
+            )
+        ],
+    )
+
+
+def _slack_reactions(store: Store, ts: str) -> list[dict[str, Any]]:
+    [(stored,)] = store._conn.execute("SELECT reactions FROM messages WHERE message_id = ?", (f"slack:{ts}",))
+    return json.loads(stored) if stored else []
+
+
+def test_a_slack_reaction_goes_out_with_where_its_message_is(store: Store) -> None:
+    link = "https://acme.slack.com/archives"
+    _slack_reactable(store, "D1", "1735241234.001200")
+    in_dm_thread = f"{link}/D1/p1735241300000100?thread_ts=1735241234.001200&cid=D1"
+    _slack_reactable(store, "D1", "1735241300.000100", in_dm_thread)
+    _slack_reactable(store, "1735240000.000100", "1735240000.000100", f"{link}/C9/p1735240000000100")
+    _slack_reactable(store, "1735240000.000100", "1735240005.000200")
+    for tid, ts, place in (
+        ("D1", "1735241234.001200", ("D1", "")),  # in the DM itself
+        ("D1", "1735241300.000100", ("D1", "1735241234.001200")),  # in a thread inside the DM
+        ("1735240000.000100", "1735240005.000200", ("C9", "1735240000.000100")),  # a channel thread's reply
+    ):
+        summary = store.queue_messenger_react(f"slack:{tid}", ts, "🎉")
+        assert summary is not None and summary["state"] == "queued"
+        [entry] = store.pending_actions("workspace")
+        assert (entry["slack_conv_id"], entry["slack_root_ts"]) == place
+        assert (entry["source_message_id"], entry["emoji"], entry["remove"]) == (ts, "🎉", False)
+
+
+def test_a_slack_reaction_that_could_not_land_is_refused(store: Store) -> None:
+    _slack_reactable(store, "D1", "1735241234.001200")
+    _slack_reactable(store, "1735240000.000100", "1735240000.000100")  # no permalink: its channel isn't known
+    assert store.queue_messenger_react("slack:D1", "1735241234.001200", "😆") is None  # not one of the six
+    assert store.queue_messenger_react("slack:1735240000.000100", "1735240000.000100", "👍") is None
+    assert store.pending_actions("workspace") == []
+
+
+def test_slack_reactions_add_up_and_a_refused_one_is_taken_back(store: Store) -> None:
+    ts = "1735241234.001200"
+    _slack_reactable(store, "D1", ts)
+    store.queue_messenger_react("slack:D1", ts, "👀")
+    second = store.queue_messenger_react("slack:D1", ts, "✅")
+    assert second is not None
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀", "✅"]  # both his: Slack allows several
+    for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
+        store.complete_action(second["id"], ok=False, error="refused")
+    assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀"]
+
+
+def test_slack_says_whose_reaction_it_is(store: Store) -> None:
+    ts = "1735241234.001200"
+    his = '[{"emoji":":heart:","count":2,"mine":true}]'
+    theirs = '[{"emoji":":heart:","count":1}]'
+    _slack_reactable(store, "D1", ts, reactions=his, reactions_read=True)
+    assert _slack_reactions(store, ts) == [{"emoji": "❤️", "count": 2, "mine": True}]
+    _slack_reactable(store, "D1", ts, reactions=theirs, reactions_read=True)  # he took his off in Slack
+    assert _slack_reactions(store, ts) == [{"emoji": "❤️", "count": 1}]
+    _slack_reactable(store, "D1", ts, reactions="", reactions_read=True)
+    assert _slack_reactions(store, ts) == []

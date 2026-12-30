@@ -57,14 +57,40 @@
     });
   }
 
-  var lastCall = 0;
-  function wait(ms) {
-    return new Promise(function (r) { setTimeout(r, ms); });
+  var CALL_TIMEOUT_MS = 30000; // a request Slack never answers must not leave a read running for good
+  var TICK_MS = 5000; // the longest wait the worker takes on in one go
+
+  // Every wait here is timed by the worker (common.js bgTick): Chrome slows a hidden tab's own timers, and
+  // Slack is nearly always hidden. An answer that comes back early means the worker went away rather than
+  // that the time is up, so the page waits that part out itself and Slack never gets a burst of calls.
+  async function wait(ms) {
+    for (var left = ms; left > 0; left -= TICK_MS) {
+      var part = Math.min(left, TICK_MS);
+      var asked = Date.now();
+      await window.Bento.bgTick(part);
+      if (Date.now() - asked < part / 2) await new Promise(function (r) { setTimeout(r, part); });
+    }
   }
 
-  // One rate-limited, read-only, same-origin Slack API call. ``token`` stays local to the caller and
-  // this function; it is placed only in the request body to app.slack.com, never anywhere else.
-  async function call(method, token, params) {
+  // One read-only, same-origin Slack API call. Calls go out one at a time in the order they were asked for,
+  // so a light read made during a full one shares its pace instead of doubling it.
+  var lastCall = 0;
+  var timeouts = 0; // requests Slack never answered, for giveUpIfStalled
+  var requests = 0; // how many have been made, for the diagnostics
+  var hiccups = 0; // those, and every other one that failed without Slack saying no
+  var line = Promise.resolve();
+  function call(method, token, params) {
+    var mine = line.then(function () { return request(method, token, params); });
+    line = mine.then(function () { return null; }, function (err) {
+      if (!err.refused) hiccups++;
+      return null; // the asker handles the failure
+    });
+    return mine;
+  }
+
+  // ``token`` stays local to the caller and this function; it is placed only in the request body to
+  // app.slack.com, never anywhere else.
+  async function request(method, token, params) {
     if (!Object.prototype.hasOwnProperty.call(ALLOWED, method)) {
       throw new Error("Bento: refused non-allowlisted Slack method " + method);
     }
@@ -72,27 +98,50 @@
     var gap = RATE_MS - (Date.now() - lastCall);
     if (gap > 0) await wait(gap);
     lastCall = Date.now();
+    requests++;
     var body = new URLSearchParams();
     body.set("token", token);
     var p = params || {};
     Object.keys(p).forEach(function (k) {
       if (p[k] != null) body.set(k, String(p[k]));
     });
-    var res = await fetch("/api/" + method, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-      body: body.toString()
-    });
+    var limit = AbortSignal.timeout(CALL_TIMEOUT_MS);
+    var res;
+    var payload;
+    try {
+      res = await fetch("/api/" + method, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: body.toString(),
+        signal: limit
+      });
+      if (res.ok) payload = await res.json();
+    } catch (err) {
+      if (limit.aborted) timeouts++;
+      throw err;
+    }
     if (res.status === 429) {
       var retry = parseInt(res.headers.get("retry-after") || "5", 10);
       await wait((retry + 1) * 1000);
-      return call(method, token, params);
+      return request(method, token, params);
     }
     if (!res.ok) throw new Error("Bento: Slack " + method + " HTTP " + res.status);
-    var payload = await res.json();
-    if (!payload.ok) throw new Error("Bento: Slack " + method + ": " + (payload.error || "unknown"));
+    if (!payload.ok) {
+      var refusal = new Error("Bento: Slack " + method + ": " + (payload.error || "unknown"));
+      refusal.refused = true; // Slack's own answer, which asking again won't change
+      throw refusal;
+    }
     return payload;
+  }
+
+  // Stop a read once Slack has left one of its requests unanswered: it is made again shortly, from the start.
+  // Whoever asked may have put the failure down to one missing name, so the reads check for themselves.
+  function giveUpIfStalled(run) {
+    if (timeouts === run.timeouts) return;
+    var stalled = new Error("Bento: Slack stopped answering");
+    stalled.timedOut = true;
+    throw stalled;
   }
 
   // Report a privacy-safe diagnostic to Bento (counts/flags/workspace names only; NEVER the token or
@@ -107,6 +156,13 @@
     } catch (e) {
       void e;
     }
+  }
+
+  // Started with a read: what its diagnostic line then says of the time it took and the requests made meanwhile.
+  function stopwatch() {
+    var began = Date.now();
+    var first = requests;
+    return function () { return { took_s: Math.round((Date.now() - began) / 1000), requests: requests - first }; };
   }
 
   // Count one event into a run's tally. The keys become the run's single diagnostic line, so they name
@@ -199,22 +255,34 @@
     return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate());
   }
 
-  var BACKFILL_WINDOW_DAYS = 14; // Prime: bound search to the account's window, 14 days by default.
+  var DAY_MS = 86400000;
+  var BACKFILL_WINDOW_DAYS = 14; // how far to search when Bento can't say what the account's lookback is
+  var ALL_HISTORY_MS = Date.UTC(2013, 0, 1); // "all mail" starts here: before Slack existed
 
   // A workspace's Bento account id: the Enterprise Grid ORG id (E…) when the token belongs to a grid,
   // so Red Hat's three workspaces fold into one "Red Hat Slack" account; otherwise the standalone
   // team id (T…), so a personal workspace like fatherlinux stays its own account. The org id comes
-  // from team.info (enterprise.id / enterprise_id); falls back to the team id when not a grid.
+  // from team.info (enterprise.id / enterprise_id); falls back to the team id when not a grid. ``guess``
+  // marks an answer Slack didn't give; the others are remembered for as long as the page is open.
+  var _accountCache = Object.create(null);
   async function accountFor(team) {
+    if (_accountCache[team.id]) return _accountCache[team.id];
     try {
       var ti = await call("team.info", team.token, {});
       var t = ti && ti.team;
       var ent = t && (t.enterprise_id || (t.enterprise && t.enterprise.id));
       var entName = t && (t.enterprise_name || (t.enterprise && t.enterprise.name));
-      return { id: ent || team.id, name: entName || team.name || team.id, grid: !!ent };
+      _accountCache[team.id] = { id: ent || team.id, name: entName || team.name || team.id, grid: !!ent };
+      return _accountCache[team.id];
     } catch (e) {
-      return { id: team.id, name: team.name || team.id, grid: false };
+      return { id: team.id, name: team.name || team.id, grid: false, guess: true };
     }
+  }
+
+  // A grid account spans workspaces, so label it with its resolved name tagged as a grid rather than a bare
+  // id; account-specific identifiers stay out of the repo and come from Slack metadata at runtime.
+  function accountLabel(acct) {
+    return acct.grid ? (acct.name || "Slack") + " (grid)" : acct.name || acct.id;
   }
 
   // DRY RUN (no ingest yet): for every signed-in workspace, resolve its Bento account (grid org id vs
@@ -222,7 +290,7 @@
   // workspaces fold into one E… account, spot a separate personal (fatherlinux/T…) workspace, and size
   // the backfill -- all before writing a row. Counts and ids only; never message text or the token.
   async function dryRun(cutoffMs) {
-    var floor = cutoffMs || (Date.now() - BACKFILL_WINDOW_DAYS * 86400000);
+    var floor = cutoffMs || (Date.now() - BACKFILL_WINDOW_DAYS * DAY_MS);
     var after = ymd(floor);
     var cfg = readConfig();
     var teams = allTeams();
@@ -262,7 +330,9 @@
   // conversations.replies; names from a users.info cache. Read-only throughout; token never leaves here.
 
   var SNIPPET_LEN = 200;
+  var INGEST_SETTLE_MS = 4000; // from the last rows handed over to the inbox list that names them
   var SEARCH_PAGE = 100;      // search.messages max count per page.
+  var LIGHT_PAGE = 20;        // the newest of each search, for the read made every five minutes.
   var MAX_SEARCH_PAGES = 20;  // hard cap so a wide window can't page forever.
   var MAX_THREADS = 400;      // cap thread fan-out (each costs a conversations.replies call).
 
@@ -404,17 +474,19 @@
   }
 
   // The Slack API carries reactions on a message as [{name, count, users}]. Map to Bento's
-  // [{emoji: ":name:", count}] -- the server demojizes the shortcode to Unicode on ingest, and
-  // keeps a workspace's custom emoji as the literal ":name:". [] when there are none.
-  function mapSlackReactions(m) {
-    var r = m && m.reactions;
-    if (!r || !r.length) return [];
-    var out = [];
-    for (var i = 0; i < r.length; i++) {
-      if (!r[i] || !r[i].name) continue;
-      out.push({ emoji: ":" + r[i].name + ":", count: r[i].count || 1 });
-    }
-    return out;
+  // [{emoji: ":name:", count, mine}] -- the server demojizes the shortcode to Unicode on ingest, and keeps a
+  // workspace's custom emoji as the literal ":name:". ``mine`` is Scott's own. A skin tone is dropped, so
+  // one thumbs-up is one pill whoever's hand it is. [] when there are none.
+  function mapSlackReactions(m, selfId) {
+    var byName = Object.create(null);
+    ((m && m.reactions) || []).forEach(function (r) {
+      if (!r || !r.name) return;
+      var name = r.name.replace(/::skin-tone-\d$/, "");
+      var pill = byName[name] || (byName[name] = { emoji: ":" + name + ":", count: 0 });
+      pill.count += r.count || 1;
+      if (selfId && (r.users || []).indexOf(selfId) !== -1) pill.mine = true;
+    });
+    return Object.keys(byName).map(function (name) { return byName[name]; });
   }
 
   // A search.messages match -> a Bento message. ``meta`` is the channel's {type, chip}; ``cid`` its id;
@@ -443,7 +515,7 @@
       body_text: textBody,
       body_html: "",
       eml: "",
-      reactions: mapSlackReactions(m),
+      reactions: mapSlackReactions(m, selfId),
       // Slack's own canonical message URL, for "Open in Slack". search.messages returns it.
       permalink: m.permalink || "",
       // Sender's profile photo (image_72); Bento caches/serves it, "" falls back to an initial.
@@ -478,7 +550,8 @@
       body_text: textBody,
       body_html: "",
       eml: "",
-      reactions: mapSlackReactions(m),
+      reactions: mapSlackReactions(m, selfId),
+      reactions_read: true, // history and replies carry every reaction, so none here means none
       // conversations.replies rarely carries a permalink; "" preserves any the root search match set.
       permalink: m.permalink || "",
       // Sender's profile photo (image_72); Bento caches/serves it, "" falls back to an initial.
@@ -532,11 +605,11 @@
         cache[uid] = {
           // One name per user: the REAL name from users.info. Slack renders the real name in the
           // app (a message's sender, a group DM's member list), so taking it here makes the backfill
-          // agree with the DOM scrape instead of showing a handle ("rhenshal") beside a real name
-          // ("Rich Henshall") for the same person. Fall back to the handle only when no real name.
+          // agree with the DOM scrape instead of showing a handle ("jparrish") beside a real name
+          // ("June Parrish") for the same person. Fall back to the handle only when no real name.
           name: (prof && prof.real_name) || (u && u.real_name) ||
             (prof && prof.display_name) || (u && u.name) || "",
-          // The handle ("mthacker"): a Grid group DM's members are known only by the handles in its
+          // The handle ("tquill"): a Grid group DM's members are known only by the handles in its
           // "mpdm-a--b--c-1" name, so the "to" line matches them against users we've already fetched.
           handle: (u && u.name) || "",
           // Only a REAL uploaded photo on Slack's own CDN. Slack serves a secure.gravatar.com URL as
@@ -587,8 +660,8 @@
     return resolve;
   }
 
-  // The handles in a Grid group DM's canonical name: "mpdm-rhenshal--mthacker--smccarty-1" ->
-  // ["rhenshal", "mthacker", "smccarty"]. [] for any other name.
+  // The handles in a Grid group DM's canonical name: "mpdm-jparrish--tquill--scott-1" ->
+  // ["jparrish", "tquill", "scott"]. [] for any other name.
   function mpdmHandles(name) {
     var n = String(name || "");
     if (n.indexOf("mpdm-") !== 0) return [];
@@ -721,27 +794,6 @@
     return uid;
   }
 
-  // The subteam (user group) ids Scott belongs to, so a "<!subteam^S…>" mention of one of his groups
-  // counts as a mention of him. usergroups.list(include_users) may be restricted on Enterprise Grid;
-  // best-effort -> [] on failure. Cached per token.
-  var _subteamCache = Object.create(null);
-  async function mySubteams(token, uid) {
-    if (!uid) return [];
-    if (_subteamCache[token] !== undefined) return _subteamCache[token];
-    var out = [];
-    try {
-      var d = await call("usergroups.list", token, { include_users: true, include_disabled: false });
-      var groups = (d && d.usergroups) || [];
-      for (var i = 0; i < groups.length; i++) {
-        var g = groups[i];
-        var users = (g && g.users) || [];
-        if (g && g.id && users.indexOf(uid) !== -1) out.push(g.id);
-      }
-    } catch (e) { void e; }
-    _subteamCache[token] = out;
-    return out;
-  }
-
   // Page through ONE search query, folding every new match into the shared ``seen`` dedup set, ingesting
   // per page, and collecting CHANNEL threads AND DM/mpim conversations to complete later. Returns how
   // many NEW messages it added. ``seen``/``metaCache``/``threads``/``convos`` are shared across every
@@ -753,13 +805,14 @@
     // "to:me" returns ONLY DMs and group DMs, never channel messages, so every match of this query is a
     // dm/mpim by definition -- the classifier's backstop against a Grid mpim typing as a channel.
     var dmContext = /(^|\s)to:me(\s|$)/.test(String(query || ""));
-    for (var page = 1; page <= MAX_SEARCH_PAGES; page++) {
+    var size = run.light ? LIGHT_PAGE : SEARCH_PAGE;
+    for (var page = 1; page <= (run.light ? 1 : MAX_SEARCH_PAGES); page++) {
       var sr;
       try {
         sr = await call("search.messages", token, {
-          query: query, count: SEARCH_PAGE, page: page, sort: "timestamp", sort_dir: "desc"
+          query: query, count: size, page: page, sort: "timestamp", sort_dir: "desc"
         });
-      } catch (e) { bump(run, "search_failed"); break; } // still ``more``: this read is not the whole inbox
+      } catch (e) { giveUpIfStalled(run); bump(run, "search_failed"); break; } // still ``more``: this read is not the whole inbox
       var mm = (sr && sr.messages && sr.messages.matches) || [];
       if (!mm.length) { more = false; break; }
       var batch = [];
@@ -779,6 +832,7 @@
         // DMs and group DMs carry a "to" line (who else is in the conversation); channels don't.
         var toLine = (cid && (meta.type === "dm" || meta.type === "mpim"))
           ? await toLineFor(await membersOf(cid), m.user, selfId, nameOf) : "";
+        giveUpIfStalled(run);
         batch.push(searchMatchToMsg(m, meta, cid, nm, text, selfId, av, toLine));
         // CHANNEL threads complete via conversations.replies (starter + replies search missed).
         // DM / group DM conversations complete via conversations.history (search returns only the
@@ -802,12 +856,79 @@
     return matched;
   }
 
+  // The account's lookback in days (0 = all of it), or null when Bento can't say.
+  function lookbackDays(accountId) {
+    return new Promise(function (resolve) {
+      try {
+        chrome.runtime.sendMessage({ type: "BENTO_LOOKBACK", account: accountId }, function (days) {
+          resolve(chrome.runtime.lastError || typeof days !== "number" ? null : days);
+        });
+        wait(CALL_TIMEOUT_MS).then(function () { resolve(null); }); // no answer must not hold the read up
+      } catch (e) {
+        console.warn("Bento: could not ask for the lookback", e);
+        resolve(null);
+      }
+    });
+  }
+
+  // The searches that together are Scott's Slack inbox, each reaching back to ``after``:
+  //  - "to:me": DMs and group DMs addressed to him.
+  //  - "<@Uself>": channel messages that @-mention him directly.
+  //  - "<!subteam^S…>": channel messages that @-mention a user group he's in.
+  //  - "from:me": messages he sent -- a full read pulls the whole thread of each channel one, so a thread
+  //    he replied in shows as one conversation with a #channel chip.
+  // Which groups he is in may be refused on Enterprise Grid; then there are none to search for. A refusal is
+  // remembered per token like an answer; any other failure is asked again next time.
+  var _subteamCache = Object.create(null);
+  async function inboxQueries(token, uid, after) {
+    if (uid && !_subteamCache[token]) {
+      try {
+        var d = await call("usergroups.list", token, { include_users: true, include_disabled: false });
+        _subteamCache[token] = ((d && d.usergroups) || []).filter(function (g) {
+          return g && g.id && (g.users || []).indexOf(uid) !== -1;
+        }).map(function (g) { return "<!subteam^" + g.id + ">"; });
+      } catch (e) {
+        if (e.refused) _subteamCache[token] = [];
+      }
+    }
+    var mentions = uid ? ["<@" + uid + ">"].concat(_subteamCache[token] || []) : [];
+    return ["to:me"].concat(mentions, "from:me").map(function (q) { return q + " after:" + after; });
+  }
+
+  // Slack's "after:" takes a date, leaves that date out and reads it in Scott's time zone: start two days early.
+  function searchFrom(cutoffMs) {
+    return ymd(cutoffMs - 2 * DAY_MS);
+  }
+
+  // The messages of one history or replies answer as Bento messages, names and mentions resolved (one at a
+  // time: the cache makes repeats free). ``members`` is null for a channel, which has no "to" line.
+  async function toRows(messages, meta, cid, rootTs, members, nameOf, uid, run) {
+    var rows = [];
+    for (var i = 0; i < messages.length; i++) {
+      var m = messages[i];
+      if (!m.ts) continue;
+      var name = await nameOf(m.user);
+      var text = await resolveMentions(m.text || "", nameOf);
+      var avatar = m.user ? await nameOf.avatar(m.user) : "";
+      var to = await toLineFor(members, m.user, uid, nameOf);
+      giveUpIfStalled(run);
+      rows.push(replyToMsg(m, meta, cid, rootTs, name, text, uid, avatar, to));
+    }
+    return rows;
+  }
+
   // Backfill one account (one or more workspace tokens that resolve to the same Bento account).
   // Runs the UNION of search queries (DMs + mentions + subteam mentions + threads he's in), all deduped
   // by ts into one ``seen`` set, ingests the matches, then fetches each distinct channel thread's
   // replies for complete threads + starter. The ``seen`` set IS this account's inbox truth.
-  async function backfillAccount(accountId, accountName, tokens, cutoffMs, run) {
-    var after = ymd(cutoffMs || (Date.now() - BACKFILL_WINDOW_DAYS * 86400000));
+  async function backfillAccount(accountId, accountName, tokens, run) {
+    var days = await lookbackDays(accountId);
+    if (days === null) {
+      days = BACKFILL_WINDOW_DAYS;
+      run.complete = false; // the lookback may reach further than this search will
+    }
+    var cutoffMs = days > 0 ? Date.now() - days * DAY_MS : ALL_HISTORY_MS;
+    var after = searchFrom(cutoffMs);
     var seen = Object.create(null);     // ts -> 1, dedup across EVERY query.
     var threads = Object.create(null);  // channelId -> { rootTs: 1 } unique CHANNEL threads to complete.
     var convos = Object.create(null);   // channelId -> "dm"|"mpim" — conversations to complete via history.
@@ -818,24 +939,10 @@
     var nameOf = makeNameResolver(token);
     var membersOf = makeMembersResolver(token, metaCache, run);
 
-    // The query union, all bounded by the window:
-    //  - "to:me": DMs and group DMs addressed to him.
-    //  - "<@Uself>": channel messages that @-mention him directly.
-    //  - "<!subteam^S…>": channel messages that @-mention a user group he's in.
-    //  - "from:me": messages he sent -- channel ones get their whole thread pulled (conversations.replies
-    //    below), so a thread he replied in shows as one conversation with a #channel chip.
-    var queries = ["to:me after:" + after];
     var uid = await myUserId(token);
-    if (uid) {
-      queries.push("<@" + uid + "> after:" + after);
-      var subteams = await mySubteams(token, uid);
-      for (var s = 0; s < subteams.length; s++) {
-        queries.push("<!subteam^" + subteams[s] + "> after:" + after);
-      }
-    } else {
-      run.complete = false; // without his id the mention searches are skipped, so mentions went unread
-    }
-    queries.push("from:me after:" + after);
+    var queries = await inboxQueries(token, uid, after);
+    // Without his id, or his groups when Slack didn't say, some mention searches are skipped: those went unread.
+    if (!uid || !_subteamCache[token]) run.complete = false;
 
     var matched = 0;
     for (var qi = 0; qi < queries.length; qi++) {
@@ -856,18 +963,9 @@
         var rr;
         try {
           rr = await call("conversations.replies", token, { channel: tcid, ts: roots[ri], limit: 200 });
-        } catch (e) { continue; }
+        } catch (e) { giveUpIfStalled(run); continue; }
         var rmsgs = (rr && rr.messages) || [];
-        // Resolve names + mentions sequentially (the cache makes repeats free), then ingest the thread.
-        var resolved = [];
-        for (var j = 0; j < rmsgs.length; j++) {
-          if (!rmsgs[j].ts) continue;
-          var nm = await nameOf(rmsgs[j].user);
-          var rtext = await resolveMentions(rmsgs[j].text || "", nameOf);
-          var rav = rmsgs[j].user ? await nameOf.avatar(rmsgs[j].user) : "";
-          resolved.push(replyToMsg(rmsgs[j], tmeta, tcid, roots[ri], nm, rtext, uid, rav));
-        }
-        ingest(accountId, accountName, resolved);
+        ingest(accountId, accountName, await toRows(rmsgs, tmeta, tcid, roots[ri], null, nameOf, uid, run));
       }
     }
 
@@ -876,7 +974,7 @@
     // whole window with conversations.history, then any threaded replies (reply_count > 0) with
     // conversations.replies. All of a DM/mpim folds into one Bento conversation (slackThreadId -> cid).
     // Capped by the same MAX_THREADS budget as channel threads so a chatty account can't run away.
-    var oldestSec = String(Math.floor((cutoffMs || (Date.now() - BACKFILL_WINDOW_DAYS * 86400000)) / 1000));
+    var oldestSec = String(Math.floor(cutoffMs / 1000));
     var convoIds = Object.keys(convos);
     for (var di = 0; di < convoIds.length && threadCount < MAX_THREADS; di++) {
       var dcid = convoIds[di];
@@ -889,6 +987,7 @@
         hr = await call("conversations.history", token,
           { channel: dcid, oldest: oldestSec, limit: 200 });
       } catch (e) {
+        giveUpIfStalled(run);
         bump(run, "history_refused"); // whether Grid is blocking history
         continue;
       }
@@ -896,40 +995,23 @@
       bump(run, "history_read");
       // The members of this DM / group DM, resolved once, for the per-message "to" line.
       var dmembers = await membersOf(dcid);
-      var hresolved = [];
-      var replyRoots = [];
-      for (var hj = 0; hj < hmsgs.length; hj++) {
-        var hm = hmsgs[hj];
-        if (!hm.ts) continue;
-        var hnm = await nameOf(hm.user);
-        var htext = await resolveMentions(hm.text || "", nameOf);
-        var hav = hm.user ? await nameOf.avatar(hm.user) : "";
-        var hto = await toLineFor(dmembers, hm.user, uid, nameOf);
-        hresolved.push(replyToMsg(hm, dmeta, dcid, "", hnm, htext, uid, hav, hto));
-        // A message that started a thread carries reply_count; pull its replies too (also capped).
-        if (hm.reply_count && hm.reply_count > 0) replyRoots.push(hm.ts);
-      }
-      ingest(accountId, accountName, hresolved);
+      // A message that started a thread carries reply_count; pull its replies too (also capped).
+      var replyRoots = hmsgs.filter(function (hm) { return hm.ts && hm.reply_count > 0; })
+        .map(function (hm) { return hm.ts; });
+      ingest(accountId, accountName, await toRows(hmsgs, dmeta, dcid, "", dmembers, nameOf, uid, run));
       for (var rk = 0; rk < replyRoots.length && threadCount < MAX_THREADS; rk++) {
         threadCount++;
         var dr;
         try {
           dr = await call("conversations.replies", token,
             { channel: dcid, ts: replyRoots[rk], limit: 200 });
-        } catch (e) { continue; }
+        } catch (e) { giveUpIfStalled(run); continue; }
         var drmsgs = (dr && dr.messages) || [];
-        var drres = [];
-        for (var dj = 0; dj < drmsgs.length; dj++) {
-          if (!drmsgs[dj].ts) continue;
-          var dnm = await nameOf(drmsgs[dj].user);
-          var dtext = await resolveMentions(drmsgs[dj].text || "", nameOf);
-          var dav = drmsgs[dj].user ? await nameOf.avatar(drmsgs[dj].user) : "";
-          var dto = await toLineFor(dmembers, drmsgs[dj].user, uid, nameOf);
-          drres.push(replyToMsg(drmsgs[dj], dmeta, dcid, replyRoots[rk], dnm, dtext, uid, dav, dto));
-        }
-        ingest(accountId, accountName, drres);
+        ingest(accountId, accountName, await toRows(drmsgs, dmeta, dcid, replyRoots[rk], dmembers, nameOf, uid, run));
       }
     }
+
+    giveUpIfStalled(run);
 
     // Fallback sender photos: every Slack user we fetched this pass who has both an email and a photo,
     // handed to the worker to cache and stamp onto matching Gmail senders. No extra Slack call -- this
@@ -945,7 +1027,7 @@
     // is exactly the DMs, mentions and threads Scott took part in within the window.
     return {
       account: accountId, name: accountName, matched: matched, threads: threadCount,
-      seenIds: Object.keys(seen), complete: run.complete
+      seenIds: Object.keys(seen), complete: run.complete, floor: Math.ceil(cutoffMs / 1000)
     };
   }
 
@@ -963,8 +1045,9 @@
   // Post an account's match set as inbox truth (via the worker, which has the loopback host permission).
   // After a ``complete`` read the server sets exactly those slack rows in-inbox and reconciles the rest
   // out, never resurrecting a thread archived in Bento. A read that was refused or cut short only ADDS:
-  // it can't tell "no longer there" from "not read", so it must not take anything out.
-  function postSlackInboxTruth(accountId, ids, complete) {
+  // it can't tell "no longer there" from "not read", so it must not take anything out. ``floor`` (epoch
+  // seconds) is how far back the search went; nothing older is touched.
+  function postSlackInboxTruth(accountId, ids, complete, floor) {
     try {
       chrome.runtime.sendMessage({
         type: "BENTO_INBOX_TRUTH",
@@ -972,77 +1055,203 @@
         account: accountId,
         ids: ids,
         complete: complete,
-        removals: complete
+        removals: complete,
+        floor: floor
       }, function () { void chrome.runtime.lastError; });
     } catch (e) { void e; }
   }
 
-  // One backfill at a time: the alarm, a Re-sync and the page's own auto-run can all ask at once, and two
-  // together would double the calls to Slack. A request during a run is served by that run.
+  // Kept in the extension's storage, which outlasts the page: that a full read is under way (still there when
+  // a page loads means the last page went away in the middle of one), when one last started by itself, and
+  // the conversations Bento has just sent to.
+  var OWED_KEY = "bentoSlackHistoryOwed";
+  var STARTED_KEY = "bentoSlackBackfillAt";
+  var SENT_KEY = "bentoSlackSent";
+  var LOAD_SETTLE_MS = 10000;
+  var RETRY_MS = 60000;
+  var MAX_RETRIES = 3; // in a row; after that the next alarm asks again
+
+  // One full read at a time. The alarm, a Re-sync and the page's own catch-up can all ask at once, and a
+  // request during a read is served by it. Across tabs the browser's lock decides, and lets go of it by
+  // itself when a page goes away: a tab that doesn't get it leaves the read to the one that has it.
   var _running = null;
-  function backfill(cutoffMs) {
+  var _retries = 0;
+  function backfill(resumed) {
     if (!_running) {
-      _running = runBackfill(cutoffMs)
-        .catch(function (err) {
+      _running = navigator.locks.request("bento-slack-history", { ifAvailable: true }, async function (lock) {
+        if (!lock) return false;
+        await chrome.storage.local.set({ [OWED_KEY]: true });
+        reportDiag({ slack_backfill_start: 1, resumed: resumed === true });
+        var spent = stopwatch();
+        var stalled = false; // Slack stopped answering, so the read is still owed
+        try {
+          await runBackfill(spent);
+        } catch (err) {
+          stalled = err.timedOut === true;
           console.warn("Bento: Slack backfill failed", err); // stays in the tab; the diag carries no text
-          reportDiag({ slack_backfill: 1, ok: false });
-        })
-        .then(function () { _running = null; });
+          reportDiag(Object.assign({ slack_backfill: 1, ok: false, timed_out: stalled }, spent()));
+        }
+        if (!stalled) await chrome.storage.local.remove(OWED_KEY);
+        return stalled;
+      }).catch(function (err) {
+        console.warn("Bento: Slack backfill could not start", err);
+        return false;
+      }).then(function (stalled) {
+        _running = null;
+        _retries = stalled && _retries < MAX_RETRIES ? _retries + 1 : 0;
+        if (_retries) wait(RETRY_MS).then(retryOwed);
+      });
     }
     return _running;
   }
 
+  // The read that stalled, again, unless another has been through since.
+  async function retryOwed() {
+    if ((await chrome.storage.local.get(OWED_KEY))[OWED_KEY]) backfill(true);
+  }
+
   // Group signed-in workspaces by resolved Bento account, then backfill each account once.
-  async function runBackfill(cutoffMs) {
+  async function runBackfill(spent) {
+    var before = timeouts;
     var teams = allTeams().filter(function (t) { return !!t.token; });
     var accounts = Object.create(null); // id -> { name, tokens:[] }
     for (var i = 0; i < teams.length; i++) {
       var acct = await accountFor(teams[i]);
-      // A grid account spans workspaces, so label it with its resolved name tagged as a grid
-      // rather than a bare id; account-specific identifiers stay out of the repo and come from
-      // Slack metadata at runtime.
-      var name = acct.grid ? ((acct.name || "Slack") + " (grid)") : (acct.name || acct.id);
-      if (!accounts[acct.id]) accounts[acct.id] = { name: name, tokens: [] };
+      giveUpIfStalled({ timeouts: before });
+      if (!accounts[acct.id]) accounts[acct.id] = { name: accountLabel(acct), tokens: [] };
       accounts[acct.id].tokens.push(teams[i].token);
     }
     var truths = [];
     var ids = Object.keys(accounts);
     for (var a = 0; a < ids.length; a++) {
-      var run = { complete: true, tally: {} };
-      var r = await backfillAccount(ids[a], accounts[ids[a]].name, accounts[ids[a]].tokens, cutoffMs, run);
+      var run = { complete: true, tally: {}, timeouts: before };
+      var r = await backfillAccount(ids[a], accounts[ids[a]].name, accounts[ids[a]].tokens, run);
       // Post a truth for every processed account, even one with no matches, so messages that
       // have left the window are reconciled out of an account that is now empty.
-      truths.push({ account: r.account, ids: r.seenIds || [], complete: r.complete });
+      truths.push({ account: r.account, ids: r.seenIds || [], complete: r.complete, floor: r.floor });
       // One line per account, counts only.
       reportDiag(Object.assign({ slack_backfill: 1, ok: true, accounts: ids.length, matched: r.matched,
-        threads: r.threads, complete: r.complete }, run.tally));
+        threads: r.threads, complete: r.complete }, spent(), run.tally));
     }
     // Let the per-page ingest POSTs land first (they're fire-and-forget through the worker), then set
     // inbox truth. A row that ingests after this still gets picked up on the next run -- the backfill
     // is idempotent and re-runs each sweep.
-    await wait(4000);
-    for (var t = 0; t < truths.length; t++) postSlackInboxTruth(truths[t].account, truths[t].ids, truths[t].complete);
+    await wait(INGEST_SETTLE_MS);
+    truths.forEach(function (t) { postSlackInboxTruth(t.account, t.ids, t.complete, t.floor); });
+  }
+
+  // ---- The light read -------------------------------------------------------
+  // Every five minutes and after each send: the newest page of each search, and the conversations just sent
+  // to (search takes a while to list a new message). It only ever adds. What the searches list goes into the
+  // inbox by the full read's own rule, and Bento leaves out a conversation Scott archived unless this is newer.
+  var SENT_KEEP_MS = 3600000;     // a send not read back within the hour is left to the full read
+  var SENT_REPLIES_MS = DAY_MS;   // how much of a long channel thread to read back
+  var _kits = Object.create(null); // account id -> what earlier light reads learned: names, conversations
+
+  async function sentConversations() {
+    var got = await chrome.storage.local.get(SENT_KEY);
+    return (got[SENT_KEY] || []).filter(function (s) { return Date.now() - s.at < SENT_KEEP_MS; });
+  }
+
+  // Read back what Bento sent to one conversation. ``sent.root`` is a channel thread's first message.
+  async function readSent(sent, accountId, accountName, token, uid, kit, run) {
+    var meta = await channelMeta(kit.meta, null, sent.cid, token, !sent.root, run);
+    var answer = sent.root
+      ? await call("conversations.replies", token, { channel: sent.cid, ts: sent.root, limit: 200,
+        oldest: Math.floor((Date.now() - SENT_REPLIES_MS) / 1000) })
+      : await call("conversations.history", token, { channel: sent.cid, limit: LIGHT_PAGE });
+    var members = sent.root ? null : await kit.membersOf(sent.cid);
+    ingest(accountId, accountName,
+      await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run));
+    bump(run, "sent_read");
+    var left = (await sentConversations()).filter(function (s) {
+      return s.at !== sent.at || s.cid !== sent.cid || s.root !== sent.root;
+    });
+    await chrome.storage.local.set({ [SENT_KEY]: left });
+  }
+
+  async function lightRead(spent) {
+    var teams = allTeams().filter(function (t) { return !!t.token; });
+    var done = Object.create(null);
+    var run = { light: true, complete: true, tally: {}, timeouts: timeouts };
+    var matched = 0;
+    var truths = [];
+    for (var i = 0; i < teams.length; i++) {
+      var token = teams[i].token;
+      var acct = await accountFor(teams[i]);
+      giveUpIfStalled(run);
+      if (acct.guess || done[acct.id]) continue; // one token reads a whole grid
+      done[acct.id] = true;
+      var name = accountLabel(acct);
+      var kit = _kits[acct.id];
+      if (!kit) {
+        var meta = Object.create(null);
+        kit = _kits[acct.id] = { meta: meta, nameOf: makeNameResolver(token), membersOf: makeMembersResolver(token, meta, null) };
+      }
+      var uid = await myUserId(token);
+      var sent = (await sentConversations()).filter(function (s) { return s.account === acct.id; });
+      for (var c = 0; c < sent.length; c++) {
+        try {
+          await readSent(sent[c], acct.id, name, token, uid, kit, run);
+        } catch (e) { giveUpIfStalled(run); bump(run, "sent_failed"); } // it stays listed for the next light read
+      }
+      var days = await lookbackDays(acct.id);
+      if (days === null) days = BACKFILL_WINDOW_DAYS;
+      var cutoffMs = days > 0 ? Date.now() - days * DAY_MS : ALL_HISTORY_MS;
+      var seen = Object.create(null);
+      var queries = await inboxQueries(token, uid, searchFrom(cutoffMs));
+      for (var q = 0; q < queries.length; q++) {
+        matched += await pageSearch(token, queries[q], acct.id, name, seen, kit.meta, {}, {}, kit.nameOf, uid,
+          kit.membersOf, run);
+      }
+      truths.push({ account: acct.id, ids: Object.keys(seen), floor: Math.ceil(cutoffMs / 1000) });
+    }
+    await wait(INGEST_SETTLE_MS);
+    truths.forEach(function (t) { postSlackInboxTruth(t.account, t.ids, false, t.floor); });
+    reportDiag(Object.assign({ slack_light: 1, ok: true, matched: matched }, spent(), run.tally));
+  }
+
+  // One light read at a time. A send during one may have come too late for it, so it is followed by another.
+  var _light = null;
+  var _lightAgain = false;
+  function freshen() {
+    if (_light) {
+      _lightAgain = true;
+      return _light;
+    }
+    var before = hiccups;
+    var spent = stopwatch();
+    _light = lightRead(spent).catch(function (err) {
+      console.warn("Bento: Slack light read failed", err); // stays in the tab; the diag carries no text
+      reportDiag(Object.assign({ slack_light: 1, ok: false, timed_out: err.timedOut === true }, spent()));
+    }).then(function () {
+      _light = null;
+      if (hiccups !== before) _kits = Object.create(null); // a name that couldn't be fetched isn't a blank one
+      if (!_lightAgain) return null;
+      _lightAgain = false;
+      return freshen();
+    });
+    return _light;
   }
 
   var BACKFILL_THROTTLE_MS = 2 * 3600 * 1000; // at most one auto-backfill every 2h per browser.
 
-  // Run the backfill unless one ran recently (the worker's periodic sweep also triggers it, so this
-  // just keeps history fresh while Scott has Slack open without re-paging on every navigation).
-  async function maybeBackfill() {
-    try {
-      var got = await chrome.storage.local.get("bentoSlackBackfillAt");
-      if (Date.now() - (got.bentoSlackBackfillAt || 0) < BACKFILL_THROTTLE_MS) return;
-      await chrome.storage.local.set({ bentoSlackBackfillAt: Date.now() });
-    } catch (e) { void e; }
-    backfill(null);
+  // What a page that has just loaded owes: the conversations sent to but not read back, and the full read the
+  // last page didn't get to finish. Failing that, a full read if none has started by itself lately.
+  async function catchUp() {
+    if ((await sentConversations()).length) freshen();
+    var got = await chrome.storage.local.get([OWED_KEY, STARTED_KEY]);
+    var owed = got[OWED_KEY] === true;
+    if (!owed && Date.now() - (got[STARTED_KEY] || 0) < BACKFILL_THROTTLE_MS) return;
+    await chrome.storage.local.set({ [STARTED_KEY]: Date.now() });
+    backfill(owed);
   }
 
-  // The worker pokes the backfill via BENTO_SLACK_BACKFILL (end of the full sweep); this ignores the
-  // throttle so an explicit sweep always runs.
+  // The worker asks for a full read (its own half-hourly one, or a Re-sync) or a light one.
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-    if (!message || message.type !== "BENTO_SLACK_BACKFILL") return;
-    var cutoff = typeof message.cutoffMs === "number" ? message.cutoffMs : null;
-    backfill(cutoff);
+    if (!message || (message.type !== "BENTO_SLACK_BACKFILL" && message.type !== "BENTO_SLACK_LIGHT")) return;
+    if (message.type === "BENTO_SLACK_LIGHT") freshen();
+    else backfill();
     try { sendResponse({ ok: true }); } catch (e) { void e; }
     return false;
   });
@@ -1064,7 +1273,9 @@
   }
 
   window.BentoSlackApi = {
-    probe: probe, dryRun: dryRun, backfill: backfill, call: call, allTeams: allTeams,
+    probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, call: call, allTeams: allTeams,
+    // Whether a read is under way in this page, which taking the page elsewhere would cut off.
+    reading: function () { return !!(_running || _light); },
     // The conversation type the backfill settled for an id, or "" when it hasn't met it.
     knownType: function (cid) { return _knownTypes[cid] || ""; },
     // Resolve "<@U…>"/"<@U…|handle>" id-mentions in arbitrary text to "@DisplayName". Returns a
@@ -1072,12 +1283,10 @@
     resolveMentionsInText: function (text) { return resolveMentions(text, sharedNameOf()); }
   };
 
-  // Auto-run once per page load (never in a sweep tab), after the client has settled: a load marker
-  // and the throttled backfill. (The dry-run is kept on BentoSlackApi.dryRun for manual diagnostics.)
+  // Once per page load (never in a sweep tab), after the client has settled: a load marker, and whatever
+  // reading the page before this one left undone. (The dry-run is kept on BentoSlackApi.dryRun for manual diagnostics.)
   if (!/[?&]bentosweep=1/.test(window.location.search || "")) {
     reportDiag({ slack_api_loaded: 1, host: window.location.host });
-    setTimeout(function () {
-      try { maybeBackfill(); } catch (e) { void e; }
-    }, 10000);
+    wait(LOAD_SETTLE_MS).then(catchUp).catch(function (err) { console.warn("Bento: Slack catch-up failed", err); });
   }
 })();

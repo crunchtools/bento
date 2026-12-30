@@ -65,16 +65,13 @@ function bentoSlackStageError(stage) {
   return "Slack didn't confirm the send; check Slack before retrying";
 }
 
-// Whether a sidebar conversation row is UNREAD, pure so it can be unit-tested without a DOM. Slack
-// marks an unread row with a "--unread"/"--mention"/"--highlight" class modifier, an aria-label naming
-// it unread / a mention / new items, or a visible mention/unread badge (``hasMarker``). Best-effort and
-// UNVERIFIED on the live client (selectors shift between Slack versions); a miss only costs a dot, never
-// correctness -- the same bar the Messenger/Messages row-unread reads meet.
-function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
-  if (hasMarker) return true;
-  if (/--unread\b|--mention\b|--highlight\b/.test(String(className || ""))) return true;
-  var label = String(ariaLabel || "").toLowerCase();
-  return label.indexOf("unread") >= 0 || label.indexOf("new item") >= 0 || label.indexOf("mention") >= 0;
+// Whether a sidebar conversation row is UNREAD: Slack marks it with an "--unread"/"--mention"/"--highlight"
+// class on the row or inside it, a mention badge, or an aria-label naming it. A miss only costs a dot.
+function bentoSlackRowUnread(row) {
+  if (row.querySelector('[data-qa="mention_badge"], .c-mention_badge, .p-channel_sidebar__channel--unread,' +
+    " .p-channel_sidebar__channel--mention")) return true;
+  if (/--unread\b|--mention\b|--highlight\b/.test(String(row.className || ""))) return true;
+  return /unread|new item|mention/i.test(row.getAttribute("aria-label") || "");
 }
 
 (function () {
@@ -136,11 +133,12 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
   }
 
   // Primary source of a message's epoch-seconds ts string: data-ts on the
-  // container or on a timestamp element within it.
+  // container or on a timestamp element within it. "" when it isn't Slack's real id (digits.digits): a
+  // message still on its way out carries a made-up one until Slack answers.
   function tsStringOf(box) {
     var tsEl = q(box, ".c-timestamp") || q(box, "[data-ts]");
     var ts = attr(box, "data-ts") || attr(tsEl, "data-ts");
-    if (ts) return ts;
+    if (ts) return /^\d+\.\d+$/.test(ts) ? ts : "";
     // Fallback: the permalink encodes the same ts as /p<ts*1e6> (dot removed),
     // e.g. .../p1735241234001200. Reconstruct the dotted ts from the 16 digits.
     try {
@@ -228,6 +226,12 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     return out.trim();
   }
 
+  // A reaction pill's ":name:", without any skin tone. "" when it isn't drawn as an image.
+  function pillShortcode(pill) {
+    var img = q(pill, "img.c-emoji") || q(pill, "img[data-stringify-emoji]") || q(pill, "img");
+    return img ? emojiShortcode(img).replace(/::skin-tone-\d:$/, ":") : "";
+  }
+
   // The emoji reactions under a message: each pill is an emoji (image shortcode/glyph, or a text
   // glyph) plus a count. Returns [{emoji, count}] ([] when none). The server demojizes shortcodes.
   function scrapeReactions(box) {
@@ -240,14 +244,15 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     var pills = reactionBar.querySelectorAll('[data-qa="reaction"], .c-reaction');
     for (var i = 0; i < pills.length; i++) {
       var pill = pills[i];
-      var img = q(pill, "img.c-emoji") || q(pill, "img[data-stringify-emoji]") || q(pill, "img");
-      var emoji = img ? emojiShortcode(img) : "";
+      var emoji = pillShortcode(pill);
       if (!emoji) emoji = text(q(pill, ".c-emoji__sprite") || q(pill, ".c-emoji"));
       if (!emoji) continue;
       var count = parseInt(
         text(q(pill, ".c-reaction__count") || q(pill, '[data-qa="reaction_count"]')), 10);
       if (!count || isNaN(count)) count = 1;
-      out.push({ emoji: emoji, count: count });
+      var entry = { emoji: emoji, count: count };
+      if (attr(pill, "aria-pressed") === "true") entry.mine = true;
+      out.push(entry);
     }
     return out;
   }
@@ -362,6 +367,12 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     return m ? m[1] : "";
   }
 
+  // One conversation's read state in the sidebar: true (unread), false, or null when it isn't listed.
+  function sidebarUnread(cid) {
+    var row = q(document, '[data-qa-channel-sidebar-channel-id="' + cid + '"]');
+    return row ? bentoSlackRowUnread(row) : null;
+  }
+
   // Read Slack's own sidebar for per-conversation read state (the read-only web API doesn't expose it on
   // Enterprise Grid). Returns { rows: [{cid, unread}], complete }: complete is false when the sidebar
   // can't be found, so the server skips rather than clearing every dot on a missed scrape. Only the
@@ -382,13 +393,11 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
       var cid = sidebarConvId(it);
       if (!cid || seen[cid]) continue;
       seen[cid] = 1;
-      var marker = !!(
-        q(it, '[data-qa="mention_badge"]') ||
-        q(it, ".c-mention_badge") ||
-        q(it, ".p-channel_sidebar__channel--unread") ||
-        q(it, ".p-channel_sidebar__channel--mention")
-      );
-      rows.push({ cid: cid, unread: bentoSlackRowUnread(it.className, attr(it, "aria-label"), marker) });
+      var unread = bentoSlackRowUnread(it);
+      // Slack draws the open conversation as read even when it has been marked unread, so its row only
+      // counts when it says unread; what it really is shows once Scott moves on.
+      if (!unread && cid === conversationId()) continue;
+      rows.push({ cid: cid, unread: unread });
     }
     return { rows: rows, complete: true };
   }
@@ -475,8 +484,10 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
         // text, skip a box that has neither.
         if (!fromName && !bodyText) continue;
 
-        // Own ts: unique per message, the de-dup key and the message id.
+        // Own ts: unique per message, the de-dup key and the message id. Without one the message isn't in
+        // Slack yet; it is collected once it is.
         var tsStr = tsStringOf(box);
+        if (!tsStr) continue;
         var tsNum = parseTs(tsStr);
 
         // Grouping (source_thread_id), matching slack-api.js:
@@ -528,9 +539,9 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
         // exactly as it did before ts existed.
         if (tsNum !== null) msg.ts = tsNum;
 
-        // Emoji reactions under this message (empty array when none; the server preserves any
-        // stored reactions when a re-scrape carries none, so this never wipes them).
+        // The emoji reactions drawn under this message, all of them: none here means there are none.
         msg.reactions = scrapeReactions(box);
+        msg.reactions_read = true;
 
         messages.push(msg);
       } catch (rowErr) {
@@ -611,8 +622,9 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     return !!(account && ws && name && account !== ws && account !== name && account !== urlWs);
   }
 
-  // The one send in progress in this tab, so the worker can call it off.
+  // The one send in progress in this tab, and the one mark or reaction, so the worker can call them off.
   var activeSend = null;
+  var activeAct = null;
 
   // Send one draft through the page's composer: open -> typed -> pressed -> cleared. Every step is taken
   // when Slack's DOM changes, never on a page timer: Chrome slows timers in a hidden tab, by up to a
@@ -712,10 +724,183 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     step();
   }
 
+  // When Scott last typed or clicked in this tab himself (Bento's own events are not trusted ones).
+  var lastUsed = 0;
+  ["keydown", "pointerdown", "wheel"].forEach(function (type) {
+    window.addEventListener(type, function (e) { if (e.isTrusted) lastUsed = Date.now(); }, { capture: true, passive: true });
+  });
+  var IN_USE_MS = 30000;
+
+  // Slack draws a message's toolbar only while the pointer is over its content. False when it has none yet.
+  function hoverMessage(message) {
+    var content = q(message, '[data-qa="message_content"]');
+    if (!content) return false;
+    ["mouseover", "mousemove"].forEach(function (type) {
+      content.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    });
+    return true;
+  }
+
+  // Run ``advance(finish)`` now and on every change Slack makes to the page, until it calls finish(ok, error), the
+  // worker calls it off (BENTO_CANCEL_SLACK), or ``deadline`` passes. No page timers: Chrome slows them in a hidden
+  // tab, and a page that has gone still would never look at the clock. Once it has answered it does nothing more.
+  function whenPageChanges(id, deadline, diag, respond, advance) {
+    var done = false;
+    var observer = new MutationObserver(function () { step(); });
+    var job = { id: id, cancel: function () { finish(false, "called off", true); } };
+    function finish(ok, error, calledOff) {
+      done = true;
+      observer.disconnect();
+      if (activeAct === job) activeAct = null;
+      respond({ ok: ok, retry: false, error: error, diag: diag, calledOff: calledOff === true });
+    }
+    function step() {
+      if (done) return;
+      if (Date.now() > deadline) { finish(false, "Slack didn't take it in time"); return; }
+      try {
+        advance(finish);
+      } catch (e) {
+        console.warn("Bento: driving Slack failed", e);
+        finish(false, "could not drive Slack's page");
+      }
+    }
+    observer.observe(document.documentElement, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ["class", "data-qa", "aria-pressed"]
+    });
+    activeAct = job;
+    step();
+  }
+
+  // Mark the open conversation ``cid`` read or unread, driven by Slack's DOM changes like a send.
+  // Read: opening it is what marks it, so wait until it is drawn and its sidebar row agrees. Unread: the
+  // newest message's own menu, More actions > Mark unread. That menu also holds Delete, so only the one
+  // control named mark_unread, and labelled so, is ever clicked.
+  function runSlackMark(id, cid, read, deadline, respond) {
+    var diag = { menuOpened: 0, marked: 0 };
+    var stage = "open";
+
+    function newestMessage() {
+      var pane = threadPaneEl();
+      var all = document.querySelectorAll('[data-qa="message_container"]');
+      for (var i = all.length - 1; i >= 0; i--) if (!(pane && pane.contains(all[i]))) return all[i];
+      return null;
+    }
+
+    whenPageChanges(id, deadline, diag, respond, function (finish) {
+      if (conversationId() !== cid) return;
+      var newest = newestMessage();
+      if (!newest) return;
+      if (read) {
+        if (sidebarUnread(cid)) return;
+        diag.marked = 1;
+        finish(true, "");
+        return;
+      }
+      var item = document.querySelectorAll('[data-qa="mark_unread"]');
+      if (stage === "clicked") {
+        if (item.length) return; // Slack closes the menu when it takes the click
+        diag.marked = 1;
+        finish(true, "");
+        return;
+      }
+      if (stage === "menu") {
+        if (!item.length) return;
+        if (item.length > 1 || !/^mark unread/i.test(text(item[0]))) { finish(false, "Slack's Mark unread control wasn't recognised"); return; }
+        diag.menuOpened = 1;
+        stage = "clicked";
+        item[0].click();
+        return;
+      }
+      var more = q(newest, '[data-qa="more_message_actions"]');
+      if (more) { stage = "menu"; more.click(); return; }
+      if (stage === "open") {
+        if (hoverMessage(newest)) stage = "hovered";
+      }
+    });
+  }
+
+  // Add or remove Scott's ``name`` reaction on the message ``ts``. Looks first, so asking twice never undoes
+  // it. An emoji already under the message is toggled by its own pill; a new one is picked in Slack's emoji
+  // picker by its exact name, never by the first search result.
+  function runSlackReact(want, deadline, respond) {
+    var diag = { messageFound: 0, pickerOpened: 0, reacted: 0 };
+    var stage = "open";
+    var chosen = null;
+
+    // The message as drawn: a thread's reply in the thread pane, any other in the conversation, or in the pane it was
+    // opened in when the conversation doesn't show it (an old one). In a tab that has never been shown Slack leaves the
+    // pane empty but draws the conversation. Once found, the same one is used while it lasts.
+    function messageBox() {
+      if (chosen && chosen.isConnected && tsStringOf(chosen) === want.ts) return chosen;
+      var pane = threadPaneEl();
+      var inThread = !!want.root && want.root !== want.ts;
+      var paneOpen = !!want.root && currentThreadRootTs() === want.root;
+      var inPane = null;
+      var inConversation = null;
+      document.querySelectorAll('[data-qa="message_container"]').forEach(function (b) {
+        if (tsStringOf(b) !== want.ts) return;
+        if (!(pane && pane.contains(b))) inConversation = inConversation || b;
+        else if (paneOpen) inPane = inPane || b;
+      });
+      var next = (!inThread && inConversation) || inPane;
+      if (next && stage === "hovered") stage = "open"; // Slack drew it anew: its toolbar needs the pointer again
+      chosen = next;
+      return next;
+    }
+
+    whenPageChanges(want.id, deadline, diag, respond, function (finish) {
+      if (!want.name) { finish(false, "Bento can't add that emoji in Slack"); return; }
+      if (conversationId() !== want.cid) return;
+      var box = messageBox();
+      if (!box) return;
+      diag.messageFound = 1;
+      var pill = null;
+      box.querySelectorAll('[data-qa="reactji"]').forEach(function (p) {
+        if (pillShortcode(p) === ":" + want.name + ":") pill = p;
+      });
+      var mine = !!pill && attr(pill, "aria-pressed") === "true";
+      if (mine === !want.remove) { diag.reacted = 1; finish(true, ""); return; }
+      if (stage === "clicked") return; // waiting for Slack to redraw the pill
+      if (pill) { stage = "clicked"; pill.click(); return; }
+      var search = q(document, '[data-qa="emoji_picker_input"]');
+      if (!search) {
+        var add = q(box, '[data-qa="add_reaction"]');
+        if (add && stage !== "picking") { stage = "picking"; add.click(); }
+        else if (!add && stage === "open" && hoverMessage(box)) stage = "hovered";
+        return;
+      }
+      diag.pickerOpened = 1;
+      if (stage !== "searched") {
+        stage = "searched";
+        // React only notices a value set through the input's own setter.
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(search, want.name);
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      var found = q(document, '[data-qa="emoji-picker"] [data-qa="emoji_list_item"][data-name="' + want.name + '"]');
+      if (found) { stage = "clicked"; found.click(); }
+    });
+  }
+
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return;
+    if (message.type === "BENTO_SLACK_LOOK") {
+      sendResponse({ open: conversationId() === message.cid, unread: sidebarUnread(message.cid),
+        sized: window.innerWidth > 0 && window.innerHeight > 0,
+        reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || (document.hasFocus() && Date.now() - lastUsed < IN_USE_MS) });
+      return;
+    }
+    if (message.type === "BENTO_SLACK_MARK") {
+      runSlackMark(message.id, message.cid, message.read === true, message.deadline || Infinity, sendResponse);
+      return true; // async response
+    }
+    if (message.type === "BENTO_SLACK_REACT") {
+      runSlackReact(message, message.deadline || Infinity, sendResponse);
+      return true; // async response
+    }
     if (message.type === "BENTO_CANCEL_SLACK") {
-      if (activeSend && activeSend.id === message.id) activeSend.cancel();
+      // A draft and an action can have the same number, so the worker says which of the two it means.
+      var job = { send: activeSend, act: activeAct }[message.job];
+      if (job && job.id === message.id) job.cancel();
       return;
     }
     if (message.type !== "BENTO_SEND_SLACK") return;
@@ -727,7 +912,7 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     return true; // async response
   });
 
-  // Enrich hook: resolve "<@U…>" id-mentions (e.g. a Google Drive bot's "<@U05959XB14Y>") to
+  // Enrich hook: resolve "<@U…>" id-mentions (e.g. a Google Drive bot's "<@U0ABC123>") to
   // "@DisplayName" before the batch is sent, using slack-api.js's shared resolver (same content-script
   // world, its own users.info cache). Best-effort and always resolves: no API, no network, or a failed
   // lookup just leaves the row's text as-is. Runs only on real scrapes (common.js skips enrich on

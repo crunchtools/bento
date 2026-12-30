@@ -192,7 +192,7 @@ def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
             "source": "slack",
             "messages": [
                 {
-                    "source_message_id": "s1",
+                    "source_message_id": "1700000000.000100",
                     "subject": "hi",
                     "source_thread_id": "C1",
                     "ts": 1_700_000_000,
@@ -216,7 +216,7 @@ def _ingest_slack_thread(app: BentoApp, source_thread_id: str) -> None:
             "source": "slack",
             "messages": [
                 {
-                    "source_message_id": f"m-{source_thread_id}",
+                    "source_message_id": f"1700000000.{sum(source_thread_id.encode()):06}",
                     "subject": "hi",
                     "source_thread_id": source_thread_id,
                     "ts": 1_700_000_000,
@@ -269,7 +269,7 @@ def test_slack_channel_reply_draft_carries_the_channel_id_from_the_permalink(app
             "source": "slack",
             "messages": [
                 {
-                    "source_message_id": "m-chan",
+                    "source_message_id": "1735241234.001200",
                     "subject": "hi",
                     "source_thread_id": "1735241234.001200",
                     "ts": 1_700_000_000,
@@ -310,12 +310,12 @@ def test_slack_reply_draft_on_a_derived_thread_has_no_conversation(app: BentoApp
 
 def test_slack_conv_from_permalink_helper() -> None:
     # The permalink->channel-id helper: the /archives/<id>/ segment, or "" when absent/malformed.
-    from bento.webserver._threads import _slack_conv_from_permalink
+    from bento.store import slack_conv_from_permalink
 
-    assert _slack_conv_from_permalink("https://acme.slack.com/archives/C0CHAN99/p1735241234001200") == "C0CHAN99"
-    assert _slack_conv_from_permalink("https://acme.slack.com/archives/C0CHAN99") == "C0CHAN99"  # no trailing slash
-    assert _slack_conv_from_permalink("https://acme.slack.com/team/U123") == ""  # no /archives/ segment
-    assert _slack_conv_from_permalink("") == ""
+    assert slack_conv_from_permalink("https://acme.slack.com/archives/C0CHAN99/p1735241234001200") == "C0CHAN99"
+    assert slack_conv_from_permalink("https://acme.slack.com/archives/C0CHAN99") == "C0CHAN99"  # no trailing slash
+    assert slack_conv_from_permalink("https://acme.slack.com/team/U123") == ""  # no /archives/ segment
+    assert slack_conv_from_permalink("") == ""
 
 
 def _slack_thread_unread(app: BentoApp, thread_id: str) -> bool:
@@ -2689,6 +2689,120 @@ def test_messages_inbox_truth_without_a_floor_degrades_to_add_only(app: BentoApp
     assert inbox["messages:mkeep"] == 1
 
 
+def test_raising_the_slack_lookback_drops_nothing_from_the_inbox(app: BentoApp) -> None:
+    _approve_account(app, "slack", "T0TEAM01")
+    account = app._store.get_account("T0TEAM01")
+    now = datetime.now(UTC).timestamp()
+    old, recent, deleted = "1.0001", "2.0001", "3.0001"
+    sent = {old: now - 40 * 86400, recent: now - 86400, deleted: now - 2 * 86400}
+    _post(
+        app,
+        "/api/ingest",
+        {
+            "account": "T0TEAM01",
+            "source": "slack",
+            "messages": [
+                {"source_message_id": i, "source_thread_id": f"D0{i}", "subject": "hi", "ts": int(ts)}
+                for i, ts in sent.items()
+            ],
+        },
+    )
+
+    def search(days: int, found: list[str]) -> set[str]:
+        """One complete history search ``days`` back, as the extension posts it; returns the inbox after it."""
+        truth = {"account": "T0TEAM01", "source": "slack", "ids": found, "complete": True, "removals": True}
+        _post(app, "/api/inbox-truth", {**truth, "floor": now - days * 86400})
+        rows = app._store._conn.execute("SELECT message_id FROM messages WHERE source = 'slack' AND in_inbox = 1")
+        return {str(r["message_id"]).removeprefix("slack:") for r in rows}
+
+    app._store.update_account(account.id, lookback_days=60)
+    assert search(60, [old, recent, deleted]) == {old, recent, deleted}
+    # Lowered, then raised while a two-week search was still running: that search never looked for the old one.
+    app._store.update_account(account.id, lookback_days=14)
+    assert search(14, [recent, deleted]) == {old, recent, deleted}
+    for raised in (90, 0):  # 0 = all mail
+        app._store.update_account(account.id, lookback_days=raised)
+        assert search(14, [recent, deleted]) == {old, recent, deleted}
+    # A message gone from inside the stretch that WAS searched still leaves, and a full search keeps the rest.
+    assert search(5000, [old, recent]) == {old, recent}
+
+
+def _in_inbox(app: BentoApp, source: str) -> set[str]:
+    rows = app._store._conn.execute("SELECT message_id FROM messages WHERE source = ? AND in_inbox = 1", (source,))
+    return {str(r["message_id"]).removeprefix(f"{source}:") for r in rows}
+
+
+@pytest.mark.parametrize(
+    ("source", "account", "full"),
+    [("gmail", "me@example.com", False), ("gmail", "me@example.com", True), ("messages", "messages", False)],
+)
+def test_new_mail_reaches_the_inbox_with_an_all_mail_lookback(
+    app: BentoApp, source: str, account: str, full: bool
+) -> None:
+    _approve_account(app, source, account)
+    app._store.update_settings({"sync_window_days": 0})
+    app._store.update_account(app._store.get_account(account).id, lookback_days=None)
+    rows = [{"source_message_id": i, "source_thread_id": f"t{i}", "subject": "hi", "ts": 1_700_000_000} for i in "ab"]
+    _post(app, "/api/ingest", {"account": account, "source": source, "messages": rows})
+    _post(
+        app,
+        "/api/inbox-truth",
+        {"account": account, "source": source, "ids": ["a", "b"], "complete": full, "removals": full},
+    )
+    assert _in_inbox(app, source) == {"a", "b"}
+    if full:  # and what has left Gmail's inbox still leaves Bento's
+        _post(app, "/api/inbox-truth", {"account": account, "source": source, "ids": ["a"], "complete": True})
+        assert _in_inbox(app, source) == {"a"}
+
+
+@pytest.mark.parametrize("lookback", [180, 0])
+def test_a_gmail_read_never_takes_out_mail_older_than_it_looked(app: BentoApp, lookback: int) -> None:
+    # The extension reads Gmail back to the global window, even for an account whose own lookback is longer.
+    _approve_account(app, "gmail", "me@example.com")
+    account = app._store.get_account("me@example.com")
+    now = int(datetime.now(UTC).timestamp())
+    ages = {"old": 120, "gone": 5, "new": 1}
+    rows = [
+        {"source_message_id": i, "source_thread_id": f"t{i}", "subject": "hi", "ts": now - days * 86400}
+        for i, days in ages.items()
+    ]
+    _post(app, "/api/ingest", {"account": "me@example.com", "source": "gmail", "messages": rows})
+    app._store.set_inbox_truth("me@example.com", "gmail", {"old", "gone"}, floor=_FLOOR, remove=False)
+    app._store.update_settings({"sync_window_days": 90})
+    app._store.update_account(account.id, lookback_days=lookback)
+    _post(app, "/api/inbox-truth", {"account": "me@example.com", "source": "gmail", "ids": ["new"], "complete": True})
+    assert _in_inbox(app, "gmail") == {"old", "new"}
+
+
+@pytest.mark.parametrize(("route", "extra"), [("category", {"category": "promotions"}), ("drafts", {})])
+def test_gmail_tabs_and_drafts_follow_gmail_with_an_all_mail_lookback(
+    app: BentoApp, route: str, extra: dict[str, str]
+) -> None:
+    thread = _inbox_thread(app, "t1")
+    rows = app._store._conn.execute("SELECT message_id, account FROM messages WHERE thread_id = ?", (thread,))
+    message = rows.fetchone()
+    app._store.update_settings({"sync_window_days": 0})
+    app._store.update_account(app._store.get_account(message["account"]).id, lookback_days=None)
+    truth = {"account": message["account"], "ids": [message["message_id"].removeprefix("gmail:")], "complete": True}
+    assert _post(app, f"/api/{route}-truth", {**truth, **extra})["added"] == 1
+
+
+def test_accounts_report_the_lookback_that_applies(app: BentoApp) -> None:
+    _approve_account(app, "slack", "T0TEAM01")
+    account = app._store.get_account("T0TEAM01")
+
+    def effective() -> object:
+        listed = json.loads(app.handle("GET", "/api/accounts", None, b"").body)["accounts"]
+        return next(a["lookback_days_effective"] for a in listed if a["address"] == "T0TEAM01")
+
+    app._store.update_settings({"sync_window_days": 45})
+    app._store.update_account(account.id, lookback_days=None)
+    assert effective() == 45  # inherited
+    for days in (120, 0):
+        app._store.update_account(account.id, lookback_days=days)
+        assert effective() == days
+
+
 def test_messages_inbox_truth_with_pins_sweeps_the_deleted_but_never_the_pin(app: BentoApp) -> None:
     # The a2785 fix: with a pinned conversation on top the removal pass now FIRES (floored by the unpinned
     # rows), so a deleted conversation is swept -- but the pin itself, always drawn and so always in the
@@ -2835,3 +2949,53 @@ def test_open_in_google_messages_is_handed_out_once_and_never_kept_for_later(app
     assert wait() == ""
     assert json.loads(post("messages:c1").body) == {"opening": True}
     assert (wait(), wait()) == ("c1", "")
+
+
+def test_slack_light_read_adds_to_the_inbox_and_leaves_an_archived_chat_archived(app: BentoApp) -> None:
+    # The five-minute Slack read (a2805) lists only the newest page of each search. It puts what it lists in the
+    # inbox and takes nothing out, and a conversation Scott archived returns only for a message newer than that.
+    _approve_account(app, "slack", "workspace")
+    now = datetime.now(UTC).timestamp()
+
+    def ingest(conversation: str, message: str, at: float) -> None:
+        row = {"source_message_id": message, "source_thread_id": conversation, "subject": "hi", "ts": at}
+        _post(app, "/api/ingest", {"account": "workspace", "source": "slack", "messages": [row]})
+
+    def light(*ids: str) -> dict:
+        truth = {"account": "workspace", "source": "slack", "ids": list(ids), "complete": False, "removals": False}
+        return _post(app, "/api/inbox-truth", truth | {"floor": now - 14 * 86400})
+
+    def inbox() -> set[str]:
+        body = app.handle("GET", "/api/threads?account=workspace&folder=inbox", None, b"").body
+        return {t["thread_id"] for t in json.loads(body)["threads"]}
+
+    ingest("D0OLDER", "1.0001", now - 7200)
+    ingest("D0NEWER", "2.0001", now - 3600)
+    assert inbox() == set()  # storing a message is not enough to show it
+    assert light("1.0001", "2.0001")["added"] == 2
+    assert light("2.0001") == {"applied": True, "added": 0, "removed": 0}
+    assert inbox() == {"slack:D0OLDER", "slack:D0NEWER"}  # the one it didn't list stays
+
+    app._store.perform_action("archive", "slack:D0NEWER")
+    light("1.0001", "2.0001")
+    assert inbox() == {"slack:D0OLDER"}
+    ingest("D0NEWER", "3.0001", now + 60)
+    light("3.0001", "2.0001")
+    assert inbox() == {"slack:D0OLDER", "slack:D0NEWER"}
+
+
+def test_a_slack_message_still_being_sent_is_not_stored(app: BentoApp) -> None:
+    # Slack's page draws a message on its way out under a made-up id, then again under its real one: storing
+    # both filed a note to himself twice, the second unread in the inbox (a2805). Only that row is refused.
+    _approve_account(app, "slack", "workspace")
+    now = datetime.now(UTC).timestamp()
+    rows = [
+        {"source_message_id": given, "source_thread_id": "D0SELF", "from_address": "self", "to": "me", "ts": now}
+        for given in (f"{int(now)}.939919", f"{int(now)}.x00002")
+    ]
+    batch = {"account": "workspace", "source": "slack", "messages": rows}
+    assert _post(app, "/api/ingest", batch)["stored"] == 1
+    stored = app._store._conn.execute("SELECT message_id FROM messages WHERE source = 'slack'").fetchall()
+    assert [str(row["message_id"]) for row in stored] == [f"slack:{int(now)}.939919"]
+    # Other sources' ids have their own shapes.
+    assert _post(app, "/api/ingest", batch | {"source": "messages", "messages": [rows[1]]})["stored"] == 1

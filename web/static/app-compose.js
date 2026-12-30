@@ -257,7 +257,9 @@
       }
       const armed = await postJSON("/api/drafts/" + currentDraft.id + "/arm", {});
       await postJSON("/api/drafts/" + currentDraft.id + "/send", { token: armed.token });
+      watchSend();
       showToast("Send queued — your browser will deliver it.", "success");
+      if (saved.source === "slack" && saved.kind === "reply") showSendingReply(saved);
       closeEditor();
     } catch (err) {
       showToast("Couldn't queue that send.", "danger");
@@ -282,6 +284,7 @@
         { account: d.account, body: body, reply_to_message_id: replyToMessageId || "" });
       const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
       await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
+      watchSend();
     } catch (err) {
       err.draftId = d.id;
       throw err;
@@ -294,6 +297,7 @@
   async function retryChatDraft(draftId) {
     const armed = await postJSON("/api/drafts/" + draftId + "/arm", {});
     await postJSON("/api/drafts/" + draftId + "/send", { token: armed.token });
+    watchSend();
   }
 
   // Delete a failed chat draft (a2795 M19 Dismiss): drop the stranded draft so it leaves the Drafts list too.

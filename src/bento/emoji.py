@@ -564,7 +564,10 @@ def normalize_reactions(value: object) -> str:  # noqa: C901 -- normalize_reacti
         except (ValueError, TypeError):
             count = 1
         count = max(count, 1)
-        out.append({"emoji": emoji, "count": count})
+        entry: dict[str, object] = {"emoji": emoji, "count": count}
+        if item.get("mine") is True:
+            entry["mine"] = True  # a source that says whose it is (Slack)
+        out.append(entry)
     if not out:
         return ""
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
@@ -591,12 +594,13 @@ def _reaction_count(entry: dict[str, object]) -> int:
         return 1
 
 
-def apply_own_reaction(stored: str, emoji: str, remove: bool) -> str:
+def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "messenger") -> str:
     """Apply Scott's own add or removal of ``emoji`` to a stored reactions JSON string, local-first: the
     pill changes in Bento the instant he clicks, before the Messenger mirror confirms (batch 11). On add,
     bump that emoji's count (or append it at count 1) and mark the entry his own (``mine``) -- and, since
     Messenger allows one reaction per person per message, drop his ``mine`` off any OTHER emoji and
-    decrement it (the new reaction REPLACES the old one, a2795 C02). On remove, decrement that emoji and
+    decrement it (the new reaction REPLACES the old one, a2795 C02). On Slack his other reactions stay: there
+    one person may add several to a message. On remove, decrement that emoji and
     drop the entry at zero. A missing emoji on remove, or a malformed store, leaves the set unchanged.
     Returns the new compact JSON ("" when empty). Pure; the harvested bubble reconciles it later."""
     emoji = (emoji or "").strip()
@@ -617,7 +621,7 @@ def apply_own_reaction(stored: str, emoji: str, remove: bool) -> str:
             elif not entry.get("mine"):
                 entry["count"] = count + 1
                 entry["mine"] = True
-        elif not remove and entry.get("mine"):
+        elif source != "slack" and not remove and entry.get("mine"):
             # His one reaction moves to the new emoji: clear the old ownership and its count, dropping the
             # pill if he was the only one on it.
             entry.pop("mine", None)

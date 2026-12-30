@@ -122,3 +122,11 @@ def test_static_not_gzipped_without_accept_encoding(tmp_path: Path) -> None:
     assert status == 200
     assert "content-encoding" not in headers
     assert body.startswith(b"// ")
+
+
+def test_a_request_is_logged_without_what_was_asked(server: int, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("INFO", logger="bento.server"):
+        _request(server, "GET", "/api/threads?limit=5&q=dentist%20bill&account=you%40example.com")
+    logged = "\n".join(caplog.messages)
+    assert "GET /api/threads?... HTTP/1.1" in logged
+    assert "dentist" not in logged and "you" not in logged

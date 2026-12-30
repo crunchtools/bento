@@ -103,10 +103,6 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE messages ADD COLUMN in_inbox INTEGER NOT NULL DEFAULT 1")
         if "unread" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
-        if "unread_reason" not in columns:
-            self._conn.execute("ALTER TABLE messages ADD COLUMN unread_reason TEXT NOT NULL DEFAULT ''")
-        if "unread_changed_at" not in columns:
-            self._conn.execute("ALTER TABLE messages ADD COLUMN unread_changed_at TEXT NOT NULL DEFAULT ''")
         if "inbox_reason" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN inbox_reason TEXT NOT NULL DEFAULT ''")
         if "inbox_changed_at" not in columns:
@@ -131,9 +127,6 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE messages ADD COLUMN body_misses INTEGER NOT NULL DEFAULT 0")
         if "photos" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN photos TEXT NOT NULL DEFAULT ''")
-        draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
-        if "slack_conv_id" not in draft_cols:
-            self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")
         if "request" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN request TEXT NOT NULL DEFAULT ''")
         if "e2ee" not in columns:
@@ -153,6 +146,9 @@ class StoreBase(_Base):
             )
         if "sms" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN sms INTEGER NOT NULL DEFAULT 0")
+        draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
+        if "slack_conv_id" not in draft_cols:
+            self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")

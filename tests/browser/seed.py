@@ -192,12 +192,12 @@ def seed(db_path: str) -> None:
         _insert_message(st, row)
 
     # A 2-message Slack DM so Move-to on Slack and the detail view can be exercised.
-    for j, (who, body) in enumerate([("Rhenshal", "ping on the thing"), ("Test", "on it, sending")]):
+    for j, (who, body) in enumerate([("Jparrish", "ping on the thing"), ("Test", "on it, sending")]):
         _insert_message(
             st,
             {
                 "message_id": f"slack:d{j}",
-                "thread_id": "slack:D07UWBY80QH",
+                "thread_id": "slack:D0ABC456",
                 "source": "slack",
                 "account": "slack",
                 "unread": 1 if j == 0 else 0,
@@ -205,8 +205,8 @@ def seed(db_path: str) -> None:
                 "from_address": "",
                 "subject": body,
                 "chip": "DM",
-                "to_line": "Rhenshal",  # the DM's other member, shown on the "to …" line
-                "permalink": f"https://slack.example.com/archives/D07UWBY80QH/p179700000000000{j}",
+                "to_line": "Jparrish",  # the DM's other member, shown on the "to …" line
+                "permalink": f"https://slack.example.com/archives/D0ABC456/p179700000000000{j}",
                 "label_ids": [],
                 "ts": f"2026-12-20T1{j}:00:00+00:00",
             },

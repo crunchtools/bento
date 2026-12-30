@@ -26,6 +26,7 @@ from bento.store import (
     LabelRow,
     ThreadDetail,
     ThreadRow,
+    slack_conv_from_permalink,
 )
 from bento.summarize import draft_reply
 
@@ -59,19 +60,6 @@ if TYPE_CHECKING:
     _Base = AppProtocol
 else:
     _Base = object
-
-
-def _slack_conv_from_permalink(permalink: str) -> str:
-    """The Slack channel id out of a message permalink (``…/archives/<CHANNEL>/p<ts>``), or '' if the
-    URL has no ``/archives/<id>/`` segment. Used to recover the channel to open for a channel-thread
-    reply, whose thread_id carries only the root ts."""
-    marker = "/archives/"
-    i = permalink.find(marker)
-    if i < 0:
-        return ""
-    rest = permalink[i + len(marker) :]
-    j = rest.find("/")
-    return rest[:j] if j >= 0 else rest
 
 
 class ThreadsMixin(_Base):
@@ -562,7 +550,7 @@ class ThreadsMixin(_Base):
             # so recover the channel id from a message permalink (…/archives/<CHANNEL>/p<ts>).
             if "." in slack_channel:
                 perma = next((m.permalink for m in messages if m.permalink), "")
-                slack_conv_id = _slack_conv_from_permalink(perma)
+                slack_conv_id = slack_conv_from_permalink(perma)
             else:
                 slack_conv_id = slack_channel
         fields: dict[str, str] = {

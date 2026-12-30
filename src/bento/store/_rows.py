@@ -33,6 +33,19 @@ from ._constants import _EMAIL_RE, ACTION_RETRY_BACKOFF_CAP
 _CHAT_SOURCES = ("slack", "messages", "messenger")
 
 
+def slack_conv_from_permalink(permalink: str) -> str:
+    """The Slack channel id out of a message permalink (``…/archives/<CHANNEL>/p<ts>``), or '' if the
+    URL has no ``/archives/<id>/`` segment. Used to recover the channel to open for a channel-thread
+    reply, whose thread_id carries only the root ts."""
+    marker = "/archives/"
+    i = permalink.find(marker)
+    if i < 0:
+        return ""
+    rest = permalink[i + len(marker) :]
+    j = rest.find("/")
+    return rest[:j] if j >= 0 else rest
+
+
 @dataclass(frozen=True)
 class ThreadRow:
     """One row in the inbox list: the thread's latest message, plus a count."""
