@@ -2934,6 +2934,26 @@ def test_sync_delta_paginates_without_dropping_threads(store: Store) -> None:
     assert set(seen) == ids  # every thread delivered across pages, none dropped
 
 
+def test_slack_columns_migrate_onto_a_preexisting_db(tmp_path: Path) -> None:
+    """A database from before the Slack read-state and send columns gains them, with its rows intact."""
+    path = tmp_path / "old.db"
+    Store(path).close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE messages DROP COLUMN unread_reason")
+        conn.execute("ALTER TABLE messages DROP COLUMN unread_changed_at")
+        conn.execute("ALTER TABLE drafts DROP COLUMN slack_conv_id")
+        conn.execute(
+            "INSERT INTO drafts (account, source, body, created_at, updated_at)"
+            " VALUES ('T0TEAM', 'slack', 'kept', '', '')"
+        )
+    store = Store(path)
+    draft = store.list_drafts()[0]
+    assert (draft["body"], draft["slack_conv_id"]) == ("kept", "")
+    with sqlite3.connect(path) as conn:
+        assert {"unread_reason", "unread_changed_at"} <= {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    store.close()
+
+
 def test_sync_feed_migration_is_safe_on_a_preexisting_db(tmp_path: Path) -> None:
     # A legacy db whose messages table predates inbox_changed_at: opening a Store must migrate the
     # column in AND create the change-feed index without error, and the feed must then work.

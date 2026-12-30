@@ -34,6 +34,37 @@ function bentoSlackThreadGuard(want, openRootTs, openConvId) {
   return openConvId === want ? "" : "open the Slack conversation before sending";
 }
 
+// Whether ``want`` names a channel thread (its root ts) rather than a whole conversation (its id).
+function bentoSlackWantsThread(want) {
+  return /^\d+\.\d+$/.test(String(want || ""));
+}
+
+// The comparable core of a message: its letters and digits. Slack's composer redraws what it is given
+// (an emoji becomes an image, a leading "- " a bullet, newlines become paragraphs), so whitespace,
+// punctuation, :shortcodes: and list markers are dropped from both sides before comparing.
+function bentoSlackTextCore(s) {
+  return String(s || "")
+    .replace(/^\s*(?:\d+[.)]|[-*\u2022])\s+/gm, "")
+    .replace(/:[a-z0-9_+'-]+:/gi, "")
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+// Whether the composer holds exactly the draft's text and nothing else -- so neither half a message nor
+// one mixed with something Scott had typed there is ever sent. ``hasContent`` settles a draft with no
+// letters or digits at all (a lone emoji), which has no core to compare.
+function bentoSlackTextLanded(body, got, hasContent) {
+  var want = bentoSlackTextCore(body);
+  return want ? bentoSlackTextCore(got) === want : (hasContent && !bentoSlackTextCore(got));
+}
+
+// Why a send was given up, by the stage it had reached. Only a send whose button was pressed may have
+// gone out, so only that one tells Scott to check Slack first.
+function bentoSlackStageError(stage) {
+  if (stage === "open") return "Slack didn't open the conversation in time; nothing was sent";
+  if (stage === "typed") return "Slack didn't take the text in time; nothing was sent";
+  return "Slack didn't confirm the send; check Slack before retrying";
+}
+
 // Whether a sidebar conversation row is UNREAD, pure so it can be unit-tested without a DOM. Slack
 // marks an unread row with a "--unread"/"--mention"/"--highlight" class modifier, an aria-label naming
 // it unread / a mention / new items, or a visible mention/unread badge (``hasMarker``). Best-effort and
@@ -337,8 +368,8 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
   // conversations the sidebar actually lists are reported; the server leaves the rest untouched.
   function scrapeSlackSidebar() {
     var container =
-      q(document, '[data-qa="slack_kit_list"]') ||
       q(document, ".p-channel_sidebar__list") ||
+      q(document, '[data-qa="slack_kit_list"]') ||
       q(document, '[role="tree"]');
     if (!container) return { rows: [], complete: false };
     var items = container.querySelectorAll(
@@ -389,7 +420,10 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     // Slack web-API backfill (slack-api.js): a DM/group DM is one conversation bucketed per day, a
     // channel thread stays grouped by its root, a standalone channel message stands alone.
     var convId = conversationId();
-    var convType = conversationType(convId);
+    // The API's answer wins where the backfill has met this conversation: on Enterprise Grid a group DM's
+    // id starts with C like a channel's, and read as one it would split into a thread per message.
+    var api = window.BentoSlackApi;
+    var convType = (api && api.knownType && api.knownType(convId)) || conversationType(convId);
     // A DM with yourself: every line in it is Scott's own, addressed to "me". Computed once per scrape
     // from the conversation title so every row of a self-DM carries the self signal, not just the one
     // row whose sender name the DOM happened to render (grouped follow-ons omit it). See the helper.
@@ -522,113 +556,174 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
 
   // --- Sending a Slack reply through the open tab's composer ---------------------------
   //
-  // Built carefully, per spec: we send ONLY when (a) the open workspace matches the draft and
-  // (b) the exact thread is open in the thread pane, (c) the body lands in the composer, and
-  // (d) after Enter the composer CLEARS (Slack clears it only on a real send). Any miss fails
-  // back so Bento keeps the draft -- never a post to the wrong place, never a false "sent".
+  // We send ONLY when (a) the open workspace matches the draft, (b) the draft's exact conversation or
+  // thread is open, (c) its composer holds exactly the draft's text, and then (d) the composer CLEARS
+  // (Slack clears it only on a real send). Any miss fails back so Bento keeps the draft -- never a post
+  // to the wrong place, never a false "sent".
 
-  function currentThreadRootTs() {
-    var pane =
+  function threadPaneEl() {
+    return (
       q(document, '[data-qa="threads_flexpane"]') ||
       q(document, '[data-qa="thread_messages_list"]') ||
-      q(document, ".p-threads_flexpane");
+      q(document, ".p-threads_flexpane")
+    );
+  }
+
+  function currentThreadRootTs() {
+    var pane = threadPaneEl();
     if (!pane) return null;
     var rootBox = q(pane, '[data-qa="message_container"]') || q(pane, ".c-message_kit__message");
     return rootBox ? tsStringOf(rootBox) : null;
   }
 
-  function slackComposer() {
-    return (
-      q(document, '[data-qa="message_input"] .ql-editor[contenteditable="true"]') ||
-      q(document, '[data-qa="message_input"] [contenteditable="true"]') ||
-      q(document, ".ql-editor[contenteditable='true']")
-    );
+  // The composer to type in. With a thread open Slack shows TWO: the conversation's own, first on the
+  // page, and the thread's, inside the thread pane. A thread reply must use the pane's (the other posts
+  // it to the whole channel) and a DM must use the one outside it, so neither ever stands in for the other.
+  function slackComposer(wantsThread) {
+    var pane = threadPaneEl();
+    var boxes = document.querySelectorAll('[data-qa="message_input"] [contenteditable="true"]');
+    for (var i = 0; i < boxes.length; i++) {
+      if (!!(pane && pane.contains(boxes[i])) === wantsThread) return boxes[i];
+    }
+    return null;
   }
 
-  // Wait until the draft's conversation is open AND its composer is rendered, then call ready(). The
-  // worker navigates the tab to the conversation just before this, and Slack paints it asynchronously,
-  // so we watch the DOM with a MutationObserver -- NOT a page setTimeout, which Chrome throttles to once
-  // a minute in a tab hidden more than five minutes (what stalled Messenger). The worker caps the whole
-  // send at SLACK_SEND_TIMEOUT_MS, so if the conversation never settles this observer simply never fires
-  // ready and the worker fails the send honestly. An onMiss() short-circuits a definite mismatch
-  // (a different workspace) so we fail fast rather than wait out the cap.
-  function waitForSlackReady(draft, ready, onMiss) {
-    function badWorkspace() {
-      var ws = workspaceId();
-      var name = workspaceName();
-      return !!(draft.account && ws && name && draft.account !== ws && draft.account !== name);
+  // The send button belonging to one composer: the nearest one up the tree, so with two composers open
+  // it is never the other's.
+  function slackSendButton(box) {
+    for (var el = box, hops = 0; el && hops < 8; el = el.parentElement, hops++) {
+      var btn = q(el, '[data-qa="texty_send_button"]');
+      if (btn) return btn;
     }
-    function isReady() {
-      if (!slackComposer()) return false;
-      // The guard passing means the open page is the draft's conversation (thread-pane root ts, or the
-      // open conversation id); "" == safe to type here.
-      return bentoSlackThreadGuard(draft.slack_channel || "", currentThreadRootTs(), conversationId()) === "";
-    }
-    if (badWorkspace()) { onMiss("a different Slack workspace is open"); return; }
-    if (isReady()) { ready(); return; }
-    var obs = new MutationObserver(function () {
-      if (badWorkspace()) { obs.disconnect(); onMiss("a different Slack workspace is open"); return; }
-      if (isReady()) { obs.disconnect(); ready(); }
-    });
-    obs.observe(document.documentElement, { childList: true, subtree: true });
+    return null;
   }
 
-  function composeAndSend(draft, resolve) {
-      // Content-free per-stage counters mirrored into the worker's slack-send diag (flags only, never any
-      // message text): they show exactly which DOM stage a send reached when it stalls.
-      var diag = { editorFound: 0, textVerified: 0, sendClicked: 0, bubbleSeen: 0 };
-      // Re-verify the open conversation immediately before typing: the DOM can move between the observer
-      // firing ready and this running, so the guard is the last line of defence against a wrong-place post.
-      var guardErr = bentoSlackThreadGuard(
-        draft.slack_channel || "", currentThreadRootTs(), conversationId());
-      if (guardErr) { resolve({ ok: false, error: guardErr, diag: diag }); return; }
-      var box = slackComposer();
-      if (!box) { resolve({ ok: false, error: "Slack composer not found", diag: diag }); return; }
-      diag.editorFound = 1;
-      var body = draft.body || "";
+  function composerHasContent(box) {
+    return !!((box.innerText || "").trim() || q(box, "img"));
+  }
+
+  // The workspace check. Enterprise Grid addresses the tab by org id while Slack's config names a member
+  // team, so the tab's own /client/<id> counts as well as the config's id and name.
+  function wrongWorkspace(account) {
+    var ws = workspaceId();
+    var name = workspaceName();
+    var urlWs = ((location.pathname || "").match(/\/client\/([A-Z0-9]+)/i) || [])[1] || "";
+    return !!(account && ws && name && account !== ws && account !== name && account !== urlWs);
+  }
+
+  // The one send in progress in this tab, so the worker can call it off.
+  var activeSend = null;
+
+  // Send one draft through the page's composer: open -> typed -> pressed -> cleared. Every step is taken
+  // when Slack's DOM changes, never on a page timer: Chrome slows timers in a hidden tab, by up to a
+  // minute, which could let a send the worker had already reported as failed go out afterwards. The worker
+  // holds the clock and calls the send off (BENTO_CANCEL_SLACK); ``deadline`` is the backstop if the
+  // worker itself is gone. Once called off, nothing can press Send.
+  function runSlackSend(draft, deadline, respond) {
+    var want = draft.slack_channel || "";
+    var body = draft.body || "";
+    var wantsThread = bentoSlackWantsThread(want);
+    // Content-free per-stage flags, mirrored into the worker's slack-send diag.
+    var diag = { editorFound: 0, textVerified: 0, sendClicked: 0, composerCleared: 0 };
+    var stage = "open";
+    var box = null;
+    var done = false;
+    var stepping = false;
+    var observer = new MutationObserver(function () { step(); });
+
+    function finish(ok, error) {
+      if (done) return;
+      done = true;
+      observer.disconnect();
+      if (activeSend === job) activeSend = null;
+      // Typed but never sent: take our own text back out, so it isn't left for Scott to send by accident.
+      if (stage === "typed" && box && bentoSlackTextLanded(body, box.innerText, composerHasContent(box))) {
+        replaceText("");
+      }
+      respond({ ok: ok, error: error, diag: diag });
+    }
+
+    function replaceText(value) {
       box.focus();
-      try {
-        document.execCommand("selectAll", false, null);
-        document.execCommand("insertText", false, body);
-      } catch (e) {
-        resolve({ ok: false, error: "could not type into Slack", diag: diag });
+      document.execCommand("selectAll", false, null);
+      document.execCommand(value ? "insertText" : "delete", false, value || null);
+    }
+
+    function advance() {
+      if (Date.now() > deadline) { finish(false, bentoSlackStageError(stage)); return; }
+      if (stage === "pressed") {
+        // Slack empties the composer only when it accepts the message. If Slack redrew it, judge the one
+        // now in its place, and only while the same conversation is open: a missing composer, or another
+        // conversation's empty one, proves nothing.
+        if (bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId())) return;
+        var shown = box.isConnected ? box : slackComposer(wantsThread);
+        if (!shown || composerHasContent(shown)) return;
+        diag.composerCleared = 1;
+        finish(true, "");
         return;
       }
-      setTimeout(function () {
-        var got = box.innerText || box.textContent || "";
-        if (body.trim() && got.indexOf(body.trim().slice(0, 24)) === -1) {
-          resolve({ ok: false, error: "text did not land in the Slack composer", diag: diag });
+      if (wrongWorkspace(draft.account)) { finish(false, "a different Slack workspace is open"); return; }
+      // Re-checked on every step, so the page moving between typing and sending stops the send.
+      if (bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId())) return;
+      if (stage === "open") {
+        box = slackComposer(wantsThread);
+        if (!box) return;
+        diag.editorFound = 1;
+        if (composerHasContent(box) && !bentoSlackTextLanded(body, box.innerText, true)) {
+          finish(false, "that Slack conversation has unsent text in it; send or clear it in Slack first");
           return;
         }
-        diag.textVerified = 1;
-        ["keydown", "keypress", "keyup"].forEach(function (type) {
-          box.dispatchEvent(new KeyboardEvent(type, {
-            bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13
-          }));
-        });
-        diag.sendClicked = 1;
-        // Post-condition: Slack clears the composer only when it actually sent.
-        setTimeout(function () {
-          var after = (slackComposer() || {}).innerText || "";
-          if (after.trim()) {
-            resolve({ ok: false, error: "Slack did not accept the send (composer not cleared)", diag: diag });
-          } else {
-            diag.bubbleSeen = 1;
-            resolve({ ok: true, error: "", diag: diag });
-          }
-        }, 900);
-      }, 400);
+        stage = "typed";
+        replaceText(body);
+      }
+      if (slackComposer(wantsThread) !== box) { finish(false, "Slack moved while sending; nothing was sent"); return; }
+      if (!bentoSlackTextLanded(body, box.innerText, composerHasContent(box))) return;
+      diag.textVerified = 1;
+      // The button stays aria-disabled until Slack has registered the text.
+      var btn = slackSendButton(box);
+      if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return;
+      stage = "pressed";
+      diag.sendClicked = 1;
+      btn.click();
+    }
+
+    // Typing and clicking change the DOM themselves, so a step never runs inside another.
+    function step() {
+      if (done || stepping) return;
+      stepping = true;
+      try {
+        advance();
+      } catch (e) {
+        finish(false, stage === "pressed" ? bentoSlackStageError(stage) : "could not type into Slack");
+      } finally {
+        stepping = false;
+      }
+    }
+
+    var job = {
+      id: draft.id,
+      cancel: function () { finish(false, bentoSlackStageError(stage)); }
+    };
+    activeSend = job;
+    observer.observe(document.documentElement, {
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ["aria-disabled", "disabled", "data-qa"]
+    });
+    step();
   }
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-    if (!message || message.type !== "BENTO_SEND_SLACK") return;
-    // Wait for Bento's own navigation to land the draft's conversation + composer (observer-driven),
-    // then type. waitForSlackReady + composeAndSend's re-check are the backstop: we only ever type once
-    // the open page IS the draft's conversation, so a mis-navigation can never post to the wrong place.
-    var draft = message.draft || {};
-    waitForSlackReady(draft,
-      function () { composeAndSend(draft, function (r) { sendResponse(r); }); },
-      function (err) { sendResponse({ ok: false, error: err, diag: { editorFound: 0, textVerified: 0, sendClicked: 0, bubbleSeen: 0 } }); });
+    if (!message) return;
+    if (message.type === "BENTO_CANCEL_SLACK") {
+      if (activeSend && activeSend.id === message.id) activeSend.cancel();
+      return;
+    }
+    if (message.type !== "BENTO_SEND_SLACK") return;
+    if (activeSend) {
+      sendResponse({ ok: false, error: "another Slack send is still in progress; nothing was sent" });
+      return;
+    }
+    runSlackSend(message.draft || {}, message.deadline || Infinity, sendResponse);
     return true; // async response
   });
 
@@ -665,7 +760,10 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     selfDmTo: bentoSlackSelfDmTo,
-    bentoSlackThreadGuard: bentoSlackThreadGuard,
-    bentoSlackRowUnread: bentoSlackRowUnread,
+    threadGuard: bentoSlackThreadGuard,
+    rowUnread: bentoSlackRowUnread,
+    wantsThread: bentoSlackWantsThread,
+    textLanded: bentoSlackTextLanded,
+    stageError: bentoSlackStageError,
   };
 }

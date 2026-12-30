@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, selfInitial, avatarTextColor } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -123,6 +123,7 @@ global.window = { print() {}, open() {}, addEventListener() {} };
 global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
+global.bentoControlReason = controlReason;
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
@@ -140,12 +141,30 @@ const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
-  assert.equal(buttonNamed(card, "React (coming soon)"), undefined);
+  assert.equal(buttonNamed(card, "React"), undefined);
 });
 
-test("thread card: the React button is shown for a chat message (Slack)", () => {
+test("thread card (Slack): React is greyed with the reason; Reply is live", () => {
   const card = renderMessageCard({ source: "slack", from_name: "Bob" }, true, false);
-  assert.ok(buttonNamed(card, "React (coming soon)"), "the Slack card should render the react icon");
+  const react = buttonNamed(card, "React — Bento can't add Slack reactions yet; react in Slack");
+  assert.ok(react, "the Slack card should say why it can't react");
+  assert.equal(react.disabled, true);
+  const reply = buttonNamed(card, "Reply");
+  assert.ok(reply && !reply.disabled);
+});
+
+test("thread toolbar (Slack): Mark unread is greyed with its reason on a channel, live on a DM", () => {
+  const unreadIn = (chip) => {
+    global.currentThread = { thread_id: "slack:x", source: "slack", chip, messages: [{ source: "slack", chip }] };
+    return messageToolbar();
+  };
+  const greyed = buttonNamed(unreadIn("#general"),
+    "Mark unread — Slack only reports read state for DMs and group DMs, so Bento can't mark a channel unread");
+  assert.ok(greyed && greyed.disabled);
+  for (const chip of ["DM", "Group DM"]) {
+    const live = buttonNamed(unreadIn(chip), "Mark unread");
+    assert.ok(live && !live.disabled, chip);
+  }
 });
 
 function nodesWithClass(root, cls) {

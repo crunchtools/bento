@@ -109,6 +109,12 @@
     }
   }
 
+  // Count one event into a run's tally. The keys become the run's single diagnostic line, so they name
+  // kinds of event only -- never a conversation, a person or any text.
+  function bump(run, key) {
+    if (run) run.tally[key] = (run.tally[key] || 0) + 1;
+  }
+
   // Before building the backfill, confirm three things: a token is present, a same-origin
   // read-only call works, and the wrapper refuses writes. Counts only -- no token, no content.
   async function probe() {
@@ -330,10 +336,13 @@
     return "";
   }
 
+  // Conversation id -> "dm" | "mpim" | "channel", as last settled by channelMeta in this page.
+  var _knownTypes = Object.create(null);
+
   // Resolve a channel's {type, chip} once and cache it. ``chip`` is the conversation DESCRIPTOR shown
   // on the row: "#channel" for a channel, "DM" for a 1:1, "Group DM" for an mpim. The row's title and
   // participants carry the actual names, so the chip needs no name lookup (sync, no extra API calls).
-  async function channelMeta(cache, chan, cid, token, dmContext) {
+  async function channelMeta(cache, chan, cid, token, dmContext, run) {
     var id = String(cid || (chan && chan.id) || "");
     if (cache[id] !== undefined) return cache[id];
     var resolved = chan;
@@ -385,9 +394,12 @@
       name: (resolved && resolved.name) || "",
       peer: (resolved && resolved.user) || ""
     };
-    // One diagnostic per conversation (the cache gates channelMeta's body to once per id): the id, where
-    // the type came from, and the type assigned. This is how a misclassified mpim is caught on live.
-    reportDiag({ classify: id, source: source, type: type });
+    // Remembered beyond this run for the DOM scrape, which can't tell a Grid group DM from a channel.
+    _knownTypes[id] = type;
+    // Once per conversation (the cache gates this body): the type assigned and where it came from. This
+    // is how a misclassified group DM shows on live.
+    bump(run, "type_" + type);
+    bump(run, "typed_by_" + source);
     return cache[id];
   }
 
@@ -589,7 +601,7 @@
   // handles, and a 1:1 DM's ``user`` is the other party. The name comes from the search match when it
   // carried one (channelMeta keeps it), else one conversations.info call. Empty when nothing is known,
   // so the "to" line simply doesn't show rather than breaking the backfill.
-  function makeMembersResolver(token, metaCache) {
+  function makeMembersResolver(token, metaCache, run) {
     var cache = Object.create(null); // cid -> { uids: [...], handles: [...] }
     var restricted = false;
     return async function (cid) {
@@ -637,9 +649,9 @@
         else if (peer) { out.uids = [peer]; src = "im-user"; }
       }
       cache[cid] = out;
-      // Counts only (never a name): where this DM/group DM's members came from, so an empty "to"
-      // line can be told apart from a refused call.
-      reportDiag({ members: cid, src: src, uids: out.uids.length, handles: out.handles.length, error: err });
+      // Where this DM/group DM's members came from, so an empty "to" line can be told from a refused call.
+      bump(run, "members_" + src);
+      if (err) bump(run, "members_refused");
       return out;
     };
   }
@@ -700,12 +712,13 @@
   var _uidCache = Object.create(null);
   async function myUserId(token) {
     if (_uidCache[token] !== undefined) return _uidCache[token];
-    _uidCache[token] = "";
+    var uid = "";
     try {
       var d = await call("auth.test", token, {});
-      _uidCache[token] = (d && d.user_id) || "";
+      uid = (d && d.user_id) || "";
     } catch (e) { void e; }
-    return _uidCache[token];
+    if (uid) _uidCache[token] = uid; // a failed lookup is asked again next run, not remembered
+    return uid;
   }
 
   // The subteam (user group) ids Scott belongs to, so a "<!subteam^S…>" mention of one of his groups
@@ -734,8 +747,9 @@
   // many NEW messages it added. ``seen``/``metaCache``/``threads``/``convos`` are shared across every
   // query of a backfill so a message matched by two queries (e.g. a DM that is also a mention) ingests,
   // and counts toward truth, exactly once.
-  async function pageSearch(token, query, accountId, accountName, seen, metaCache, threads, convos, nameOf, selfId, membersOf) {
+  async function pageSearch(token, query, accountId, accountName, seen, metaCache, threads, convos, nameOf, selfId, membersOf, run) {
     var matched = 0;
+    var more = true;
     // "to:me" returns ONLY DMs and group DMs, never channel messages, so every match of this query is a
     // dm/mpim by definition -- the classifier's backstop against a Grid mpim typing as a channel.
     var dmContext = /(^|\s)to:me(\s|$)/.test(String(query || ""));
@@ -745,9 +759,9 @@
         sr = await call("search.messages", token, {
           query: query, count: SEARCH_PAGE, page: page, sort: "timestamp", sort_dir: "desc"
         });
-      } catch (e) { break; }
+      } catch (e) { bump(run, "search_failed"); break; } // still ``more``: this read is not the whole inbox
       var mm = (sr && sr.messages && sr.messages.matches) || [];
-      if (!mm.length) break;
+      if (!mm.length) { more = false; break; }
       var batch = [];
       for (var i = 0; i < mm.length; i++) {
         var m = mm[i];
@@ -756,7 +770,7 @@
         matched++;
         var chan = m.channel || null;
         var cid = (chan && chan.id) || "";
-        var meta = await channelMeta(metaCache, chan, cid, token, dmContext);
+        var meta = await channelMeta(metaCache, chan, cid, token, dmContext, run);
         var text = await resolveMentions(m.text || "", nameOf);
         // Resolve the sender name the SAME way as the conversations.history/replies paths (users.info
         // via nameOf), so a message that arrives by both search and history carries one name.
@@ -781,8 +795,10 @@
       }
       ingest(accountId, accountName, batch);
       var pages = (sr.messages.paging && sr.messages.paging.pages) || page;
-      if (page >= pages) break;
+      if (page >= pages) { more = false; break; }
     }
+    // Stopped by a refusal or by MAX_SEARCH_PAGES: what was not read must not be taken for "gone".
+    if (more) run.complete = false;
     return matched;
   }
 
@@ -790,7 +806,7 @@
   // Runs the UNION of search queries (DMs + mentions + subteam mentions + threads he's in), all deduped
   // by ts into one ``seen`` set, ingests the matches, then fetches each distinct channel thread's
   // replies for complete threads + starter. The ``seen`` set IS this account's inbox truth.
-  async function backfillAccount(accountId, accountName, tokens, cutoffMs) {
+  async function backfillAccount(accountId, accountName, tokens, cutoffMs, run) {
     var after = ymd(cutoffMs || (Date.now() - BACKFILL_WINDOW_DAYS * 86400000));
     var seen = Object.create(null);     // ts -> 1, dedup across EVERY query.
     var threads = Object.create(null);  // channelId -> { rootTs: 1 } unique CHANNEL threads to complete.
@@ -800,7 +816,7 @@
     // workspace token returning the identical set), so paging all of them is pure redundancy.
     var token = tokens[0];
     var nameOf = makeNameResolver(token);
-    var membersOf = makeMembersResolver(token, metaCache);
+    var membersOf = makeMembersResolver(token, metaCache, run);
 
     // The query union, all bounded by the window:
     //  - "to:me": DMs and group DMs addressed to him.
@@ -816,6 +832,8 @@
       for (var s = 0; s < subteams.length; s++) {
         queries.push("<!subteam^" + subteams[s] + "> after:" + after);
       }
+    } else {
+      run.complete = false; // without his id the mention searches are skipped, so mentions went unread
     }
     queries.push("from:me after:" + after);
 
@@ -823,7 +841,7 @@
     for (var qi = 0; qi < queries.length; qi++) {
       matched += await pageSearch(
         token, queries[qi], accountId, accountName, seen, metaCache, threads, convos, nameOf, uid,
-        membersOf);
+        membersOf, run);
     }
 
     // Complete each distinct channel thread (adds the starter + any replies search missed).
@@ -831,7 +849,7 @@
     var chanIds = Object.keys(threads);
     for (var ci = 0; ci < chanIds.length && threadCount < MAX_THREADS; ci++) {
       var tcid = chanIds[ci];
-      var tmeta = await channelMeta(metaCache, null, tcid, token);
+      var tmeta = await channelMeta(metaCache, null, tcid, token, false, run);
       var roots = Object.keys(threads[tcid]);
       for (var ri = 0; ri < roots.length && threadCount < MAX_THREADS; ri++) {
         threadCount++;
@@ -864,20 +882,18 @@
       var dcid = convoIds[di];
       // These ids were collected as dm/mpim during the search pass; dmContext keeps them so even if the
       // cache were cold here they can never be re-typed as a channel.
-      var dmeta = await channelMeta(metaCache, null, dcid, token, true);
+      var dmeta = await channelMeta(metaCache, null, dcid, token, true, run);
       threadCount++;
       var hr;
       try {
         hr = await call("conversations.history", token,
           { channel: dcid, oldest: oldestSec, limit: 200 });
       } catch (e) {
-        // Report the refusal so we can tell whether Grid is blocking history for this conversation.
-        reportDiag({ history: dcid, type: dmeta.type, ok: false, error: String((e && e.message) || e) });
+        bump(run, "history_refused"); // whether Grid is blocking history
         continue;
       }
       var hmsgs = (hr && hr.messages) || [];
-      // Counts only (no content): confirms whether Grid returns history for this DM/mpim.
-      reportDiag({ history: dcid, type: dmeta.type, ok: true, count: hmsgs.length });
+      bump(run, "history_read");
       // The members of this DM / group DM, resolved once, for the per-message "to" line.
       var dmembers = await membersOf(dcid);
       var hresolved = [];
@@ -920,9 +936,8 @@
     // is the users.info data the name resolver already gathered. Fire-and-forget; empty is a no-op.
     var harvested = nameOf.harvest();
     var hs = nameOf.stats();
-    // Diag confirms whether Grid's users.info carries profile.email at all (withEmail > 0?).
-    reportDiag({ email_harvest: 1, seen: hs.seen, with_email: hs.withEmail, with_photo: hs.withPhoto,
-      posted: harvested.length });
+    // Whether Grid's users.info carries profile.email at all (with_email > 0?).
+    Object.assign(run.tally, { people: hs.seen, with_email: hs.withEmail, with_photo: hs.withPhoto });
     postEmailAvatars(harvested);
 
     // ``seenIds`` (the UNION of all query matches in the window) IS this account's inbox truth, same
@@ -930,7 +945,7 @@
     // is exactly the DMs, mentions and threads Scott took part in within the window.
     return {
       account: accountId, name: accountName, matched: matched, threads: threadCount,
-      seenIds: Object.keys(seen)
+      seenIds: Object.keys(seen), complete: run.complete
     };
   }
 
@@ -945,24 +960,40 @@
     } catch (e) { void e; }
   }
 
-  // Post an account's "to:me" match set as inbox truth (via the worker, which has the loopback host
-  // permission). The server sets exactly those slack rows in-inbox and reconciles the rest out, never
-  // resurrecting a thread archived in Bento. Keyed on source="slack".
-  function postSlackInboxTruth(accountId, ids) {
+  // Post an account's match set as inbox truth (via the worker, which has the loopback host permission).
+  // After a ``complete`` read the server sets exactly those slack rows in-inbox and reconciles the rest
+  // out, never resurrecting a thread archived in Bento. A read that was refused or cut short only ADDS:
+  // it can't tell "no longer there" from "not read", so it must not take anything out.
+  function postSlackInboxTruth(accountId, ids, complete) {
     try {
       chrome.runtime.sendMessage({
         type: "BENTO_INBOX_TRUTH",
         source: "slack",
         account: accountId,
         ids: ids,
-        complete: true,
-        removals: true
+        complete: complete,
+        removals: complete
       }, function () { void chrome.runtime.lastError; });
     } catch (e) { void e; }
   }
 
+  // One backfill at a time: the alarm, a Re-sync and the page's own auto-run can all ask at once, and two
+  // together would double the calls to Slack. A request during a run is served by that run.
+  var _running = null;
+  function backfill(cutoffMs) {
+    if (!_running) {
+      _running = runBackfill(cutoffMs)
+        .catch(function (err) {
+          console.warn("Bento: Slack backfill failed", err); // stays in the tab; the diag carries no text
+          reportDiag({ slack_backfill: 1, ok: false });
+        })
+        .then(function () { _running = null; });
+    }
+    return _running;
+  }
+
   // Group signed-in workspaces by resolved Bento account, then backfill each account once.
-  async function backfill(cutoffMs) {
+  async function runBackfill(cutoffMs) {
     var teams = allTeams().filter(function (t) { return !!t.token; });
     var accounts = Object.create(null); // id -> { name, tokens:[] }
     for (var i = 0; i < teams.length; i++) {
@@ -974,22 +1005,23 @@
       if (!accounts[acct.id]) accounts[acct.id] = { name: name, tokens: [] };
       accounts[acct.id].tokens.push(teams[i].token);
     }
-    var summary = [];
     var truths = [];
     var ids = Object.keys(accounts);
     for (var a = 0; a < ids.length; a++) {
-      var r = await backfillAccount(ids[a], accounts[ids[a]].name, accounts[ids[a]].tokens, cutoffMs);
-      summary.push(r.account + ":" + r.matched + "m/" + r.threads + "t");
+      var run = { complete: true, tally: {} };
+      var r = await backfillAccount(ids[a], accounts[ids[a]].name, accounts[ids[a]].tokens, cutoffMs, run);
       // Post a truth for every processed account, even one with no matches, so messages that
       // have left the window are reconciled out of an account that is now empty.
-      truths.push({ account: r.account, ids: r.seenIds || [] });
+      truths.push({ account: r.account, ids: r.seenIds || [], complete: r.complete });
+      // One line per account, counts only.
+      reportDiag(Object.assign({ slack_backfill: 1, ok: true, accounts: ids.length, matched: r.matched,
+        threads: r.threads, complete: r.complete }, run.tally));
     }
-    reportDiag({ slack_backfill: 1, accounts: ids.length, detail: summary.join(" | ") });
     // Let the per-page ingest POSTs land first (they're fire-and-forget through the worker), then set
     // inbox truth. A row that ingests after this still gets picked up on the next run -- the backfill
     // is idempotent and re-runs each sweep.
-    await new Promise(function (res) { setTimeout(res, 4000); });
-    for (var t = 0; t < truths.length; t++) postSlackInboxTruth(truths[t].account, truths[t].ids);
+    await wait(4000);
+    for (var t = 0; t < truths.length; t++) postSlackInboxTruth(truths[t].account, truths[t].ids, truths[t].complete);
   }
 
   var BACKFILL_THROTTLE_MS = 2 * 3600 * 1000; // at most one auto-backfill every 2h per browser.
@@ -1033,6 +1065,8 @@
 
   window.BentoSlackApi = {
     probe: probe, dryRun: dryRun, backfill: backfill, call: call, allTeams: allTeams,
+    // The conversation type the backfill settled for an id, or "" when it hasn't met it.
+    knownType: function (cid) { return _knownTypes[cid] || ""; },
     // Resolve "<@U…>"/"<@U…|handle>" id-mentions in arbitrary text to "@DisplayName". Returns a
     // Promise<string>; never rejects (unresolved ids fall back to "@<id>").
     resolveMentionsInText: function (text) { return resolveMentions(text, sharedNameOf()); }

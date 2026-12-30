@@ -704,3 +704,144 @@ test("sendGmailInTab: what the Gmail tab says about its own copy reaches the ser
   assert.equal((await answer({ ok: false, error: "Not sent", copy_gone: true })).copy_gone, true);
   assert.equal((await answer({ ok: true })).copy_gone, false);
 });
+
+// --- sendSlackDraft: the whole trip through the Slack tab ------------------------------------------------
+//
+// A worker with one or more Slack tabs. ``answer(message, reply)`` plays the content script. Navigation
+// commits at once unless ``o.stuck``. Worker clocks run 1000x fast, so 25s is 25ms.
+function slackSendWorker(o) {
+  const worker = loadWorker([], {});
+  const log = { navs: [], sent: [], cancels: [], injected: 0, diags: [] };
+  const tabs = o.tabs || [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
+  const updated = new Set();
+  worker.setTimeout = (fn, ms) => setTimeout(fn, ms / 1000);
+  worker.workerDiag = (type, fields) => log.diags.push(Object.assign({ type }, fields));
+  Object.assign(worker.chrome.tabs, {
+    query: (_filter, cb) => cb(tabs),
+    get: (id, cb) => cb(tabs.find((t) => t.id === id)),
+    onUpdated: { addListener: (fn) => updated.add(fn), removeListener: (fn) => updated.delete(fn) },
+    update: (id, change, cb) => {
+      log.navs.push(change.url);
+      cb();
+      if (o.stuck) return;
+      tabs.find((t) => t.id === id).url = change.url;
+      [...updated].forEach((fn) => fn(id, { status: "complete" }));
+    },
+    sendMessage: (id, message, cb) => {
+      if (message.type === "BENTO_CANCEL_SLACK") log.cancels.push(message.id);
+      if (message.type === "BENTO_SEND_SLACK") {
+        log.sent.push(id);
+        if (o.absent && log.sent.length <= o.absent) {
+          worker.chrome.runtime.lastError = { message: "Could not establish connection. Receiving end does not exist." };
+          cb();
+          worker.chrome.runtime.lastError = undefined;
+          return;
+        }
+      }
+      o.answer(message, cb, worker);
+    },
+  });
+  worker.chrome.scripting = { executeScript: (_opts, cb) => { log.injected += 1; cb(); } };
+  return { worker, log, updated };
+}
+const SLACK_THREAD = { id: 3, account: "E0GRID01", slack_conv_id: "C0CHAN99", slack_channel: "1735241234.001200" };
+const SLACK_DM = { id: 4, account: "E0GRID01", slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" };
+const sendOk = (m, reply) => { if (m.type === "BENTO_SEND_SLACK") reply({ ok: true, diag: { composerCleared: 1 } }); };
+const settle = () => new Promise((r) => setTimeout(r, 30));
+
+test("sendSlackDraft: opens the thread, sends once, then puts the tab back", async () => {
+  const { worker, log, updated } = slackSendWorker({ answer: sendOk });
+  assert.equal((await worker.sendSlackDraft(SLACK_THREAD)).ok, true);
+  await settle();
+  assert.deepEqual(log.navs, [
+    "https://app.slack.com/client/E0GRID01/C0CHAN99/thread/C0CHAN99-1735241234.001200",
+    "https://app.slack.com/client/E0GRID01/C0ELSEWHERE"]);
+  assert.deepEqual(log.sent, [7]);
+  assert.equal(updated.size, 0); // no navigation listener left behind
+  const diag = log.diags[0];
+  assert.deepEqual([diag.type, diag.navIssued, diag.urlAfterNavOk, diag.composerCleared], ["slack-send", 1, 1, 1]);
+});
+
+test("sendSlackDraft: a DM already open is not reloaded, but a thread always is", async () => {
+  const at = (conv) => [{ id: 7, url: "https://app.slack.com/client/E0GRID01/" + conv }];
+  const dm = slackSendWorker({ answer: sendOk, tabs: at("D0ABC123") });
+  await dm.worker.sendSlackDraft(SLACK_DM);
+  assert.deepEqual(dm.log.navs, []);
+  // The address never says whether a thread is open, so its channel being open is not enough.
+  const thread = slackSendWorker({ answer: sendOk, tabs: at("C0CHAN99") });
+  await thread.worker.sendSlackDraft(SLACK_THREAD);
+  assert.match(thread.log.navs[0], /\/thread\//);
+});
+
+test("sendSlackDraft: a send that never confirms is called off in the tab and says which stage it reached", async () => {
+  let answerSend;
+  const { worker, log } = slackSendWorker({ answer: (m, reply) => {
+    if (m.type === "BENTO_SEND_SLACK") answerSend = reply;
+    if (m.type === "BENTO_CANCEL_SLACK") answerSend({ ok: false, error: "nothing was sent", diag: { editorFound: 1 } });
+  } });
+  const r = await worker.sendSlackDraft(SLACK_DM);
+  assert.deepEqual([r.ok, r.error], [false, "nothing was sent"]);
+  assert.deepEqual(log.cancels, [4]);
+  assert.equal(log.diags[0].editorFound, 1);
+});
+
+test("sendSlackDraft: a tab that never answers, even to the cancel, still fails back to a draft", async () => {
+  const { worker } = slackSendWorker({ answer: () => undefined });
+  const r = await worker.sendSlackDraft(SLACK_DM);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /check Slack before retrying/);
+});
+
+test("sendSlackDraft: a page that never loads is never handed the draft", async () => {
+  const { worker, log } = slackSendWorker({ answer: sendOk, stuck: true });
+  const r = await worker.sendSlackDraft(SLACK_DM);
+  assert.match(r.error, /nothing was sent/);
+  await settle();
+  assert.deepEqual(log.sent, []);
+});
+
+test("sendSlackDraft: injects and asks again only when no script was there to take the draft", async () => {
+  const missing = slackSendWorker({ answer: sendOk, absent: 1 });
+  assert.equal((await missing.worker.sendSlackDraft(SLACK_DM)).ok, true);
+  assert.deepEqual([missing.log.injected, missing.log.sent.length], [1, 2]);
+  // The tab took the draft and then died: it may have sent, so it is never handed over twice.
+  const died = slackSendWorker({ answer: (m, reply, worker) => {
+    worker.chrome.runtime.lastError = { message: "The message channel closed before a response was received." };
+    reply();
+    worker.chrome.runtime.lastError = undefined;
+  } });
+  const r = await died.worker.sendSlackDraft(SLACK_DM);
+  assert.match(r.error, /check Slack before retrying/);
+  assert.deepEqual([died.log.injected, died.log.sent.length], [0, 1]);
+});
+
+test("sendSlackDraft: the tab in the draft's workspace is used, never a discarded one", async () => {
+  const { worker, log } = slackSendWorker({ answer: sendOk, tabs: [
+    { id: 1, url: "https://app.slack.com/client/E0GRID01/D0ABC123", discarded: true },
+    { id: 2, url: "https://app.slack.com/client/T0OTHER1/C0AAA" },
+    { id: 3, url: "https://app.slack.com/client/E0GRID01/D0ABC123" }] });
+  await worker.sendSlackDraft(SLACK_DM);
+  assert.deepEqual(log.sent, [3]);
+  const none = slackSendWorker({ answer: sendOk, tabs: [] });
+  assert.equal((await none.worker.sendSlackDraft(SLACK_DM)).error, "no open Slack tab");
+});
+
+test("sendSlackDraft: a second send waits until the tab is back where it was", async () => {
+  const { worker, log } = slackSendWorker({ answer: sendOk });
+  await worker.sendSlackDraft(SLACK_DM);
+  await worker.sendSlackDraft(SLACK_THREAD);
+  await settle();
+  assert.deepEqual(log.navs.map((u) => u.replace(/.*E0GRID01\//, "")), [
+    "D0ABC123", "C0ELSEWHERE", "C0CHAN99/thread/C0CHAN99-1735241234.001200", "C0ELSEWHERE"]);
+});
+
+test("sendSlackDraft: a tab Scott has since moved himself is left where he put it", async () => {
+  const tabs = [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
+  const { worker, log } = slackSendWorker({ tabs, answer: (m, reply) => {
+    tabs[0].url = "https://app.slack.com/client/E0GRID01/C0HISPICK";
+    reply({ ok: true });
+  } });
+  await worker.sendSlackDraft(SLACK_DM);
+  await settle();
+  assert.equal(log.navs.length, 1);
+});

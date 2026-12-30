@@ -41,6 +41,13 @@ function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages" && sourceOrKind !== "messenger";
 }
 
+// Why Bento can't do ``control`` ("reply" or "react") on this message, or "" when it can. The reader greys the
+// control and shows this, so a control that can't work says why instead of vanishing or swallowing the click.
+function bentoControlReason(source, control) {
+  // The extension's Slack API access is read-only by design, and it does not drive Slack's emoji picker.
+  return source === "slack" && control === "react" ? "Bento can't add Slack reactions yet; react in Slack" : "";
+}
+
 // The human label for an account kind, shown in Settings and the connectors list.
 function bentoAccountKindLabel(kind) {
   if (kind === "slack") return "Slack";
@@ -94,6 +101,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isChatSource: bentoIsChatSource,
     sourceCanSend: bentoSourceCanSend,
+    controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
     selfInitial: bentoSelfInitial,
     avatarTextColor: bentoAvatarTextColor,
