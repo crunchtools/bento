@@ -49,11 +49,11 @@ test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm
   const plain = reportSpamControl("messenger", false);
   assert.equal(plain.active, false);
   assert.ok(/encrypted/i.test(plain.reason));
-  // Other chat sources cannot report spam at all: greyed with that reason.
-  for (const src of ["slack", "messages"]) {
+  // Slack cannot report spam at all, and Google Messages has its own way: greyed, each with its reason.
+  for (const [src, why] of [["slack", /Gmail/], ["messages", /in Google Messages/]]) {
     const c = reportSpamControl(src, true);
     assert.equal(c.active, false);
-    assert.ok(/Gmail/i.test(c.reason));
+    assert.match(c.reason, why);
   }
   // Gmail (and any mail source): a normal, live spam report with no extra confirm.
   for (const src of ["gmail", "", undefined]) {
@@ -429,6 +429,17 @@ test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason",
     (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
   );
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
+});
+
+test("thread toolbar (Google Messages): what can't be done is greyed, and says why", () => {
+  global.currentThread = { thread_id: "messages:c1", source: "messages", account: "", messages: [{ source: "messages" }] };
+  const spam = allButtons(messageToolbar()).filter((b) => (b.getAttribute("aria-label") || "").startsWith("Report spam — "));
+  assert.ok(spam.length >= 2 && spam.every((b) => b.disabled && /report it in Google Messages/.test(b.getAttribute("aria-label"))));
+  // Bento's own labels work on a text, so these stay.
+  for (const label of ["Move to", "Labels"]) assert.ok(!buttonNamed(messageToolbar(), label).disabled, label);
+  const more = allButtons(renderMessageCard({ source: "messages", from_name: "Pat", message_id: "messages:Mc1_x" }, true, false))
+    .find((b) => (b.getAttribute("aria-label") || "").startsWith("More — "));
+  assert.ok(more.disabled);
 });
 
 test("thread toolbar: no Mute or Unmute, on any source", () => {

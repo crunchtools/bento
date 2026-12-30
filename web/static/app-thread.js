@@ -659,7 +659,9 @@
         }
       }));
     }
-    right.appendChild(cardIcon(svgIcon("more"), "More")); // inert overflow
+    right.appendChild(m.source === "messages"
+      ? greyedIcon("more", "More", "there is nothing more to do with a single text")
+      : cardIcon(svgIcon("more"), "More")); // inert overflow
     head.appendChild(right);
 
     card.appendChild(head);

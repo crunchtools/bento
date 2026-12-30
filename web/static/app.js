@@ -57,7 +57,7 @@ function bentoDeleteControl(sourceOrKind, messengerMirrorOn, name) {
 // The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
 // the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
 // is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
-// other chat source (Slack, Messages) cannot report spam at all, so it is greyed with that reason. Greying
+// other chat source (Slack, Messages) is greyed with its own reason. Greying
 // (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
 function bentoReportSpamControl(source, e2ee, name) {
   if (source === "messenger") {
@@ -66,7 +66,11 @@ function bentoReportSpamControl(source, e2ee, name) {
       ? { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." }
       : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
   }
-  if (source === "slack" || source === "messages") {
+  if (source === "messages") {
+    // Google Messages has its own Block & report spam; Bento never drives it, so point there.
+    return { active: false, reason: "report it in Google Messages, with its own Block & report spam" };
+  }
+  if (source === "slack") {
     return { active: false, reason: "only Gmail mail can be reported as spam" };
   }
   return { active: true, verb: "spam", confirm: "" }; // Gmail (and any mail source): a normal spam report
