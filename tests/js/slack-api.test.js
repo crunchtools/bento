@@ -55,15 +55,16 @@ function loadApi(answers, lookback = 14, o = {}) {
     localStorage: { getItem: () => JSON.stringify({ teams: { T0TEAM01: { name: "Example", token: "xoxc-secret" } } }) },
     Bento: { bgTick: (ms) => new Promise((resolve) => { if (o.noWorker) resolve(); else after(ms, resolve); }) },
   };
+  let storage;
   const chrome = {
     runtime: { lastError: undefined, sendMessage: (m, reply) => {
       if (m.type === "BENTO_LOOKBACK") reply(lookback);
       else if (!gone) relayed.push(m);
     }, onMessage: { addListener: (fn) => heard.push(fn) } },
-    storage: { local: {
-      get: async (keys) => Object.fromEntries([].concat(keys).filter((k) => k in stored).map((k) => [k, plain(stored[k])])),
+    storage: storage = { local: {
+      get: async (keys) => Object.fromEntries((keys === null ? Object.keys(stored) : [].concat(keys)).filter((k) => k in stored).map((k) => [k, plain(stored[k])])),
       set: async (items) => { if (!gone) Object.assign(stored, plain(items)); },
-      remove: async (key) => { if (!gone) delete stored[key]; },
+      remove: async (keys) => { if (!gone) [].concat(keys).forEach((key) => delete stored[key]); },
     } },
   };
   const navigator = { locks: { request: async (name, _options, job) => {
@@ -96,7 +97,7 @@ function loadApi(answers, lookback = 14, o = {}) {
   vm.runInContext(SOURCE, vm.createContext({ window, navigator, chrome, fetch, console: Object.assign({}, console, { warn: () => undefined }),
     URLSearchParams, AbortSignal, Date: PageDate, setTimeout: (fn, ms) => after(Math.max(ms, o.timerMs || 0), fn) }));
   const ofType = (type) => plain(relayed.filter((m) => m.type === type));
-  return { api: window.BentoSlackApi, relayed, calls, times, queries, oldest, browser: shared,
+  return { api: window.BentoSlackApi, storage, relayed, calls, times, queries, oldest, browser: shared,
     hear: (type) => heard.forEach((fn) => fn({ type }, {}, () => undefined)),
     // The page goes away: nothing it was waiting for happens any more, and the browser lets go of its locks.
     leave: () => { gone = true; held.clear(); },
@@ -343,6 +344,24 @@ test("light read: the newest page of each search, added to the inbox and never t
   assert.equal(slack.calls.length - asked, 3); // names, people and conversations are known by now
 });
 
+// As the worker writes down a send: one entry each.
+const noteSent = (slack, sent) => { slack.browser.stored["bentoSlackSent:" + sent.cid + ":" + sent.at] = sent; };
+
+test("light read: a send written down while another is being ticked off is not lost (a2829)", async () => {
+  const slack = loadApi(healthy);
+  const at = slack.browser.clock.now;
+  noteSent(slack, { account: "T0TEAM01", cid: "D0SELF", root: "", at });
+  const { local } = slack.storage;
+  const { remove } = local;
+  // The worker writes the second one down just as the page strikes out the first.
+  local.remove = (key) => {
+    noteSent(slack, { account: "T0OTHER1", cid: "D0NEXT", root: "", at });
+    return remove(key);
+  };
+  await slack.api.freshen();
+  assert.deepEqual(Object.values(slack.browser.stored).map((s) => s.cid), ["D0NEXT"]);
+});
+
 test("light read: a conversation just sent to is read back, but only what the searches list goes to the inbox", async () => {
   const mine = { ts: "1735249999.000100", user: "U0ME", text: "sent from Bento" };
   const slack = loadApi(Object.assign({}, healthy, {
@@ -351,15 +370,14 @@ test("light read: a conversation just sent to is read back, but only what the se
     "conversations.info": (p) => ({ channel: p.channel === "D0SELF" ? { is_im: true, user: "U0ME" } : { name: "example" } }),
   }));
   const at = slack.browser.clock.now;
-  slack.browser.stored.bentoSlackSent = [
-    { account: "T0TEAM01", cid: "D0SELF", root: "", at },
-    { account: "T0TEAM01", cid: "C0CHAN99", root: "1735240000.000200", at },
-    { account: "T0TEAM01", cid: "D0OLD", root: "", at: at - 2 * 3600000 }];
+  noteSent(slack, { account: "T0TEAM01", cid: "D0SELF", root: "", at });
+  noteSent(slack, { account: "T0TEAM01", cid: "C0CHAN99", root: "1735240000.000200", at });
+  noteSent(slack, { account: "T0TEAM01", cid: "D0OLD", root: "", at: at - 2 * 3600000 });
   await slack.api.freshen();
   assert.deepEqual(slack.rows().filter((r) => r.body_text === mine.text).map((r) => [r.source_thread_id, r.source_message_id, r.from_address]),
     [["D0SELF", mine.ts, "self"], ["1735240000.000200", "1735249999.000300", "self"]]);
   assert.deepEqual(slack.truth()[0].ids, [DM_MATCH.ts]);
-  assert.deepEqual(slack.browser.stored.bentoSlackSent, []);
+  assert.deepEqual(Object.keys(slack.browser.stored).filter((key) => key.startsWith("bentoSlackSent")), []);
   const [diag] = slack.diags();
   assert.deepEqual([diag.slack_light, diag.ok, diag.sent_read], [1, true, 2]);
   assert.doesNotMatch(JSON.stringify(diag), /D0SELF|C0CHAN99|U0ME|sent from/);
@@ -367,7 +385,7 @@ test("light read: a conversation just sent to is read back, but only what the se
 
 test("light read: one that a page load cuts off after a send is made by the next page", async () => {
   const slack = loadApi(healthy, 14);
-  slack.browser.stored.bentoSlackSent = [{ account: "T0TEAM01", cid: "D0SELF", root: "", at: slack.browser.clock.now }];
+  noteSent(slack, { account: "T0TEAM01", cid: "D0SELF", root: "", at: slack.browser.clock.now });
   slack.browser.stored.bentoSlackBackfillAt = slack.browser.clock.now;
   slack.hear("BENTO_SLACK_LIGHT");
   await slack.pass(1000);

@@ -1066,7 +1066,7 @@
   // the conversations Bento has just sent to.
   var OWED_KEY = "bentoSlackHistoryOwed";
   var STARTED_KEY = "bentoSlackBackfillAt";
-  var SENT_KEY = "bentoSlackSent";
+  var SENT_KEYS = "bentoSlackSent"; // how their keys begin: one entry for each send, written by the worker
   var LOAD_SETTLE_MS = 10000;
   var RETRY_MS = 60000;
   var MAX_RETRIES = 3; // in a row; after that the next alarm asks again
@@ -1148,9 +1148,14 @@
   var SENT_REPLIES_MS = DAY_MS;   // how much of a long channel thread to read back
   var _kits = Object.create(null); // account id -> what earlier light reads learned: names, conversations
 
+  // Each with the ``key`` it is stored under. Those no longer looked for are cleared away.
   async function sentConversations() {
-    var got = await chrome.storage.local.get(SENT_KEY);
-    return (got[SENT_KEY] || []).filter(function (s) { return Date.now() - s.at < SENT_KEEP_MS; });
+    var all = await chrome.storage.local.get(null);
+    var keys = Object.keys(all).filter(function (key) { return key.indexOf(SENT_KEYS) === 0; });
+    var isDue = function (key) { return Date.now() - all[key].at < SENT_KEEP_MS; };
+    var old = keys.filter(function (key) { return !isDue(key); });
+    if (old.length) await chrome.storage.local.remove(old);
+    return keys.filter(isDue).map(function (key) { return Object.assign({ key: key }, all[key]); });
   }
 
   // Read back what Bento sent to one conversation. ``sent.root`` is a channel thread's first message.
@@ -1164,10 +1169,7 @@
     ingest(accountId, accountName,
       await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run));
     bump(run, "sent_read");
-    var left = (await sentConversations()).filter(function (s) {
-      return s.at !== sent.at || s.cid !== sent.cid || s.root !== sent.root;
-    });
-    await chrome.storage.local.set({ [SENT_KEY]: left });
+    await chrome.storage.local.remove(sent.key);
   }
 
   async function lightRead(spent) {
