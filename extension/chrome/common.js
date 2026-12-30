@@ -70,8 +70,15 @@ function rowSignature(source, msg) {
   return parts.join("|");
 }
 
+// Whether an error means this content script was orphaned: the extension reloaded out from under it, so
+// every chrome.* call throws from now on and the script must stop for good.
+function isContextInvalidated(err) {
+  return /extension context invalidated/i.test(String((err && err.message) || err || ""));
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    isContextInvalidated: isContextInvalidated,
     rowSignature: rowSignature,
     planAfterPoll: planAfterPoll,
     isMessagesHost: isMessagesHost,
@@ -86,9 +93,22 @@ if (typeof module !== "undefined" && module.exports) {
   // requiring the file never touches window.
   if (typeof window === "undefined") return;
 
+  // True once this copy's extension is gone: its runtime.id throws or is undefined then. Reads the runtime
+  // this copy STARTED with, so an orphan never mistakes a replacement's live connection for its own.
+  var ownRuntime = chrome.runtime;
+  function isContextGone() {
+    try {
+      return !ownRuntime || !ownRuntime.id;
+    } catch (e) {
+      return true;
+    }
+  }
+
   // Re-injection guard: the service worker may inject these files into a tab
-  // that already loaded them from the manifest. Run once per world.
-  if (window.Bento) return;
+  // that already loaded them from the manifest. One LIVE copy per world: a copy
+  // that has shut down, or whose extension was reloaded, does not block its replacement.
+  if (window.Bento && window.Bento.alive()) return;
+  var orphaned = false;
 
   var MAX_ROWS = 200;
   var OBSERVER_DEBOUNCE_MS = 600;
@@ -134,21 +154,14 @@ if (typeof module !== "undefined" && module.exports) {
     var stopped = false;
 
     // An orphaned content script -- one left in a Gmail/Slack tab that was open across an extension
-    // update -- loses its connection to the (now replaced) service worker. chrome.runtime.id throws
-    // or is undefined once that happens. Such a script must shut down completely rather than keep
-    // long-polling Bento forever: before this guard, orphans were the "extra copies" hammering the
-    // 426 gate. Checked before every poll/fetch; also tripped by a 426 (that copy is stale).
-    function isContextGone() {
-      try {
-        return !chrome.runtime || !chrome.runtime.id;
-      } catch (e) {
-        return true;
-      }
-    }
-
+    // update -- loses its connection to the (now replaced) service worker. Such a script must shut down
+    // completely rather than keep long-polling Bento forever: before this guard, orphans were the "extra
+    // copies" hammering the 426 gate. isContextGone is checked before every poll/fetch; a 426 (that copy
+    // is stale) and an "Extension context invalidated" throw trip it too.
     function shutdown() {
       if (stopped) return;
       stopped = true;
+      orphaned = orphaned || isContextGone();
       try {
         if (observer) observer.disconnect();
       } catch (e) {
@@ -167,6 +180,16 @@ if (typeof module !== "undefined" && module.exports) {
     // de-dup would otherwise drop it. Re-fetching its full source is pointless (the server
     // keeps the stored eml), so enrichment is skipped to keep the sweep fast and light.
     function syncNow(manual, forceAll, reconcile) {
+      try {
+        scrapeAndSend(manual, forceAll, reconcile);
+      } catch (err) {
+        if (!isContextInvalidated(err)) throw err;
+        orphaned = true;
+        shutdown();
+      }
+    }
+
+    function scrapeAndSend(manual, forceAll, reconcile) {
       // An orphaned script (extension updated out from under this tab) must not scrape or send.
       if (stopped || isContextGone()) { shutdown(); return; }
       // Default reconcile to true for ordinary scrapes; the sweep passes false on inbox pages.
@@ -354,6 +377,7 @@ if (typeof module !== "undefined" && module.exports) {
           }
         })
         .catch(function (err) {
+          if (isContextInvalidated(err)) { orphaned = true; shutdown(); return; }
           console.warn("Bento: sync/wait poll failed", err);
           setTimeout(longPoll, SYNC_ERROR_BACKOFF_MS);
         });
@@ -369,6 +393,7 @@ if (typeof module !== "undefined" && module.exports) {
     text: text,
     attr: attr,
     q: q,
+    alive: function () { return !orphaned && !isContextGone(); },
     start: start
   };
 })();

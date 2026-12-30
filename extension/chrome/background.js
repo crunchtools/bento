@@ -1156,16 +1156,22 @@ chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH] }, function (tabs) {
   });
 });
 
-// After a new build loads, reload the open mail/Slack tabs so the new content scripts load
-// (content scripts don't re-inject into already-open tabs on their own). This reloads EVERY
-// mail.google.com / app.slack.com tab, so orphaned old content scripts -- which keep polling with
-// the old version and are refused -- get replaced. Sweep tabs are skipped (closed just above).
-// Runs once per worker, whichever trigger comes first: the self-reload flag, or onInstalled for an
-// update (which also covers the Reload button on chrome://extensions).
+// After a new build loads, replace the orphaned content scripts in open tabs. Mail, Slack and Messenger
+// tabs reload. Google Messages tabs never do (that can evict Scott's phone pairing, #46): they get the
+// manifest's scripts injected in place, and the orphan there shuts itself down. Runs once per worker,
+// on the self-reload flag or onInstalled "update" (which covers the chrome://extensions Reload button).
 let mailTabsReloaded = false;
 function reloadMailTabs() {
   if (mailTabsReloaded) return;
   mailTabsReloaded = true;
+  const entry = chrome.runtime.getManifest().content_scripts.find((cs) => cs.matches.includes(MESSAGES_MATCH));
+  chrome.tabs.query({ url: MESSAGES_MATCH }, function (tabs) {
+    (tabs || []).filter((tab) => !tab.discarded).forEach(function (tab) {
+      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: entry.js }, function () {
+        workerDiag("messages-reinject", { failed: chrome.runtime.lastError ? 1 : 0 });
+      });
+    });
+  });
   chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH] }, function (tabs) {
     (tabs || []).forEach(function (tab) {
       if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab

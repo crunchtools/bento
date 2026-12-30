@@ -674,9 +674,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
 
   // Pure-helper require under node (tests) skips all browser wiring.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoMessagesStarted) return;
-  window.__bentoMessagesStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoMessagesStarted === window.Bento) return;
+  window.__bentoMessagesStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;
