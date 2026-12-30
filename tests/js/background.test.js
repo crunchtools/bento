@@ -989,7 +989,7 @@ test("a Slack read no tab takes is logged, and a full one is asked for again at 
 
 const IN_THREAD = { slack_conv_id: "C0CHAN99", thread_id: "slack:1735240000.000100", slack_root_ts: "1735240000.000100" };
 
-test("a job in a thread takes a tab that has a size, even one in use, over one never shown", async () => {
+test("a reaction, or a job in a thread, takes a tab that has a size, even one in use, over one never shown", async () => {
   const drove = [];
   const looks = { 1: { ...LOOK, sized: false }, 2: LOOK };
   const tabs = () => [1, 2].map((id) => ({ id, url: "https://app.slack.com/client/E0GRID01/C0AAA" }));
@@ -1004,7 +1004,9 @@ test("a job in a thread takes a tab that has a size, even one in use, over one n
   looks[2] = { ...LOOK, busy: true };
   const r = await markIn(worker, { ...REACT, ...IN_THREAD });
   assert.deepEqual([r.retry, log.diags.at(-1).hold, drove.length], [true, 3, 2]);
-  assert.equal((await markIn(worker, REACT)).ok, true); // not in a thread: the free one will do
+  await markIn(worker, REACT); // in a thread or not: the picker doesn't open in the other
+  assert.deepEqual([log.diags.at(-1).hold, drove.length], [3, 2]);
+  assert.equal((await markIn(worker, { ...MARK, action: "unread" })).ok, true); // a mark needs neither: the free one will do
   assert.deepEqual(drove, [2, 2, 1]);
 });
 
@@ -1041,7 +1043,7 @@ test("with only a tab that has never been shown, a job in a thread says to open 
 });
 
 test("Slack reaction: a page that goes still is called off at the deadline, and says how far it got", async () => {
-  for (const [sized, found, hold] of [[true, 1, 7], [true, 0, 7], [false, 1, 7], [false, 0, 8]]) {
+  for (const [sized, found, hold] of [[true, 1, 7], [true, 0, 7], [false, 1, 8], [false, 0, 8]]) {
     let asked;
     const { worker, log } = slackSendWorker({ answer: (m, reply) => {
       if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, sized });
@@ -1542,6 +1544,7 @@ test("a sent Slack message is read back once the tab is back where it was; one t
     if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
     if (m.type === "BENTO_SLACK_LIGHT") { asked.push([log.navs.length, log.stored.bentoSlackSent.length]); reply({ ok: true }); }
   } });
+  log.stored.bentoSlackSent = [{ account: "E0GRID01", cid: "D0OLD", root: "", at: Date.now() - 3700000 }]; // too old to look for
   await worker.sendSlackDraft(SLACK_THREAD);
   await worker.sendSlackDraft(SLACK_DM);
   await settle();

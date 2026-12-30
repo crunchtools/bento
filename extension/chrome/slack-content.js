@@ -823,7 +823,7 @@ function bentoSlackRowUnread(row) {
   // it. An emoji already under the message is toggled by its own pill; a new one is picked in Slack's emoji
   // picker by its exact name, never by the first search result.
   function runSlackReact(want, deadline, respond) {
-    var diag = { messageFound: 0, pickerOpened: 0, reacted: 0 };
+    var diag = { messageFound: 0, toolbarShown: 0, pickerOpened: 0, reacted: 0 };
     var stage = "open";
     var chosen = null;
 
@@ -865,6 +865,7 @@ function bentoSlackRowUnread(row) {
       var search = q(document, '[data-qa="emoji_picker_input"]');
       if (!search) {
         var add = q(box, '[data-qa="add_reaction"]');
+        if (add) diag.toolbarShown = 1;
         if (add && stage !== "picking") { stage = "picking"; add.click(); }
         else if (!add && stage === "open" && hoverMessage(box)) stage = "hovered";
         return;

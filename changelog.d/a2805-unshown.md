@@ -1,2 +1,2 @@
 Fixed
-You can react to a Slack message from Bento even if you haven't opened the Slack tab since Chrome started. A reply or reaction inside a thread still needs that tab to have been shown once, and Bento now tells you so. Marks and reactions also wait for a Slack read to finish instead of cutting it off.
+When a Slack reaction, or a reply inside a thread, needs you to look at the Slack tab first, Bento now says so instead of only saying it is waiting. Slack can't show its emoji picker or a thread in a tab you haven't opened since Chrome started. Marks and reactions also wait for a Slack read to finish instead of cutting it off.

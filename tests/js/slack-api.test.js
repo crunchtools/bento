@@ -87,7 +87,7 @@ function loadApi(answers, lookback = 14, o = {}) {
     try { payload = Object.assign({ ok: true }, answers[method] ? answers[method](params) : {}); }
     catch (e) { payload = { ok: false, error: e.message }; }
     if (answers[method] && payload[HANGS]) opts.signal.addEventListener("abort", () => reject(opts.signal.reason));
-    else if (!gone) resolve({ ok: !payload.failed, status: payload.failed || 200, json: async () => payload });
+    else if (!gone) resolve({ ok: !payload.failed, status: payload.failed || 200, headers: { get: () => "30" }, json: async () => payload });
   });
   class PageDate extends Date {
     constructor(...args) { super(...(args.length ? args : [clock.now])); }
@@ -194,6 +194,18 @@ test("backfill: a failure reading his user groups only adds and is asked again; 
   await refused.api.backfill();
   assert.deepEqual(refused.truth().map((t) => t.removals), [true, true]);
   assert.equal(refused.calls.filter((c) => c === "usergroups.list").length, 1);
+});
+
+test("backfill: told to slow down, it waits as long as Slack says, asks once more, and the read still counts", async () => {
+  let told = false;
+  const slack = loadApi(Object.assign({}, healthy, {
+    "search.messages": () => { if (told) return oneMatch(); told = true; return { failed: 429 }; } }));
+  await slack.api.backfill();
+  const first = slack.calls.indexOf("search.messages");
+  assert.equal(slack.calls[first + 1], "search.messages");
+  assert.ok(slack.times[first + 1] - slack.times[first] >= 30000);
+  for (let i = 1; i < slack.times.length; i++) assert.ok(slack.times[i] - slack.times[i - 1] >= 1300, slack.calls[i]);
+  assert.equal(slack.truth()[0].removals, true);
 });
 
 test("backfill: a request during a run joins it instead of doubling the calls to Slack", async () => {

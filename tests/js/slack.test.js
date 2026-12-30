@@ -640,6 +640,21 @@ test("react: a thread's reply is never looked for outside its thread", () => {
   assert.deepEqual(clicks, []);
 });
 
+test("react: an emoji picker that never opens is told apart from a toolbar that never came", () => {
+  for (const toolbar of [true, false]) {
+    const page = unshownPage();
+    const el = reactableMessage(page, []);
+    if (!toolbar) el.children[0].dispatchEvent = () => {};
+    const got = { reply: null };
+    page.listen({ type: "BENTO_SLACK_REACT", id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { got.reply = r; });
+    const add = el.querySelector('[data-qa="add_reaction"]');
+    if (add) add.click = () => {};
+    for (let i = 0; i < 6; i++) page.mutate(() => {});
+    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
+    assert.deepEqual(plain(got.reply.diag), { messageFound: 1, toolbarShown: toolbar ? 1 : 0, pickerOpened: 0, reacted: 0 });
+  }
+});
+
 test("react: a message Slack draws anew is pointed at again", () => {
   const page = slackPage({ conv: DM });
   const clicks = [];

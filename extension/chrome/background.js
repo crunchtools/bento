@@ -1258,16 +1258,16 @@ function openSlackTabs(account) {
 // best one to drive first: idle with that conversation open, then idle, then reading, then in use, then not answering.
 // Scott can have several open, and one that is busy or asleep must not stand in the way of another that
 // would do. A tab without scripts (open since before the extension was updated) gets them put in first.
-// Slack draws no thread in a page that has no size (one that has never been shown), so such a tab comes after its
-// equals, and when the job ``needsThread`` after every tab that has one.
-async function rankSlackTabs(account, cid, needsThread) {
+// In a page that has no size (one that has never been shown) Slack draws no thread, and its emoji picker has been
+// seen not to open. Such a tab comes after its equals, and when the job ``needsSize`` after every tab that has one.
+async function rankSlackTabs(account, cid, needsSize) {
   const message = { type: "BENTO_SLACK_LOOK", cid: cid };
   const looked = await Promise.all((await openSlackTabs(account)).map(async (tab) => {
     let answer = await messageTab(tab.id, message, PING_TIMEOUT_MS);
     if (answer.absent && (await injectSlackScripts(tab.id))) answer = await messageTab(tab.id, message, PING_TIMEOUT_MS);
     return { tab: tab, look: answer.resp };
   }));
-  const rank = ({ look }) => (!look ? 100 : (look.sized ? 0 : needsThread ? 50 : 2)
+  const rank = ({ look }) => (!look ? 100 : (look.sized ? 0 : needsSize ? 50 : 2)
     + (look.busy ? 10 : 0) + (look.reading ? 5 : 0) + (look.open ? 0 : 1));
   return looked.sort((a, b) => rank(a) - rank(b));
 }
@@ -1330,7 +1330,9 @@ async function sendSlackDraft(draft) {
   // whatever goes wrong here must not make it look unsent, or it would be sent again.
   try {
     const { bentoSlackSent = [] } = await chrome.storage.local.get("bentoSlackSent");
-    await chrome.storage.local.set({ bentoSlackSent: bentoSlackSent.concat({ account: draft.account,
+    // One not read back within the hour is no longer looked for (SENT_KEEP_MS in slack-api.js), so it goes.
+    const waiting = bentoSlackSent.filter((s) => Date.now() - s.at < 3600000);
+    await chrome.storage.local.set({ bentoSlackSent: waiting.concat({ account: draft.account,
       cid: draft.slack_conv_id, root: isThread ? draft.slack_channel : "", at: Date.now() }) });
   } catch (err) {
     workerDiag("slack-readback", { ok: false, error: String(err) }); // the next light read may still find it
@@ -1425,7 +1427,7 @@ async function actOnSlackTab(action, visit) {
     return finish({ ok: false, retry: true, error: reason });
   };
   const inThread = reacting && !!action.slack_root_ts && action.slack_root_ts !== action.source_message_id;
-  const ranked = await rankSlackTabs(action.account, conv, inThread);
+  const ranked = await rankSlackTabs(action.account, conv, reacting);
   Object.assign(diag, slackTabCounts(ranked));
   if (!ranked.length) return hold("no open Slack tab");
   const { tab, look } = ranked[0];
@@ -1469,7 +1471,7 @@ async function actOnSlackTab(action, visit) {
   if (resp) Object.assign(diag, resp.diag);
   diag.strayed = (await tabUrl(tab.id)).indexOf("/" + conv) === -1 ? 1 : 0; // Slack opened something else
   if (!resp) return hold("Slack went quiet");
-  return hold(reacting && !look.sized && !diag.messageFound ? unseen : "Slack didn't take it in time");
+  return hold(reacting && !look.sized ? unseen : "Slack didn't take it in time");
 }
 
 // Sends, marks and reactions all drive the one Slack tab, so they take turns, and a turn lasts until the tab is back
