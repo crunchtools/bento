@@ -574,40 +574,47 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
   }
 
   function composeAndSend(draft, resolve) {
+      // Content-free per-stage counters mirrored into the worker's slack-send diag (flags only, never any
+      // message text): they show exactly which DOM stage a send reached when it stalls.
+      var diag = { editorFound: 0, textVerified: 0, sendClicked: 0, bubbleSeen: 0 };
       // Re-verify the open conversation immediately before typing: the DOM can move between the observer
       // firing ready and this running, so the guard is the last line of defence against a wrong-place post.
       var guardErr = bentoSlackThreadGuard(
         draft.slack_channel || "", currentThreadRootTs(), conversationId());
-      if (guardErr) { resolve({ ok: false, error: guardErr }); return; }
+      if (guardErr) { resolve({ ok: false, error: guardErr, diag: diag }); return; }
       var box = slackComposer();
-      if (!box) { resolve({ ok: false, error: "Slack composer not found" }); return; }
+      if (!box) { resolve({ ok: false, error: "Slack composer not found", diag: diag }); return; }
+      diag.editorFound = 1;
       var body = draft.body || "";
       box.focus();
       try {
         document.execCommand("selectAll", false, null);
         document.execCommand("insertText", false, body);
       } catch (e) {
-        resolve({ ok: false, error: "could not type into Slack" });
+        resolve({ ok: false, error: "could not type into Slack", diag: diag });
         return;
       }
       setTimeout(function () {
         var got = box.innerText || box.textContent || "";
         if (body.trim() && got.indexOf(body.trim().slice(0, 24)) === -1) {
-          resolve({ ok: false, error: "text did not land in the Slack composer" });
+          resolve({ ok: false, error: "text did not land in the Slack composer", diag: diag });
           return;
         }
+        diag.textVerified = 1;
         ["keydown", "keypress", "keyup"].forEach(function (type) {
           box.dispatchEvent(new KeyboardEvent(type, {
             bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13
           }));
         });
+        diag.sendClicked = 1;
         // Post-condition: Slack clears the composer only when it actually sent.
         setTimeout(function () {
           var after = (slackComposer() || {}).innerText || "";
           if (after.trim()) {
-            resolve({ ok: false, error: "Slack did not accept the send (composer not cleared)" });
+            resolve({ ok: false, error: "Slack did not accept the send (composer not cleared)", diag: diag });
           } else {
-            resolve({ ok: true, error: "" });
+            diag.bubbleSeen = 1;
+            resolve({ ok: true, error: "", diag: diag });
           }
         }, 900);
       }, 400);
@@ -621,7 +628,7 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     var draft = message.draft || {};
     waitForSlackReady(draft,
       function () { composeAndSend(draft, function (r) { sendResponse(r); }); },
-      function (err) { sendResponse({ ok: false, error: err }); });
+      function (err) { sendResponse({ ok: false, error: err, diag: { editorFound: 0, textVerified: 0, sendClicked: 0, bubbleSeen: 0 } }); });
     return true; // async response
   });
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime
@@ -16,6 +17,29 @@ if TYPE_CHECKING:
     _Base = StoreProtocol
 else:
     _Base = object
+
+# The "where to check" clause for a send that failed without a confirmation, keyed by source: each tells
+# Scott where that client's Sent/history lives. Any other source falls back to Gmail's.
+_RESEND_HINT: dict[str, str] = {
+    "gmail": "check Gmail's Sent folder before retrying",
+    "slack": "check Slack before retrying",
+    "messages": "check Google Messages before retrying",
+    "messenger": "check Messenger before retrying",
+}
+# Matches the trailing "check … before retrying" hint on any no-confirmation failure, so it can be
+# re-derived for the draft's actual source. Genuine send errors (a guard miss, "composer not cleared")
+# never end this way, so they are left untouched.
+_RESEND_HINT_RE = re.compile(r"check .*before retrying\.?$")
+
+
+def _resend_result(result: str, source: str) -> str:
+    """Re-derive a failed draft's "where to check" hint from its source, so a Slack draft never shows a
+    Gmail hint left over from before the text was source-aware (Prime live-QE). The reason that precedes
+    the hint is kept verbatim; only the trailing hint clause is corrected."""
+    m = _RESEND_HINT_RE.search(result)
+    if m is None:
+        return result
+    return result[: m.start()] + _RESEND_HINT.get(source, _RESEND_HINT["gmail"])
 
 
 class DraftsMixin(_Base):
@@ -277,6 +301,6 @@ class DraftsMixin(_Base):
             "subject": str(row["subject"]),
             "body": str(row["body"]),
             "state": str(row["state"]),
-            "result": str(row["result"]),
+            "result": _resend_result(str(row["result"]), str(row["source"])),
             "updated_at": str(row["updated_at"]),
         }

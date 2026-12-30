@@ -408,6 +408,38 @@ test("slackDeepLink: no link without a team or a conversation id (so we never gu
   assert.equal(worker.slackDeepLink("T0TEAM", { slack_channel: "1735241234.001200" }), "");
 });
 
+test("slackWorkspaceOf: reads a team (T…) AND an Enterprise Grid org (E…) id, else empty", () => {
+  const worker = loadWorker([], {});
+  // The regression: Scott's workspace is an Enterprise Grid org id (E…), which a T-only match dropped, so
+  // the deep link was never built and the tab never navigated -- the SL-02 timeout Prime saw.
+  assert.equal(worker.slackWorkspaceOf("https://app.slack.com/client/E030G10V24F/activity-inbox"), "E030G10V24F");
+  assert.equal(worker.slackWorkspaceOf("https://app.slack.com/client/T0TEAM/D0ABC123"), "T0TEAM");
+  assert.equal(worker.slackWorkspaceOf("https://app.slack.com/"), "");
+  assert.equal(worker.slackWorkspaceOf(""), "");
+});
+
+test("slackDeepLink: builds a target from an Enterprise Grid (E…) workspace too", () => {
+  const worker = loadWorker([], {});
+  const team = worker.slackWorkspaceOf("https://app.slack.com/client/E030G10V24F/activity-inbox");
+  assert.equal(
+    worker.slackDeepLink(team, { slack_conv_id: "D069ERURM7S", slack_channel: "D069ERURM7S" }),
+    "https://app.slack.com/client/E030G10V24F/D069ERURM7S"
+  );
+});
+
+test("slackDeepLinkShape: path only, every id redacted (so the send diag never logs one)", () => {
+  const worker = loadWorker([], {});
+  assert.equal(
+    worker.slackDeepLinkShape({ slack_conv_id: "D069ERURM7S", slack_channel: "D069ERURM7S" }),
+    "/client/<ws>/<conv>"
+  );
+  assert.equal(
+    worker.slackDeepLinkShape({ slack_conv_id: "C0CHAN99", slack_channel: "1735241234.001200" }),
+    "/client/<ws>/<chan>/thread/<chan>-<ts>"
+  );
+  assert.equal(worker.slackDeepLinkShape({ slack_channel: "1735241234.001200" }), "");
+});
+
 // A worker with no Gmail tabs and one Slack tab, recording which message types the Slack tab is sent.
 // Lets us assert whether syncInboxes pokes the read-only Slack web-API backfill (BENTO_SLACK_BACKFILL).
 // The Slack DOM scrape only sees the open conversation, so a sweep that skipped the backfill left Slack

@@ -2290,7 +2290,39 @@ def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
     draft = store.get_draft(draft_id)
     assert draft is not None
     assert draft["state"] == "draft"
-    assert "check whether it was sent" in draft["result"]
+    # The hint is re-derived to the draft's own source on read: a Gmail send points at Gmail's Sent folder.
+    assert "check Gmail's Sent folder before retrying" in draft["result"]
+
+
+def test_failed_draft_hint_is_rederived_to_the_drafts_own_source(store: Store) -> None:
+    # A Slack draft left with a stale Gmail hint (written before the text was source-aware) reads back
+    # pointing at Slack, not Gmail -- the display and Retry re-derive it from the draft's source (Prime QE).
+    draft_id = store.create_draft("workspace", "slack", "reply", thread_id="slack:D069ERURM7S", body="hi")["id"]
+    store._conn.execute(
+        "UPDATE drafts SET state = 'draft', result = ? WHERE id = ?",
+        ("no report from the extension; check Gmail's Sent before retrying", draft_id),
+    )
+    store._conn.commit()
+    draft = store.get_draft(draft_id)
+    assert draft is not None
+    assert draft["result"] == "no report from the extension; check Slack before retrying"
+    # It also surfaces corrected through the failure feed the UI toasts from.
+    [failed] = store.failed_sends_since("")
+    assert failed["result"].endswith("check Slack before retrying")
+
+
+def test_rederiving_the_hint_leaves_a_genuine_send_error_untouched(store: Store) -> None:
+    # Only the "check … before retrying" hint is re-derived; a real send error carries no such clause and
+    # must pass through verbatim so Scott sees exactly what went wrong.
+    draft_id = store.create_draft("workspace", "slack", "reply", thread_id="slack:D069ERURM7S", body="hi")["id"]
+    store._conn.execute(
+        "UPDATE drafts SET state = 'draft', result = ? WHERE id = ?",
+        ("text did not land in the Slack composer", draft_id),
+    )
+    store._conn.commit()
+    draft = store.get_draft(draft_id)
+    assert draft is not None
+    assert draft["result"] == "text did not land in the Slack composer"
 
 
 # ---- Gmail labels flowing back into Bento -------------------------------------------------

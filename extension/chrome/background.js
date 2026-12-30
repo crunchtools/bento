@@ -813,6 +813,23 @@ function slackDeepLink(team, draft) {
   return isRootTs ? base + "/thread/" + conv + "-" + want : base;
 }
 
+// The redacted shape of the deep link we would build for a draft -- path only, every id replaced by a
+// fixed token like <ws> -- so the send diagnostic can show the target form without ever logging a
+// workspace, conversation or thread id. "" when there is no conversation id to open.
+function slackDeepLinkShape(draft) {
+  if (!(draft.slack_conv_id || "")) return "";
+  return /^\d+\.\d+$/.test(draft.slack_channel || "")
+    ? "/client/<ws>/<chan>/thread/<chan>-<ts>"
+    : "/client/<ws>/<conv>";
+}
+
+// The workspace id from a Slack client URL: the first path segment after /client/. It is a team id
+// (T…) on a standalone workspace, or an org/enterprise id (E…) on Enterprise Grid -- Scott's is an E,
+// which an earlier T-only match missed, so the deep link was never built and the tab never navigated.
+function slackWorkspaceOf(url) {
+  return ((url || "").match(/\/client\/([A-Z0-9]+)/i) || [])[1] || "";
+}
+
 // Navigate a tab to url and resolve once it finishes loading (or on a lastError). Bounded by the
 // caller's overall send timeout, so no watchdog of its own.
 function navigateTab(tabId, url) {
@@ -853,13 +870,13 @@ function slackSendViaTab(tabId, draft) {
                 resolve({ ok: false, error: "no response from Slack tab" });
                 return;
               }
-              resolve({ ok: !!r2.ok, error: r2.error || "" });
+              resolve({ ok: !!r2.ok, error: r2.error || "", diag: r2.diag });
             });
           }
         );
         return;
       }
-      resolve({ ok: !!resp.ok, error: resp.error || "" });
+      resolve({ ok: !!resp.ok, error: resp.error || "", diag: resp.diag });
     });
   });
 }
@@ -870,12 +887,20 @@ function slackSendViaTab(tabId, draft) {
 // draft with a reason, so a silent hang can never strand it in 'sending' (SL-16).
 function sendSlackDraft(draft) {
   return new Promise((resolve) => {
+    // Content-free per-stage counters (flags + the redacted deep-link shape, never a workspace/conv/thread
+    // id or any message text): where a Slack send stalls shows up in /api/diag without leaking anything.
+    const diag = {
+      draft: draft.id, tabFound: 0, teamFound: 0, deepLink: slackDeepLinkShape(draft),
+      navIssued: 0, urlAfterNavOk: 0, editorFound: 0, textVerified: 0, sendClicked: 0, bubbleSeen: 0,
+    };
     let settled = false;
     const finish = (r) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(r);
+      if (r && r.diag) Object.assign(diag, r.diag);
+      workerDiag("slack-send", diag);
+      resolve({ ok: r.ok, error: r.error || "", retry: !!r.retry });
     };
     const timer = setTimeout(() => finish({ ok: false, error: "Slack send timed out; check Slack before retrying" }), SLACK_SEND_TIMEOUT_MS);
     chrome.tabs.query({ url: SLACK_MATCH }, async (tabs) => {
@@ -887,13 +912,22 @@ function sendSlackDraft(draft) {
         const tab = tabs[0];
         const tabId = tab.id;
         const priorUrl = tab.url || "";
-        const team = (priorUrl.match(/\/client\/(T[A-Z0-9]+)/i) || [])[1] || "";
-        const openConv = (priorUrl.match(/\/client\/[^/]+\/([A-Z0-9]+)/i) || [])[1] || "";
+        diag.tabFound = 1;
+        const team = slackWorkspaceOf(priorUrl);
+        const openConv = ((priorUrl.match(/\/client\/[^/]+\/([A-Z0-9]+)/i) || [])[1] || "");
+        diag.teamFound = team ? 1 : 0;
         const target = slackDeepLink(team, draft);
         // Open the conversation ourselves when we can and it isn't already the open one. If we can't
         // build a deep link (no team/conv), fall through to the guard, which fails safe.
         const navigated = !!target && draft.slack_conv_id && openConv !== draft.slack_conv_id;
-        if (navigated) await navigateTab(tabId, target);
+        if (navigated) {
+          diag.navIssued = 1;
+          await navigateTab(tabId, target);
+          // Confirm the SPA actually landed on the conversation (Slack can ignore or bounce a same-origin
+          // path change); a flag only, never the url itself.
+          const afterUrl = await tabUrl(tabId);
+          diag.urlAfterNavOk = afterUrl.indexOf("/" + (draft.slack_conv_id || "\u0000")) !== -1 ? 1 : 0;
+        }
         const r = await slackSendViaTab(tabId, draft);
         finish(r);
         // Return the tab to where Scott was, best-effort, after we've answered (never blocks the send).
@@ -903,6 +937,16 @@ function sendSlackDraft(draft) {
       } catch (e) {
         finish({ ok: false, error: "Slack send failed: " + (e && e.message ? e.message : String(e)) });
       }
+    });
+  });
+}
+
+// The current url of a tab (best-effort; "" if it is gone). Used only to flag whether a navigation
+// landed, never to log the url.
+function tabUrl(tabId) {
+  return new Promise((resolve) => {
+    chrome.tabs.get(tabId, (t) => {
+      resolve(chrome.runtime.lastError || !t ? "" : (t.url || ""));
     });
   });
 }
