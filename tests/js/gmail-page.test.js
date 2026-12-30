@@ -15,8 +15,8 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``mail`` is [{thread, hex, labels, email, ts}] (hex ids). ``find(query, message)`` says what a search
 // matches; Gmail returns every message of a matching thread. ``more`` is the flag it puts on the list.
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
-// do nothing, and ``status`` is how it answers one. ``catalog`` is its answer to a request for the label list.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]" }) {
+// do nothing, and ``status`` is how it answers one. Gmail refuses every list request after ``readsUntil``. ``catalog`` is its answer to a request for the label list.
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity }) {
   const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
@@ -68,6 +68,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
       if (/\/i\/bv/.test(this.url)) {
         const [, count, , query] = payload[0];
         page.lists.push({ query, count });
+        if (page.lists.length > readsUntil) this.status = 500;
         this.responseText = JSON.stringify([0, null, null, more, query === "in:draft" ? draftNodes() : listOf(query)]);
       } else {
         page.posts.push(payload);
@@ -422,4 +423,22 @@ test("an action that fails on its second conversation still reports the first on
   const r = await page.act(archiveBoth);
   assert.equal(r.ok, false);
   assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"], [M2]: ["^i"] }, after: { [M1]: [], [M2]: ["^i"] } });
+});
+
+test("a change that can't be confirmed is held, with only the labels from before it", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true, readsUntil: 1 });
+  const r = await page.act(starOf());
+  assert.equal(page.changes.length, 1); // it was sent; only the look afterwards failed
+  assert.deepEqual([r.ok, r.retry], [false, true]);
+  assert.match(r.error, /couldn't re-read to confirm/);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] } });
+});
+
+test("a refused change keeps its own outcome when the look afterwards fails too", async () => {
+  const refused = await gmailPage({ mail: ONE(["^i"]), find: () => true, status: 500 }).act(starOf());
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true, status: 500, readsUntil: 1 });
+  const r = await page.act(starOf());
+  assert.ok(page.lists.length > 1); // it did look
+  assert.deepEqual([r.ok, r.retry, r.error], [false, undefined, refused.error]);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] } });
 });
