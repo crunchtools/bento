@@ -234,7 +234,8 @@ if (typeof module !== "undefined" && module.exports) {
             // Reading lastError clears the "no response" warning.
             void chrome.runtime.lastError;
             // The batch was lost (Bento down or refusing): forget it was sent, so the next pass re-sends it.
-            if (reply && reply.ok === false) {
+            // A Messages batch is answered only once stored, so there no answer means lost too (a2819).
+            if ((reply && reply.ok === false) || (!reply && source === "messages")) {
               fresh.forEach(function (row) { delete seen[rowSignature(source, row)]; });
             }
             if (onStored) onStored(!!reply && reply.ok === true && reply.stored === fresh.length);

@@ -102,6 +102,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
           if (m.diag) page.diags.push(m.diag);
           if (m.type !== "BENTO_BATCH") return;
           const ok = stores();
+          if (ok === null) { reply(); return; } // the worker died before answering
           if (ok) page.batches.push(...m.messages);
           reply(ok ? { ok, stored: m.messages.length } : { ok });
         } },
@@ -185,18 +186,20 @@ test("images that aren't the message's own photo are counted, never attempted", 
 });
 
 test("texts Bento failed to store are sent again, and their conversation is not marked collected", async () => {
-  let up = false;
-  const page = await openPage(CONVS(), { stores: () => up });
-  page.walk();
-  await page.run(20000);
-  assert.deepEqual([page.filed(), page.marks], [[], {}]);
-  up = true;
-  page.sync();
-  await page.run(100);
-  assert.deepEqual(page.filed(), ["a:hi a1", "a:hi a2"]);
-  page.walk();
-  await page.run(20000);
-  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
+  for (const lost of [false, null]) {
+    let up = lost;
+    const page = await openPage(CONVS(), { stores: () => up });
+    page.walk();
+    await page.run(20000);
+    assert.deepEqual([page.filed(), page.marks], [[], {}]);
+    up = true;
+    page.sync();
+    await page.run(100);
+    assert.deepEqual(page.filed(), ["a:hi a1", "a:hi a2"]);
+    page.walk();
+    await page.run(20000);
+    assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
+  }
 });
 
 const walks = (page) => page.diags.filter((d) => d.type === "messages-walk");
