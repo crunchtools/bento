@@ -529,17 +529,15 @@
     }
     idblock.appendChild(nameRow);
 
-    // "to me ▾" — the same Gmail recipients line on every source, toggling the From/To/Date/Subject
-    // detail rows. For email the recipients are the To/Cc addresses; for Slack they are the channel or
-    // DM members; for a text they are the contact or me. A chat mirror has no email address or subject,
-    // so those rows are simply omitted, but the line and its layout are identical. The line (and its
-    // detail) render ONLY when there is a recipient to name: a Slack channel post or a text with no
-    // stored recipient (recipientHint → "") shows no "to" line at all, rather than the old bare "to …"
-    // with nothing after it. CSS hides it (and the action icons) while the card is collapsed; the open
-    // card shows the lot.
+    // "to me ▾" — Gmail's recipients line, toggling the From/To/Date/Subject detail rows. The To/Cc
+    // addresses are the recipients; CSS hides the line (and the action icons) while the card is
+    // collapsed and shows the lot on the open card. It renders only when there is a recipient to name
+    // (recipientHint → "" otherwise), and NOT on Messages (text) bubbles: a text to "me" is just noise
+    // there, the contact already names the conversation. Gmail and Slack keep it (the shared email-shaped
+    // presentation, a2769); only Google Messages omits it.
     const isChat = bentoIsChatSource(m.source);
     const hint = recipientHint(m);
-    if (hint) {
+    if (hint && m.source !== "messages") {
       const meta = el("button", "bento-msg__meta");
       meta.type = "button";
       meta.setAttribute("aria-expanded", "false");

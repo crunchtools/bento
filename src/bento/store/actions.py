@@ -1026,24 +1026,30 @@ class ActionsMixin(_Base):
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
     def hold_action_not_ready(self, action_id: int) -> dict[str, Any] | None:
-        """Record that the account's Gmail tab was not ready, so the action's batch was never even
+        """Record that the account's tab was not ready, so the action's batch was never even
         attempted. Hold it pending with a backoff that grows each time, instead of spending one of
         its (terminal) refusal tries -- so a tab that is briefly not ready never bounces the mail
         back into the inbox. Give up only after ACTION_MAX_RETRIES holds, or once it has waited
-        ACTION_RETRY_WINDOW: then roll Bento back and fail it with a reason the UI can show. Returns
-        a small summary, or None for an unknown id."""
+        ACTION_RETRY_WINDOW -- measured from the FIRST hold (``held_since``), not from ``created_at``:
+        an action can sit queued for hours behind a Messages-mirror transport hold (the mirror on
+        dry_run, or no Messages tab open) without ever being attempted, and must not age-fail the
+        moment it finally waits on a tab for the first time. Then roll Bento back and fail it with a
+        reason the UI can show. Returns a small summary, or None for an unknown id."""
         now_dt = datetime.now(UTC)
         now = now_dt.isoformat()
         with self._lock:
             row = self._conn.execute(
-                "SELECT action, thread_id, undo, retries, created_at FROM actions WHERE id = ?",
+                "SELECT action, thread_id, undo, retries, held_since FROM actions WHERE id = ?",
                 (action_id,),
             ).fetchone()
             if row is None:
                 return None
             retries = int(row["retries"]) + 1
+            # The window ages from the first hold. On the first hold held_since is '', so waiting
+            # began now -- aged_out is False and an old action survives it.
+            held_since = str(row["held_since"] or "") or now
             try:
-                aged_out = (now_dt - datetime.fromisoformat(str(row["created_at"]))) > ACTION_RETRY_WINDOW
+                aged_out = (now_dt - datetime.fromisoformat(held_since)) > ACTION_RETRY_WINDOW
             except ValueError:
                 aged_out = False
             # Name the tab for the action's own source: the hold handler is shared by every mirror, so a
@@ -1065,8 +1071,9 @@ class ActionsMixin(_Base):
                 result = f"waiting for the {tab} tab to be ready"
                 retry_after = (now_dt + _action_retry_backoff(retries)).isoformat()
             self._conn.execute(
-                "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?, updated_at = ? WHERE id = ?",
-                (state, result, retries, retry_after, now, action_id),
+                "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?,"
+                " held_since = ?, updated_at = ? WHERE id = ?",
+                (state, result, retries, retry_after, held_since, now, action_id),
             )
             self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}

@@ -27,6 +27,11 @@ class DraftsMixin(_Base):
     # AI" only writes body/subject via update_draft; it can never send.
 
     _DRAFT_KINDS: tuple[str, ...] = ("reply", "reply_all", "forward", "compose")
+    #: The sources a draft can carry. Stored as-is so the sender routes by it (the extension's
+    #: drainSends picks the Gmail/Slack/Messages path from the draft's source); an unknown source
+    #: falls back to gmail. Coercing every non-slack source to gmail stamped Messages drafts 'gmail'
+    #: and sent them down the wrong path (a2807).
+    _DRAFT_SOURCES: tuple[str, ...] = ("gmail", "slack", "messages", "messenger")
     _DRAFT_FIELDS: tuple[str, ...] = (
         "account",
         "source",
@@ -53,11 +58,11 @@ class DraftsMixin(_Base):
         body: str = "",
         reply_to_message_id: str = "",
     ) -> dict[str, Any]:
-        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to one of the
-        known sources, defaulting to gmail -- a Messenger/Messages reply must keep its own source so it
-        routes out the right send path rather than being filed (and sent) as gmail (a2795 C01)."""
+        """Create a draft and return it. ``kind`` and ``source`` are each coerced to a known value
+        (an unknown ``source`` falls back to gmail), so a Messages/Messenger draft keeps its own
+        source and is routed to the right sender rather than down the Gmail path."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
-        source = source if source in ("gmail", "slack", "messages", "messenger") else "gmail"
+        source = source if source in self._DRAFT_SOURCES else "gmail"
         now = datetime.now(UTC).isoformat()
         with self._lock:
             cur = self._conn.execute(

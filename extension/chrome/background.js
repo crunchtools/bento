@@ -1058,8 +1058,14 @@ async function drainSends() {
           } else {
             r = await sendChatDraft(MESSENGER_MATCH, "BENTO_SEND_MESSENGER", ["common.js", "messenger-content.js"], draft, tabId);
           }
-        } else {
+        } else if (draft.source === "slack") {
           r = await sendChatDraft(SLACK_MATCH, "BENTO_SEND_SLACK", ["common.js", "slack-content.js"], draft);
+        } else {
+          // Route by the draft's own source, never by "not Gmail -> Slack": a Messages or Messenger
+          // draft (or any account with no sender yet) must NOT fall through to the Slack composer,
+          // whose workspace guard rejects it with a misleading "different Slack workspace" error.
+          // Fail it explicitly instead -- a terminal failure (no retry), matching the greyed-out UI.
+          r = { ok: false, retry: false, error: "sending isn't supported for this account yet" };
         }
         results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
       }

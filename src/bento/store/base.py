@@ -136,6 +136,10 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE actions ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
         if "retry_after" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN retry_after TEXT NOT NULL DEFAULT ''")
+        if "held_since" not in action_cols:
+            # '' until the action's first tab-not-ready hold; the retry window ages from this, not
+            # created_at, so a hold never age-fails an action that only just started waiting on a tab.
+            self._conn.execute("ALTER TABLE actions ADD COLUMN held_since TEXT NOT NULL DEFAULT ''")
         account_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
         if "lookback_days" not in account_cols:
             # Nullable: NULL inherits the global sync_window_days (see the accounts schema note).

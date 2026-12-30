@@ -553,8 +553,12 @@ class ThreadsMixin(_Base):
         # thread is never stored as gmail and then routed out the wrong send path (a2795 C01).
         head = thread_id.split(":", 1)[0]
         derived = head if head in ("gmail", "slack", "messages", "messenger") else ""
-        source = pick("source", "") or derived or "gmail"
         account = pick("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
+        # A reply/forward takes its source from the thread (pre). A compose has no thread, so derive the
+        # source from the account's own kind -- a Messages/Messenger compose is stored with its own
+        # source (and so routed and guarded as read-only), never defaulted to 'gmail' (a2807).
+        acct = self._store.get_account(account)
+        source = pick("source", "") or derived or (acct.kind if acct is not None else "gmail")
         draft = self._store.create_draft(
             account=account,
             source=source,

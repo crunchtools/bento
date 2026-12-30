@@ -37,7 +37,16 @@
       accountKindByAddress[a.address] = a.kind || "gmail";
       const opt = document.createElement("option");
       opt.value = a.address;
-      opt.textContent = a.display_name ? a.display_name + " <" + a.address + ">" : a.address;
+      const base = a.display_name ? a.display_name + " <" + a.address + ">" : a.address;
+      // Messages/Messenger are read-only: you can't send from them. Offer them greyed-out with a
+      // reason rather than as a selectable From that would only fail on Send (a2807, Scott's rule:
+      // unsupported is greyed out, never broken).
+      if (a.kind && !bentoSourceCanSend(a.kind)) {
+        opt.textContent = base + " — read-only, can't send";
+        opt.disabled = true;
+      } else {
+        opt.textContent = base;
+      }
       if (a.address === selected) opt.selected = true;
       editorFrom.appendChild(opt);
     });
@@ -94,6 +103,11 @@
       editorTo.removeAttribute("list");
       editorTo.placeholder = "";
     }
+    // Greyed out, not broken: a read-only source (Messages/Messenger) can't send, so the Send button
+    // is disabled with the reason as its tooltip, rather than clickable and then refused (a2807).
+    const canSend = bentoSourceCanSend(source);
+    editorSend.disabled = !canSend;
+    editorSend.title = canSend ? "" : editorStatus.textContent;
   }
 
   // Open the editor on a draft that ``getDraft`` resolves (created fresh, or re-fetched), holding the
