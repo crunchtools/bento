@@ -7,6 +7,7 @@ import copy
 import json
 import re
 import ssl
+from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
@@ -238,6 +239,39 @@ def test_messages_photo_ingests_renders_a_url_and_serves_the_bytes(app: BentoApp
     assert served.body.startswith(b"\x89PNG")
     # An unknown id is a 404 (the reader simply shows nothing).
     assert app.handle("GET", "/api/media?id=nope", None, b"").status == 404
+
+
+def test_gmail_attachments_are_listed_by_name_and_open(app: BentoApp) -> None:
+    mail = EmailMessage()
+    mail["Subject"] = "Files"
+    mail["From"] = "a@example.com"
+    mail.set_content("see attached")
+    mail.add_attachment(b"%PDF-1.7 x", maintype="application", subtype="octet-stream", filename="Q3 report é.pdf")
+    mail.add_attachment(b"\x89PNG\r\n", maintype="image", subtype="png", filename="chart.png")
+    mail.add_attachment(b"<script>1</script>", maintype="text", subtype="html", filename="page.html")
+    mail.add_attachment(
+        b"\x89PNG", maintype="image", subtype="png", filename="logo.png", disposition="inline", cid="<logo@x>"
+    )
+    row = {"source_message_id": "m1", "source_thread_id": "t1", "subject": "Files", "eml": mail.as_string()}
+    body = json.dumps({"account": "you@example.com", "source": "gmail", "messages": [row]}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:t1", None, b"").body)
+    files = detail["messages"][0]["files"]
+    # The logo the body places itself is not a file to list.
+    assert [f["name"] for f in files] == ["Q3 report é.pdf", "chart.png", "page.html"]
+
+    pdf, png, page = (app.handle("GET", f["url"], None, b"") for f in files)
+    assert (pdf.status, pdf.content_type, pdf.body) == (200, "application/pdf", b"%PDF-1.7 x")
+    assert pdf.extra_headers["Content-Disposition"] == "inline; filename*=UTF-8''Q3%20report%20%C3%A9.pdf"
+    assert (png.content_type, png.body) == ("image/png", b"\x89PNG\r\n")
+    # A sender's HTML must never run on Bento's origin: it can only be downloaded.
+    assert page.content_type == "application/octet-stream"
+    assert page.extra_headers["Content-Disposition"].startswith("attachment;")
+    assert page.extra_headers["X-Content-Type-Options"] == "nosniff"
+
+    for bad in ("id=gmail:m1&n=9", "id=gmail:m1&n=-1", "id=gmail:m1&n=x", "id=gmail:nope&n=0", ""):
+        assert app.handle("GET", "/api/attachment?" + bad, None, b"").status == 404
 
 
 def test_diag_logs_and_returns_ok(app: BentoApp, caplog: pytest.LogCaptureFixture) -> None:

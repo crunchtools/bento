@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from bento.eml import SAFE_IMAGE_MIME_TYPES
+from bento.eml import SAFE_IMAGE_MIME_TYPES, attachment_bytes
 
 from ._constants import (
     _AVATAR_HOST_SUFFIX,
@@ -80,6 +80,33 @@ class MediaMixin(_Base):
             return _json(404, {"error": "unknown media"})
         return Response(
             200, image_bytes, content_type, {"Cache-Control": "max-age=86400", "X-Content-Type-Options": "nosniff"}
+        )
+
+    def _attachment(self, query: dict[str, list[str]]) -> Response:
+        """Open one file attached to a stored email: ``?id=<message id>&n=<position>``. The bytes come
+        out of the message source Bento already holds; nothing is fetched. A PDF or a passive raster
+        image opens in the browser. Every other type is somebody else's file on Bento's own origin, so
+        it is only ever offered as a download, never rendered."""
+        position = _str_param(query, "n", "")
+        eml = self._store.message_eml(_str_param(query, "id", ""))
+        found = attachment_bytes(eml, int(position)) if position.isdecimal() else None
+        if found is None:
+            return _json(404, {"error": "unknown attachment"})
+        attachment, file_bytes = found
+        content_type = attachment.content_type
+        if file_bytes.startswith(b"%PDF-"):
+            content_type = "application/pdf"  # senders often label a PDF octet-stream
+        opens = content_type == "application/pdf" or content_type in SAFE_IMAGE_MIME_TYPES
+        return Response(
+            200,
+            file_bytes,
+            content_type if opens else "application/octet-stream",
+            {
+                "Content-Disposition": f"{'inline' if opens else 'attachment'};"
+                f" filename*=UTF-8''{quote(attachment.name, safe='')}",
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     def _email_avatars_pending(self) -> Response:

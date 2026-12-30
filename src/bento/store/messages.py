@@ -544,6 +544,12 @@ class MessagesMixin(_Base):
             )
             self._conn.commit()
 
+    def message_eml(self, message_id: str) -> str:
+        """The stored ``.eml`` source of one message, or "" when Bento has no such message."""
+        with self._lock:
+            row = self._conn.execute("SELECT eml FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+        return "" if row is None else str(row["eml"])
+
     def set_message_body(self, message_id: str, eml: str) -> bool:
         """Replace one message's composed shell with real source, in place and keyed on the exact
         ``message_id`` (no id re-derivation). Parses ``eml`` to body_text/body_html, AND re-derives

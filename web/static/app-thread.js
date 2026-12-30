@@ -526,6 +526,18 @@
     else renderMessageBody(m, bodyWrap);
     renderPhotos(m, bodyWrap);
     renderReactions(m, bodyWrap);
+    // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads.
+    if (m.files && m.files.length) {
+      const files = el("div", "bento-msg__files");
+      m.files.forEach(function (f) {
+        const link = el("a", "bento-msg__file", f.name);
+        link.href = f.url;
+        link.target = "_blank";
+        link.rel = "noopener";
+        files.appendChild(link);
+      });
+      bodyWrap.appendChild(files);
+    }
     card.appendChild(bodyWrap);
 
     // Click the head (or preview) to toggle collapse, except on interactive controls.
@@ -878,7 +890,7 @@
   // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its
   // attachments ("2 images, 1 PDF"). Falls back to the verbatim body when there is no summary yet
   // (never blank) or when the original is already no longer than its summary (a one-liner is shown
-  // as-is rather than "expanded"). Images/attachments collapse to the note only in the summary path.
+  // as-is rather than "expanded"). The note shows only for a message whose files aren't listed by name.
   function renderSummaryBody(m, host) {
     const digest = m.newsletter && m.newsletter.digest;
     const senderToggle = m.source === "gmail" && m.newsletter && m.newsletter.sender ? newsletterSenderToggle(m) : null;
@@ -904,7 +916,7 @@
       const body = el("div", "bento-message__body");
       body.textContent = summary; // model-derived text: textContent-safe, CSS preserves wrapping
       host.appendChild(body);
-      const note = (m.attachments || "").trim();
+      const note = m.files && m.files.length ? "" : (m.attachments || "").trim(); // the names say it better
       if (note) host.appendChild(el("div", "bento-message__attnote", note));
     }
     if (senderToggle) host.appendChild(senderToggle);

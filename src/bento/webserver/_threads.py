@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
+from bento.eml import list_attachments
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -242,6 +243,11 @@ class ThreadsMixin(_Base):
                     # worker fills it), and a one-line note of this message's attachments.
                     "summary": m.summary,
                     "attachments": m.attachments,
+                    # Each attached file by name, with the Bento url that opens it.
+                    "files": [
+                        {"name": f.name, "url": f"/api/attachment?id={quote(m.message_id, safe='')}&n={f.index}"}
+                        for f in (list_attachments(m.eml) if m.source == "gmail" else [])
+                    ],
                     # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
                     # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
                     "photos": [

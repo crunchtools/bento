@@ -181,6 +181,15 @@ test("thread card: the email-style \"to …\" recipient line still renders on a 
   assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "email bubbles keep the \"to …\" line");
 });
 
+test("thread card (Gmail): each attached file is a named link that opens in a new tab", () => {
+  const files = [{ name: "report.pdf", url: "/api/attachment?id=gmail%3Am1&n=0" }, { name: "a.png", url: "/api/attachment?id=gmail%3Am1&n=1" }];
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files }, true, false);
+  const links = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") links.push(c); walk(c); }); })(card);
+  assert.deepEqual(links.map((l) => [l.textContent, l.href, l.target]),
+    files.map((f) => [f.name, f.url, "_blank"]));
+});
+
 test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
   global.currentThread = { thread_id: "gmail:abc", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
   const toolbar = messageToolbar();

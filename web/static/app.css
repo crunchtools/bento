@@ -411,6 +411,18 @@ body { margin: 0; }
   font-style: italic;
 }
 
+.bento-msg__files { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+.bento-msg__file {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  border-radius: 1rem;
+  font-size: var(--pf-t--global--font--size--sm, 0.875rem);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---- Settings form ------------------------------------------------------- */
 .bento-settings-form { max-width: 36rem; }
 .bento-settings__status {

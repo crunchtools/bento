@@ -209,6 +209,7 @@ class AppBase(_Base):
             "/api/enumerate/pending-accounts": self._enumerate_pending_accounts,
             "/api/avatar": lambda: self._avatar(query),
             "/api/media": lambda: self._media(query),
+            "/api/attachment": lambda: self._attachment(query),
             "/api/avatars/email-pending": self._email_avatars_pending,
             "/api/avatars/email-stats": self._email_avatars_stats,
             "/api/brief": self._brief_get,

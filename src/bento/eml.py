@@ -509,6 +509,51 @@ def attachment_note(raw: str) -> str:
     return ", ".join(parts)
 
 
+@dataclass(frozen=True)
+class Attachment:
+    """One file attached to a message: its name, declared type and position in the source."""
+
+    index: int
+    name: str
+    content_type: str
+
+
+def _attachment_parts(raw: str) -> list[EmailMessage]:
+    """The parts of a ``.eml`` a mail reader lists as files. An image the body itself places (an inline
+    part with a Content-ID, like a signature logo) is part of the text, so it is left out."""
+    if not raw.strip():
+        return []
+    found: list[EmailMessage] = []
+    try:
+        for part in message_from_string(raw, _class=EmailMessage, policy=policy.default).walk():
+            if part.is_multipart() or part.get_content_type() == _REACTION_CONTENT_TYPE:
+                continue
+            named_file = bool(part.get_filename()) and not part.get("Content-ID")
+            if part.get_content_disposition() == "attachment" or named_file:
+                found.append(part)
+    except (ValueError, TypeError, LookupError, UnicodeError) as exc:
+        log.warning("could not read attachments from .eml: %s", exc)
+        return []
+    return found
+
+
+def list_attachments(raw: str) -> list[Attachment]:
+    """Every file attached to a message, in source order, for the reader's list of names."""
+    return [
+        Attachment(i, part.get_filename() or f"attachment {i + 1}", part.get_content_type())
+        for i, part in enumerate(_attachment_parts(raw))
+    ]
+
+
+def attachment_bytes(raw: str, index: int) -> tuple[Attachment, bytes] | None:
+    """The ``index``-th attached file and its decoded bytes, or None when there is no such file."""
+    parts = _attachment_parts(raw)
+    if not 0 <= index < len(parts):
+        return None
+    file_bytes = parts[index].get_payload(decode=True)
+    return (list_attachments(raw)[index], file_bytes) if isinstance(file_bytes, bytes) else None
+
+
 def parse_eml(raw: str) -> ParsedEml | None:
     """Read the bodies and header projection back out of a full ``.eml`` source.
 
