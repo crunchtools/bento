@@ -790,7 +790,9 @@ function bentoMsgrWalkBack(env, opts) {
       // Stop at the floor: the oldest visible message is older than the window we care to walk.
       var oldest = floorEpoch === null ? null : env.oldestEpoch();
       var pastFloor = oldest !== null && oldest !== undefined && oldest < floorEpoch;
-      if (steps >= maxSteps || env.focused() || pastFloor) return finish();
+      // ``env.superseded`` is the backfill generation guard: a newer pass makes an older one's walk stop at
+      // once, so two passes can never both be scrolling the log (a2795 M22).
+      if (steps >= maxSteps || env.focused() || pastFloor || (env.superseded && env.superseded())) return finish();
       var before = env.scrollHeight();
       env.scrollUp(); // ask Messenger to prepend the next older page
       return env.settle().then(function () {
@@ -843,7 +845,7 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
     absorb();
     function step() {
       if (env.focused()) return finish(false);
-      if (steps >= max) return finish(false);
+      if (steps >= max || (env.superseded && env.superseded())) return finish(false); // a newer pass took over
       env.scrollDown();
       return env.settle().then(function () {
         steps++;
@@ -866,8 +868,9 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
 function bentoMsgrBackfill(env, maxConvs) {
   var max = maxConvs || 25;
   // Optional counts-only phase beacon so a backfill that wedges live can be localised to a phase without
-  // reading any conversation (a2795 M22 live hang): 1 enumerate, 2 enumerated, 3 opening, 4 walking, 5 finish.
-  // The last phase the server sees before the tab goes quiet is where it stuck. No-op when env omits it.
+  // reading any conversation (a2795 M22 live hang): 1 enumerate, 2 enumerated, 3 opening, 4 walking,
+  // 5 restore start, 6 restore resolved. The last phase the server sees before the tab goes quiet is where it
+  // stuck -- a 5 with no 6 is a restore hang; a 4 with no 5 is a walk hang. No-op when env omits it.
   function phase(code, n) { if (env.phase) env.phase(code, n || 0); }
   return Promise.resolve().then(function () {
     if (env.focused()) return { opened: 0, skippedUnread: 0, restored: false };
@@ -878,13 +881,16 @@ function bentoMsgrBackfill(env, maxConvs) {
       phase(2, convs.length);
       var opened = 0, skippedUnread = 0, i = 0;
       function finish() {
-        phase(5, opened);
+        phase(5, opened); // restore start
         return Promise.resolve(env.restore(startCid)).then(function (restored) {
+          phase(6, opened); // restore resolved -- a 5 without a 6 means restore itself hung
           return { opened: opened, skippedUnread: skippedUnread, restored: !!restored };
         });
       }
       function step() {
-        if (i >= convs.length || opened >= max || env.focused()) return finish();
+        // ``env.superseded`` is the generation guard: if a newer pass has started (the watchdog freed the lease
+        // and a tick began another sweep), this older one stops here so the two never open conversations at once.
+        if (i >= convs.length || opened >= max || env.focused() || (env.superseded && env.superseded())) return finish();
         var c = convs[i++];
         if (!c || !c.cid) return step();
         if (c.unread) { skippedUnread++; return step(); } // opening marks read -> never touch unread
@@ -1005,6 +1011,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   var attr = Bento.attr;
   var text = Bento.text;
   var controlMatching = Bento.controlMatching;
+  // Worker-paced delay (see common.js): NOT subject to the background tab's intensive timer throttling, so the
+  // backfill poll loops below keep real-time pacing while the tab is hidden (a2795 M22). Falls back to a page
+  // timer if common.js predates it, so a wait never hangs.
+  var bgTick = Bento.bgTick || function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
 
   function openConvId() {
     return bentoMsgrConvIdFromHref(location.pathname || "");
@@ -1655,10 +1665,17 @@ function bentoMsgrReactionItem(menu, emoji) {
   // time it opens a conversation), so it never accumulated and the walk never fired (a2795 M22, Prime live-QE).
   var REQUESTS_WALK_INTERVAL_MS = 10 * 60 * 1000;
   var REQUESTS_WALK_TS_KEY = "bentoMsgrRequestsWalkAt";
-  var BACKFILL_WATCHDOG_MS = 60 * 1000; // a sweep still "busy" past this is presumed hung; reset it
+  // Scott's Messenger tab is ALWAYS a background tab, where Chrome's intensive timer throttling clamps a chained
+  // setTimeout (depth >= 5) to ~once a MINUTE after 5 minutes hidden. Every poll below is such a chain, so one
+  // walk-back pass stretched to tens of minutes -- past the watchdog, which freed ``backfilling`` mid-pass so the
+  // next tick stacked a SECOND pass that thrashed, and none finished (a2795 M22, Prime's diagnosis). Fix: pace
+  // every wait with ``bgTick`` (driven by the un-throttled service worker), so the loops run at real speed; and
+  // give each pass a generation token so a newer pass makes every step of an older one exit -- never two at once.
+  var BACKFILL_WATCHDOG_MS = 60 * 1000; // a backstop only: a pass is normally ended by its own bounded steps
   var walkingBack = false;
   var actionBusy = false;         // an apply/react is running in this tab; the backfill pauses so it can't navigate away (#17)
   var backfilling = false;        // a conversation-list backfill sweep is in flight (see runBackfill)
+  var backfillGen = 0;            // bumped per pass; an older pass whose gen != this exits at its next step (M22)
   var backfillStartedAt = 0;      // when the in-flight sweep set ``backfilling`` (for the watchdog)
   var backfillDone = Object.create(null); // cids opened this session, so a sweep doesn't redo them
   var backfillCatalog = null;     // the last enumerated conversation list, reused across ticks
@@ -1713,6 +1730,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       harvest: function () { harvest(); },
       // Resolve once scrollHeight holds steady for two consecutive polls (past a minimum, so a lagging
       // load is not read as "done") or the tick cap is hit -- the "Loading…" clearing without reading it.
+      // Paced by bgTick (worker, not tab-throttled) so the cap is real-time in a background tab (a2795 M22).
       settle: function () {
         return new Promise(function (resolve) {
           var last = -1, stable = 0, ticks = 0;
@@ -1721,7 +1739,7 @@ function bentoMsgrReactionItem(menu, emoji) {
             if (c === last) stable++; else { stable = 0; last = c; }
             ticks++;
             if ((stable >= 2 && ticks >= WALKBACK_SETTLE_MIN) || ticks >= WALKBACK_SETTLE_TICKS) { resolve(); return; }
-            setTimeout(poll, WALKBACK_SETTLE_MS);
+            bgTick(WALKBACK_SETTLE_MS).then(poll);
           })();
         });
       }
@@ -1731,10 +1749,11 @@ function bentoMsgrReactionItem(menu, emoji) {
   // One bounded walk-back pass over whatever thread is open now, driving bentoMsgrWalkBack with the live
   // (virtualized) log. The window of articles is harvested every step; this only scrolls and restores.
   // Returns the counts-only {steps, harvested, restored}; shared by the walk-back timer and the backfill.
-  function walkBackPass(maxSteps) {
+  function walkBackPass(maxSteps, superseded) {
     var main = q(document, '[role="main"]');
     var el = nearestScroller(main ? q(main, '[role="log"]') : null);
     var env = scrollEnv(el);
+    if (superseded) env.superseded = superseded; // the backfill's generation guard; omitted for the standalone walk
     env.oldestEpoch = oldestArticleEpoch;
     env.scrollUp = function () { if (el) { el.scrollTop = 1; el.scrollTop = 0; } }; // nudge the top to re-load
     var floorEpoch = Math.floor(Date.now() / 1000) - WALKBACK_FLOOR_DAYS * 86400;
@@ -1812,13 +1831,14 @@ function bentoMsgrReactionItem(menu, emoji) {
     return nearestScroller(grid);
   }
 
-  function enumerateForBackfill() {
+  function enumerateForBackfill(superseded) {
     backfillSweeps++;
     if (backfillCatalog && backfillSweeps % BACKFILL_RESCAN_EVERY !== 0) {
       return Promise.resolve(backfillCatalog);
     }
     var el = chatListScroller();
     var env = scrollEnv(el);
+    if (superseded) env.superseded = superseded; // stop enumerating if a newer pass has started (M22)
     // Scroll the LAST rendered conversation row into view to load the next window -- setting scrollTop on a
     // guessed scrollable ancestor did not move the live list (the first scrollable ancestor is not the list's);
     // scrollIntoView on a real row element does (a2795 QE B05, Prime's live method).
@@ -1829,8 +1849,9 @@ function bentoMsgrReactionItem(menu, emoji) {
       else if (el) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
     };
     // A fixed settle: the virtualized list's scrollHeight barely moves, so the scrollHeight-stability wait
-    // returned too early. Give the next window ~900ms to render (Prime's live timing).
-    env.settle = function () { return new Promise(function (resolve) { setTimeout(resolve, LIST_WALK_SETTLE_MS); }); };
+    // returned too early. Give the next window ~900ms to render (Prime's live timing). bgTick-paced so a
+    // throttled background tab still waits ~900ms of real time, not a clamped minute (a2795 M22).
+    env.settle = function () { return bgTick(LIST_WALK_SETTLE_MS); };
     env.visibleConvs = visibleConvs;
     return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
       backfillCatalog = r.convs;
@@ -1839,15 +1860,16 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // Resolve true once ``cid`` is the open conversation and at least one article has rendered, or false
-  // after the cap -- so a row that won't open is skipped rather than hanging the sweep.
+  // Resolve true once ``cid`` is the open conversation and at least one article has rendered, or false after
+  // the cap -- so a row that won't open is skipped rather than hanging the sweep. Paced by bgTick (worker, not
+  // tab-throttled), so the cap is ~3s of real time even in a long-hidden background tab (a2795 M22).
   function settleOpen(cid) {
     return new Promise(function (resolve) {
       var ticks = 0;
       (function poll() {
         if (openConvId() === cid && q(document, '[role="main"] [role="article"]')) { resolve(true); return; }
         if (++ticks >= BACKFILL_OPEN_TICKS) { resolve(false); return; }
-        setTimeout(poll, BACKFILL_SETTLE_MS);
+        bgTick(BACKFILL_SETTLE_MS).then(poll);
       })();
     });
   }
@@ -1873,11 +1895,11 @@ function bentoMsgrReactionItem(menu, emoji) {
         }
         hops++;
         el.scrollTop = el.scrollTop + (el.clientHeight || 400);
-        setTimeout(reach, BACKFILL_SETTLE_MS);
+        bgTick(BACKFILL_SETTLE_MS).then(reach);
       }
       // Let the reset-to-top virtualise its rows in before the first check (an immediate check would read
       // the pre-reset DOM); when there's no scroller, check synchronously.
-      if (el) setTimeout(reach, BACKFILL_SETTLE_MS); else reach();
+      if (el) bgTick(BACKFILL_SETTLE_MS).then(reach); else reach();
     });
   }
 
@@ -2044,7 +2066,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         var selected = cur && attr(cur, "aria-selected") === "true";
         if (!selected || requestsBusy()) {
           if (++ticks >= REQUESTS_TAB_TICKS) { resolve(false); return; }
-          setTimeout(step, BACKFILL_SETTLE_MS);
+          bgTick(BACKFILL_SETTLE_MS).then(step);
           return;
         }
         collectRequestRows(cls, map);
@@ -2054,7 +2076,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         }
         hops++;
         el.scrollTop = el.scrollTop + (el.clientHeight || 400);
-        setTimeout(step, BACKFILL_SETTLE_MS);
+        bgTick(BACKFILL_SETTLE_MS).then(step);
       })();
     });
   }
@@ -2108,7 +2130,7 @@ function bentoMsgrReactionItem(menu, emoji) {
           && !!(requestsGrid() || q(document, '[role="tablist"]')) && !requestsBusy();
         if (!rendered) {
           if (++ready >= REQUESTS_READY_TICKS) { restore(); resolve({ posted: false }); return; }
-          setTimeout(reach, BACKFILL_SETTLE_MS);
+          bgTick(BACKFILL_SETTLE_MS).then(reach);
           return;
         }
         var map = Object.create(null);
@@ -2164,6 +2186,11 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (reason >= 0) { backfillGate(reason, listLinks().length); return; }
     backfilling = true; // reserve locally so overlapping ticks don't double-claim
     backfillStartedAt = Date.now();
+    // Generation token: this pass's id. If the watchdog later frees ``backfilling`` and another tick starts a
+    // newer pass, it bumps ``backfillGen``; every step of THIS pass checks ``superseded`` and exits, so the two
+    // never open/scroll at once (a2795 M22). The predicate is handed to every env the pass drives.
+    var myGen = ++backfillGen;
+    var superseded = function () { return myGen !== backfillGen; };
     var listEl = chatListScroller();
     var listTop = listEl ? listEl.scrollTop : 0; // return the list to where he left it, scroll and all
     // Whatever happens below -- lease denied, sweep resolved, or a rejection anywhere -- ``backfilling``
@@ -2173,12 +2200,13 @@ function bentoMsgrReactionItem(menu, emoji) {
       backfillGate(0, listLinks().length);
       var env = {
         focused: userViewing,
+        superseded: superseded, // generation guard: a newer pass stops this one at its next step (M22)
         currentCid: openConvId,
-        enumerate: enumerateForBackfill,
+        enumerate: function () { return enumerateForBackfill(superseded); },
         done: function (cid) { return !!backfillDone[cid]; },
         markDone: function (cid) { backfillDone[cid] = true; },
         openConv: openConvRow,
-        walkBack: function () { return walkBackPass(BACKFILL_WALK_STEPS); }, // shallow: breadth over depth
+        walkBack: function () { return walkBackPass(BACKFILL_WALK_STEPS, superseded); }, // shallow: breadth over depth
         restore: function (cid) {
           return Promise.resolve(restoreConv(cid)).then(function (r) {
             if (listEl) listEl.scrollTop = listTop; // restore the list scroll the open-hunt moved
@@ -2187,7 +2215,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         },
         // Counts-only phase beacon so a backfill that wedges (a2795 M22 live hang) localises to a phase: the
         // last phase logged before the tab goes quiet is where it stuck. Codes: 1 enumerate, 2 enumerated,
-        // 3 opening, 4 walking, 5 finish; ``n`` is the conv count / index (a number, never redacted).
+        // 3 opening, 4 walking, 5 restore start, 6 restore resolved; ``n`` is the conv count / index.
         phase: function (code, n) {
           chrome.runtime.sendMessage(
             { type: "BENTO_DIAG", diag: { type: "messenger-backfill-phase", phase: code, n: n || 0, host: location.host } },

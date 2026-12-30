@@ -929,6 +929,18 @@ test("walkBack: does nothing while Scott is viewing the tab, or with no log", as
   assert.deepEqual(r2, { steps: 0, harvested: 0, restored: false });
 });
 
+test("walkBack: a superseded pass (newer generation) stops scrolling and restores (a2795 M22)", async () => {
+  const f = fakeLog({ pagesAvailable: 100, perPage: 500, startTop: 300 });
+  let newer = false;
+  f.env.superseded = function () { return newer; };
+  // The next step would scroll, but a newer pass has started: the walk must finish without walking further.
+  newer = true;
+  const r = await walkBack(f.env, { maxSteps: 20 });
+  assert.equal(r.steps, 0); // never scrolled a page
+  assert.equal(r.restored, true);
+  assert.equal(f.state.top, 300); // put back where Scott left it
+});
+
 // ---- a2795: conversation-list enumeration + backfill -------------------------------------------
 
 // A fake VIRTUALIZED chat list for the list walk: each scrollDown()+settle() grows scrollHeight and
@@ -1080,6 +1092,41 @@ test("backfill: does nothing while Scott is viewing, and stops the moment he ret
   assert.deepEqual(returns.state.opened, ["c1"]);
   assert.equal(r2.opened, 1);
   assert.equal(returns.state.restoredTo, "c9");
+});
+
+test("backfill: emits phase 5 (restore start) then 6 (restore resolved) on finish (a2795 M22 beacons)", async () => {
+  const f = fakeBackfill({
+    convs: [{ cid: "c1", unread: false }, { cid: "c2", unread: false }],
+    start: "c0",
+  });
+  const phases = [];
+  f.env.phase = function (code) { phases.push(code); };
+  await backfill(f.env, 25);
+  // 1 enumerate, 2 enumerated, then 3/4 per conversation, then 5 restore-start and 6 restore-resolved last.
+  assert.deepEqual(phases.slice(-2), [5, 6]);
+  assert.ok(phases.indexOf(5) < phases.indexOf(6)); // a 5 with no 6 would be a restore hang
+});
+
+test("backfill: a newer pass (superseded) stops the loop at once but still restores and finishes", async () => {
+  // The watchdog can free the lease and start a second pass; the generation guard must halt THIS pass so two
+  // never open conversations together. Once superseded flips true, no further conversation opens, and the pass
+  // still returns Scott to where he was and emits its restore beacons.
+  const f = fakeBackfill({
+    convs: [{ cid: "c1", unread: false }, { cid: "c2", unread: false }, { cid: "c3", unread: false }],
+    start: "c0",
+  });
+  let newer = false;
+  f.env.superseded = function () { return newer; };
+  const phases = [];
+  f.env.phase = function (code) { phases.push(code); };
+  // Make a newer pass "start" right after the first conversation opens.
+  const openConv = f.env.openConv;
+  f.env.openConv = function (cid) { return openConv(cid).then(function (ok) { newer = true; return ok; }); };
+  const r = await backfill(f.env, 25);
+  assert.deepEqual(f.state.opened, ["c1"]); // c2/c3 never opened -- the newer pass took over
+  assert.equal(f.state.restoredTo, "c0"); // still restored
+  assert.deepEqual(phases.slice(-2), [5, 6]);
+  assert.equal(r.opened, 1);
 });
 
 // ---- a2795: write channel (row-menu actions) ---------------------------------------------------

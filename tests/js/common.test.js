@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS } = require("../../extension/chrome/common.js");
+const { planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS, bgTick } = require("../../extension/chrome/common.js");
 
 test("planAfterPoll: a reload signal relays it, reloads the page, and stops polling", () => {
   // The fix: on reload we do NOT re-open the long-poll (that would orphan-die when the extension
@@ -88,4 +88,38 @@ test("planAfterPoll: the self-reload delay leaves the extension time to swap its
   // Must be a positive wait: reloading the page before the new build is installed would load the old
   // content scripts (or none). Kept modest so recovery is prompt.
   assert.ok(RELOAD_SELF_DELAY_MS >= 1000, "delay should outlast an unpacked extension reload");
+});
+
+// bgTick: the worker-paced delay that dodges a background tab's intensive timer throttling (a2795 M22). The
+// cure is that it resolves on the SERVICE WORKER's reply, NOT a page setTimeout -- so even when page timers
+// are frozen (as they are in a long-hidden tab), the wait still completes.
+test("bgTick: resolves on the worker's reply even when page timers never fire", async () => {
+  const realSetTimeout = global.setTimeout;
+  const realChrome = global.chrome;
+  let sent = null;
+  global.chrome = {
+    runtime: {
+      lastError: undefined,
+      sendMessage: function (msg, cb) { sent = msg; cb(); }, // the worker replies (here, at once)
+    },
+  };
+  global.setTimeout = function () { throw new Error("page timer must not be used when the worker replies"); };
+  try {
+    await bgTick(900); // would hang on a frozen page timer; resolves via the worker reply instead
+    assert.deepEqual(sent, { type: "BENTO_BG_TICK", ms: 900 }); // asks the worker to pace the wait
+  } finally {
+    global.setTimeout = realSetTimeout;
+    global.chrome = realChrome;
+  }
+});
+
+test("bgTick: falls back to a page timer when there is no worker channel, so a wait never hangs", async () => {
+  const realChrome = global.chrome;
+  global.chrome = undefined; // orphaned/suspended: referencing chrome.runtime throws
+  try {
+    await bgTick(1); // must still resolve (via the page timer fallback), not reject or hang
+    assert.ok(true);
+  } finally {
+    global.chrome = realChrome;
+  }
 });

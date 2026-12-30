@@ -54,11 +54,33 @@ function planAfterPoll(pollResult, hostname) {
   return { relayReload: false, reloadPage: false, repoll: true };
 }
 
+// Pace a wait from the SERVICE WORKER rather than a page timer. Chrome's intensive timer throttling clamps a
+// chained setTimeout (chain depth >= 5) in a background tab hidden over 5 minutes to about once a MINUTE, which
+// stretched the chat backfill's poll loops to tens of minutes and wedged it (a2795 M22). The worker is not
+// tab-throttled, so it replies after its OWN setTimeout(ms) and the wait runs at real wall-clock time even while
+// this tab is throttled. Any content script's background poll loop (Messenger today; Messages, Slack, LinkedIn as
+// they adopt it) should pace with this instead of setTimeout. Falls back to a page timer only when the worker
+// channel is unavailable, so a wait never hangs. Module-scope (not in the IIFE) so node:test can cover it.
+function bgTick(ms) {
+  return new Promise(function (resolve) {
+    try {
+      chrome.runtime.sendMessage({ type: "BENTO_BG_TICK", ms: ms }, function () {
+        void chrome.runtime.lastError; // the worker replied (or the channel closed); either way the wait is over
+        resolve();
+      });
+    } catch (e) {
+      void e;
+      setTimeout(resolve, ms); // no worker channel (orphaned/suspended): a page timer is better than hanging
+    }
+  });
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     planAfterPoll: planAfterPoll,
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
+    bgTick: bgTick,
   };
 }
 
@@ -394,6 +416,7 @@ if (typeof module !== "undefined" && module.exports) {
     attr: attr,
     q: q,
     controlMatching: controlMatching,
+    bgTick: bgTick,
     start: start
   };
 })();

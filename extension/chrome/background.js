@@ -1357,6 +1357,20 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   return false;
 });
 
+// Worker-paced delay for a content script's background poll loop (see common.js bgTick). The worker is not
+// subject to a background tab's intensive timer throttling, so it waits the asked-for ms on its OWN setTimeout
+// and then replies -- the content script's loop thus runs at real speed while its tab is throttled (a2795 M22).
+// Returning true keeps the message channel open (and the worker alive) until the reply; ms is clamped so a
+// bad value can't pin the worker awake.
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_BG_TICK") return;
+  var ms = Math.max(0, Math.min(5000, Number(message.ms) || 0));
+  setTimeout(function () {
+    try { sendResponse({ ok: true }); } catch (e) { void e; } // the tab may have navigated away; harmless
+  }, ms);
+  return true; // async reply
+});
+
 // A content script hit a 426 (this copy is stale): badge it, and check the served version so the
 // legit worktree copy upgrades itself. A truly stale separate install stays badged until removed.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
