@@ -41,13 +41,23 @@ function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages";
 }
 
+// Whether what is done to a chat of this source in Bento goes out to the site too. Google Messages also has a dry run.
+function bentoMirrorOn(source, settings) {
+  const mirror = (settings || {})[source + "_mirror"];
+  return !!(mirror && mirror.enabled) && !(source === "messages" && mirror.dry_run);
+}
+
 // The thread toolbar's delete control for a source. Only when the Messenger mirror is ON can Bento really
 // delete the chat on Messenger (irreversible, via the extension), so only then does it read "Delete chat",
 // use the "delete" verb, and ask an explicit confirm. Otherwise -- any other source, or Messenger with the
 // mirror off -- Delete is Bento-local trash: reversible (the undo toast is enough), plain label, no confirm.
 // Gating the scary confirm on the mirror keeps it honest: it never promises a Messenger delete Bento can't do.
-function bentoDeleteControl(sourceOrKind, messengerMirrorOn, name) {
-  if (sourceOrKind === "messenger" && messengerMirrorOn) {
+// A text is never deleted in Google Messages: with its mirror on, Delete archives it there, and says so (a2789).
+function bentoDeleteControl(sourceOrKind, mirrorOn, name) {
+  if (sourceOrKind === "messages" && mirrorOn) {
+    return { label: "Delete here, archive in Google Messages", verb: "trash", confirm: "" };
+  }
+  if (sourceOrKind === "messenger" && mirrorOn) {
     const who = name ? " with " + name : "";
     return { label: "Delete chat", verb: "delete", confirm: "Delete chat" + who + " in Messenger. This can't be undone." };
   }
@@ -342,6 +352,7 @@ if (typeof module !== "undefined" && module.exports) {
     controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
     deleteControl: bentoDeleteControl,
+    mirrorOn: bentoMirrorOn,
     reportSpamControl: bentoReportSpamControl,
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,

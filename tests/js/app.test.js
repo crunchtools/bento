@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -31,8 +31,14 @@ test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, 
   assert.ok(m.confirm.length > 0); // an explicit confirm for the irreversible Messenger delete
   // Messenger with the mirror OFF can only trash locally, so no scary confirm that Bento can't honour.
   assert.deepEqual(deleteControl("messenger", false), { label: "Delete", verb: "trash", confirm: "" });
-  for (const src of ["gmail", "slack", "messages", "", undefined]) {
-    const c = deleteControl(src, true); // mirror flag is irrelevant off Messenger
+  // A text is never deleted at Google Messages: archived there when the mirror is on, and the button says so.
+  assert.deepEqual(deleteControl("messages", true), { label: "Delete here, archive in Google Messages", verb: "trash", confirm: "" });
+  const live = { messages_mirror: { enabled: true, dry_run: false }, messenger_mirror: { enabled: true, dry_run: true } };
+  assert.deepEqual(["messages", "messenger", "gmail"].map((s) => mirrorOn(s, live)), [true, true, false]);
+  assert.deepEqual([mirrorOn("messages", { messages_mirror: { enabled: true, dry_run: true } }), mirrorOn("messages", null)], [false, false]);
+  assert.equal(deleteControl("messages", false).label, "Delete");
+  for (const src of ["gmail", "slack", "", undefined]) {
+    const c = deleteControl(src, true); // no mirror flag of its own
     assert.equal(c.label, "Delete");
     assert.equal(c.verb, "trash"); // Bento-local trash, reversible via the undo toast
     assert.equal(c.confirm, ""); // no confirm needed
@@ -268,6 +274,7 @@ global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; ret
 global.bentoIsChatSource = isChatSource;      // real predicate under test
 global.bentoControlReason = controlReason;
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
+global.bentoMirrorOn = mirrorOn;
 global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
 global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
