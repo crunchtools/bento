@@ -380,3 +380,39 @@ test("gmailSearchHash: no subject means no search (empty string, not a bare sear
 test("gmailSearchHash: strips quotes so they can't break out of the subject phrase", () => {
   assert.equal(gmailSearchHash('a "quoted" word'), "#search/" + encodeURIComponent('subject:"a quoted word"'));
 });
+
+const { pickControl } = require("../../extension/chrome/content.js");
+
+// --- pickControl: match reply/reply-all/forward by text, not Gmail's unstable class letters -------
+// Live finding (a2821): on a one-recipient thread the footer is Reply + Forward (no Reply all), and
+// the bk* class letter that used to mean "Reply all" is Forward there. Match on visible text instead.
+const SELF_THREAD = [{ text: "Reply", aria: "" }, { text: "Forward", aria: "" }];
+const FULL_THREAD = [{ text: "Reply", aria: "" }, { text: "Reply all", aria: "" }, { text: "Forward", aria: "" }];
+
+test("pickControl: forward matches the Forward control, not whatever is second", () => {
+  assert.deepEqual(pickControl(SELF_THREAD, "forward"), { index: 1, kind: "forward", fallback: false });
+  assert.deepEqual(pickControl(FULL_THREAD, "forward"), { index: 2, kind: "forward", fallback: false });
+});
+
+test("pickControl: reply never grabs 'Reply all' (exact text, not a prefix)", () => {
+  assert.deepEqual(pickControl(FULL_THREAD, "reply"), { index: 0, kind: "reply", fallback: false });
+  assert.deepEqual(pickControl(FULL_THREAD, "reply_all"), { index: 1, kind: "reply_all", fallback: false });
+});
+
+test("pickControl: reply_all falls back to Reply when there is no Reply all control (one recipient)", () => {
+  assert.deepEqual(pickControl(SELF_THREAD, "reply_all"), { index: 0, kind: "reply", fallback: true });
+});
+
+test("pickControl: no match returns index -1 (caller reports honestly)", () => {
+  assert.deepEqual(pickControl([{ text: "Archive", aria: "" }], "forward"), { index: -1, kind: "forward", fallback: false });
+  assert.deepEqual(pickControl([], "reply"), { index: -1, kind: "reply", fallback: false });
+});
+
+test("pickControl: aria-label is honoured when a layout sets one, case-folded", () => {
+  assert.deepEqual(pickControl([{ text: "", aria: "Forward" }], "forward"), { index: 0, kind: "forward", fallback: false });
+});
+
+test("pickControl: the last text match wins (footer controls sit after per-message ones)", () => {
+  const dupes = [{ text: "Reply", aria: "" }, { text: "Reply", aria: "" }, { text: "Forward", aria: "" }];
+  assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
+});

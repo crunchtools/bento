@@ -177,6 +177,34 @@ function bentoBodyLanded(body, got) {
   return (got || "").indexOf(want.slice(0, 24)) >= 0;
 }
 
+// Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
+// Gmail's class letters (bkH/bkG/bkI) are NOT stable across layouts -- on a one-recipient thread the
+// second control is Forward, not Reply all -- so match on each control's VISIBLE TEXT (case-folded),
+// not its classes. ``controls`` is [{text, aria}] in page order; returns {index, kind, fallback}. The
+// LAST text match wins (the footer controls sit after any per-message ones). Reply all with no Reply
+// all control is a one-recipient thread, where reply-all equals Reply: fall back to the Reply control
+// and flag it. index -1 when nothing matched. Pure and exported for node:test.
+function bentoPickControl(controls, kind) {
+  var labels = { reply: "reply", reply_all: "reply all", forward: "forward" };
+  var list = Array.isArray(controls) ? controls : [];
+  function lastMatch(want) {
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i] || {};
+      if (String(c.text || "").trim().toLowerCase() === want ||
+          String(c.aria || "").trim().toLowerCase() === want) idx = i;
+    }
+    return idx;
+  }
+  var idx = lastMatch(labels[kind] || labels.reply);
+  if (idx >= 0) return { index: idx, kind: kind, fallback: false };
+  if (kind === "reply_all") {
+    var ri = lastMatch(labels.reply);
+    if (ri >= 0) return { index: ri, kind: "reply", fallback: true };
+  }
+  return { index: -1, kind: kind, fallback: false };
+}
+
 // The Gmail-search hash that surfaces a conversation we need to reply to when its list row isn't
 // drawn (another tab, or paged out). Searches by exact subject; the caller still clicks only the
 // result row whose legacy id matches, so the query just has to list the thread. "" when there is no
@@ -1404,13 +1432,10 @@ var BENTO_ACTION_LABELS = {
   // Reply all / Forward sets In-Reply-To / References. Success needs the compose to close or Gmail's
   // "Message sent"; after the Send click nothing is answered retry, since the mail may have gone out.
 
-  // The inline Reply / Reply-all / Forward controls at the foot of a conversation. The .ams.bk*
-  // classes are Gmail's long-stable markup; aria-label is the fallback.
-  var REPLY_CONTROLS = {
-    reply: ["span.ams.bkH", '[role="button"][aria-label^="Reply"]'],
-    reply_all: ["span.ams.bkG", '[role="button"][aria-label*="all"]'],
-    forward: ["span.ams.bkI", '[role="button"][aria-label^="Forward"]']
-  };
+  // The candidate inline Reply / Reply all / Forward controls at the foot of a conversation. ``ams``
+  // is Gmail's stable footer-control class (the bk* letter after it is not); role=link/button widens
+  // it for a future layout. bentoPickControl matches among these by visible text.
+  var CONTROL_SELECTOR = 'span.ams,[role="link"],[role="button"]';
   var COMPOSE_BODY = 'div[aria-label="Message Body"],div[g_editable="true"]';
   var SEND_BUTTON = '[role="button"][data-tooltip^="Send"],[role="button"][aria-label^="Send"]';
   var SEND_CONFIRM_MS = 15000;
@@ -1469,14 +1494,32 @@ var BENTO_ACTION_LABELS = {
     return node && node.querySelectorAll(COMPOSE_BODY).length === 1 ? node : null;
   }
 
-  // The reply/forward controls Gmail is showing (their labels and classes, never message text), so a
-  // compose that won't open says what Bento had to choose from.
+  // A control's visible text and aria-label (Gmail's own UI words -- "Reply"/"Forward" -- never message
+  // text), the shape bentoPickControl matches on.
+  function controlDesc(el) {
+    return { text: (el.textContent || "").trim(), aria: el.getAttribute("aria-label") || "" };
+  }
+
+  // The footer controls Gmail is showing, by their text (and class as a backstop), so a compose that
+  // won't open says what Bento had to choose from. The ams-class controls first, then any extra text.
   function replyControlsSeen() {
     var seen = Array.prototype.map.call(
-      document.querySelectorAll('span.ams,[role="button"][aria-label*="eply" i],[role="button"][aria-label*="orward" i]'),
-      function (n) { return n.getAttribute("aria-label") || n.className; }
+      document.querySelectorAll('span.ams'),
+      function (n) { return (n.textContent || "").trim().slice(0, 16) || n.className; }
     );
     return seen.slice(-8).join("|") || "none";
+  }
+
+  // Find the DOM control for a draft kind: match among the ams-class footer controls by text first
+  // (the stable anchor), widening to role=link/button only if none matched. Returns {el, pick} or null.
+  function findControl(kind) {
+    var ams = Array.prototype.slice.call(document.querySelectorAll("span.ams"));
+    var pick = bentoPickControl(ams.map(controlDesc), kind);
+    if (pick.index >= 0) return { el: ams[pick.index], pick: pick };
+    var wide = Array.prototype.slice.call(document.querySelectorAll(CONTROL_SELECTOR));
+    var pick2 = bentoPickControl(wide.map(controlDesc), kind);
+    if (pick2.index >= 0) return { el: wide[pick2.index], pick: pick2 };
+    return null;
   }
 
   // The OPEN conversation's own subject header carries the legacy id -- its presence proves the
@@ -1539,13 +1582,11 @@ var BENTO_ACTION_LABELS = {
     }
     var hex = draft.gmail_thread_id || String(draft.thread_id || "").replace(/^gmail:/, "");
     if (!/^[0-9a-f]+$/i.test(hex)) return Promise.resolve({ why: "no Gmail thread for this draft" });
-    var sels = (REPLY_CONTROLS[draft.kind] || REPLY_CONTROLS.reply).join(",");
     return openConversation(hex, draft.subject || "").then(function (res) {
       if (!res.ok) return { why: res.why || "the conversation did not open in the Gmail tab" };
-      return waitFor(function () { return q(document, sels); }, 4000).then(function (ctrl) {
-        if (!ctrl) return { why: "no " + draft.kind + " button found (controls: " + replyControlsSeen() + ")" };
-        var all = document.querySelectorAll(sels);
-        press(all[all.length - 1] || ctrl);
+      return waitFor(function () { return findControl(draft.kind); }, 4000).then(function (found) {
+        if (!found) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
+        press(found.el);
         return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
           return body ? { body: body }
             : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
@@ -1744,6 +1785,7 @@ if (typeof module !== "undefined" && module.exports) {
     gmailCountOutcome: bentoGmailCountOutcome,
     bodyLanded: bentoBodyLanded,
     gmailSearchHash: bentoGmailSearchHash,
+    pickControl: bentoPickControl,
     actionLabels: BENTO_ACTION_LABELS
   };
 }
