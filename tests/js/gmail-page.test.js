@@ -15,8 +15,8 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``mail`` is [{thread, hex, labels, email, ts}] (hex ids). ``find(query, message)`` says what a search
 // matches; Gmail returns every message of a matching thread. ``more`` is the flag it puts on the list.
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
-// do nothing, and ``status`` is how it answers one.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200 }) {
+// do nothing, and ``status`` is how it answers one. ``catalog`` is its answer to a request for the label list.
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]" }) {
   const page = { listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
@@ -75,7 +75,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
         const slots = payload[1] && payload[1][0] && payload[1][0][0][1][1];
         if (deaf || status !== 200) { /* nothing happens */ } else if (slots && (slots[1] || slots[13] || slots[9])) applyDraft(slots);
         else applyChange(payload);
-        this.responseText = "[]";
+        this.responseText = catalog;
       }
       if (this.onload) setImmediate(() => this.onload());
     },
@@ -195,6 +195,57 @@ test("what Gmail's own answers hold is counted across them, each label once, and
   assert.deepEqual(ids, { Archives: "^x_7", "Customers/Acme": "^x_9" });
   assert.deepEqual(observer, { responses: 3, bytes: (first + second + broken).length, xIds: 4, pairs: 2 });
   assert.deepEqual(page.posts, []); // it knew the label already, so Gmail was asked nothing
+});
+
+test("the label list is asked for once, when a label is wanted that the tab hasn't seen", async () => {
+  const learn = (page, path) => page.ask({ type: "BENTO_RESOLVE_LABELS", paths: [path], known: {} });
+  const page = gmailPage({ mail: [], find: () => false, catalog: JSON.stringify([["^x_7", "Archives"], ["^x_9", "Empty"]]) });
+  assert.deepEqual((await learn(page, "Empty")).ids, { Archives: "^x_7", Empty: "^x_9" });
+  assert.deepEqual((await learn(page, "Nowhere")).ids, { Archives: "^x_7", Empty: "^x_9" });
+  assert.deepEqual([page.posts.length, page.lists.length], [1, 0]); // the whole list, so no search and no second request
+  // Without a list it can read, the label is searched for, and the list is asked for again next time.
+  for (const odd of [{ status: 500 }, { catalog: "<html>" }]) {
+    const mail = [{ thread: T, hex: M1, labels: ["^i", "^x_9"] }];
+    const refused = gmailPage({ mail, find: (query) => query === 'label:"Empty"', ...odd });
+    assert.deepEqual((await learn(refused, "Empty")).ids, { Empty: "^x_9" });
+    await learn(refused, "Nowhere");
+    assert.equal(refused.posts.length, 2);
+  }
+});
+
+test("a conversation outside the inbox is found by when it began, or by its stored mail, and changed there", async () => {
+  const star = { action: "star", gmail_thread_ids: [T], gmail_messages: { [T]: [M1, REPLY] } };
+  const only = (hex) => (query, m) => m.hex === hex && byMinute(query, m); // its other messages match no search
+  for (const [found, searches] of [[T, 1], [M1, 1], [REPLY, 3]]) { // T and M1 were filed in the same minute
+    const mail = [filed(T, "^k"), filed(M1, "^k"), filed(REPLY, "^k")]; // in Trash
+    const page = gmailPage({ mail, find: only(found) });
+    assert.equal((await page.act(star)).ok, true);
+    assert.ok(mail.every((m) => m.labels.includes("^t")));
+    assert.equal(page.lists.length, searches * 2); // once to change it, once to confirm
+  }
+  const mail = [filed(T, "^i")];
+  const page = gmailPage({ mail, find: (query) => query === "in:inbox" });
+  assert.equal((await page.act(star)).ok, true);
+  assert.equal(page.lists.at(-1).query, "in:inbox");
+});
+
+test("a conversation Gmail doesn't show, or can't be asked about, is not changed", async () => {
+  const star = { action: "star", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } };
+  const nowhere = gmailPage({ mail: [filed(T, "^i")], find: () => false });
+  const missing = await nowhere.act(star);
+  assert.deepEqual([missing.ok, !!missing.retry, nowhere.changes], [false, false, []]);
+  const silent = gmailPage({ mail: [filed(T, "^i")], find: () => { throw new Error("no answer"); } });
+  const unread = await silent.act(star);
+  assert.deepEqual([unread.ok, unread.retry, silent.changes], [false, true, []]); // tried again later
+});
+
+test("a message missing from a list that was cut off is left undecided, not put in no folder", async () => {
+  const ask = (page) => page.ask({ type: "BENTO_READ_MESSAGES", ids: [M1], reminders: [] });
+  const other = [{ thread: REPLY, hex: REPLY, labels: ["^i"] }];
+  assert.deepEqual((await ask(gmailPage({ mail: other, find: () => true, more: 1 }))).folders, {});
+  assert.deepEqual((await ask(gmailPage({ mail: other, find: () => true }))).folders, { [M1]: [] });
+  const shown = other.concat({ thread: T, hex: M1, labels: ["^k"] });
+  assert.deepEqual((await ask(gmailPage({ mail: shown, find: () => true, more: 1 }))).folders, { [M1]: ["Trash"] });
 });
 
 test("archive takes the reminder out of Gmail's inbox too, or the conversation would stay there", async () => {

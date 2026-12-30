@@ -279,9 +279,13 @@ function bentoFitSource(eml, maxBytes) {
     over -= bentoWireBytes(eml.slice(run[0], run[1])) - 2; // less the two quotes
   });
   if (over > 0) return "";
-  return dropped.sort(function (a, b) { return b[0] - a[0]; }).reduce(function (text, run) {
-    return text.slice(0, run[0]) + text.slice(run[1]);
-  }, eml);
+  var kept = [];
+  var from = 0;
+  dropped.sort(function (a, b) { return a[0] - b[0]; }).forEach(function (run) {
+    kept.push(eml.slice(from, run[0]));
+    from = run[1];
+  });
+  return kept.join("") + eml.slice(from);
 }
 
 // A plain-text reply as the HTML Gmail's own editor makes of it: one block per line, nothing live. Pure.
@@ -1729,9 +1733,10 @@ var BENTO_ACTION_LABELS = {
   }
 
   // Look up single messages by id, one search at a time: {ok, folders, reminders}. A message of ``hexes``
-  // Gmail doesn't show anywhere comes back in no folder. ``suspects`` may be snooze reminders, which a
-  // search by date skips, so they are looked for by Gmail's reminder label; only the ones it returns come
-  // back. A failed read leaves the rest out, so the server asks about them again.
+  // Gmail doesn't show anywhere comes back in no folder, but one missing from a list that was cut off is left
+  // out: that proves nothing. ``suspects`` may be snooze reminders, which a search by date skips, so they are
+  // looked for by Gmail's reminder label; only the ones it returns come back. A failed read leaves the rest
+  // out too, and the server asks about whatever was left out again.
   function readGmailMessages(hexes, suspects) {
     var lookups = hexes.map(function (hex) { return { hex: hex, query: bentoGmailWindowQuery(hex) }; })
       .concat(suspects.map(function (hex) { return { suspect: hex, query: bentoGmailMinute("label:^t_r", hex) }; }));
@@ -1741,7 +1746,8 @@ var BENTO_ACTION_LABELS = {
         return readGmailList(lookup.query, 0).then(function (read) {
           found.ok = read.ok;
           if (!read.ok) return found;
-          if (lookup.hex) found.folders[lookup.hex] = read.folders[lookup.hex] || [];
+          var shown = read.folders[lookup.hex];
+          if (lookup.hex && (shown || read.complete)) found.folders[lookup.hex] = shown || [];
           else if (read.reminders.indexOf(lookup.suspect) >= 0) found.reminders.push(lookup.suspect);
           return found;
         });

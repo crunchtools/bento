@@ -492,6 +492,25 @@ test("drainGmailDrafts: writes only where the account's tab is open, and stops a
   assert.ok(fetched.every((url) => url.startsWith("/api/gmail-drafts/") && !url.includes("closed")));
 });
 
+test("a request Bento refuses is logged by path and status, and folders stop there", async () => {
+  const worker = loadWorkerRecording([]);
+  const [asked, warned] = [[], []];
+  worker.console = { warn: (text) => warned.push(text) };
+  worker.bentoFetch = async (url) => { asked.push(url); return { ok: false, status: 500, json: () => assert.fail("read a refusal") }; };
+  worker.chrome.tabs.sendMessage = () => assert.fail("asked Gmail after a refusal");
+  await worker.postFolders("you@example.com", 1, [{ ok: true, folders: { a1: [] } }]);
+  assert.deepEqual(asked, ["/api/gmail-folders"]);
+  // Two lists refused; then one that comes, whose report is refused.
+  worker.openGmailTabs = async () => new Map([["a@x.com", 7]]);
+  await worker.drainGmailDrafts();
+  worker.bentoFetch = async (url, options) => (options ? { ok: false, status: 503 } : { ok: true,
+    json: async () => (url.includes("accounts") ? { accounts: ["a@x.com"] } : { drafts: [{ id: 1, account: "a@x.com" }] }) });
+  worker.chrome.tabs.sendMessage = (_tab, _message, callback) => callback({ outcome: "saved" });
+  await worker.drainGmailDrafts();
+  assert.deepEqual(warned, ["Bento: /api/gmail-folders answered 500", "Bento: /api/gmail-drafts/pending-accounts answered 500",
+    "Bento: /api/gmail-drafts/report answered 503"]);
+});
+
 test("reportBodies: message sources go in requests the server takes, and none is left out", async () => {
   const limits = fs.readFileSync(path.join(EXT, "../../src/bento/webserver/_constants.py"), "utf8");
   const serverMax = Number(/MAX_BODY_BYTES = (\d+) \* 1024 \* 1024/.exec(limits)[1]) * 1024 * 1024;

@@ -39,6 +39,14 @@ async function bentoFetch(path, opts) {
   return res;
 }
 
+// The same, for a request whose refusal would otherwise look like an empty answer: it is logged, by path and
+// status only.
+async function bentoFetchNoted(path, opts) {
+  const res = await bentoFetch(path, opts);
+  if (!res.ok) console.warn("Bento: " + path.split("?")[0] + " answered " + res.status);
+  return res;
+}
+
 const ALARM_NAME = "bento-periodic-sync";
 const ALARM_PERIOD_MINUTES = 5;
 const BADGE_CLEAR_MS = 4000;
@@ -321,19 +329,20 @@ async function postRows(account, rows, labelTruth, drafts) {
 
 // Tell Bento which of Spam, Trash and Sent Gmail has each message in, and which are snooze reminders rather
 // than mail, off the labels every read of this sweep carried. Then look up the few it is unsure of, and the
-// ones that look like a draft Gmail no longer has, and tell it those too.
+// ones that look like a draft Gmail no longer has, and tell it those too. If Bento refuses the first, it stops.
 async function postFolders(account, tabId, reads) {
   const post = async (fields) => {
-    const res = await bentoFetch(GMAIL_FOLDERS_PATH, {
+    const res = await bentoFetchNoted(GMAIL_FOLDERS_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(Object.assign({ account: account }, fields))
     });
-    return res.ok ? res.json() : {};
+    return res.ok ? res.json() : null;
   };
   const good = reads.filter((r) => r.ok);
   const first = await post({ folders: Object.assign({}, ...good.map((r) => r.folders || {})),
     reminders: good.flatMap((r) => r.reminders || []) });
+  if (!first) return;
   const check = Array.isArray(first.check) ? first.check : [];
   const suspects = Array.isArray(first.reminders) ? first.reminders : [];
   const looked = check.length || suspects.length
@@ -341,8 +350,8 @@ async function postFolders(account, tabId, reads) {
   const ghosts = Array.isArray(first.ghosts) ? first.ghosts : [];
   const sought = ghosts.length ? await readListInTab(tabId, "BENTO_FIND_GONE", 0, { suspects: ghosts }) : {};
   const second = looked.folders || sought.gone ? await post({ folders: looked.folders || {},
-    reminders: looked.reminders || [], gone: sought.gone || [], here: sought.here || [] }) : {};
-  workerDiag("gmail-folders", { account: account, changed: (first.changed || 0) + (second.changed || 0),
+    reminders: looked.reminders || [], gone: sought.gone || [], here: sought.here || [] }) : null;
+  workerDiag("gmail-folders", { account: account, changed: (first.changed || 0) + ((second && second.changed) || 0),
     checked: Object.keys(looked.folders || {}).length, sought: ghosts.length, gone: (sought.gone || []).length });
 }
 
@@ -988,7 +997,7 @@ async function drainGmailDrafts() {
   savingGmailDrafts = true;
   try {
     const list = async (path, key) => {
-      const res = await bentoFetch(path);
+      const res = await bentoFetchNoted(path);
       return res.ok ? (await res.json())[key] || [] : [];
     };
     const accounts = await list(GMAIL_DRAFTS_ACCOUNTS_PATH, "accounts");
@@ -1006,7 +1015,7 @@ async function drainGmailDrafts() {
         });
       });
       if (!r.outcome) continue; // no answer, or not yet: it stays queued
-      await bentoFetch(GMAIL_DRAFTS_REPORT_PATH, {
+      await bentoFetchNoted(GMAIL_DRAFTS_REPORT_PATH, { // if refused, the copy stays queued for the next round
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: draft.id, turn: draft.turn, outcome: r.outcome, stamp_ms: draft.stamp_ms,
