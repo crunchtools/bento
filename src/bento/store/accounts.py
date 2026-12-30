@@ -46,12 +46,11 @@ class AccountsMixin(_Base):
         """Merge ``partial`` onto the current settings, persist, and return the full
         object. A nested partial (``{"model": {"project": "p"}}``) leaves siblings be."""
         merged = _deep_merge(self.get_settings(), partial)
-        with self._lock:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO settings (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
                 (json.dumps(merged),),
             )
-            self._conn.commit()
         return merged
 
     # ---- accounts -----------------------------------------------------------
@@ -91,7 +90,7 @@ class AccountsMixin(_Base):
         address = (address or "").strip()
         if not address:
             return
-        with self._lock:
+        with self._tx():
             existing = self._conn.execute("SELECT 1 FROM accounts WHERE address = ?", (address,)).fetchone()
             if existing is not None:
                 return
@@ -109,7 +108,6 @@ class AccountsMixin(_Base):
                 " VALUES (?,?,?,?,0,?,'pending')",
                 (resolved_kind, address, display, color, lookback),
             )
-            self._conn.commit()
 
     def list_accounts(self, status: str = "approved") -> list[Account]:
         """The accounts in ``status`` -- by default the approved ones, the only accounts the nav,
@@ -259,14 +257,13 @@ class AccountsMixin(_Base):
             changes["memory_server"] = None if memory_server is None else json.dumps(memory_server)
         sets = [f"{column} = ?" for column in changes]
         params = list(changes.values())
-        with self._lock:
+        with self._tx():
             if sets:
                 params.append(account_id)
                 self._conn.execute(
                     "UPDATE accounts SET " + ", ".join(sets) + " WHERE id = ?",  # noqa: S608
                     params,
                 )
-                self._conn.commit()
             row = self._conn.execute(
                 "SELECT id, kind, address, display_name, color, enabled, lookback_days, default_tab,"
                 " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at"
@@ -282,7 +279,7 @@ class AccountsMixin(_Base):
         outbound: Gmail and Slack are untouched. Bento-owned labels stay (other accounts may use
         them). A thread id another account also holds keeps its snooze. Returns the rows removed per
         table, or None if there is no such account."""
-        with self._lock:
+        with self._tx():
             row = self._conn.execute("SELECT address FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if row is None:
                 return None
@@ -328,13 +325,8 @@ class AccountsMixin(_Base):
                 ("accounts", "DELETE FROM accounts WHERE id = ?", (account_id,)),
             )
             removed: dict[str, int] = {}
-            try:
-                self._conn.because(ACCOUNT_REMOVED)
-                for table, sql, params in statements:
-                    removed[table] = self._conn.execute(sql, params).rowcount
-            except sqlite3.Error:
-                self._conn.rollback()
-                raise
-            self._conn.commit()
+            self._conn.because(ACCOUNT_REMOVED)
+            for table, sql, params in statements:
+                removed[table] = self._conn.execute(sql, params).rowcount
         log.info("store: deleted account %s (%d messages)", address, removed["messages"])
         return removed

@@ -646,6 +646,7 @@ def test_a_delete_that_fails_after_newer_actions_is_still_reported_and_restored(
     _enable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1"), _bubble("m2", cid="88")])
     store._conn.execute("UPDATE messages SET in_inbox = 1")
+    store._conn.commit()
     seed = poll("")
     assert seed["failures"] == []
     deleted = store.perform_action("delete", tid, confirm_live=True)

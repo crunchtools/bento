@@ -45,7 +45,7 @@ class SnoozesMixin(_Base):
         if when.tzinfo is None:
             when = when.replace(tzinfo=UTC)
         when_utc = when.astimezone(UTC).replace(microsecond=0).isoformat()
-        with self._lock:
+        with self._tx() as now:
             if (
                 self._conn.execute("SELECT 1 FROM messages WHERE thread_id = ? LIMIT 1", (thread_id,)).fetchone()
                 is None
@@ -56,23 +56,21 @@ class SnoozesMixin(_Base):
             ).fetchall()
             self._conn.execute(
                 "INSERT OR REPLACE INTO snoozes (thread_id, until, created_at) VALUES (?,?,?)",
-                (thread_id, when_utc, datetime.now(UTC).isoformat()),
+                (thread_id, when_utc, now),
             )
             self._queue_snooze_locked(thread_id, when_utc, prior)
-            self._conn.commit()
         return True
 
     def unsnooze_thread(self, thread_id: str) -> bool:
         """Cancel a thread's snooze (it returns to the inbox now), and queue the unsnooze for Gmail.
         False when it had none."""
-        with self._lock:
+        with self._tx():
             prior = self._conn.execute(
                 "SELECT until, created_at FROM snoozes WHERE thread_id = ?", (thread_id,)
             ).fetchall()
             cur = self._conn.execute("DELETE FROM snoozes WHERE thread_id = ?", (thread_id,))
             if prior:
                 self._queue_snooze_locked(thread_id, "", prior)
-            self._conn.commit()
         return cur.rowcount > 0
 
     def _queue_snooze_locked(self, thread_id: str, until: str, prior: list[sqlite3.Row]) -> None:

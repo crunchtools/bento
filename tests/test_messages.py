@@ -516,6 +516,7 @@ def _chat(store: Store, source: str, *, unread: bool = False) -> str:
     row = _text(f"M{cid}_1", source_thread_id=cid, subject="hey", unread=unread)
     store.upsert_messages(source, [replace(row, source=source)])
     store._conn.execute("UPDATE messages SET in_inbox = 1")
+    store._conn.commit()
     return f"{source}:{cid}"
 
 

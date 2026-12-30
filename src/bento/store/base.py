@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -91,6 +93,25 @@ class StoreBase(_Base):
         # system notice Messenger could not attribute). The scrape now skips these, so a re-harvest never
         # re-ingests them -- the rows stored before that fix would otherwise linger forever (a2795 QE #9).
         self.clean_placeholder_sender_rows()
+
+    @contextmanager
+    def _tx(self) -> Iterator[str]:
+        """Every write to the store goes through here: it lands whole, or not at all. Takes the lock (not
+        reentrant), so never enter it while holding the lock. Leaving normally, an early ``return`` included,
+        commits; an exception, the commit's own included, rolls back. Without that, what a failed call wrote sat
+        in the one shared connection until the next call committed it, and a send Scott was told had failed went
+        out (a2828).
+
+        Yields the time, taken once the write has its turn. A time taken before the wait could be older than a
+        sync cursor another device already holds, and that device would never hear of the change."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield datetime.now(UTC).isoformat()
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def _migrate(self) -> None:  # noqa: C901, PLR0912, PLR0915 -- schema migration: one guarded branch per additive column
         """Bring an existing db's schema up to date. ``CREATE TABLE IF NOT EXISTS`` never
@@ -299,7 +320,7 @@ class StoreBase(_Base):
         set-based from message_labels, messages_fts and messages (one DELETE per table, no Python loop and no
         per-victim round trips; the temp table freezes the set so delete order against ``messages`` is moot),
         then stamps user_version so the repair never runs again. Returns rows dropped; takes its own lock."""
-        with self._lock:
+        with self._tx():
             if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= version:
                 return 0
             self._conn.because("migration")
@@ -325,7 +346,6 @@ class StoreBase(_Base):
             # PRAGMA takes no bound parameter, so stamp the version from a fixed literal table rather than
             # building the statement by string formatting (which would be an injection vector / DB002).
             self._conn.execute(_SET_USER_VERSION[version])
-            self._conn.commit()
         if dropped:
             log.info(log_msg, dropped)
         return dropped

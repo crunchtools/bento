@@ -43,14 +43,12 @@ class MediaMixin(_Base):
             return False
         if not image_bytes or len(image_bytes) > self._MEDIA_MAX_BYTES:
             return False
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             self._conn.execute(
                 "INSERT INTO media (media_id, content_type, data, created_at) VALUES (?,?,?,?)"
                 " ON CONFLICT(media_id) DO NOTHING",
                 (media_id, content_type, image_bytes, now),
             )
-            self._conn.commit()
         return True
 
     def get_media(self, media_id: str) -> tuple[bytes, str] | None:
@@ -170,8 +168,7 @@ class MediaMixin(_Base):
     ) -> None:
         """Store (or refresh) one cached avatar. ``missing=True`` records a negative result (e.g. a
         users.lookupByEmail miss) so we don't re-ask before the TTL; ``fetched_at`` drives the TTL."""
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             self._conn.execute(
                 "INSERT INTO avatar_cache (cache_key, image_url, data, content_type, fetched_at,"
                 " missing) VALUES (?,?,?,?,?,?)"
@@ -180,7 +177,6 @@ class MediaMixin(_Base):
                 " fetched_at=excluded.fetched_at, missing=excluded.missing",
                 (cache_key, image_url, image_bytes, content_type, now, 1 if missing else 0),
             )
-            self._conn.commit()
 
     def emails_needing_avatar_lookup(self, limit: int = 40) -> list[str]:
         """Gmail sender emails not yet resolved to a Slack photo, newest-activity first. A sender
@@ -211,7 +207,7 @@ class MediaMixin(_Base):
         cached for a sender who never mailed a @redhat.com account (a personal-only contact whose
         address should never have gone to Red Hat Slack), and un-stamp their Gmail messages. Returns
         how many personal-only cached lookups were purged."""
-        with self._lock:
+        with self._tx():
             rows = self._conn.execute(
                 "SELECT substr(cache_key, 7) AS email FROM avatar_cache WHERE cache_key LIKE 'email:%'"
                 " AND substr(cache_key, 7) NOT IN ("
@@ -226,7 +222,6 @@ class MediaMixin(_Base):
                     " WHERE source = 'gmail' AND from_address = ? AND TRIM(COALESCE(avatar_url,'')) <> ''",
                     (email,),
                 )
-            self._conn.commit()
         return len(emails)
 
     def record_email_avatar(self, email: str, image_url: str) -> int:
@@ -237,13 +232,12 @@ class MediaMixin(_Base):
         self.put_cached_avatar("email:" + email, image_url, None, "", missing=not image_url)
         if not image_url:
             return 0
-        with self._lock:
+        with self._tx():
             cur = self._conn.execute(
                 "UPDATE messages SET avatar_url = ?"
                 " WHERE source = 'gmail' AND from_address = ? AND TRIM(COALESCE(avatar_url, '')) = ''",
                 (image_url, email),
             )
-            self._conn.commit()
         return cur.rowcount
 
     def purge_missing_email_avatars(self) -> int:
@@ -251,9 +245,8 @@ class MediaMixin(_Base):
         users_not_found; a miss cached by a transient failure (no token, ratelimited, timeout) would
         wrongly suppress that sender for the 7-day TTL, so we clear them and let the next pass re-ask.
         Returns how many negative entries were purged."""
-        with self._lock:
+        with self._tx():
             cur = self._conn.execute("DELETE FROM avatar_cache WHERE cache_key LIKE 'email:%' AND missing = 1")
-            self._conn.commit()
         return cur.rowcount
 
     def purge_non_slack_avatars(self) -> dict[str, int]:
@@ -262,7 +255,7 @@ class MediaMixin(_Base):
         no Gravatar, and the avatar endpoint only serves slack-edge anyway). Clears the stamp from
         messages and drops the matching positive cache entries (negatives are left). Returns counts."""
         like = "https://%.slack-edge.com/%"
-        with self._lock:
+        with self._tx():
             msgs = self._conn.execute(
                 "UPDATE messages SET avatar_url = '' WHERE TRIM(COALESCE(avatar_url, '')) <> ''"
                 " AND avatar_url NOT LIKE ?",
@@ -272,7 +265,6 @@ class MediaMixin(_Base):
                 "DELETE FROM avatar_cache WHERE image_url <> '' AND image_url NOT LIKE ?",
                 (like,),
             ).rowcount
-            self._conn.commit()
         return {"messages": msgs, "cache": cache}
 
     def email_avatar_stats(self) -> dict[str, int]:

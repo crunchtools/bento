@@ -42,7 +42,7 @@ class GmailDraftsMixin(_Base):
         he emptied it. Only a reply to a real Gmail conversation is copied. A forward would need the
         original mail inside it, and a new message has no conversation to go in. Returns whether there is
         something for the extension to do."""
-        with self._lock:
+        with self._tx():
             draft = self._conn.execute(
                 "SELECT account, gmail_thread_id, to_addr, cc_addr, subject, body FROM drafts WHERE id = ?"
                 " AND source = 'gmail' AND kind IN ('reply', 'reply_all') AND state = 'draft'"
@@ -56,7 +56,6 @@ class GmailDraftsMixin(_Base):
             ).fetchone()
             if not str(draft["body"]).strip():
                 self._drop_gmail_copy_locked(draft_id)
-                self._conn.commit()
                 return copy is not None
             content = copied_words(draft)
             if copy is None:
@@ -74,7 +73,6 @@ class GmailDraftsMixin(_Base):
                     "UPDATE gmail_drafts SET state = 'save', content = ?, turn = turn + 1 WHERE draft_id = ?",
                     (content, draft_id),
                 )
-            self._conn.commit()
         return True
 
     def _drop_gmail_copy_locked(self, draft_id: int) -> None:
@@ -89,9 +87,8 @@ class GmailDraftsMixin(_Base):
     def forget_gmail_copy(self, draft_id: int) -> None:
         """A send took the draft's Gmail copy out to make way for itself, and was then refused: closing the
         draft again makes a new copy."""
-        with self._lock:
+        with self._tx():
             self._drop_gmail_copy_locked(draft_id)
-            self._conn.commit()
 
     def accounts_with_pending_gmail_drafts(self) -> list[str]:
         """Accounts with a copy to write or discard. A draft being sent is left alone."""
@@ -109,7 +106,7 @@ class GmailDraftsMixin(_Base):
         stamp = time.time_ns() // _NS_PER_MS
         name = self.self_identity().get("name", "")
         pending = []
-        with self._lock:
+        with self._tx():
             rows = self._conn.execute(
                 "SELECT g.* FROM gmail_drafts g LEFT JOIN drafts d ON d.id = g.draft_id WHERE g.account = ?"
                 " AND (g.state = 'discard' OR (g.state = 'save' AND d.state = 'draft')) ORDER BY g.id",
@@ -140,7 +137,6 @@ class GmailDraftsMixin(_Base):
                         "body": body,
                     }
                 )
-            self._conn.commit()
         return pending
 
     def settle_gmail_draft(self, copy_id: int, turn: int, outcome: str, stamp_ms: int = 0) -> bool:
@@ -148,7 +144,7 @@ class GmailDraftsMixin(_Base):
         gone. ``left``: it was changed or removed in Gmail, so Bento never touches it again. ``failed``:
         Gmail's answer wasn't understood, so Bento stops until Scott next closes the draft. ``turn`` is the
         one handed out: an edit made since then stays queued. False for an unknown copy or outcome."""
-        with self._lock:
+        with self._tx():
             row = self._conn.execute("SELECT draft_id, turn FROM gmail_drafts WHERE id = ?", (copy_id,)).fetchone()
             if row is None or outcome not in ("saved", "discarded", "left", "failed"):
                 return False
@@ -162,7 +158,6 @@ class GmailDraftsMixin(_Base):
                 self._conn.execute("DELETE FROM gmail_drafts WHERE id = ?", (copy_id,))
             elif outcome == "left" or int(row["turn"]) == turn:
                 self._conn.execute("UPDATE gmail_drafts SET state = ? WHERE id = ?", (outcome, copy_id))
-            self._conn.commit()
         return True
 
     def gmail_copies(self, account: str) -> set[str]:
