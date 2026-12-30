@@ -15,7 +15,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { sendTrouble, pendingToShow } = require("../../web/static/app.js");
+const { sendTrouble, pendingToShow, deleteControl } = require("../../web/static/app.js");
 
 const STATIC_DIR = path.join(__dirname, "..", "..", "web", "static");
 
@@ -142,7 +142,6 @@ test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's De
   // The page's own action code, run with stand-ins for the list, the confirm and the held action.
   const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
   const code = source.slice(source.indexOf("  function chatDelete"), source.indexOf("  // ---- Keyboard shortcuts"));
-  const { deleteControl } = require("../../web/static/app.js");
   const seen = { asked: [], held: [], toasts: [] };
   const ctx = vm.createContext({
     allThreads: [{ thread_id: "linkedin:2-a==", title: "Ann" }], searchResults: [], appSettings: {},
