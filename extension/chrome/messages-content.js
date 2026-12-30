@@ -741,6 +741,18 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // from the web, not from the page's own decrypted data, so they are counted and never attempted.
   var photosSkipped = 0;
 
+  // A delay timed by the worker: once a tab has been hidden five minutes, Chrome wakes its own chained timers
+  // only once a minute. Without the worker it falls back to the page's timer: slower, never stuck.
+  function wait(ms) {
+    return new Promise(function (resolve) {
+      if (!Bento.alive()) { setTimeout(resolve, ms); return; }
+      chrome.runtime.sendMessage({ type: "BENTO_BG_TICK", ms: ms }, function () {
+        if (chrome.runtime.lastError) setTimeout(resolve, ms);
+        else resolve();
+      });
+    });
+  }
+
   function openConvId() {
     return bentoMsgConvIdFromHref(location.pathname || "");
   }
@@ -1136,7 +1148,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
     // Nothing may be added to the page once a switch settles (the selected row only changes class), so look
     // again shortly: a few times per pane, then leave it to the next change or poke.
     if (looks.pane !== pane) looks = { pane: pane, left: 5 };
-    if (open.reason && open.reason !== "nothing-open" && looks.left-- > 0) setTimeout(Bento.syncNow, MESSAGES_SETTLE_MS);
+    if (open.reason && open.reason !== "nothing-open" && looks.left-- > 0) wait(MESSAGES_SETTLE_MS).then(function () { Bento.syncNow(); });
     fails += scrapeOpen(messages, bubbles, open);
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
@@ -1202,7 +1214,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
     var lastTop = -1;
     (function step() {
       scroller.scrollTop = (scroller.scrollTop || 0) + Math.max((scroller.clientHeight || 0) - 40, 120);
-      setTimeout(function () {
+      wait(LIST_SCROLL_WAIT_MS).then(function () {
         var found = itemForConv(convId);
         if (found) { cb(found); return; }
         var top = scroller.scrollTop || 0;
@@ -1211,7 +1223,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
         if (steps >= LIST_SCROLL_STEPS || top === lastTop) { cb(null); return; }
         lastTop = top;
         step();
-      }, LIST_SCROLL_WAIT_MS);
+      });
     })();
   }
 
@@ -1286,7 +1298,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
         el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
       });
     } catch (e) { void e; }
-    setTimeout(fn, 60);
+    wait(60).then(fn);
   }
 
   // Turn a located candidate control into the STRUCTURED driver result, enforcing the allow-list and the
@@ -1330,13 +1342,13 @@ function bentoMsgWalkHistory(env, convs, marks) {
         if (!more) { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         var opened = clickControl(more);
         if (opened !== "clicked") { resolveDrive(null, false, "archive", dryRun, resolve); return; }
-        setTimeout(function () {
+        wait(80).then(function () {
           // The menu's Archive item by its data hook first, then the whole-word Archive label (never
           // Unarchive). The cdk menu overlay is appended to the body, so search the whole document.
           var mi = document.querySelector(MESSAGES_MENU_ARCHIVE_SEL)
             || controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
           resolveDrive(mi, true, "archive", dryRun, resolve);
-        }, 80);
+        });
       });
     });
   }
@@ -1353,11 +1365,11 @@ function bentoMsgWalkHistory(env, convs, marks) {
         if (!more) { resolveDrive(null, false, expected, dryRun, resolve); return; }
         var opened = clickControl(more);
         if (opened !== "clicked") { resolveDrive(null, false, expected, dryRun, resolve); return; }
-        setTimeout(function () {
+        wait(80).then(function () {
           // Mark as (un)read carries no data hook on the live client, so match its menu-item text.
           var mi = controlMatching(document, want);
           resolveDrive(mi, true, expected, dryRun, resolve);
-        }, 80);
+        });
       });
     });
   }
@@ -1393,7 +1405,6 @@ function bentoMsgWalkHistory(env, convs, marks) {
       function finish(reason, r) {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
         if (dryRun && reason === "driver") {
           chrome.runtime.sendMessage(
             { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
@@ -1407,7 +1418,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
         }
         resolve(bentoMsgApplyResult(a.id, reason, r, dryRun));
       }
-      var timer = setTimeout(function () { finish("timeout", MESSAGES_NO_CONTROL); }, APPLY_ONE_TIMEOUT_MS);
+      wait(APPLY_ONE_TIMEOUT_MS).then(function () { finish("timeout", MESSAGES_NO_CONTROL); });
       // Find the conversation, scrolling the virtualised list for an off-screen one. A conversation absent
       // from the list drives nothing: it was archived out of view, so the mirror goal is already met.
       locateConv(convId, function (item) {
@@ -1463,8 +1474,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // --- The history walk's page side (see bentoMsgWalkHistory) ---
   var WALK_OPEN_MS = 10 * 1000;        // give up on a conversation that hasn't opened by now
   var WALK_IDLE_MS = 60 * 1000;        // how long after Scott's last touch the tab counts as free
+  var WALK_STUCK_MS = 10 * 60 * 1000;  // longer than any honest pass: past this it is retired
   var WALK_MARKS_KEY = "bentoMessagesWalked";
-  var walking = false;
+  var walkSince = 0; // when the running pass began; 0 when none is
+  var walkGen = 0;   // the current pass's number: an older one may click nothing
   var walkMisses = Object.create(null); // cid -> opens that couldn't be proven, so those are tried last
   var lastTouch = 0;
 
@@ -1474,6 +1487,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
     else paneWatch.disconnect(); // orphaned by an extension reload
   });
   paneWatch.observe(document.documentElement, { childList: true, subtree: true });
+  notePane(); // the settling clock starts now, not at the first poke
   ["pointerdown", "keydown", "wheel"].forEach(function (type) {
     // isTrusted: only Scott's own input counts, never a click this script makes.
     document.addEventListener(type, function (e) { if (e.isTrusted) lastTouch = Date.now(); }, true);
@@ -1483,10 +1497,6 @@ function bentoMsgWalkHistory(env, convs, marks) {
     var err = new Error(code);
     err.code = code;
     return err;
-  }
-
-  function wait(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
   function rowFor(cid) {
@@ -1548,7 +1558,13 @@ function bentoMsgWalkHistory(env, convs, marks) {
 
   function runWalk() {
     if (!Bento.alive()) return;
-    var gate = walking ? "Running" : busyWith();
+    var gate = walkSince ? "Running" : busyWith();
+    if (walkSince && Date.now() - walkSince > WALK_STUCK_MS) {
+      // Retire the stuck pass: it can click nothing more. This tick starts nothing; the next one may.
+      walkGen++;
+      walkSince = 0;
+      gate = "Stuck";
+    }
     if (!gate) {
       var here = proveOpen();
       if (!here.cid) gate = "Unproven";
@@ -1557,7 +1573,8 @@ function bentoMsgWalkHistory(env, convs, marks) {
     if (gate) tick["gate" + gate] = true;
     walkDiag(tick);
     if (gate) return;
-    walking = true;
+    var mine = ++walkGen;
+    walkSince = Date.now();
     // The switch that stops the walk is the Google Messages account's own, in Bento's Settings: off, nothing
     // is opened. The worker asks, because the server never answers this page about accounts.
     chrome.runtime.sendMessage({ type: "BENTO_ACCOUNT_STATE", account: MESSAGES_ACCOUNT }).then(function (state) {
@@ -1565,7 +1582,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
       return chrome.storage.local.get(WALK_MARKS_KEY);
     }).then(function (saved) {
       return bentoMsgWalkHistory({
-        busy: tabBusy,
+        busy: function () { return mine !== walkGen || tabBusy(); },
         provenCid: function () { return proveOpen().cid; },
         isUnread: function (cid) { var row = rowFor(cid); return !!row && attr(row, "data-e2e-is-unread") === "true"; },
         open: openConv,
@@ -1591,7 +1608,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
         return counts;
       }
     ).then(function (counts) {
-      walking = false;
+      if (mine === walkGen) walkSince = 0;
       counts.done = 1;
       walkDiag(counts);
     });

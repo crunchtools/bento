@@ -828,6 +828,13 @@ function sendGmailInTab(tabId, draft) {
   });
 }
 
+// A delay for a content script in a hidden tab, whose own timers Chrome slows to one a minute.
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_BG_TICK") return undefined;
+  setTimeout(() => sendResponse({ ok: true }), message.ms);
+  return true;
+});
+
 // Whether an account is switched on in Bento's Settings: "On", "Off", or "BentoDown" when it can't be asked.
 // The Messages history walk checks before opening anything, so that switch stops it.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {

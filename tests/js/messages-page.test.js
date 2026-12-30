@@ -63,13 +63,15 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   const context = vm.createContext({
     console, URL, document, Date: FakeDate,
     location: { hostname: "messages.google.com", host: "messages.google.com", get pathname() { return "/web/conversations/" + page.at; } },
-    setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined,
+    // A hidden tab: Chrome wakes its own timers once a minute.
+    setTimeout: (fn, ms) => later(background ? Math.max(ms, 60000) : ms, fn), clearTimeout: () => undefined,
     fetch: () => new Promise(() => undefined),
     MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
     chrome: {
       runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
         sendMessage: (m, reply) => {
-          if (m.type === "BENTO_ACCOUNT_STATE") return Promise.resolve(account);
+          if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
+          if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
           if (m.diag) page.diags.push(m.diag);
           if (m.type !== "BENTO_BATCH") return;
           const ok = stores();
@@ -193,4 +195,12 @@ test("every walk tick says why it didn't run, including while one is still runni
   page.walk();
   page.walk();
   assert.equal(walks(page)[1].gateRunning, true);
+});
+
+test("a pass that hangs is retired, and never joined by a second one on the same tick", async () => {
+  const page = await openPage(CONVS(), { account: "hung" });
+  const gates = () => page.diags.filter((d) => d.type === "messages-walk").map((d) => Object.keys(d).find((k) => k.startsWith("gate")) || "ran");
+  for (let i = 0; i < 4; i++) { page.walk(); await page.run(5 * 60 * 1000 + 1000); }
+  assert.deepEqual(gates(), ["ran", "gateRunning", "gateStuck", "ran"]);
+  assert.deepEqual(page.clicked, []);
 });

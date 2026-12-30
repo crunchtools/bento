@@ -15,6 +15,7 @@ const EXT = path.join(__dirname, "../../extension/chrome");
 function ask(message, path_, answer) {
   const noop = () => undefined;
   const listeners = [];
+  const delays = [];
   const chrome = {
     runtime: { onMessage: { addListener: (fn) => listeners.push(fn) }, onInstalled: { addListener: noop } },
     alarms: { create: noop, onAlarm: { addListener: noop } },
@@ -22,13 +23,13 @@ function ask(message, path_, answer) {
     storage: { local: { get: noop } },
     tabs: { query: (_filter, callback) => callback([]) },
   };
-  const context = vm.createContext({ chrome, console, setTimeout: noop, clearTimeout: noop, URL,
+  const context = vm.createContext({ chrome, console, setTimeout: (fn, ms) => delays.push({ fn, ms }), clearTimeout: noop, URL,
     fetch: (url) => (url.includes(path_) ? answer() : new Promise(noop)) });
   context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   context.importScripts("background.js");
   const replies = [];
   const kept = listeners.map((fn) => fn(message, {}, (reply) => replies.push(reply))).includes(true);
-  return { replies, kept };
+  return { replies, kept, delays };
 }
 
 const submit = (source, ingest) => ask({ type: "BENTO_BATCH", source, account: source, messages: [{}] }, "/api/ingest", ingest);
@@ -71,4 +72,11 @@ test("the account switch the history walk obeys: only an approved, enabled accou
   assert.equal(await state(listed({ status: "pending" })), "Off");
   assert.equal(await state(listed({ address: "other" })), "Off");
   assert.equal(await state(async () => { throw new Error("down"); }), "BentoDown");
+});
+
+test("the worker answers a hidden tab's delay", async () => {
+  const { replies, kept, delays } = ask({ type: "BENTO_BG_TICK", ms: 123 }, "/none", async () => undefined);
+  assert.deepEqual([replies, kept], [[], true]);
+  delays.find((delay) => delay.ms === 123).fn();
+  assert.equal(replies.length, 1);
 });
