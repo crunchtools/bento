@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -11,10 +12,13 @@ from typing import TYPE_CHECKING
 # summarize_message is resolved off the package namespace (the monkeypatch seam).
 from bento import webserver
 from bento.eml import parse_eml
+from bento.store.history import clean_label_ids
 from bento.summarize import inbox_brief
 
 from ._constants import (
     _BODY_BATCH,
+    _HISTORY_PRUNE_SECONDS,
+    _HISTORY_RETRY_SECONDS,
     _SUMMARY_BATCH,
     _SUMMARY_COOLDOWN_SECONDS,
     _SUMMARY_TICK_SECONDS,
@@ -48,6 +52,18 @@ class ActionsMixin(_Base):
                 self._summarizer_tick(cooldown)
             except Exception as exc:
                 log.warning("summarizer tick failed: %s", exc)
+
+    def run_history_pruner(self) -> None:
+        """Daemon loop: drop history past its keep time, at start and then daily, or within the hour when the
+        database was busy."""
+        while True:
+            pause = _HISTORY_PRUNE_SECONDS
+            try:
+                self._store.prune_history()
+            except sqlite3.OperationalError as exc:
+                pause = _HISTORY_RETRY_SECONDS
+                log.warning("history prune put off: %s", exc)
+            time.sleep(pause)
 
     def _summarizer_tick(self, cooldown: dict[str, float]) -> None:
         """One pass: summarise up to _SUMMARY_BATCH messages (concurrency 1), logging spend per
@@ -357,6 +373,8 @@ class ActionsMixin(_Base):
             label_ids = item.get("label_ids")
             if isinstance(label_ids, dict):
                 self._store.record_gmail_label_ids(raw_id, label_ids)
+            # The label ids Gmail showed on each message before and after the try, for the action's history.
+            gmail_labels = clean_label_ids(item.get("gmail_labels"))
             # Terminal step, one of three. dry_run: a Messages mirror probe (not an outcome) -- record it
             # and keep the action queued. retry: a not-ready Gmail tab, held with a backoff rather than
             # spending a terminal refusal try. else: the real outcome -- done, or retried then rolled back.
@@ -365,10 +383,10 @@ class ActionsMixin(_Base):
                 summary = self._store.note_messages_mirror_dryrun(raw_id, probe if isinstance(probe, dict) else {})
             elif bool(item.get("retry")):
                 said = error if isinstance(error, str) and error.startswith("waiting: ") else ""
-                summary = self._store.hold_action_not_ready(raw_id, said[:500])
+                summary = self._store.hold_action_not_ready(raw_id, said[:500], gmail_labels)
             else:
                 err = error if isinstance(error, str) else ""
-                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err)
+                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels)
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)

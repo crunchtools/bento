@@ -23,6 +23,7 @@ import importlib.util
 import logging
 import os
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,7 @@ from .predraft import DraftOptions
 from .predraft import run as predraft_run
 from .rules import RuleEngine, load_rules_file
 from .store import Store
+from .store.history import HistoryError, open_history, restore, restore_question, timeline
 from .webserver import BentoApp, serve
 
 log = logging.getLogger("bento")
@@ -135,6 +137,52 @@ def _run_serve(args: argparse.Namespace) -> int:
     finally:
         store.close()
     return 0
+
+
+def _add_history_parser(sub: Any) -> None:
+    p = sub.add_parser("history", help="show what happened to a conversation or message, or put one old value back")
+    p.add_argument("ident", nargs="?", metavar="ID", help="a Bento thread or message id, such as gmail:18c2f0a1")
+    p.add_argument("--restore", type=_positive_int, metavar="CHANGE", help="put the old value of this change back")
+    p.add_argument("--db", help="SQLite path (default: $BENTO_DB or /data/bento.db)")
+    _add_common_args(p)
+
+
+def _run_history(args: argparse.Namespace) -> int:
+    """Print one history, or put one old value back after asking. Runs beside a live server. Returns 0 when it did,
+    1 when there was nothing to show or nothing was changed, 2 when it could not run."""
+    _set_up_logging(args.verbose)
+    if bool(args.ident) == bool(args.restore):
+        print("bento history: give a thread or message id, or --restore with the number of a change", file=sys.stderr)
+        return 2
+    try:
+        conn = open_history(args.db or Config.load(args.config).server.resolve_db_path())
+    except (ConfigError, HistoryError, OSError, ValueError) as exc:
+        print(f"bento history: {exc}", file=sys.stderr)
+        return 2
+    try:
+        if args.ident:
+            events = timeline(conn, args.ident)
+            for event in events:
+                print(f"{event.at[:23]}Z  {event.text}")
+            return 0 if events else 1
+        question = restore_question(conn, args.restore)
+        print(
+            f"{question}? This changes Bento only, and the next read of the source may change it again. [y/N] ",
+            end="",
+            flush=True,
+        )
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return 1
+        changed = restore(conn, args.restore)
+    except (HistoryError, sqlite3.Error) as exc:
+        print(f"bento history: {exc}", file=sys.stderr)
+        return 2
+    else:
+        print("Done." if changed else "It already has that value. Nothing was changed.")
+        return 0 if changed else 1
+    finally:
+        conn.close()
 
 
 def _add_draft_parser(sub: Any) -> None:
@@ -251,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     measure.add_argument("--sample", type=int, default=DEFAULT_SAMPLE_SIZE, help="messages to score")
     _add_draft_parser(sub)
     _add_serve_parser(sub)
+    _add_history_parser(sub)
 
     args = parser.parse_args(argv)
 
@@ -258,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_draft(args)
     if args.command == "serve":
         return _run_serve(args)
+    if args.command == "history":
+        return _run_history(args)
     if not _gateway_available():
         log.error("the gateway-backed reader/writer is not configured in this build; see README 'Running it'.")
         return 2
