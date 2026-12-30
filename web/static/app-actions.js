@@ -25,33 +25,72 @@
     return selection.kind === "folder" && selection.folder === "archived";
   }
 
-  // Mirror an applied action in the loaded threads so the list reacts before the server replies.
-  function applyActionLocally(verb, ids) {
+  // One list with an action applied, for the view on screen. Changed rows are copied, never edited in place:
+  // the undo snapshot and the device cache keep the originals.
+  function listAfterAction(verb, ids, list) {
     const set = new Set(ids);
-    if (verb === "archive" || verb === "trash" || verb === "delete" || verb === "spam") {
-      // Archive (and Messenger's Delete chat / Report spam) drops it from the inbox views; trash drops it
-      // from every view but Trash. Delete/spam leave the inbox locally like archive -- the outbound part is
-      // the mirror.
-      const inTrashView = selection.kind === "folder" && selection.folder === "trash";
-      const removeFromView = verb === "trash" ? !inTrashView : isInboxView();
-      if (removeFromView) {
-        allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
-      }
-    } else if (verb === "unarchive") {
-      // "Move to Inbox": the thread leaves the Archived view (it's going back to the inbox). Symmetric to how
-      // archive drops it from the inbox view (a2795).
-      if (isArchivedView()) {
-        allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
-      }
-    } else if (verb === "read" || verb === "unread") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.unread = verb === "unread";
+    const without = function () { return list.filter(function (t) { return !set.has(t.thread_id); }); };
+    const flagged = function (flag, on) {
+      return list.map(function (t) {
+        return set.has(t.thread_id) ? Object.assign({}, t, { [flag]: on }) : t;
       });
-    } else if (verb === "star" || verb === "unstar") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.starred = verb === "star";
-      });
+    };
+    if (verb === "trash") {
+      // Trash drops it from every view but Trash.
+      return selection.kind === "folder" && selection.folder === "trash" ? list : without();
     }
+    // Archive (and Messenger's Delete chat / Report spam) drops it from the inbox views; the outbound part
+    // of delete/spam is the mirror.
+    if (verb === "archive" || verb === "delete" || verb === "spam") return isInboxView() ? without() : list;
+    // "Move to Inbox": the thread leaves the Archived view, symmetric to archive (a2795).
+    if (verb === "unarchive") return isArchivedView() ? without() : list;
+    if (verb === "read" || verb === "unread") return flagged("unread", verb === "unread");
+    if (verb === "star" || verb === "unstar") return flagged("starred", verb === "star");
+    return list;
+  }
+
+  // Mirror an applied action in the loaded threads so the list reacts before the server replies.
+  // searchResults is a separate array; a search row must change at once too (a2821: a starred search row
+  // stayed an outline, so a second click re-sent star instead of unstar).
+  function applyActionLocally(verb, ids) {
+    allThreads = listAfterAction(verb, ids, allThreads);
+    searchResults = listAfterAction(verb, ids, searchResults);
+  }
+
+  // Actions the server's copy of a list may not show yet: held for undo, on their way, or recorded only after
+  // that list was asked for. A list loaded meanwhile must not bring an archived row back (a2795).
+  // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it.
+  let unsettledActions = [];
+  const SETTLED_KEEP_MS = 60000; // longer than any list request takes
+  const BEACON_SETTLE_MS = 5000; // a beacon reports nothing back, so allow it this long to land
+
+  function actionTopic(verb) {
+    if (verb === "read" || verb === "unread") return "unread";
+    if (verb === "star" || verb === "unstar") return "starred";
+    return "place";
+  }
+
+  // A newer action on the same thread replaces the older one: archive, then Move to Inbox, leaves it there.
+  function trackUnsettled(action) {
+    const ids = new Set(action.threadIds);
+    const cutoff = Date.now() - SETTLED_KEEP_MS;
+    unsettledActions = unsettledActions.filter(function (a) { return !a.settledAt || a.settledAt > cutoff; });
+    unsettledActions.forEach(function (a) {
+      if (actionTopic(a.verb) !== actionTopic(action.verb)) return;
+      a.threadIds = a.threadIds.filter(function (id) { return !ids.has(id); });
+    });
+    unsettledActions.push(action);
+  }
+
+  function dropUnsettled(action) {
+    unsettledActions = unsettledActions.filter(function (a) { return a !== action; });
+  }
+
+  // A list as the server (or the cache) had it at ``requestedAt``, with every action it can't know about applied.
+  function withUnsettledActions(list, requestedAt) {
+    return unsettledActions.reduce(function (out, a) {
+      return a.settledAt && a.settledAt < requestedAt ? out : listAfterAction(a.verb, a.threadIds, out);
+    }, list);
   }
 
   function actionToast(verb, n) {
@@ -72,24 +111,16 @@
   // when a second action starts and when the app is hidden/closed (pagehide / visibilitychange), via
   // sendBeacon/keepalive, so closing the phone within the window never silently drops an archive.
   const UNDO_WINDOW_MS = 8000;
-  let pendingAction = null; // { verb, threadIds, snapshot, timer }
+  let pendingAction = null; // { verb, threadIds, snapshot, timer, unsettled }
 
   function hideToast() {
     const h = document.getElementById("bento-toast");
     if (h) h.classList.remove("is-shown");
   }
 
-  // Snapshot enough of the list to restore it if the action is undone: the thread order (so removed
-  // rows come back in place) and each affected thread's unread/starred flags (for read/star undo).
-  function captureActionSnapshot(ids) {
-    const set = new Set(ids);
-    const affected = allThreads.filter(function (t) { return set.has(t.thread_id); });
-    return {
-      all: allThreads.slice(),
-      states: affected.map(function (t) {
-        return { t: t, unread: t.unread, starred: t.starred };
-      }),
-    };
+  // The lists as they stood, to put back if the action is undone. ``seq`` says which load they came from.
+  function captureActionSnapshot() {
+    return { all: allThreads, search: searchResults, seq: loadSeq };
   }
 
   // Send the held action to the server. ``useBeacon`` (page hiding/closing) uses sendBeacon or a
@@ -104,6 +135,7 @@
     const payload = { action: p.verb, thread_ids: p.threadIds };
     if (p.confirmLive) payload.confirm_live = true;
     const body = JSON.stringify(payload);
+    if (useBeacon) p.unsettled.settledAt = Date.now() + BEACON_SETTLE_MS;
     if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
       try {
         // sendBeacon returns false when the agent refused to queue it (payload/queue limits);
@@ -135,24 +167,36 @@
       // short count as a failure: warn and reload so the mail comes back rather than staying gone.
       const applied = typeof data.applied === "number" ? data.applied : 0;
       if (applied < wanted) {
+        dropUnsettled(p.unsettled);
         showToast("Couldn't apply that action — restored.", "danger");
         loadThreads();
+      } else {
+        p.unsettled.settledAt = Date.now();
       }
     }).catch(function (err) {
       console.warn("Bento: applying action failed", err);
+      dropUnsettled(p.unsettled);
       if (!useBeacon) { showToast("Couldn't apply that action.", "danger"); loadThreads(); }
     });
   }
 
-  // Cancel the held action and put the list back exactly as it was.
+  // Cancel the held action and put the list back exactly as it was. When another list was loaded since, the
+  // snapshot is of something no longer on screen, so load that one again instead.
   function undoPendingAction() {
     if (!pendingAction) return;
     const p = pendingAction;
     pendingAction = null;
     if (p.timer) clearTimeout(p.timer);
-    allThreads = p.snapshot.all;
-    p.snapshot.states.forEach(function (s) { s.t.unread = s.unread; s.t.starred = s.starred; });
-    applyCurrentView();
+    dropUnsettled(p.unsettled);
+    if (p.snapshot.seq === loadSeq) {
+      allThreads = p.snapshot.all;
+      if (searchMode) searchResults = p.snapshot.search;
+      applyCurrentView();
+    } else if (searchMode) {
+      runSearch();
+    } else {
+      loadThreads(pageIndex);
+    }
     hideToast();
     // Composite action (Move to): also revert the label that was applied before the archive.
     if (p.onUndoExtra) p.onUndoExtra();
@@ -169,7 +213,9 @@
     commitPendingAction(false);
 
     const ids = threadIds.slice();
-    const snapshot = captureActionSnapshot(ids);
+    const snapshot = captureActionSnapshot();
+    const unsettled = { verb: verb, threadIds: ids.slice(), settledAt: 0 };
+    trackUnsettled(unsettled);
     applyActionLocally(verb, ids);
     selectedIds.clear();
     applyCurrentView();
@@ -179,7 +225,7 @@
       hideToast();
     }, UNDO_WINDOW_MS);
     pendingAction = {
-      verb: verb, threadIds: ids, snapshot: snapshot, timer: timer,
+      verb: verb, threadIds: ids, snapshot: snapshot, timer: timer, unsettled: unsettled,
       onUndoExtra: opts.onUndoExtra || null,
       confirmLive: !!opts.confirmLive,
     };

@@ -565,10 +565,11 @@
     inboxRoot.textContent = "";
     inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
     const seq = ++loadSeq;
+    const requestedAt = Date.now();
     try {
       const payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q));
       if (seq !== loadSeq) return;
-      searchResults = (payload && payload.threads) || [];
+      searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
@@ -821,7 +822,7 @@
     const cachedList = await bentoCache.getList(selection);
     if (typeof seq === "number" && seq !== loadSeq) return false;
     if (!cachedList || !cachedList.length) return false;
-    allThreads = cachedList;
+    allThreads = withUnsettledActions(cachedList, 0); // no telling how old the cached copy is
     pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
     applyCurrentView();
     return true;
@@ -867,12 +868,14 @@
         "&folder=" + encodeURIComponent(selection.folder);
     }
     // kind === "allinboxes": no account/folder params -> server unions enabled inboxes.
+    const requestedAt = Date.now();
     try {
       const payload = await getJSON(url);
       if (seq !== loadSeq) return;
       // The full-history endpoint returns ``conversations``; the thread list returns ``threads``.
-      allThreads = (payload && (payload.threads || payload.conversations)) || [];
-      if (bentoCache) bentoCache.putList(selection, allThreads);
+      const loaded = (payload && (payload.threads || payload.conversations)) || [];
+      if (bentoCache) bentoCache.putList(selection, loaded);
+      allThreads = withUnsettledActions(loaded, requestedAt);
       // Default to page 0; a route restore (back/reload) passes the page to land on, clamped in
       // applyCurrentView once the filtered length is known.
       pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;

@@ -602,7 +602,11 @@
     // changed ones in place. New threads surface on the next full load.
     if (!searchMode) {
       const res = bentoCache.patchThreadList(allThreads, delta);
-      if (res.changed) { allThreads = res.list; applyCurrentView(); }
+      if (res.changed) {
+        // The delta was asked for a moment ago; an action settled since isn't in it.
+        allThreads = withUnsettledActions(res.list, Date.now() - 3000);
+        applyCurrentView();
+      }
     }
     // The open thread (only when the detail pane is actually on screen): close it if
     // it's gone, else repaint from the now-updated cache when the server sent a fresh

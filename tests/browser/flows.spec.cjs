@@ -637,6 +637,61 @@ test("flow 9: a delete the server does not record warns and restores the convers
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
 });
 
+// Regression (a2795): Scott archived a chat and it kept coming back. The archive is held for the undo window,
+// and any list loaded meanwhile is the server's copy, which still has the row.
+test.describe("held archive", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  const archiveFirst = async (page) => {
+    const id = await page.evaluate(() => allThreads[0].thread_id);
+    await page.evaluate((x) => doThreadAction("archive", [x]), id);
+    return id;
+  };
+  const listed = (page, id) => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+
+  test("flow 9b: an archived row stays gone through a refresh, and Undo still brings it back", async ({ page }) => {
+    await page.clock.install();
+    await openList(page);
+    const t0 = await total(page);
+    const id = await archiveFirst(page);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(false);
+    await expect.poll(() => total(page)).toBe(t0 - 1);
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect.poll(() => total(page)).toBe(t0);
+    expect(await listed(page, id)).toBe(true);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(true);
+  });
+
+  test("flow 9c: a list asked for before the archive was recorded can't bring the row back", async ({ page }) => {
+    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
+      : route.continue()));
+    await page.clock.install();
+    await openList(page);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/threads?**", async (route) => {
+      const resp = await route.fetch();
+      await held;
+      await route.fulfill({ response: resp });
+    });
+    const id = await archiveFirst(page);
+    await page.evaluate(() => { window.slowLoad = loadThreads(); });
+    const posted = page.waitForResponse((r) => r.url().endsWith("/api/actions"));
+    await page.clock.fastForward(9_000);
+    await posted;
+    await expect.poll(() => page.evaluate(() => unsettledActions[0].settledAt)).toBeGreaterThan(0);
+    release();
+    await page.evaluate(() => window.slowLoad);
+    expect(await listed(page, id)).toBe(false);
+    // Asked again once it is settled, the server's answer stands (here it recorded nothing).
+    await page.clock.fastForward(1_000);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(true);
+  });
+});
+
 // Regression (a2766): the other way a commit can fail -- the server refuses the POST with a 5xx.
 // fetch does not reject on an HTTP error status, so without the resp.ok check the refusal is
 // swallowed exactly like the applied:0 case. Guard that a refused POST also warns and restores.
