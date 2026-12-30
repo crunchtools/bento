@@ -235,19 +235,19 @@ test("findMessagesTab: a tab orphaned by an extension reload gets its script bac
   assert.equal((await worker.findMessagesTab()).id, 1);
 });
 
-test("sendMessagesDraft: says whether the tab is missing, asleep, or open and not answering", async () => {
+test("prepareMessagesDraft: says whether the tab is missing, asleep, or open and not answering", async () => {
   for (const [tabs, why] of [[[], /isn't open/], [[{ id: 1, discarded: true }], /asleep/], [[{ id: 1 }], /couldn't start in its tab/]]) {
-    const reply = await loadMessagesWorker(tabs, {}).sendMessagesDraft({ id: 1, body: "hi" });
+    const reply = await loadMessagesWorker(tabs, {}).prepareMessagesDraft({ id: 1, body: "hi" });
     assert.match(reply.error, why);
     assert.match(reply.error, /not sent$/);
   }
 });
 
-test("sendMessagesDraft: a tab that never responds, or that Chrome keeps Bento out of, gets its own reason and never hangs", async () => {
+test("prepareMessagesDraft: a tab that never responds, or that Chrome keeps Bento out of, gets its own reason and never hangs", async () => {
   const silent = loadMessagesWorker([{ id: 1 }], { 1: "silent" });
-  assert.match((await silent.sendMessagesDraft({ id: 1, body: "hi" })).error, /isn't responding.*not sent$/);
+  assert.match((await silent.prepareMessagesDraft({ id: 1, body: "hi" })).error, /isn't responding.*not sent$/);
   const refused = loadMessagesWorker([{ id: 1 }], { refuses: true });
-  assert.match((await refused.sendMessagesDraft({ id: 1, body: "hi" })).error, /won't let Bento into.*not sent$/);
+  assert.match((await refused.prepareMessagesDraft({ id: 1, body: "hi" })).error, /won't let Bento into.*not sent$/);
 });
 
 // Results objects are built in the vm realm, so bring them across before a strict structural compare.

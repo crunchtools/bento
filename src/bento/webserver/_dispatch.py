@@ -268,7 +268,7 @@ class AppBase(_Base):
             "/api/drafts-truth": self._drafts_truth,
             "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
-            "/api/messenger/react": self._messenger_react,
+            "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,

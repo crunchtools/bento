@@ -1260,7 +1260,7 @@ function bringForward(tabId) {
 // opened for it (#46). Returns null while it waits for him (the tab reports the outcome later, below), or why it
 // couldn't be prepared. Longer than the tab's own worst case, so a timeout means the tab died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 60 * 1000;
-async function sendMessagesDraft(draft) {
+async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
   const unsure = { ok: false, error: "no answer from Google Messages; check it before trying again" };
@@ -1357,7 +1357,7 @@ async function drainSends() {
         } else if (draft.source === "slack") {
           r = await sendSlackDraft(draft);
         } else if (address === MESSAGES_ACCOUNT) {
-          r = await sendMessagesDraft(draft);
+          r = await prepareMessagesDraft(draft);
           if (!r) continue; // it is in the box, waiting for his press; the tab reports what becomes of it
         } else {
           // Route by the draft's own source, never by "not Gmail -> Slack": a Messages or Messenger

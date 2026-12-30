@@ -297,7 +297,7 @@ class ActionsMixin(_Base):
         log.info("action %s applied to %d thread(s)", action, len(results))
         return _json(200, {"applied": len(results), "actions": results}, origin)
 
-    def _messenger_react(self, origin: str | None, body: bytes) -> Response:
+    def _react(self, origin: str | None, body: bytes) -> Response:
         """Queue an emoji reaction to one Messenger message or Google Messages text and nudge the
         extension. Message-level, so it takes a single thread_id + source_message_id + emoji rather
         than the thread-list action shape."""
