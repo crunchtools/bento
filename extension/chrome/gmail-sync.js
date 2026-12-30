@@ -17,37 +17,24 @@
 // parse runs under node:test; the browser wiring below is skipped when there is no window.
 var USER_LABEL_TOKEN = /^\^x_\d+$/;
 
-// Walk a parsed sync response for the label catalog: every array that holds exactly one user-label id
-// and at least one plausible NAME pairs the id with the first such name, returning a {name: '^x_N'}
-// map (first name wins per id). A plausible name is a single-line string with a letter that is not a
-// token -- not a label id ('^...'), a message/thread/contact ref, or a '#rrggbb' colour; a nested
-// label reads as its path ("Customers/Acme"), which still has letters. An array of label tokens only
-// (a message's label list) has no name and yields no pair, so message rows never mislead it. The
-// pairing is deliberately generous because a wrong guess is harmless: the server only caches a name
-// that already maps a Gmail label for the account and ignores every other. Pure and exported for tests.
+// Walk a parsed sync response for the label catalog and return it as {'^x_N': path}. Gmail sends one
+// row per user label, [id, full path, ...], in the first "s" response of a page load (seen live on a
+// 20-label and a 1,014-label account, a2821; every row matched the sidebar's path). Only that shape
+// counts, id first and path second, because Bento stores these ids and labels real mail with them: a
+// looser match could tie an id to a subject line. A message's own label list holds tokens only, so it
+// never matches. Pure and exported for tests.
 function scanLabelCatalog(root) {
-  var pairs = {};
-  var seen = {};
+  var catalog = {};
   (function walk(node) {
     if (!Array.isArray(node)) return;
-    var ids = [];
-    var names = [];
-    node.forEach(function (v) {
-      if (typeof v !== "string" || !v) return;
-      if (USER_LABEL_TOKEN.test(v)) {
-        ids.push(v);
-      } else if (v.length < 256 && v.charAt(0) !== "^" && v.charAt(0) !== "#"
-          && !/^(msg|thread|group|contact)-/.test(v) && /[A-Za-z]/.test(v) && v.indexOf("\n") < 0) {
-        names.push(v);
-      }
-    });
-    if (ids.length === 1 && names.length && !seen[ids[0]]) {
-      seen[ids[0]] = true;
-      if (!(names[0] in pairs)) pairs[names[0]] = ids[0];
+    if (typeof node[0] === "string" && USER_LABEL_TOKEN.test(node[0])
+        && typeof node[1] === "string" && node[1] && node[1].charAt(0) !== "^") {
+      catalog[node[0]] = node[1];
+      return;
     }
     node.forEach(walk);
   })(root);
-  return pairs;
+  return catalog;
 }
 
 if (typeof module !== "undefined" && module.exports) {
@@ -87,13 +74,11 @@ if (typeof module !== "undefined" && module.exports) {
     if (this.__bentoHeaders) this.__bentoHeaders[name] = value;
     return origSetHeader.apply(this, arguments);
   };
-  // The label name -> '^x_N' pairs seen so far this page, accumulated across every sync response. The
-  // content script PULLS this (gm "labels") and feeds it to the id-learning the server already drives,
-  // so an EMPTY label whose id a search can't find (a2821) still resolves. Pull, not push, so a fresh
-  // load that scans before the content script is listening still hands over what it found. The count
-  // the server learns per cycle already surfaces in its gmail-labels diagnostic, so nothing is logged
-  // here -- no label name or id reaches the console.
-  var discoveredLabels = {};
+  // Gmail's label catalog as this page has seen it, {'^x_N': path}. Keyed by id so a label renamed
+  // while the tab is open replaces its old path. The content script PULLS it (gm "labels"): a load that
+  // scans before the content script is listening still hands over what it found. No label name or id
+  // reaches the console.
+  var labelCatalog = {};
   // Content-free observability for the scan (a2821): top-level COUNTS only, never a name, an id or any
   // body. The content script reads these (gm "labels") and the worker logs them so a reload shows where
   // the chain breaks -- 0 responses means the hook never saw Gmail's stream, ids but 0 pairs means the
@@ -107,7 +92,7 @@ if (typeof module !== "undefined" && module.exports) {
       session = { url: this.__bentoUrl, headers: Object.assign({}, this.__bentoHeaders) };
     }
     // Watch Gmail's own sync responses at load for the label catalog (name -> id), which rides the
-    // first sync stream and nowhere else Bento can reach, and fold the pairs into discoveredLabels. A
+    // first sync stream and nowhere else Bento can reach, and fold it into labelCatalog. A
     // listener never clobbers Gmail's own onload; reading responseText is passive. Our own requests
     // ("__bentoOwn") are skipped. responseText throws for a non-text responseType, so it is guarded.
     if (match && !this.__bentoOwn) {
@@ -122,10 +107,8 @@ if (typeof module !== "undefined" && module.exports) {
         observerStats.responses += 1;
         observerStats.bytes += text.length;
         (text.match(/\^x_\d+/g) || []).forEach(function (t) { xIdsSeen[t] = true; });
-        var pairs;
-        try { pairs = scanLabelCatalog(JSON.parse(text)); } catch (err) { return; }
-        Object.keys(pairs).forEach(function (name) { discoveredLabels[name] = pairs[name]; });
-        observerStats.pairs = Object.keys(discoveredLabels).length;
+        try { Object.assign(labelCatalog, scanLabelCatalog(JSON.parse(text))); } catch (err) { return; }
+        observerStats.pairs = Object.keys(labelCatalog).length;
       });
     }
     return origSend.apply(this, arguments);
@@ -317,12 +300,14 @@ if (typeof module !== "undefined" && module.exports) {
     },
 
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
-    // content-free observer counts. The content script merges the pairs into the ids it learns, so a
-    // label a search can't resolve (an empty one) still gets its id, and forwards the counts to the
-    // worker diagnostic. A plain read of accumulated state; sends nothing to Gmail.
+    // content-free observer counts. The content script hands every pair to the worker, so a label a
+    // search can't resolve (an empty one) still gets its id, and forwards the counts to the worker
+    // diagnostic. A plain read of accumulated state; sends nothing to Gmail.
     labels: function () {
+      var pairs = {};
+      Object.keys(labelCatalog).forEach(function (id) { pairs[labelCatalog[id]] = id; });
       return Promise.resolve({
-        pairs: Object.assign({}, discoveredLabels),
+        pairs: pairs,
         stats: { responses: observerStats.responses, bytes: observerStats.bytes,
           xIds: Object.keys(xIdsSeen).length, pairs: observerStats.pairs }
       });

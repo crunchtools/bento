@@ -1247,9 +1247,19 @@ var BENTO_ACTION_LABELS = {
       removePaths = removePaths.concat(s.removePaths);
       Object.assign(known, s.action.label_ids || {});
     });
-    return resolveLabelIds(addPaths.concat(removePaths), known).then(function (resolved) {
+    var paths = addPaths.concat(removePaths);
+    // Ids Gmail's own stream gave this tab first, so a label Bento has not learned yet needs no search.
+    var seeded = paths.length ? gm("labels").then(function (seen) {
+      return Object.assign(known, (seen && seen.pairs) || {});
+    }) : Promise.resolve(known);
+    return seeded.then(function (ids) { return resolveLabelIds(paths, ids); }).then(function (resolved) {
       function idsOf(paths) {
         return paths.map(function (p) { return resolved.ids[p]; }).filter(Boolean);
+      }
+      function idsByPath(paths) {
+        var out = {};
+        paths.forEach(function (p) { if (resolved.ids[p]) out[p] = resolved.ids[p]; });
+        return out;
       }
       function resolvedAll(s) {
         return s.addPaths.concat(s.removePaths).every(function (p) { return resolved.ids[p]; });
@@ -1289,7 +1299,7 @@ var BENTO_ACTION_LABELS = {
             // (retry) rather than burning an attempt toward a rollback of a change that may be correct.
             if (!mutate.ok && mutate.retry) r.retry = true;
           }
-          if (s.action.action === "relabel") r.label_ids = resolved.ids;
+          if (s.action.action === "relabel") r.label_ids = idsByPath(s.addPaths.concat(s.removePaths));
           if (!livePaths && s.dryRunLabels) r.dry_run_labels = s.dryRunLabels;
           return r;
         });
@@ -1823,17 +1833,20 @@ var BENTO_ACTION_LABELS = {
       return true; // async response
     }
     if (message.type === "BENTO_RESOLVE_LABELS") {
-      // Learn Gmail ids for the few labels the server asked about (at most five per full read). Seed
-      // from the ids the page script caught in Gmail's own sync stream (gm "labels") before searching:
-      // a label a search can't resolve -- an EMPTY label (a2821) -- still gets its id this way, and a
-      // label already named there costs no search request.
+      // Every label id Gmail's own sync stream gave this tab (gm "labels"), empty labels included, for
+      // no request at all. Only a label the server asked about (at most five per full read) that is not
+      // there costs a search. The stream is Gmail's own catalog, so it wins over an id learned earlier
+      // by search.
       var learnPaths = Array.isArray(message.paths) ? message.paths.slice(0, 5) : [];
-      var observer = null;
       gm("labels").then(function (seen) {
-        observer = seen && seen.stats ? seen.stats : null;
-        var known = Object.assign({}, (seen && seen.pairs) || {}, message.known || {});
-        return resolveLabelIds(learnPaths, known);
-      }).then(function (r) { sendResponse({ ids: r.ids, observer: observer }); });
+        var catalog = (seen && seen.pairs) || {};
+        return resolveLabelIds(learnPaths, Object.assign({}, message.known || {}, catalog)).then(function (r) {
+          sendResponse({ ids: r.ids, observer: (seen && seen.stats) || null });
+        });
+      }).catch(function (err) {
+        console.warn("Bento: label learning failed", err);
+        sendResponse({ ids: {}, observer: null }); // always answer, or the worker waits out its timeout
+      });
       return true; // async response
     }
     if (message.type === "BENTO_SEND_GMAIL") {

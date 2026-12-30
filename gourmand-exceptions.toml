@@ -1487,3 +1487,11 @@ path = "extension/chrome/messages-content.js"
 pattern = "postInboxTruth"
 justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
 classification = "by_design"
+
+# ---- a2821 Gmail label catalog ----
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "scanLabelCatalog"
+justification = "Pure parser of Gmail's label catalog rows, kept outside the browser-only closure so tests/js/gmail-sync.test.js can run it under node. Bento labels real mail with the ids it returns, so what does and does not count as a catalog row is asserted in isolation."
+classification = "by_design"

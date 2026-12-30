@@ -389,26 +389,34 @@ async function syncInboxes(full) {
   }
 }
 
-// Learn Gmail's ids for a few of this account's labels (the server hands out at most five, least
-// recently tried first), one search each in the open tab, so labels set in Gmail can map into Bento.
-// Never all labels at once: a burst of requests is what got the account locked.
+// The label ids a tab reported that Bento does not hold yet, or holds wrongly: what is worth posting.
+function newLabelIds(ids, known) {
+  const fresh = {};
+  Object.keys(ids).forEach((path) => { if (ids[path] !== known[path]) fresh[path] = ids[path]; });
+  return fresh;
+}
+
+// Learn Gmail's ids for this account's labels, so labels set in Gmail can map into Bento. The tab hands
+// over the whole catalog Gmail sent it, which costs Gmail nothing. The labels the server asks about (at
+// most five, least recently tried first) that are not in it cost one search each; never all labels at
+// once, because a burst of requests is what got the account locked.
 async function learnLabelIds(account, tabId) {
   const res = await bentoFetch(GMAIL_LABELS_TO_LEARN_PATH + "?account=" + encodeURIComponent(account));
   if (!res.ok) return;
   const toLearn = await res.json();
   const paths = Array.isArray(toLearn.paths) ? toLearn.paths.slice(0, 5) : [];
-  if (!paths.length) return;
+  const known = toLearn.known || {};
   const resp = await new Promise((resolve) => {
     const timer = setTimeout(() => resolve({}), LABEL_LEARN_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_RESOLVE_LABELS", paths: paths, known: toLearn.known || {} }, (r) => {
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_RESOLVE_LABELS", paths: paths, known: known }, (r) => {
       clearTimeout(timer);
       resolve(!chrome.runtime.lastError && r ? r : {});
     });
   });
   const ids = resp.ids || {};
-  const learned = {};
-  paths.forEach((path) => { if (ids[path]) learned[path] = ids[path]; });
-  workerDiag("gmail-labels", { account: account, asked: paths.length, learned: Object.keys(learned).length });
+  const learned = newLabelIds(ids, known);
+  workerDiag("gmail-labels", { account: account, asked: paths.length,
+    learned: paths.filter((path) => ids[path]).length });
   const posted = Object.keys(learned).length;
   let accepted = 0;
   if (posted) {

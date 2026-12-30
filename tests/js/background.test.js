@@ -397,3 +397,36 @@ test("drainSends: a Slack draft still routes to the open Slack tab", async () =>
   assert.equal(worker.__reported[0].ok, true);
   assert.equal(worker.__slackSends.length, 1); // the Slack composer was driven
 });
+
+// Drive learnLabelIds with a fake server and a fake Gmail tab; returns what was asked and posted.
+async function learnLabels(toLearn, tabAnswer) {
+  const worker = loadWorkerRecording([]);
+  const seen = { posts: [], asked: null };
+  worker.bentoFetch = (url, opts) => {
+    if (url.startsWith("/api/gmail-labels/ids")) seen.posts.push(JSON.parse(opts.body));
+    const body = url.startsWith("/api/gmail-labels/to-learn") ? toLearn : { recorded: 1 };
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+  };
+  worker.chrome.tabs.sendMessage = (tabId, message, callback) => { seen.asked = message; callback(tabAnswer); };
+  await worker.learnLabelIds("you@example.com", 1);
+  return seen;
+}
+
+test("learnLabelIds: every id the tab saw is posted, not only the few the server asked about", async () => {
+  const seen = await learnLabels({ paths: ["Empty"], known: { Known: "^x_1" } },
+    { ids: { Empty: "^x_2", "Customers/Acme": "^x_3", Known: "^x_1" } });
+  assert.deepEqual([...seen.asked.paths], ["Empty"]);
+  // An id Bento already holds is not sent again.
+  assert.deepEqual(seen.posts, [{ account: "you@example.com",
+    label_ids: { Empty: "^x_2", "Customers/Acme": "^x_3" } }]);
+});
+
+test("learnLabelIds: an id Bento learned wrongly is corrected even with nothing left to learn", async () => {
+  const seen = await learnLabels({ paths: [], known: { Travel: "^x_1" } }, { ids: { Travel: "^x_8" } });
+  assert.deepEqual(seen.posts.map((p) => p.label_ids), [{ Travel: "^x_8" }]);
+});
+
+test("learnLabelIds: a tab that knows nothing new posts nothing", async () => {
+  assert.deepEqual((await learnLabels({ paths: ["Empty"], known: { A: "^x_1" } }, { ids: { A: "^x_1" } })).posts, []);
+  assert.deepEqual((await learnLabels({ paths: ["Empty"], known: {} }, undefined)).posts, []);
+});
