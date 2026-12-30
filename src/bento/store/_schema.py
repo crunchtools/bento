@@ -252,6 +252,10 @@ CREATE TABLE IF NOT EXISTS actions (
     attempts      INTEGER NOT NULL DEFAULT 0,      -- Gmail REFUSALS that came back; failed at ACTION_MAX_ATTEMPTS
     retries       INTEGER NOT NULL DEFAULT 0,      -- transient holds (tab not ready); failed at ACTION_MAX_RETRIES
     retry_after   TEXT NOT NULL DEFAULT '',        -- a transient hold is not handed out again before this (backoff)
+    held_since    TEXT NOT NULL DEFAULT '',        -- when tab-not-ready holding FIRST began; '' until the first hold.
+                                                   -- The ACTION_RETRY_WINDOW ages from here, not created_at, so an
+                                                   -- action that sat queued through a Messages-mirror transport hold
+                                                   -- (dry_run, or no tab open) is not age-failed on its first tab-wait.
     result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL

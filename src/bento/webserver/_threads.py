@@ -553,8 +553,12 @@ class ThreadsMixin(_Base):
                 return val
             return pre.get(key, fallback)
 
-        source = pick("source", "gmail")
         account = pick("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
+        # A reply/forward takes its source from the thread (pre). A compose has no thread, so derive the
+        # source from the account's own kind -- a Messages/Messenger compose is stored with its own
+        # source (and so routed and guarded as read-only), never defaulted to 'gmail' (a2807).
+        acct = self._store.get_account(account)
+        source = pick("source", acct.kind if acct is not None else "gmail")
         draft = self._store.create_draft(
             account=account,
             source=source,
