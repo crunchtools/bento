@@ -143,12 +143,14 @@ class NewslettersMixin(_Base):
         yet digested or checked. Never older mail -- that is digested only when Scott opens it."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT m.message_id, m.account, m.from_address, m.subject, m.date_raw, m.body_text, m.body_html,"
-                " m.eml FROM messages m JOIN accounts a ON a.address = m.account"
-                " WHERE m.source = 'gmail' AND a.newsletter_enabled_at != ''"
+                # Dates and ids first, off the index: the bodies and source are read only for what is left.
+                "WITH fresh AS MATERIALIZED (SELECT m.message_id FROM accounts a CROSS JOIN messages m"
+                " ON m.account = a.address WHERE a.newsletter_enabled_at != ''"
                 " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= a.newsletter_enabled_at"
-                " AND TRIM(m.body_text) != '' AND m.eml NOT LIKE '%X-Bento-Source:%'"
-                " AND m.message_id NOT IN (SELECT message_id FROM newsletter_digests)"
+                " AND m.message_id NOT IN (SELECT message_id FROM newsletter_digests))"
+                " SELECT m.message_id, m.account, m.from_address, m.subject, m.date_raw, m.body_text, m.body_html,"
+                " m.eml FROM fresh CROSS JOIN messages m ON m.message_id = fresh.message_id"
+                " WHERE m.source = 'gmail' AND TRIM(m.body_text) != '' AND m.eml NOT LIKE '%X-Bento-Source:%'"
                 " ORDER BY COALESCE(NULLIF(m.ts_utc, ''), m.received_at) DESC LIMIT ?",
                 (limit,),
             ).fetchall()

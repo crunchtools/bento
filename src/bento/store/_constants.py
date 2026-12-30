@@ -500,3 +500,15 @@ _ENUM_PENDING_SQL_ACCOUNT = (
     " (SELECT thread_id FROM enum_attempts WHERE tried_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days'))"
     " GROUP BY thread_id HAVING want > have ORDER BY recent DESC, thread_id LIMIT ?"
 )
+
+# A message with a body and no summary yet. The index and the query must say it in the same words, or SQLite reads the
+# whole table instead.
+_UNSUMMARISED = "TRIM(COALESCE(body_text, '')) <> '' AND TRIM(COALESCE(summary, '')) = ''"
+_UNSUMMARISED_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_messages_unsummarised ON messages(message_id) WHERE " + _UNSUMMARISED
+)
+_UNSUMMARISED_SQL = (
+    "SELECT message_id, account, subject, body_text FROM messages WHERE "  # noqa: S608 -- both halves are constants
+    + _UNSUMMARISED
+    + " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT ?"
+)

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, tzinfo
@@ -17,6 +16,8 @@ from typing import TYPE_CHECKING
 # did when the whole store lived in one module.
 from bento import store
 
+from ._constants import _UNSUMMARISED_INDEX
+from ._lock import StoreLock
 from ._search import _slack_cid_from_permalink
 from ._search_index import ensure_rows, forget_deleted
 from .history import HistoryConnection
@@ -47,7 +48,7 @@ class StoreBase(_Base):
         self._path = str(db_path)
         if self._path != ":memory:":
             Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = StoreLock()
         #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
         self._gmail_shown: set[str] = set()
         self._conn = HistoryConnection(self._path, check_same_thread=False)
@@ -329,6 +330,8 @@ class StoreBase(_Base):
             "CREATE INDEX IF NOT EXISTS idx_messages_change_feed"
             " ON messages(account, thread_id, ts_utc, received_at, inbox_changed_at)"
         )
+        # The summariser asks every few seconds and nearly always finds nothing. Holds only the rows still waiting.
+        self._conn.execute(_UNSUMMARISED_INDEX)
 
     def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is

@@ -21,6 +21,7 @@ from ._constants import (
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
     _SLACK_TO_HANDLE_RE,
+    _UNSUMMARISED_SQL,
     GMAIL_FOLDER_CHECK_MAX,
     GMAIL_GHOST_CHECK_MAX,
     GMAIL_GHOST_MIN_AGE,
@@ -1374,12 +1375,7 @@ class MessagesMixin(_Base):
         Returns the fields the worker summarises with: ``{message_id, account, subject, body_text}``."""
         capped = max(1, min(int(limit), 200))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT message_id, account, subject, body_text FROM messages"
-                " WHERE TRIM(COALESCE(body_text, '')) <> '' AND TRIM(COALESCE(summary, '')) = ''"
-                " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT ?",
-                (capped,),
-            ).fetchall()
+            rows = self._conn.execute(_UNSUMMARISED_SQL, (capped,)).fetchall()
         return [
             {
                 "message_id": str(row["message_id"]),

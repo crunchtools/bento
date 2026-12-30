@@ -329,7 +329,7 @@ class AccountsMixin(_Base):
             self._conn.because(ACCOUNT_REMOVED)
             for table, sql, params in statements:
                 removed[table] = self._conn.execute(sql, params).rowcount
-                if self._fts:
-                    forget_deleted(self._conn)
+            if self._fts:
+                forget_deleted(self._conn)
         log.info("store: deleted account %s (%d messages)", address, removed["messages"])
         return removed
