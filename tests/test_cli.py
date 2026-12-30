@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import logging
+import sys
 import types
 
 import pytest
@@ -81,3 +83,15 @@ def test_run_draft_returns_1_when_a_thread_errors(monkeypatch):
     _stub_draft_runtime(monkeypatch)
     monkeypatch.setattr(cli, "predraft_run", lambda *_a, **_k: DraftRun(errors=1, dry_run=False))
     assert cli.main(["draft", "--write"]) == 1
+
+
+def test_no_address_reaches_the_log_not_even_in_a_traceback():
+    try:
+        int("ann.lee+x@example.com")
+    except ValueError:
+        who = ("you@example.com", "b%40example.org")
+        record = logging.LogRecord("x", logging.INFO, "", 0, "inbox %s/updates, %s", who, sys.exc_info())
+    line = cli._PrivateFormatter("%(message)s").format(record)
+    assert line.startswith("inbox ***@example.com/updates, ***%40example.org")
+    assert "base 10: '***@example.com'" in line
+    assert "you" not in line

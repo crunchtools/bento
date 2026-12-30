@@ -1,0 +1,2 @@
+Fixed
+Sending a Slack reply from Bento now just works: Bento opens the right conversation in your Slack tab itself, posts, and returns the tab to where you were. A reply to a channel thread always goes into that thread, never to the whole channel, and text you had left unsent in Slack is never overwritten. A send that can't complete goes back to a draft within about 30 seconds and Bento tells you why, and it is called off for good, so it can't arrive late after you have retried it. A channel thread's "Mark unread" is greyed with a note saying why.

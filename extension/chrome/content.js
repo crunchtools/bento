@@ -226,8 +226,9 @@ function bentoGmailMinute(where, hex) {
 }
 
 // The Gmail search that finds one message anywhere (archive, trash and spam included) from its id
-// alone. Pure and exported for node:test.
-function bentoGmailWindowQuery(hex) { return bentoGmailMinute("in:anywhere", hex); }
+// alone. Trash and spam are named because Gmail's in:anywhere leaves both out of a list like this one,
+// so a delete it made looked like a thread that had vanished. Pure and exported for node:test.
+function bentoGmailWindowQuery(hex) { return bentoGmailMinute("(in:anywhere OR in:trash OR in:spam)", hex); }
 
 // Whether Gmail labels a message as the reminder it adds to a conversation when a snooze ends. That is
 // not mail, so Bento never stores it, but it holds the conversation in Gmail's inbox like any message, so

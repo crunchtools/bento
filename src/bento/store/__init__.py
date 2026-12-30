@@ -93,6 +93,7 @@ from ._rows import (
     _thread_hex_of,
     _ts_utc,
     derive_message_id,
+    slack_conv_from_permalink,
 )
 from ._schema import (
     _FTS_COLUMNS,
@@ -230,4 +231,5 @@ __all__ = [
     "_ts_utc",
     "derive_message_id",
     "parse_search_query",
+    "slack_conv_from_permalink",
 ]

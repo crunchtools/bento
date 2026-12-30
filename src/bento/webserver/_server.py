@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 import signal
 import ssl
 import threading
@@ -99,7 +100,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def log_message(self, fmt: str, *args: object) -> None:
-        log.info("%s - %s", self.address_string(), fmt % args)
+        # What follows the "?" can hold his search words or somebody's address, so it isn't logged.
+        log.info("%s - %s", self.address_string(), re.sub(r"\?\S*", "?...", fmt % args))
 
 
 def _tls_context() -> ssl.SSLContext | None:

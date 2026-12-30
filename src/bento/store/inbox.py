@@ -99,6 +99,20 @@ def _messenger_title_and_participants(rows: Sequence[Any]) -> tuple[str, tuple[s
     return conv, participants
 
 
+def _messenger_name_column(rows: Sequence[Any]) -> tuple[str, ...]:
+    """The inbox list's names for one Messenger thread, oldest row first. When Scott is the only sender
+    stored, the conversation's own name (on every row's to_line) says who he wrote to, so the row never reads
+    as a bare "me" (a2825). His note-to-self chat, the one with a line addressed to "me", stays "me"."""
+    participants = _messenger_title_and_participants(rows)[1]
+    if participants != ("me",):
+        return participants
+    own_to = [str(r["to_line"]).strip() for r in rows if str(r["from_address"]) == "self"]
+    if any(name.casefold() == "me" for name in own_to):
+        return participants
+    contact = next((name for name in reversed(own_to) if name), "")
+    return (contact, "me") if contact else participants
+
+
 class InboxMixin(_Base):
     """Inbox truth and reading: inbox/category/label reconciliation, listing, search, sync, and detail."""
 
@@ -525,6 +539,45 @@ class InboxMixin(_Base):
             self._conn.commit()
         return (added, removed)
 
+    def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
+        """Slack read-state from its own sidebar (the only source that knows it; the read-only web API
+        does not expose unread on Enterprise Grid). ``rows`` is each sidebar conversation the scrape saw
+        as ``(conversation_id, is_unread)``. For each, set/clear ``unread`` on every message of the
+        matching Bento thread -- ``slack:<conversation_id>`` -- so the thread row's ``MAX(unread)`` lights
+        the dot like the other sources. Keyed on the globally-unique conversation id, so the grid-vs-team
+        account id mismatch does not matter, and ONLY conversations the sidebar listed are touched (a
+        conversation scrolled out of view keeps its last-known state rather than being wrongly cleared).
+        A DM / group DM maps to one thread; a channel's thread rows are keyed by root ts, not the channel
+        id, so a channel sidebar entry simply matches nothing. Returns (lit, cleared).
+
+        A mark made in Bento and still on its way to Slack wins: until Slack has it the sidebar is simply
+        out of date, so that thread is skipped rather than flipped back."""
+        want_by_tid = [(f"slack:{cid}", 1 if is_unread else 0) for cid, is_unread in rows if cid]
+        if not want_by_tid:
+            return (0, 0)
+        lit = cleared = 0
+        with self._lock:
+            # A temp table joined into two set-based UPDATEs (one to light, one to clear), so a large
+            # sidebar is a couple of statements, not one per conversation -- the same idiom set_inbox_truth
+            # uses, and with no dynamic SQL.
+            self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_unread (tid TEXT PRIMARY KEY, want INTEGER)")
+            self._conn.executemany("INSERT OR REPLACE INTO _slack_unread (tid, want) VALUES (?, ?)", want_by_tid)
+            self._conn.execute(
+                "DELETE FROM _slack_unread WHERE tid IN (SELECT thread_id FROM actions"
+                " WHERE action IN ('read', 'unread') AND state IN ('queued', 'sent'))"
+            )
+            lit = self._conn.execute(
+                "UPDATE messages SET unread = 1 WHERE source = 'slack' AND unread <> 1"
+                " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 1)"
+            ).rowcount
+            cleared = self._conn.execute(
+                "UPDATE messages SET unread = 0 WHERE source = 'slack' AND unread <> 0"
+                " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
+            ).rowcount
+            self._conn.execute("DELETE FROM _slack_unread")
+            self._conn.commit()
+        return (lit, cleared)
+
     def set_category_truth(
         self,
         account: str,
@@ -767,7 +820,9 @@ class InboxMixin(_Base):
                 " MAX(CASE WHEN m.from_address = 'self' AND TRIM(LOWER(m.to_line)) = 'me' THEN 1 ELSE 0 END)"
                 "   AS self_addr,"
                 " (SELECT l.from_name FROM messages l WHERE l.thread_id = m.thread_id"
-                "    AND l.message_id LIKE 'messenger:L%' AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
+                # When the latest line is Scott's the L-row is his ("me"), and conv_name below names the chat.
+                "    AND l.message_id LIKE 'messenger:L%' AND l.from_address <> 'self'"
+                "    AND TRIM(l.from_name) <> '' LIMIT 1) AS lname,"
                 # The conversation's own header name, carried on every bubble's to_line (what get_thread uses
                 # as the title) -- this is the GROUP name for a group, and the only name a group has (its
                 # members are participants, not the title), so without it named groups were dropped (a2795 M03).
@@ -1115,7 +1170,7 @@ class InboxMixin(_Base):
             # Messenger folds first names into full names and drops the conversation name (which the
             # generic name column would otherwise show, since the 'messenger:L…' row's sender IS it).
             if tid_rows and str(tid_rows[0]["source"]) == "messenger":
-                out[tid] = _messenger_title_and_participants(tid_rows)[1]
+                out[tid] = _messenger_name_column(tid_rows)
             else:
                 out[tid] = _name_column(tid_rows)
         return out

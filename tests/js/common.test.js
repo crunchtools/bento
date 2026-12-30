@@ -7,6 +7,10 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const COMMON = require.resolve("../../extension/chrome/common.js");
 
 const { rowSignature, planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS, bgTick, photoSrc } = require("../../extension/chrome/common.js");
 
@@ -161,4 +165,31 @@ test("rowSignature: a Messenger share is sent again once its link has drawn (a27
   assert.notEqual(rowSignature("messenger", early), rowSignature("messenger", drawn));
   assert.equal(rowSignature("messenger", drawn), rowSignature("messenger", { ...drawn }));
   assert.equal(rowSignature("slack", early), rowSignature("slack", drawn));
+});
+
+test("BENTO_KEEP_RUNNING: the page holds one Web Lock for as long as it lives, and Google Messages none (a2805)", () => {
+  const locksHeldBy = (hostname) => {
+    const held = [];
+    const heard = [];
+    const told = [];
+    const noop = () => undefined;
+    const context = vm.createContext({
+      console, URL, location: { hostname }, document: { documentElement: {} },
+      setTimeout: noop, clearTimeout: noop, fetch: () => new Promise(noop),
+      MutationObserver: function () { this.observe = noop; this.disconnect = noop; },
+      navigator: { locks: { request: (name, job) => { held.push([name, job()]); return held.at(-1)[1]; } } },
+      chrome: { runtime: { id: "bento", getManifest: () => ({ version: "1" }), sendMessage: (m) => told.push(m.type), onMessage: { addListener: (fn) => heard.push(fn) } } },
+    });
+    context.window = context;
+    vm.runInContext(fs.readFileSync(COMMON, "utf8"), context);
+    context.Bento.start("slack", () => ({ account: "a", messages: [] }));
+    assert.ok(told.includes("BENTO_PAGE_READY")); // so the worker can say it now, not at the next alarm
+    for (let i = 0; i < 2; i += 1) heard.forEach((fn) => fn({ type: "BENTO_KEEP_RUNNING" }, {}, noop));
+    return held;
+  };
+  const held = locksHeldBy("app.slack.com");
+  assert.equal(held.length, 1);
+  assert.match(held[0][0], /^keep-running-\w+$/);
+  assert.equal(typeof held[0][1].then, "function");
+  assert.equal(locksHeldBy("messages.google.com").length, 0);
 });

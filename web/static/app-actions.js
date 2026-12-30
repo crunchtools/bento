@@ -467,7 +467,10 @@
       sendFailureCursor = (res && res.cursor) || "";
     } catch (err) { console.warn("Bento: seeding send failures failed", err); }
   }
+  let sendPollRunning = false; // two at once would both see the same failure and announce it twice
   async function pollSendFailures() {
+    if (sendPollRunning) return;
+    sendPollRunning = true;
     try {
       const res = await getJSON("/api/sends/failures?since=" + encodeURIComponent(sendFailureCursor));
       if (res && res.cursor) sendFailureCursor = res.cursor;
@@ -484,6 +487,18 @@
           onClick: function () { openDraftById(d.id); },
         });
       });
-    } catch (err) { console.warn("Bento: send-failure poll failed", err); }
+    } catch (err) { console.warn("Bento: send-failure poll failed", err); } finally { sendPollRunning = false; }
+  }
+
+  // A send that fails is known to have failed within about 30 seconds of the extension taking it up, and the
+  // usual 20-second poll could sit on that news for as long again: so look every 3 seconds for a while after
+  // each send. Two minutes leaves room for a send that waits its turn first.
+  const SEND_WATCH_MS = 120000;
+  function watchSend() {
+    const until = Date.now() + SEND_WATCH_MS;
+    const timer = setInterval(function () {
+      if (Date.now() > until) clearInterval(timer);
+      else pollSendFailures();
+    }, 3000);
   }
 

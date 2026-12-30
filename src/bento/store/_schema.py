@@ -332,7 +332,10 @@ CREATE TABLE IF NOT EXISTS drafts (
     kind            TEXT NOT NULL DEFAULT 'compose',  -- reply | reply_all | forward | compose
     thread_id       TEXT NOT NULL DEFAULT '',   -- Bento thread replied to ('' for a fresh compose)
     gmail_thread_id TEXT NOT NULL DEFAULT '',   -- for opening/threading in Gmail
-    slack_channel   TEXT NOT NULL DEFAULT '',   -- for a Slack reply
+    -- Slack reply guard target: a channel-thread root ts, or a DM/group-DM conversation id.
+    slack_channel   TEXT NOT NULL DEFAULT '',
+    -- The Slack conversation id to open (C/D/G…) so Bento navigates the tab there itself. Added by the migration.
+    slack_conv_id   TEXT NOT NULL DEFAULT '',
     to_addr         TEXT NOT NULL DEFAULT '',
     cc_addr         TEXT NOT NULL DEFAULT '',
     subject         TEXT NOT NULL DEFAULT '',

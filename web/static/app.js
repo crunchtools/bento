@@ -144,7 +144,11 @@ function bentoIsMediaPlaceholder(text) {
 // take two minutes: Messenger's times carry no seconds), so a failed "ok" is not hidden by last week's "ok" (M19).
 // Pure and DOM-free for tests.
 function bentoPendingToShow(pending, serverMessages) {
-  function norm(s) { return String(s || "").replace(/\s+/g, " ").trim().toLowerCase(); }
+  // Slack hands a message back with its links in angle brackets and its &, < and > escaped.
+  function norm(s) {
+    return String(s || "").replace(/<(https?:[^|>\s]+)(\|[^>]*)?>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&").replace(/\ufe0f/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
   const newest = Object.create(null); // body -> epoch seconds of its latest message; Infinity when undated
   (serverMessages || []).forEach(function (m) {
     const body = norm(m && m.body_text);
@@ -220,7 +224,8 @@ function bentoReactionCount(entry) {
 // since Messenger allows one reaction per person per message -- drop his ``mine`` off any OTHER emoji and
 // decrement it, so the new reaction REPLACES the old one rather than piling up (a2795 C02). The harvested
 // bubble reconciles it on the next refresh. Pure; returns a new list, never mutating the input.
-function bentoAddReaction(reactions, emoji) {
+// ``keepsMine``: Slack lets one person add several reactions, so his others stay.
+function bentoAddReaction(reactions, emoji, keepsMine) {
   const list = Array.isArray(reactions) ? reactions : [];
   if (!emoji) return list.slice();
   const out = [];
@@ -234,7 +239,7 @@ function bentoAddReaction(reactions, emoji) {
       found = true;
       if (!entry.mine) { entry.count = count + 1; entry.mine = true; }
       out.push(entry);
-    } else if (entry.mine) {
+    } else if (entry.mine && !keepsMine) {
       delete entry.mine;
       if (count - 1 <= 0) continue; // he was the only one on it -> drop the pill
       entry.count = count - 1;

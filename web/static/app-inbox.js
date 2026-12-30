@@ -701,7 +701,7 @@
 
   // The Gmail-style toolbar above the list: a select-all checkbox (with dropdown caret),
   // refresh and a ⋮ menu on the left; "1–N of N" with ‹ › paging on the right. The select-all
-  // checkbox, Refresh and paging are wired; the caret and ⋮ menu are decorative. Category tabs
+  // checkbox, Refresh and paging are wired; the caret is decorative and ⋮ is greyed. Category tabs
   // (Primary/Promotions/…) are intentionally omitted, since the scrape does not expose Gmail's
   // categories, per spec ("hide the tab bar if not").
   // References into the live toolbar so selection changes can refresh it in place
@@ -771,8 +771,9 @@
 
     const more = el("button", "pf-v6-c-button pf-m-plain pf-m-small");
     more.type = "button";
-    more.setAttribute("aria-label", "More");
-    more.title = "More";
+    more.disabled = true;
+    more.title = "More — Bento has no other actions for the list";
+    more.setAttribute("aria-label", more.title);
     more.appendChild(el("span", "bento-icon", "⋮"));
     left.appendChild(more);
     listbar.appendChild(left);
