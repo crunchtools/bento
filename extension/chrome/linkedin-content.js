@@ -106,7 +106,9 @@ function bentoLiDateFromTs(ts) {
 // --- Marker-based JSON walk ---------------------------------------------------------------------------
 // Walk the parsed GraphQL JSON recursively and hand every plain OBJECT node (not arrays) to onNode. A
 // WeakSet guards against the cyclic references voyager's normalised store can contain. onNode throwing on
-// one node never aborts the walk. ``skip`` names a key not to go into. Pure and DOM-free.
+// one node never aborts the walk; bentoLiWalk.failures counts it for the diagnostic. ``skip`` names a key not to go
+// into. DOM-free.
+bentoLiWalk.failures = 0;
 function bentoLiWalk(json, onNode, skip) {
   var seen = typeof WeakSet !== "undefined" ? new WeakSet() : null;
   (function visit(node) {
@@ -120,6 +122,7 @@ function bentoLiWalk(json, onNode, skip) {
         onNode(node);
       } catch (e) {
         void e;
+        bentoLiWalk.failures++;
       }
     }
     for (var k in node) {
@@ -480,7 +483,8 @@ function bentoLiReactionsOf(node) {
 // One message node as a plain record, or null for a bare reference to a message (no time, or nothing in it).
 function bentoLiMessageRecord(node, selfId, nameMap) {
   if (!bentoLiIsMessageNode(node)) return null;
-  var ts = bentoLiMsToSeconds(node.deliveredAt != null ? node.deliveredAt : node.createdAt);
+  var at = Number(node.deliveredAt != null ? node.deliveredAt : node.createdAt);
+  var ts = bentoLiMsToSeconds(at);
   var format = String(node.messageBodyRenderFormat || "");
   var words = [bentoLiTextOf(node.body), bentoLiPartsText(node.renderContent)].filter(Boolean).join("\n");
   if (!words && format === "RECALLED") words = "[Message deleted]";
@@ -491,6 +495,7 @@ function bentoLiMessageRecord(node, selfId, nameMap) {
     urn: bentoLiOwnUrn(node),
     body: words,
     ts: ts,
+    ms: at,
     senderId: senderId,
     senderName: (nameMap || {})[senderId] || "",
     outgoing: !!(selfId && senderId && senderId === selfId),
@@ -696,9 +701,27 @@ function bentoLiInboxIds(convRecords, openId) {
   return ids;
 }
 
+// What a message's id is made from: its sender, second and words, which stay the same however it is heard of.
+function bentoLiIdSeed(msg) {
+  return (msg.senderId || "") + "\x1f" + (msg.ts === null || msg.ts === undefined ? "" : String(msg.ts)) + "\x1f" + (msg.body || "");
+}
+
+// Mark the messages whose id would be another's too: the same words from one person in one second. The
+// earliest keeps the plain id, whichever was heard of first, and the others' exact times go into theirs. Going by the
+// time, not the urn, one message heard of under two urns stays one.
+function bentoLiMarkTwins(records) {
+  var earliest = Object.create(null);
+  function key(m) { return m.cid + "\x1f" + bentoLiIdSeed(m); }
+  records.forEach(function (m) {
+    var k = key(m);
+    if (!(earliest[k] <= m.ms)) earliest[k] = m.ms;
+  });
+  records.forEach(function (m) { m.twin = earliest[key(m)] !== m.ms; });
+}
+
 // One message in an observed conversation (prefix "M"), from a bentoLiParseMessages record plus the
-// conversation's COUNTERPARTS (array, self excluded), group flag and chip. Null for an empty body. The id is seeded on the sender, the ts, and the body, so it is stable
-// across re-observations and distinct per message. The row contract:
+// conversation's COUNTERPARTS (array, self excluded), group flag and chip. Null for an empty body. Its id is stable
+// across re-observations and distinct per message (bentoLiIdSeed, bentoLiMarkTwins). The row contract:
 //   from_name    : "LinkedIn" for a line LinkedIn itself wrote, "me" when Scott sent it, else the sender's real display name (msg.senderName, mapped
 //                  from the sender id) -- NOT the counterpart list.
 //   from_address : "self" for Scott's own message, else "".
@@ -711,7 +734,7 @@ function bentoLiMessageRow(msg, counterparts, group, chip) {
   return bentoLiRow({
     cid: msg.cid,
     prefix: "M",
-    idSeed: (msg.senderId || "") + "\x1f" + (msg.ts === null || msg.ts === undefined ? "" : String(msg.ts)) + "\x1f" + body,
+    idSeed: bentoLiIdSeed(msg) + (msg.twin ? "\x1f" + msg.ms : ""),
     from_name: msg.system ? "LinkedIn" : msg.outgoing ? "me" : (msg.senderName || ""),
     from_address: msg.outgoing && !msg.system ? "self" : "",
     to: cps.length ? cps.join(", ") : "me",
@@ -1035,6 +1058,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     var unread = convs.filter(function (c) { return c.unread; }).length;
     var oldest = bubbles().map(function (b) { return messages.get(b.urn); }).filter(Boolean)
       .sort(function (a, b) { return a.ts - b.ts; }).slice(0, BATCH_OLDEST);
+    bentoLiMarkTwins(Array.from(messages.values()));
     new Set(oldest.concat(Array.from(messages.values()).slice(-BATCH_HEARD))).forEach(function (record) {
       var conv = convById[record.cid];
       if (!conv) return; // who it is with isn't known yet
@@ -1046,7 +1070,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     });
     sendDiag(bentoLiScrapeDiag({
       conversations: convs.length, messages: messages.size, unread: unread, newerRows: newerRows, observed: observed,
-      sawSelfId: !!selfId, selfProven: selfProven, parseFailures: parseFailures
+      sawSelfId: !!selfId, selfProven: selfProven, parseFailures: parseFailures + bentoLiWalk.failures
     }));
     var inboxIds = bentoLiInboxIds(convs, openConvId());
     if (inboxIds.length) postInboxTruth(inboxIds);

@@ -435,6 +435,12 @@ test("messageRow: null for an empty body or missing cid; id stable and distinct 
 
 // ---- the content-free diagnostic ---------------------------------------------------------------------
 
+test("walk: a node its reader can't take is counted", () => {
+  const before = walk.failures;
+  walk({ a: { bad: true }, b: { bad: false } }, (node) => { if (node.bad) throw new Error("unreadable"); });
+  assert.equal(walk.failures, before + 1);
+});
+
 test("scrapeDiag: counts and flags only -- no name, text or urn anywhere", () => {
   assert.deepEqual(scrapeDiag({ conversations: 3, messages: 7, unread: 2, observed: { realtime: 4 }, sawSelfId: "ACoAAself", selfProven: true }), {
     type: "linkedin-scrape", conversations: 3, messages: 7, unread: 2, newerRows: 0, parseFailures: 0, heard_realtime: 4,

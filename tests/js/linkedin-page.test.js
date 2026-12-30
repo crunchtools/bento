@@ -953,6 +953,25 @@ test("a job's answer says whether he used the tab meanwhile", async () => {
   assert.equal(job().touched, true);
 });
 
+test("two identical messages in one second are both kept, whichever is heard of first", async () => {
+  const at = START - 5000;
+  const twins = [message("2-ann==", "t1", "ann", "Ha", at), message("2-ann==", "t2", "ann", "Ha", at + 300)];
+  const ids = async (order) => {
+    const page = await openPage();
+    for (const twin of order) {
+      page.emit("messages", { data: { elements: [twin] } });
+      await page.pass(5000);
+    }
+    return page.rows("2-ann==", "M").filter((r) => r.body_text === "Ha").map((r) => r.source_message_id).sort();
+  };
+  const [alone] = await ids([twins[1]]);
+  const both = await ids(twins);
+  assert.equal(both.length, 2);
+  assert.ok(both.includes(alone), "one of them keeps the id it has when it is the only one");
+  assert.deepEqual(await ids([twins[1], twins[0]]), both);
+  assert.equal((await ids([twins[0], message("2-ann==", "t1-again", "ann", "Ha", at)])).length, 1, "one message under two names");
+});
+
 test("the marks of earlier builds are cleared away", async () => {
   const page = await longPage(20);
   Object.assign(page.store, { bentoLinkedinWalked: { "2-bob==": 9e9 }, bentoLinkedinCollected: { "2-bob==": 9e9 },
