@@ -1205,7 +1205,7 @@ const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.
 // A worker over ``tabs`` ({id, on: platform, ...Chrome's own fields}). ``log`` has what was asked of Chrome;
 // ``stays`` keeps a reloaded tab asleep; ``clicked`` wakes a tab between the look and the reload.
 function tabWorker(tabs, { stays, clicked } = {}) {
-  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], timers: [], created: 0 };
+  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], timers: [], asked: [], created: 0 };
   const noop = () => undefined;
   const listener = { addListener: noop };
   const session = {};
@@ -1241,6 +1241,7 @@ function tabWorker(tabs, { stays, clicked } = {}) {
       },
       sendMessage: (id, message, cb) => { if (message.type === "BENTO_SLACK_LIGHT") log.slack.push([id, message.type]);
         if (message.type === "BENTO_KEEP_RUNNING") log.running.push(id);
+        log.asked.push([id, message.type]);
         if (cb) cb({ ok: true }); },
       create: () => { log.created += 1; },
     },
@@ -1257,9 +1258,21 @@ function tabWorker(tabs, { stays, clicked } = {}) {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
-  return { worker: context, log, alarm: () => alarm({ name: "bento-periodic-sync" }), update: () => installed({ reason: "update" }),
+  return { worker: context, log, alarm: (name = "bento-periodic-sync") => alarm({ name }), update: () => installed({ reason: "update" }),
     ready: (tab) => heard.forEach((fn) => fn({ type: "BENTO_PAGE_READY" }, { tab: { url: TAB_URLS[tab.on], ...tab } }, noop)) };
 }
+
+test("once a minute the Google Messages tab alone is asked to look, and is never woken, moved or poked to walk", async () => {
+  const tabs = Object.keys(TAB_URLS).map((on, i) => ({ id: i + 1, on, active: false, discarded: false, status: "complete" }));
+  const { log, alarm } = tabWorker(tabs);
+  await new Promise(setImmediate);
+  log.asked.length = 0; // what a starting worker asks
+  alarm("bento-messages-look");
+  await new Promise(setImmediate);
+  assert.deepEqual(log.asked, [[tabs.find((t) => t.on === "messages").id, "BENTO_LOOK_MESSAGES"]]);
+  assert.deepEqual([log.updates, log.reloads, log.created], [[], [], 0]);
+});
+
 const tendAll = (worker) => Promise.all(Object.keys(TAB_URLS).map((platform) => worker.tendTabs(platform, true)));
 const RELOADABLE = ["gmail", "slack", "messenger"];
 

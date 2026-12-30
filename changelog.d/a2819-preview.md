@@ -1,0 +1,2 @@
+Fixed
+Google Messages: a new text shows in Bento sooner. Bento missed a text, or a chat read on the phone, when Google Messages only changed the words or the unread mark of a chat already in its list, and picked it up at the next five-minute check. It now watches for those changes and reads the list about a second later, and looks at it once a minute besides. No chat is opened for this, and nothing is marked read.
