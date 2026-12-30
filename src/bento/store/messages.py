@@ -464,10 +464,11 @@ class MessagesMixin(_Base):
                 reactions = normalize_reactions(projected.reactions)
                 if not reactions and existing is not None and not message.reactions_read:
                     reactions = str(existing["reactions"])
-                elif reactions and existing is not None:
+                elif reactions and existing is not None and not (message.source == "slack" and message.reactions_read):
                     # A scrape reports only aggregate counts, no ownership. Carry Scott's own 'mine' flag across
                     # from the stored set so an overwrite doesn't forget his reaction (a2795 C02 / r5090156736);
-                    # an emoji gone from the scrape still clears (the authoritative read wins).
+                    # an emoji gone from the scrape still clears (the authoritative read wins). Slack says
+                    # whose each one is, so an authoritative read there keeps the scrape's own flag.
                     reactions = preserve_own_reactions(reactions, str(existing["reactions"]))
                 # Conversation chip ('#channel'/'DM'/'Group DM'/''): preserve-on-empty like the rest.
                 chip = _keep(projected.chip, existing, "chip")

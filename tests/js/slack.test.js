@@ -1,14 +1,21 @@
 "use strict";
 
-// Unit tests for the Slack DOM scraper's self-DM recipient rule (a2813). The content script's browser
-// wiring is guarded off under node (no window), so only the pure helper runs here. The implementation
-// is the source of truth. This is the path Prime's live test exercised: a message typed into the open
-// Slack tab is scraped from the DOM, NOT through the web-API toLineFor path, so it needs its own rule.
+// Unit tests for the Slack content script's pure helpers (the browser wiring is guarded off under node,
+// so only the pure helpers run; the implementation is the source of truth): the self-DM recipient rule
+// (a2813), scraped from the open Slack tab, and bentoSlackThreadGuard, the check that stops a reply
+// posting into the wrong conversation.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { selfDmTo } = require("../../extension/chrome/slack-content.js");
+const {
+  selfDmTo,
+  threadGuard,
+  rowUnread,
+  wantsThread,
+  textLanded,
+  stageError,
+} = require("../../extension/chrome/slack-content.js");
 
 test("selfDmTo: a self-DM titled '<name> (you)' addresses the line to me", () => {
   assert.equal(selfDmTo("dm", "Jordan Example (you)", "Jordan Example"), "me");
@@ -36,4 +43,680 @@ test("selfDmTo: a channel or group DM is never a self-DM, whatever its title", (
 test("selfDmTo: missing title or self name yields no recipient (no false positive)", () => {
   assert.equal(selfDmTo("dm", "", "Jordan Example"), "");
   assert.equal(selfDmTo("dm", "Jordan Example", ""), "");
+});
+
+const ROOT = "1735241234.001200";
+const DM = "D0ABC123";
+const CHAN = "C0XYZ789";
+
+test("empty slack_channel skips the check (older drafts)", () => {
+  // No conversation named: fall back to the workspace match the caller already did.
+  assert.equal(threadGuard("", null, null), "");
+  assert.equal(threadGuard("", ROOT, DM), "");
+});
+
+test("a channel-thread ts proceeds only when that exact thread is open", () => {
+  assert.equal(threadGuard(ROOT, ROOT, CHAN), "");
+});
+
+test("a ts refuses when no thread pane is open", () => {
+  assert.equal(threadGuard(ROOT, null, CHAN), "open the Slack thread before sending");
+});
+
+test("a ts refuses when a DIFFERENT thread is open (never posts to the wrong thread)", () => {
+  assert.equal(
+    threadGuard(ROOT, "1735240000.000100", CHAN),
+    "open the Slack thread before sending",
+  );
+});
+
+test("a conversation id proceeds only when that conversation is open", () => {
+  assert.equal(threadGuard(DM, null, DM), "");
+  assert.equal(threadGuard(CHAN, null, CHAN), "");
+});
+
+test("a conversation id refuses when a DIFFERENT conversation is open", () => {
+  assert.equal(
+    threadGuard(DM, null, "D0OTHER99"),
+    "open the Slack conversation before sending",
+  );
+});
+
+test("a conversation id refuses when nothing is open", () => {
+  assert.equal(threadGuard(DM, null, ""), "open the Slack conversation before sending");
+});
+
+test("a ts draft is never satisfied by an open conversation id (and vice versa)", () => {
+  // The open page is the DM D0ABC123, but the draft wants a channel thread ts: no thread pane -> refuse.
+  assert.equal(threadGuard(ROOT, null, DM), "open the Slack thread before sending");
+  // The open page is a thread (root ts), but the draft wants a DM: the conversation id doesn't match.
+  assert.equal(threadGuard(DM, ROOT, ""), "open the Slack conversation before sending");
+});
+
+// --- the send helpers ------------------------------------------------------------------------------
+
+test("wantsThread: a root ts names a thread, a conversation id or nothing does not", () => {
+  assert.equal(wantsThread(ROOT), true);
+  assert.equal(wantsThread(DM), false);
+  assert.equal(wantsThread(""), false);
+});
+
+test("textLanded: Slack redrawing the text (paragraphs, bullets, emoji images) still counts", () => {
+  assert.equal(textLanded("hello there\nsecond line", "hello there\n\nsecond line\n", true), true);
+  assert.equal(textLanded("- one\n- two", "one\ntwo", true), true);
+  assert.equal(textLanded("nice :tada: work", "nice  work", true), true);
+  assert.equal(textLanded("\u{1F44D}", "", true), true); // a lone emoji is drawn as an image, no text
+});
+
+test("textLanded: half the text, extra text or an empty composer does not", () => {
+  assert.equal(textLanded("hello there", "hello", true), false);
+  assert.equal(textLanded("hello there", "my own words hello there", true), false);
+  assert.equal(textLanded("hello there", "", false), false);
+  assert.equal(textLanded("\u{1F44D}", "", false), false);
+});
+
+test("stageError: only a send whose button was pressed says to check Slack first", () => {
+  assert.match(stageError("open"), /nothing was sent/);
+  assert.match(stageError("typed"), /nothing was sent/);
+  assert.match(stageError("pressed"), /check Slack before retrying/);
+});
+
+// --- the content script on a fake Slack page ---------------------------------------------------------
+
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const SOURCE = fs.readFileSync(path.join(__dirname, "../../extension/chrome/slack-content.js"), "utf8");
+
+// Just enough DOM for the selectors the script uses: tag, .class, [attr], [attr="v"], [attr*="v"], commas
+// and descendants.
+class Node {
+  constructor(attrs, children) {
+    this.attrs = attrs || {};
+    this.tagName = (this.attrs.tag || "div").toUpperCase();
+    this.className = this.attrs.class || "";
+    this.children = [];
+    this.parentElement = null;
+    this.ownText = this.attrs.text || "";
+    (children || []).forEach((c) => this.append(c));
+  }
+  append(child) { child.parentElement = this; this.children.push(child); return child; }
+  remove() {
+    this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+    this.parentElement = null;
+  }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  get textContent() { return this.ownText + this.children.map((c) => c.textContent).join(""); }
+  get innerText() { return this.textContent; }
+  get childNodes() { return this.children; }
+  get isConnected() { let n = this; while (n.parentElement) n = n.parentElement; return !!n.isRoot; }
+  contains(other) { for (let n = other; n; n = n.parentElement) if (n === this) return true; return false; }
+  matchesOne(compound) {
+    return (compound.match(/\[[^\]]+\]|\.[\w-]+|^[\w-]+/g) || []).every((part) => {
+      if (part[0] === ".") return this.className.split(/\s+/).includes(part.slice(1));
+      if (part[0] !== "[") return this.tagName === part.toUpperCase();
+      const [, name, op, value] = part.match(/^\[([\w-]+)(\*?=)?["']?([^"'\]]*)["']?\]$/);
+      const got = this.getAttribute(name);
+      if (got === null) return false;
+      return !op || (op === "=" ? got === value : got.includes(value));
+    });
+  }
+  matches(selector) {
+    return selector.split(",").some((one) => {
+      const chain = one.trim().split(/\s+/);
+      if (!this.matchesOne(chain.pop())) return false;
+      let up = this.parentElement;
+      while (chain.length && up) { if (up.matchesOne(chain[chain.length - 1])) chain.pop(); up = up.parentElement; }
+      return !chain.length;
+    });
+  }
+  querySelectorAll(selector) {
+    return this.children.flatMap((c) => (c.matches(selector) ? [c] : []).concat(c.querySelectorAll(selector)));
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+// One composer as Slack draws it: the editor, and its own send button beside it.
+function composer(name, sent) {
+  const editor = new Node({ contenteditable: "true" });
+  const button = new Node({ tag: "button", "data-qa": "texty_send_button", "aria-disabled": "true" });
+  button.click = () => { sent.push({ composer: name, text: editor.ownText }); editor.ownText = ""; };
+  return { editor, button, el: new Node({}, [new Node({ "data-qa": "message_input" }, [editor]), button]) };
+}
+
+class FakeMouseEvent { constructor(type) { this.type = type; } }
+// An input whose own ``value`` setter is the one React listens behind.
+class FakeInput extends Node {
+  get value() { return this.typed || ""; }
+  set value(v) { this.typed = v; }
+}
+
+// A Slack tab showing CHAN, optionally with a thread open. ``mutate(fn)`` changes the page and tells the
+// script's observers, as Slack redrawing would.
+function slackPage(opts) {
+  const o = Object.assign({ conv: CHAN, threadRoot: null, account: "E0GRID01", enableButtons: true }, opts);
+  const sent = [];
+  const main = composer("conversation", sent);
+  const pane = composer("thread", sent);
+  const root = new Node({}, [main.el]);
+  root.isRoot = true;
+  const openThread = (ts) => root.append(new Node({ "data-qa": "threads_flexpane" }, [
+    new Node({ "data-qa": "message_container", "data-ts": ts }), pane.el]));
+  if (o.threadRoot) openThread(o.threadRoot);
+  if (o.sidebar) root.append(o.sidebar);
+  const observers = new Set();
+  const listeners = [];
+  const relayed = [];
+  const windowListeners = {};
+  let focused = null;
+  let started = null;
+  [main, pane].forEach((c) => { c.editor.focus = () => { focused = c; }; });
+  const document = {
+    title: "general", documentElement: root, hasFocus: () => !!o.focused,
+    querySelector: (sel) => root.querySelector(sel),
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    execCommand: (cmd, _ui, value) => {
+      if (cmd === "insertText") focused.editor.ownText = o.garble ? value.slice(0, 3) : value;
+      if (cmd === "delete") focused.editor.ownText = "";
+      if (o.enableButtons) focused.button.attrs["aria-disabled"] = focused.editor.ownText ? "false" : "true";
+    },
+  };
+  const location = { pathname: "/client/E0GRID01/" + o.conv, host: "app.slack.com" };
+  const window = {
+    innerWidth: o.unshown ? 0 : 1280, innerHeight: o.unshown ? 0 : 800,
+    localStorage: { getItem: () => JSON.stringify({ lastActiveTeamId: "T0TEAM01", teams: { T0TEAM01: { name: "Example" } } }) },
+    Bento: {
+      MAX_ROWS: 200,
+      q: (r, sel) => (r ? r.querySelector(sel) : null),
+      attr: (el, name) => (el && el.getAttribute(name)) || "",
+      text: (el) => (el ? el.textContent.trim() : ""),
+      start: (_source, scrape) => { started = scrape; },
+    },
+    BentoSlackApi: o.api,
+    addEventListener: (type, fn) => { windowListeners[type] = fn; },
+  };
+  const chrome = { runtime: {
+    onMessage: { addListener: (fn) => listeners.push(fn) },
+    sendMessage: (m) => { relayed.push(m); }, lastError: undefined,
+  } };
+  class MutationObserver {
+    constructor(fn) { this.fn = fn; }
+    observe() { observers.add(this); }
+    disconnect() { observers.delete(this); }
+  }
+  vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, MutationObserver, MouseEvent: FakeMouseEvent,
+    Event: FakeMouseEvent, HTMLInputElement: FakeInput }));
+  const page = {
+    main, pane, sent, observers, location, openThread, relayed, root, use: (e) => windowListeners.keydown(e),
+    mutate: (fn) => { fn(); [...observers].forEach((ob) => ob.fn()); },
+    tell: (message) => { let reply; listeners.forEach((fn) => fn(message, {}, (r) => { reply = r; })); return reply; },
+    listen: (message, respond) => listeners.forEach((fn) => fn(message, {}, respond)),
+    send: (draft, deadline) => {
+      const got = { reply: null };
+      listeners.forEach((fn) => fn({ type: "BENTO_SEND_SLACK", deadline,
+        draft: Object.assign({ id: 1, account: o.account, body: "hello there" }, draft) }, {}, (r) => { got.reply = r; }));
+      return got;
+    },
+    scrape: () => started(),
+  };
+  return page;
+}
+
+test("send: a thread reply goes in the THREAD's composer, never the channel's beside it", () => {
+  const page = slackPage({ threadRoot: ROOT });
+  const got = page.send({ slack_channel: ROOT });
+  page.mutate(() => {});
+  assert.deepEqual(page.sent, [{ composer: "thread", text: "hello there" }]);
+  assert.equal(got.reply.ok, true);
+  assert.equal(got.reply.diag.composerCleared, 1);
+});
+
+test("send: a DM goes in the conversation's composer even with a thread open beside it", () => {
+  const page = slackPage({ conv: DM, threadRoot: ROOT });
+  page.send({ slack_channel: DM });
+  page.mutate(() => {});
+  assert.deepEqual(page.sent, [{ composer: "conversation", text: "hello there" }]);
+});
+
+test("send: waits for the thread to open, then sends once", () => {
+  const page = slackPage();
+  const got = page.send({ slack_channel: ROOT });
+  page.mutate(() => {});
+  assert.deepEqual(page.sent, []); // the channel's composer is there, and is left alone
+  page.mutate(() => page.openThread(ROOT));
+  page.mutate(() => {});
+  assert.equal(page.sent.length, 1);
+  assert.equal(got.reply.ok, true);
+  assert.equal(page.observers.size, 0);
+});
+
+test("send: a cancelled send stops watching and can never go out later", () => {
+  const page = slackPage();
+  const got = page.send({ slack_channel: ROOT });
+  assert.equal(page.observers.size, 1);
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  assert.match(got.reply.error, /nothing was sent/);
+  assert.equal(page.observers.size, 0);
+  page.mutate(() => page.openThread(ROOT));
+  assert.deepEqual(page.sent, []);
+});
+
+test("send: a cancel for another draft leaves this one running", () => {
+  const page = slackPage();
+  const got = page.send({ slack_channel: ROOT });
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 99 });
+  assert.equal(got.reply, null);
+  assert.equal(page.observers.size, 1);
+});
+
+test("send: past the worker's deadline nothing is typed or sent, even with no cancel", () => {
+  const page = slackPage({ threadRoot: ROOT });
+  const got = page.send({ slack_channel: ROOT }, Date.now() - 1);
+  assert.equal(got.reply.ok, false);
+  assert.deepEqual(page.sent, []);
+  assert.equal(page.pane.editor.ownText, "");
+});
+
+test("send: text Scott left in that conversation is never overwritten or sent", () => {
+  const page = slackPage({ conv: DM });
+  page.main.editor.ownText = "half a thought";
+  const got = page.send({ slack_channel: DM });
+  assert.match(got.reply.error, /unsent text/);
+  assert.equal(page.main.editor.ownText, "half a thought");
+  assert.deepEqual(page.sent, []);
+});
+
+test("send: text that only partly landed is not sent", () => {
+  const page = slackPage({ conv: DM, garble: true });
+  const got = page.send({ slack_channel: DM });
+  page.mutate(() => {});
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  assert.match(got.reply.error, /nothing was sent/);
+  assert.deepEqual(page.sent, []);
+});
+
+test("send: a cancel before the button is pressed takes Bento's text back out of Slack", () => {
+  const page = slackPage({ conv: DM, enableButtons: false });
+  const got = page.send({ slack_channel: DM });
+  assert.equal(page.main.editor.ownText, "hello there");
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  assert.match(got.reply.error, /nothing was sent/);
+  assert.equal(page.main.editor.ownText, "");
+});
+
+test("send: pressed but never cleared is reported as unconfirmed, not sent", () => {
+  const page = slackPage({ conv: DM });
+  page.main.button.click = () => { page.sent.push("pressed"); }; // Slack keeps the text
+  const got = page.send({ slack_channel: DM });
+  page.mutate(() => {});
+  assert.equal(got.reply, null);
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  assert.match(got.reply.error, /check Slack before retrying/);
+  assert.equal(page.sent.length, 1);
+});
+
+test("send: a vanished composer, or another conversation's empty one, is not proof of sending", () => {
+  const page = slackPage({ conv: DM });
+  page.main.button.click = () => {};
+  const got = page.send({ slack_channel: DM });
+  page.mutate(() => page.main.el.remove());
+  assert.equal(got.reply, null);
+  page.mutate(() => { page.location.pathname = "/client/E0GRID01/D0OTHER99"; });
+  assert.equal(got.reply, null);
+});
+
+test("send: another workspace fails at once, without waiting for the page to change", () => {
+  const page = slackPage({ conv: DM, account: "T0OTHER1" });
+  const got = page.send({ slack_channel: DM });
+  assert.equal(got.reply.error, "a different Slack workspace is open");
+  assert.equal(page.observers.size, 0);
+});
+
+test("send: a second draft is refused while one is in progress", () => {
+  const page = slackPage();
+  page.send({ slack_channel: ROOT });
+  const second = page.send({ id: 2, slack_channel: ROOT });
+  assert.match(second.reply.error, /still in progress/);
+});
+
+// --- the sidebar scrape ------------------------------------------------------------------------------
+
+function sidebarRow(cid, cls) {
+  return new Node({ "data-qa": "virtual-list-item" }, [
+    new Node({ class: "p-channel_sidebar__channel " + (cls || ""), "data-qa-channel-sidebar-channel-id": cid })]);
+}
+
+test("rowUnread: a class on the row or inside it, a mention badge, or the aria-label", () => {
+  const row = (attrs, children) => rowUnread(new Node(attrs, children));
+  assert.equal(row({ class: "p-channel_sidebar__channel--unread" }), true);
+  assert.equal(row({}, [new Node({ class: "p-channel_sidebar__channel p-channel_sidebar__channel--unread" })]), true);
+  assert.equal(row({}, [new Node({ "data-qa": "mention_badge" })]), true);
+  assert.equal(row({ "aria-label": "general, 2 new items" }), true);
+  assert.equal(row({ class: "p-channel_sidebar__channel", "aria-label": "general" }), false);
+});
+
+const unreadPost = (page) => plain(page.relayed.find((m) => m.type === "BENTO_SLACK_UNREAD"));
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+test("sidebar: each conversation once with its unread state, from the channel list itself", () => {
+  const sidebar = new Node({}, [
+    new Node({ "data-qa": "slack_kit_list" }, [new Node({ "data-qa": "virtual-list-item" })]), // another view's list
+    new Node({ class: "p-channel_sidebar__list" }, [
+      sidebarRow("D0AAA", "p-channel_sidebar__channel--unread"), sidebarRow("D0BBB"), sidebarRow("D0BBB"),
+      new Node({ "data-qa": "virtual-list-item" })])]); // a section heading: no conversation
+  const page = slackPage({ sidebar });
+  page.scrape();
+  assert.deepEqual(unreadPost(page), { type: "BENTO_SLACK_UNREAD", complete: true,
+    rows: [{ cid: "D0AAA", unread: true }, { cid: "D0BBB", unread: false }] });
+});
+
+test("sidebar: no channel list on the page is an incomplete read, so no dot is cleared", () => {
+  const page = slackPage();
+  page.scrape();
+  assert.deepEqual(unreadPost(page), { type: "BENTO_SLACK_UNREAD", rows: [], complete: false });
+});
+
+test("scrape: a Grid group DM the backfill has typed stays ONE conversation, not a thread per message", () => {
+  const api = { knownType: (cid) => (cid === CHAN ? "mpim" : "") };
+  const message = () => new Node({ "data-qa": "message_container", "data-ts": ROOT }, [
+    new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }), new Node({ "data-qa": "message_text", text: "hi" })]);
+  const known = slackPage({ api, sidebar: message() }).scrape().messages[0];
+  assert.equal(known.source_thread_id, CHAN);
+  assert.equal(known.chip, "Group DM");
+  const unknown = slackPage({ sidebar: message() }).scrape().messages[0];
+  assert.equal(unknown.source_thread_id, ROOT); // an ordinary channel message still stands alone
+});
+
+test("sidebar: the open conversation's row counts only when unread, as Slack always draws it read", () => {
+  const rows = (cls) => {
+    const page = slackPage({ conv: "D0AAA", sidebar: new Node({ class: "p-channel_sidebar__list" }, [sidebarRow("D0AAA", cls)]) });
+    page.scrape();
+    return unreadPost(page).rows;
+  };
+  assert.deepEqual(rows(""), []);
+  assert.deepEqual(rows("p-channel_sidebar__channel--unread"), [{ cid: "D0AAA", unread: true }]);
+});
+
+// --- marking a conversation read or unread --------------------------------------------------------------
+
+// A message whose toolbar is drawn on hover and whose menu opens on click, as Slack's do.
+function menuMessage(page, clicks, label) {
+  const content = new Node({ "data-qa": "message_content" });
+  const el = page.root.append(new Node({ "data-qa": "message_container" }, [content]));
+  const item = (qa, text) => {
+    const node = new Node({ "data-qa": qa, text });
+    node.click = () => { clicks.push(qa); menu.remove(); };
+    return node;
+  };
+  const menu = new Node({ role: "menu" }, [item("mark_unread", label || "Mark unreadU"), item("delete_message", "Delete message")]);
+  const more = new Node({ "data-qa": "more_message_actions" });
+  more.click = () => page.root.append(menu);
+  content.dispatchEvent = (e) => { if (e.type === "mouseover") el.append(more); };
+  return el;
+}
+const mark = (page, read, deadline) => {
+  const got = { reply: null };
+  page.listen({ type: "BENTO_SLACK_MARK", cid: DM, read, deadline }, (r) => { got.reply = r; });
+  return got;
+};
+
+test("mark unread: the newest message's own Mark unread item is clicked, and only that", () => {
+  const page = slackPage({ conv: DM });
+  const clicks = [];
+  menuMessage(page, []); // an older message, never touched
+  menuMessage(page, clicks);
+  const got = mark(page, false);
+  for (let i = 0; i < 4; i++) page.mutate(() => {});
+  assert.deepEqual(clicks, ["mark_unread"]);
+  assert.equal(got.reply.ok, true);
+  assert.equal(page.observers.size, 0);
+});
+
+test("mark unread: a control that isn't labelled Mark unread is never clicked", () => {
+  const page = slackPage({ conv: DM });
+  const clicks = [];
+  menuMessage(page, clicks, "Delete message");
+  const got = mark(page, false);
+  for (let i = 0; i < 4; i++) page.mutate(() => {});
+  assert.deepEqual(clicks, []);
+  assert.equal(got.reply.ok, false);
+});
+
+test("mark: nothing is touched until the right conversation is open, or after the deadline", () => {
+  const page = slackPage(); // showing CHAN
+  const clicks = [];
+  menuMessage(page, clicks);
+  const waiting = mark(page, false);
+  page.mutate(() => {});
+  assert.equal(waiting.reply, null);
+  const late = slackPage({ conv: DM });
+  menuMessage(late, clicks);
+  assert.equal(mark(late, false, Date.now() - 1).reply.ok, false);
+  assert.deepEqual(clicks, []);
+});
+
+test("mark read: done once the open conversation's row stops being unread", () => {
+  const row = sidebarRow(DM, "p-channel_sidebar__channel--unread");
+  const page = slackPage({ conv: DM, sidebar: row });
+  menuMessage(page, []);
+  const got = mark(page, true);
+  assert.equal(got.reply, null);
+  page.mutate(() => { row.children[0].className = "p-channel_sidebar__channel"; });
+  assert.equal(got.reply.ok, true);
+});
+
+test("look: reports the row's state, and busy only while Scott himself is using the tab", () => {
+  const sidebar = () => new Node({ class: "p-channel_sidebar__list" }, [sidebarRow(DM, "p-channel_sidebar__channel--unread")]);
+  const look = (page, cid) => plain(page.tell({ type: "BENTO_SLACK_LOOK", cid: cid || DM }));
+  const page = slackPage({ sidebar: sidebar(), focused: true });
+  assert.deepEqual(look(page), { open: false, unread: true, sized: true, reading: false, busy: false });
+  assert.equal(look(page, "D0OTHER99").unread, null);
+  page.use({ isTrusted: false }); // Bento's own typing is not use
+  assert.equal(look(page).busy, false);
+  page.use({ isTrusted: true });
+  assert.equal(look(page).busy, true);
+  const background = slackPage({ sidebar: sidebar(), focused: false });
+  background.use({ isTrusted: true });
+  assert.equal(look(background).busy, false);
+  assert.equal(look(slackPage({ unshown: true })).sized, false);
+  assert.equal(look(slackPage({ api: { reading: () => true } })).reading, true);
+});
+
+// --- reactions ------------------------------------------------------------------------------------------
+
+function pillNode(name, mine, clicks) {
+  const pill = new Node({ tag: "button", "data-qa": "reactji", class: "c-reaction", "aria-pressed": mine ? "true" : "false" },
+    [new Node({ tag: "img", class: "c-emoji", "data-stringify-emoji": name })]);
+  pill.click = () => { clicks.push("pill"); pill.attrs["aria-pressed"] = pill.attrs["aria-pressed"] === "true" ? "false" : "true"; };
+  return pill;
+}
+// A message Slack can react on: hover draws the toolbar, its button the picker, a search the emoji (with a
+// near-miss first), and picking one adds Scott's pill.
+function reactableMessage(page, clicks, pills) {
+  const content = new Node({ "data-qa": "message_content" });
+  const bar = new Node({ class: "c-reaction_bar" }, pills || []);
+  const el = page.root.append(new Node({ "data-qa": "message_container", "data-ts": ROOT }, [content, bar]));
+  const add = new Node({ "data-qa": "add_reaction" });
+  content.dispatchEvent = (e) => { if (e.type === "mouseover") el.append(add); };
+  add.click = () => {
+    const search = new FakeInput({ "data-qa": "emoji_picker_input" });
+    const picker = page.root.append(new Node({ "data-qa": "emoji-picker" }, [search]));
+    search.dispatchEvent = () => ["tada1", search.value].forEach((name) => {
+      const item = picker.append(new Node({ "data-qa": "emoji_list_item", "data-name": name }));
+      item.click = () => { clicks.push(name); picker.remove(); bar.append(pillNode(":" + name + ":", true, clicks)); };
+    });
+  };
+  return el;
+}
+const react = (page, want) => {
+  const got = { reply: null };
+  page.listen(Object.assign({ type: "BENTO_SLACK_REACT", cid: DM, root: "", ts: ROOT, name: "tada", remove: false }, want),
+    (r) => { got.reply = r; });
+  for (let i = 0; i < 6; i++) page.mutate(() => {});
+  return got.reply;
+};
+
+test("react: a new emoji is picked by its exact name, once", () => {
+  const page = slackPage({ conv: DM });
+  const clicks = [];
+  reactableMessage(page, clicks);
+  assert.equal(react(page).ok, true);
+  assert.deepEqual(clicks, ["tada"]);
+  assert.equal(page.observers.size, 0);
+});
+
+test("react: an emoji someone else used is joined, and his own removed, by its pill", () => {
+  for (const [mine, remove] of [[false, false], [true, true]]) {
+    const page = slackPage({ conv: DM });
+    const clicks = [];
+    reactableMessage(page, clicks, [pillNode(":tada::skin-tone-3:", mine, clicks)]);
+    assert.equal(react(page, { remove }).ok, true);
+    assert.deepEqual(clicks, ["pill"]);
+  }
+});
+
+test("react: already as asked is left alone, so asking twice never undoes it", () => {
+  const clicks = [];
+  const has = slackPage({ conv: DM });
+  reactableMessage(has, clicks, [pillNode(":tada:", true, clicks)]);
+  assert.equal(react(has).ok, true);
+  const hasNot = slackPage({ conv: DM });
+  reactableMessage(hasNot, clicks, [pillNode(":tada:", false, clicks)]); // someone else's stays
+  assert.equal(react(hasNot, { remove: true }).ok, true);
+  assert.deepEqual(clicks, []);
+});
+
+test("react: nothing is touched on another conversation, another thread, or with an unknown emoji", () => {
+  const clicks = [];
+  const elsewhere = slackPage(); // showing CHAN
+  reactableMessage(elsewhere, clicks);
+  assert.equal(react(elsewhere), null);
+  const wrongThread = slackPage({ conv: DM, threadRoot: "1735240000.000100" });
+  reactableMessage(wrongThread, clicks);
+  assert.equal(react(wrongThread, { root: "1735240000.000900" }), null);
+  const unknown = slackPage({ conv: DM });
+  reactableMessage(unknown, clicks);
+  assert.equal(react(unknown, { name: undefined }).ok, false);
+  assert.deepEqual(clicks, []);
+});
+
+// A tab that has never been shown, as read from one (a2805): the conversation is drawn, but the thread pane holds only
+// its frame and body: no list, no message and no composer.
+function unshownPage(opts) {
+  const page = slackPage(Object.assign({ conv: DM, unshown: true }, opts));
+  page.root.append(new Node({ "data-qa": "threads_flexpane" }, [new Node({ "data-qa": "flexpane_body" }, [new Node({})])]));
+  return page;
+}
+
+test("react: in a tab never shown, a message that isn't in a thread is reached in its conversation", () => {
+  const page = unshownPage();
+  const clicks = [];
+  reactableMessage(page, clicks);
+  assert.equal(react(page, { root: ROOT }).ok, true);
+  assert.deepEqual(clicks, ["tada"]);
+});
+
+test("react: the conversation's copy is used over the pane's, and the pane's when there is no other", () => {
+  const paneCopy = (page, clicks) => {
+    const el = reactableMessage(page, clicks);
+    el.remove();
+    page.root.append(new Node({ "data-qa": "threads_flexpane" })).append(el);
+  };
+  for (const both of [true, false]) {
+    const page = slackPage({ conv: DM });
+    const [inPane, inConversation] = [[], []];
+    paneCopy(page, inPane);
+    if (both) reactableMessage(page, inConversation);
+    assert.equal(react(page, { root: ROOT }).ok, true);
+    assert.deepEqual([inPane, inConversation], both ? [[], ["tada"]] : [["tada"], []]);
+  }
+});
+
+test("react: a thread's reply is never looked for outside its thread", () => {
+  const page = unshownPage();
+  const clicks = [];
+  reactableMessage(page, clicks); // also shown in the conversation
+  assert.equal(react(page, { root: "1735240000.000100" }), null);
+  assert.deepEqual(clicks, []);
+});
+
+test("react: an emoji picker that never opens is told apart from a toolbar that never came", () => {
+  for (const toolbar of [true, false]) {
+    const page = unshownPage();
+    const el = reactableMessage(page, []);
+    if (!toolbar) el.children[0].dispatchEvent = () => {};
+    const got = { reply: null };
+    page.listen({ type: "BENTO_SLACK_REACT", id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { got.reply = r; });
+    const add = el.querySelector('[data-qa="add_reaction"]');
+    if (add) add.click = () => {};
+    for (let i = 0; i < 6; i++) page.mutate(() => {});
+    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
+    assert.deepEqual(plain(got.reply.diag), { messageFound: 1, toolbarShown: toolbar ? 1 : 0, pickerOpened: 0, reacted: 0 });
+  }
+});
+
+test("react: a message Slack draws anew is pointed at again", () => {
+  const page = slackPage({ conv: DM });
+  const clicks = [];
+  const first = reactableMessage(page, clicks);
+  first.children[0].dispatchEvent = () => {}; // its toolbar never comes
+  const got = { reply: null };
+  page.listen({ type: "BENTO_SLACK_REACT", id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { got.reply = r; });
+  page.mutate(() => { first.remove(); reactableMessage(page, clicks); });
+  for (let i = 0; i < 6; i++) page.mutate(() => {});
+  assert.equal(got.reply.ok, true);
+  assert.deepEqual(clicks, ["tada"]);
+});
+
+test("calling off an action leaves a send with the same number running, and the other way round", () => {
+  for (const job of ["send", "act"]) {
+    const page = slackPage({ conv: DM });
+    const send = page.send({ slack_channel: ROOT }); // waits for a thread that isn't open; draft 1
+    const act = { reply: null };
+    page.listen({ type: "BENTO_SLACK_REACT", id: 1, cid: DM, root: ROOT, ts: ROOT, name: "tada" }, (r) => { act.reply = r; });
+    page.tell({ type: "BENTO_CANCEL_SLACK", job, id: 1 });
+    assert.deepEqual([send.reply === null, act.reply === null], [job === "act", job === "send"]);
+  }
+});
+
+test("react and mark: called off, it says how far it got and never clicks again", () => {
+  for (const type of ["BENTO_SLACK_REACT", "BENTO_SLACK_MARK"]) {
+    const page = unshownPage();
+    const clicks = [];
+    const replies = [];
+    page.listen({ type, id: 5, cid: DM, root: ROOT, ts: ROOT, name: "tada", read: false }, (r) => replies.push(plain(r)));
+    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 4 }); // another job's
+    assert.equal(replies.length, 0);
+    page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
+    assert.deepEqual([replies.length, replies[0].ok, replies[0].calledOff, page.observers.size], [1, false, true, 0]);
+    reactableMessage(page, clicks); // Slack draws it at last
+    for (let i = 0; i < 6; i++) page.mutate(() => {});
+    assert.deepEqual([clicks, replies.length], [[], 1]);
+  }
+});
+
+test("send: a thread reply in a tab never shown types nothing, least of all in the conversation's composer", () => {
+  const page = unshownPage({ conv: CHAN });
+  const got = page.send({ slack_channel: ROOT });
+  page.mutate(() => {});
+  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  assert.deepEqual([got.reply.ok, page.main.editor.ownText, page.sent], [false, "", []]);
+  assert.match(got.reply.error, /nothing was sent/);
+});
+
+test("scrape: reactions say which are Scott's, and that they are all of them", () => {
+  const page = slackPage({ conv: DM });
+  reactableMessage(page, [], [pillNode(":tada:", true, []), pillNode(":eyes:", false, [])])
+    .append(new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }));
+  const message = plain(page.scrape().messages[0]);
+  assert.deepEqual(message.reactions, [{ emoji: ":tada:", count: 1, mine: true }, { emoji: ":eyes:", count: 1 }]);
+  assert.equal(message.reactions_read, true);
+});
+
+test("scrape: a message Slack is still sending is left until it has its real id (a2805)", () => {
+  const box = (ts) => new Node({ "data-qa": "message_container", "data-ts": ts }, [
+    new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }), new Node({ "data-qa": "message_text", text: "hi" })]);
+  const collected = (...boxes) => plain(slackPage({ conv: DM, sidebar: new Node({}, boxes) }).scrape().messages.map((m) => m.source_message_id));
+  assert.deepEqual(collected(box(ROOT), box("1798627727.x00002")), [ROOT]);
+  assert.deepEqual(collected(box("")), []);
 });

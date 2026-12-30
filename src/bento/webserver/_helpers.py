@@ -135,21 +135,23 @@ def _messages_removal_floor(raw: object) -> str | None:
 
 
 def _resolve_chat_removal_floor(
-    parsed: dict[str, object], source: str, removals: bool, window_floor: str | None
-) -> tuple[bool, str | None]:
+    parsed: dict[str, object], source: str, removals: bool, window_floor: str
+) -> tuple[bool, str]:
     """Resolve (removals, floor) for an inbox-truth sweep. For a DOM-scraped chat source (Messages or
-    Messenger) a removal pass must sweep only NEWER than the extension's drawn-list floor (the oldest
-    drawn conversation, rounded up), so use the newer of that and the account's window floor; when no
-    usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list. A
-    no-op for every other source."""
-    if not (removals and source in ("messages", "messenger")):
+    Messenger) a removal pass must sweep only NEWER than the extension's drawn-list floor (the
+    oldest drawn conversation, rounded up), so use the newer of that and the account's window floor; when
+    no usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list.
+    Slack sends how far back it searched, which bounds a pass the same way: the lookback may have been
+    raised since that search began, and what it never looked for must not be taken for gone. A no-op for
+    every other source."""
+    if source != "slack" and not (removals and source in ("messages", "messenger")):
         return removals, window_floor
     messages_floor = _messages_removal_floor(parsed.get("floor"))
     if messages_floor is None:
         return False, window_floor
-    if window_floor is None or messages_floor > window_floor:
-        return True, messages_floor
-    return True, window_floor
+    if messages_floor > window_floor:
+        return removals, messages_floor
+    return removals, window_floor
 
 
 def _avatar_fresh(fetched_at: str) -> bool:
@@ -375,6 +377,10 @@ def _account_json(account: Account, settings: dict[str, object]) -> dict[str, ob
         "enabled": account.enabled,
         # None = inherit the global window; 0 = all mail; N = days. The Settings page shows/edits this.
         "lookback_days": account.lookback_days,
+        # The window that applies once inheritance is resolved; the Slack history search reads this.
+        "lookback_days_effective": account.lookback_days
+        if account.lookback_days is not None
+        else settings.get("sync_window_days", 0),
         # Which reading tab opens first for this account's conversations. ``default_tab`` is the raw
         # setting ('' = inherit); ``default_tab_effective`` resolves the per-source default the UI uses.
         "default_tab": account.default_tab,
@@ -563,6 +569,14 @@ def _raw_source_labels(raw: object) -> list[str]:
         return []
     value = raw.get("source_labels")
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _unsent_slack_message(raw: object, default_source: str) -> bool:
+    """Whether an ingested message is a Slack one under an id Slack never gives a message it has (digits.digits)."""
+    if not isinstance(raw, dict) or (raw.get("source") or default_source) != "slack":
+        return False
+    given = raw.get("source_message_id")
+    return isinstance(given, str) and bool(given) and not re.fullmatch(r"\d+\.\d+", given)
 
 
 def _folded_view_label(view: str) -> str:

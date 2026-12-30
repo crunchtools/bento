@@ -525,6 +525,45 @@ class InboxMixin(_Base):
             self._conn.commit()
         return (added, removed)
 
+    def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
+        """Slack read-state from its own sidebar (the only source that knows it; the read-only web API
+        does not expose unread on Enterprise Grid). ``rows`` is each sidebar conversation the scrape saw
+        as ``(conversation_id, is_unread)``. For each, set/clear ``unread`` on every message of the
+        matching Bento thread -- ``slack:<conversation_id>`` -- so the thread row's ``MAX(unread)`` lights
+        the dot like the other sources. Keyed on the globally-unique conversation id, so the grid-vs-team
+        account id mismatch does not matter, and ONLY conversations the sidebar listed are touched (a
+        conversation scrolled out of view keeps its last-known state rather than being wrongly cleared).
+        A DM / group DM maps to one thread; a channel's thread rows are keyed by root ts, not the channel
+        id, so a channel sidebar entry simply matches nothing. Returns (lit, cleared).
+
+        A mark made in Bento and still on its way to Slack wins: until Slack has it the sidebar is simply
+        out of date, so that thread is skipped rather than flipped back."""
+        want_by_tid = [(f"slack:{cid}", 1 if is_unread else 0) for cid, is_unread in rows if cid]
+        if not want_by_tid:
+            return (0, 0)
+        lit = cleared = 0
+        with self._lock:
+            # A temp table joined into two set-based UPDATEs (one to light, one to clear), so a large
+            # sidebar is a couple of statements, not one per conversation -- the same idiom set_inbox_truth
+            # uses, and with no dynamic SQL.
+            self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_unread (tid TEXT PRIMARY KEY, want INTEGER)")
+            self._conn.executemany("INSERT OR REPLACE INTO _slack_unread (tid, want) VALUES (?, ?)", want_by_tid)
+            self._conn.execute(
+                "DELETE FROM _slack_unread WHERE tid IN (SELECT thread_id FROM actions"
+                " WHERE action IN ('read', 'unread') AND state IN ('queued', 'sent'))"
+            )
+            lit = self._conn.execute(
+                "UPDATE messages SET unread = 1 WHERE source = 'slack' AND unread <> 1"
+                " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 1)"
+            ).rowcount
+            cleared = self._conn.execute(
+                "UPDATE messages SET unread = 0 WHERE source = 'slack' AND unread <> 0"
+                " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
+            ).rowcount
+            self._conn.execute("DELETE FROM _slack_unread")
+            self._conn.commit()
+        return (lit, cleared)
+
     def set_category_truth(
         self,
         account: str,

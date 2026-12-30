@@ -92,7 +92,7 @@ def _row(store: Store, source: str) -> dict:
 @pytest.mark.parametrize(
     ("source", "account", "thread", "chip"),
     [
-        ("slack", "", "D069ERURM7S", "DM"),  # a Slack self-DM (the live case from the brief)
+        ("slack", "", "D0ABC123", "DM"),  # a Slack self-DM (the live case from the brief)
         ("messages", MESSAGES_ACCOUNT, "cid_self", "DM"),  # a Google Messages text to his own number
     ],
 )
@@ -135,7 +135,7 @@ def test_gmail_sent_to_someone_else_stays_out_of_the_inbox(store: Store) -> None
 @pytest.mark.parametrize(
     ("source", "account", "thread"),
     [
-        ("slack", "", "D069ERURM7S"),
+        ("slack", "", "D0ABC123"),
         ("messages", MESSAGES_ACCOUNT, "cid_self"),
     ],
 )

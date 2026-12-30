@@ -1,0 +1,2 @@
+Added
+Marking a Slack DM or group DM unread or read in Bento now does the same in Slack, and opening an unread one in Bento marks it read in both. Bento does it through your open Slack tab, which visits the conversation for a moment and then goes back to where it was; it waits if you are using Slack at the time. With several Slack tabs open, Bento uses one that is free, so a tab that is busy or asleep no longer holds the mark up.

@@ -109,6 +109,13 @@ test("pendingToShow: an older message with the same words does not hide a new or
   assert.equal(pendingToShow(mine, [{ body_text: "ok", timestamp: "2026-12-30T10:35:00+00:00" }]).length, 0);
 });
 
+test("pendingToShow: Slack's own way of writing a link, an & or an emoji still settles the send (a2805)", () => {
+  const mine = [{ id: "pending:1", body: "R&D <3 see https://example.com/a?b=1&c=2 \u2764\ufe0f" }];
+  const back = "R&amp;D &lt;3 see <https://example.com/a?b=1&amp;c=2> \u2764";
+  assert.deepEqual(pendingToShow(mine, [{ body_text: back }]), []);
+  assert.equal(pendingToShow(mine, [{ body_text: "R&amp;D" }]).length, 1);
+});
+
 test("failedSends: a reload puts back this thread's failed replies, and only those (a2795 M19)", () => {
   const draft = (over) => Object.assign({ id: 1, source: "messenger", kind: "reply", thread_id: "messenger:42",
     state: "draft", result: "no reply box", body: "hello", updated_at: "2026-12-30T10:00:00+00:00" }, over);
@@ -288,11 +295,11 @@ global.searchResults = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
 const { textSendsToShow, textTrouble } = require("../../web/static/app-texts.js");
-const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
+const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
-  assert.equal(buttonNamed(card, "React (coming soon)"), undefined);
+  assert.equal(buttonNamed(card, "React"), undefined);
 });
 
 test("thread card: a Messenger video is a still under a play badge that opens in Messenger, once (a2795 media)", () => {
@@ -311,9 +318,63 @@ test("thread card: a Messenger video is a still under a play badge that opens in
   assert.equal(nodes.filter((n) => n.className === "bento-message__body").length, 0);
 });
 
-test("thread card: the React button is shown for a chat message (Slack)", () => {
-  const card = renderMessageCard({ source: "slack", from_name: "Bob" }, true, false);
-  assert.ok(buttonNamed(card, "React (coming soon)"), "the Slack card should render the react icon");
+test("thread card (Slack): React offers six emoji and Reply is live", () => {
+  const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2" }, true, false);
+  for (const name of ["React", "Reply", "React \u{1F44D}", "React \u2764\uFE0F", "React \u2705"]) {
+    const button = buttonNamed(card, name);
+    assert.ok(button && !button.disabled, name);
+  }
+});
+
+test("thread card: More is greyed with its reason on every source, since there is nothing behind it", () => {
+  for (const source of ["gmail", "slack", "messenger", "messages"]) {
+    const more = buttonNamed(renderMessageCard({ source, from_name: "Bob", message_id: source + ":M1" }, true, false),
+      "More \u2014 Bento has no other actions for a single message");
+    assert.ok(more && more.disabled && /no other actions/.test(more.title), source);
+  }
+});
+
+test("thread card (Slack): a pill Bento offers is clickable, his own removes, and any other is inert", () => {
+  const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2", reactions: [
+    { emoji: "\u2764\uFE0F", count: 2, mine: true }, { emoji: ":parrot:", count: 1 }] }, true, false);
+  assert.ok(buttonNamed(card, "Remove reaction \u2764\uFE0F"));
+  assert.equal(buttonNamed(card, "React :parrot:"), undefined);
+});
+
+test("markThreadReadOnOpen: opening marks Slack read, but never Messenger", () => {
+  const saved = { all: global.allThreads, nav: global.nav, side: global.renderSidebar, view: global.applyCurrentView, fetch: global.fetch };
+  const posts = [];
+  global.renderSidebar = () => null;
+  global.applyCurrentView = () => null;
+  global.nav = { accounts: [] };
+  global.fetch = (url, opts) => { posts.push({ url, body: JSON.parse(opts.body) }); return Promise.resolve({ ok: true }); };
+  try {
+    global.allThreads = ["slack", "messenger"].map((source) =>
+      ({ thread_id: source + ":1", source, unread: true, account: "" }));
+    global.allThreads.forEach((t) => markThreadReadOnOpen(t.thread_id));
+    assert.deepEqual(global.allThreads.map((t) => t.unread), [false, true]);
+    assert.deepEqual(posts.map((p) => p.body), [{ action: "read", thread_ids: ["slack:1"] }]);
+  } finally {
+    global.allThreads = saved.all; global.nav = saved.nav; global.renderSidebar = saved.side;
+    global.applyCurrentView = saved.view; global.fetch = saved.fetch;
+  }
+});
+
+test("thread toolbar (Slack): Mark unread is greyed with its reason on a channel, live on a DM", () => {
+  const unreadIn = (chip) => {
+    global.currentThread = { thread_id: "slack:x", source: "slack", chip, messages: [{ source: "slack", chip }] };
+    return messageToolbar();
+  };
+  const greyed = buttonNamed(unreadIn("#general"),
+    "Mark unread — Slack only reports read state for DMs and group DMs, so Bento can't mark a channel unread");
+  assert.ok(greyed && greyed.disabled);
+  global.allThreads = [{ thread_id: "slack:x", unread: true }];
+  assert.ok(buttonNamed(unreadIn("#general"), greyed.getAttribute("aria-label")).disabled, "an unread channel too");
+  global.allThreads = [];
+  for (const chip of ["DM", "Group DM"]) {
+    const live = buttonNamed(unreadIn(chip), "Mark unread");
+    assert.ok(live && !live.disabled, chip);
+  }
 });
 
 function nodesWithClass(root, cls) {
@@ -334,7 +395,7 @@ test("thread card: Slack keeps the \"to …\" recipient line (the shared email-s
   // Only Google Messages drops the line; Slack and Gmail keep it, so Slack's "to <DM member>" stays.
   global.currentThread = { thread_id: "slack:t1", source: "slack", account: "", messages: [{ source: "slack" }] };
   const card = renderMessageCard(
-    { source: "slack", from_name: "Bob", recipients: { to: [{ name: "Rhenshal", address: "U123" }] } },
+    { source: "slack", from_name: "Bob", recipients: { to: [{ name: "Jparrish", address: "U123" }] } },
     true, false
   );
   assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "Slack bubbles keep the \"to …\" line");
@@ -546,6 +607,11 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
 });
 
+test("addReaction: on Slack his other reactions stay, as Slack allows several", () => {
+  assert.deepEqual(addReaction([{ emoji: "\u{1F440}", count: 1, mine: true }], "\u2705", true),
+    [{ emoji: "\u{1F440}", count: 1, mine: true }, { emoji: "\u2705", count: 1, mine: true }]);
+});
+
 test("addReaction: marks the emoji mine and replaces my previous reaction (one per person), never mutates (a2795 C02)", () => {
   // A brand-new emoji becomes mine at count 1; an existing OTHERS' pill is left as it is.
   const base = [{ emoji: "👍", count: 2 }];
@@ -680,6 +746,7 @@ test("thread card (text): Reply and React work on a real text and are greyed wit
   assert.ok(noQuote && noQuote.disabled);
   assert.ok(buttonNamed(sms, "React 😂"), "Google Messages offers reactions on SMS");
   assert.equal(controlReason("slack", "reply"), "");
+  assert.equal(controlReason("slack", "react"), "");
   for (const control of ["reply", "react"]) assert.match(controlReason("messages", control, "messages:Mc1_~get_x"), /isn't downloaded yet/);
 });
 

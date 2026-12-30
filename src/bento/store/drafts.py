@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime
@@ -18,6 +19,29 @@ if TYPE_CHECKING:
     _Base = StoreProtocol
 else:
     _Base = object
+
+# The "where to check" clause for a send that failed without a confirmation, keyed by source: each tells
+# Scott where that client's Sent/history lives. Any other source falls back to Gmail's.
+_RESEND_HINT: dict[str, str] = {
+    "gmail": "check Gmail's Sent folder before retrying",
+    "slack": "check Slack before retrying",
+    "messages": "check Google Messages before retrying",
+    "messenger": "check Messenger before retrying",
+}
+# Matches the trailing "check … before retrying" hint on any no-confirmation failure, so it can be
+# re-derived for the draft's actual source. Genuine send errors (a guard miss, "composer not cleared")
+# never end this way, so they are left untouched.
+_RESEND_HINT_RE = re.compile(r"check .*before retrying\.?$")
+
+
+def _resend_result(result: str, source: str) -> str:
+    """Re-derive a failed draft's "where to check" hint from its source, so a Slack draft never shows a
+    Gmail hint left over from before the text was source-aware (Prime live-QE). The reason that precedes
+    the hint is kept verbatim; only the trailing hint clause is corrected."""
+    m = _RESEND_HINT_RE.search(result)
+    if m is None:
+        return result
+    return result[: m.start()] + _RESEND_HINT.get(source, _RESEND_HINT["gmail"])
 
 
 class DraftsMixin(_Base):
@@ -54,6 +78,7 @@ class DraftsMixin(_Base):
         thread_id: str = "",
         gmail_thread_id: str = "",
         slack_channel: str = "",
+        slack_conv_id: str = "",
         to_addr: str = "",
         cc_addr: str = "",
         subject: str = "",
@@ -89,9 +114,9 @@ class DraftsMixin(_Base):
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
-                " slack_channel, to_addr, cc_addr, subject, body, reply_to_message_id,"
+                " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, reply_to_message_id,"
                 " state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
                     account,
                     source,
@@ -99,6 +124,7 @@ class DraftsMixin(_Base):
                     thread_id,
                     gmail_thread_id,
                     slack_channel,
+                    slack_conv_id,
                     to_addr,
                     cc_addr,
                     subject,
@@ -302,7 +328,7 @@ class DraftsMixin(_Base):
                 (
                     datetime.now(UTC).isoformat(),
                     "no report from the extension; check Google Messages before retrying",
-                    "no report from the extension; check Gmail's Sent before retrying",
+                    "no report from the extension; check whether it was sent before retrying",
                     cutoff,
                 ),
             )
@@ -323,12 +349,13 @@ class DraftsMixin(_Base):
             "thread_id": str(row["thread_id"]),
             "gmail_thread_id": str(row["gmail_thread_id"]),
             "slack_channel": str(row["slack_channel"]),
+            "slack_conv_id": str(row["slack_conv_id"]),
             "to": str(row["to_addr"]),
             "cc": str(row["cc_addr"]),
             "subject": str(row["subject"]),
             "body": str(row["body"]),
             "reply_to_message_id": str(row["reply_to_message_id"]),
             "state": str(row["state"]),
-            "result": str(row["result"]),
+            "result": _resend_result(str(row["result"]), str(row["source"])),
             "updated_at": str(row["updated_at"]),
         }

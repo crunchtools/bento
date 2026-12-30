@@ -199,7 +199,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   // Match the Slack DM by its own text, not the shared "DM" chip (the Messages DM carries one too).
   const slackRow = page
     .locator("li.bento-thread")
-    .filter({ hasText: /Rhenshal|ping on the thing|on it, sending/i })
+    .filter({ hasText: /Jparrish|ping on the thing|on it, sending/i })
     .first();
   await expect(slackRow).toBeVisible(); // the Slack DM row must actually exist
   await slackRow.click();
@@ -357,6 +357,13 @@ test("flow 6: selecting several rows and bulk-archiving removes them", async ({ 
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0 - 2);
 });
 
+test("flow 6b: the list's More button is greyed and says why", async ({ page }) => {
+  await openList(page);
+  const more = page.locator(".bento-listbar__left").getByRole("button", { name: /^More/ });
+  await expect(more).toBeDisabled();
+  await expect(more).toHaveAttribute("title", /no other actions/);
+});
+
 test("flow 7: the detail view opens at phone width", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openList(page);
@@ -430,14 +437,14 @@ test("flow 9b: Compose greys out the read-only Messages account in the From pick
 // reply (Slack posts it back into the thread). Same email-shaped header with a "to …" line (the DM
 // members), no participants row, the same toolbar, plus an "Open in Slack" link. (a2769)
 test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page }) => {
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
 
   // Same header shape as Gmail: a "to …" line naming the DM member (not the fallback "to …"), and no
   // separate participants row. Asserted on the newest card, which opens expanded — earlier cards
   // collapse and hide their "to" line (a2793).
   await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").last()).toBeVisible();
-  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Rhenshal");
+  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Jparrish");
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
   // Slack can send: bottom reply pills (Reply only — no Reply all / Forward) and a per-message Reply.
@@ -472,7 +479,7 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
 test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", async ({ page }) => {
   const openers = [
     { name: "gmail", re: null, canSend: true },
-    { name: "slack", re: /Rhenshal|ping on the thing|on it, sending/i, canSend: true },
+    { name: "slack", re: /Jparrish|ping on the thing|on it, sending/i, canSend: true },
     { name: "messages", re: /no worries, see you then|running late|Jordan/i, canSend: false },
   ];
   for (const o of openers) {
@@ -503,7 +510,7 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
 // placeholder was the bug Scott saw on channel posts and texts).
 test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no 'to' line", async ({ page }) => {
   await stabilizeOpenThread(page); // keep a background sync from collapsing the card we expand
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   const cards = page.locator("#detail-content .bento-msg");
   await expect.poll(() => cards.count()).toBe(2);
   const oldest = cards.first(); // "ping on the thing" -- collapses
@@ -550,7 +557,7 @@ test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no
 // its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded.
 test("flow 17: collapsed cards hold at mobile width", async ({ page }) => {
   await page.setViewportSize({ width: 400, height: 844 });
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   const cards = page.locator("#detail-content .bento-msg");
   await expect.poll(() => cards.count()).toBe(2);
   await expect(cards.last()).toHaveClass(/is-open/);
@@ -588,7 +595,7 @@ test("flow 13: r/a/f shortcuts respect send capability per source", async ({ pag
 
   // Slack: r opens a reply (Slack can send); a and f stay no-ops (no Slack equivalent). The follow-up
   // r in each proof confirms the handler was live, so a/f genuinely did nothing.
-  await openThreadMatching(page, /Rhenshal|ping on the thing|on it, sending/i);
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   await expectNoOp(page, "a", () => expectReplyOpens(page));
   await expectNoOp(page, "f", () => expectReplyOpens(page));
 
@@ -1121,6 +1128,30 @@ test("flow 24: closing a Gmail reply hands its last words to Gmail's Drafts, and
   await expect(page.locator("#editor-body")).toHaveValue("typed just before closing");
   await page.locator("#editor-discard").click();
   await expect.poll(async () => (await waiting()).every(([, discard]) => discard)).toBe(true);
+});
+
+// Last, because it adds a message to a conversation the flows above count.
+test("flow 18: a Slack reply shows in its thread as it is sent, then as itself (a2805)", async ({ page }) => {
+  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
+  await page.locator('#detail-view [aria-label="Reply"]').last().click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  await page.fill("#editor-body", "sent from the editor & back");
+  await page.click("#editor-send");
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+  const sending = page.locator("#detail-content .bento-msg--pending");
+  await expect(sending).toHaveCount(1);
+  await expect(sending).toContainText("sent from the editor & back");
+  await expect(sending).toContainText("Sending…");
+
+  // The extension reads it back from Slack: the message itself takes the bubble's place.
+  const ts = Date.now() / 1000;
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const resp = await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
+    source_message_id: String(ts), source_thread_id: "D0ABC456", from_name: "Scott", from_address: "self", to: "Jparrish",
+    subject: "sent from the editor", body_text: "sent from the editor &amp; back", chip: "DM", ts }] } });
+  expect((await resp.json()).stored).toBe(1);
+  await expect(sending).toHaveCount(0, { timeout: 60_000 });
+  await expect(page.locator("#detail-content .bento-msg").last()).toContainText("sent from the editor");
 });
 
 // Texting from Bento (a2819): the test plays the extension, first failing the send, then delivering it.

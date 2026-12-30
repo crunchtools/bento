@@ -29,7 +29,11 @@ from ._helpers import (
     _resolve_chat_removal_floor,
     _str_param,
     _strings,
+    _unsent_slack_message,
 )
+
+#: The floor of a read that covers all mail: older than any message.
+_ALL_TIME = "1970-01-01T00:00:00+00:00"
 
 if TYPE_CHECKING:
     from ._protocol import AppProtocol
@@ -103,6 +107,13 @@ class SyncMixin(_Base):
             return None
         return (datetime.now(UTC) - timedelta(days=days)).isoformat()
 
+    def _truth_floor_for(self, account: str, source: str) -> str:
+        """How far back a read of ``account`` speaks for: its window, or everything when that is all mail.
+        The extension reads Gmail back to the GLOBAL window whatever the account's own lookback is, so for
+        Gmail it is the newer of the two: mail older than the read looked must not be taken for gone."""
+        windows = [self._window_since_for(account), self._window_since() if source == "gmail" else None]
+        return max((window for window in windows if window), default=_ALL_TIME)
+
     def _api_sync_delta(self, query: dict[str, list[str]]) -> Response:
         """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.
 
@@ -167,6 +178,9 @@ class SyncMixin(_Base):
             return _json(400, {"error": "messages must be a list"}, origin)
         copies = self._store.gmail_copies(account)  # Bento lists the originals already
         raw_messages = [m for m in raw_messages if not (isinstance(m, dict) and str(m.get("gmail_draft_id")) in copies)]
+        # Slack's page gives a message still on its way out a made-up id; the same message comes again under its
+        # real one (digits.digits), so taking both would file it twice (a2805).
+        raw_messages = [m for m in raw_messages if not _unsent_slack_message(m, default_source)]
         try:
             messages = [IngestMessage.from_json(item, default_source) for item in raw_messages]
         except (TypeError, ValueError) as exc:
@@ -358,9 +372,9 @@ class SyncMixin(_Base):
         # extension proves membership only for the recency-ordered, fully-drawn TOP of the conversation
         # list and sends a removal floor, so only conversations newer than it are swept and older,
         # possibly virtualised ones are left alone.
-        removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._window_since_for(account))
+        removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._truth_floor_for(account, source))
         added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
-        if removals and source == "gmail" and floor:
+        if removals and source == "gmail":
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
             repushed, restored = self._store.repush_unapplied(account, seen, floor)
             if repushed or restored:
@@ -377,6 +391,30 @@ class SyncMixin(_Base):
             "full" if removals else "quick",
         )
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
+
+    def _slack_unread(self, origin: str | None, body: bytes) -> Response:
+        """Slack read-state from the extension's own sidebar scrape -- the only source that knows it, as
+        the read-only web API does not expose per-conversation unread on Enterprise Grid. Body:
+        {rows: [{cid, unread}], complete}. Only a COMPLETE read (the sidebar was actually found) is
+        applied, so a scrape that could not read the sidebar never clears the dots. Each listed
+        conversation's thread is lit or cleared; conversations the scrape did not list are left as-is."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        if parsed.get("complete") is not True:
+            return _json(200, {"applied": False, "skipped": "sidebar read incomplete"}, origin)
+        raw_rows = parsed.get("rows")
+        rows: list[tuple[str, bool]] = []
+        if isinstance(raw_rows, list):
+            for r in raw_rows:
+                cid = r.get("cid") if isinstance(r, dict) else None
+                if isinstance(cid, str) and cid:
+                    rows.append((cid, r.get("unread") is True))
+        if not rows:
+            return _json(200, {"applied": True, "lit": 0, "cleared": 0}, origin)
+        lit, cleared = self._store.set_slack_unread(rows)
+        log.info("slack-unread: %d lit, %d cleared from a %d-conversation sidebar read", lit, cleared, len(rows))
+        return _json(200, {"applied": True, "lit": lit, "cleared": cleared}, origin)
 
     def _category_truth(self, origin: str | None, body: bytes) -> Response:
         """Authoritative membership of ONE inbox category from a COMPLETE #search/category:X in:inbox
@@ -410,7 +448,7 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
         added, removed = self._store.set_category_truth(
-            account, "gmail", label_path, seen, floor=self._window_since_for(account)
+            account, "gmail", label_path, seen, floor=self._truth_floor_for(account, "gmail")
         )
         log.info(
             "category-truth %s/%s: +%d, -%d, from a %d-id sweep",
@@ -453,7 +491,7 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
         added, removed = self._store.set_label_truth(
-            account, "gmail", label_path, seen, floor=self._window_since_for(account)
+            account, "gmail", label_path, seen, floor=self._truth_floor_for(account, "gmail")
         )
         log.info(
             "label-truth %s/%s: +%d, -%d, from a %d-id sweep",
@@ -491,7 +529,8 @@ class SyncMixin(_Base):
             )
             return _json(200, {"applied": False, "skipped": "sweep incomplete"}, origin)
         seen = {f"gmail:{i}" for i in ids}
-        added, removed = self._store.set_drafts_truth(account, "gmail", seen, floor=self._window_since_for(account))
+        floor = self._truth_floor_for(account, "gmail")
+        added, removed = self._store.set_drafts_truth(account, "gmail", seen, floor=floor)
         log.info("drafts-truth %s: +%d, -%d, from a %d-id sweep", account, added, removed, len(ids))
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
 

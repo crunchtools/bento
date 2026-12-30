@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from bento.emoji import apply_own_reaction
-from bento.models import MESSAGES_REACTIONS, MESSENGER_REACTIONS
+from bento.models import MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
 
 from ._constants import (
     _GMAIL_USER_LABEL_ID,
@@ -21,7 +22,7 @@ from ._constants import (
     GMAIL_LABEL_LEARN_MAX,
     RESERVED_LABEL_PATHS,
 )
-from ._rows import _action_retry_backoff
+from ._rows import _action_retry_backoff, slack_conv_from_permalink
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -275,6 +276,15 @@ class ActionsMixin(_Base):
                 and self._messenger_thread_id(thread_id) is not None
             ):
                 state = "queued"
+            # Slack: a DM or group DM's read state is marked in Slack too, through the open Slack tab.
+            # Only a mark that changed something goes out, since each one moves that tab to the conversation.
+            if (
+                state == "local"
+                and action in ("read", "unread")
+                and self._slack_conversation_id(thread_id) is not None
+                and changed
+            ):
+                state = "queued"
             # Only the latest read mark goes out, so marking unread then read again doesn't visit the chat twice,
             # and a retried older mark can't land after a newer one.
             if state == "queued" and source in ("slack", "messenger") and action in ("read", "unread"):
@@ -351,12 +361,12 @@ class ActionsMixin(_Base):
     def queue_messenger_react(
         self, thread_id: str, source_message_id: str, emoji: str, actor: str = "web", remove: bool = False
     ) -> dict[str, Any] | None:
-        """Queue an emoji reaction to one Messenger message or Google Messages text for the extension
-        (a2795, a2819). A text's reaction is always queued and never a dry run, like sending a text: it is one
-        click on one message, and a pill that never left Bento would be a lie. For Messenger, a reaction lives
-        ONLY on Messenger -- there is no Bento-local state to change -- so this just records the action and,
-        when the mirror is on, queues it (rides dry_run until confirmed, exactly like the other Messenger
-        writes). ``remove`` queues an un-react (toggle Scott's own reaction off) rather than an add; the emoji
+        """Queue an emoji reaction to one Messenger or Slack message or Google Messages text for the extension
+        (a2795, a2805, a2819). A text's or Slack's reaction is always queued and never a dry run, like sending
+        one: it is one click on one message, and a pill that never left Bento would be a lie. For Messenger, a
+        reaction lives ONLY on Messenger -- there is no Bento-local state to change -- so this just records the
+        action and, when the mirror is on, queues it (rides dry_run until confirmed, exactly like the other
+        Messenger writes). ``remove`` queues an un-react (toggle Scott's own reaction off) rather than an add; the emoji
         still names which reaction to clear (batch 10). Returns None for an unknown emoji, a thread with no
         messages, or a thread of another source. The payload (which message, which emoji, add-or-remove) rides in
         ``undo`` for the extension to read back."""
@@ -367,12 +377,19 @@ class ActionsMixin(_Base):
                 "SELECT source, account FROM messages WHERE thread_id = ?", (thread_id,)
             ).fetchall()
             source = str(rows[0]["source"]) if rows else ""
-            offered = {"messenger": MESSENGER_REACTIONS, "messages": MESSAGES_REACTIONS}.get(source, ())
-            if emoji not in offered or not source_message_id:
+            offered = {
+                "messenger": MESSENGER_REACTIONS,
+                "messages": MESSAGES_REACTIONS,
+                "slack": SLACK_REACTIONS,
+            }.get(source, ())
+            # Where the extension finds a Slack message; {} for the other sources, None when it can't be found.
+            place = self._slack_message_place_locked(thread_id, source_message_id) if source == "slack" else {}
+            if emoji not in offered or not source_message_id or place is None:
                 return None
             full_mid = f"{source}:{source_message_id}"
             account = str(rows[0]["account"])
-            queued = source == "messages" or (messenger_mirror and self._messenger_thread_id(thread_id) is not None)
+            mirrored = messenger_mirror and self._messenger_thread_id(thread_id) is not None
+            queued = source in ("messages", "slack") or mirrored
             state = "queued" if queued else "local"
             # Local-first (Scott's rule): change the stored pill now, and stash the prior value so a mirror
             # failure restores it via _rollback_locked. The harvested bubble reconciles it on the next read. The
@@ -386,7 +403,7 @@ class ActionsMixin(_Base):
                 return None  # no such message in this thread -> nothing to react to
             prior = str(msg["reactions"])
             undo = {
-                "react": {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove)},
+                "react": {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove), **place},
                 "reactions_restore": {full_mid: prior},
             }
             cur = self._conn.execute(
@@ -397,7 +414,7 @@ class ActionsMixin(_Base):
             action_id = cur.lastrowid
             self._conn.execute(
                 "UPDATE messages SET reactions = ? WHERE message_id = ? AND thread_id = ?",
-                (apply_own_reaction(prior, emoji, remove), full_mid, thread_id),
+                (apply_own_reaction(prior, emoji, remove, source), full_mid, thread_id),
             )
             self._conn.commit()
         return {
@@ -410,6 +427,25 @@ class ActionsMixin(_Base):
             "remove": bool(remove),
             "state": state,
         }
+
+    def _slack_message_place_locked(self, thread_id: str, ts: str) -> dict[str, str] | None:
+        """Where the extension finds one Slack message: its conversation, and the thread it is in ('' when it
+        is in the conversation itself). None when that isn't known, so nothing is queued that can't land. A
+        channel thread is keyed by its root ts, so its channel comes from any permalink in it. The caller
+        holds the lock."""
+        links = {
+            str(row["message_id"]): str(row["permalink"])
+            for row in self._conn.execute(
+                "SELECT message_id, permalink FROM messages WHERE thread_id = ? AND permalink != ''", (thread_id,)
+            )
+        }
+        dm = self._slack_conversation_id(thread_id)
+        conv = dm or next(filter(None, map(slack_conv_from_permalink, links.values())), "")
+        if not conv or not re.fullmatch(r"\d+\.\d+", ts):
+            return None
+        in_thread = re.search(r"[?&]thread_ts=([\d.]+)", links.get(f"slack:{ts}", ""))
+        root = in_thread.group(1) if in_thread else ("" if dm else thread_id.removeprefix("slack:"))
+        return {"slack_conv_id": conv, "slack_root_ts": root}
 
     def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> None:
         """Queue (or merge into) a thread-level 'delabel' action that strips ``paths`` from the
@@ -696,7 +732,12 @@ class ActionsMixin(_Base):
                 entry["source_message_id"] = str(react.get("source_message_id") or "")
                 entry["emoji"] = str(react.get("emoji") or "")
                 # remove=True un-reacts (clicks Scott's own checked emoji off); default add.
-                entry["remove"] = bool(react.get("remove"))
+                # The other two are Slack's: the conversation and thread the message is in.
+                entry.update(
+                    remove=bool(react.get("remove")),
+                    slack_conv_id=str(react.get("slack_conv_id") or ""),
+                    slack_root_ts=str(react.get("slack_root_ts") or ""),
+                )
             # The Gmail ids already known for every label path the action adds or removes.
             entry["label_ids"] = {
                 p: known_ids[p] for p in (*entry.get("add_labels", []), *entry["remove_labels"]) if p in known_ids
@@ -1288,13 +1329,14 @@ class ActionsMixin(_Base):
         cutoff = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT).isoformat()
         with self._lock:
             unreported = self._conn.execute(
-                "SELECT id, account FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
+                "SELECT id, account, thread_id FROM actions WHERE state = 'sent' AND updated_at < ?", (cutoff,)
             ).fetchall()
         for row in unreported:
             # A Messages mirror action handed out but never reported is a transport/timing miss (a dropped
             # tab reply, a probe that never finished), not a refusal: hold it back to 'queued' with a
             # backoff so it retries, rather than spending a terminal try toward failed-and-rolled-back.
-            if str(row["account"]) == "messages":
+            # A Slack mark or reaction is the same: the extension looks before it clicks, so twice is harmless.
+            if str(row["account"]) == "messages" or str(row["thread_id"]).startswith("slack:"):
                 self.hold_action_not_ready(int(row["id"]))
             else:
                 self.complete_action(int(row["id"]), ok=False, error="no report from the extension")

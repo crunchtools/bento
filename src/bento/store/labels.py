@@ -625,3 +625,11 @@ class LabelsMixin(_Base):
         thread. The extension locates the conversation by this id (its /t/<id> or /e2ee/t/<id> row) in the
         open Messenger tab to mirror an archive/mark-unread back. A derived id is excluded."""
         return cls._source_id_behind(thread_id, "messenger")
+
+    @classmethod
+    def _slack_conversation_id(cls, thread_id: str) -> str | None:
+        """The Slack conversation id behind a DM or group DM's Bento thread id, or None for anything else.
+        A channel thread is keyed by its root ts (it holds a "."), and Slack keeps read state for a whole
+        channel, not for one of its threads, so there is nothing there to mark."""
+        conv = cls._source_id_behind(thread_id, "slack")
+        return conv if conv and "." not in conv else None

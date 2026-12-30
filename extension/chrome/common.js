@@ -454,6 +454,19 @@ if (typeof module !== "undefined" && module.exports) {
       subtree: true
     });
 
+    // This is the tab Bento works through: keep it from being frozen. Chrome doesn't freeze a page that holds a Web Lock,
+    // and one taken here counts as the page's own. It is held until the page goes, and nothing ever waits for it.
+    var kept = false;
+    chrome.runtime.onMessage.addListener(function (message) {
+      if (!message || message.type !== "BENTO_KEEP_RUNNING" || kept || isMessagesHost(location.hostname)) return;
+      kept = true;
+      navigator.locks.request("keep-running-" + Math.random().toString(36).slice(2), function () { return new Promise(function () {}); })
+        .catch(function (err) { kept = false; console.warn("Bento: couldn't keep this tab running", err); });
+    });
+    try {
+      chrome.runtime.sendMessage({ type: "BENTO_PAGE_READY" }, function () { void chrome.runtime.lastError; });
+    } catch (e) { void e; } // an old script after an extension update: the page is about to be reloaded
+
     // Trigger 2: the service worker pokes us (periodic alarm, manual toolbar
     // click) -> immediate sync.
     chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {

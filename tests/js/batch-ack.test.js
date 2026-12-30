@@ -77,6 +77,21 @@ test("the account switch the history walk obeys: only an approved, enabled accou
   assert.equal(await state(async () => { throw new Error("down"); }), "BentoDown");
 });
 
+test("an account's lookback: what applies to it, or null when Bento can't say", async () => {
+  const lookback = async (answer) => {
+    const { replies, kept } = ask({ type: "BENTO_LOOKBACK", account: "T0TEAM01" }, "/api/accounts", answer);
+    await settle();
+    assert.equal(kept, true);
+    return replies[0];
+  };
+  const listed = (over) => async () => ({ status: 200, json: async () => ({ accounts: [
+    { address: "T0TEAM01", lookback_days: null, lookback_days_effective: 90, ...over }] }) });
+  assert.equal(await lookback(listed({})), 90);
+  assert.equal(await lookback(listed({ lookback_days_effective: 0 })), 0); // all of it, not "unknown"
+  assert.equal(await lookback(listed({ address: "other" })), null);
+  assert.equal(await lookback(async () => { throw new Error("down"); }), null);
+});
+
 test("the worker answers a hidden tab's delay", async () => {
   const { replies, kept, delays } = ask({ type: "BENTO_BG_TICK", ms: 123 }, "/none", async () => undefined);
   assert.deepEqual([replies, kept], [[], true]);
