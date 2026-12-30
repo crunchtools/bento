@@ -1719,7 +1719,8 @@ var BENTO_ACTION_LABELS = {
             if (!mail.complete || drafts.whole !== true || !explained) return found;
             return readThread(s.thread, []).then(function (thread) {
               found.ok = thread.ok;
-              if (thread.ok && (thread.messages.length || s.draft)) found.gone.push(s.id);
+              if (thread.messages.some(function (m) { return m.hex === s.id; })) found.here.push(s.id);
+              else if (thread.ok && (thread.messages.length || s.draft)) found.gone.push(s.id);
               return found;
             });
           });

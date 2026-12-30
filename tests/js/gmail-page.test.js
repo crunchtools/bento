@@ -168,6 +168,10 @@ test("a message Gmail merely doesn't show is not called gone", async () => {
   assert.deepEqual(await findGone({ mail: rest, find: () => true }), unsettled);
   const broken = await findGone({ mail: rest, find: () => { throw new Error("no answer"); } });
   assert.deepEqual([broken.ok, broken.gone], [false, []]);
+  // The search for its minute misses it, but its conversation still has it: it is there.
+  const missed = (query, m) => m.hex === T && byMinute(query, m);
+  assert.deepEqual(await findGone({ mail: rest.concat(filed(GHOST, "^f")), find: missed }),
+    { ok: true, gone: [], here: [GHOST] });
   // A draft that was the whole conversation takes it along when it goes.
   assert.deepEqual(await findGone({ mail: [] }, true), { ok: true, gone: [GHOST], here: [] });
 });
