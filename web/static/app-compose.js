@@ -9,6 +9,16 @@
 
   let currentDraft = null;
   let editorSaveTimer = null;
+  // True from the moment a compose/reply is requested until its overlay is actually shown (or the open
+  // failed). The editor opens asynchronously (create the draft, then show), and during that gap editorView
+  // is still hidden, so the global keyboard-shortcut guard would let single keys (e/s/...) act on the thread
+  // underneath -- which once archived and starred a thread while Compose was opening (a2795). The shortcut
+  // handler also checks this flag so no key acts during the open.
+  let editorOpening = false;
+  // Account address -> kind (gmail/slack/messages/messenger), so changing the From account on a NEW message
+  // switches the editor's mode and send path (a2795 M03). Known Messenger conversations for the To-picker.
+  let accountKindByAddress = {};
+  let messengerRecipients = [];
 
   const EDITOR_TITLES = {
     reply: "Reply", reply_all: "Reply all", forward: "Forward", compose: "New message",
@@ -16,6 +26,7 @@
 
   async function populateEditorFrom(selected) {
     editorFrom.textContent = "";
+    accountKindByAddress = {};
     let accounts = [];
     try {
       const res = await getJSON("/api/accounts");
@@ -23,10 +34,11 @@
     } catch (err) { console.warn("Bento: name lookup failed, using selected address", err); }
     if (!accounts.length && selected) accounts = [{ address: selected }];
     accounts.forEach(function (a) {
+      accountKindByAddress[a.address] = a.kind || "gmail";
       const opt = document.createElement("option");
       opt.value = a.address;
       const base = a.display_name ? a.display_name + " <" + a.address + ">" : a.address;
-      // Messages/Messenger are read-only: you can't send from them. Offer them greyed-out with a
+      // Messages is read-only: you can't send from it. Offer it greyed-out with a
       // reason rather than as a selectable From that would only fail on Send (a2807, Scott's rule:
       // unsupported is greyed out, never broken).
       if (a.kind && !bentoSourceCanSend(a.kind)) {
@@ -40,59 +52,108 @@
     });
   }
 
+  // The source the editor should present. A reply/forward keeps its thread's source; a NEW message follows the
+  // chosen From account, so picking the Messenger account switches to Messenger mode (a2795 M03).
+  function editorFieldSource(d) {
+    return d && d.kind === "compose" ? (accountKindByAddress[editorFrom.value] || "gmail") : (d && d.source) || "gmail";
+  }
+
+  async function loadMessengerRecipients() {
+    try {
+      const res = await getJSON("/api/messenger/recipients");
+      messengerRecipients = (res && res.recipients) || [];
+    } catch (err) { console.warn("Bento: couldn't load Messenger recipients", err); messengerRecipients = []; }
+    const list = document.getElementById("editor-to-list");
+    if (!list) return;
+    list.textContent = "";
+    messengerRecipients.forEach(function (r) {
+      const opt = document.createElement("option");
+      opt.value = r.name;
+      list.appendChild(opt);
+    });
+  }
+
   function fillEditorFields(d) {
     editorTo.value = d.to || "";
     editorCc.value = d.cc || "";
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
-    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Bento never opens the
-    // editor for a read-only Messages/Messenger thread, but hide the fields for any chat draft defensively.
-    const chat = bentoIsChatSource(d.source);
-    // Slack posts into the open thread via the Slack tab; Messages and Messenger are read-only and never send.
-    editorStatus.textContent = d.source === "slack"
+    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Messenger replies use the
+    // inline chat composer; Slack still uses this overlay. A NEW Messenger message DOES need a recipient, so
+    // for that one case To stays visible as a contact picker (a2795 M03) while Cc/Subject stay hidden.
+    const source = editorFieldSource(d);
+    const chat = bentoIsChatSource(source);
+    const messengerCompose = source === "messenger" && d.kind === "compose";
+    editorStatus.textContent = source === "slack"
       ? "Send posts straight into the Slack conversation."
-      : d.source === "messages"
-        ? "Messages is read-only — you can't send texts from Bento."
-        : d.source === "messenger"
-          ? "Messenger is read-only — you can't send messages from Bento."
+      : source === "messenger"
+        ? "Sent through your open Messenger tab."
+        : source === "messages"
+          ? "Messages is read-only — you can't send texts from Bento."
           : d.recipients_unread
             ? "Bento hasn't read who else got this message; check To and Cc."
             : "";
-    editorTo.closest(".bento-editor__row").hidden = chat;
+    editorTo.closest(".bento-editor__row").hidden = chat && !messengerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
+    // Messenger compose: To is a picker over known conversations (datalist); other modes are free text.
+    if (messengerCompose) {
+      editorTo.setAttribute("list", "editor-to-list");
+      editorTo.placeholder = "Who to message";
+    } else {
+      editorTo.removeAttribute("list");
+      editorTo.placeholder = "";
+    }
     // Greyed out, not broken: a read-only source (Messages/Messenger) can't send, so the Send button
     // is disabled with the reason as its tooltip, rather than clickable and then refused (a2807).
-    const canSend = bentoSourceCanSend(d.source);
+    const canSend = bentoSourceCanSend(source);
     editorSend.disabled = !canSend;
     editorSend.title = canSend ? "" : editorStatus.textContent;
   }
 
-  async function openEditor(kind, threadId) {
+  // Open the editor on a draft that ``getDraft`` resolves (created fresh, or re-fetched), holding the
+  // editorOpening guard across the async gap so no stray key acts on the thread underneath while it opens.
+  async function openEditorWith(getDraft, errorMessage) {
+    editorOpening = true;
     try {
-      const d = await postJSON("/api/drafts", { kind: kind, thread_id: threadId || "" });
-      await showEditorFor(d);
+      const d = await getDraft();
+      currentDraft = d;
+      await populateEditorFrom(d.account);
+      if (editorFieldSource(d) === "messenger") await loadMessengerRecipients();
+      fillEditorFields(d);
+      openOverlay(editorView, editorPanel);
     } catch (err) {
-      showError("Couldn't open the editor.");
+      showError(errorMessage);
+    } finally {
+      editorOpening = false;
     }
+  }
+
+  function openEditor(kind, threadId) {
+    return openEditorWith(
+      function () { return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "" }); },
+      "Couldn't open the editor."
+    );
   }
 
   // Reopen an existing draft in the editor (used by the send-failure Retry).
-  async function openDraftById(draftId) {
-    try {
-      const d = await getJSON("/api/drafts/" + encodeURIComponent(draftId));
-      await showEditorFor(d);
-    } catch (err) {
-      showError("Couldn't reopen that draft.");
-    }
+  function openDraftById(draftId) {
+    return openEditorWith(
+      function () { return getJSON("/api/drafts/" + encodeURIComponent(draftId)); },
+      "Couldn't reopen that draft."
+    );
   }
 
-  async function showEditorFor(d) {
-    currentDraft = d;
-    await populateEditorFrom(d.account);
-    fillEditorFields(d);
-    openOverlay(editorView, editorPanel);
+  // Changing the From account on a NEW message re-derives the mode (and source) from the chosen account, so
+  // picking the Messenger account turns the form into a Messenger compose with a contact picker (a2795 M03).
+  async function onEditorFromChange() {
+    if (currentDraft && currentDraft.kind === "compose") {
+      currentDraft.source = accountKindByAddress[editorFrom.value] || "gmail";
+      if (currentDraft.source === "messenger" && !messengerRecipients.length) await loadMessengerRecipients();
+      fillEditorFields(currentDraft);
+    }
+    scheduleEditorSave();
   }
 
   function scheduleEditorSave() {
@@ -108,6 +169,9 @@
     try {
       const d = await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, {
         account: editorFrom.value,
+        // A NEW message's source follows the chosen From account, so a Messenger compose is stored (and sent)
+        // as Messenger rather than defaulting to gmail (a2795 M03).
+        source: editorFieldSource(currentDraft),
         to: editorTo.value,
         cc: editorCc.value,
         subject: editorSubject.value,
@@ -155,16 +219,28 @@
   // THE send action: save, arm a one-time token, then post it to the single send path.
   async function sendEditor() {
     if (!currentDraft) return;
-    // Messages and Messenger are read-only mirrors: Bento never sends into them. Nothing opens the
-    // editor for such a thread, so this only ever guards a stray draft, but refuse it outright.
+    // Messages is a read-only mirror: Bento never sends into it. Nothing opens the editor for such a thread, so
+    // this only ever guards a stray draft, but refuse it outright.
     if (!bentoSourceCanSend(currentDraft.source)) {
-      const label = currentDraft.source === "messenger" ? "Messenger" : "Messages";
-      showToast(label + " is read-only — you can't send from Bento.", "danger");
+      showToast("Messages is read-only — you can't send from Bento.", "danger");
       return;
     }
     if (!editorTo.value.trim() && editorFrom.value && currentDraft.source !== "slack") {
       showToast("Add a recipient first.", "danger");
       return;
+    }
+    // Messenger compose: resolve the To name to an existing conversation so the send goes INTO that thread; a
+    // name Bento has never seen, or has more than one conversation for, leaves thread_id empty and carries the name, and the extension runs Messenger's
+    // own New-message search (exact single match only, else fail safe). (a2795 M03)
+    if (editorFieldSource(currentDraft) === "messenger" && currentDraft.kind === "compose") {
+      const name = editorTo.value.trim().toLowerCase();
+      const named = messengerRecipients.filter(function (r) { return (r.name || "").toLowerCase() === name; });
+      try {
+        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: named.length === 1 ? named[0].thread_id : "" });
+      } catch (err) {
+        showToast("Couldn't prepare that message.", "danger");
+        return;
+      }
     }
     editorSend.disabled = true;
     try {
@@ -184,6 +260,41 @@
     } finally {
       editorSend.disabled = false;
     }
+  }
+
+  // Send a chat reply (Messenger/Slack) straight through the draft pipeline, no overlay: create the reply
+  // draft for the thread (the server prefills the account/recipient), set its body, arm a one-time token and
+  // post it to the single send path. Used by the inline chat composer (a2795 live-QE #14). Resolves with the
+  // draft id (the pending bubble keeps it so a later delivery failure can be matched back to this bubble, and
+  // Retry/Edit can act on the draft). Rejects with the draft id attached (err.draftId) so the caller can mark
+  // its optimistic bubble failed AND offer Retry/Edit/Discard on the stranded draft rather than orphaning it
+  // in the Drafts list (a2795 M19).
+  async function sendChatReply(threadId, body, replyToMessageId) {
+    const d = await postJSON("/api/drafts", { kind: "reply", thread_id: threadId || "" });
+    // reply_to_message_id targets a specific bubble (Messenger "Reply to", a2795 M04); '' is a plain reply
+    // into the thread. The extension drives Messenger's own Reply on that bubble so the sent message quotes it.
+    try {
+      await postJSON2("PATCH", "/api/drafts/" + d.id,
+        { account: d.account, body: body, reply_to_message_id: replyToMessageId || "" });
+      const armed = await postJSON("/api/drafts/" + d.id + "/arm", {});
+      await postJSON("/api/drafts/" + d.id + "/send", { token: armed.token });
+    } catch (err) {
+      err.draftId = d.id;
+      throw err;
+    }
+    return d.id;
+  }
+
+  // Re-send a chat draft that failed to send (a2795 M19 Retry): arm a fresh token and post to the send path.
+  // The body is already on the draft; a delivery failure reverted it to 'draft', so re-arming is enough.
+  async function retryChatDraft(draftId) {
+    const armed = await postJSON("/api/drafts/" + draftId + "/arm", {});
+    await postJSON("/api/drafts/" + draftId + "/send", { token: armed.token });
+  }
+
+  // Delete a failed chat draft (a2795 M19 Dismiss): drop the stranded draft so it leaves the Drafts list too.
+  function discardChatDraft(draftId) {
+    return fetch("/api/drafts/" + encodeURIComponent(draftId), { method: "DELETE" });
   }
 
   async function discardEditor() {

@@ -18,6 +18,10 @@ from bento import store
 from ._search import _slack_cid_from_permalink
 
 log = logging.getLogger("bento.store")
+
+# Fixed PRAGMA statements for the one-shot repairs' version gate (PRAGMA takes no bound parameter, and these
+# are literals so the version is never string-formatted into SQL). One entry per one-shot repair.
+_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2"}
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -77,6 +81,13 @@ class StoreBase(_Base):
         # older Messages/Messenger rows -- so the reader names who each message went to instead of
         # 'to …'. Idempotent and self-limiting: a filled row no longer matches.
         self.backfill_chat_to_lines()
+        # One-shot repair of the a2795 cross-thread contamination (runs after FTS is live so it can clean
+        # the index too). Gated on PRAGMA user_version so it runs once.
+        self.clean_cross_thread_contamination()
+        # One-shot repair: drop Messenger bubbles already stored with the generic "a participant" sender (a
+        # system notice Messenger could not attribute). The scrape now skips these, so a re-harvest never
+        # re-ingests them -- the rows stored before that fix would otherwise linger forever (a2795 QE #9).
+        self.clean_placeholder_sender_rows()
 
     def _migrate(self) -> None:  # noqa: C901, PLR0912, PLR0915 -- schema migration: one guarded branch per additive column
         """Bring an existing db's schema up to date. ``CREATE TABLE IF NOT EXISTS`` never
@@ -121,6 +132,14 @@ class StoreBase(_Base):
         draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
         if "slack_conv_id" not in draft_cols:
             self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")
+        if "request" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN request TEXT NOT NULL DEFAULT ''")
+        if "e2ee" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0")
+        if "reply_to" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''")
+        if "media" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN media TEXT NOT NULL DEFAULT ''")
         if "former_draft" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN former_draft INTEGER NOT NULL DEFAULT 0")
         if "files_only" not in columns:
@@ -251,10 +270,95 @@ class StoreBase(_Base):
         if rehomed:
             log.info("store: re-homed %d split Slack group-DM message(s) to their conversation", rehomed)
 
+        draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
+        if "reply_to_message_id" not in draft_cols:
+            # The bubble a Messenger reply targets, so the extension drives Messenger's own Reply on it
+            # (a2795 M04). '' is a plain reply into the thread.
+            self._conn.execute("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT NOT NULL DEFAULT ''")
+        sweep_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(messenger_sweep_state)")}
+        if sweep_cols and "candidate_count" not in sweep_cols:
+            # The first-walk candidate (a2795 A01 first-walk gap): a db that created the table before these
+            # columns existed gets them here; a fresh db gets them from _SCHEMA.
+            self._conn.execute(
+                "ALTER TABLE messenger_sweep_state ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 0"
+            )
+            self._conn.execute("ALTER TABLE messenger_sweep_state ADD COLUMN candidate_at TEXT NOT NULL DEFAULT ''")
+
         # Index the GET /api/sync change feed's scan (rows whose inbox membership changed after a
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
         # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+
+    def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
+        """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
+        already >= ``version``; otherwise collects the victim message ids into a temp table via
+        ``victim_insert_sql`` (a literal "INSERT INTO _victims (message_id) SELECT ..."), deletes them
+        set-based from message_labels, messages_fts and messages (one DELETE per table, no Python loop and no
+        per-victim round trips; the temp table freezes the set so delete order against ``messages`` is moot),
+        then stamps user_version so the repair never runs again. Returns rows dropped; takes its own lock."""
+        with self._lock:
+            if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= version:
+                return 0
+            self._conn.execute("CREATE TEMP TABLE _victims (message_id TEXT PRIMARY KEY)")
+            self._conn.execute(victim_insert_sql)
+            dropped = int(self._conn.execute("SELECT COUNT(*) FROM _victims").fetchone()[0])
+            # The threads these rows are leaving, captured BEFORE the delete: each must be re-sent on the next
+            # delta so a client drops the dropped rows from its cached detail instead of keeping them (a2795).
+            touched = [
+                (str(r["thread_id"]), str(r["account"]))
+                for r in self._conn.execute(
+                    "SELECT DISTINCT thread_id, account FROM messages"
+                    " WHERE message_id IN (SELECT message_id FROM _victims)"
+                ).fetchall()
+            ]
+            self._conn.execute("DELETE FROM message_labels WHERE message_id IN (SELECT message_id FROM _victims)")
+            if self._fts:
+                self._conn.execute("DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM _victims)")
+            self._conn.execute("DELETE FROM messages WHERE message_id IN (SELECT message_id FROM _victims)")
+            self._conn.execute("DROP TABLE _victims")
+            for thread_id, account in touched:
+                self._mark_thread_departed_locked(thread_id, account)
+            # PRAGMA takes no bound parameter, so stamp the version from a fixed literal table rather than
+            # building the statement by string formatting (which would be an injection vector / DB002).
+            self._conn.execute(_SET_USER_VERSION[version])
+            self._conn.commit()
+        if dropped:
+            log.info(log_msg, dropped)
+        return dropped
+
+    def clean_cross_thread_contamination(self) -> int:
+        """One-shot repair of the a2795 cross-thread contamination: the Messenger harvest, before its settle
+        guard existed, could stamp one chat's bubbles with another thread's id, so the SAME
+        (body_text, ts_utc) landed under several thread_ids -- two conversations merged (a DM showing a
+        group's members, a group badged DM). Drop every messenger row whose (body_text, ts_utc) spans more
+        than one thread, with its FTS and label rows, so the fixed backfill re-ingests each into its own
+        conversation. Gated on PRAGMA user_version (1) so it runs ONCE: two different chats can legitimately
+        share a short body at the same minute, so running it every start would keep deleting those; once
+        heals the existing mess and the backfill refills any false positive. Returns rows dropped."""
+        return self._drop_messenger_rows_oneshot(
+            1,
+            "INSERT INTO _victims (message_id)"
+            " SELECT message_id FROM messages WHERE source = 'messenger'"
+            " AND TRIM(COALESCE(body_text, '')) <> '' AND (body_text, ts_utc) IN ("
+            "   SELECT body_text, ts_utc FROM messages WHERE source = 'messenger'"
+            "   AND TRIM(COALESCE(body_text, '')) <> ''"
+            "   GROUP BY body_text, ts_utc HAVING COUNT(DISTINCT thread_id) > 1)",
+            "store: dropped %d cross-thread-contaminated messenger message(s) for re-ingest",
+        )
+
+    def clean_placeholder_sender_rows(self) -> int:
+        """One-shot: drop every Messenger message stored with the generic "a participant" sender -- a system
+        notice (an unattributed line, the e2ee notice) that Messenger labels with no real name. The scrape now
+        skips these at harvest, so they are never re-ingested; rows stored before that fix would otherwise stay
+        in the thread and leak "a participant" into its participant list. Gated on PRAGMA user_version (2) so
+        it runs ONCE (the contamination repair uses 1). Returns rows dropped."""
+        return self._drop_messenger_rows_oneshot(
+            2,
+            "INSERT INTO _victims (message_id)"
+            " SELECT message_id FROM messages WHERE source = 'messenger'"
+            " AND LOWER(TRIM(from_name)) = 'a participant'",
+            "store: dropped %d messenger message(s) with a generic 'a participant' sender",
+        )
 
     def _migrate_fts(self) -> None:
         """Rebuild the FTS index when its columns are out of date (e.g. to_line was added for search).

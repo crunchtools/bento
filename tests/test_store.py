@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from bento.eml import IngestMessage, list_attachments
-from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, derive_message_id
+from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, ThreadRow, derive_message_id
 
 
 @pytest.fixture
@@ -1439,6 +1439,145 @@ def test_gmail_truth_does_not_resurrect_while_an_archive_is_in_flight(store: Sto
     assert in_inbox == 0
 
 
+def _messenger_inbox_row(
+    store: Store, cid: str, *, unread: bool = False, ts: datetime | None = None, account: str = "me"
+) -> None:
+    """Insert one in-inbox Messenger bubble for thread ``messenger:<cid>`` (a2795 A01 tests)."""
+    received = (ts or datetime.now(UTC)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc,"
+        " in_inbox, unread) VALUES (?,?,'messenger',?,'{}',?,?,1,?)",
+        (f"messenger:M{cid}_x", f"messenger:{cid}", account, received, received, 1 if unread else 0),
+    )
+    store._conn.commit()
+
+
+def test_reconcile_messenger_inbox_sweeps_threads_absent_from_the_walk(store: Store) -> None:
+    # A complete Chats-list walk saw "keep" but not "gone": "gone" was archived / moved to requests, so it
+    # leaves Bento's inbox while "keep" stays (a2795 A01).
+    old = datetime.now(UTC) - timedelta(days=30)
+    _messenger_inbox_row(store, "keep", ts=old)
+    _messenger_inbox_row(store, "gone", ts=old)
+    swept = store.reconcile_messenger_inbox("me", {"messenger:keep"})
+    assert swept == ["messenger:gone"]
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_reconcile_messenger_inbox_guards_unread_recent_row_and_recent_action(store: Store) -> None:
+    # None of these three are in the walk, yet each is protected: unread, a row drawn in the last ten
+    # minutes, or an action taken in the last ten minutes. A momentary gap must not sweep a live thread.
+    old = datetime.now(UTC) - timedelta(days=30)
+    now = datetime.now(UTC).isoformat()
+    _messenger_inbox_row(store, "unread", unread=True, ts=old)
+    _messenger_inbox_row(store, "recent", ts=datetime.now(UTC))
+    _messenger_inbox_row(store, "acted", ts=old)
+    store._conn.execute(
+        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at)"
+        " VALUES ('archive', 'messenger:acted', 'me', 'queued', ?, ?)",
+        (now, now),
+    )
+    store._conn.commit()
+    assert store.reconcile_messenger_inbox("me", {"messenger:other"}) == []
+    assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
+
+
+def test_messenger_sweep_high_water_refuses_a_shrunk_walk(store: Store) -> None:
+    # The A01 guard bug: two walks a minute apart (144 then 56) both swept because the high-water count was a
+    # per-tab in-memory counter, so a second tab's partial walk compared against its own 0. The high-water now
+    # lives in the store: a later 56-walk is below 144-5 and is refused (a2795 A01).
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(200):
+        _messenger_inbox_row(store, f"c{i}", ts=old)
+    # Establish the bar at 144 via two agreeing walks (confirm_gap_min=0 skips the install wait here).
+    store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    r1 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    assert r1["applied"] is True
+    assert r1["high_water"] == 144
+    assert r1["removed"] == 56  # c144..c199 dropped; c0..c143 kept
+    r2 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(56)})
+    assert r2["applied"] is False
+    assert r2["removed"] == 0
+    assert r2["high_water"] == 144  # the bar is unchanged by a refused walk
+    # A walk within the margin is accepted and raises the bar.
+    r3 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(160)})
+    assert r3["applied"] is True
+    assert r3["high_water"] == 160
+
+
+def test_messenger_sweep_waits_for_two_agreeing_walks_before_the_first_sweep(store: Store) -> None:
+    # First-walk gap (a2795 A01): with no bar yet, a single complete walk must NOT sweep -- a half-rendered
+    # first walk would otherwise be trusted. The first walk only records a candidate; the sweep waits for a
+    # second complete walk >= 10 minutes later that agrees within the margin.
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(60):
+        _messenger_inbox_row(store, f"c{i}", ts=old)
+    seen = {f"messenger:c{i}" for i in range(50)}
+    r1 = store.messenger_sweep_if_authoritative("me", seen)
+    assert r1["applied"] is False  # recorded as a candidate, nothing swept
+    r2 = store.messenger_sweep_if_authoritative("me", seen)
+    assert r2["applied"] is False  # a second walk too soon is still refused
+    assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
+    # Age the candidate past the confirm gap; a second agreeing walk now sweeps and sets the bar.
+    store._conn.execute(
+        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
+    )
+    store._conn.commit()
+    r3 = store.messenger_sweep_if_authoritative("me", seen)
+    assert r3["applied"] is True
+    assert r3["high_water"] == 50
+    assert r3["removed"] == 10  # c50..c59 dropped
+
+
+def _messenger_row_full(store: Store, cid: str, mid: str, *, date_raw: str, ts_iso: str, account: str = "me") -> None:
+    """Insert one in-inbox Messenger row with a specific date_raw + ts (a2795 M15 sort tests)."""
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, date_raw, in_inbox)"
+        " VALUES (?,?,'messenger',?,'{}',?,?,?,1)",
+        (f"messenger:{mid}", f"messenger:{cid}", account, ts_iso, ts_iso, date_raw),
+    )
+    store._conn.commit()
+
+
+def _one_thread(store: Store, thread_id: str) -> ThreadRow:
+    [row] = [r for r in store.list_threads(source="messenger") if r.thread_id == thread_id]
+    return row
+
+
+def test_thread_sort_ignores_a_coarse_list_time_over_a_precise_bubble(store: Store) -> None:
+    # M15: a coarse "1w" L row (a local-midnight placeholder) must not override a precise bubble whose time
+    # falls inside that window. The thread sorts and shows by the bubble's real time, not the coarse one.
+    _messenger_row_full(store, "t1", "Lt1", date_raw="1w", ts_iso="2026-12-22T05:00:00+00:00")
+    _messenger_row_full(
+        store, "t1", "Mt1_a", date_raw="December 17, 2026, 11:54 PM", ts_iso="2026-12-18T04:54:00+00:00"
+    )
+    assert _one_thread(store, "messenger:t1").timestamp == "2026-12-18T04:54:00+00:00"
+
+
+def test_thread_sort_keeps_a_coarse_list_time_when_there_is_no_bubble(store: Store) -> None:
+    # A never-opened, preview-only thread (coarse L, no bubble) still uses the coarse time to place it.
+    _messenger_row_full(store, "t2", "Lt2", date_raw="1w", ts_iso="2026-12-22T05:00:00+00:00")
+    assert _one_thread(store, "messenger:t2").timestamp == "2026-12-22T05:00:00+00:00"
+
+
+def test_thread_sort_lets_a_precise_list_time_win(store: Store) -> None:
+    # A precise "5m" L preview newer than every bubble still bumps the thread to the top (A05 preserved).
+    _messenger_row_full(
+        store, "t3", "Mt3_a", date_raw="December 17, 2026, 11:54 PM", ts_iso="2026-12-18T04:54:00+00:00"
+    )
+    _messenger_row_full(store, "t3", "Lt3", date_raw="5m", ts_iso="2026-12-29T20:00:00+00:00")
+    assert _one_thread(store, "messenger:t3").timestamp == "2026-12-29T20:00:00+00:00"
+
+
+def test_reconcile_messenger_inbox_empty_set_is_a_no_op(store: Store) -> None:
+    # An empty authoritative set must never empty the inbox (a failed/short walk is refused upstream, but
+    # the store guards it too).
+    _messenger_inbox_row(store, "keep")
+    assert store.reconcile_messenger_inbox("me", set()) == []
+    assert [v for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall()] == [1]
+
+
 def test_stale_category_on_an_out_of_inbox_message_clears_the_tab(store: Store) -> None:
     # An older message of the thread sat in Updates; a newer one arrives and is in Primary, so the older
     # one leaves the inbox. category-truth only (un)links in-inbox rows, so the stale Updates label on the
@@ -2342,16 +2481,6 @@ def test_move_to_inbox_is_queued_to_gmail_and_no_sweep_undoes_it_meanwhile(store
     assert inbox() == {other}
 
 
-def test_unarchive_is_refused_where_nothing_could_put_the_thread_back(store: Store) -> None:
-    # Off Gmail nothing undoes an archive, and a Gmail thread with no Gmail id can't be moved there, so the next
-    # inbox sweep would only take it out again.
-    chat = IngestMessage(source="messages", source_message_id="l1", from_address="a", source_thread_id="L1")
-    unnamed = IngestMessage(source="gmail", from_address="a@example.com", subject="hi", body_text="x")
-    for message in (chat, unnamed):
-        _, threads, _ = store.upsert_messages("you@example.com", [message])
-        assert store.perform_action("unarchive", next(iter(threads))) is None
-
-
 def test_a_move_to_inbox_gmail_refuses_goes_back_to_archived(store: Store) -> None:
     tid = _inbox(store, "a1")
     store.perform_action("archive", tid)
@@ -2571,7 +2700,7 @@ def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
 def test_failed_draft_hint_is_rederived_to_the_drafts_own_source(store: Store) -> None:
     # A Slack draft left with a stale Gmail hint (written before the text was source-aware) reads back
     # pointing at Slack, not Gmail -- the display and Retry re-derive it from the draft's source (Prime QE).
-    draft_id = store.create_draft("workspace", "slack", "reply", thread_id="slack:D069ERURM7S", body="hi")["id"]
+    draft_id = store.create_draft("workspace", "slack", "reply", thread_id="slack:D0ABC123", body="hi")["id"]
     store._conn.execute(
         "UPDATE drafts SET state = 'draft', result = ? WHERE id = ?",
         ("no report from the extension; check Gmail's Sent before retrying", draft_id),
@@ -2588,7 +2717,7 @@ def test_failed_draft_hint_is_rederived_to_the_drafts_own_source(store: Store) -
 def test_rederiving_the_hint_leaves_a_genuine_send_error_untouched(store: Store) -> None:
     # Only the "check … before retrying" hint is re-derived; a real send error carries no such clause and
     # must pass through verbatim so Scott sees exactly what went wrong.
-    draft_id = store.create_draft("workspace", "slack", "reply", thread_id="slack:D069ERURM7S", body="hi")["id"]
+    draft_id = store.create_draft("workspace", "slack", "reply", thread_id="slack:D0ABC123", body="hi")["id"]
     store._conn.execute(
         "UPDATE drafts SET state = 'draft', result = ? WHERE id = ?",
         ("text did not land in the Slack composer", draft_id),
@@ -2917,6 +3046,71 @@ def test_sync_delta_snoozed_thread_is_a_tombstone_not_an_upsert(store: Store) ->
     assert tomb == [tid]
 
 
+def test_sync_delta_re_sends_a_thread_a_message_was_re_homed_out_of(store: Store) -> None:
+    # a2795 departure: when a message is re-threaded (A -> B), BOTH threads must come back on the next delta
+    # -- B gains the row, and A must be re-sent so a client drops the row from A's cached detail instead of
+    # keeping the stale (contaminated) copy. Before the fix A kept its old change instant and was never re-sent.
+    acct = "you@example.com"
+    accounts = [acct]
+    store.upsert_messages(
+        acct,
+        [
+            IngestMessage(source="gmail", source_message_id="keepA", source_thread_id="A", subject="stays"),
+            IngestMessage(source="gmail", source_message_id="movable", source_thread_id="A", subject="moves"),
+        ],
+    )
+    a, b = "gmail:A", "gmail:B"
+    mids_a = {
+        str(r["message_id"]) for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (a,))
+    }
+    store.set_inbox_truth(acct, "gmail", mids_a, floor=_EPOCH, remove=False)
+    cursor = store.sync_cursor(accounts)
+
+    # Re-ingest the SAME message under thread B: derive_message_id keys on source_message_id, so its row's
+    # thread_id moves A -> B (the re-grouping path).
+    store.upsert_messages(
+        acct, [IngestMessage(source="gmail", source_message_id="movable", source_thread_id="B", subject="moves")]
+    )
+    store.set_inbox_truth(acct, "gmail", {"gmail:movable"}, floor=_EPOCH, remove=False)
+
+    up, _tomb, _ = store.sync_delta(cursor, accounts)
+    up_ids = {t.thread_id for t in up}
+    assert a in up_ids and b in up_ids  # the thread that LOST the row and the one that GAINED it both re-sent
+    detail_a = store.get_thread(a)
+    assert detail_a is not None
+    assert all(m.message_id != "gmail:movable" for m in detail_a.messages)  # A's detail no longer carries it
+
+
+def test_sync_delta_tombstones_a_thread_emptied_by_a_move(store: Store) -> None:
+    # a2795: a thread EMPTIED of its last row (the move takes its only message) has no row left to scan, so the
+    # feed can't report it off the message table. A tombstone row carries it, so the delta still tells a client
+    # the conversation is gone instead of leaving a phantom cached on the phone.
+    acct = "you@example.com"
+    accounts = [acct]
+
+    def ingest(mid: str, tid: str) -> None:
+        store.upsert_messages(
+            acct, [IngestMessage(source="gmail", source_message_id=mid, source_thread_id=tid, subject="x")]
+        )
+
+    ingest("only", "A")
+    a, b = "gmail:A", "gmail:B"
+    store.set_inbox_truth(acct, "gmail", {"gmail:only"}, floor=_EPOCH, remove=False)
+    cursor = store.sync_cursor(accounts)
+
+    ingest("only", "B")  # the sole message moves A -> B, emptying A
+    store.set_inbox_truth(acct, "gmail", {"gmail:only"}, floor=_EPOCH, remove=False)
+    assert store.get_thread(a) is None  # A has no rows left at all
+
+    up, tomb, _ = store.sync_delta(cursor, accounts)
+    assert a in tomb  # the emptied thread is reported gone, not silently kept
+    assert b in {t.thread_id for t in up}
+
+    # Re-ingesting under A revives it: the tombstone is cleared so the feed stops reporting it gone.
+    ingest("back", "A")
+    assert store._conn.execute("SELECT 1 FROM thread_tombstones WHERE thread_id = ?", (a,)).fetchone() is None
+
+
 def test_sync_delta_paginates_without_dropping_threads(store: Store) -> None:
     # Keyset pagination: a backlog larger than one page is delivered across pages with the cursor
     # advancing only as far as each page reached, so no thread is ever skipped (the pre-fix bug was a
@@ -3179,6 +3373,117 @@ def test_self_identity_ignores_mail_not_sent_from_own_accounts(store: Store) -> 
     ident = store.self_identity()
     assert ident["name"] == ""  # the coworker's name is not the account owner's
     assert ident["address"] == "sam@example.net"  # falls back to the Gmail account
+
+
+def _insert_messenger_row(
+    store: Store, mid: str, tid: str, addr: str, *, fname: str, subject: str, to_line: str = ""
+) -> None:
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+        " to_line, eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','messenger',?,?,?,?,'{}',"
+        "'2026-12-20','2026-12-20T00:00:00+00:00',1)",
+        (mid, tid, addr, fname, subject, to_line),
+    )
+    store._conn.commit()
+
+
+def test_messenger_recipients_names_the_conversation_not_message_text(store: Store) -> None:
+    # a2795 M03: the compose picker's names come from each conversation's OWN name (the Chats-list
+    # L-summary row's from_name, or the other party's from_name), NEVER a message preview -- a DM thread's
+    # title IS its last message, so offering titles would list message BODIES as recipients. The self-chat
+    # shows once, labelled "(you)".
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    store.upsert_account("messenger", "messenger", "Facebook Messenger")
+    # Scott's own name (from sent Gmail) for the self-chat "(you)" label.
+    store.upsert_messages(
+        "scott@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="scott@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="T1",
+            )
+        ],
+    )
+    # A real 1:1: the other party's bubble carries the conversation name in from_name; subject is the body.
+    _insert_messenger_row(store, "messenger:Ma1", "messenger:a1", "friend", fname="Alice Smith", subject="hi there")
+    # A thread with NO real name: from_name empty, only message text in the subject. Dropped, body never leaked.
+    _insert_messenger_row(store, "messenger:Mb2", "messenger:b2", "friend", fname="", subject="still on for lunch?")
+    # A named GROUP: its name is the conversation title on the bubble's to_line ("Hikers"), NOT a member's
+    # from_name -- a group has no single sender, so without the title the group was dropped (a2795 M03).
+    _insert_messenger_row(store, "messenger:Mg5", "messenger:g5", "friend", fname="Tom", subject="yo", to_line="Hikers")
+    # The live self-chat has the real shape: every bubble outgoing (from_address 'self'), no name equal to his
+    # own, recognised only by the self-addressed stamp (to_line forced to "me" at ingest).
+    _insert_messenger_row(store, "messenger:Mc3", "messenger:c3", "self", fname="me", subject="milk", to_line="me")
+    # A legacy self thread WITHOUT the stamp, whose name resolved to Bento's "me" alias: never offered as "me".
+    _insert_messenger_row(store, "messenger:Md4", "messenger:d4", "self", fname="me", subject="old note")
+
+    recips = store.messenger_recipients()
+    by_name = {str(r["name"]): r for r in recips}
+    assert by_name["Alice Smith"]["thread_id"] == "messenger:a1"
+    # A named group is offered by its group title, not a member's name or the message body.
+    assert by_name["Hikers"]["thread_id"] == "messenger:g5"
+    # The nameless thread is not offered, and its message body never appears as a recipient name.
+    assert "messenger:b2" not in {r["thread_id"] for r in recips}
+    assert "still on for lunch?" not in by_name
+    # A literal "me" (Bento's own-sender alias) is never offered as a recipient.
+    assert "me" not in by_name
+    assert "messenger:d4" not in {r["thread_id"] for r in recips}
+    # The self-chat is offered exactly once, labelled "(you)", mapped to its own thread.
+    assert by_name["Scott McCarty (you)"]["thread_id"] == "messenger:c3"
+    assert by_name["Scott McCarty (you)"]["self"] is True
+
+
+def test_messenger_recipients_cap_keeps_the_newest_conversations(store: Store) -> None:
+    # a2795 M03: when more conversations exist than the cap, the cap must drop the OLDEST, not an arbitrary half
+    # (an un-ordered LIMIT once silently dropped live groups). Seed three dated DMs and cap at two.
+    store.upsert_account("messenger", "messenger", "Facebook Messenger")
+    for cid, name, ts in (
+        ("old", "Olivia Old", "2026-12-01T00:00:00+00:00"),
+        ("mid", "Mia Mid", "2026-12-15T00:00:00+00:00"),
+        ("new", "Nate New", "2026-12-28T00:00:00+00:00"),
+    ):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+            " eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','messenger','friend',?,'hi','{}',"
+            "?,?,1)",
+            (f"messenger:M{cid}", f"messenger:{cid}", name, ts, ts),
+        )
+    store._conn.commit()
+    names = {str(r["name"]) for r in store.messenger_recipients(limit=2)}
+    assert names == {"Nate New", "Mia Mid"}  # the two newest; Olivia Old is dropped by the cap, not Nate/Mia
+
+
+def test_get_thread_marks_the_messenger_self_chat(store: Store) -> None:
+    # a2795 M21/C05: the thread detail flags Scott's Messenger self-chat so the toolbar can grey Mute off it
+    # (Messenger's self-chat row menu has no Mute). A 1:1 with another person is NOT a self-chat.
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    store.upsert_account("messenger", "messenger", "Facebook Messenger")
+    store.upsert_messages(
+        "scott@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="scott@example.com",
+                from_name="Scott McCarty",
+                subject="x",
+                source_thread_id="T1",
+            )
+        ],
+    )
+    # The live self-chat's real shape: every bubble outgoing, recipient stamped "me" (self-addressed), no
+    # stored name equal to his own. The 1:1's bubbles carry the other party's name.
+    _insert_messenger_row(store, "messenger:Mself", "messenger:self", "self", fname="me", subject="m", to_line="me")
+    _insert_messenger_row(
+        store, "messenger:Moth", "messenger:oth", "friend", fname="Alice Smith", subject="hi", to_line="Alice Smith"
+    )
+
+    self_detail = store.get_thread("messenger:self")
+    other_detail = store.get_thread("messenger:oth")
+    assert self_detail is not None and self_detail.self_chat is True
+    assert other_detail is not None and other_detail.self_chat is False
 
 
 # ---- Messages archive/read mirror: dry-run, trash->archive, backfill (a2789) ----

@@ -60,11 +60,14 @@ class DraftsMixin(_Base):
     _DRAFT_SOURCES: tuple[str, ...] = ("gmail", "slack", "messages", "messenger")
     _DRAFT_FIELDS: tuple[str, ...] = (
         "account",
+        "source",
+        "thread_id",
         "to_addr",
         "cc_addr",
         "subject",
         "body",
         "slack_channel",
+        "reply_to_message_id",
     )
 
     def create_draft(  # noqa: PLR0913, PLR0917 -- create_draft carries the full compose/reply field set
@@ -80,6 +83,7 @@ class DraftsMixin(_Base):
         cc_addr: str = "",
         subject: str = "",
         body: str = "",
+        reply_to_message_id: str = "",
     ) -> dict[str, Any]:
         """Create a draft and return it. ``kind`` and ``source`` are each coerced to a known value
         (an unknown ``source`` falls back to gmail), so a Messages/Messenger draft keeps its own
@@ -110,8 +114,9 @@ class DraftsMixin(_Base):
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
-                " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, reply_to_message_id,"
+                " state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
                     account,
                     source,
@@ -124,6 +129,7 @@ class DraftsMixin(_Base):
                     cc_addr,
                     subject,
                     body,
+                    reply_to_message_id,
                     now,
                     now,
                 ),
@@ -347,6 +353,7 @@ class DraftsMixin(_Base):
             "cc": str(row["cc_addr"]),
             "subject": str(row["subject"]),
             "body": str(row["body"]),
+            "reply_to_message_id": str(row["reply_to_message_id"]),
             "state": str(row["state"]),
             "result": _resend_result(str(row["result"]), str(row["source"])),
             "updated_at": str(row["updated_at"]),

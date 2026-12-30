@@ -157,14 +157,15 @@ _COMPRESSIBLE_TYPES = frozenset(
     }
 )
 
-# The long-poll runs in the content scripts of the open Gmail, Slack and Messages tabs, so its
-# requests carry the page's origin, not the extension's: without a grant for those origins Chrome
+# The long-poll runs in the content scripts of the open Gmail, Slack, Messages and Messenger tabs, so
+# its requests carry the page's origin, not the extension's: without a grant for those origins Chrome
 # hides every answer from the script, and the server's poke (sync, sweep, reload) never reaches the
 # extension. Only these two paths are opened to them: they return flags, never mail.
 _PAGE_CHANNEL_ORIGINS = (
     "https://mail.google.com",
     "https://app.slack.com",
     "https://messages.google.com",
+    "https://www.messenger.com",
 )
 
 _PAGE_CHANNEL_PATHS = ("/api/sync/wait", "/api/sync/handled")

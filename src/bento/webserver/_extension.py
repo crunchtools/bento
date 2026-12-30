@@ -65,6 +65,10 @@ class ExtensionMixin(_Base):
     def _index(self) -> Response:
         resp = self._file(self._web_dir / "index.html", "text/html; charset=utf-8")
         if resp.status == 200:
+            # Stamp the per-build id onto every ``?v=__BENTO_BUILD__`` asset URL (same id as the worker's
+            # cache name), so a deploy changes every script/stylesheet URL and a fresh, no-cached index.html
+            # can never pull an OLD cached copy -- the page never runs a mix of old and new files (a2795).
+            resp.body = resp.body.replace(b"__BENTO_BUILD__", self._shell_build_id().encode("ascii"))
             resp.extra_headers["Cache-Control"] = "no-cache"
         return resp
 
@@ -82,6 +86,9 @@ class ExtensionMixin(_Base):
                 "connected": self._ext_connected(),
                 "last_sync": self._last_sync(snapshot.last_sync),
                 "items": self._store.count_messages(),
+                # Count of Messenger bubble suffixes stored under more than one thread (a2795 Sev1). A Nagios
+                # check reads this and alarms at > 0; 0 means no cross-thread contamination.
+                "msgr_contamination": self._store.count_contaminated_suffixes(),
             },
         )
 

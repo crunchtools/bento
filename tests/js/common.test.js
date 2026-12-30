@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS } = require("../../extension/chrome/common.js");
+const { rowSignature, planAfterPoll, isMessagesHost, RELOAD_SELF_DELAY_MS, bgTick, photoSrc } = require("../../extension/chrome/common.js");
 
 test("planAfterPoll: a reload signal relays it, reloads the page, and stops polling", () => {
   // The fix: on reload we do NOT re-open the long-poll (that would orphan-die when the extension
@@ -88,4 +88,70 @@ test("planAfterPoll: the self-reload delay leaves the extension time to swap its
   // Must be a positive wait: reloading the page before the new build is installed would load the old
   // content scripts (or none). Kept modest so recovery is prompt.
   assert.ok(RELOAD_SELF_DELAY_MS >= 1000, "delay should outlast an unpacked extension reload");
+});
+
+// bgTick: the worker-paced delay that dodges a background tab's intensive timer throttling (a2795 M22). The
+// cure is that it resolves on the SERVICE WORKER's reply, NOT a page setTimeout -- so even when page timers
+// are frozen (as they are in a long-hidden tab), the wait still completes.
+test("bgTick: resolves on the worker's reply even when page timers never fire", async () => {
+  const realSetTimeout = global.setTimeout;
+  const realChrome = global.chrome;
+  let sent = null;
+  global.chrome = {
+    runtime: {
+      lastError: undefined,
+      sendMessage: function (msg, cb) { sent = msg; cb(); }, // the worker replies (here, at once)
+    },
+  };
+  global.setTimeout = function () { throw new Error("page timer must not be used when the worker replies"); };
+  try {
+    await bgTick(900); // would hang on a frozen page timer; resolves via the worker reply instead
+    assert.deepEqual(sent, { type: "BENTO_BG_TICK", ms: 900 }); // asks the worker to pace the wait
+  } finally {
+    global.setTimeout = realSetTimeout;
+    global.chrome = realChrome;
+  }
+});
+
+test("bgTick: falls back to a page timer when there is no worker channel, so a wait never hangs", async () => {
+  const realChrome = global.chrome;
+  global.chrome = undefined; // orphaned/suspended: referencing chrome.runtime throws
+  try {
+    await bgTick(1); // must still resolve (via the page timer fallback), not reject or hang
+    assert.ok(true);
+  } finally {
+    global.chrome = realChrome;
+  }
+});
+
+test("photoSrc: only a same-origin blob:/data: image is capturable; an http(s) CDN src is skipped (a2795)", () => {
+  // The shared inline-media capture only ever fetches what the app already decrypted in page (blob:/data:),
+  // never a cross-origin CDN URL -- so no SSRF/credentialed-fetch/tainted-canvas surface.
+  assert.equal(photoSrc({ src: "blob:https://x/abc" }), "blob:https://x/abc");
+  assert.equal(photoSrc({ src: "data:image/png;base64,AAAA" }), "data:image/png;base64,AAAA");
+  assert.equal(photoSrc({ currentSrc: "blob:y", src: "https://cdn/z.jpg" }), "blob:y"); // currentSrc wins
+  assert.equal(photoSrc({ src: "https://cdn.example/photo.jpg" }), "");
+  assert.equal(photoSrc({ src: "" }), "");
+});
+
+test("rowSignature: a Messages row read elsewhere, or answered by Scott, is sent again; Gmail is unchanged", () => {
+  const row = { source_message_id: "La_1", subject: "s", snippet: "s", date: "Mon", from_address: "", unread: true };
+  const read = Object.assign({}, row, { unread: false });
+  const mine = Object.assign({}, row, { from_address: "self" });
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", read));
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", mine));
+  assert.equal(rowSignature("gmail", row), rowSignature("gmail", read));
+});
+
+test("rowSignature: a reaction added to or taken off an old text sends it again (a2819)", () => {
+  const row = { source_message_id: "Ma_1", reactions: [] };
+  assert.notEqual(rowSignature("messages", row), rowSignature("messages", { ...row, reactions: [{ emoji: "👍", count: 1 }] }));
+});
+
+test("rowSignature: a Messenger share is sent again once its link has drawn (a2795)", () => {
+  const early = { source_message_id: "M1_a", snippet: "One rich content attachment attached", media: [{ kind: "link", url: "", title: "" }] };
+  const drawn = { ...early, media: [{ kind: "link", url: "https://example.com/a", title: "A page" }] };
+  assert.notEqual(rowSignature("messenger", early), rowSignature("messenger", drawn));
+  assert.equal(rowSignature("messenger", drawn), rowSignature("messenger", { ...drawn }));
+  assert.equal(rowSignature("slack", early), rowSignature("slack", drawn));
 });

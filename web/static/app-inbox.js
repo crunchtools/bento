@@ -89,13 +89,21 @@
 
   // Small tag-glyph button that opens the label picker. Used on rows (editing a
   // whole thread) and in the detail (editing the thread's messages).
-  function labelEditButton(ariaLabel, onClick) {
+  function labelEditButton(ariaLabel, onClick, disabledReason) {
     const btn = el("button", "pf-v6-c-button pf-m-link pf-m-inline bento-label-edit");
     btn.type = "button";
-    btn.setAttribute("aria-label", ariaLabel);
+    if (disabledReason) {
+      // Bento labels are Gmail-backed; a source without labels (Messenger) greys the control with a reason
+      // rather than opening the Gmail label picker on a row that can't carry a label (a2795 M23a).
+      btn.disabled = true;
+      btn.setAttribute("aria-label", disabledReason);
+      btn.title = disabledReason;
+    } else {
+      btn.setAttribute("aria-label", ariaLabel);
+      btn.addEventListener("click", onClick);
+    }
     btn.appendChild(svgIcon("label"));
     btn.appendChild(el("span", "pf-v6-c-button__text", "Labels"));
-    btn.addEventListener("click", onClick);
     return btn;
   }
 
@@ -136,7 +144,8 @@
   function addAvatarPhoto(av, avatarUrl) {
     if (!avatarUrl) return av;
     const img = el("img", "bento-avatar__img");
-    img.src = "/api/avatar?u=" + encodeURIComponent(avatarUrl);
+    // Messenger's photos are already Bento's own copies; the rest are fetched once and kept by the server.
+    img.src = /^\/api\/media\?/.test(avatarUrl) ? avatarUrl : "/api/avatar?u=" + encodeURIComponent(avatarUrl);
     img.alt = "";
     img.setAttribute("aria-hidden", "true");
     img.addEventListener("error", function () { img.remove(); av.classList.remove("has-photo"); });
@@ -268,7 +277,8 @@
       function (e) {
         e.stopPropagation();
         openLabelPickerForThreadRow(thread, e.currentTarget || (e.target && e.target.closest("button")));
-      }
+      },
+      thread.source === "messenger" ? "Messenger has no labels or folders" : ""
     );
     actions.appendChild(editBtn);
     end.appendChild(actions);
@@ -556,10 +566,11 @@
     inboxRoot.textContent = "";
     inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
     const seq = ++loadSeq;
+    const requestedAt = Date.now();
     try {
       const payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q));
       if (seq !== loadSeq) return;
-      searchResults = (payload && payload.threads) || [];
+      searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
@@ -812,7 +823,7 @@
     const cachedList = await bentoCache.getList(selection);
     if (typeof seq === "number" && seq !== loadSeq) return false;
     if (!cachedList || !cachedList.length) return false;
-    allThreads = cachedList;
+    allThreads = withUnsettledActions(cachedList, 0); // no telling how old the cached copy is
     pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;
     applyCurrentView();
     return true;
@@ -858,12 +869,14 @@
         "&folder=" + encodeURIComponent(selection.folder);
     }
     // kind === "allinboxes": no account/folder params -> server unions enabled inboxes.
+    const requestedAt = Date.now();
     try {
       const payload = await getJSON(url);
       if (seq !== loadSeq) return;
       // The full-history endpoint returns ``conversations``; the thread list returns ``threads``.
-      allThreads = (payload && (payload.threads || payload.conversations)) || [];
-      if (bentoCache) bentoCache.putList(selection, allThreads);
+      const loaded = (payload && (payload.threads || payload.conversations)) || [];
+      if (bentoCache) bentoCache.putList(selection, loaded);
+      allThreads = withUnsettledActions(loaded, requestedAt);
       // Default to page 0; a route restore (back/reload) passes the page to land on, clamped in
       // applyCurrentView once the filtered length is known.
       pageIndex = typeof targetPage === "number" && targetPage > 0 ? targetPage : 0;

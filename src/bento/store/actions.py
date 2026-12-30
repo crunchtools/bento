@@ -8,6 +8,9 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from bento.emoji import apply_own_reaction
+from bento.models import MESSENGER_REACTIONS
+
 from ._constants import (
     _GMAIL_USER_LABEL_ID,
     ACTION_LABEL_PATHS,
@@ -36,7 +39,19 @@ class ActionsMixin(_Base):
     # the extension to mirror in Gmail. If Gmail refuses, complete_action rolls Bento back
     # from the undo snapshot. Delete means Gmail Trash, never an outright delete.
 
-    _ACTIONS: tuple[str, ...] = ("archive", "unarchive", "trash", "spam", "read", "unread", "star", "unstar")
+    _ACTIONS: tuple[str, ...] = (
+        "archive",
+        "unarchive",
+        "trash",
+        "read",
+        "unread",
+        "star",
+        "unstar",
+        "mute",
+        "unmute",
+        "delete",
+        "spam",
+    )
 
     #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive,
     #: read/unread, and trash -- a Bento TRASH mirrors as an ARCHIVE in Messages (Prime's decision), never
@@ -44,20 +59,48 @@ class ActionsMixin(_Base):
     #: 'trash' to the web client's Archive control (bentoMsgActionKind).
     _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread", "trash")
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912, PLR0915 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
+    #: The Messenger actions Bento can mirror into the Messenger web client via the conversation's own row
+    #: menu ("Archive chat", "Mark as read" or "Mark as unread", "Delete chat"). No trash/star -- Messenger
+    #: has neither. "delete" is the
+    #: irreversible "Delete chat" and rides dry-run until Scott confirms it live, behind a Bento confirm.
+    #: "spam" rides here too: on Messenger a spam report is driven via the row menu (and only on an e2ee
+    #: chat -- perform_action refuses a non-e2ee Messenger one), likewise dry-run until confirmed live.
+    _MESSENGER_MIRROR_ACTIONS: tuple[str, ...] = (
+        "archive",
+        "unarchive",
+        "read",
+        "unread",
+        "mute",
+        "unmute",
+        "delete",
+        "spam",
+    )
+
+    def perform_action(  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
+        self, action: str, thread_id: str, actor: str = "web", confirm_live: bool = False
+    ) -> dict[str, Any] | None:
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
-        label and drops the thread from the inbox; it never deletes a message."""
+        label and drops the thread from the inbox; it never deletes a message.
+
+        ``confirm_live`` ARMS one irreversible Messenger mirror -- "Delete chat" or "Report
+        spam" -- to run live for this one action even while the global messenger_mirror.dry_run
+        is still on (every other queued action keeps probing). It is the server side of the
+        web toolbar's explicit confirm dialog, honoured ONLY for delete/spam on a Messenger
+        thread with the mirror enabled; ignored for any other verb or source. It never touches
+        the global flag, so arming one chat's delete does not take the whole mirror live."""
         if action not in self._ACTIONS:
             return None
-        # Read the Messages mirror flag BEFORE the lock (get_settings takes it; the lock is not
-        # reentrant). OFF by default: a Messages archive/read then stays Bento-local like Slack.
-        messages_mirror = bool((self.get_settings().get("messages_mirror") or {}).get("enabled", False))
+        # Read the mirror flags BEFORE the lock (get_settings takes it; the lock is not reentrant). Both
+        # OFF by default: a Messages/Messenger archive/read then stays Bento-local like Slack.
+        settings = self.get_settings()
+        messages_mirror = bool((settings.get("messages_mirror") or {}).get("enabled", False))
+        messenger_mirror = bool((settings.get("messenger_mirror") or {}).get("enabled", False))
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT message_id, in_inbox, unread, account, source, archived_at,"
+                "SELECT message_id, in_inbox, unread, account, source, archived_at, e2ee,"
                 " unread_reason, unread_changed_at FROM messages WHERE thread_id = ?",
                 (thread_id,),
             ).fetchall()
@@ -65,15 +108,37 @@ class ActionsMixin(_Base):
                 return None
             account = str(rows[0]["account"])
             source = str(rows[0]["source"])
-            # Unarchive ("Move to Inbox"): Gmail's inbox is its own label state, so it is queued like an archive
-            # and Gmail puts the thread back; a Gmail thread Bento can't name in Gmail is refused, since the
-            # next inbox sweep would only take it out again. No other source has it.
-            if action == "unarchive" and (source != "gmail" or self._gmail_thread_id(thread_id) is None):
+            # Unsupported-action gates, both resolving to "refuse": mute/unmute and delete-chat exist only
+            # on Messenger's conversation menu, so they have no meaning off Messenger; report-spam is a
+            # general action (Gmail reports spam too) but on Messenger is offered ONLY on an e2ee chat (its
+            # report path exists only there), so a non-e2ee Messenger thread is refused, matching the web's
+            # grey-out. Every other source reports spam normally.
+            if (action in ("mute", "unmute", "delete") and source != "messenger") or (
+                action == "spam" and source == "messenger" and not int(rows[0]["e2ee"])
+            ):
+                return None
+            # Messenger has no Trash; its destructive action is "Delete chat" (the delete verb). A Messenger
+            # 'trash' has no defined meaning and used to stamp a Trash label onto the conversation's L-summary
+            # row, which then hid the whole thread from the Archived and Trash views -- so refuse it, like star
+            # off a chat (a2795, Prime live-QE).
+            if action == "trash" and source == "messenger":
+                return None
+            # Unarchive ("Move to Inbox") undoes a Bento-local archive on the chat sources. Gmail's inbox is its
+            # own label state, so there it is queued like an archive and Gmail puts the thread back; a Gmail
+            # thread Bento can't name in Gmail is refused, since the next inbox sweep would only take it out
+            # again. No other source has an archive to undo.
+            if action == "unarchive" and (
+                source not in ("gmail", "slack", "messages", "messenger")
+                or (source == "gmail" and self._gmail_thread_id(thread_id) is None)
+            ):
                 return None
             message_ids = [str(r["message_id"]) for r in rows]
             undo: dict[str, Any] = {}
 
-            if action in ("archive", "trash", "spam"):
+            # Delete-chat (and spam, and trash) leave the inbox locally like archive (reversible via undo).
+            # For Messenger the outbound part -- the mirrored "Delete chat" / "Report spam" -- rides dry-run
+            # until confirmed; a spam-reported chat has no business staying in the inbox once reported.
+            if action in ("archive", "trash", "delete", "spam"):
                 undo["in_inbox"] = {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
                 self._conn.executemany(
                     "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
@@ -155,6 +220,62 @@ class ActionsMixin(_Base):
                 and self._messages_thread_id(thread_id) is not None
             ):
                 state = "queued"
+            # Messenger mirror: same shape, driving the conversation's own row menu in the open Messenger
+            # tab. OFF by default; a Messenger archive or read mark then stays Bento-local like Slack. A read
+            # mark that changed nothing here has nothing to change there either.
+            changed = action not in ("read", "unread") or any(was != target for was in undo["unread"].values())
+            if (
+                state == "local"
+                and messenger_mirror
+                and source == "messenger"
+                and changed
+                and action in self._MESSENGER_MIRROR_ACTIONS
+                and self._messenger_thread_id(thread_id) is not None
+            ):
+                state = "queued"
+            # Only the latest read mark goes out, so marking unread then read again doesn't visit the chat twice,
+            # and a retried older mark can't land after a newer one.
+            if state == "queued" and source in ("slack", "messenger") and action in ("read", "unread"):
+                self._conn.execute(
+                    "UPDATE actions SET state = 'local', updated_at = ? WHERE thread_id = ?"
+                    " AND action IN ('read', 'unread') AND state = 'queued'",
+                    (now, thread_id),
+                )
+            # Arm this one irreversible Messenger mirror (Delete chat / Report spam) to go live despite the
+            # global dry_run, when the web toolbar's confirm was cleared. Rides in undo (read back in
+            # pending_actions); never flips the global flag (a2795 M24/M25, Prime live-QE).
+            armed_live = confirm_live and state == "queued" and source == "messenger" and action in ("delete", "spam")
+            if armed_live:
+                undo["armed_live"] = True
+            # Collapse a duplicate queued Messenger mirror action on the same thread+verb into the one already
+            # in flight: a second unarchive/mute/... while one is pending would otherwise each drive the tab
+            # (unarchive re-navigates it to /archived/ forever). The local effect above already re-applied
+            # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE).
+            if state == "queued" and source == "messenger":
+                dup = self._conn.execute(
+                    "SELECT id, undo FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
+                    " ORDER BY id DESC LIMIT 1",
+                    (thread_id, action),
+                ).fetchone()
+                if dup is not None:
+                    # A fresh confirm upgrades the in-flight delete/spam to live, so re-confirming an already
+                    # queued one still arms it rather than being silently swallowed by the collapse.
+                    if armed_live:
+                        dup_undo = json.loads(dup["undo"] or "{}")
+                        dup_undo["armed_live"] = True
+                        self._conn.execute(
+                            "UPDATE actions SET undo = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(dup_undo), now, int(dup["id"])),
+                        )
+                    self._conn.commit()
+                    return {
+                        "id": int(dup["id"]),
+                        "action": action,
+                        "thread_id": thread_id,
+                        "account": account,
+                        "gmail_thread_ids": gmail_thread_ids,
+                        "state": "queued",
+                    }
             cur = self._conn.execute(
                 "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
                 " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -180,6 +301,67 @@ class ActionsMixin(_Base):
             "thread_id": thread_id,
             "account": account,
             "gmail_thread_ids": gmail_thread_ids,
+            "state": state,
+        }
+
+    def queue_messenger_react(
+        self, thread_id: str, source_message_id: str, emoji: str, actor: str = "web", remove: bool = False
+    ) -> dict[str, Any] | None:
+        """Queue an emoji reaction to one Messenger message for the extension (a2795). A reaction lives
+        ONLY on Messenger -- there is no Bento-local state to change -- so this just records the action and,
+        when the mirror is on, queues it (rides dry_run until confirmed, exactly like the other Messenger
+        writes). ``remove`` queues an un-react (toggle Scott's own reaction off) rather than an add; the emoji
+        still names which reaction to clear (batch 10). Returns None for an unknown emoji, a thread with no
+        messages, or a non-Messenger thread. The payload (which message, which emoji, add-or-remove) rides in
+        ``undo`` for the extension to read back."""
+        if emoji not in MESSENGER_REACTIONS or not source_message_id:
+            return None
+        messenger_mirror = bool((self.get_settings().get("messenger_mirror") or {}).get("enabled", False))
+        now = datetime.now(UTC).isoformat()
+        full_mid = f"messenger:{source_message_id}"
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source, account FROM messages WHERE thread_id = ?", (thread_id,)
+            ).fetchall()
+            if not rows or str(rows[0]["source"]) != "messenger":
+                return None
+            account = str(rows[0]["account"])
+            queued = messenger_mirror and self._messenger_thread_id(thread_id) is not None
+            state = "queued" if queued else "local"
+            # Local-first (Scott's rule): change the stored pill now, and stash the prior value so a mirror
+            # failure restores it via _rollback_locked. The harvested bubble reconciles it on the next read. The
+            # target message must belong to THIS Messenger thread -- both queries match thread_id as well, so a
+            # request can't alter a message's reactions in another thread (gatehouse r5089327077).
+            msg = self._conn.execute(
+                "SELECT reactions FROM messages WHERE message_id = ? AND thread_id = ? AND source = 'messenger'",
+                (full_mid, thread_id),
+            ).fetchone()
+            if msg is None:
+                return None  # no such message in this thread -> nothing to react to
+            prior = str(msg["reactions"])
+            undo = {
+                "react": {"source_message_id": source_message_id, "emoji": emoji, "remove": bool(remove)},
+                "reactions_restore": {full_mid: prior},
+            }
+            cur = self._conn.execute(
+                "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
+                " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (actor, "react", thread_id, account, json.dumps([]), json.dumps(undo), state, now, now),
+            )
+            action_id = cur.lastrowid
+            self._conn.execute(
+                "UPDATE messages SET reactions = ? WHERE message_id = ? AND thread_id = ?",
+                (apply_own_reaction(prior, emoji, remove), full_mid, thread_id),
+            )
+            self._conn.commit()
+        return {
+            "id": action_id,
+            "action": "react",
+            "thread_id": thread_id,
+            "account": account,
+            "source_message_id": source_message_id,
+            "emoji": emoji,
+            "remove": bool(remove),
             "state": state,
         }
 
@@ -377,6 +559,9 @@ class ActionsMixin(_Base):
         # it would click (reporting its role and allow-listed label match) instead of clicking, until
         # Prime has checked the diag and turned dry_run off.
         messages_mirror_dry_run = bool((settings.get("messages_mirror") or {}).get("dry_run", True))
+        # The Messenger write mirror defaults to dry-run the same way: the extension finds and label-checks
+        # the control but does not click until Scott/Prime confirm it live and turn dry_run off.
+        messenger_dry_run = bool((settings.get("messenger_mirror") or {}).get("dry_run", True))
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -432,6 +617,24 @@ class ActionsMixin(_Base):
                 entry["messages_mirror_dry_run"] = messages_mirror_dry_run
                 if entry["action"] in ("read", "unread"):
                     entry["read"] = entry["action"] == "read"
+            # Messenger mirror: the extension drives the conversation's own row menu ("Archive chat",
+            # "Mark as unread") in the open Messenger tab, locating it by messenger_thread_id. dry_run on
+            # means find and label-check the control but do not click (selector verification, no side effect).
+            msgr_tid = self._messenger_thread_id(entry["thread_id"])
+            if msgr_tid is not None:
+                entry["source"] = "messenger"
+                entry["messenger_thread_id"] = msgr_tid
+                # An armed Delete chat / Report spam (undo.armed_live, set by an explicit web confirm) rides
+                # LIVE even while the global mirror is still in dry-run; everything else obeys the flag.
+                entry["dry_run"] = messenger_dry_run and not bool(undo.get("armed_live"))
+                # A react names the target message and emoji (stashed in undo at queue time) so the
+                # extension can find the bubble and pick the reaction.
+                if entry["action"] == "react":
+                    react = undo.get("react") or {}
+                    entry["source_message_id"] = str(react.get("source_message_id") or "")
+                    entry["emoji"] = str(react.get("emoji") or "")
+                    # remove=True un-reacts (clicks Scott's own checked emoji off); default add.
+                    entry["remove"] = bool(react.get("remove"))
             # The Gmail ids already known for every label path the action adds or removes.
             entry["label_ids"] = {
                 p: known_ids[p] for p in (*entry.get("add_labels", []), *entry["remove_labels"]) if p in known_ids
@@ -844,8 +1047,8 @@ class ActionsMixin(_Base):
         from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
         ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
         Returns a small summary, or None for an unknown id."""
-        now = datetime.now(UTC).isoformat()
         with self._lock:
+            now = datetime.now(UTC).isoformat()  # under the lock, so the failure poll's cursor can't pass it
             row = self._conn.execute(
                 "SELECT action, thread_id, undo, attempts FROM actions WHERE id = ?", (action_id,)
             ).fetchone()
@@ -877,9 +1080,9 @@ class ActionsMixin(_Base):
         dry_run, or no Messages tab open) without ever being attempted, and must not age-fail the
         moment it finally waits on a tab for the first time. Then roll Bento back and fail it with a
         reason the UI can show. Returns a small summary, or None for an unknown id."""
-        now_dt = datetime.now(UTC)
-        now = now_dt.isoformat()
         with self._lock:
+            now_dt = datetime.now(UTC)  # under the lock, as in complete_action
+            now = now_dt.isoformat()
             row = self._conn.execute(
                 "SELECT action, thread_id, undo, retries, held_since FROM actions WHERE id = ?",
                 (action_id,),
@@ -894,14 +1097,23 @@ class ActionsMixin(_Base):
                 aged_out = (now_dt - datetime.fromisoformat(held_since)) > ACTION_RETRY_WINDOW
             except ValueError:
                 aged_out = False
+            # Name the tab for the action's own source: the hold handler is shared by every mirror, so a
+            # Messenger (or Messages/Slack) hold must not say "Gmail tab" (a2795 live-QE #12). The source
+            # rides on the thread_id prefix ("messenger:<id>", etc.); plain Gmail thread ids have none.
+            tid = str(row["thread_id"])
+            tab = "Gmail"
+            for prefix, label in (("messenger:", "Messenger"), ("messages:", "Messages"), ("slack:", "Slack")):
+                if tid.startswith(prefix):
+                    tab = label
+                    break
             if retries >= ACTION_MAX_RETRIES or aged_out:
                 state = "failed"
-                result = f"Tab wasn't ready after {retries} tries"
+                result = f"{tab} tab wasn't ready after {retries} tries"
                 retry_after = ""
                 self._rollback_locked(json.loads(row["undo"] or "{}"))
             else:
                 state = "queued"
-                result = "waiting for the tab to be ready"
+                result = f"waiting for the {tab} tab to be ready"
                 retry_after = (now_dt + _action_retry_backoff(retries)).isoformat()
             self._conn.execute(
                 "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?,"
@@ -952,6 +1164,9 @@ class ActionsMixin(_Base):
                 "UPDATE messages SET unread_reason = ?, unread_changed_at = ? WHERE message_id = ?",
                 (str(val), str((undo.get("unread_changed_at") or {}).get(mid, "")), mid),
             )
+        # A refused react/unreact: put the stored reaction pill back to its pre-queue value (batch 11).
+        for mid, val in (undo.get("reactions_restore") or {}).items():
+            self._conn.execute("UPDATE messages SET reactions = ? WHERE message_id = ?", (str(val), mid))
         # Restore the Slack Bento-local archive stamp a rolled-back archive had set.
         for mid, val in (undo.get("archived_at") or {}).items():
             self._conn.execute("UPDATE messages SET archived_at = ? WHERE message_id = ?", (str(val), mid))
@@ -984,13 +1199,15 @@ class ActionsMixin(_Base):
                 if lid is not None:
                     self._conn.executemany(sql, [(mid, lid) for mid in mids])
 
-    def failed_actions_since(self, after_id: int = 0) -> list[dict[str, Any]]:
-        """Actions that were rolled back after a Gmail refusal, with id greater than
-        ``after_id`` (so the UI polls for new failures to toast without re-reporting old ones)."""
+    def failed_actions_since(self, since: str) -> list[dict[str, Any]]:
+        """Actions rolled back after a refusal at or after ``since`` (an ISO time), so the UI polls for new
+        failures to toast without re-reporting old ones. By time, not id: an action fails long after a newer
+        one was queued, and an id cursor stepped past it, so Scott was never told and his row stayed gone."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, action, thread_id, result FROM actions WHERE state = 'failed' AND id > ? ORDER BY id ASC",
-                (after_id,),
+                "SELECT id, action, thread_id, result FROM actions WHERE state = 'failed' AND updated_at >= ?"
+                " ORDER BY updated_at ASC",
+                (since,),
             ).fetchall()
         return [
             {
@@ -1028,10 +1245,3 @@ class ActionsMixin(_Base):
                 (now,),
             ).fetchall()
         return [str(r["account"]) for r in rows]
-
-    def max_action_id(self) -> int:
-        """The highest action id, or 0 when none. The UI seeds its failure poll with this so it
-        only ever toasts failures that happen after it loaded."""
-        with self._lock:
-            row = self._conn.execute("SELECT MAX(id) AS n FROM actions").fetchone()
-        return int(row["n"]) if row and row["n"] is not None else 0

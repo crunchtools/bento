@@ -627,6 +627,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   // scrapeOpen and read by enrichPhotos. Reset at the start of each scrape so it only ever holds the
   // current render's elements (a blob: URL is invalid once the app rerenders). Never logged.
   var photoRefs = Object.create(null);
+  var photosSkipped = 0;
 
   function openConvId() {
     return bentoMsgConvIdFromHref(location.pathname || "");
@@ -837,7 +838,9 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         // null above (the no-body rule), so an image-only text carries no photos -- a known gap.
         if (row) {
           var imgs = w.querySelectorAll ? w.querySelectorAll("img") : [];
-          if (imgs && imgs.length) photoRefs[row.source_message_id] = imgs;
+          var own = Array.prototype.filter.call(imgs, function (img) { return Bento.photoSrc(img); });
+          photosSkipped += imgs.length - own.length;
+          if (own.length) photoRefs[row.source_message_id] = own;
         }
         return row;
       },
@@ -847,96 +850,18 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     );
   }
 
-  // Read one rendered image's bytes as base64 (no data: prefix) with its mime. Resolves null on
-  // anything not safely capturable read-only: only same-origin blob:/data: sources (the images the
-  // Messages app decrypted in-page) are fetched -- an http(s) CDN image is skipped rather than risk a
-  // cross-origin fetch or a tainted canvas, and no credential is ever used. Caps the size. The bytes
-  // and the URL are NEVER logged. Best-effort: any failure resolves null, never rejects.
-  function capturePhoto(img) {
-    return new Promise(function (resolve) {
-      var src = (img && img.currentSrc) || (img && img.src) || "";
-      if (src.indexOf("blob:") !== 0 && src.indexOf("data:") !== 0) {
-        resolve(null);
-        return;
-      }
-      fetch(src)
-        .then(function (r) { return r.ok ? r.blob() : null; })
-        .then(function (blob) {
-          if (!blob || !blob.type || blob.type.indexOf("image/") !== 0 || blob.size > MESSAGES_MAX_PHOTO_BYTES) {
-            resolve(null);
-            return;
-          }
-          var reader = new FileReader();
-          reader.onload = function () {
-            var out = String(reader.result || "");
-            var comma = out.indexOf(",");
-            resolve(comma >= 0 ? { mime: blob.type, data: out.slice(comma + 1) } : null);
-          };
-          reader.onerror = function () { resolve(null); };
-          reader.readAsDataURL(blob);
-        })
-        .catch(function (err) { void err; resolve(null); });
-    });
-  }
-
-  // A counts-only diagnostic for photo capture: how many images were tried and how many yielded bytes,
-  // so a broken capture path is observable without logging a URL or a byte. Best-effort, like the
-  // scrape diag.
-  function sendPhotoDiag(attempted, captured) {
-    if (!attempted) return;
-    chrome.runtime.sendMessage(
-      {
-        type: "BENTO_DIAG",
-        diag: {
-          type: "messages-photos",
-          attempted: attempted,
-          captured: captured,
-          failed: attempted - captured,
-          host: location.host
-        }
-      },
-      function () { void chrome.runtime.lastError; }
-    );
-  }
-
-  // enrich hook (common.js): given the fresh rows about to be sent, attach the captured photo bytes to
-  // any open-conversation row that had rendered images. Mutates rows in place and always resolves, so a
-  // capture failure never drops the batch. Flattens to an ordered task list capped per message AND per
-  // batch, then captures SERIALLY (concurrency 1) so a batch of image-heavy conversations can't burst a
-  // pile of simultaneous fetches/blobs. Counts-only: never logs a byte or a URL.
+  // enrich hook (the third arg to Bento.start): the shared, source-neutral capture (common.js) over this
+  // pass's stashed open-conversation images, keyed by our media id into the shared media table (a2795).
   function enrichPhotos(rows) {
-    var tasks = [];
-    for (var i = 0; i < rows.length && tasks.length < MESSAGES_MAX_PHOTOS_PER_BATCH; i++) {
-      var imgs = photoRefs[rows[i].source_message_id];
-      if (!imgs || !imgs.length) continue;
-      rows[i].photos = rows[i].photos || [];
-      var n = Math.min(imgs.length, MESSAGES_MAX_PHOTOS_PER_MSG);
-      for (var j = 0; j < n && tasks.length < MESSAGES_MAX_PHOTOS_PER_BATCH; j++) {
-        tasks.push({ row: rows[i], img: imgs[j], index: j });
-      }
-    }
-    if (!tasks.length) return Promise.resolve();
-    var attempted = 0;
-    var captured = 0;
-    return tasks
-      .reduce(function (chain, t) {
-        return chain.then(function () {
-          attempted++;
-          return capturePhoto(t.img).then(function (p) {
-            if (p) {
-              captured++;
-              t.row.photos.push({ id: bentoMsgMediaId(t.row.source_message_id, t.index), mime: p.mime, data: p.data });
-            }
-          });
-        });
-      }, Promise.resolve())
-      .then(function () {
-        sendPhotoDiag(attempted, captured);
-        // A row whose every capture failed carries no photos (drop the empty array left above).
-        for (var k = 0; k < rows.length; k++) {
-          if (rows[k].photos && !rows[k].photos.length) delete rows[k].photos;
-        }
-      });
+    return Bento.enrichPhotos(rows, {
+      refs: photoRefs,
+      mediaId: bentoMsgMediaId,
+      maxPerMsg: MESSAGES_MAX_PHOTOS_PER_MSG,
+      maxPerBatch: MESSAGES_MAX_PHOTOS_PER_BATCH,
+      maxBytes: MESSAGES_MAX_PHOTO_BYTES,
+      diagType: "messages-photos",
+      skipped: photosSkipped
+    });
   }
 
   // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
@@ -977,6 +902,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     var messages = [];
     var inboxIds = [];
     var listMeta = [];
+    photosSkipped = 0;
     photoRefs = Object.create(null); // only the current render's image elements are valid
     var fails = scrapeList(messages, inboxIds, listMeta);
     var listTruncated = messages.length >= Bento.MAX_ROWS; // list scraped first, so this is the list's own cap

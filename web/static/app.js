@@ -33,12 +33,239 @@ function bentoIsChatSource(sourceOrKind) {
   return sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger";
 }
 
-// Whether Bento can send into a source. The only real capability split in the thread view: Gmail and
-// Slack take a reply/draft (Slack posts it into the thread via the Slack tab), while Google Messages
-// and Facebook Messenger are read-only mirrors Bento never texts into. Everything presentational is
-// identical regardless.
+// Whether Bento can send into a source. The capability split in the thread view: Gmail and Slack take a
+// reply/draft, and Facebook Messenger takes a reply too (typed into its Lexical composer via the open tab,
+// the same sends channel as Slack). Google Messages stays a read-only mirror Bento never texts into.
+// Everything presentational is identical regardless.
 function bentoSourceCanSend(sourceOrKind) {
-  return sourceOrKind !== "messages" && sourceOrKind !== "messenger";
+  return sourceOrKind !== "messages";
+}
+
+// The thread toolbar's delete control for a source. Only when the Messenger mirror is ON can Bento really
+// delete the chat on Messenger (irreversible, via the extension), so only then does it read "Delete chat",
+// use the "delete" verb, and ask an explicit confirm. Otherwise -- any other source, or Messenger with the
+// mirror off -- Delete is Bento-local trash: reversible (the undo toast is enough), plain label, no confirm.
+// Gating the scary confirm on the mirror keeps it honest: it never promises a Messenger delete Bento can't do.
+function bentoDeleteControl(sourceOrKind, messengerMirrorOn, name) {
+  if (sourceOrKind === "messenger" && messengerMirrorOn) {
+    const who = name ? " with " + name : "";
+    return { label: "Delete chat", verb: "delete", confirm: "Delete chat" + who + " in Messenger. This can't be undone." };
+  }
+  return { label: "Delete", verb: "trash", confirm: "" };
+}
+
+// The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
+// the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
+// is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
+// other chat source (Slack, Messages) cannot report spam at all, so it is greyed with that reason. Greying
+// (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
+function bentoReportSpamControl(source, e2ee, name) {
+  if (source === "messenger") {
+    const who = name || "this chat";
+    return e2ee
+      ? { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." }
+      : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
+  }
+  if (source === "slack" || source === "messages") {
+    return { active: false, reason: "only Gmail mail can be reported as spam" };
+  }
+  return { active: true, verb: "spam", confirm: "" }; // Gmail (and any mail source): a normal spam report
+}
+
+// The messenger.com URL for an open Messenger thread, or "" for any other source. The thread_id is
+// "messenger:<cid>"; the link is /e2ee/t/<cid>/ for an encrypted chat (so Messenger opens it in the e2ee
+// surface) and /t/<cid>/ otherwise. Drives the toolbar's "Open in Messenger" (a2795 live-QE #4). Pure.
+function bentoMessengerThreadUrl(thread) {
+  if (!thread || thread.source !== "messenger") return "";
+  var tid = String(thread.thread_id || "");
+  var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : tid;
+  if (!cid) return "";
+  return thread.e2ee
+    ? "https://www.messenger.com/e2ee/t/" + cid + "/"
+    : "https://www.messenger.com/t/" + cid + "/";
+}
+
+// The messages in a thread detail that genuinely belong to it, dropping any a stale/contaminated cache entry
+// carried in from ANOTHER thread (a2795 phone bug: a thread's header showed its own title while the cards and
+// subtitle came from other threads' messages that a pre-fix server had mis-grouped and the cache never dropped).
+// Each message's true thread comes from its OWN id -- a Messenger id embeds its conversation id
+// ("messenger:L<cid>" / "messenger:M<cid>_<suffix>", cid numeric), whose thread is "messenger:<cid>" -- or an
+// explicit thread_id when the payload carries one (future-proof). Drops ONLY a message provably foreign; keeps
+// one whose thread can't be derived, so Gmail/Slack are never filtered. Pure; returns a new array.
+function bentoDetailOwnMessages(detail) {
+  const msgs = detail && Array.isArray(detail.messages) ? detail.messages : [];
+  const tid = detail && detail.thread_id != null ? String(detail.thread_id) : "";
+  if (!tid) return msgs.slice();
+  return msgs.filter(function (m) {
+    if (!m) return false;
+    if (m.thread_id) return String(m.thread_id) === tid;
+    const mm = /^(messenger):[LM](\d+)/.exec(String(m.message_id || ""));
+    return !mm || mm[1] + ":" + mm[2] === tid; // underivable (Gmail/Slack) -> trust the server grouping
+  });
+}
+
+// The tab show() should display when it (re)paints a thread's detail. A LIVE re-render of the thread already
+// on screen -- a background delta repaints via renderThread, which runs show() again -- must keep whatever tab
+// the reader chose; only a genuinely fresh open takes the account's default. Without this a delta landing mid-read
+// snapped Original back to Summary (a2795 flow 1b). With no AI, Summary can't work, so Original is the only tab.
+// `sameOpen` means "this paint is of the thread already rendered"; pure so the snap-back has node coverage.
+function bentoViewTabForPaint(sameOpen, aiOn, currentTab, defaultTab) {
+  if (!aiOn) return "original";
+  return sameOpen ? currentTab : defaultTab;
+}
+
+// Whether a chat message's text is just the accessibility PLACEHOLDER a mirror invents for an attachment, e.g.
+// "One image attached" / "3 photos attached". Matches only the image KINDS (image/photo/picture/gif/sticker/
+// video), so a "rich content attachment" (link), "file"/"voice" placeholder, or a genuine caption is NOT a
+// match. The thread view drops this line when it has the picture to show instead (a2795 media). Pure.
+function bentoIsMediaPlaceholder(text) {
+  return /^(a|an|one|\d+)\s+(image|images|photo|photos|picture|pictures|gif|gifs|sticker|stickers|video|videos)\s+attached$/i
+    .test(String(text || "").trim());
+}
+
+// Which optimistic "pending" chat sends still need showing: the ones whose text has NOT yet turned up as a
+// real harvested message in the thread. After Scott sends a Messenger/Slack reply Bento shows it at once as a
+// pending bubble; once the extension harvests the real bubble (same body) the pending one is reconciled away
+// (a2795 live-QE #1/#14). Matches on normalised body text, and only on a message no older than the send (give or
+// take two minutes: Messenger's times carry no seconds), so a failed "ok" is not hidden by last week's "ok" (M19).
+// Pure and DOM-free for tests.
+function bentoPendingToShow(pending, serverMessages) {
+  function norm(s) { return String(s || "").replace(/\s+/g, " ").trim().toLowerCase(); }
+  const newest = Object.create(null); // body -> epoch seconds of its latest message; Infinity when undated
+  (serverMessages || []).forEach(function (m) {
+    const body = norm(m && m.body_text);
+    if (!body) return;
+    const at = Date.parse((m && m.timestamp) || "") / 1000;
+    newest[body] = Math.max(newest[body] || 0, isNaN(at) ? Infinity : at);
+  });
+  return (pending || []).filter(function (p) {
+    if (!p) return false;
+    const at = newest[norm(p.body)];
+    return at === undefined || (p.ts ? at < p.ts - 120 : false);
+  });
+}
+
+// The failed chat replies to put back in a thread after a reload, which forgets the page's own pending bubbles:
+// each draft for this thread that came back with a reason, oldest first, skipping any id this page already
+// handled (``known``). Returns pending entries. Pure (a2795 M19).
+function bentoFailedSends(drafts, threadId, known) {
+  return (drafts || []).filter(function (d) {
+    return d && d.source === "messenger" && d.kind === "reply" && d.thread_id === threadId && d.state === "draft"
+      && d.result && (d.body || "").trim() && !known.has(d.id);
+  }).map(function (d) {
+    return { id: "pending:draft-" + d.id, draftId: d.id, body: d.body, failed: true, why: d.result,
+      ts: Date.parse(d.updated_at) / 1000 || 0 };
+  }).sort(function (a, b) { return a.ts - b.ts; });
+}
+
+// The tiles for what a Messenger message carries besides text (a video, voice clip, file, call or shared link), as
+// [{kind, label, detail, url, thumb}]. ``threadUrl`` is the conversation on messenger.com, where everything but
+// a shared link opens. A message stored before its media was kept is read from its "One video attached" line.
+// Pure (a2795 media).
+function bentoMediaTiles(m, threadUrl) {
+  if (!m || m.source !== "messenger") return [];
+  let media = m.media || [];
+  if (!media.length) {
+    const found = /^(?:an?|one|\d+)\s+(video|audio file|voice message|file|rich content attachment)s?\s+attached$/i
+      .exec(String(m.body_text || "").trim());
+    const kinds = { video: "video", "audio file": "audio", "voice message": "audio", file: "file" };
+    if (found) media = [{ kind: kinds[found[1].toLowerCase()] || "link" }];
+  }
+  const labels = { video: "Video", audio: "Voice message", file: "File", link: "Shared content", call: "Call" };
+  const photo = (m.photos || [])[0];
+  return media.filter(function (x) { return x && labels[x.kind]; }).map(function (x) {
+    let host = "";
+    try {
+      const u = new URL(x.url || "");
+      if (/^https?:$/.test(u.protocol)) host = u.hostname.replace(/^www\./, "");
+    } catch (e) { void e; }
+    return {
+      kind: x.kind,
+      label: ((x.kind === "call" || (x.kind === "link" && host)) && x.title) || labels[x.kind],
+      detail: host || "Open in Messenger",
+      url: host ? x.url : threadUrl || "",
+      thumb: (x.kind === "video" || x.kind === "link") && photo && photo.url ? photo.url : "",
+    };
+  });
+}
+
+// Whether a message's text is only the line Messenger writes for an attachment, which its tile replaces.
+function bentoIsAttachmentLine(text) {
+  return /^(an?|one|\d+)\s+[a-z ]+\s+attached$/i.test(String(text || "").trim());
+}
+
+// The aggregate count on a reaction entry, defaulting to 1 for a missing or malformed value. Mirrors the
+// store's _reaction_count so the optimistic UI and the stored aggregate stay in lockstep (a2795 C02).
+function bentoReactionCount(entry) {
+  const n = parseInt(entry && entry.count, 10);
+  return n > 0 ? n : 1;
+}
+
+// Add Scott's just-picked reaction to a message's reactions list optimistically, mirroring the store's
+// apply_own_reaction: mark that emoji his own (count 1 when new, bumped when it was only others'), AND --
+// since Messenger allows one reaction per person per message -- drop his ``mine`` off any OTHER emoji and
+// decrement it, so the new reaction REPLACES the old one rather than piling up (a2795 C02). The harvested
+// bubble reconciles it on the next refresh. Pure; returns a new list, never mutating the input.
+function bentoAddReaction(reactions, emoji) {
+  const list = Array.isArray(reactions) ? reactions : [];
+  if (!emoji) return list.slice();
+  const out = [];
+  let found = false;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r || !r.emoji) { if (r) out.push(r); continue; }
+    const entry = Object.assign({}, r);
+    const count = bentoReactionCount(entry);
+    if (entry.emoji === emoji) {
+      found = true;
+      if (!entry.mine) { entry.count = count + 1; entry.mine = true; }
+      out.push(entry);
+    } else if (entry.mine) {
+      delete entry.mine;
+      if (count - 1 <= 0) continue; // he was the only one on it -> drop the pill
+      entry.count = count - 1;
+      out.push(entry);
+    } else {
+      out.push(entry);
+    }
+  }
+  if (!found) out.push({ emoji: emoji, count: 1, mine: true });
+  return out;
+}
+
+// Drop Scott's just-un-picked reaction from a message's reactions list optimistically, mirroring the store's
+// apply_own_reaction removal: decrement that emoji and drop his ``mine``, keeping the pill when others also
+// reacted and dropping it only when he was the last. Unknown emoji -> unchanged. A failed removal POST rolls
+// it back (batch 10). Pure; returns a new list, never mutating the input.
+function bentoRemoveReaction(reactions, emoji) {
+  const list = Array.isArray(reactions) ? reactions : [];
+  if (!emoji) return list.slice();
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r) continue;
+    if (r.emoji === emoji) {
+      const count = bentoReactionCount(r);
+      if (count - 1 <= 0) continue; // only one -> drop the pill
+      const entry = Object.assign({}, r);
+      entry.count = count - 1;
+      delete entry.mine;
+      out.push(entry);
+    } else {
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+// Whether Scott himself reacted with ``emoji`` on a message -- true ONLY when that emoji's entry carries the
+// own-reaction ``mine`` flag the store stamps, NOT merely because an aggregate pill for it exists. Clicking a
+// scraped aggregate reaction (someone else's) must ADD his, never queue a removal of a shared pill; only his
+// own reaction toggles off (gatehouse r5089059478). Pure; the extension still re-checks Messenger's own
+// checked state before it clicks, so this is the optimistic guess.
+function bentoReactionIsMine(reactions, emoji) {
+  if (!emoji || !Array.isArray(reactions)) return false;
+  return reactions.some(function (r) { return r && r.emoji === emoji && r.mine; });
 }
 
 // Why Bento can't do ``control`` ("reply" or "react") on this message, or "" when it can. The reader greys the
@@ -103,6 +330,19 @@ if (typeof module !== "undefined" && module.exports) {
     sourceCanSend: bentoSourceCanSend,
     controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
+    deleteControl: bentoDeleteControl,
+    reportSpamControl: bentoReportSpamControl,
+    messengerThreadUrl: bentoMessengerThreadUrl,
+    detailOwnMessages: bentoDetailOwnMessages,
+    viewTabForPaint: bentoViewTabForPaint,
+    isMediaPlaceholder: bentoIsMediaPlaceholder,
+    pendingToShow: bentoPendingToShow,
+    failedSends: bentoFailedSends,
+    mediaTiles: bentoMediaTiles,
+    isAttachmentLine: bentoIsAttachmentLine,
+    addReaction: bentoAddReaction,
+    removeReaction: bentoRemoveReaction,
+    reactionIsMine: bentoReactionIsMine,
     selfInitial: bentoSelfInitial,
     avatarTextColor: bentoAvatarTextColor,
   };

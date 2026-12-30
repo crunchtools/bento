@@ -412,7 +412,7 @@ test("slackWorkspaceOf: reads a team (T…) AND an Enterprise Grid org (E…) id
   const worker = loadWorker([], {});
   // The regression: Scott's workspace is an Enterprise Grid org id (E…), which a T-only match dropped, so
   // the deep link was never built and the tab never navigated -- the SL-02 timeout Prime saw.
-  assert.equal(worker.slackWorkspaceOf("https://app.slack.com/client/E030G10V24F/activity-inbox"), "E030G10V24F");
+  assert.equal(worker.slackWorkspaceOf("https://app.slack.com/client/E0GRID01/activity-inbox"), "E0GRID01");
   assert.equal(worker.slackWorkspaceOf("https://app.slack.com/client/T0TEAM/D0ABC123"), "T0TEAM");
   assert.equal(worker.slackWorkspaceOf("https://app.slack.com/"), "");
   assert.equal(worker.slackWorkspaceOf(""), "");
@@ -420,17 +420,17 @@ test("slackWorkspaceOf: reads a team (T…) AND an Enterprise Grid org (E…) id
 
 test("slackDeepLink: builds a target from an Enterprise Grid (E…) workspace too", () => {
   const worker = loadWorker([], {});
-  const team = worker.slackWorkspaceOf("https://app.slack.com/client/E030G10V24F/activity-inbox");
+  const team = worker.slackWorkspaceOf("https://app.slack.com/client/E0GRID01/activity-inbox");
   assert.equal(
-    worker.slackDeepLink(team, { slack_conv_id: "D069ERURM7S", slack_channel: "D069ERURM7S" }),
-    "https://app.slack.com/client/E030G10V24F/D069ERURM7S"
+    worker.slackDeepLink(team, { slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" }),
+    "https://app.slack.com/client/E0GRID01/D0ABC123"
   );
 });
 
 test("slackDeepLinkShape: path only, every id redacted (so the send diag never logs one)", () => {
   const worker = loadWorker([], {});
   assert.equal(
-    worker.slackDeepLinkShape({ slack_conv_id: "D069ERURM7S", slack_channel: "D069ERURM7S" }),
+    worker.slackDeepLinkShape({ slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" }),
     "/client/<ws>/<conv>"
   );
   assert.equal(
@@ -491,9 +491,47 @@ test("syncInboxes(false): a quick sweep leaves Slack alone", async () => {
   assert.ok(!slackSent.includes("BENTO_SLACK_BACKFILL"), "a quick sweep must not poke the Slack backfill");
 });
 
+test("messengerCidOf: strips the messenger: prefix, leaves a bare id untouched", () => {
+  const worker = loadWorker([], {});
+  assert.equal(worker.messengerCidOf("messenger:123"), "123");
+  assert.equal(worker.messengerCidOf("123"), "123");
+  assert.equal(worker.messengerCidOf(""), "");
+  assert.equal(worker.messengerCidOf(null), "");
+});
+
+test("pickMessengerTab: a react prefers the tab already showing the thread, then any tab holding its row", () => {
+  const worker = loadWorker([], {});
+  const tabs = [
+    { tabId: 10, openCid: "", rowCids: new Set(["aaa"]), hasGrid: true },      // a /requests/-style tab w/o the row
+    { tabId: 11, openCid: "bbb", rowCids: new Set(["bbb", "ccc"]), hasGrid: true }, // shows bbb
+    { tabId: 12, openCid: "", rowCids: new Set(["bbb", "ddd"]), hasGrid: true },    // holds bbb's row, not open
+  ];
+  // react on bbb -> the tab SHOWING bbb wins (its bubbles are rendered).
+  assert.equal(worker.pickMessengerTab(tabs, "bbb", true), 11);
+  // react on ddd -> no tab shows it, but tab 12 holds its row, so the content script can open it there.
+  assert.equal(worker.pickMessengerTab(tabs, "ddd", true), 12);
+  // react on a conversation no tab shows or holds -> fall back to the first tab WITH a grid, which scrolls
+  // the virtualized list to surface the row (#16).
+  assert.equal(worker.pickMessengerTab(tabs, "zzz", true), 10);
+});
+
+test("pickMessengerTab: a row action prefers the row, else any grid tab (it scrolls it in); no grid -> hold", () => {
+  const worker = loadWorker([], {});
+  const tabs = [
+    { tabId: 20, openCid: "other", rowCids: new Set(["aaa"]), hasGrid: true },
+    { tabId: 21, openCid: "", rowCids: new Set(["bbb"]), hasGrid: true },
+  ];
+  assert.equal(worker.pickMessengerTab(tabs, "aaa", false), 20); // the tab holding aaa's row
+  // bbb's row is in tab 21; but even a cid NO tab currently holds falls back to a grid tab (virtualized out).
+  assert.equal(worker.pickMessengerTab(tabs, "ccc", false), 20); // first grid tab scrolls to find ccc
+  // Only when NO tab has a grid at all (every messenger.com tab is on /requests/) do we hold.
+  const noGrid = [{ tabId: 30, openCid: "", rowCids: new Set([]), hasGrid: false }];
+  assert.equal(worker.pickMessengerTab(noGrid, "ccc", false), undefined);
+});
+
 // A worker whose send endpoints answer from `accounts` and `sendsByAccount`, records the results
 // POSTed to /api/sends/report, and routes a Slack send to a fake Slack tab. Guards the drainSends
-// routing: a non-Slack, non-Gmail account must fail explicitly, never fall through to the Slack
+// routing: an account with no sender must fail explicitly, never fall through to the Slack
 // composer (whose workspace guard rejects it with a misleading error) -- the a2807 Compose bug.
 function loadSendsWorker(accounts, sendsByAccount, opts) {
   opts = opts || {};
@@ -549,8 +587,32 @@ test("drainSends: a Messages draft fails explicitly and is never sent through Sl
   assert.deepEqual(worker.__slackSends, []); // the Slack composer was never touched
 });
 
-test("drainSends: an unknown source (messenger) also fails explicitly, not through Slack", async () => {
-  const worker = loadSendsWorker(["messenger"], { messenger: [{ id: 7, source: "messenger", account: "messenger" }] });
+test("drainSends: a Messenger draft goes only to a tab that can reach the chat, and is held without one", async () => {
+  const outcome = async (probes, draft = {}) => {
+    const worker = loadSendsWorker(["messenger"], { messenger: [{ id: 8, source: "messenger", thread_id: "messenger:42", ...draft }] });
+    const asked = [];
+    worker.chrome.tabs.query = (filter, cb) => cb(String(filter.url).includes("messenger") ? Object.keys(probes).map((id) => ({ id: Number(id) })) : []);
+    worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+      if (message.type === "BENTO_MSGR_PROBE") { cb({ ok: true, openCid: "", rowCids: [], hasGrid: false, ...probes[tabId] }); return; }
+      asked.push([tabId, message.type]);
+      cb({ ok: true, error: "" });
+    };
+    await worker.drainSends();
+    const [{ ok, retry }] = worker.__reported;
+    return [asked, ok, retry];
+  };
+  const lists = { rowCids: ["41"], hasGrid: true };
+  const sentTo = (tabId) => [[[tabId, "BENTO_SEND_MESSENGER"]], true, false];
+  const held = [[], false, true];
+  assert.deepEqual(await outcome({ 1: lists, 2: { rowCids: ["42"], hasGrid: true } }), sentTo(2), "the tab listing the chat");
+  assert.deepEqual(await outcome({ 1: lists, 2: { ...lists, openCid: "42" } }), sentTo(2), "the tab showing the chat");
+  assert.deepEqual(await outcome({ 1: { archived: true }, 2: lists }, { thread_id: "" }), sentTo(2), "a new message needs a chat list");
+  assert.deepEqual(await outcome({ 1: { archived: true } }), held, "a tab on the Archived list");
+  assert.deepEqual(await outcome({}), held, "no tab");
+});
+
+test("drainSends: an unknown source also fails explicitly, not through Slack", async () => {
+  const worker = loadSendsWorker(["elsewhere"], { elsewhere: [{ id: 7, source: "elsewhere", account: "elsewhere" }] });
   await worker.drainSends();
   assert.equal(worker.__reported[0].ok, false);
   assert.equal(worker.__reported[0].error, "sending isn't supported for this account yet");
@@ -567,6 +629,100 @@ test("drainSends: a Slack draft still routes to the open Slack tab", async () =>
   assert.equal(worker.__reported[0].id, 5);
   assert.equal(worker.__reported[0].ok, true);
   assert.equal(worker.__slackSends.length, 1); // the Slack composer was driven
+});
+
+// A worker with one Messenger tab. ``answers`` are the page's replies in turn: null is a page lost before it
+// answered, and "typed" one lost after it said it was about to type.
+function messengerSend(answers) {
+  const heard = [];
+  const seen = { asks: 0, injected: 0 };
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const chrome = {
+    runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    scripting: { executeScript: (what, done) => { seen.injected++; done(); } },
+    tabs: { query: (filter, cb) => cb([]), reload: noop,
+      sendMessage: (tabId, message, callback) => {
+        if (message.type !== "BENTO_SEND_MESSENGER") return;
+        const answer = answers[seen.asks++];
+        if (answer !== "typed") { callback(answer || undefined); return; }
+        let ok = false;
+        heard.forEach((fn) => fn({ type: "BENTO_MSGR_TYPING", id: message.draft.id }, {}, (r) => { ok = r.ok; }));
+        assert.equal(ok, true);
+        callback(undefined);
+      } },
+  };
+  const context = vm.createContext({ chrome, console, setTimeout: noop, clearTimeout, setInterval: noop, URL, fetch: noop });
+  context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return context.sendMessengerDraft(1, { id: 7 }).then((r) => ({ ...r, ...seen }));
+}
+
+test("sendMessengerDraft: a page lost before typing is asked once more, then the draft waits", async () => {
+  const again = await messengerSend([null, { ok: true, error: "" }]);
+  assert.deepEqual([again.ok, again.asks, again.injected], [true, 2, 1]);
+  const lost = await messengerSend([null, null]);
+  assert.deepEqual([lost.ok, lost.retry, lost.asks], [false, true, 2]);
+});
+
+test("sendMessengerDraft: once the words may have gone, it is never sent again on its own", async () => {
+  for (const answers of [["typed"], [null, "typed"]]) {
+    const outcome = await messengerSend(answers);
+    assert.equal(outcome.asks, answers.length);
+    assert.deepEqual([outcome.ok, !!outcome.retry], [false, false]);
+    assert.match(outcome.error, /check it before sending again/);
+  }
+});
+
+test("sendMessengerDraft: the page's own wait or failure is passed on", async () => {
+  const held = await messengerSend([{ ok: false, retry: true, error: "waiting" }]);
+  assert.deepEqual([held.ok, held.retry, held.error, held.asks], [false, true, "waiting", 1]);
+});
+
+test("an unarchive goes to the tab already on the Archived list, and is asked again when the page load loses it", async () => {
+  const { worker, reports } = loadApplyWorker([{ id: 5, action: "unarchive", thread_id: "messenger:42" }]);
+  const probes = { 1: { ok: true, rowCids: ["41"], hasGrid: true }, 2: { ok: true, rowCids: [], hasGrid: false, archived: true } };
+  const asked = [];
+  const injected = [];
+  const query = worker.chrome.tabs.query;
+  worker.chrome.tabs.query = (filter, cb) => (String(filter.url).includes("messenger") ? cb([{ id: 1 }, { id: 2 }]) : query(filter, cb));
+  worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+    if (message.type === "BENTO_MSGR_PROBE") { cb(probes[tabId]); return; }
+    if (message.type !== "BENTO_APPLY_ACTIONS") { cb(); return; }
+    asked.push(tabId);
+    cb(asked.length === 1 ? undefined : { results: [{ id: 5, ok: true, retry: false, error: "" }] });
+  };
+  worker.chrome.runtime.getManifest = () => ({ version: "1", content_scripts: [{ matches: ["https://messages.google.com/*"], js: [] }] });
+  worker.chrome.scripting = { executeScript: (what, cb) => { if (probes[what.target.tabId]) injected.push(what.target.tabId); cb(); } };
+  await worker.drainMessengerActions("messenger");
+  assert.deepEqual([asked, injected], [[2, 2], [2]]);
+  assert.deepEqual(plain(reports), [[{ id: 5, ok: true, retry: false, error: "" }]]);
+});
+
+test("a reaction goes to the tab showing the chat, waits without one, and is never sent twice when the tab goes quiet", async () => {
+  const react = { id: 6, action: "react", thread_id: "messenger:42", source_message_id: "M42_a", emoji: "\u{1F44D}", dry_run: false, remove: false };
+  const outcome = async (probe, answer) => {
+    const { worker, reports } = loadApplyWorker([react]);
+    const asked = [];
+    worker.chrome.tabs.query = (filter, cb) => cb(String(filter.url).includes("messenger") ? [{ id: 1 }, { id: 2 }] : []);
+    worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+      if (message.type === "BENTO_MSGR_PROBE") { cb(probe && { ok: true, openCid: tabId === 2 ? "42" : "", ...probe }); return; }
+      if (message.type === "BENTO_REACT_MESSENGER") asked.push([tabId, plain(message.react)]);
+      cb(answer);
+    };
+    await worker.drainMessengerActions("messenger");
+    return [asked, plain(reports)[0][0]];
+  };
+  const { id, action, ...sent } = react;
+  assert.equal(action, "react");
+  assert.deepEqual(await outcome({ rowCids: ["42"], hasGrid: true }, { ok: true, error: "" }), [[[2, sent]], { id, ok: true, error: "" }]);
+  const quiet = await outcome({ rowCids: ["42"], hasGrid: true }, undefined);
+  assert.deepEqual([quiet[0].length, quiet[1].ok, !!quiet[1].retry], [1, false, false]);
+  const none = await outcome(undefined, undefined);
+  assert.deepEqual([none[0], none[1].ok, none[1].retry], [[], false, true]);
 });
 
 // Drive learnLabelIds with a fake server and a fake Gmail tab; returns what was asked and posted.
