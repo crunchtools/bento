@@ -928,7 +928,7 @@ function bentoMsgrBackfill(env, maxConvs) {
 // mute, 3 unmute, 4 delete, 5 spam, 6 unarchive -- diag strings redact to lengths), and the follow-up dialog buttons a
 // real (non-dry) action must click: ``confirm`` for a single one, ``steps`` for a sequence. null when
 // Messenger offers no control for the verb; "read" has none (read follows opening). "Delete chat"'s
-// ``confirm`` is Messenger's "can't be undone" dialog button; "spam"'s ``steps`` are the "Report spam"
+// ``confirm`` is Messenger's "can't be undone" dialog button, itself labelled "Delete chat" (live DOM); "spam"'s ``steps`` are the "Report spam"
 // flow's Other -> Spam -> Submit buttons. dry-run reaches NEITHER -- it stops at the menu item -- so a
 // destructive or outbound click only ever fires for real. Pure: the regexes ARE the safety.
 function bentoMsgrActionControl(action) {
@@ -950,7 +950,7 @@ function bentoMsgrActionControl(action) {
     };
   }
   if (action === "unmute") return { label: /^\s*unmute\b/i, exclude: null, code: 3 };
-  if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete\s*$/i };
+  if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete( chat)?\s*$/i };
   // Spam is a REPORT, offered only on an end-to-end-encrypted chat (the server refuses it on any other
   // thread, so this control is only ever handed an e2ee conversation). Its live flow walks three dialogs:
   // "Other" (reason), then "Spam", then the "Submit"/"Report" confirmation. dry-run stops at the "Report"
@@ -1622,30 +1622,6 @@ function bentoMsgrReactionItem(menu, emoji) {
     chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
   }
 
-  // Authoritative Messenger inbox sweep (a2795 A01): the COMPLETE set of conversation ids a NATURALLY-finished
-  // list walk enumerated. The server drops from the inbox any Messenger thread not in it (archived or moved to
-  // Requests on Messenger's side), under its own guards -- a per-account high-water mark that refuses a walk
-  // below the largest ever accepted minus a margin (so a half-rendered or second-tab partial walk can't empty
-  // the inbox, across tabs and reloads), plus never an unread, recently-active or recently-actioned thread. The
-  // client only sends a walk that reached the bottom on its own and holds at least a floor of chats; the
-  // cross-tab shrink guard lives on the server, which a per-tab counter here could not do.
-  function postMessengerInboxSweep(walk) {
-    if (!walk || !walk.complete) return;
-    var convs = walk.convs || [];
-    if (convs.length < INBOX_SWEEP_MIN) return;
-    var cids = [];
-    for (var i = 0; i < convs.length; i++) if (convs[i] && convs[i].cid) cids.push(convs[i].cid);
-    chrome.runtime.sendMessage(
-      {
-        type: "BENTO_INBOX_TRUTH",
-        account: MESSENGER_ACCOUNT,
-        source: "messenger",
-        authoritative_threads: cids,
-      },
-      function () { void chrome.runtime.lastError; }
-    );
-  }
-
   // Photo capture caps, matching messages-content and the server's own re-cap: a first fence on a runaway
   // scrape. Images, GIFs and stickers all render as an <img> in a Messenger bubble, so one path captures all
   // three; a bubble's accessibility placeholder ("One image attached") stays as the body text (a2795 media).
@@ -1981,9 +1957,32 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (backfillCatalog && backfillSweeps % BACKFILL_RESCAN_EVERY !== 0) {
       return Promise.resolve(backfillCatalog);
     }
+    var env = chatListEnv();
+    if (superseded) env.superseded = superseded; // stop enumerating if a newer pass has started (M22)
+    return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
+      backfillCatalog = r.convs;
+      // Authoritative Messenger inbox sweep (a2795 A01): the COMPLETE set of conversation ids a NATURALLY-finished
+      // list walk enumerated. The server drops from the inbox any Messenger thread not in it (archived or moved to
+      // Requests on Messenger's side), under its own guards -- a per-account high-water mark that refuses a walk
+      // below the largest ever accepted minus a margin (so a half-rendered or second-tab partial walk can't empty
+      // the inbox, across tabs and reloads), plus never an unread, recently-active or recently-actioned thread. The
+      // client only sends a walk that reached the bottom on its own and holds at least a floor of chats; the
+      // cross-tab shrink guard lives on the server, which a per-tab counter here could not do.
+      var cids = r.convs.map(function (c) { return c.cid; }).filter(Boolean);
+      if (r.complete && r.convs.length >= INBOX_SWEEP_MIN) {
+        chrome.runtime.sendMessage(
+          { type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger", authoritative_threads: cids },
+          function () { void chrome.runtime.lastError; }
+        );
+      }
+      return r.convs;
+    });
+  }
+
+  // The live chat list as a bentoMsgrListWalk env.
+  function chatListEnv() {
     var el = chatListScroller();
     var env = scrollEnv(el);
-    if (superseded) env.superseded = superseded; // stop enumerating if a newer pass has started (M22)
     // Scroll the LAST rendered conversation row into view to load the next window -- setting scrollTop on a
     // guessed scrollable ancestor did not move the live list (the first scrollable ancestor is not the list's);
     // scrollIntoView on a real row element does (a2795 QE B05, Prime's live method).
@@ -1998,11 +1997,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     // throttled background tab still waits ~900ms of real time, not a clamped minute (a2795 M22).
     env.settle = function () { return bgTick(LIST_WALK_SETTLE_MS); };
     env.visibleConvs = visibleConvs;
-    return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
-      backfillCatalog = r.convs;
-      postMessengerInboxSweep(r); // only acts when the walk reached the bottom on its own (A01)
-      return r.convs;
-    });
+    return env;
   }
 
   // Resolve true once ``cid`` is the open conversation and at least one article has rendered, or false after
@@ -2158,23 +2153,10 @@ function bentoMsgrReactionItem(menu, emoji) {
     return waitArchivedRow(cid).then(function (a) {
       var row = a && a.closest ? a.closest('[role="row"]') : null;
       if (!row) return archivedViewReady() ? (dryRun ? 1 : 0) : 3; // row absent on a rendered list = already done
-      try {
-        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
-          row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
-        });
-      } catch (e) { void e; }
-      return new Promise(function (resolve) {
-        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-          var more = controlMatching(row, /^\s*more options for /i);
-          if (!more || !realClick(more)) { resolve(4); return; }
-          bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-            var menu = q(document, '[role="menu"]');
-            var item = menu ? controlMatching(menu, control.label, control.exclude) : null;
-            if (!item) { closeMenu(); resolve(menu ? 2 : 4); return; }
-            if (dryRun) { closeMenu(); resolve(1); return; } // found + label-checked, never click on dry-run
-            resolve(realClick(item) ? 0 : 4);
-          });
-        });
+      return openRowMenu(a, cid, control, realClick).then(function (menu) {
+        if (menu.code) return menu.code;
+        if (dryRun) { closeMenu(); return 1; } // found + label-checked, never click on dry-run
+        return realClick(menu.item) ? 0 : 8;
       });
     }).then(function (code) {
       if (location.pathname.indexOf("/archived") === 0 && startPath.indexOf("/archived") !== 0) {
@@ -2463,6 +2445,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
   var NEW_CHAT_POLL_MS = 150;      // M03: the "Start a new message" opener navigates to /new -- poll for the field
   var NEW_CHAT_FIELD_WAIT_MS = 4000; // give up on the New-message recipient field after this long
+  var MENU_POLL_TRIES = 25;        // ~2s for a row's menu or its dialog; the live menu takes about 150ms
+  var DELETE_VERIFY_TRIES = 100;   // ~8s for a deleted chat to leave the list
+  var DELETE_MARKS_KEY = "bentoMsgrDeletes"; // delete action id -> "clicked" or "gone", across reloads and tabs
+  var DELETE_MARKS_MAX = 20;
   var DIALOG_STEP_TRIES = 6;       // M21: poll ~6 x APPLY_MENU_SETTLE_MS for a mute step's control to render
 
   function clickControl(el) {
@@ -2503,6 +2489,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     var found = null;
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
+      if (el.disabled || attr(el, "aria-disabled") === "true") continue; // each button has a disabled twin
       var lbl = (attr(el, "aria-label") || attr(el, "title") || "").trim();
       if (!lbl) {
         var ref = attr(el, "aria-labelledby");
@@ -2550,51 +2537,131 @@ function bentoMsgrReactionItem(menu, emoji) {
     bgTick(APPLY_MENU_SETTLE_MS).then(tryStep);
   }
 
-  // Drive one conversation's row-menu action, resolving a result CODE: 0 clicked, 1 found-not-clicked
-  // (dry-run), 2 control-not-found, 3 row-not-rendered (hold/retry), 4 menu-failed, 6 confirm-not-actuated.
-  // Hovers the row (the "More options" control is hover-revealed), opens its menu, label-checks the item,
-  // then clicks it (and, for a confirm-gated control, its dialog button) -- or, on dry_run, finds and
-  // verifies it but never clicks. Matches only label PREFIXES (never the name), never opens the chat.
-  function driveRowAction(cid, control, dryRun) {
+  // Resolve ``find``'s first truthy answer, looking every APPLY_MENU_SETTLE_MS, or null after ``tries`` looks.
+  function pollFor(find, tries) {
+    return new Promise(function (resolve) {
+      var looks = 0;
+      (function look() {
+        var hit = find();
+        if (hit || ++looks >= tries) { resolve(hit || null); return; }
+        bgTick(APPLY_MENU_SETTLE_MS).then(look);
+      })();
+    });
+  }
+
+  // Open the menu of the row holding ``anchor`` and find ``control``'s item in it: {code: 0, item}, or {code} for
+  // the step that failed (see ACTION_ERRORS). ``press`` is the click the row's button answers to. The list
+  // recycles its row elements, so the row must still be this conversation's before and after the menu opens.
+  function openRowMenu(anchor, cid, control, press) {
+    var row = anchor.closest('[role="row"]');
+    function ours() { return bentoMsgrConvIdFromHref(attr(anchor, "href")) === cid && anchor.closest('[role="row"]') === row; }
+    ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) { // the button is hover-revealed
+      row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
+    });
+    return pollFor(function () { return controlMatching(row, /^\s*more options for /i); }, MENU_POLL_TRIES).then(function (more) {
+      if (!more) return { code: 4 };
+      if (!ours()) return { code: 3 };
+      if (attr(more, "aria-expanded") !== "true" && !press(more)) return { code: 4 };
+      var menu = null;
+      return pollFor(function () {
+        // Another row's menu left open is not this one: the row's own button says whether its menu is.
+        menu = attr(more, "aria-expanded") === "false" ? null : q(document, '[role="menu"]');
+        return menu && controlMatching(menu, control.label, control.exclude);
+      }, MENU_POLL_TRIES).then(function (item) {
+        if (item && ours()) return { code: 0, item: item };
+        closeMenu();
+        return { code: item ? 3 : menu ? 2 : 7 };
+      });
+    });
+  }
+
+  // What became of each delete, by action id: "clicked" once its confirm button was pressed, "gone" once the chat
+  // was seen to have left the list. Kept in the page's storage, because the reply can be lost to a timeout or a
+  // reload after Messenger has acted, and the same action then comes round again.
+  function deleteMarks() {
+    try { return JSON.parse(localStorage.getItem(DELETE_MARKS_KEY)) || {}; } catch (e) { void e; return {}; }
+  }
+  function markDelete(id, what) {
+    var marks = deleteMarks();
+    marks[id] = what;
+    Object.keys(marks).slice(0, -DELETE_MARKS_MAX).forEach(function (old) { delete marks[old]; });
+    try { localStorage.setItem(DELETE_MARKS_KEY, JSON.stringify(marks)); } catch (e) { void e; }
+  }
+
+  // Press a delete's confirm button and wait for the chat to leave the list. Messenger closing the dialog is not
+  // proof, so 0 is only ever a chat that is gone. The caller made sure no dialog was open before its menu item.
+  function confirmDelete(cid, control, id) {
+    var dialog = null;
+    return pollFor(function () {
+      dialog = q(document, '[role="dialog"]');
+      return dialog && dialogStepTarget(dialog, control.confirm);
+    }, MENU_POLL_TRIES).then(function (btn) {
+      if (!btn) {
+        var cancel = dialogStepTarget(dialog, /^\s*(cancel|close)\s*$/i);
+        if (!(cancel && realClick(cancel))) closeMenu();
+        return 6;
+      }
+      markDelete(id, "clicked"); // first: a click whose outcome is never seen must not be repeated blind
+      if (!realClick(btn)) return 6;
+      var absent = 0;
+      return pollFor(function () {
+        absent = !q(document, '[role="dialog"]') && listLinks().length && !convAnchor(cid) ? absent + 1 : 0;
+        return absent >= 3; // held, not a list caught between redraws
+      }, DELETE_VERIFY_TRIES).then(function (gone) {
+        if (gone) markDelete(id, "gone");
+        return gone ? 0 : 9;
+      });
+    });
+  }
+
+  // A row that will not surface. Normally that is a hold (3), but a delete whose confirm was already pressed may
+  // have landed: it is done only if the whole list, read to its end, no longer holds the chat.
+  function missingRow(cid, id) {
+    if (deleteMarks()[id] !== "clicked") return Promise.resolve(3);
+    return bentoMsgrListWalk(chatListEnv(), LIST_WALK_MAX_STEPS).then(function (walk) {
+      if (!walk.complete || walk.convs.some(function (c) { return c.cid === cid; })) return 3;
+      markDelete(id, "gone");
+      return 0;
+    });
+  }
+
+  // Drive one conversation's row-menu action, resolving a result CODE: 0 done, 1 found-not-clicked (dry-run), else
+  // one of ACTION_ERRORS. Opens the row's menu, label-checks the item, then clicks it (and, for a gated control,
+  // its dialog) -- or, on dry_run, finds and verifies it but never clicks. Never opens the chat.
+  function driveRowAction(act, control) {
+    var cid = act.messenger_thread_id;
+    if (deleteMarks()[act.id] === "gone") return Promise.resolve(0); // its reply was lost, not its work
     // Scroll the virtualized list to surface the row before acting (it may be below the ~21-row window), and
     // put the list back where Scott had it once we're done so a row action doesn't scroll his sidebar away.
     var scroller = chatListScroller();
     var startTop = scroller ? scroller.scrollTop : 0;
-    function restoreScroll() { if (scroller) scroller.scrollTop = startTop; }
     return scrollRowIntoView(cid).then(function (a) {
-      var row = a && a.closest ? a.closest('[role="row"]') : null;
-      if (!row) { restoreScroll(); return 3; } // not in the catalog / list won't surface it -> hold and retry
-      try {
-        ["pointerenter", "mouseenter", "mouseover"].forEach(function (t) {
-          row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
-        });
-      } catch (e) { void e; }
-      return new Promise(function (resolve) {
-        bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-          var more = controlMatching(row, /^\s*more options for /i);
-          if (!more || !clickControl(more)) { resolve(4); return; }
-          bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-            var menu = q(document, '[role="menu"]');
-            var item = menu ? controlMatching(menu, control.label, control.exclude) : null;
-            if (!item) { closeMenu(); resolve(menu ? 2 : 4); return; }
-            if (dryRun) { closeMenu(); resolve(1); return; } // found + label-checked, but DON'T click
-            if (!clickControl(item)) { closeMenu(); resolve(4); return; }
-            // A multi-step action (Report spam): walk its dialog sequence. dry-run never reaches here.
-            if (control.steps) { walkDialogSteps(control.steps, 0, resolve); return; }
-            if (!control.confirm) { resolve(0); return; }
-            // A confirm-gated action (Delete chat): actuate the follow-up dialog's button, bounded. The
-            // dry-run path above never reaches here, so a destructive confirm is only ever clicked for real.
-            bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-              var dialog = q(document, '[role="dialog"]');
-              var btn = dialog ? controlMatching(dialog, control.confirm) : null;
-              if (!btn) { closeMenu(); resolve(6); return; } // the menu item clicked but the confirm didn't appear
-              resolve(clickControl(btn) ? 0 : 6);
-            });
-          });
-        });
-      }).then(function (code) { restoreScroll(); return code; });
+      if (!a || !a.closest('[role="row"]')) return missingRow(cid, act.id);
+      return openRowMenu(a, cid, control, clickControl).then(function (menu) {
+        if (menu.code) return menu.code;
+        if (act.dry_run) { closeMenu(); return 1; } // found + label-checked, but DON'T click
+        if (control.confirm && q(document, '[role="dialog"]')) { closeMenu(); return 10; } // not ours to confirm in
+        if (!clickControl(menu.item)) { closeMenu(); return 8; }
+        if (control.steps) return new Promise(function (resolve) { walkDialogSteps(control.steps, 0, resolve); });
+        return control.confirm ? confirmDelete(cid, control, act.id) : 0;
+      });
+    }).then(function (code) {
+      if (scroller) scroller.scrollTop = startTop;
+      return code;
     });
   }
+
+  // Why an action did not go through, by result code: what the server stores and the diagnostics name.
+  var ACTION_ERRORS = {
+    2: "the menu has no such item",
+    3: "messenger row not rendered",
+    4: "the chat's More options button was not found",
+    6: "Messenger's confirmation did not appear",
+    7: "the chat's menu did not open",
+    8: "the menu item could not be clicked",
+    9: "confirmed, but the chat is still in Messenger's list",
+    10: "another Messenger dialog is open",
+  };
 
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
   // messenger_thread_id, a verb and a dry_run flag. Serialise them (each opens the one row menu, so parallel
@@ -2628,17 +2695,16 @@ function bentoMsgrReactionItem(menu, emoji) {
         // verb drives the Chats-list row menu.
         var drive = act.action === "unarchive"
           ? driveUnarchive(act.messenger_thread_id, control, !!act.dry_run)
-          : driveRowAction(act.messenger_thread_id, control, !!act.dry_run);
+          : driveRowAction(act, control);
         return drive.then(function (result) {
           var ok = result === 0 || result === 1; // a dry-run that FOUND the control counts as handled
-          // Hold+retry ONLY for a genuinely-not-yet-rendered target (3: the virtualized row, or the archived
-          // list still loading). A control-not-found (2) is a real actuation failure -- let it take the 3-strike
-          // complete path and fail fast with a clear reason, even on a dry-run, rather than holding ~20x behind a
-          // false "tab wasn't ready" that costs a QA cycle each time (a2795, Prime QA).
-          var retry = result === 3;
-          var err = result === 2 ? "control not found: " + act.action
-            : result === 3 ? (act.action === "unarchive" ? "couldn't reach the archived list" : "messenger row not rendered")
-            : "messenger control not actuated";
+          // Hold+retry ONLY for a target that is not there to act on yet (3: the virtualized row, or the archived
+          // list still loading; 10: a dialog of Scott's in the way). Anything else is a real actuation failure --
+          // let it take the 3-strike complete path and fail fast with a clear reason, even on a dry-run, rather
+          // than holding ~20x behind a false "tab wasn't ready" (a2795, Prime QA).
+          var retry = result === 3 || result === 10;
+          var err = result === 3 && act.action === "unarchive" ? "couldn't reach the archived list"
+            : (ACTION_ERRORS[result] || "messenger control not actuated") + ": " + act.action;
           report(result, ok, retry, ok ? "" : err);
         });
       });

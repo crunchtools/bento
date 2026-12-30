@@ -1002,8 +1002,8 @@ class ActionsMixin(_Base):
         from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
         ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
         Returns a small summary, or None for an unknown id."""
-        now = datetime.now(UTC).isoformat()
         with self._lock:
+            now = datetime.now(UTC).isoformat()  # under the lock, so the failure poll's cursor can't pass it
             row = self._conn.execute(
                 "SELECT action, thread_id, undo, attempts FROM actions WHERE id = ?", (action_id,)
             ).fetchone()
@@ -1035,9 +1035,9 @@ class ActionsMixin(_Base):
         dry_run, or no Messages tab open) without ever being attempted, and must not age-fail the
         moment it finally waits on a tab for the first time. Then roll Bento back and fail it with a
         reason the UI can show. Returns a small summary, or None for an unknown id."""
-        now_dt = datetime.now(UTC)
-        now = now_dt.isoformat()
         with self._lock:
+            now_dt = datetime.now(UTC)  # under the lock, as in complete_action
+            now = now_dt.isoformat()
             row = self._conn.execute(
                 "SELECT action, thread_id, undo, retries, held_since FROM actions WHERE id = ?",
                 (action_id,),
@@ -1146,13 +1146,15 @@ class ActionsMixin(_Base):
                 if lid is not None:
                     self._conn.executemany(sql, [(mid, lid) for mid in mids])
 
-    def failed_actions_since(self, after_id: int = 0) -> list[dict[str, Any]]:
-        """Actions that were rolled back after a Gmail refusal, with id greater than
-        ``after_id`` (so the UI polls for new failures to toast without re-reporting old ones)."""
+    def failed_actions_since(self, since: str) -> list[dict[str, Any]]:
+        """Actions rolled back after a refusal at or after ``since`` (an ISO time), so the UI polls for new
+        failures to toast without re-reporting old ones. By time, not id: an action fails long after a newer
+        one was queued, and an id cursor stepped past it, so Scott was never told and his row stayed gone."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, action, thread_id, result FROM actions WHERE state = 'failed' AND id > ? ORDER BY id ASC",
-                (after_id,),
+                "SELECT id, action, thread_id, result FROM actions WHERE state = 'failed' AND updated_at >= ?"
+                " ORDER BY updated_at ASC",
+                (since,),
             ).fetchall()
         return [
             {
@@ -1190,10 +1192,3 @@ class ActionsMixin(_Base):
                 (now,),
             ).fetchall()
         return [str(r["account"]) for r in rows]
-
-    def max_action_id(self) -> int:
-        """The highest action id, or 0 when none. The UI seeds its failure poll with this so it
-        only ever toasts failures that happen after it loaded."""
-        with self._lock:
-            row = self._conn.execute("SELECT MAX(id) AS n FROM actions").fetchone()
-        return int(row["n"]) if row and row["n"] is not None else 0

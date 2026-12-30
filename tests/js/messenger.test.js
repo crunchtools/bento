@@ -1195,8 +1195,10 @@ test("actionControl: delete matches 'Delete chat' and carries the confirm-dialog
   assert.ok(c.label.test("Delete chat"));
   assert.ok(!c.label.test("Delete message")); // anchored: only the chat-level control, never a message one
   assert.equal(c.code, 4);
-  assert.ok(c.confirm.test("Delete")); // the "can't be undone" dialog's confirm button
-  assert.ok(!c.confirm.test("Delete chat")); // ...but not the menu item, so the confirm scope stays distinct
+  assert.ok(c.confirm.test("Delete chat")); // the dialog's button, as Messenger labels it (read live)
+  assert.ok(c.confirm.test("Delete"));
+  assert.ok(!c.confirm.test("Cancel"));
+  assert.ok(!c.confirm.test("Delete message"));
 });
 
 test("actionControl: spam matches 'Report' and carries the Other -> Spam -> Submit step sequence", () => {

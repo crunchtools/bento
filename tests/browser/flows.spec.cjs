@@ -98,21 +98,24 @@ test("flow 1: opening a thread shows the detail view", async ({ page }) => {
   await expect(page.locator('.bento-mtoolbar .bento-back-btn')).toBeVisible();
 });
 
-test("flow 1c: a reloaded conversation opens without waiting for the sidebar", async ({ page }) => {
-  await openList(page);
-  await page.locator("li.bento-thread").first().click();
-  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
-  const title = await page.locator("#detail-title").innerText();
-  // The folder counts are held back until the end: the thread in the address must not need them.
-  let release;
-  const held = new Promise((resolve) => { release = resolve; });
-  await page.route("**/api/folders", async (route) => { await held; await route.continue(); });
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
-  await expect(page.locator("#detail-title")).toHaveText(title);
-  const sidebar = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/folders");
-  release();
-  await sidebar;
+test.describe("held sidebar", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 1c: a reloaded conversation opens without waiting for the sidebar", async ({ page }) => {
+    await openList(page);
+    await page.locator("li.bento-thread").first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    const title = await page.locator("#detail-title").innerText();
+    // The folder counts are held back until the end: the thread in the address must not need them.
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/folders", async (route) => { await held; await route.continue(); });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    await expect(page.locator("#detail-title")).toHaveText(title);
+    const sidebar = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/folders");
+    release();
+    await sidebar;
+  });
 });
 
 test("flow 1b: dark mode recolors the email body in the sandboxed frame, light mode does not", async ({ page }) => {
@@ -660,6 +663,37 @@ test("flow 10: a delete the server refuses (5xx) warns and restores the conversa
   const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
   await expect(toast).toContainText(/couldn't apply/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});
+
+// Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must
+// hear of it on a later poll, say so, and put the conversation back.
+test.describe("late failure", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 10b: a delete that fails later warns and puts the conversation back", async ({ page }) => {
+    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
+      : route.continue()));
+    let failed = false;
+    await page.route("**/api/actions/failures**", (route) => {
+      const since = new URL(route.request().url()).searchParams.get("since");
+      const failures = failed && since === "early" ? [{ id: 484, action: "delete", thread_id: "messenger:42", result: "x" }] : [];
+      return route.fulfill({ status: 200, contentType: "application/json",
+        body: JSON.stringify({ failures, cursor: failures.length ? "late" : "early" }) });
+    });
+    await page.clock.install();
+    await openList(page);
+    const t0 = await total(page);
+    await page.locator("li.bento-thread").first().click();
+    await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
+    await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
+    await page.clock.fastForward(30_000); // past the undo window, and past a poll that has nothing to say
+    await expect(page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger")).toHaveCount(0);
+    failed = true;
+    await page.clock.fastForward(25_000);
+    const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
+    await expect(toast).toContainText(/couldn't delete that chat.*back in your inbox/i, { timeout: 15_000 });
+    await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+  });
 });
 
 // Regression: on desktop (>= 48rem) an open thread must scroll. #detail-view is a grid item

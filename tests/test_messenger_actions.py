@@ -8,11 +8,17 @@ label-checks the conversation's row control but does not click) until dry_run is
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
 import pytest
 
 from bento.eml import IngestMessage
 from bento.models import MESSENGER_ACCOUNT
 from bento.store import Store
+from bento.webserver import BentoApp
 
 _CID = "7700441122"
 _PAST_TS = 1_700_000_000.0
@@ -369,7 +375,7 @@ def test_a_failed_messenger_mirror_action_surfaces_in_the_failures_feed(store: S
         if out is not None and out["state"] == "failed":
             break
     assert out is not None and out["state"] == "failed"
-    assert any(f["action"] == "mute" for f in store.failed_actions_since(0))
+    assert any(f["action"] == "mute" for f in store.failed_actions_since("2000-01-01"))
 
 
 def test_react_stays_local_when_the_mirror_is_off(store: Store) -> None:
@@ -598,3 +604,36 @@ def test_e2ee_flag_surfaces_on_the_thread_row_and_is_sticky(store: Store) -> Non
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", cid="100")])
     still = {r.thread_id: r.e2ee for r in store.list_threads(inbox_only=True)}
     assert still["messenger:100"] is True
+
+
+def test_a_delete_that_fails_after_newer_actions_is_still_reported_and_restored(store: Store, tmp_path: Path) -> None:
+    # a2795 M24: the failure feed was read by action id. By the time a delete used up its tries, the page had
+    # already read past its id to newer actions, so Scott was never told and the chat stayed out of his list.
+    app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="9.9.9")
+
+    def poll(cursor: str) -> dict[str, Any]:
+        query = f"?since={quote(cursor)}" if cursor else ""
+        return dict(json.loads(app.handle("GET", "/api/actions/failures" + query, None, b"").body))
+
+    def in_inbox() -> bool:
+        return tid in {t.thread_id for t in store.list_threads(inbox_only=True)}
+
+    tid = f"messenger:{_CID}"
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1"), _bubble("m2", cid="88")])
+    store._conn.execute("UPDATE messages SET in_inbox = 1")
+    seed = poll("")
+    assert seed["failures"] == []
+    deleted = store.perform_action("delete", tid, confirm_live=True)
+    assert deleted is not None
+    assert deleted["state"] == "queued"
+    assert not in_inbox()
+    store.perform_action("mute", "messenger:88")  # newer than the delete
+    before = poll(seed["cursor"])
+    assert before["failures"] == []
+    for _ in range(3):
+        store.complete_action(deleted["id"], ok=False, error="the chat's menu did not open: delete")
+    after = poll(before["cursor"])
+    assert [(f["id"], f["action"]) for f in after["failures"]] == [(deleted["id"], "delete")]
+    assert in_inbox()
+    assert poll(after["cursor"])["failures"] == []  # told once

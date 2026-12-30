@@ -9,9 +9,10 @@
   // reaction), then POSTed; the server queues it for the extension to mirror in Gmail and
   // rolls Bento back if Gmail refuses. We learn of a rollback by polling /api/actions/failures.
 
-  // The highest failure id we've already toasted, so the poll only surfaces new ones. Seeded
-  // at init from the server's current max action id (nothing to catch up on at load).
-  let actionFailureSince = 0;
+  // The server's time at the last failure poll, so the next one only surfaces new ones. Seeded at init
+  // (nothing to catch up on at load).
+  let actionFailureCursor = "";
+  const toldActionFailures = new Set(); // ids already toasted: two polls can overlap on a busy server
 
   function isInboxView() {
     return (
@@ -378,7 +379,7 @@
   async function seedActionFailures() {
     try {
       const res = await getJSON("/api/actions/failures");
-      actionFailureSince = (res && res.max_id) || 0;
+      actionFailureCursor = (res && res.cursor) || "";
     } catch (err) { console.warn("Bento: seeding action failures failed", err); }
   }
 
@@ -387,13 +388,16 @@
   // source-neutral -- the failure must surface whatever the source (a2795 M19).
   async function pollActionFailures() {
     try {
-      const res = await getJSON("/api/actions/failures?since=" + actionFailureSince);
-      if (res && res.max_id) actionFailureSince = res.max_id;
-      const failures = (res && res.failures) || [];
+      const res = await getJSON("/api/actions/failures?since=" + encodeURIComponent(actionFailureCursor));
+      if (res && res.cursor) actionFailureCursor = res.cursor;
+      const failures = ((res && res.failures) || []).filter(function (f) { return !toldActionFailures.has(f.id); });
+      failures.forEach(function (f) { toldActionFailures.add(f.id); });
       if (failures.length) {
         const n = failures.length;
         showToast(
-          "Couldn't apply " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
+          n === 1 && failures[0].action === "delete"
+            ? "Couldn't delete that chat in Messenger. It's back in your inbox."
+            : "Couldn't apply " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
           "danger"
         );
         loadThreads();

@@ -1407,7 +1407,7 @@ def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
     assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
     [(state,)] = store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
     assert state == "queued"
-    assert store.failed_actions_since(0) == []
+    assert store.failed_actions_since("2000-01-01") == []
 
 
 def test_snooze_endpoint_queues_gmail_snooze(app: BentoApp) -> None:
@@ -2331,7 +2331,7 @@ def test_actions_report_messages_dry_run_probe_keeps_queued_and_logs(app: BentoA
     assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
     [(state,)] = app._store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
     assert state == "queued"  # not completed, not rolled back
-    assert app._store.failed_actions_since(0) == []
+    assert app._store.failed_actions_since("2000-01-01") == []
     recent = json.loads(app.handle("GET", "/api/messages-mirror/recent?account=messages", None, b"").body)
     assert recent["recent"][0]["probe"]["verb"] == "archive"
 

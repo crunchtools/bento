@@ -22,7 +22,6 @@ from ._constants import (
 )
 from ._helpers import (
     Response,
-    _int_param,
     _json,
     _json_object_body,
     _str_param,
@@ -514,10 +513,9 @@ class ActionsMixin(_Base):
         return _json(200, {"recent": self._store.recent_messages_mirror(account)})
 
     def _actions_failures(self, query: dict[str, list[str]]) -> Response:
-        """Actions rolled back after a Gmail refusal, newer than ``since`` -- so the UI can toast
-        them. Without ``since``, returns the current max id to seed the poll (no failures)."""
-        if not query.get("since"):
-            return _json(200, {"failures": [], "max_id": self._store.max_action_id()})
-        since = _int_param(query, "since", 0)
-        failures = self._store.failed_actions_since(since)
-        return _json(200, {"failures": failures, "max_id": self._store.max_action_id()})
+        """Actions rolled back after a refusal since ``since`` (an ISO cursor), so the UI can toast them and
+        put the rows back. Without ``since``, returns just the current cursor to seed the poll."""
+        cursor = datetime.now(UTC).isoformat()
+        since = _str_param(query, "since", "")
+        failures = self._store.failed_actions_since(since) if since else []
+        return _json(200, {"failures": failures, "cursor": cursor})
