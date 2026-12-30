@@ -35,8 +35,8 @@ function bentoIsChatSource(sourceOrKind) {
 
 // Whether Bento can send into a source. The capability split in the thread view: Gmail and Slack take a
 // reply/draft, and Facebook Messenger takes a reply too (typed into its Lexical composer via the open tab,
-// the same sends channel as Slack). Google Messages stays a read-only mirror Bento never texts into.
-// Everything presentational is identical regardless.
+// the same sends channel as Slack). Google Messages has its own message box under
+// the conversation (app-texts.js) instead of the editor. Everything presentational is identical regardless.
 function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages";
 }
@@ -268,6 +268,19 @@ function bentoReactionIsMine(reactions, emoji) {
   return reactions.some(function (r) { return r && r.emoji === emoji && r.mine; });
 }
 
+// Why Bento can't do ``control`` ("reply" or "react") on this message, or "" when it can or its source has no
+// such thing. Until a conversation's history is collected its latest text is only the list's preview (an "L"
+// id), which isn't a bubble Google Messages can react to or quote. The reader greys the control and shows
+// this, so a control that can't work says why instead of vanishing or swallowing the click. ``sms``: the text
+// went as plain SMS, which Google Messages can react to but not quote.
+function bentoControlReason(source, control, messageId, sms) {
+  if (source !== "messages") return "";
+  if (sms && control === "reply") return "A plain SMS text can't be quoted; use the box below";
+  if (!/^messages:L/.test(messageId || "")) return "";
+  return control === "reply" ? "Bento has only a preview of this text so far; use the box below"
+    : "Bento has only a preview of this text so far";
+}
+
 // The human label for an account kind, shown in Settings and the connectors list.
 function bentoAccountKindLabel(kind) {
   if (kind === "slack") return "Slack";
@@ -321,6 +334,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isChatSource: bentoIsChatSource,
     sourceCanSend: bentoSourceCanSend,
+    controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
     deleteControl: bentoDeleteControl,
     reportSpamControl: bentoReportSpamControl,

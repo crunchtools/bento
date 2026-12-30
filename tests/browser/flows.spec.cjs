@@ -373,12 +373,11 @@ async function openThreadMatching(page, re) {
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
 }
 
-// Google Messages is read-only, and presented like a Gmail thread -- email-shaped header, no
-// participants row above the first message, the same toolbar (Archive/Delete/Move to) -- with two
-// differences: send (a text has no bottom reply pills and no per-message Reply) and the recipients
-// line (a text drops the email-style "to …" line, which on a text just reads "to me"; a2807).
-// Settings must also name the account "Messages".
-test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped but read-only", async ({ page }) => {
+// Google Messages is presented like a Gmail thread -- email-shaped header, no participants row above the first
+// message, the same toolbar (Archive/Delete/Move to) -- with two differences: send (a text has a message box
+// instead of the bottom reply pills) and the recipients line (a text drops the email-style "to …" line, which on
+// a text just reads "to me"; a2807). Settings must also name the account "Messages".
+test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped with a text box", async ({ page }) => {
   await openList(page);
 
   // Settings → Accounts names the Messages account "Messages".
@@ -394,17 +393,22 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   // Open the Messages conversation.
   await openThreadMatching(page, /no worries, see you then|running late|Jordan/i);
   await expect(page.locator("#detail-view")).toContainText(/running late|no worries, see you then/i);
+  // Opening it marked it read, through the action that Google Messages mirrors.
+  const jordan = new URL(page.url()).hash.replace("#thread/", "").split("&")[0];
+  expect(decodeURIComponent(jordan)).toMatch(/^messages:/);
+  await expect.poll(() => page.evaluate((tid) => fetch("/api/threads?limit=200").then((r) => r.json())
+    .then((d) => d.threads.find((t) => t.thread_id === tid).unread), decodeURIComponent(jordan))).toBeFalsy();
 
   // Email-shaped, like Gmail, but a text drops the "to …" recipients line (on a text it just reads
   // "to me"; a2807) and, like every thread, has NO separate participants row.
   await expect(page.locator("#detail-content .bento-msg__to")).toHaveCount(0);
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
-  // Read-only: no bottom reply pills and no per-message Reply control.
+  // No email reply pills; each text has its own Reply and React, and the box is under the conversation.
   await expect(page.locator("#detail-view .bento-replypills")).toHaveCount(0);
-  await expect(page.locator('#detail-view [aria-label="Reply"], #detail-view [title="Reply"]'))
-    .toHaveCount(0);
-  // But the email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
+  await expect(page.locator('#detail-view .bento-msg [aria-label="Reply"]')).toHaveCount(2);
+  await expect(page.locator('#detail-view .bento-msg [aria-label="React"]')).toHaveCount(2);
+  // The email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
@@ -1117,4 +1121,55 @@ test("flow 24: closing a Gmail reply hands its last words to Gmail's Drafts, and
   await expect(page.locator("#editor-body")).toHaveValue("typed just before closing");
   await page.locator("#editor-discard").click();
   await expect.poll(async () => (await waiting()).every(([, discard]) => discard)).toBe(true);
+});
+
+// Texting from Bento (a2819): the test plays the extension, first failing the send, then delivering it.
+test("flow 22: a text that didn't go says why and survives a reload, and Retry sends it", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("messages:c-solo"));
+  const input = page.getByRole("textbox", { name: "Text message" });
+  await expect(input).toBeVisible();
+  await input.fill("on my way");
+  await page.getByRole("button", { name: "Reply", exact: true }).last().click(); // his words stay, the bar appears
+  await expect(page.locator(".bento-chatcompose__replybar")).toContainText("Replying to");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("on my way");
+  await input.press("Enter");
+  await expect(page.locator(".bento-chatcompose__replybar")).toHaveCount(0);
+  const bubble = page.locator(".bento-textsend");
+  await expect(bubble).toContainText("Handing it to Google Messages…");
+  await expect(input).toHaveValue("");
+  // ?v=: these are the extension's endpoints, which stall a caller that isn't a current extension.
+  const api = (path, body) => page.evaluate(([to, data]) => fetch(to, data && {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  }).then((res) => res.json()), [path, body]);
+  const deliver = async (outcome) => {
+    let sends = [];
+    await expect.poll(async () => {
+      sends = (await api("/api/sends/pending?account=messages&v=9999")).sends;
+      return sends.map((draft) => [draft.source, draft.thread_id, draft.body, !!draft.reply_to_message_id]);
+    }).toEqual([["messages", "messages:c-solo", "on my way", true]]);
+    await expect(bubble).toContainText("Waiting for you to press Send in Google Messages");
+    await api("/api/sends/report?v=9999", { results: [{ id: sends[0].id, ...outcome }] });
+  };
+  await deliver({ ok: false, error: "Google Messages isn't open in Chrome; not sent" });
+  await expect(bubble).toContainText("Not sent: Google Messages isn't open");
+  await page.reload();
+  await expect(bubble).toContainText("Not sent: Google Messages isn't open");
+  await bubble.getByRole("button", { name: "Edit" }).click();
+  await expect(input).toHaveValue("on my way");
+  await expect(page.locator(".bento-chatcompose__replybar")).toContainText("Replying to"); // still a reply
+  await expect(bubble).toHaveCount(0);
+  await input.press("Enter");
+  await deliver({ ok: false, error: "not sent" });
+  await expect(bubble).toContainText("Not sent: not sent");
+  await input.fill("second text"); // written while the first still sits there unsent
+  await input.press("Enter");
+  await expect.poll(async () => (await api("/api/drafts")).drafts.map((d) => [d.body, d.state]))
+    .toEqual(expect.arrayContaining([["on my way", "draft"], ["second text", "queued"]]));
+  const second = (await api("/api/drafts")).drafts.find((d) => d.body === "second text");
+  await page.evaluate((id) => fetch(`/api/drafts/${id}`, { method: "DELETE" }), second.id);
+  await page.reload();
+  await bubble.getByRole("button", { name: "Retry" }).click();
+  await deliver({ ok: true });
+  await expect(bubble).toContainText("Sent");
 });

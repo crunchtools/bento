@@ -390,6 +390,10 @@
         if (intent.kind === "compose") { openEditor("compose", ""); break; }
         // Reply (r) goes where the source can send (Gmail, Slack); a read-only text takes none.
         // Reply all / Forward (a/f) are email-only, so they stay no-ops on any chat thread.
+        if (intent.kind === "reply" && currentThread && currentThread.source === "messages") {
+          if (textArea) textArea.input.focus();
+          break;
+        }
         if (!targetCanSend()) break;
         if (targetIsChat() && intent.kind !== "reply") break;
         const th = currentThread || cursorThread();
@@ -467,6 +471,10 @@
       failures.forEach(function (d) {
         // Flip the still-showing optimistic chat bubble to "Not sent" (a2795 M19), then toast with Retry.
         markPendingSendFailed(d.id, d.result);
+        if (d.source === "messages") { // Retry and Edit sit under the text itself, not in the mail editor
+          showToast(textTrouble(d.result), "danger");
+          return;
+        }
         showToast("Couldn't send: " + (d.result || "unknown error"), "danger", {
           label: "Retry",
           onClick: function () { openDraftById(d.id); },

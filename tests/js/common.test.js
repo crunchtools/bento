@@ -148,6 +148,13 @@ test("rowSignature: a reaction added to or taken off an old text sends it again 
   assert.notEqual(rowSignature("messages", row), rowSignature("messages", { ...row, reactions: [{ emoji: "👍", count: 1 }] }));
 });
 
+test("rowSignature: a text whose place in its minute became known is sent again; a list row's drifting time isn't (a2819)", () => {
+  const text = (id, ts) => ({ source_message_id: id, date: "", ts });
+  assert.notEqual(rowSignature("messages", text("Mc_1", 60)), rowSignature("messages", text("Mc_1", 60.001)));
+  assert.equal(rowSignature("messages", text("Lc_1", 60)), rowSignature("messages", text("Lc_1", 61)));
+  assert.equal(rowSignature("messenger", text("Mc_1", 60)), rowSignature("messenger", text("Mc_1", 61)));
+});
+
 test("rowSignature: a Messenger share is sent again once its link has drawn (a2795)", () => {
   const early = { source_message_id: "M1_a", snippet: "One rich content attachment attached", media: [{ kind: "link", url: "", title: "" }] };
   const drawn = { ...early, media: [{ kind: "link", url: "https://example.com/a", title: "A page" }] };

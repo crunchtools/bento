@@ -330,9 +330,9 @@
 
   // Why a draft is listed, in Scott's words.
   function draftStateText(d) {
-    if (d.state === "sending") return "Sending now…";
+    if (d.state === "sending") return d.source === "messages" ? TEXT_WAITING : "Sending now…";
     if (d.state === "queued") return "Waiting to send" + (d.result ? ": " + d.result : "");
-    if (d.result) return "Not sent: " + d.result;
+    if (d.result) return d.source === "messages" ? textTrouble(d.result) : "Not sent: " + d.result;
     return "Not sent yet";
   }
 

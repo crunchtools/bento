@@ -1,0 +1,85 @@
+"use strict";
+
+// The worker's answer to a scraped batch (a2819): a Messages tab waits to hear whether Bento stored it, so
+// a lost batch is sent again; every other source is answered at once, as before.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const EXT = path.join(__dirname, "../../extension/chrome");
+
+// Hands one message to the real worker, whose request to `path` ends as `answer` does.
+function ask(message, path_, answer) {
+  const noop = () => undefined;
+  const listeners = [];
+  const delays = [];
+  const chrome = {
+    runtime: { onMessage: { addListener: (fn) => listeners.push(fn) }, onInstalled: { addListener: noop } },
+    alarms: { get: noop, create: noop, onAlarm: { addListener: noop } },
+    action: { onClicked: { addListener: noop }, setBadgeBackgroundColor: noop, setBadgeText: noop },
+    storage: { local: { get: noop } },
+    tabs: { query: (_filter, callback) => callback([]) },
+  };
+  const context = vm.createContext({ chrome, console, setTimeout: (fn, ms) => delays.push({ fn, ms }), clearTimeout: noop, URL,
+    fetch: (url) => (url.includes(path_) ? answer() : new Promise(noop)) });
+  context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  context.importScripts("background.js");
+  const replies = [];
+  const kept = listeners.map((fn) => fn(message, {}, (reply) => replies.push(reply))).includes(true);
+  return { replies, kept, delays };
+}
+
+const submit = (source, ingest) => ask({ type: "BENTO_BATCH", source, account: source, messages: [{}] }, "/api/ingest", ingest);
+const plain = (value) => JSON.parse(JSON.stringify(value)); // out of the worker's own realm
+
+const settle = () => new Promise(setImmediate);
+
+test("a Messages batch is answered only once Bento has, with what it stored", async () => {
+  let finish;
+  const { replies, kept } = submit("messages", () => new Promise((resolve) => { finish = resolve; }));
+  await settle();
+  assert.deepEqual([replies, kept], [[], true]);
+  finish({ status: 200, json: async () => ({ stored: 1, new: 0 }) });
+  await settle();
+  assert.deepEqual(plain(replies), [{ ok: true, stored: 1 }]);
+});
+
+test("a Messages batch Bento refused, or never received, is reported lost", async () => {
+  for (const ingest of [async () => ({ status: 500 }), async () => { throw new Error("down"); }]) {
+    const { replies } = submit("messages", ingest);
+    await settle();
+    assert.deepEqual(plain(replies), [{ ok: false }]);
+  }
+});
+
+test("any other source is answered at once", () => {
+  const { replies, kept } = submit("slack", () => new Promise(() => undefined));
+  assert.deepEqual([plain(replies), kept], [[{ ok: true }], false]);
+});
+
+test("the account switch the history walk obeys: only an approved, enabled account is On", async () => {
+  const state = async (answer) => {
+    const { replies } = ask({ type: "BENTO_ACCOUNT_STATE", account: "messages" }, "/api/accounts", answer);
+    await settle();
+    return replies[0];
+  };
+  // The server's own shape: no status on a row, and an account awaiting approval listed apart.
+  const messages = { address: "messages", enabled: true };
+  const listed = (over) => async () => ({ status: 200, json: async () => ({ accounts: [{ ...messages, ...over }], pending: [] }) });
+  const pending = async () => ({ status: 200, json: async () => ({ accounts: [], pending: [messages] }) });
+  assert.equal(await state(listed({})), "On");
+  assert.equal(await state(listed({ enabled: false })), "Off");
+  assert.equal(await state(pending), "Off");
+  assert.equal(await state(listed({ address: "other" })), "Off");
+  assert.equal(await state(async () => { throw new Error("down"); }), "BentoDown");
+});
+
+test("the worker answers a hidden tab's delay", async () => {
+  const { replies, kept, delays } = ask({ type: "BENTO_BG_TICK", ms: 123 }, "/none", async () => undefined);
+  assert.deepEqual([replies, kept], [[], true]);
+  delays.find((delay) => delay.ms === 123).fn();
+  assert.equal(replies.length, 1);
+});

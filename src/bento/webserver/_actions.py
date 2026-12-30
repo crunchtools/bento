@@ -298,8 +298,9 @@ class ActionsMixin(_Base):
         return _json(200, {"applied": len(results), "actions": results}, origin)
 
     def _messenger_react(self, origin: str | None, body: bytes) -> Response:
-        """Queue an emoji reaction to one Messenger message and nudge the extension. Message-level, so it
-        takes a single thread_id + source_message_id + emoji rather than the thread-list action shape."""
+        """Queue an emoji reaction to one Messenger message or Google Messages text and nudge the
+        extension. Message-level, so it takes a single thread_id + source_message_id + emoji rather
+        than the thread-list action shape."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -311,7 +312,7 @@ class ActionsMixin(_Base):
             return _json(400, {"error": "thread_id, source_message_id and emoji are required"}, origin)
         summary = self._store.queue_messenger_react(thread_id, source_message_id, emoji, actor="web", remove=remove)
         if summary is None:
-            return _json(400, {"error": "not a Messenger message, or an unsupported reaction"}, origin)
+            return _json(400, {"error": "not a message Bento can react to, or an unsupported reaction"}, origin)
         if summary["state"] == "queued":
             self._sync.poke()
         return _json(200, {"reacted": summary}, origin)
@@ -363,7 +364,8 @@ class ActionsMixin(_Base):
                 probe = item.get("probe")
                 summary = self._store.note_messages_mirror_dryrun(raw_id, probe if isinstance(probe, dict) else {})
             elif bool(item.get("retry")):
-                summary = self._store.hold_action_not_ready(raw_id)
+                said = error if isinstance(error, str) and error.startswith("waiting: ") else ""
+                summary = self._store.hold_action_not_ready(raw_id, said[:500])
             else:
                 err = error if isinstance(error, str) else ""
                 summary = self._store.complete_action(raw_id, bool(item.get("ok")), err)

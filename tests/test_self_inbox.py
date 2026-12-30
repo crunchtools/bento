@@ -15,6 +15,8 @@ his own address for Gmail). See store._rows.is_self_addressed.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from bento.eml import IngestMessage
@@ -186,3 +188,62 @@ def test_reading_a_self_note_sticks_across_a_rescrape(store: Store) -> None:
         MESSAGES_ACCOUNT, [_chat("s1", source="messages", thread="cid_self", from_address="self", to="me")]
     )
     assert _row(store, "messages")["unread"] is False
+
+
+def _note(mid: str, words: str, ts: float = _PAST_TS) -> IngestMessage:
+    note = _chat(mid, source="messages", thread="cid_self", from_address="self", to="me", ts=ts)
+    return replace(note, snippet=words, body_text=words)
+
+
+def test_collected_history_of_a_self_conversation_never_surfaces_it(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "latest")])
+    assert store.perform_action("read", "messages:cid_self") is not None
+    assert store.perform_action("archive", "messages:cid_self") is not None
+    # The first history pass: old notes, plus the stored copy of the line already read.
+    history = [_note("Mcid_self_1", "old"), _note("Mcid_self_2", "latest", _FUTURE_TS)]
+    store.upsert_messages(MESSAGES_ACCOUNT, history)
+    assert _inbox_ids(store, "messages") == set()
+    detail = store.get_thread("messages:cid_self")
+    assert detail is not None
+    assert len(detail.messages) == 2
+    assert not any(row.unread for row in store.list_threads(source="messages"))
+
+
+def test_each_new_self_text_surfaces_once_even_after_the_last_was_archived(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "first")])
+    assert store.perform_action("read", "messages:cid_self") is not None
+    assert store.perform_action("archive", "messages:cid_self") is not None
+    store.upsert_messages(MESSAGES_ACCOUNT, [_note("Lcid_self_x", "second", _FUTURE_TS)])
+    assert _inbox_ids(store, "messages") == {"messages:cid_self"}
+    assert _row(store, "messages")["unread"] is True
+    assert store.perform_action("read", "messages:cid_self") is not None
+    store.upsert_messages(
+        MESSAGES_ACCOUNT, [_note("Lcid_self_x", "second", _FUTURE_TS), _note("Mcid_self_2", "second", _FUTURE_TS)]
+    )
+    assert _row(store, "messages")["unread"] is False
+
+
+def test_collected_history_from_a_contact_is_never_unread(store: Store) -> None:
+    # As the extension sends a collected bubble: no unread flag at all.
+    bubble = {"source": "messages", "source_message_id": "Mcid_a_1", "source_thread_id": "cid_a", "from_name": "Alex"}
+    store.upsert_messages(MESSAGES_ACCOUNT, [IngestMessage.from_json(bubble, "messages")])
+    assert not any(row.unread for row in store.list_threads(source="messages"))
+
+
+def test_a_text_conversation_under_his_own_name_is_his_unless_someone_else_speaks_in_it(store: Store) -> None:
+    sent = IngestMessage(
+        source="gmail", source_message_id="g1", from_name="Jordan Lee", from_address=_GMAIL, to="a@example.com"
+    )
+    store.upsert_account("gmail", _GMAIL)
+    store.upsert_messages(_GMAIL, [sent])
+
+    def named(thread: str, mid: str, **over: str) -> IngestMessage:
+        line = _chat(f"{mid[0]}{thread}_{mid}", source="messages", thread=thread, from_address="self", to="Jordan Lee")
+        return replace(line, **over)
+
+    store.upsert_messages(MESSAGES_ACCOUNT, [named("own", "Lx"), named("own", "M1")])
+    # A namesake who has answered, in this batch or before it, is a contact.
+    theirs = {"from_name": "Jordan Lee", "from_address": "", "to": ""}
+    store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx"), named("son", "M2", **theirs)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [named("son", "Lx", snippet="later", body_text="later")])
+    assert _inbox_ids(store, "messages") == {"messages:own"}
