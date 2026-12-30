@@ -87,6 +87,20 @@
     });
   }
 
+  // The Send button label for a draft: a maybe_sent one warns a resend could arrive twice, and pressing it is
+  // the confirm. Re-set on open and after each autosave, since editing keeps maybe_sent set (a2828).
+  function setEditorSendLabel(d) {
+    const span = editorSend.querySelector(".pf-v6-c-button__text");
+    if (span) span.textContent = d && d.maybe_sent ? "Send again (may arrive twice)" : "Send";
+  }
+
+  // Re-fetch the open draft and repaint, so one that turned maybe_sent mid-edit shows its warning and new label
+  // without losing the editor (a2828). Safe to re-fill: the user's latest text was just saved to the server.
+  async function reloadOpenDraft() {
+    const fresh = await getJSON("/api/drafts/" + currentDraft.id);
+    if (currentDraft && currentDraft.id === fresh.id) { currentDraft = fresh; fillEditorFields(fresh); }
+  }
+
   function fillEditorFields(d) {
     editorTo.value = d.to || "";
     editorCc.value = d.cc || "";
@@ -111,6 +125,9 @@
             : d.recipients_unread
               ? "Bento hasn't read who else got this message; check To and Cc."
               : "";
+    // A draft that may already have gone out warns here and on its Send button, never silently resends (a2828).
+    if (d.maybe_sent) editorStatus.textContent = "This may already have been sent — check before sending it again.";
+    setEditorSendLabel(d);
     editorTo.closest(".bento-editor__row").hidden = chat && !chatPickerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
@@ -203,9 +220,16 @@
       });
       if (!currentDraft || currentDraft.id !== d.id) return d; // the editor closed while this was saving
       currentDraft = d;
+      setEditorSendLabel(d); // an edit keeps maybe_sent, so the "Send again" warning must survive the save
       editorStatus.textContent = "Saved";
       return d;
     } catch (err) {
+      // A 409 means it is already on its way (queued/being sent/sent): too late to save, not a cause for alarm,
+      // and never once the editor has closed (a2828).
+      if (/HTTP 409/.test(err && err.message)) {
+        if (currentDraft) editorStatus.textContent = "Already sending — your last change wasn't saved.";
+        return null;
+      }
       editorStatus.textContent = "Not saved";
       return null;
     }
@@ -283,6 +307,7 @@
       }
     }
     editorSend.disabled = true;
+    const confirmed = !!currentDraft.maybe_sent; // what the button said when he pressed it: the save may change it
     try {
       // Never arm/send against stale server content: if the save of the user's latest edits
       // failed, saveEditor returns null -- stop here rather than send what the server last had.
@@ -291,7 +316,21 @@
         showToast("Couldn't save your changes — not sent.", "danger");
         return;
       }
-      const armed = await postJSON("/api/drafts/" + currentDraft.id + "/arm", {});
+      let armed;
+      try {
+        // A maybe_sent draft arms only behind confirm_resend; the "Send again (may arrive twice)" button is the confirm.
+        armed = await postJSON("/api/drafts/" + currentDraft.id + "/arm",
+          confirmed ? { confirm_resend: true } : {});
+      } catch (err) {
+        // 409: it turned maybe_sent while open (a send of it may have gone). Reload so the warning and new label
+        // show, tell him to check first, and do NOT resend (a2828).
+        if (/HTTP 409/.test(err && err.message)) {
+          await reloadOpenDraft();
+          showToast("This may already have been sent — check before sending it again.", "danger");
+          return;
+        }
+        throw err;
+      }
       await postJSON("/api/drafts/" + currentDraft.id + "/send", { token: armed.token });
       watchSend();
       showToast("Send queued — your browser will deliver it.", "success");
@@ -330,15 +369,16 @@
 
   // Re-send a chat draft that failed to send (a2795 M19 Retry): arm a fresh token and post to the send path.
   // The body is already on the draft; a delivery failure reverted it to 'draft', so re-arming is enough.
-  async function retryChatDraft(draftId) {
-    const armed = await postJSON("/api/drafts/" + draftId + "/arm", {});
+  // ``confirmResend`` carries the labelled-button confirmation for a maybe_sent draft, so the re-arm is allowed (a2828).
+  async function retryChatDraft(draftId, confirmResend) {
+    const armed = await postJSON("/api/drafts/" + draftId + "/arm", confirmResend ? { confirm_resend: true } : {});
     await postJSON("/api/drafts/" + draftId + "/send", { token: armed.token });
     watchSend();
   }
 
   // Delete a failed chat draft (a2795 M19 Dismiss): drop the stranded draft so it leaves the Drafts list too.
   function discardChatDraft(draftId) {
-    return fetch("/api/drafts/" + encodeURIComponent(draftId), { method: "DELETE" });
+    return deleteDraft(draftId);
   }
 
   async function discardEditor() {
@@ -346,7 +386,7 @@
       const gone = currentDraft.id;
       if (editorSaveTimer) { clearTimeout(editorSaveTimer); editorSaveTimer = null; }
       currentDraft = null;
-      try { await fetch("/api/drafts/" + gone, { method: "DELETE" }); } catch (e) { console.warn("Bento: draft delete failed", e); }
+      try { await deleteDraft(gone); } catch (e) { console.warn("Bento: draft delete failed", e); }
     }
     closeEditor();
   }

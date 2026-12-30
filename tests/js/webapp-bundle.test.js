@@ -15,6 +15,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { sendTrouble, pendingToShow } = require("../../web/static/app.js");
 
 const STATIC_DIR = path.join(__dirname, "..", "..", "web", "static");
 
@@ -62,4 +63,78 @@ test("a failed send is announced within seconds of being known, once, and the wa
   now = 121000;
   tick();
   assert.deepEqual([seen.asked, seen.stopped], [1, 1]);
+});
+
+test("a send that may already have gone is toasted 'Check first', with an Open button not Retry (a2828)", async () => {
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("let sendFailureCursor"), source.indexOf("const SEND_WATCH_MS"))
+    + source.slice(source.indexOf("const SEND_WATCH_MS")).split("\n  }\n")[0] + "\n  }\nwatchSend();";
+  const seen = { toasts: [] };
+  let now = 0;
+  let tick;
+  let failures = [];
+  vm.runInContext(code, vm.createContext({
+    console, encodeURIComponent, Date: { now: () => now },
+    setInterval: (fn) => { tick = fn; return 1; },
+    clearInterval: () => undefined,
+    getJSON: async () => ({ cursor: "c", failures: failures.splice(0) }),
+    markPendingSendFailed: () => undefined,
+    openDraftById: () => undefined,
+    bentoSendTrouble: sendTrouble,
+    showToast: (text, variant, action) => seen.toasts.push({ text: text, label: action && action.label }),
+  }), { filename: "app-actions.js" });
+  now = 100000;
+  failures = [{ id: 7, source: "slack", result: "no reply box; check it first", maybe_sent: true }];
+  tick();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(seen.toasts, [{ text: "Check first: no reply box; check it first", label: "Open" }]);
+});
+
+/** The lines of a page script from the one that starts with ``from`` up to the one that starts with ``to``. */
+function excerpt(file, from, to) {
+  const source = fs.readFileSync(path.join(STATIC_DIR, file), "utf8");
+  const start = source.indexOf(from);
+  const end = source.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, file + ": " + from);
+  return source.slice(start, end);
+}
+
+test("a chat reply that fails while its bubble is showing: the button says what pressing it means (a2828)", async () => {
+  // The page's own bubble, failure poll and resend, from the reply being sent to the button being pressed.
+  const code = "const pendingByThread = {};\n"
+    + excerpt("app-thread.js", "  // The open thread's sends that aren't among", "  // The inline chat composer at the bottom")
+    + excerpt("app-compose.js", "  async function retryChatDraft(", "  // Delete a failed chat draft")
+    + excerpt("app-actions.js", "  let sendFailureCursor", "  // A send that fails is known to have failed");
+  const node = (tag, className, textContent) => ({ tag, className, textContent, children: [],
+    appendChild(child) { this.children.push(child); }, addEventListener(_type, fn) { this.press = fn; } });
+  const all = (n) => [n, ...n.children.flatMap(all)];
+  const words = (n) => all(n).map((c) => c.textContent).filter(Boolean);
+  const settle = () => new Promise((r) => setImmediate(r));
+  for (const [maybe, tag, label, asked] of [
+    [true, "Check first: no answer from the tab", "Try again (may arrive twice)", { confirm_resend: true }],
+    [false, "Not sent: no answer from the tab", "Retry", {}],
+  ]) {
+    const posts = [];
+    const detailContent = node("div");
+    const page = vm.createContext({
+      console, encodeURIComponent, el: node, detailContent, messageAvatar: () => node("div"), showToast: () => undefined,
+      currentThread: { thread_id: "messenger:9", messages: [] }, watchSend: () => undefined,
+      bentoSendTrouble: sendTrouble, bentoPendingToShow: pendingToShow,
+      getJSON: async () => ({ cursor: "c", failures: [{ id: 5, source: "messenger", result: "no answer from the tab", maybe_sent: maybe }] }),
+      postJSON: async (url, body) => { posts.push([url, { ...body }]); return { token: "t" }; },
+    });
+    vm.runInContext(code + `
+      function renderDetailBody() { detailContent.children = []; drawPending("messenger", currentThread.messages); }
+      showSendingReply({ id: 5, thread_id: "messenger:9", body: "on my way" });`, page, { filename: "app-thread.js" });
+    assert.ok(words(detailContent).includes("Sending…"));
+    await vm.runInContext("pollSendFailures()", page);
+    assert.ok(words(detailContent).includes(tag), tag);
+    const [button] = all(detailContent).filter((n) => n.tag === "button");
+    assert.deepEqual(words(button), [label]);
+    button.press();
+    await settle();
+    assert.deepEqual(posts, [["/api/drafts/5/arm", asked], ["/api/drafts/5/send", { token: "t" }]]);
+    assert.ok(words(detailContent).includes("Sending…")); // on its way again, with nothing to press twice
+    assert.deepEqual(all(detailContent).filter((n) => n.tag === "button"), []);
+  }
 });

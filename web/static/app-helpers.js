@@ -423,6 +423,16 @@
     });
   }
 
+  // DELETE a draft, saying plainly when the server refuses it (409, already being sent) so a discard that
+  // didn't happen never looks like it did (a2828). Resolves true when gone, false when refused.
+  function deleteDraft(id) {
+    return fetch("/api/drafts/" + encodeURIComponent(id), { method: "DELETE" }).then(function (resp) {
+      if (resp.status === 409) { showToast("That message is already being sent, so it can't be discarded.", "danger"); return false; }
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      return true;
+    });
+  }
+
   // --- Error alert ---------------------------------------------------------
 
   // Build a PatternFly inline alert node. `variant` is a pf modifier such as
@@ -483,6 +493,6 @@
 
 // Node export for unit tests (the browser ignores this). Exposes the pure date helpers only.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { formatListDate, parseDate };
+  module.exports = { formatListDate, parseDate, deleteDraft };
 }
 

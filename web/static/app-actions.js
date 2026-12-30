@@ -473,14 +473,15 @@
       if (res && res.cursor) sendFailureCursor = res.cursor;
       const failures = (res && res.failures) || [];
       failures.forEach(function (d) {
-        // Flip the still-showing optimistic chat bubble to "Not sent" (a2795 M19), then toast with Retry.
-        markPendingSendFailed(d.id, d.result);
+        // Flip the still-showing optimistic bubble to its failed state (a2795 M19), then toast. A maybe_sent
+        // one reads "Check first: …", never "Couldn't send", and its button says Open, not Retry (a2828).
+        markPendingSendFailed(d.id, d.result, d.maybe_sent);
         if (d.source === "messages") { // Retry and Edit sit under the text itself, not in the mail editor
-          showToast(textTrouble(d.result), "danger");
+          showToast(bentoSendTrouble(d.maybe_sent, d.result), "danger");
           return;
         }
-        showToast("Couldn't send: " + (d.result || "unknown error"), "danger", {
-          label: "Retry",
+        showToast(d.maybe_sent ? bentoSendTrouble(true, d.result) : "Couldn't send: " + (d.result || "unknown error"), "danger", {
+          label: d.maybe_sent ? "Open" : "Retry",
           onClick: function () { openDraftById(d.id); },
         });
       });

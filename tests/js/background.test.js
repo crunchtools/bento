@@ -309,6 +309,33 @@ test("prepareMessagesDraft: a tab that never responds, or that Chrome keeps Bent
 // Results objects are built in the vm realm, so bring them across before a strict structural compare.
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
+test("stampTurns: stamps each result with the turn of the item handed out for it, matched by id", () => {
+  const worker = loadWorker([], {});
+  const items = [{ id: 1, turn: 5 }, { id: 2, turn: 6 }];
+  const results = [{ id: 2, ok: true }, { id: 1, ok: false, retry: true }];
+  assert.deepEqual(plain(worker.stampTurns(results, items)), [
+    { id: 2, ok: true, turn: 6 },
+    { id: 1, ok: false, retry: true, turn: 5 },
+  ]);
+});
+
+test("stampTurns: an item with no turn (older server) is reported WITHOUT the key, never turn:undefined", () => {
+  const worker = loadWorker([], {});
+  const out = worker.stampTurns([{ id: 1, ok: true }], [{ id: 1 }]);
+  assert.deepEqual(plain(out), [{ id: 1, ok: true }]);
+  assert.equal("turn" in out[0], false);
+});
+
+test("stampTurns: the turn comes from the handed-out item, so an old try keeps its OLD turn after a re-handout", () => {
+  const worker = loadWorker([], {});
+  // The same id is handed out again (turn 8) while the old try (turn 7) is still running. Each stamps
+  // from the very batch it was handed, so the old try still reports 7 -- never the current 8.
+  const oldTry = worker.stampTurns([{ id: 1, ok: false }], [{ id: 1, turn: 7 }]);
+  const newTry = worker.stampTurns([{ id: 1, ok: true }], [{ id: 1, turn: 8 }]);
+  assert.equal(oldTry[0].turn, 7);
+  assert.equal(newTry[0].turn, 8);
+});
+
 test("sendApply holds (retry:true), never fails, when the Messages tab has no listener", async () => {
   const worker = loadMessagesWorker([], {});
   const results = await worker.sendApply(99, [{ id: 10 }, { id: 11 }]);
@@ -405,6 +432,18 @@ test("Messages apply survives one action whose probe throws and keeps draining t
   assert.equal(byId[2].retry, true); // the thrown one is held (queued), not failed
   assert.equal(byId[1].dry_run, true); // the others probed normally
   assert.equal(byId[3].dry_run, true);
+});
+
+test("an action result carries the turn it was handed, and an action with no turn omits the key (a2828)", async () => {
+  const pending = [
+    { id: 1, action: "archive", messages_thread_id: "c1", turn: 3 },
+    { id: 2, action: "archive", messages_thread_id: "c2" }, // older server: no turn
+  ];
+  const { worker, reports } = loadApplyWorker(pending);
+  await worker.applyForAccount(7, "messages", true);
+  const byId = Object.fromEntries(plain(reports).flat().map((r) => [r.id, r]));
+  assert.equal(byId[1].turn, 3);
+  assert.equal("turn" in byId[2], false);
 });
 
 test("messengerCidOf: strips the messenger: prefix, leaves a bare id untouched", () => {
@@ -717,6 +756,17 @@ test("drainSends: a Slack draft still routes to the open Slack tab", async () =>
   assert.equal(worker.__reported[0].id, 5);
   assert.equal(worker.__reported[0].ok, true);
   assert.equal(worker.__slackSends.length, 1); // the Slack composer was driven
+});
+
+test("drainSends: a send result carries its handed-out turn, and one without a turn omits the key (a2828)", async () => {
+  const withTurn = loadSendsWorker(
+    ["ws1"], { ws1: [{ id: 5, source: "slack", account: "ws1", turn: 4 }] }, { slackTabs: [{ id: 9 }] });
+  await withTurn.drainSends();
+  assert.equal(withTurn.__reported[0].turn, 4);
+  const without = loadSendsWorker(
+    ["ws1"], { ws1: [{ id: 6, source: "slack", account: "ws1" }] }, { slackTabs: [{ id: 9 }] });
+  await without.drainSends();
+  assert.equal("turn" in without.__reported[0], false);
 });
 
 // A worker with one Messenger tab. ``answers`` are the page's replies in turn: null is a page lost before it
@@ -1643,6 +1693,22 @@ test("a text is prepared in the open tab, which comes forward for his press; its
   const lost = await attempt(undefined);
   assert.deepEqual([lost.forward, lost.reports.map((r) => [r.id, r.ok, r.retry, r.maybe_sent])], [[], [[5, false, false, true]]]);
   assert.match(lost.reports[0].error, /check it before trying again$/);
+});
+
+test("BENTO_TEXT_OUTCOME reports the turn the Messages tab echoed back, and omits it when there is none (a2828)", async () => {
+  const report = async (message) => {
+    const worker = loadMessagesWorker([{ id: 4 }], {});
+    const reports = [];
+    worker.bentoFetch = async (url, options) => {
+      if (options) reports.push(...JSON.parse(options.body).results);
+      return { ok: true, json: async () => ({}) };
+    };
+    worker.hear(message, { tab: { id: 4 } }, () => undefined);
+    await new Promise(setImmediate);
+    return reports[0];
+  };
+  assert.equal((await report({ type: "BENTO_TEXT_OUTCOME", id: 5, turn: 2, ok: true, error: "" })).turn, 2);
+  assert.equal("turn" in (await report({ type: "BENTO_TEXT_OUTCOME", id: 6, ok: true, error: "" })), false);
 });
 
 test("a queued reaction to a text goes to the Messages tab as one, and a miss is held for another try (a2819)", async () => {

@@ -24,7 +24,7 @@ function editor(ask) {
     document: { getElementById: (id) => (id === "editor-to-list" ? list : null), createElement: () => ({}) },
   });
   vm.runInContext(SOURCE, page);
-  vm.runInContext(`fillEditorFields = scheduleEditorSave = function () {}; currentDraft = { id: 1, kind: "compose" };
+  vm.runInContext(`const fillForReal = fillEditorFields; fillEditorFields = scheduleEditorSave = function () {}; currentDraft = { id: 1, kind: "compose" };
     accountKindByAddress = { fb: "messenger", li: "linkedin", mail: "gmail" };`, page);
   return {
     page,
@@ -91,4 +91,82 @@ test("compose (LinkedIn): the names are read again at Send, so a second person o
   await vm.runInContext("sendEditor()", page.page);
   assert.equal(patched.length, 1);
   assert.match(page.toasts.pop(), /More than one LinkedIn conversation/);
+});
+
+/** The editor with ``draft`` open and its real fields. ``answer(method, url, body)`` is the server's word on each
+ * post, or throws; ``fresh`` is the draft it holds by now. */
+function openDraft(draft, answer, fresh = draft) {
+  const { page, toasts } = editor((url) => { assert.equal(url, "/api/drafts/" + draft.id); return Promise.resolve(fresh); });
+  const label = { textContent: "Send" };
+  const field = () => ({ value: "", closest: () => ({}), setAttribute: () => null, removeAttribute: () => null });
+  const posts = [];
+  const post = async (method, url, body) => { posts.push([method, url, body]); return answer(method, url, body); };
+  const log = { posts, toasts, label, closed: 0, status: () => page.editorStatus.textContent };
+  Object.assign(page, {
+    editorTo: field(), editorCc: field(), editorSubject: field(), editorBody: field(), editorStatus: {}, draft,
+    editorSend: { querySelector: () => label }, EDITOR_TITLES: {}, watchSend: () => null,
+    bentoSourceCanSend: () => true, bentoIsChatSource: () => false,
+    postJSON: (url, body) => post("POST", url, body), postJSON2: post,
+    closed: () => { log.closed += 1; },
+  });
+  page.document.getElementById = () => ({});
+  vm.runInContext("fillEditorFields = fillForReal; closeEditor = closed; currentDraft = draft; editorFrom.value = draft.account; fillEditorFields(draft);", page);
+  return Object.assign(log, { send: () => vm.runInContext("sendEditor()", page), save: () => vm.runInContext("saveEditor()", page),
+    retry: (confirmed) => { page.confirmed = confirmed; return vm.runInContext("retryChatDraft(draft.id, confirmed)", page); } });
+}
+
+const MAIL = { id: 5, kind: "reply", source: "gmail", account: "a@example.com", to: "b@example.com", body: "words", maybe_sent: false };
+const UNSURE = { ...MAIL, maybe_sent: true };
+const refuse409 = () => { throw new Error("HTTP 409"); };
+/** A server that holds ``draft``: it saves, hands out a token and queues. */
+const holding = (draft) => (method, url) => (method === "PATCH" ? draft : url.endsWith("/arm") ? { token: "t" } : {});
+const armedWith = (page) => page.posts.filter(([, url]) => url.endsWith("/arm")).map(([, , body]) => ({ ...body }));
+const sends = (page) => page.posts.filter(([, url]) => url.endsWith("/send")).length;
+
+test("editor: a message that may have gone out says so on opening, and its button says it may arrive twice (a2828)", async () => {
+  const unsure = openDraft(UNSURE, holding(UNSURE));
+  assert.match(unsure.status(), /may already have been sent/);
+  assert.equal(unsure.label.textContent, "Send again (may arrive twice)");
+  await unsure.save(); // editing the words doesn't make it safe
+  assert.equal(unsure.label.textContent, "Send again (may arrive twice)");
+  const plain = openDraft(MAIL, holding(MAIL));
+  assert.equal(plain.status(), "");
+  assert.equal(plain.label.textContent, "Send");
+});
+
+test("editor: pressing the button that warned is his word to send again; a plain Send never claims it (a2828)", async () => {
+  const unsure = openDraft(UNSURE, holding(UNSURE));
+  await unsure.send();
+  assert.deepEqual([armedWith(unsure), sends(unsure), unsure.closed], [[{ confirm_resend: true }], 1, 1]);
+  const plain = openDraft(MAIL, holding(MAIL));
+  await plain.send();
+  assert.deepEqual([armedWith(plain), sends(plain), plain.closed], [[{}], 1, 1]);
+});
+
+test("editor: a draft that turned doubtful while open is not sent by a button that still said Send (a2828)", async () => {
+  // The save on the way to sending is what brings the news: he pressed Send before anything warned him.
+  const page = openDraft(MAIL, (method, url) => (method === "PATCH" ? UNSURE : url.endsWith("/arm") ? refuse409() : {}), UNSURE);
+  await page.send();
+  assert.deepEqual([armedWith(page), sends(page), page.closed], [[{}], 0, 0]);
+  assert.match(page.toasts.pop(), /may already have been sent/);
+  assert.match(page.status(), /may already have been sent/);
+  assert.equal(page.label.textContent, "Send again (may arrive twice)");
+});
+
+test("editor: a save refused because the message is on its way sends nothing more (a2828)", async () => {
+  const page = openDraft(MAIL, refuse409);
+  await page.send();
+  assert.deepEqual([armedWith(page), sends(page), page.closed], [[], 0, 0]);
+  assert.match(page.status(), /Already sending/);
+});
+
+test("chat bubble: Retry carries his word to send again only when its button warned (a2828)", async () => {
+  for (const [confirmed, body] of [[true, { confirm_resend: true }], [false, {}]]) {
+    const page = openDraft(MAIL, holding(MAIL));
+    await page.retry(confirmed);
+    assert.deepEqual([armedWith(page), sends(page)], [[body], 1]);
+  }
+  const refused = openDraft(MAIL, refuse409);
+  await assert.rejects(refused.retry(false), /HTTP 409/);
+  assert.equal(sends(refused), 0);
 });

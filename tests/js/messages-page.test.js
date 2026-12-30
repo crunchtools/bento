@@ -24,7 +24,7 @@ const PLACEHOLDER = "11111111-2222-4333-8444-555555555555"; // the page's own id
 class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
 
 async function openPage(convs, { focused = false, account = "On", stores = () => true, background = false, composer = true, session = {} } = {}) {
-  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [], session };
+  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [], session, textOutcomes: [] };
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
   page.observers = [];
@@ -224,6 +224,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
           if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
           if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
           if (m.type === "BENTO_TEXT_OUTCOME") page.outcomes.push([m.id, m.ok, m.error, ...(m.maybe_sent ? ["maybe sent"] : [])]);
+          if (m.type === "BENTO_TEXT_OUTCOME") page.textOutcomes.push({ id: m.id, ok: m.ok, error: m.error, hasTurn: "turn" in m, turn: m.turn });
           if (m.diag) page.diags.push(Object.assign(m.diag, { at: page.now }));
           if (m.type !== "BENTO_BATCH") return;
           const ok = stores();
@@ -526,6 +527,24 @@ test("a text is put in the right conversation for him to send, and counts as sen
   assert.deepEqual(page.outcomes, [], "a placeholder is no proof");
   await page.run(2000);
   assert.deepEqual(page.outcomes, [[7, true, ""]]);
+});
+
+test("the draft's turn rides through to its outcome, so a late report names the try it was (a2828)", async () => {
+  const page = await openPage(CONVS());
+  assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way", turn: 3 }), READY);
+  page.press();
+  await page.run(2000);
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+  assert.deepEqual([page.textOutcomes.at(-1).hasTurn, page.textOutcomes.at(-1).turn], [true, 3]);
+});
+
+test("a text with no turn (older server) reports its outcome without a turn key (a2828)", async () => {
+  const page = await openPage(CONVS());
+  assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
+  page.press();
+  await page.run(2000);
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+  assert.equal(page.textOutcomes.at(-1).hasTurn, false);
 });
 
 test("anything short of the right person and the exact words isn't offered to him, and the box is left empty", async () => {

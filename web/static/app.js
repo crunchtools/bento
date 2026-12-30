@@ -193,9 +193,17 @@ function bentoPendingToShow(pending, serverMessages) {
   });
 }
 
+// Wording shared by every failed send (text box, chat bubble, Drafts list, toast): one that may already have
+// gone out reads "Check first", never "Not sent"/"Couldn't send", so Retry never looks safe (a2828). Pure.
+function bentoSendTrouble(maybeSent, why) {
+  const reason = String(why || "").replace(/; not sent$/, "") || (maybeSent ? "it may already have been sent" : "");
+  return (maybeSent ? "Check first" : "Not sent") + (reason ? ": " + reason : "");
+}
+
 // The failed chat replies to put back in a thread after a reload, which forgets the page's own pending bubbles:
 // each draft for this thread that came back with a reason, oldest first, skipping any id this page already
-// handled (``known``). Returns pending entries. Pure (a2795 M19).
+// handled (``known``). Returns pending entries; ``maybeSent`` rides along so a restored bubble warns and its
+// Retry confirms like a live failure (a2828). Pure (a2795 M19).
 function bentoFailedSends(drafts, threadId, known) {
   return (drafts || []).filter(function (d) {
     return d && (d.source === "messenger" || d.source === "linkedin") && d.kind === "reply"
@@ -203,7 +211,7 @@ function bentoFailedSends(drafts, threadId, known) {
       && d.result && (d.body || "").trim() && !known.has(d.id);
   }).map(function (d) {
     return { id: "pending:draft-" + d.id, draftId: d.id, body: d.body, failed: true, why: d.result,
-      ts: Date.parse(d.updated_at) / 1000 || 0 };
+      maybeSent: !!d.maybe_sent, ts: Date.parse(d.updated_at) / 1000 || 0 };
   }).sort(function (a, b) { return a.ts - b.ts; });
 }
 
@@ -421,6 +429,7 @@ if (typeof module !== "undefined" && module.exports) {
     viewTabForPaint: bentoViewTabForPaint,
     isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,
+    sendTrouble: bentoSendTrouble,
     failedSends: bentoFailedSends,
     mediaTiles: bentoMediaTiles,
     isAttachmentLine: bentoIsAttachmentLine,
