@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from bento import store
 
 from ._search import _slack_cid_from_permalink
+from .history import HistoryConnection
 
 log = logging.getLogger("bento.store")
 
@@ -46,7 +47,7 @@ class StoreBase(_Base):
         self._lock = threading.Lock()
         #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
         self._gmail_shown: set[str] = set()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn = HistoryConnection(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(store._SCHEMA)
@@ -58,6 +59,8 @@ class StoreBase(_Base):
             except sqlite3.OperationalError:
                 # A SQLite without the FTS5 module: the store still works, just unindexed.
                 self._fts = False
+            self._install_history_locked()
+            self._conn.because("migration")
             self._derive_body_text_from_html()
             self._clear_thread_level_summaries()
             self._conn.commit()
@@ -299,6 +302,7 @@ class StoreBase(_Base):
         with self._lock:
             if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= version:
                 return 0
+            self._conn.because("migration")
             self._conn.execute("CREATE TEMP TABLE _victims (message_id TEXT PRIMARY KEY)")
             self._conn.execute(victim_insert_sql)
             dropped = int(self._conn.execute("SELECT COUNT(*) FROM _victims").fetchone()[0])

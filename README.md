@@ -179,6 +179,21 @@ Restore with `podman cp bento-backup.db bento:/data/bento.db` (or `podman volume
 before the server opens the store. Everything in the store was collected from Gmail,
 Slack and Messages and can also simply be re-scraped.
 
+**What happened to a message.** Bento logs every change to a message's place in the inbox, read mark, labels,
+reactions, subject, sender, time and text, and every message it removes, with the old value and what caused it: an
+action, a read of the inbox, a rollback. An edit made by hand with `sqlite3` is logged too, with no cause (a
+hand-typed `INSERT OR REPLACE` is the one thing that slips past). Every try of an action is kept with its outcome
+and, for Gmail, the label ids each message had before and after. It runs beside the live server:
+
+```bash
+podman exec bento bento history gmail:18c2f0a1b2c3d4e5     # a thread or message id: actions, tries and changes
+podman exec -it bento bento history --restore 4211         # put the old value of change 4211 back; asks first
+```
+
+A restore changes one value in Bento only, never Gmail, and is logged itself. Subjects, senders, text and reactions
+show as lengths, not words. Rows are kept 180 days, and the copies of replaced or removed message text 60. The command
+returns 1 when there was nothing to show or nothing was changed.
+
 This slice collects Gmail, Slack and Messages, summarises threads, and drafts replies you
 review before anything is sent; Firefox support and RPM packaging are later phases
 of the spec.

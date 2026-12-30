@@ -17,7 +17,7 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
 // do nothing, and ``status`` is how it answers one. ``catalog`` is its answer to a request for the label list.
 function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]" }) {
-  const page = { listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
+  const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
     Object.assign(row, { 0: "msg-f:" + dec(m.hex), 1: [1, m.email || "a@example.com", ""], 6: m.ts || 1, 9: "", 10: m.labels.slice(), 55: m.hex });
@@ -331,4 +331,95 @@ test("copying a draft presses nothing on the page and posts only draft requests"
   assert.deepEqual([page.touched, page.drafts.length], [0, 0]);
   const slots = page.posts.map((p) => p[1][0][0][1][1].map((v, i) => (v ? i : -1)).filter((i) => i >= 0));
   assert.deepEqual(slots, [[1], [13], [9]]);
+});
+
+// --- gmail_labels: an action reports the labels each message had before and after the try ----------
+// changeThread already reads the thread before the change and again to confirm it; those two reads are
+// all the before/after maps come from, so the success path adds no requests. A failed send reads once
+// more for after, except on a 429 (no extra request). Label ids only -- never a subject or address.
+const ONE = (labels, ts = 100) => [{ thread: T, hex: M1, labels, ts }];
+const starOf = (extra) => ({ action: "star", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] }, ...extra });
+
+test("a mirrored action reports the Gmail labels before and after the change", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true });
+  const r = await page.act(starOf());
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] }, after: { [M1]: ["^i", "^t"] } });
+});
+
+test("a send Gmail refuses still reports before and after, unchanged, with the same ids", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true, status: 500 });
+  const r = await page.act(starOf());
+  assert.equal(r.ok, false);
+  // Nothing was applied, so after equals before -- but both are reported so the server keeps the truth.
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] }, after: { [M1]: ["^i"] } });
+});
+
+test("a 429 (throttled) reports before only and makes no extra list request", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true, status: 429 });
+  const r = await page.act(starOf());
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] } }); // no after: another request would deepen the throttle
+  assert.equal(page.lists.length, 1); // the before-read alone; no after-read
+});
+
+test("a deaf Gmail (200 but applies nothing) reports before and after that are equal", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true, deaf: true });
+  const r = await page.act(starOf());
+  assert.equal(r.ok, false); // the confirm catches that nothing changed
+  assert.deepEqual(r.gmail_labels.before, r.gmail_labels.after);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] }, after: { [M1]: ["^i"] } });
+});
+
+test("a merged relabel + archive gives both actions the same before/after label maps", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true, catalog: JSON.stringify([["^x_7", "Orders"]]) });
+  const relabel = { id: 2, action: "relabel", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] }, add_labels: ["Orders"] };
+  const archive = { id: 3, action: "archive", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } };
+  const { results } = await page.ask({ type: "BENTO_APPLY_ACTIONS", actions: [relabel, archive] });
+  assert.equal(results.length, 2);
+  assert.ok(results.every((r) => r.ok));
+  const expected = { before: { [M1]: ["^i"] }, after: { [M1]: ["^x_7"] } }; // ^i removed, the Orders id added
+  assert.deepEqual(results[0].gmail_labels, expected);
+  assert.deepEqual(results[1].gmail_labels, expected);
+});
+
+test("a snooze reports the Gmail labels before and after it snoozes the thread", async () => {
+  const page = gmailPage({ mail: ONE(["^i"]), find: () => true });
+  const r = await page.act({ action: "snooze", gmail_thread_ids: [T], wake_ms: 4102444800000 });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] }, after: { [M1]: ["^t_z"] } });
+});
+
+test("the reported gmail_labels carry only label ids, never message content", async () => {
+  const page = gmailPage({ mail: ONE(["^i", "^x_3", "bob@example.com", "Re: secret"]), find: () => true });
+  const r = await page.act(starOf());
+  assert.deepEqual(Object.keys(r.gmail_labels).sort(), ["after", "before"]);
+  const onlyIds = (map) => Object.values(map).forEach((ids) => ids.forEach((l) => assert.match(l, /^\^\S+$/)));
+  onlyIds(r.gmail_labels.before);
+  onlyIds(r.gmail_labels.after);
+  assert.deepEqual(r.gmail_labels.before, { [M1]: ["^i", "^x_3"] }); // the address and the subject are gone
+});
+
+// Two conversations in one action.
+const T2 = "1a2c43cf13968aaa";
+const M2 = "1a2c43cf182b3bbb";
+const twoThreads = (labels2) => gmailPage({
+  mail: [...ONE(["^i"]), { thread: T2, hex: M2, labels: labels2, ts: 200 }],
+  find: () => true,
+});
+const archiveBoth = { action: "archive", gmail_thread_ids: [T, T2], gmail_messages: { [T]: [M1], [T2]: [M2] } };
+
+test("an action over two conversations reports the labels of both", async () => {
+  const r = await twoThreads(["^i", "^x_3"]).act(archiveBoth);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"], [M2]: ["^i", "^x_3"] }, after: { [M1]: [], [M2]: ["^x_3"] } });
+});
+
+test("an action that fails on its second conversation still reports the first one's labels", async () => {
+  const page = twoThreads(["^i"]);
+  const second = page.mail.find((m) => m.hex === M2);
+  Object.defineProperty(second, "labels", { get: () => ["^i"], set() {} }); // Gmail won't let this one go
+  const r = await page.act(archiveBoth);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"], [M2]: ["^i"] }, after: { [M1]: [], [M2]: ["^i"] } });
 });

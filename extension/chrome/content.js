@@ -217,6 +217,20 @@ function bentoGmailFolders(messages) {
   return folders;
 }
 
+// The Gmail label ids each message of a read carried, by message hex: {hex: ["^i", "^x_3", ...]}. Only
+// label ids (a caret then non-space, up to 80 chars) are kept -- never a subject, name or address -- so
+// what the server stores from an action's before/after carries no mail content. Pure, node-tested.
+function bentoLabelIds(messages) {
+  var out = {};
+  (Array.isArray(messages) ? messages : []).forEach(function (m) {
+    if (!m || !m.hex) return;
+    out[m.hex] = (Array.isArray(m.labels) ? m.labels : []).filter(function (l) {
+      return typeof l === "string" && /^\^\S{1,80}$/.test(l);
+    });
+  });
+  return out;
+}
+
 // The Gmail search for the minute around a message's legacy hex id: the id's high bits are the
 // millisecond Gmail filed it. "" when the id is not one.
 function bentoGmailMinute(where, hex) {
@@ -1466,6 +1480,9 @@ var BENTO_ACTION_LABELS = {
             // A read failure while targeting/confirming the whole thread (a2821) holds the action
             // (retry) rather than burning an attempt toward a rollback of a change that may be correct.
             if (!mutate.ok && mutate.retry) r.retry = true;
+            // Every action that rode the shared mutate carries the same before/after Gmail labels; one
+            // that put nothing on Gmail (the branch above) carries none.
+            if (mutate.gmail_labels) r.gmail_labels = mutate.gmail_labels;
           }
           if (s.action.action === "relabel") r.label_ids = idsByPath(s.addPaths.concat(s.removePaths));
           if (!livePaths && s.dryRunLabels) r.dry_run_labels = s.dryRunLabels;
@@ -1515,7 +1532,8 @@ var BENTO_ACTION_LABELS = {
       return sendToGmail(a, "snooze", { thread: hexToDecimal(hex), wakeMs: a.wake_ms,
         messages: messages.map(function (m) { return hexToDecimal(m.hex); }), latest: hexToDecimal(latest.hex) }, 1);
     }).then(function (r) {
-      return Object.assign({ id: a.id, ok: r.ok, error: r.error }, r.retry ? { retry: true } : {});
+      return Object.assign({ id: a.id, ok: r.ok, error: r.error },
+        r.retry ? { retry: true } : {}, r.gmail_labels ? { gmail_labels: r.gmail_labels } : {});
     });
   }
 
@@ -1524,19 +1542,21 @@ var BENTO_ACTION_LABELS = {
   // is believed only if Gmail's echoed labels confirm the change (bentoConfirmChange): a 200 that
   // changed nothing -- a re-keyed or stale thread, or a mutate that lost the revision race -- reports
   // ok:false, so the server retries it and finally rolls Bento back to match Gmail rather than leaving
-  // mail marked filed that is still in the inbox.
+  // mail marked filed that is still in the inbox. ``status`` is carried on the outcome for changeThread
+  // (it reads once more for the after-labels on a non-429 failure); the caller never reports it.
   function sendToGmail(a, kind, request, threads, confirmSpec) {
     return gm(kind, request).then(function (resp) {
       actionDiag({ step: kind, action: a.action, threads: threads, status: resp.status });
       if (resp.status !== 200) {
-        return { ok: false, error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
+        return { ok: false, status: resp.status,
+          error: "Gmail answered " + resp.status + (resp.error ? ": " + resp.error : "") };
       }
       if (confirmSpec) {
         var verdict = bentoConfirmChange(confirmSpec, resp.confirm);
         actionDiag({ step: kind + "-confirm", action: a.action, confirmed: verdict.ok, evidence: !!resp.confirm });
-        if (!verdict.ok) return { ok: false, error: verdict.error };
+        if (!verdict.ok) return { ok: false, status: resp.status, error: verdict.error };
       }
-      return { ok: true, error: "" };
+      return { ok: true, status: resp.status, error: "" };
     });
   }
 
@@ -1566,29 +1586,74 @@ var BENTO_ACTION_LABELS = {
     var stored = ((a.gmail_messages || {})[hex] || []).filter(hexToDecimal);
     return readThread(hex, stored).then(function (before) {
       if (!before.ok) {
+        // The before-read failed, so there is nothing trustworthy to report: no gmail_labels at all.
         return { ok: false, retry: true, error: "couldn't read the thread to change it: " + before.error };
       }
       if (!before.messages.length) return { ok: false, error: "Gmail doesn't show this thread" };
+      // The labels each message carried BEFORE the change, for the server to keep (ids only). ``after``
+      // is folded in below from the read that follows -- the confirm read on success, or one extra read
+      // on a non-429 failure -- and left out when that read fails or shows the thread nowhere.
+      var labels = { before: bentoLabelIds(before.messages) };
       return send(before.messages).then(function (sent) {
-        if (!sent.ok) return sent;
+        if (!sent.ok) {
+          // A failed send still reports ``before``, and reads once more for ``after`` so the server sees
+          // where the thread ended up -- EXCEPT on a 429, where another request only deepens Gmail's
+          // throttling, so just ``before`` goes. The outcome's ok/error/retry is unchanged by this read.
+          var fail = { ok: false, error: sent.error, gmail_labels: labels };
+          if (sent.retry) fail.retry = true;
+          if (sent.status === 429) return fail;
+          return readThread(hex, stored).then(function (after) {
+            if (after.ok && after.messages.length) labels.after = bentoLabelIds(after.messages);
+            return fail;
+          }, function (e) {
+            console.warn("Bento: couldn't read the labels after a refused change", e);
+            return fail;
+          });
+        }
         return readThread(hex, stored).then(function (after) {
           if (!after.ok) {
-            return { ok: false, retry: true, error: "couldn't re-read to confirm the change: " + after.error };
+            // The confirm read failed: keep ``before`` (we have it), leave ``after`` out.
+            return { ok: false, retry: true, error: "couldn't re-read to confirm the change: " + after.error,
+              gmail_labels: labels };
           }
+          if (after.messages.length) labels.after = bentoLabelIds(after.messages);
           var named = before.messages.map(function (m) { return m.hex; });
           var verdict = bentoConfirmMutate(named, change, after.messages);
           actionDiag({ step: "confirm", action: a.action, named: named.length, found: after.messages.length,
             confirmed: verdict.ok });
+          verdict.gmail_labels = labels;
           return verdict;
         });
       });
     });
   }
 
+  // Fold one thread's {before, after} label maps into the running ``merged`` for a multi-thread action.
+  function bentoMergeLabels(merged, add) {
+    if (!add) return merged;
+    ["before", "after"].forEach(function (side) {
+      var src = add[side];
+      if (!src) return;
+      Object.keys(src).forEach(function (hex) { merged[side][hex] = src[hex]; });
+    });
+    return merged;
+  }
+  // The gmail_labels value from a running ``merged``, each side a fresh snapshot: an empty side is dropped
+  // (so ``after`` is absent when no read produced one) and the whole field is null when neither side holds any.
+  function bentoLabelsField(merged) {
+    var out = {};
+    if (merged.before && Object.keys(merged.before).length) out.before = Object.assign({}, merged.before);
+    if (merged.after && Object.keys(merged.after).length) out.after = Object.assign({}, merged.after);
+    return out.before || out.after ? out : null;
+  }
+
   // Apply a label change to each Gmail thread the action covers, stopping at the first that fails.
   function mutateThreads(a, change) {
     var hexes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).filter(hexToDecimal);
     if (!hexes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
+    // Merge every thread's before/after label maps, so an action over several threads reports them all --
+    // including when it stops at the first thread that fails (its own map is merged in before we stop).
+    var merged = { before: {}, after: {} };
     return hexes.reduce(function (chain, hex) {
       return chain.then(function (done) {
         if (!done.ok) return done;
@@ -1596,6 +1661,11 @@ var BENTO_ACTION_LABELS = {
           return sendToGmail(a, "mutate", { changes: [{ thread: hexToDecimal(hex),
             messages: messages.map(function (m) { return hexToDecimal(m.hex); }),
             add: change.add, remove: change.remove }] }, 1);
+        }).then(function (outcome) {
+          bentoMergeLabels(merged, outcome.gmail_labels);
+          var field = bentoLabelsField(merged);
+          if (field) outcome.gmail_labels = field; else delete outcome.gmail_labels;
+          return outcome;
         });
       });
     }, Promise.resolve({ ok: true, error: "" }));
@@ -2352,6 +2422,7 @@ if (typeof module !== "undefined" && module.exports) {
     isCopy: bentoIsCopy,
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
+    labelIds: bentoLabelIds,
     isReminder: bentoIsReminder,
     draftStep: bentoDraftStep,
     draftHtml: bentoDraftHtml,

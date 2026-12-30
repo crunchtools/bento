@@ -24,6 +24,10 @@ from ._constants import (
 )
 from ._rows import _action_retry_backoff, slack_conv_from_permalink
 
+#: The error of a try the extension never reported on, and of a Messages mirror probe that clicked nothing.
+_NO_REPORT = "no report from the extension"
+_DRY_RUN = "dry run: nothing was clicked"
+
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -118,7 +122,7 @@ class ActionsMixin(_Base):
     def _gave_way_locked(self, action_id: int, row: sqlite3.Row, now: str) -> dict[str, Any] | None:
         """Drop an action that came back without landing when a newer one on its chat has replaced it, rather than try
         it again or roll Bento back over the newer one. Its summary, or None when nothing newer counts. The caller
-        holds the lock."""
+        holds the lock and commits."""
         action, thread_id = str(row["action"]), str(row["thread_id"])
         newer = self._same_matter_locked(action, thread_id, after=action_id)
         if not newer:
@@ -127,7 +131,6 @@ class ActionsMixin(_Base):
             undo = {**json.loads(newer[0]["undo"] or "{}"), **json.loads(row["undo"] or "{}")}
             self._conn.execute("UPDATE actions SET undo = ? WHERE id = ?", (json.dumps(undo), int(newer[0]["id"])))
         self._supersede_locked(action_id, now)
-        self._conn.commit()
         return {"id": action_id, "state": "done", "action": action, "thread_id": thread_id}
 
     def perform_action(  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
@@ -188,6 +191,8 @@ class ActionsMixin(_Base):
                 return None
             message_ids = [str(r["message_id"]) for r in rows]
             undo: dict[str, Any] = {}
+            mark = self._history_mark_locked()
+            self._conn.because("action")
 
             # Delete-chat (and spam, and trash) leave the inbox locally like archive (reversible via undo).
             # For Messenger the outbound part -- the mirrored "Delete chat" / "Report spam" -- rides dry-run
@@ -321,6 +326,7 @@ class ActionsMixin(_Base):
                             "UPDATE actions SET undo = ?, updated_at = ? WHERE id = ?",
                             (json.dumps(dup_undo), now, int(dup["id"])),
                         )
+                    self._settle_cause_locked(mark, "action", int(dup["id"]))
                     self._conn.commit()
                     return {
                         "id": int(dup["id"]),
@@ -348,6 +354,7 @@ class ActionsMixin(_Base):
             action_id = cur.lastrowid
             if action_id is None:  # INSERT always sets lastrowid
                 raise RuntimeError("inserting the action did not set a rowid")
+            self._settle_cause_locked(mark, "action", action_id)
             self._conn.commit()
         return {
             "id": action_id,
@@ -412,6 +419,7 @@ class ActionsMixin(_Base):
                 (actor, "react", thread_id, account, json.dumps([]), json.dumps(undo), state, now, now),
             )
             action_id = cur.lastrowid
+            self._conn.because(f"action {action_id}")
             self._conn.execute(
                 "UPDATE messages SET reactions = ? WHERE message_id = ? AND thread_id = ?",
                 (apply_own_reaction(prior, emoji, remove, source), full_mid, thread_id),
@@ -447,12 +455,12 @@ class ActionsMixin(_Base):
         root = in_thread.group(1) if in_thread else ("" if dm else thread_id.removeprefix("slack:"))
         return {"slack_conv_id": conv, "slack_root_ts": root}
 
-    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> None:
+    def _queue_delabel_locked(self, thread_id: str, account: str, message_id: str, paths: list[str]) -> int:
         """Queue (or merge into) a thread-level 'delabel' action that strips ``paths`` from the
         Gmail thread -- item 6's customer-label mirror. Deduped per thread so the picker's per-message
         loop produces ONE action; its undo records which messages lost which label so a Gmail refusal
         rolls the Bento strip back. Internal only: 'delabel' is never accepted from the public action
-        endpoint. The caller holds the lock."""
+        endpoint. Returns the action's id. The caller holds the lock."""
         now = datetime.now(UTC).isoformat()
         existing = self._conn.execute(
             "SELECT id, undo FROM actions WHERE thread_id = ? AND action = 'delabel'"
@@ -471,30 +479,34 @@ class ActionsMixin(_Base):
                 "UPDATE actions SET undo = ?, state = 'queued', updated_at = ? WHERE id = ?",
                 (json.dumps(undo), now, int(existing["id"])),
             )
-            return
-        gmail_tid = self._gmail_thread_id(thread_id)
-        gmail_thread_ids = [gmail_tid] if gmail_tid else []
-        state = "queued" if gmail_thread_ids else "local"
+            return int(existing["id"])
         undo = {"removed_action_labels": {path: [message_id] for path in paths}}
-        self._conn.execute(
+        return self._insert_label_action_locked("delabel", thread_id, account, undo)
+
+    def _insert_label_action_locked(self, action: str, thread_id: str, account: str, undo: dict[str, Any]) -> int:
+        """Log a label change to mirror in Gmail, 'local' when Gmail has no such thread. Returns the action's id. The
+        caller holds the lock."""
+        gmail_tid = self._gmail_thread_id(thread_id)
+        now = datetime.now(UTC).isoformat()
+        cur = self._conn.execute(
             "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
-            " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            " undo, state, created_at, updated_at) VALUES ('web',?,?,?,?,?,?,?,?)",
             (
-                "web",
-                "delabel",
+                action,
                 thread_id,
                 account,
-                json.dumps(gmail_thread_ids),
+                json.dumps([gmail_tid] if gmail_tid else []),
                 json.dumps(undo),
-                state,
+                "queued" if gmail_tid else "local",
                 now,
                 now,
             ),
         )
+        return int(cur.lastrowid or 0)
 
     def _queue_relabel_locked(
         self, msg: sqlite3.Row, message_id: str, added_ids: list[int], removed_ids: list[int]
-    ) -> None:
+    ) -> int | None:
         """Queue (or merge into) a thread-level 'relabel' action that mirrors a manual label change
         on a Gmail message (``msg``: its thread_id, account, source) to Gmail. Only labels that exist
         in Gmail for this account (a gmail ``label_sources`` row) are mirrored; Bento-only labels,
@@ -503,9 +515,9 @@ class ActionsMixin(_Base):
         Merged per thread while still queued (the picker applies a label one message at a time):
         adding what is pending removal for that message, or the reverse, cancels out. An action
         already handed out is left alone; the change after it gets an action of its own. Internal
-        only, like 'delabel'. The caller holds the lock."""
+        only, like 'delabel'. Returns the action's id, None when nothing was queued. The caller holds the lock."""
         if str(msg["source"]) != "gmail":
-            return
+            return None
         thread_id = str(msg["thread_id"])
         account = str(msg["account"])
         # Don't mirror a label Bento has TRIED to resolve and couldn't -- an empty Gmail label (no mail
@@ -527,7 +539,7 @@ class ActionsMixin(_Base):
             gmail_paths[i] for i in removed_ids if gmail_paths.get(i, "") not in ("", *RESERVED_LABEL_PATHS)
         ]
         if not add_paths and not remove_paths:
-            return
+            return None
         now = datetime.now(UTC).isoformat()
         existing = self._conn.execute(
             "SELECT id, undo FROM actions WHERE thread_id = ? AND action = 'relabel'"
@@ -561,24 +573,8 @@ class ActionsMixin(_Base):
                     int(existing["id"]),
                 ),
             )
-            return
-        gmail_tid = self._gmail_thread_id(thread_id)
-        gmail_thread_ids = [gmail_tid] if gmail_tid else []
-        self._conn.execute(
-            "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
-            " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (
-                "web",
-                "relabel",
-                thread_id,
-                account,
-                json.dumps(gmail_thread_ids),
-                json.dumps(undo),
-                "queued" if gmail_thread_ids else "local",
-                now,
-                now,
-            ),
-        )
+            return int(existing["id"])
+        return self._insert_label_action_locked("relabel", thread_id, account, undo)
 
     def _label_id_locked(self, path: str) -> int | None:
         """Id of the label with this exact path, or None. The caller holds the lock."""
@@ -834,6 +830,7 @@ class ActionsMixin(_Base):
             if label_id is None:
                 return 0
             drafts_id = self._label_id_locked("Drafts")
+            self._conn.because("ingest")
             added = self._conn.execute(
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
                 " SELECT message_id, ? FROM messages"
@@ -868,6 +865,7 @@ class ActionsMixin(_Base):
             return (0, 0)
         seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
         with self._lock:
+            self._conn.because("drafts read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _drafts_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _drafts_truth")
             if seen:
@@ -963,6 +961,9 @@ class ActionsMixin(_Base):
                         "SELECT label_id FROM message_labels WHERE message_id = ?", (message_id,)
                     )
                 }
+                if want == have:
+                    continue
+                self._conn.because("label read")
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)",
                     [(message_id, label_id) for label_id in want - have],
@@ -1086,6 +1087,12 @@ class ActionsMixin(_Base):
             row = self._conn.execute("SELECT action, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
             if row is None:
                 return None
+            # The probe repeats every cycle for as long as dry_run is on, so only the first of a run is logged.
+            last = self._conn.execute(
+                "SELECT error FROM action_attempts WHERE action_id = ? ORDER BY id DESC LIMIT 1", (action_id,)
+            ).fetchone()
+            if last is None or str(last["error"]) != _DRY_RUN:
+                self._record_attempt_locked(action_id, "held", _DRY_RUN)
             self._conn.execute(
                 "UPDATE actions SET state = 'queued', retry_after = '', updated_at = ? WHERE id = ?",
                 (now, action_id),
@@ -1144,12 +1151,15 @@ class ActionsMixin(_Base):
             self._conn.commit()
         return requeued
 
-    def complete_action(self, action_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
+    def complete_action(
+        self, action_id: int, ok: bool, error: str = "", labels: dict[str, dict[str, list[str]]] | None = None
+    ) -> dict[str, Any] | None:
         """Record a mirrored action's outcome FROM Gmail. ``ok`` means it landed -> done. Otherwise
         Gmail refused: put it back in the queue up to ACTION_MAX_ATTEMPTS tries, then roll Bento back
         from its undo snapshot and mark it failed, so Gmail's state wins. (For a tab that was never
         ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
-        Returns a small summary, or None for an unknown id."""
+        ``labels`` is what Gmail showed before and after the try (see clean_label_ids). Returns a small summary, or
+        None for an unknown id."""
         with self._lock:
             now = datetime.now(UTC).isoformat()  # under the lock, so the failure poll's cursor can't pass it
             row = self._conn.execute(
@@ -1157,8 +1167,11 @@ class ActionsMixin(_Base):
             ).fetchone()
             if row is None:
                 return None
+            outcome = "done" if ok else "no report" if error == _NO_REPORT else "refused"
             gave_way = None if ok else self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
+                self._record_attempt_locked(action_id, outcome, error, labels)
+                self._conn.commit()
                 return gave_way
             attempts = int(row["attempts"]) + 1
             if ok:
@@ -1167,6 +1180,10 @@ class ActionsMixin(_Base):
                 state, result = "queued", error[:500]
             else:
                 state, result = "failed", error[:500]
+                outcome = "rolled back"
+            self._record_attempt_locked(action_id, outcome, error, labels)
+            if state == "failed":
+                self._conn.because(f"rollback of action {action_id}")
                 self._rollback_locked(json.loads(row["undo"] or "{}"))
             # A refusal (or success) clears any transient backoff: the action is acted on now.
             self._conn.execute(
@@ -1176,7 +1193,13 @@ class ActionsMixin(_Base):
             self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
-    def hold_action_not_ready(self, action_id: int, why: str = "") -> dict[str, Any] | None:
+    def hold_action_not_ready(
+        self,
+        action_id: int,
+        why: str = "",
+        labels: dict[str, dict[str, list[str]]] | None = None,
+        reported: bool = True,
+    ) -> dict[str, Any] | None:
         """Record that the account's tab was not ready, so the action's batch was never even
         attempted. Hold it pending with a backoff that grows each time, instead of spending one of
         its (terminal) refusal tries -- so a tab that is briefly not ready never bounces the mail
@@ -1186,7 +1209,8 @@ class ActionsMixin(_Base):
         dry_run, or no Messages tab open) without ever being attempted, and must not age-fail the
         moment it finally waits on a tab for the first time. Then roll Bento back and fail it with a
         reason the UI can show. ``why`` is what the page said it is waiting for, kept in place of the
-        general reason when given. Returns a small summary, or None for an unknown id."""
+        general reason when given, ``labels`` what Gmail showed (see clean_label_ids), and ``reported`` is false
+        when the extension never answered at all. Returns a small summary, or None for an unknown id."""
         with self._lock:
             now_dt = datetime.now(UTC)  # under the lock, as in complete_action
             now = now_dt.isoformat()
@@ -1196,8 +1220,11 @@ class ActionsMixin(_Base):
             ).fetchone()
             if row is None:
                 return None
+            outcome = "held" if reported else "no report"
             gave_way = self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
+                self._record_attempt_locked(action_id, outcome, why, labels)
+                self._conn.commit()
                 return gave_way
             retries = int(row["retries"]) + 1
             # The window ages from the first hold. On the first hold held_since is '', so waiting
@@ -1220,11 +1247,15 @@ class ActionsMixin(_Base):
                 state = "failed"
                 result = f"gave up {why}" if why else f"{tab} tab wasn't ready after {retries} tries"
                 retry_after = ""
-                self._rollback_locked(json.loads(row["undo"] or "{}"))
+                outcome = "rolled back"
             else:
                 state = "queued"
                 result = why or f"waiting for the {tab} tab to be ready"
                 retry_after = (now_dt + _action_retry_backoff(retries)).isoformat()
+            self._record_attempt_locked(action_id, outcome, result, labels)
+            if state == "failed":
+                self._conn.because(f"rollback of action {action_id}")
+                self._rollback_locked(json.loads(row["undo"] or "{}"))
             self._conn.execute(
                 "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?,"
                 " held_since = ?, updated_at = ? WHERE id = ?",
@@ -1337,9 +1368,9 @@ class ActionsMixin(_Base):
             # backoff so it retries, rather than spending a terminal try toward failed-and-rolled-back.
             # A Slack mark or reaction is the same: the extension looks before it clicks, so twice is harmless.
             if str(row["account"]) == "messages" or str(row["thread_id"]).startswith("slack:"):
-                self.hold_action_not_ready(int(row["id"]))
+                self.hold_action_not_ready(int(row["id"]), reported=False)
             else:
-                self.complete_action(int(row["id"]), ok=False, error="no report from the extension")
+                self.complete_action(int(row["id"]), ok=False, error=_NO_REPORT)
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(

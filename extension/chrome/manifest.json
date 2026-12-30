@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Bento",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Pulls your open Gmail, Slack, Messages and Messenger into your local Bento inbox.",
   "permissions": [
     "activeTab",

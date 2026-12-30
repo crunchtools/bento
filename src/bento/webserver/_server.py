@@ -153,6 +153,7 @@ def serve(app: BentoApp, host: str, port: int) -> None:
     log.info("Bento serving HTTP on port %d (host=%s)", port, host or "all interfaces")
     # Async summariser: summarise threads on sync so opening one serves a stored summary.
     threading.Thread(target=app.run_summarizer_worker, daemon=True, name="bento-summarizer").start()
+    threading.Thread(target=app.run_history_pruner, daemon=True, name="bento-history-pruner").start()
     if tls_httpd is not None:
         log.info("Bento also serving HTTPS on port %d", tls_port)
         threading.Thread(target=tls_httpd.serve_forever, daemon=True).start()
