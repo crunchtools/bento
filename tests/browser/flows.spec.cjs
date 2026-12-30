@@ -98,6 +98,23 @@ test("flow 1: opening a thread shows the detail view", async ({ page }) => {
   await expect(page.locator('.bento-mtoolbar .bento-back-btn')).toBeVisible();
 });
 
+test("flow 1c: a reloaded conversation opens without waiting for the sidebar", async ({ page }) => {
+  await openList(page);
+  await page.locator("li.bento-thread").first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const title = await page.locator("#detail-title").innerText();
+  // The folder counts are held back until the end: the thread in the address must not need them.
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/folders", async (route) => { await held; await route.continue(); });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await expect(page.locator("#detail-title")).toHaveText(title);
+  const sidebar = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/folders");
+  release();
+  await sidebar;
+});
+
 test("flow 1b: dark mode recolors the email body in the sandboxed frame, light mode does not", async ({ page }) => {
   await openList(page);
   // Start in light mode: the parent must NOT carry the PatternFly dark class.

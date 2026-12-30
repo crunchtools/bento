@@ -436,6 +436,35 @@
     });
   }
 
+  // Per-account default reading tab, for picking the initial tab when a thread opens. Best-effort: if
+  // /api/accounts is unavailable, accountDefaultTab falls back by account kind.
+  async function loadAccountPrefs() {
+    try {
+      const acctPayload = await getJSON("/api/accounts");
+      selfIdent = (acctPayload && acctPayload.self) || { name: "", address: "" };
+      accountTabs = {};
+      accountAi = {};
+      const known = (acctPayload && acctPayload.accounts) || [];
+      // Until the sidebar's own load lands, its accounts stand in, so a thread opened first has the right colours.
+      if (!nav.accounts.length) {
+        nav.accounts = known.filter(function (a) { return a && a.enabled; })
+          .map(function (a) { return Object.assign({ folders: [], labels: [] }, a); });
+      }
+      known.forEach(function (a) {
+        if (!a || !a.address) return;
+        accountTabs[a.address] = a.default_tab || "";
+        // Per-account AI routing: provider (server-classified, fail-closed) and whether its provider
+        // key is present. Falls back to the client allowlist mirror when the server omits provider.
+        accountAi[a.address] = {
+          provider: a.provider || providerForAddress(a.address),
+          keyPresent: a.openrouter_key_present === true,
+        };
+      });
+    } catch (acctErr) {
+      void acctErr;
+    }
+  }
+
   async function loadFolders() {
     loadDrafts(); // the Drafts row rides along with every sidebar refresh
     try {
@@ -451,26 +480,7 @@
       };
       console.warn("Bento: /api/folders unavailable:", err);
     }
-    // Per-account default reading tab, for picking the initial tab when a thread opens. Best-effort:
-    // if /api/accounts is unavailable, accountDefaultTab falls back by account kind.
-    try {
-      const acctPayload = await getJSON("/api/accounts");
-      selfIdent = (acctPayload && acctPayload.self) || { name: "", address: "" };
-      accountTabs = {};
-      accountAi = {};
-      ((acctPayload && acctPayload.accounts) || []).forEach(function (a) {
-        if (!a || !a.address) return;
-        accountTabs[a.address] = a.default_tab || "";
-        // Per-account AI routing: provider (server-classified, fail-closed) and whether its provider
-        // key is present. Falls back to the client allowlist mirror when the server omits provider.
-        accountAi[a.address] = {
-          provider: a.provider || providerForAddress(a.address),
-          keyPresent: a.openrouter_key_present === true,
-        };
-      });
-    } catch (acctErr) {
-      void acctErr;
-    }
+    await loadAccountPrefs();
     // Rebuild the id->label map from every account's labels, for titles.
     labelsById.clear();
     (nav.accounts || []).forEach(function (a) {

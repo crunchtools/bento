@@ -125,6 +125,7 @@
 
   // Reconcile the whole view to the URL: restore the list selection + page (reloading the list when
   // the selection changed), then open/close the thread the hash names. Drives reload and browser-back.
+  // Resolves once that thread is drawn.
   function applyRoute() {
     const st = hashState();
     if (st.view) {
@@ -139,10 +140,11 @@
       }
     }
     if (st.threadId) {
-      if (!currentThread || currentThread.thread_id !== st.threadId) renderThread(st.threadId);
+      if (!currentThread || currentThread.thread_id !== st.threadId) return renderThread(st.threadId);
     } else {
       closeThreadPane();
     }
+    return Promise.resolve();
   }
 
   async function renderThread(threadId) {
@@ -635,11 +637,11 @@
     try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadLabels();
     await loadThreads(route.view ? route.page : 0);
-    // The sidebar (slow) and then the thread the hash names, after the list is loaded so the
-    // stepper's "N of M" and prev/next have allThreads to work with.
-    await loadFolders();
-    if (route.view) renderSidebar();
-    applyRoute();
+    // The thread the hash names, after the list so the stepper's "N of M" and prev/next have allThreads to work
+    // with, and after the account preferences that pick its reading tab. The sidebar comes last: its counts can
+    // take many seconds on a busy server, and a reloaded conversation must not wait for them (a2795).
+    await loadAccountPrefs();
+    await applyRoute();
     // Seed the failure toasts (not inbox-critical, so after the inbox is live).
     await seedActionFailures();
     await seedSendFailures();
@@ -648,6 +650,8 @@
     // Watch for actions Gmail refused (rollback) and sends that failed, as toasts.
     setInterval(pollActionFailures, 20000);
     setInterval(pollSendFailures, 20000);
+    await loadFolders();
+    if (route.view) renderSidebar();
   })();
 
   // Browser back/forward (and the back arrow's history.back()) drive the detail open/close.
