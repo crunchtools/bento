@@ -448,6 +448,12 @@ class MessagesMixin(_Base):
                 # read state so reading it in Bento sticks rather than being reset to the source's.
                 if self_msg:
                     unread = int(existing["unread"]) if existing is not None else 1
+                elif from_address == "self":
+                    # A message Scott AUTHORED (his own send to someone else -- e.g. a Messenger reply, whose
+                    # list row reads "You: …") is never unread: you have no unread messages from yourself. This
+                    # is rule 1 (a2795). A self-ADDRESSED note-to-self is the ``self_msg`` case above, which
+                    # keeps a2813's unread behaviour; this branch is only reached for a send to someone else.
+                    unread = 0
                 else:
                     unread = 1 if message.unread else 0
                 # Messages and Messenger have no machine ts, so the archive guard falls back to
@@ -588,9 +594,68 @@ class MessagesMixin(_Base):
             # Summaries are PER MESSAGE now: a new message in a thread carries no summary of its own
             # (the worker picks it up), and its siblings' summaries still describe their own bodies,
             # so there is nothing to clear thread-wide here.
+            # a2795 rules 1 & 2: reconcile each touched Messenger thread's read state ONCE, after the whole
+            # batch, so the order bubbles arrive in never matters (a self reply and the incoming it answers
+            # land together). A thread's unread rolls up as MAX over its messages, so an older incoming bubble
+            # keeps it lit even after Scott replies (rule 1) or reads it in Messenger (rule 2); this clears it.
+            for touched in threads:
+                if touched.startswith("messenger:"):
+                    self._clear_messenger_thread_read_locked(touched)
             self._wake_snoozes_locked(threads)
             self._conn.commit()
         return len(messages), threads, new_count
+
+    def _clear_messenger_thread_read_locked(self, thread_id: str) -> None:
+        """Clear a Messenger thread's unread when Messenger shows the conversation read (a2795 rules 1 & 2).
+
+        The thread's unread is MAX(unread) over its messages, so an older incoming bubble keeps the whole
+        thread lit even after Scott replies or reads it in Messenger. Two authorities say "read": the
+        list row (L, one per conversation, always the latest list state) reads unread 0 -- Scott read it,
+        or just sent into it so its preview is "You: …" (rule 2); OR the newest real bubble is Scott's own
+        line (rule 1). Either clears unread on every message in the thread.
+
+        No-op when the thread carries no lit unread, when Bento's own 'unread' mirror for it is still
+        queued/sent (a Bento-set unread must not be reverted before Messenger applies it), or when it is a
+        note-to-self -- a self line addressed to "me" -- which a2813 keeps unread so each new self note
+        re-surfaces. Caller holds the lock."""
+        lit = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ? AND source = 'messenger' AND unread = 1 LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        if lit is None:
+            return
+        pending = self._conn.execute(
+            "SELECT 1 FROM actions WHERE thread_id = ? AND action = 'unread' AND state IN ('queued', 'sent') LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        if pending is not None:
+            return
+        # A note-to-self (self line addressed to "me") stays unread per a2813 -- never reconciled read here.
+        # An ordinary self reply to a contact carries that contact on its to-line, not "me", so it is spared.
+        self_note = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ? AND source = 'messenger'"
+            " AND from_address = 'self' AND lower(trim(to_line)) = 'me' LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        if self_note is not None:
+            return
+        list_row = self._conn.execute(
+            "SELECT unread FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:L%'"
+            " ORDER BY ts_utc DESC, received_at DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        list_read = list_row is not None and int(list_row["unread"]) == 0
+        newest = self._conn.execute(
+            "SELECT from_address FROM messages WHERE thread_id = ? AND source = 'messenger'"
+            " AND message_id NOT LIKE 'messenger:L%' ORDER BY ts_utc DESC, received_at DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        self_newest = newest is not None and newest["from_address"] == "self"
+        if list_read or self_newest:
+            self._conn.execute(
+                "UPDATE messages SET unread = 0 WHERE thread_id = ? AND source = 'messenger' AND unread = 1",
+                (thread_id,),
+            )
 
     # --- Body backfill ---------------------------------------------------------------
     #

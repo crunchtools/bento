@@ -555,3 +555,142 @@ def test_thread_detail_carries_the_reply_to_quote(store: Store) -> None:
     detail = store.get_thread(f"messenger:{cid}")
     assert detail is not None and len(detail.messages) == 1
     assert detail.messages[0].reply_to == "the original boomer take"
+
+
+# ---- a2795 rules 1 & 2: a self-sent reply / a read in Messenger must not leave a thread lit unread ----
+#
+# The thread rollup is MAX(unread) over a conversation's messages, so an older incoming bubble keeps the
+# whole thread bold even after Scott replies (rule 1) or reads it in Messenger (rule 2). Store reconciles
+# each touched Messenger thread's read state once per batch; these pin both rules.
+
+
+def _incoming(cid: str, sid: str, *, who: str, subject: str, ts: float, unread: bool) -> IngestMessage:
+    """An incoming Messenger bubble -- carries its sender as from_address (a2795), never 'self'."""
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"M{cid}_{sid}",
+        source_thread_id=cid,
+        from_name=who,
+        from_address=who,
+        to=who,
+        chip="DM",
+        subject=subject,
+        body_text=subject,
+        ts=ts,
+        unread=unread,
+    )
+
+
+def _own_reply(cid: str, sid: str, *, to: str, subject: str, ts: float) -> IngestMessage:
+    """Scott's own reply bubble to a contact -- 'self', recipient the contact (never 'me', so not a note)."""
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"M{cid}_{sid}",
+        source_thread_id=cid,
+        from_name="me",
+        from_address="self",
+        to=to,
+        chip="DM",
+        subject=subject,
+        body_text=subject,
+        ts=ts,
+    )
+
+
+def _list_row(cid: str, *, who: str, subject: str, ts: float, unread: bool) -> IngestMessage:
+    """The conversation's list-summary row ('messenger:L…'), carrying the list's unread/bold state."""
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"L{cid}",
+        source_thread_id=cid,
+        from_name=who,
+        from_address="",
+        to=who,
+        chip="DM",
+        subject=subject,
+        body_text=subject,
+        ts=ts,
+        unread=unread,
+    )
+
+
+def _thread_unread(store: Store, cid: str) -> bool:
+    rows = {r.thread_id: r for r in store.list_threads(source="messenger")}
+    return rows[f"messenger:{cid}"].unread
+
+
+def test_a_self_reply_clears_a_thread_an_incoming_message_left_unread(store: Store) -> None:
+    cid = "6923209671105058"  # Scott's chat with Michael Gorman (the live bug)
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Michael Gorman", subject="you around?", ts=_PAST_TS, unread=True),
+            _incoming(cid, "1", who="Michael Gorman", subject="you around?", ts=_PAST_TS, unread=True),
+        ],
+    )
+    assert _thread_unread(store, cid) is True  # an incoming message lit it
+    # Scott replies in Messenger: his own bubble lands newest. Rule 1: the thread is read for him now.
+    store.upsert_messages("", [_own_reply(cid, "2", to="Michael Gorman", subject="yep", ts=_PAST_TS + 60)])
+    assert _thread_unread(store, cid) is False
+
+
+def test_reading_in_messenger_clears_an_older_unread_bubble_on_the_next_list_pass(store: Store) -> None:
+    cid = "778"
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Alice", subject="ping", ts=_PAST_TS, unread=True),
+            _incoming(cid, "1", who="Alice", subject="ping", ts=_PAST_TS, unread=True),
+        ],
+    )
+    assert _thread_unread(store, cid) is True
+    # Scott reads it in Messenger; the next list pass shows the row un-bold. Rule 2: clear the whole thread,
+    # not just the list row -- the older bubble must not keep the MAX rollup lit.
+    store.upsert_messages("", [_list_row(cid, who="Alice", subject="ping", ts=_PAST_TS, unread=False)])
+    assert _thread_unread(store, cid) is False
+
+
+def test_a_genuinely_unread_incoming_thread_stays_lit(store: Store) -> None:
+    cid = "555"
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Bob", subject="hi", ts=_PAST_TS, unread=True),
+            _incoming(cid, "1", who="Bob", subject="hi", ts=_PAST_TS, unread=True),
+        ],
+    )
+    # Nothing says read -- newest line is Bob's, the list row is bold -- so the reconcile must leave it lit.
+    assert _thread_unread(store, cid) is True
+
+
+def test_a_newer_incoming_after_a_self_reply_keeps_the_thread_lit(store: Store) -> None:
+    cid = "556"
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Bob", subject="later?", ts=_PAST_TS + 120, unread=True),
+            _incoming(cid, "1", who="Bob", subject="hi", ts=_PAST_TS, unread=False),
+            _own_reply(cid, "2", to="Bob", subject="yep", ts=_PAST_TS + 60),
+            _incoming(cid, "3", who="Bob", subject="later?", ts=_PAST_TS + 120, unread=True),
+        ],
+    )
+    # The newest line is Bob's, not Scott's, and the list row is bold -> rule 1 does not apply; stays lit.
+    assert _thread_unread(store, cid) is True
+
+
+def test_a_queued_unread_mirror_is_not_reverted_by_the_read_reconcile(store: Store) -> None:
+    cid = "557"
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Cara", subject="note", ts=_PAST_TS, unread=False),
+            _incoming(cid, "1", who="Cara", subject="note", ts=_PAST_TS, unread=False),
+        ],
+    )
+    # Scott marks it unread in Bento with the Messenger mirror on: a 'unread' action is queued and the row
+    # is sticky-unread until Messenger applies it. A read-looking scrape in the meantime must not revert it.
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.perform_action("unread", f"messenger:{cid}")
+    assert _thread_unread(store, cid) is True
+    store.upsert_messages("", [_list_row(cid, who="Cara", subject="note", ts=_PAST_TS, unread=False)])
+    assert _thread_unread(store, cid) is True  # the queued mirror holds; reconcile stands down

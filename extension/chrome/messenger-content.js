@@ -674,7 +674,10 @@ function bentoMsgrListRow(f, nowDate) {
     ts: f.ts, // honoured when provided (the synthesized open-conversation row passes the newest bubble's)
     snippet: shown,
     body_text: shown,
-    unread: !!f.unread,
+    // Rule 1 (a2795): a "You: …" preview is Scott's own newest line -- that conversation is read for him by
+    // definition, so NEVER let a list row he authored carry unread, even if Messenger paints the row bold for
+    // a beat right after the send. Only a genuinely incoming newest line can light the list row unread.
+    unread: own ? false : !!f.unread,
     request: f.request || "", // '' ordinary, 'request'/'spam' for a message-request row
     e2ee: !!f.e2ee // true for an /e2ee/t/ conversation (gates the spam-report action)
   }, nowDate);
@@ -724,7 +727,11 @@ function bentoMsgrMessageRow(f, nowDate) {
       ? f.rawId
       : (body + "\x1f" + (f.ts !== null && f.ts !== undefined ? String(f.ts) : String(f.index || 0))),
     from_name: outgoing ? "me" : (sender || f.convName || ""),
-    from_address: outgoing ? "self" : "",
+    // Unlike the list preview (which has no reliable sender), an OPEN-thread bubble parses its sender from the
+    // bubble's own accessible label, so an incoming bubble carries that sender as its identity rather than a
+    // blank from_address -- a2795: incoming bubbles must name who sent them (the member in a group, the other
+    // party in a 1:1), never arrive sender-less. "self" still marks Scott's own send.
+    from_address: outgoing ? "self" : (sender || f.convName || ""),
     // Carry the conversation/header name on EVERY bubble's to-line (both directions), so the server can
     // title the thread with it and never has to guess a group's name from a member list (a2795).
     to: f.convName || "",

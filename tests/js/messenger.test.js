@@ -220,6 +220,16 @@ test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the sto
   assert.equal(own.to, "Alice");               // the conversation name rides the to-line
 });
 
+test("listRow: a 'You:' preview is never unread -- Scott's own newest line is read by definition (a2795 rule 1)", () => {
+  // Messenger can paint the row bold for a beat right after a send; the list-row parse must not believe it when
+  // the preview is Scott's own ("You: …"). An incoming newest line still lights the row.
+  const ownBold = listRow({ cid: "c1", name: "Alice", snippet: "You: see you soon", unread: true, whenText: "" }, NOW);
+  assert.equal(ownBold.from_address, "self");
+  assert.equal(ownBold.unread, false); // his own newest line -> never unread
+  const incoming = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", unread: true, whenText: "" }, NOW);
+  assert.equal(incoming.unread, true); // a genuinely incoming newest line still lights it
+});
+
 test("listRow: a non-'You:' preview keeps the contact as sender and is untouched", () => {
   const row = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "" }, NOW);
   assert.equal(row.from_name, "Alice");
@@ -314,8 +324,22 @@ test("messageRow: outgoing is self/me, incoming carries the conv name", () => {
   assert.equal(out.from_name, "me");
 
   const inc = messageRow({ cid: "c1", body: "hey", outgoing: false, convName: "Bob", rawId: "r1" }, NOW);
-  assert.equal(inc.from_address, "");
+  assert.equal(inc.from_address, "Bob"); // an open-thread bubble carries its sender's identity, never blank (a2795)
   assert.equal(inc.from_name, "Bob");
+});
+
+test("messageRow: an incoming bubble carries the sender as its from_address, never blank (a2795)", () => {
+  // The list preview has no reliable sender (left blank), but an OPEN-thread bubble parses one from its own
+  // accessible label -- so it must name who sent it. A group bubble carries the member; a 1:1 the other party.
+  const member = messageRow(
+    { cid: "c1", body: "who's in?", sender: "Tom Baker", convName: "MOTO Riders", group: true, rawId: "r1" }, NOW);
+  assert.equal(member.from_address, "Tom Baker"); // the member, not the group
+  const oneToOne = messageRow(
+    { cid: "c1", body: "hey", convName: "Michael Gorman", rawId: "r2" }, NOW);
+  assert.equal(oneToOne.from_address, "Michael Gorman"); // falls back to the conversation party in a 1:1
+  // Scott's own send is still "self", never the conv name.
+  const mine = messageRow({ cid: "c1", body: "yo", sender: "You", convName: "Michael Gorman", rawId: "r3" }, NOW);
+  assert.equal(mine.from_address, "self");
 });
 
 test("messageRow: every bubble carries the conversation name on its to-line", () => {
@@ -842,7 +866,7 @@ test("messageRow: the per-message sender drives from_name; 'You' marks Scott's o
   const member = messageRow(
     { cid: "c1", body: "who's in?", sender: "Tom Baker", convName: "MOTO Riders", group: true, rawId: "mid.$1" }, NOW);
   assert.equal(member.from_name, "Tom Baker");
-  assert.equal(member.from_address, "");
+  assert.equal(member.from_address, "Tom Baker"); // the member's identity, carried on the bubble (a2795)
   assert.equal(member.subject, "who's in?"); // the subject is still the message text, not the member
   // "You" is Scott's own send: self/me, and the conversation is the recipient
   const mine = messageRow(
