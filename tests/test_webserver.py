@@ -410,6 +410,61 @@ def test_cache_version_changes_when_shell_changes(tmp_path: Path) -> None:
     assert v1 == v1_again  # an identical shell is stable (no needless churn)
 
 
+_INDEX_SRC = (
+    "<html><head>"
+    '<link rel="stylesheet" href="/static/app.css?v=__BENTO_BUILD__">'
+    "</head><body>Bento"
+    '<script src="/static/app.js?v=__BENTO_BUILD__" defer></script>'
+    '<script src="/static/app-shell.js?v=__BENTO_BUILD__" defer></script>'
+    "</body></html>"
+)
+
+
+def _versioned_urls(body: bytes) -> list[str]:
+    """Every /static/*?v=<id> asset URL in a served page, in order."""
+    return re.findall(r"/static/[^\"?]+\?v=[0-9a-f]{12}", body.decode("utf-8"))
+
+
+def test_index_stamps_the_build_id_onto_every_versioned_asset_url(app: BentoApp) -> None:
+    # Each ?v=__BENTO_BUILD__ asset URL in index.html is stamped with the per-build id (the SAME id as the
+    # worker's cache name), and no raw placeholder survives, so a deploy changes every script/stylesheet URL.
+    (app._web_dir / "index.html").write_text(_INDEX_SRC, encoding="utf-8")
+    (app._web_dir / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+    r = app.handle("GET", "/", None, b"")
+    assert r.status == 200
+    body = r.body.decode("utf-8")
+    assert "__BENTO_BUILD__" not in body
+    urls = _versioned_urls(r.body)
+    assert len(urls) == 3  # app.css, app.js, app-shell.js
+    build = _sw_cache_version(app.handle("GET", "/sw.js", None, b"").body).rsplit("-", 1)[1]
+    assert all(u.endswith("?v=" + build) for u in urls)
+
+
+def test_a_new_build_id_invalidates_every_cached_script(tmp_path: Path) -> None:
+    """Prime's regression: a page must never run a MIX of old and new scripts after a deploy. A changed shell
+    yields a new build id, so EVERY versioned asset URL changes -- an old cache keyed by the old URLs can match
+    none of the new requests, so no stale script is ever served against a fresh index.html."""
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+
+    def urls_for(name: str, app_js: str) -> list[str]:
+        web = tmp_path / name
+        web.mkdir()
+        (web / "index.html").write_text(_INDEX_SRC, encoding="utf-8")
+        (web / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+        (web / "app.js").write_text(app_js, encoding="utf-8")
+        built = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="9.9.9")
+        return _versioned_urls(built.handle("GET", "/", None, b"").body)
+
+    v1 = urls_for("w1", "// build one")
+    v2 = urls_for("w2", "// build two -- changed")
+    assert v1 and len(v1) == len(v2)
+    # Every URL differs across the two builds: the old cache's keys are wholly invalidated, never a partial mix.
+    assert all(a != b for a, b in zip(v1, v2, strict=True))
+    assert set(v1).isdisjoint(v2)
+
+
 def test_extension_zip(app: BentoApp) -> None:
     r = app.handle("GET", "/extension/bento-chrome.zip", None, b"")
     assert r.status == 200

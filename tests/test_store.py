@@ -2722,6 +2722,71 @@ def test_sync_delta_snoozed_thread_is_a_tombstone_not_an_upsert(store: Store) ->
     assert tomb == [tid]
 
 
+def test_sync_delta_re_sends_a_thread_a_message_was_re_homed_out_of(store: Store) -> None:
+    # a2795 departure: when a message is re-threaded (A -> B), BOTH threads must come back on the next delta
+    # -- B gains the row, and A must be re-sent so a client drops the row from A's cached detail instead of
+    # keeping the stale (contaminated) copy. Before the fix A kept its old change instant and was never re-sent.
+    acct = "you@example.com"
+    accounts = [acct]
+    store.upsert_messages(
+        acct,
+        [
+            IngestMessage(source="gmail", source_message_id="keepA", source_thread_id="A", subject="stays"),
+            IngestMessage(source="gmail", source_message_id="movable", source_thread_id="A", subject="moves"),
+        ],
+    )
+    a, b = "gmail:A", "gmail:B"
+    mids_a = {
+        str(r["message_id"]) for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (a,))
+    }
+    store.set_inbox_truth(acct, "gmail", mids_a, floor=_EPOCH, remove=False)
+    cursor = store.sync_cursor(accounts)
+
+    # Re-ingest the SAME message under thread B: derive_message_id keys on source_message_id, so its row's
+    # thread_id moves A -> B (the re-grouping path).
+    store.upsert_messages(
+        acct, [IngestMessage(source="gmail", source_message_id="movable", source_thread_id="B", subject="moves")]
+    )
+    store.set_inbox_truth(acct, "gmail", {"gmail:movable"}, floor=_EPOCH, remove=False)
+
+    up, _tomb, _ = store.sync_delta(cursor, accounts)
+    up_ids = {t.thread_id for t in up}
+    assert a in up_ids and b in up_ids  # the thread that LOST the row and the one that GAINED it both re-sent
+    detail_a = store.get_thread(a)
+    assert detail_a is not None
+    assert all(m.message_id != "gmail:movable" for m in detail_a.messages)  # A's detail no longer carries it
+
+
+def test_sync_delta_tombstones_a_thread_emptied_by_a_move(store: Store) -> None:
+    # a2795: a thread EMPTIED of its last row (the move takes its only message) has no row left to scan, so the
+    # feed can't report it off the message table. A tombstone row carries it, so the delta still tells a client
+    # the conversation is gone instead of leaving a phantom cached on the phone.
+    acct = "you@example.com"
+    accounts = [acct]
+
+    def ingest(mid: str, tid: str) -> None:
+        store.upsert_messages(
+            acct, [IngestMessage(source="gmail", source_message_id=mid, source_thread_id=tid, subject="x")]
+        )
+
+    ingest("only", "A")
+    a, b = "gmail:A", "gmail:B"
+    store.set_inbox_truth(acct, "gmail", {"gmail:only"}, floor=_EPOCH, remove=False)
+    cursor = store.sync_cursor(accounts)
+
+    ingest("only", "B")  # the sole message moves A -> B, emptying A
+    store.set_inbox_truth(acct, "gmail", {"gmail:only"}, floor=_EPOCH, remove=False)
+    assert store.get_thread(a) is None  # A has no rows left at all
+
+    up, tomb, _ = store.sync_delta(cursor, accounts)
+    assert a in tomb  # the emptied thread is reported gone, not silently kept
+    assert b in {t.thread_id for t in up}
+
+    # Re-ingesting under A revives it: the tombstone is cleared so the feed stops reporting it gone.
+    ingest("back", "A")
+    assert store._conn.execute("SELECT 1 FROM thread_tombstones WHERE thread_id = ?", (a,)).fetchone() is None
+
+
 def test_sync_delta_paginates_without_dropping_threads(store: Store) -> None:
     # Keyset pagination: a backlog larger than one page is delivered across pages with the cursor
     # advancing only as far as each page reached, so no thread is ever skipped (the pre-fix bug was a

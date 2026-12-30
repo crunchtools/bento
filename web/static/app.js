@@ -104,6 +104,16 @@ function bentoDetailOwnMessages(detail) {
   });
 }
 
+// The tab show() should display when it (re)paints a thread's detail. A LIVE re-render of the thread already
+// on screen -- a background delta repaints via renderThread, which runs show() again -- must keep whatever tab
+// the reader chose; only a genuinely fresh open takes the account's default. Without this a delta landing mid-read
+// snapped Original back to Summary (a2795 flow 1b). With no AI, Summary can't work, so Original is the only tab.
+// `sameOpen` means "this paint is of the thread already rendered"; pure so the snap-back has node coverage.
+function bentoViewTabForPaint(sameOpen, aiOn, currentTab, defaultTab) {
+  if (!aiOn) return "original";
+  return sameOpen ? currentTab : defaultTab;
+}
+
 // Which optimistic "pending" chat sends still need showing: the ones whose text has NOT yet turned up as a
 // real harvested message in the thread. After Scott sends a Messenger/Slack reply Bento shows it at once as a
 // pending bubble; once the extension harvests the real bubble (same body) the pending one is reconciled away
@@ -250,6 +260,7 @@ if (typeof module !== "undefined" && module.exports) {
     reportSpamControl: bentoReportSpamControl,
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,
+    viewTabForPaint: bentoViewTabForPaint,
     pendingToShow: bentoPendingToShow,
     addReaction: bentoAddReaction,
     removeReaction: bentoRemoveReaction,

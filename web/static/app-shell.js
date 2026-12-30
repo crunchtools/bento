@@ -190,7 +190,14 @@
       toggleSummary.disabled = !aiOn;
       toggleSummary.title = aiOn ? "" : "Add an OpenRouter key to enable summaries.";
       currentThread._summaryRequested = false;
-      setViewMode(aiOn ? accountDefaultTab(threadDetail.account) : "original");
+      // Keep the reader's chosen tab across a LIVE re-render of the already-open thread -- onCacheDelta
+      // repaints via renderThread, which runs show() again, and resetting to the account default there
+      // snapped Original back to Summary mid-read (a2795 flow 1b). renderedThreadId still names the
+      // previously-rendered thread here (setViewMode updates it), so it equals this thread_id only on a
+      // repaint of the same open thread; a genuinely fresh open (or a reopen after close, which clears it)
+      // takes the account's default tab.
+      const sameOpen = !!renderedThreadId && renderedThreadId === threadDetail.thread_id;
+      setViewMode(bentoViewTabForPaint(sameOpen, aiOn, viewMode, accountDefaultTab(threadDetail.account)));
       if (detailView.hidden) {
         openOverlay(detailView, detailPanel);
         if (pageEl) pageEl.classList.add("is-detail-open");
@@ -572,6 +579,19 @@
   // worker only ever caches the static shell — never /api responses — so the
   // freshness line stays honest.
   if ("serviceWorker" in navigator) {
+    // A page that is ALREADY controlled, then sees the controller change, has just had a NEW worker take
+    // over after a deploy (sw.js skipWaiting()+claim()). Reload once so the whole page ends on the new
+    // worker's consistent asset set -- belt-and-suspenders over the ?v= build id, never a mixed bundle
+    // (a2795). Gated on an existing controller so the first-ever install (controller null -> set) does not
+    // reload, and on a one-shot flag so it can never loop.
+    if (navigator.serviceWorker.controller) {
+      let swRefreshing = false;
+      navigator.serviceWorker.addEventListener("controllerchange", function () {
+        if (swRefreshing) return;
+        swRefreshing = true;
+        window.location.reload();
+      });
+    }
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js").catch(function (err) {
         console.warn("Bento: service worker registration failed:", err);

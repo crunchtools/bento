@@ -865,7 +865,13 @@ class InboxMixin(_Base):
                 f" FROM messages{clause}",
                 params,
             ).fetchone()
-        return str(row[0] or "")
+            # Emptied-thread tombstones carry their own change instant; fold them into the high-water so the
+            # cursor advances past a tombstone once delivered instead of re-reporting it forever (a2795).
+            tomb = self._conn.execute(
+                f"SELECT MAX(deleted_at) FROM thread_tombstones{clause}",  # noqa: S608 -- same bound-placeholder clause
+                params,
+            ).fetchone()
+        return max(str(row[0] or ""), str(tomb[0] or ""))
 
     def sync_delta(
         self,
@@ -924,6 +930,18 @@ class InboxMixin(_Base):
                     upsert_ids.append(tid)
                 else:
                     tombstones.append(tid)
+            # Emptied-thread tombstones (threads that lost their last row): a delta reports those whose departure
+            # is newer than the cursor, so a client drops the now-gone conversation it would otherwise keep. A
+            # reset (upserts_only) skips them -- its empty cache has nothing to drop. They are few and delivered
+            # in full each call (idempotent: dropping an already-absent thread is a no-op), so they ride outside
+            # the keyset page; the caught-up cursor below includes their high-water so they stop once delivered.
+            if not upserts_only:
+                tomb_rows = self._conn.execute(
+                    "SELECT thread_id FROM thread_tombstones"  # noqa: S608 -- fixed fragment; the only interpolation is a bound-placeholder list
+                    f" WHERE account IN ({account_ph}) AND deleted_at > ?",
+                    [*accounts, since],
+                ).fetchall()
+                tombstones.extend(str(tr["thread_id"]) for tr in tomb_rows)
             if has_more:
                 next_cursor = str(rows[-1]["ci"] or "")
             else:
@@ -932,7 +950,12 @@ class InboxMixin(_Base):
                     f" FROM messages WHERE account IN ({account_ph})",
                     accounts,
                 ).fetchone()
-                next_cursor = str(caught[0] or "")
+                tomb_hw = self._conn.execute(
+                    "SELECT MAX(deleted_at) FROM thread_tombstones"  # noqa: S608 -- fixed fragment; the only interpolation is a bound-placeholder list
+                    f" WHERE account IN ({account_ph})",
+                    accounts,
+                ).fetchone()
+                next_cursor = max(str(caught[0] or ""), str(tomb_hw[0] or ""))
             upserts: list[ThreadRow] = []
             if upsert_ids:
                 id_ph = ",".join("?" for _ in upsert_ids)

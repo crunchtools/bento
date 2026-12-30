@@ -22,7 +22,8 @@ test("web/static scripts share one scope with no duplicate top-level declaration
   // The ordered list of same-origin app scripts, read from index.html so the test tracks the real load order.
   const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf8");
   const files = [];
-  const re = /<script\s+src="\/static\/([^"]+\.js)"/g;
+  // Each src carries a ?v=<build-id> cache-buster the server stamps in (a2795); capture the filename before it.
+  const re = /<script\s+src="\/static\/([^"?]+\.js)(?:\?[^"]*)?"/g;
   let m;
   while ((m = re.exec(html)) !== null) files.push(m[1]);
   assert.ok(files.length > 5, "expected to find the app script list in index.html");

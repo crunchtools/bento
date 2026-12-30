@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -504,4 +504,23 @@ test("detailOwnMessages: a Gmail detail is never filtered (ids don't encode a th
 test("detailOwnMessages: no thread_id -> returned as-is (nothing to validate against)", () => {
   const detail = { messages: [{ message_id: "messenger:M1_x" }] };
   assert.equal(detailOwnMessages(detail).length, 1);
+});
+
+// a2795 flow 1b: Scott toggles an open thread to Original, a background delta repaints the detail, and the
+// view must NOT snap back to the account's Summary default. viewTabForPaint models show()'s tab decision:
+// a repaint of the already-open thread (sameOpen) keeps the current tab; only a fresh open takes the default.
+test("viewTabForPaint: a live repaint of the open thread keeps the reader's chosen tab (no snap-back)", () => {
+  // Fresh open of a Summary-default account: no prior thread rendered -> takes the default.
+  assert.equal(viewTabForPaint(false, true, "summary", "summary"), "summary");
+  // Reader toggles to Original (current tab is now "original"); a delta fires a repaint of the SAME thread.
+  assert.equal(viewTabForPaint(true, true, "original", "summary"), "original");
+});
+
+test("viewTabForPaint: a genuinely fresh open takes the account's default tab", () => {
+  assert.equal(viewTabForPaint(false, true, "original", "summary"), "summary");
+});
+
+test("viewTabForPaint: no AI forces Original regardless of chosen tab or default", () => {
+  assert.equal(viewTabForPaint(true, false, "summary", "summary"), "original");
+  assert.equal(viewTabForPaint(false, false, "summary", "summary"), "original");
 });

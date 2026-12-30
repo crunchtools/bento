@@ -204,6 +204,7 @@ class MessagesMixin(_Base):
         changes, so a later reconcile bug can be undone surgically."""
         received_at = datetime.now(UTC).isoformat()
         threads: set[str] = set()
+        departed: set[str] = set()  # threads a re-threaded message LEFT this batch -> re-sent on the next delta
         new_count = 0
         # Scott's own profile name (from his sent Gmail), read before the lock since self_identity() takes it.
         # Only needed to mark his Messenger self-chat; skip the GROUP BY when the batch has no Messenger rows.
@@ -316,7 +317,7 @@ class MessagesMixin(_Base):
                 # content: merge against the existing row and keep the non-empty value.
                 # Done in Python so the row and its FTS index stay in step.
                 existing = self._conn.execute(
-                    "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
+                    "SELECT thread_id, from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox, unread,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
                     " expected_count, received_at, photos, request, e2ee, reply_to"
@@ -325,6 +326,11 @@ class MessagesMixin(_Base):
                 ).fetchone()
                 if existing is None:
                     new_count += 1  # a genuinely new message (not a re-scrape update)
+                elif str(existing["thread_id"]) != thread_id:
+                    # This message is being RE-THREADED (re-homed to a different conversation). The thread it is
+                    # leaving must be re-sent on the next delta so a client drops it from that thread's cached
+                    # detail; record it and bump its change instant once the batch is written (a2795).
+                    departed.add(str(existing["thread_id"]))
 
                 # Per-message identity (sender, recipients, date, canonical ts) is owned by the
                 # real source, not the conversation-level list row. _resolve_identity applies the
@@ -601,6 +607,15 @@ class MessagesMixin(_Base):
             for touched in threads:
                 if touched.startswith("messenger:"):
                     self._clear_messenger_thread_read_locked(touched)
+            # Re-send each thread a message was re-homed OUT of (excluding any it merely moved WITHIN -- those
+            # are in `threads` and already re-sent with a fresh row), so a client drops the departed row from
+            # that thread's cached detail rather than keeping the contaminated copy; a thread emptied by the move
+            # is tombstoned instead (a2795).
+            for left in departed - threads:
+                self._mark_thread_departed_locked(left, account)
+            # A thread that just received a message is alive again: drop any tombstone so the feed stops
+            # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
+            self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
             self._wake_snoozes_locked(threads)
             self._conn.commit()
         return len(messages), threads, new_count
