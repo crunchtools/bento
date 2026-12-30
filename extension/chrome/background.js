@@ -843,6 +843,11 @@ async function drainSends() {
   }
   if (!accounts.length) return;
   sendingDrafts = true;
+  // A Gmail send that lands means the thread has a new (sent) message Bento hasn't ingested; until it
+  // does, the thread sorts by its older messages and an action on it can miss the sent message (a2821).
+  // Pull the inbox once after the drain so the sent message is ingested -- fixing ordering and
+  // completing the thread's stored message set for the next action.
+  let sweepAfterGmailSend = false;
   try {
     // Gmail accounts are addresses: each sends only through its own open tab.
     const gmailTabs = accounts.some((account) => account.indexOf("@") >= 0) ? await openGmailTabs() : new Map();
@@ -866,6 +871,7 @@ async function drainSends() {
           : await sendSlackDraft(draft);
         results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
       }
+      if (gmailTabs.has(address) && results.some((r) => r.ok && !r.retry)) sweepAfterGmailSend = true;
       try {
         await bentoFetch(SENDS_REPORT_PATH, {
           method: "POST",
@@ -881,6 +887,8 @@ async function drainSends() {
   } finally {
     sendingDrafts = false;
   }
+  // syncInboxes queues behind any read in progress (pendingFullSweep), so this is safe after the drain.
+  if (sweepAfterGmailSend) syncInboxes(true);
 }
 
 function notify(title, message) {
