@@ -316,7 +316,8 @@ class ActionsMixin(_Base):
         results = [
             summary
             for tid in thread_ids
-            if (summary := self._store.perform_action(action, tid, "web", confirm_live, press)) is not None
+            if (summary := self._store.perform_action(action, tid, actor="web", confirm_live=confirm_live, press=press))
+            is not None
         ]
         self._wake_for([r["due"] for r in results if r["state"] == "queued"])
         log.info("action %s applied to %d thread(s)", action, len(results))

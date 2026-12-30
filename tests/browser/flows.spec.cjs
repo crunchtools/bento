@@ -764,6 +764,72 @@ test.describe("held archive", () => {
     expect(keys[1]).toBe(keys[0]);
   });
 
+  test("flow 9i: a POST whose answer was lost is sent again, applies once, and can be undone", async ({ page }) => {
+    const posts = [];
+    await page.route("**/api/actions", async (route) => {
+      const resp = await route.fetch(); // the server has it either way
+      posts.push({ key: route.request().postDataJSON().client_key, ids: (await resp.json()).actions.map((a) => a.id) });
+      return posts.length === 1 ? route.abort() : route.fulfill({ response: resp });
+    });
+    await openList(page);
+    const id = await archiveFirst(page);
+    await expect.poll(() => posts.length).toBe(2);
+    expect(posts[1]).toEqual(posts[0]);
+    const undone = page.waitForResponse((r) => r.url().endsWith("/api/actions/undo"));
+    await page.locator("#bento-toast").getByText("Undo").click();
+    expect((await (await undone).json()).undone).toEqual(posts[0].ids);
+    expect(await onServer(page, id)).toBe(true);
+    expect(await listed(page, id)).toBe(true);
+  });
+
+  for (const [how, fail, says] of [
+    ["never gets through", (route) => route.abort(), /couldn't undo.*can't be reached/i],
+    ["breaks the server", (route) => route.fulfill({ status: 500, contentType: "application/json",
+      body: JSON.stringify({ error: "boom" }) }), /couldn't undo.*boom/i],
+  ]) {
+    test(`flow 9j: an Undo that ${how} says so and shows what the server has`, async ({ page }) => {
+      await page.route("**/api/actions/undo", fail);
+      await openList(page);
+      const id = await archiveFirst(page);
+      await expect.poll(() => onServer(page, id)).toBe(false);
+      await page.locator("#bento-toast").getByText("Undo").click();
+      await expect(page.locator("#bento-toast")).toContainText(says);
+      await expect.poll(() => listed(page, id)).toBe(false);
+      await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+        body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+    });
+  }
+
+  test("flow 9k: a bulk Move to undone in part keeps its label only where it stayed moved", async ({ page }) => {
+    // The server hears of the first conversation only; the answer calls the other one too late.
+    await page.route("**/api/actions/undo", async (route) => {
+      const [first, late] = route.request().postDataJSON().ids;
+      const resp = await route.fetch({ postData: JSON.stringify({ ids: [first] }) });
+      const answer = await resp.json();
+      await route.fulfill({ response: resp, json: { ...answer, refused: [{ id: late, reason: "sent" }] } });
+    });
+    const labelsOf = (id) => page.evaluate(async (x) => {
+      const thread = await (await fetch("/api/threads/" + encodeURIComponent(x))).json();
+      return [...new Set(thread.messages.flatMap((m) => m.labels.map((l) => l.id)))].sort((a, b) => a - b);
+    }, id);
+    await openList(page);
+    const ids = await page.evaluate(() =>
+      allThreads.filter((t) => t.source === "gmail").slice(0, 2).map((t) => t.thread_id));
+    const before = [await labelsOf(ids[0]), await labelsOf(ids[1])];
+    await page.evaluate((x) => { doMoveTo(x); }, ids);
+    await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
+    await page.locator(".bento-picker__row--move", { hasText: "Acme" }).click(); // archiving takes a triage label off again
+    await expect.poll(() => onServer(page, ids[1])).toBe(false);
+    const moved = await labelsOf(ids[1]);
+    expect(moved).not.toEqual(before[1]);
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect(page.locator("#bento-toast")).toContainText(/too late to undo for 1 of 2/i);
+    await expect.poll(() => labelsOf(ids[0])).toEqual(before[0]);
+    expect(await onServer(page, ids[0])).toBe(true);
+    expect(await labelsOf(ids[1])).toEqual(moved);
+    expect(await onServer(page, ids[1])).toBe(false);
+  });
+
   test("flow 9g: two quick actions both reach the server, and Undo takes back only the second", async ({ page }) => {
     await openList(page);
     const [first, second] = await page.evaluate(() => {
