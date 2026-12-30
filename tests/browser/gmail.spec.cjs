@@ -55,7 +55,7 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
     Object.entries({ to, cc, bcc }).forEach(([name, list]) => list.forEach((a) => chip(name, a)));
     cell.querySelector("[g_editable]").innerText = body;
     cell.querySelector("[name=draft]").value = "#" + id;
-    cell.querySelector("[data-tooltip='Discard draft']").addEventListener("click", () => { window.discarded.push(id); cell.remove(); });
+    cell.querySelector("[data-tooltip='Discard draft']").addEventListener("click", () => { window.discarded.push(id); cell.remove(); if (!dialog) window.controls(); });
     const title = cell.querySelector("[name=subjectbox]");
     title.value = subject;
     if (fixedSubject) title.addEventListener("input", () => { title.value = subject; });
@@ -68,13 +68,16 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
 
   main.querySelector("tr").addEventListener("click", () => {
     main.innerHTML = `<h2 data-legacy-thread-id="${thread}">Plans</h2><div tabindex="1"><span email="stranger@x.com">Stranger</span></div>`;
-    if (open) { window.compose(open); return; }
+    if (open) window.compose(open);
+    else window.controls();
+  });
+  window.controls = () => {
     for (const kind of ["Reply", "Reply all", "Forward"]) {
       const control = make(`<span class="ams">${kind}</span>`);
       control.addEventListener("click", () => window.compose({ subject: "Re: Plans", ...(kind === "Forward" ? {} : defaults) }));
       main.append(control);
     }
-  });
+  };
   const listed = main.querySelector("table");
   if (unlisted) {
     listed.remove();
@@ -102,6 +105,12 @@ async function send(page, draft, { saved = [], cut = false, ...gmail } = {}) {
     window.heard.forEach((fn) => fn({ type: "BENTO_SEND_GMAIL", draft: d }, null, resolve))), { ...DRAFT, ...draft });
   return { result, ...await page.evaluate(() => ({ sent: window.sent, discarded: window.discarded })) };
 }
+// Several sends at once, each in a page of its own: a refusal takes seconds to be sure of.
+const together = (context, cases, check) => Promise.all(cases.map(async ([draft, gmail, ...expected]) => {
+  const page = await context.newPage();
+  await check(await send(page, draft, gmail), page, ...expected);
+  await page.close();
+}));
 const sentTo = ({ result, sent }) => { expect(result).toEqual({ ok: true, error: "" }); return sent.map((m) => [m.to, m.cc]); };
 const notSent = ({ result, sent }, why) => {
   expect(sent).toEqual([]);
@@ -127,22 +136,51 @@ test("a new message and a forward go to exactly their To and Cc too", async ({ p
   }
 });
 
-test("Send is not pressed when Gmail shows anyone else, or its recipients can't be read", async ({ page }) => {
-  notSent(await send(page, { to: "kim@x.com" }, { swap: "kimberly@x.com" }), /aren't the ones Bento shows/);
-  notSent(await send(page, {}, { defaults: { to: ["ann@x.com"], bcc: ["eve@x.com"] } }), /aren't the ones Bento shows/);
-  notSent(await send(page, { to: "kim@x.com" }, { stuck: true }), /^To field not found or not editable/);
-  notSent(await send(page, { to: "Kim" }), /isn't an email address/);
-  notSent(await send(page, { to: "" }), /nobody in To/);
+test("Send is not pressed when Gmail shows anyone else, or its recipients can't be read", async ({ context }) => {
+  await together(context, [
+    [{ to: "kim@x.com" }, { swap: "kimberly@x.com" }, /aren't the ones Bento shows/],
+    [{}, { defaults: { to: ["ann@x.com"], bcc: ["eve@x.com"] } }, /aren't the ones Bento shows/],
+    [{ to: "kim@x.com" }, { stuck: true }, /^To field not found or not editable/],
+    [{ to: "Kim" }, {}, /isn't an email address/],
+    [{ to: "" }, {}, /nobody in To/],
+  ], (out, _page, why) => notSent(out, why));
 });
 
-test("the copy already open in Gmail is sent only while its words and its people are Bento's", async ({ page }) => {
-  const open = { to: ["ann@x.com"], subject: "Re: Plans", body: DRAFT.body };
-  expect(sentTo(await send(page, { gmail_copy: true }, { open }))).toEqual([[["ann@x.com"], []]]);
-  notSent(await send(page, { gmail_copy: true }, { open: { ...open, to: ["old@x.com"] } }), /aren't the ones Bento shows/);
-  notSent(await send(page, { gmail_copy: true }, { open: { ...open, cc: ["old@x.com"] } }), /aren't the ones Bento shows/);
-  notSent(await send(page, { gmail_copy: true }, { open: { ...open, to: [""] } }), /couldn't read who/);
-  notSent(await send(page, { gmail_copy: false }, { open }), /different draft open/);
-  expect(await page.locator("[g_editable]").innerText()).toBe(DRAFT.body); // his draft is still there, untouched
+// Bento's own copy of the draft in Gmail: as Bento last saved it, as the box shows it, and in Gmail's list.
+const HELD = { id: "msg-a:r42", saved_ms: 777, to: "Ann <ann@x.com>", cc: "", subject: "Re: Plans", body: "Sounds good" };
+const OPEN = { id: HELD.id, to: ["ann@x.com"], subject: HELD.subject, body: HELD.body };
+const SAVED = [{ native: HELD.id, ts: HELD.saved_ms }];
+
+test("Bento's own unchanged copy in Gmail is sent as it is, or replaced when the draft has moved on", async ({ page }) => {
+  const asIs = await send(page, { gmail_copy: true, gmail_copy_held: HELD }, { open: OPEN, saved: SAVED });
+  expect([sentTo(asIs), asIs.discarded]).toEqual([[[["ann@x.com"], []]], []]);
+  const edited = { to: "kim@x.com", cc: "bob@x.com", body: "On second thought", gmail_copy: false, gmail_copy_held: HELD };
+  const replaced = await send(page, edited, { open: OPEN, saved: SAVED });
+  expect(replaced.discarded).toEqual([HELD.id]);
+  expect(replaced.sent).toEqual([{ to: ["kim@x.com"], cc: ["bob@x.com"], subject: "Re: Plans", body: "On second thought" }]);
+  // Refused after the old copy went: Bento is told, so it can save a new one.
+  const refused = await send(page, edited, { open: OPEN, saved: SAVED, swap: "kimberly@x.com" });
+  notSent(refused, /aren't the ones Bento shows/);
+  expect([refused.result.copy_gone, refused.discarded]).toEqual([true, [HELD.id, "msg-a:r7"]]);
+});
+
+test("a draft in Gmail that differs in anything from what Bento put there is left alone", async ({ context }) => {
+  const changes = [
+    { open: { ...OPEN, body: "Sounds good, but" } }, { open: { ...OPEN, to: ["old@x.com"] } }, { open: { ...OPEN, cc: ["old@x.com"] } },
+    { open: { ...OPEN, bcc: ["old@x.com"] } }, { open: { ...OPEN, subject: "Re: Old" } }, { open: { ...OPEN, id: "msg-a:r9" } },
+    { open: { ...OPEN, to: [""] } }, // who it goes to can't be read
+    { saved: [{ native: HELD.id, ts: 778 }] }, // edited in Gmail in a way the box doesn't show, like an attachment
+    { saved: [] },
+  ];
+  for (const gmail_copy of [true, false]) {
+    const cases = changes.map((change) => [{ gmail_copy, gmail_copy_held: HELD }, { open: OPEN, saved: SAVED, ...change }]);
+    if (!gmail_copy) cases.push([{ gmail_copy, gmail_copy_held: null }, { open: OPEN, saved: SAVED }]);
+    await together(context, cases, async (out, page) => {
+      notSent(out, /different draft open/);
+      expect([out.discarded, out.result.copy_gone]).toEqual([[], undefined]);
+      await expect(page.locator("[g_editable]")).toHaveText(/^Sounds good/);
+    });
+  }
 });
 
 test("a message goes with exactly the subject Bento shows, or not at all", async ({ page }) => {
@@ -153,11 +191,9 @@ test("a message goes with exactly the subject Bento shows, or not at all", async
   const found = await send(page, { subject: "New plans" }, { unlisted: true }); // no search by that subject finds it
   expect([found.result.ok, found.sent[0].subject]).toEqual([true, "New plans"]);
   notSent(await send(page, { subject: "New plans" }, { fixedSubject: true }), /subject in Gmail isn't/);
-  const open = { to: ["ann@x.com"], subject: "Re: Old plans", body: DRAFT.body };
-  notSent(await send(page, { gmail_copy: true }, { open }), /subject in Gmail isn't/);
 });
 
-test("a refused message leaves nothing of Bento's in Gmail, and nobody else's draft is touched", async ({ page }) => {
+test("a refused message leaves nothing of Bento's in Gmail, and nobody else's draft is touched", async ({ page, context }) => {
   const refused = { swap: "kimberly@x.com" };
   for (const kind of ["reply", "compose"]) {
     const out = await send(page, { kind, to: "kim@x.com" }, refused);
@@ -165,14 +201,13 @@ test("a refused message leaves nothing of Bento's in Gmail, and nobody else's dr
     expect(out.discarded).toEqual(["msg-a:r7"]);
     await expect(page.locator("[g_editable]")).toHaveCount(0); // so the next try starts clean
   }
-  // Pressing Reply brought up a draft that was in Gmail already: not a word is typed into it.
-  const his = await send(page, {}, { saved: [{ native: "msg-a:r7", ts: 5 }] });
-  notSent(his, /different draft open/);
-  // The list was cut off, so whose draft this is can't be told.
-  const unsure = await send(page, { to: "kim@x.com" }, { ...refused, cut: true });
-  notSent(unsure, /aren't the ones Bento shows/);
-  // The copy Gmail had open is not one Bento opened.
-  const open = { to: ["old@x.com"], subject: "Re: Plans", body: DRAFT.body };
-  const copy = await send(page, { gmail_copy: true }, { open });
-  for (const out of [his, unsure, copy]) expect(out.discarded).toEqual([]);
+  await together(context, [
+    // Pressing Reply brought up a draft that was in Gmail already: not a word is typed into it.
+    [{}, { saved: [{ native: "msg-a:r7", ts: 5 }] }, /different draft open/],
+    // The list was cut off, so whose draft this is can't be told.
+    [{ to: "kim@x.com" }, { ...refused, cut: true }, /aren't the ones Bento shows/],
+  ], (out, _page, why) => {
+    notSent(out, why);
+    expect(out.discarded).toEqual([]);
+  });
 });

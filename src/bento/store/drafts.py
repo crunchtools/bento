@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 from datetime import UTC, datetime
@@ -215,7 +216,8 @@ class DraftsMixin(_Base):
 
     def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
-        draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now."""
+        draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
+        ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else."""
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -228,11 +230,23 @@ class DraftsMixin(_Base):
                 [(now, i) for i in ids],
             )
             copies = {
-                (int(r["draft_id"]), str(r["content"]))
-                for r in self._conn.execute("SELECT draft_id, content FROM gmail_drafts WHERE state = 'saved'")
+                int(r["draft_id"]): r
+                for r in self._conn.execute(
+                    "SELECT draft_id, gmail_id, content, saved_ms FROM gmail_drafts"
+                    " WHERE state = 'saved' AND draft_id IS NOT NULL"
+                )
             }
             self._conn.commit()
-        return [{**self._draft_dict(r), "gmail_copy": (int(r["id"]), copied_words(r)) in copies} for r in rows]
+        sends = []
+        for row in rows:
+            copy = copies.get(int(row["id"]))
+            held = None
+            if copy is not None:
+                words = zip(("to", "cc", "subject", "body"), json.loads(copy["content"]), strict=True)
+                held = {"id": str(copy["gmail_id"]), "saved_ms": int(copy["saved_ms"]), **dict(words)}
+            same = copy is not None and str(copy["content"]) == copied_words(row)
+            sends.append({**self._draft_dict(row), "gmail_copy": same, "gmail_copy_held": held})
+        return sends
 
     def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure

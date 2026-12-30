@@ -373,7 +373,7 @@ test("drainSends: a Messages draft fails explicitly and is never sent through Sl
   const worker = loadSendsWorker(["messages"], { messages: [{ id: 16, source: "messages", account: "messages" }] });
   await worker.drainSends();
   assert.deepEqual(worker.__reported, [
-    { id: 16, ok: false, retry: false, error: "sending isn't supported for this account yet" },
+    { id: 16, ok: false, retry: false, error: "sending isn't supported for this account yet", copy_gone: false },
   ]);
   assert.deepEqual(worker.__slackSends, []); // the Slack composer was never touched
 });
@@ -487,4 +487,11 @@ test("reportBodies: message sources go in requests the server takes, and none is
   calls.length = 0;
   await worker.reportBodies("me@x.com", [], ["m2"]);
   assert.deepEqual(calls.map((c) => [c.body.bodies, c.body.misses]), [[[], ["m2"]]]);
+});
+
+test("sendGmailInTab: what the Gmail tab says about its own copy reaches the server's report", async () => {
+  const worker = loadWorkerRecording([]);
+  const answer = (resp) => { worker.chrome.tabs.sendMessage = (_tab, _message, cb) => cb(resp); return worker.sendGmailInTab(1, {}); };
+  assert.equal((await answer({ ok: false, error: "Not sent", copy_gone: true })).copy_gone, true);
+  assert.equal((await answer({ ok: true })).copy_gone, false);
 });

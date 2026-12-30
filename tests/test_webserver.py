@@ -1224,6 +1224,21 @@ def test_compose_draft_takes_its_source_from_the_accounts_kind(app: BentoApp) ->
     assert slack["source"] == "slack"
 
 
+def test_a_refused_send_reports_the_gmail_copy_it_took_out(app: BentoApp) -> None:
+    store = app._store
+    draft = store.create_draft(
+        "you@example.com", "gmail", "reply", gmail_thread_id="1a2c43cf139689bc", to_addr="a@example.com", body="Hi"
+    )
+    store.copy_draft_to_gmail(draft["id"])
+    [order] = store.pending_gmail_drafts("you@example.com")
+    store.settle_gmail_draft(order["id"], order["turn"], "saved", order["stamp_ms"])
+    store.send_draft(draft["id"], store.arm_draft(draft["id"]))
+    store.pending_sends("you@example.com")
+    _report_send(app, {"id": draft["id"], "ok": False, "error": "Not sent", "copy_gone": True})
+    assert store.get_draft(draft["id"])["result"] == "Not sent"
+    assert store.copy_draft_to_gmail(draft["id"])  # nothing changed, but Gmail has no copy any more
+
+
 def test_drafts_list_shows_what_needs_scott_and_a_waiting_send_can_be_stopped(app: BentoApp) -> None:
     empty = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
     draft_id = _sending_draft(app)

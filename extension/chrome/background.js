@@ -900,7 +900,7 @@ function sendGmailInTab(tabId, draft) {
         resolve({ ok: false, error: "no response from the Gmail tab; check Sent before retrying" });
         return;
       }
-      resolve({ ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "" });
+      resolve({ ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "", copy_gone: !!resp.copy_gone });
     });
   });
 }
@@ -955,7 +955,7 @@ async function drainSends() {
           // Fail it explicitly instead -- a terminal failure (no retry), matching the greyed-out UI.
           r = { ok: false, retry: false, error: "sending isn't supported for this account yet" };
         }
-        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
+        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error, copy_gone: !!r.copy_gone });
       }
       if (gmailTabs.has(address) && results.some((r) => r.ok && !r.retry)) sweepAfterGmailSend = true;
       try {

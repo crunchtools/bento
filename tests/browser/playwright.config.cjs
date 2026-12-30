@@ -20,7 +20,7 @@ module.exports = {
   timeout: 120_000,
   expect: { timeout: 20_000 },
   fullyParallel: false,
-  workers: 1,
+  workers: 2, // one per spec file: only flows.spec uses the server, so the two do not meet
   reporter: [["list"]],
   use: {
     baseURL,

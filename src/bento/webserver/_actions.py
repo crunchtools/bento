@@ -237,6 +237,8 @@ class ActionsMixin(_Base):
                 summary = self._store.complete_send(
                     raw_id, bool(item.get("ok")), error if isinstance(error, str) else ""
                 )
+                if item.get("copy_gone") is True and not item.get("ok"):
+                    self._store.forget_gmail_copy(raw_id)
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)

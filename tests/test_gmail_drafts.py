@@ -123,21 +123,23 @@ def test_a_draft_being_sent_is_left_alone_and_a_failure_waits_for_scott(store: S
     assert not store.settle_gmail_draft(999, 0, "saved")
 
 
-def _sent_with_copy(store: Store, draft_id: int) -> bool:
+def _sent(store: Store, draft_id: int) -> dict[str, Any]:
     token = store.arm_draft(draft_id)
     assert token
     store.send_draft(draft_id, token)
     (send,) = store.pending_sends(ME)
-    return bool(send["gmail_copy"])
+    return send
 
 
 def test_a_send_says_whether_gmail_holds_a_copy(store: Store) -> None:
     copied = _reply(store)
-    _saved(store, copied)
-    assert _sent_with_copy(store, copied)
-    assert not _sent_with_copy(
-        store, int(store.create_draft(ME, "gmail", "compose", to_addr="b@x.com", body="hi")["id"])
-    )
+    order = _saved(store, copied)
+    send = _sent(store, copied)
+    assert send["gmail_copy"]
+    held = {"to": "a@x.com", "cc": "", "subject": "", "body": "Sounds good"}
+    assert send["gmail_copy_held"] == {"id": order["gmail_id"], "saved_ms": order["stamp_ms"], **held}
+    plain = _sent(store, int(store.create_draft(ME, "gmail", "compose", to_addr="b@x.com", body="hi")["id"]))
+    assert (plain["gmail_copy"], plain["gmail_copy_held"]) == (False, None)
 
 
 @pytest.mark.parametrize("field", ["to_addr", "cc_addr", "subject", "body"])
@@ -145,7 +147,22 @@ def test_a_copy_that_differs_from_the_draft_in_anything_is_not_its_copy(store: S
     draft_id = _reply(store)
     _saved(store, draft_id)
     store.update_draft(draft_id, **{field: "new@x.com"})  # and sent before the copy could follow
-    assert not _sent_with_copy(store, draft_id)
+    send = _sent(store, draft_id)
+    assert not send["gmail_copy"]
+    assert "new@x.com" not in json.dumps(send["gmail_copy_held"])  # what Gmail has, not what he wrote since
+
+
+@pytest.mark.parametrize("copy_gone", [True, False])
+def test_a_refused_send_that_took_its_copy_out_gets_a_new_one_when_next_closed(store: Store, copy_gone: bool) -> None:
+    draft_id = _reply(store)
+    old = _saved(store, draft_id)
+    _sent(store, draft_id)
+    store.complete_send(draft_id, ok=False, error="not sent")
+    if copy_gone:
+        store.forget_gmail_copy(draft_id)
+    assert store.copy_draft_to_gmail(draft_id) is copy_gone  # an untouched copy is still good
+    writes = [o["gmail_id"] for o in store.pending_gmail_drafts(ME) if not o["discard"]]
+    assert len(writes) == copy_gone and old["gmail_id"] not in writes
 
 
 def test_content_is_kept_as_written_not_as_later_typed(store: Store) -> None:

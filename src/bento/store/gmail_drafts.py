@@ -86,6 +86,13 @@ class GmailDraftsMixin(_Base):
             (draft_id,),
         )
 
+    def forget_gmail_copy(self, draft_id: int) -> None:
+        """A send took the draft's Gmail copy out to make way for itself, and was then refused: closing the
+        draft again makes a new copy."""
+        with self._lock:
+            self._drop_gmail_copy_locked(draft_id)
+            self._conn.commit()
+
     def accounts_with_pending_gmail_drafts(self) -> list[str]:
         """Accounts with a copy to write or discard. A draft being sent is left alone."""
         with self._lock:

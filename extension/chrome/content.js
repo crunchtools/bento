@@ -321,6 +321,14 @@ function bentoSamePeople(a, b) {
   return !!a && !!b && a.length === b.length && a.every(function (address) { return bentoHasAddress(b, address); });
 }
 
+// Whether the draft in a compose (``shown``) is still exactly the copy Bento saved in Gmail (``held``): the same
+// draft, people, subject and words. Pure, node-tested.
+function bentoIsCopy(held, shown) {
+  return shown.id === held.id && !!shown.bcc && !shown.bcc.length && bentoSameText(held.subject, shown.subject) &&
+    bentoSameText(held.body, shown.body) && bentoSamePeople(bentoRecipients(held.to), shown.to) &&
+    bentoSamePeople(bentoRecipients(held.cc), shown.cc);
+}
+
 // Why a compose must not be sent, or "": ``shown`` is what Gmail has on it, {to, cc, bcc, subject}, each null
 // when it couldn't be read. It has to be exactly who and what Bento shows, and nobody in Bcc. Pure, node-tested.
 function bentoSendProblem(draft, shown) {
@@ -1914,7 +1922,7 @@ var BENTO_ACTION_LABELS = {
   // Open the compose the draft needs: resolves {body} with its body element, or {why} it couldn't.
   // A new message uses Gmail's Compose button; a reply opens the thread (by clicking its list row,
   // not the dead hash route) and presses Reply / Reply all / Forward on its latest message.
-  function openCompose(draft) {
+  function openCompose(draft, before) {
     if (draft.kind === "compose") {
       var button = q(document, '[gh="cm"]');
       if (button) press(button);
@@ -1928,19 +1936,38 @@ var BENTO_ACTION_LABELS = {
     return openConversation(hex, draft.subject || "").then(function (res) {
       if (!res.ok) return { why: res.why || "the conversation did not open in the Gmail tab" };
       return waitFor(function () { return q(document, COMPOSE_BODY) || findControl(draft); }, 4000).then(function (found) {
-        // Gmail opens a conversation with its unsent draft already in the reply box. Bento's own copy of this
-        // draft is sent as it stands; any other words there are not Bento's to send or to add to.
-        if (found && !found.el) {
-          return draft.gmail_copy && bentoSameText(draft.body, found.innerText || found.textContent)
-            ? { body: found, ready: true }
-            : { why: OTHER_DRAFT };
-        }
-        if (!found) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
-        press(found.el);
-        return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
-          return body ? { body: body }
-            : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
-        });
+        return found && !found.el ? useOpenDraft(draft, found, before) : pressReply(draft, found);
+      });
+    });
+  }
+
+  // Press the Reply, Reply all or Forward ``control`` and wait for its box.
+  function pressReply(draft, control) {
+    if (!control) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
+    press(control.el);
+    return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
+      return body ? { body: body }
+        : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
+    });
+  }
+
+  // Gmail opens a conversation with its unsent draft already in the reply box. Bento's own copy is sent as it
+  // stands, or thrown away for a fresh reply when the draft has moved on in Bento. That takes proof that nobody
+  // changed it: Gmail stamps every edit with a new time (which also covers formatting and attachments), and the
+  // box must show what Bento saved. Any other draft there is not Bento's to send, add to or remove.
+  function useOpenDraft(draft, bodyEl, before) {
+    var held = draft.gmail_copy_held;
+    var listed = held && before.ok && before.byId[held.id];
+    if (!listed || listed.ts !== held.saved_ms) return { why: OTHER_DRAFT };
+    var compose = composeWindow(bodyEl, composeOf(bodyEl) || bodyEl);
+    return waitFor(function () { return bentoIsCopy(held, shownOn(compose, bodyEl)); }, 3000).then(function (same) {
+      if (!same) return { why: OTHER_DRAFT };
+      if (draft.gmail_copy) return { body: bodyEl, ready: true };
+      return discardCompose(compose, bodyEl).then(function (gone) {
+        if (!gone) return { why: "Bento couldn't take its own older copy of this reply out of Gmail; discard it there first" };
+        return waitFor(function () { return findControl(draft); }, 4000).then(function (control) {
+          return pressReply(draft, control);
+        }).then(function (opened) { return Object.assign({ copyGone: true }, opened); });
       });
     });
   }
@@ -2068,6 +2095,12 @@ var BENTO_ACTION_LABELS = {
     return field ? field.value.replace(/^#/, "") : "";
   }
 
+  // Everything a compose shows that Bento must be sure of: {id, to, cc, bcc, subject, body}.
+  function shownOn(compose, bodyEl) {
+    return { id: draftIdOf(compose), to: shownIn(compose, "to"), cc: shownIn(compose, "cc"), bcc: shownIn(compose, "bcc"),
+      subject: (q(compose, SUBJECT_FIELD) || { value: null }).value, body: bodyEl.innerText || bodyEl.textContent };
+  }
+
   // Throw away the draft in a compose, by the compose's own button. Only for one proved to be Bento's.
   function discardCompose(compose, bodyEl) {
     var button = q(compose, '[aria-label^="Discard draft" i],[data-tooltip^="Discard draft" i]');
@@ -2093,13 +2126,15 @@ var BENTO_ACTION_LABELS = {
     var savedHash = location.hash;
     function finish(result) {
       if (location.hash !== savedHash) location.hash = savedHash;
-      return gm("refresh").then(function () { return result; });
+      return gm("refresh").then(function () { return copyGone ? Object.assign({ copy_gone: true }, result) : result; });
     }
     var before; // the drafts Gmail had before Bento opened anything
+    var copyGone = false; // Bento threw away its own older copy to make way for this send
     return readDrafts(DRAFTS_READ_MS).then(function (drafts) {
       before = drafts;
-      return openCompose(draft);
+      return openCompose(draft, before);
     }).then(function (opened) {
+      copyGone = !!opened.copyGone;
       if (!opened.body) return { ok: false, error: opened.why };
       var bodyEl = opened.body;
       var inner = composeOf(bodyEl);
@@ -2111,10 +2146,7 @@ var BENTO_ACTION_LABELS = {
       var isBentos = !opened.ready && !!id && before.ok && before.whole;
       return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (filled) {
         // The last look before Send, whoever put the recipients there.
-        var problem = filled || bentoSendProblem(draft, {
-          to: shownIn(compose, "to"), cc: shownIn(compose, "cc"), bcc: shownIn(compose, "bcc"),
-          subject: (q(compose, SUBJECT_FIELD) || { value: null }).value
-        }) || (Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
+        var problem = filled || bentoSendProblem(draft, shownOn(compose, bodyEl)) || (Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
         if (problem) {
           // What Bento opened itself goes, or it would sit in Gmail's Drafts and block the next try.
           if (isBentos && draftIdOf(compose) === id) {
@@ -2257,6 +2289,7 @@ if (typeof module !== "undefined" && module.exports) {
     pickControl: bentoPickControl,
     recipients: bentoRecipients,
     sendProblem: bentoSendProblem,
+    isCopy: bentoIsCopy,
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
     isReminder: bentoIsReminder,
