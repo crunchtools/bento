@@ -171,6 +171,14 @@ _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
 #: SQL 0/1: whether thread ``m`` is in the inbox view (an in-inbox message and not snoozed).
 _VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)"
 
+#: SQL predicate: a chat note-to-self / self-DM row -- Scott's own line (``from_address='self'``)
+#: addressed only to himself (``to_line='me'``). Such a row is an inbox thread on its own identity,
+#: so a per-source inbox-truth sweep must NEVER drop it even when its id was absent from the swept set
+#: (a self-DM is not matched by Slack's "to:me" union, and need not ride a DOM list). See is_self_addressed.
+_CHAT_SELF_ROW = (
+    "(source IN ('slack', 'messages', 'messenger') AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
+)
+
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message

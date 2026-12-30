@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from bento.emoji import reactions_to_list
 
 from ._constants import (
+    _CHAT_SELF_ROW,
     _IN_INBOX,
     _LATEST_ROW,
     _NOT_SNOOZED,
@@ -280,11 +281,15 @@ class InboxMixin(_Base):
             removed = 0
             if remove:
                 removed = self._conn.execute(
-                    "UPDATE messages SET in_inbox = 0,"
+                    "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragments, bound values
                     " inbox_reason = 'inbox-truth', inbox_changed_at = ?"
                     " WHERE account = ? AND source = ? AND in_inbox = 1"
                     " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
-                    " AND message_id NOT IN (SELECT mid FROM _inbox_truth)",
+                    " AND message_id NOT IN (SELECT mid FROM _inbox_truth)"
+                    # A note-to-self / self-DM is in the inbox on its own identity, not because a sweep
+                    # saw it (Slack's "to:me" union never matches a self-DM), so it must never be swept
+                    # out. Scott still archives it the normal way (that sets in_inbox=0 directly). (a2813)
+                    f" AND NOT {_CHAT_SELF_ROW}",
                     [now, account, source, floor],
                 ).rowcount
             # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels

@@ -32,6 +32,7 @@ from ._rows import (
     _thread_other_parties,
     _ts_utc,
     derive_message_id,
+    is_self_addressed,
 )
 
 log = logging.getLogger("bento.store")
@@ -200,7 +201,7 @@ class MessagesMixin(_Base):
                 # Done in Python so the row and its FTS index stay in step.
                 existing = self._conn.execute(
                     "SELECT from_name, from_address, to_line, subject, date_raw, snippet,"
-                    " body_text, body_html, eml, ts_utc, in_inbox,"
+                    " body_text, body_html, eml, ts_utc, in_inbox, unread,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
                     " expected_count, received_at, photos"
                     " FROM messages WHERE message_id = ?",
@@ -265,24 +266,38 @@ class MessagesMixin(_Base):
                     eml = str(existing["eml"])
                 else:
                     eml = projected.eml
-                # Inbox membership is NEVER inferred from a scrape's view. Gmail updates the URL
-                # hash before the rendered list catches up, so a system-folder / All-Mail / label
+                # A message Scott sent only to himself (self-DM / note-to-self / mail to his own
+                # address) is an inbox thread on its own identity, the main QE path: Scott messages
+                # himself and it must surface. Unlike a view, that identity is reliable per-message, so
+                # a BRAND-NEW self row defaults INTO the inbox and set_inbox_truth never sweeps it back
+                # out. A re-scrape keeps the stored membership, so a self thread Scott archived stays
+                # archived until a genuinely new self message (a new row) re-surfaces it (a2813).
+                self_msg = is_self_addressed(message.source, from_address, account, to_line)
+                # Inbox membership is otherwise NEVER inferred from a scrape's view. Gmail updates the
+                # URL hash before the rendered list catches up, so a system-folder / All-Mail / label
                 # page scraped while the hash still read #inbox wrongly claimed the inbox (this put
                 # ~45 personal, then 192, then 198 Red Hat rows back into the inbox). So upsert will
                 # not set in_inbox=1 from any scrape: it keeps an EXISTING row's membership untouched
-                # and defaults a BRAND-NEW row OUT of the inbox (0). message.in_inbox is ignored.
-                # Membership (1s and 0s) is owned solely by the #search/in:inbox truth sweep via
-                # set_inbox_truth(), which pages the complete inbox and sets the whole picture at once.
-                in_inbox = int(existing["in_inbox"]) if existing is not None else 0
+                # and defaults a BRAND-NEW non-self row OUT of the inbox (0). message.in_inbox is
+                # ignored. Membership (1s and 0s) is otherwise owned solely by the #search/in:inbox
+                # truth sweep via set_inbox_truth(), which pages the complete inbox and sets it at once.
+                in_inbox = int(existing["in_inbox"]) if existing is not None else (1 if self_msg else 0)
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
                 if prev_inbox is None or prev_inbox != in_inbox:
-                    inbox_reason = reason
+                    inbox_reason = "self-note" if (existing is None and self_msg) else reason
                     inbox_changed_at = received_at
                 else:
                     inbox_reason = str(existing["inbox_reason"])
                     inbox_changed_at = str(existing["inbox_changed_at"])
+                # A self message re-surfaces unread like a received one: a brand-new self row ingests
+                # unread (the source shows Scott's own send as read), and a re-scrape keeps the stored
+                # read state so reading it in Bento sticks rather than being reset to the source's.
+                if self_msg:
+                    unread = int(existing["unread"]) if existing is not None else 1
+                else:
+                    unread = 1 if message.unread else 0
                 # Messages and Messenger have no machine ts, so the archive guard falls back to
                 # received_at; keep an existing chat row's received_at STABLE so a no-op re-scrape can't
                 # churn it past an archive stamp and resurrect an archived conversation (a2760).
@@ -342,7 +357,7 @@ class MessagesMixin(_Base):
                         in_inbox,
                         inbox_reason,
                         inbox_changed_at,
-                        1 if message.unread else 0,
+                        unread,
                         reactions,
                         chip,
                         permalink,
