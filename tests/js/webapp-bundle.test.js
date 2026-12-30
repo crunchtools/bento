@@ -137,4 +137,30 @@ test("a chat reply that fails while its bubble is showing: the button says what 
     assert.ok(words(detailContent).includes("Sending…")); // on its way again, with nothing to press twice
     assert.deepEqual(all(detailContent).filter((n) => n.tag === "button"), []);
   }
+
+test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's Delete chat, never Trash", () => {
+  // The page's own action code, run with stand-ins for the list, the confirm and the held action.
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("  function chatDelete"), source.indexOf("  // ---- Keyboard shortcuts"));
+  const { deleteControl } = require("../../web/static/app.js");
+  const seen = { asked: [], held: [], toasts: [] };
+  const ctx = vm.createContext({
+    allThreads: [{ thread_id: "linkedin:2-a==", title: "Ann" }], searchResults: [], appSettings: {},
+    bentoDeleteControl: deleteControl, bentoMirrorOn: () => true,
+    bentoConfirmDialog: (opts) => seen.asked.push(opts),
+    showToast: (text) => seen.toasts.push(text), commitPendingAction: () => undefined,
+    captureActionSnapshot: () => ({}), trackUnsettled: () => undefined, applyActionLocally: () => undefined,
+    selectedIds: new Set(), applyCurrentView: () => undefined, setTimeout: () => 1, UNDO_WINDOW_MS: 8000,
+    actionToast: () => "", undoPendingAction: () => undefined, hideToast: () => undefined, pendingAction: null,
+  });
+  vm.runInContext(code + "\nthis.act = doThreadAction; this.held = () => pendingAction;", ctx);
+  ctx.act("trash", ["linkedin:2-a=="]);
+  assert.equal(ctx.held(), null, "nothing held until the red button");
+  assert.match(seen.asked[0].body, /Ann in LinkedIn/);
+  seen.asked[0].onConfirm();
+  assert.deepEqual([ctx.held().verb, ctx.held().confirmLive], ["delete", true]);
+  // A mail beside a chat: the mail is trashed and the chat is left for its own Delete chat.
+  ctx.act("trash", ["gmail:1", "linkedin:2-a=="]);
+  assert.deepEqual([ctx.held().verb, ctx.held().threadIds, seen.asked.length], ["trash", ["gmail:1"], 1]);
+  assert.match(seen.toasts.at(-1), /one at a time/);
 });
