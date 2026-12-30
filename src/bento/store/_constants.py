@@ -327,10 +327,13 @@ GMAIL_LABEL_LEARN_MAX = 5
 # (id '<source>:L…') and, once opened, its real bubbles (id '<source>:M…'). The preview copies the latest
 # line, so in a thread that already holds bubbles it must not render as its own card. This correlated guard
 # hides the preview wherever the SAME thread has a bubble (adds no bind parameter); inert for gmail/slack.
+# For Messages it must be THAT line's bubble: a new unread text exists only as the preview until Scott opens
+# the conversation, so hiding it behind older history would make the text vanish from the thread (a2819).
 _CHAT_PREVIEW_HIDDEN = (
     " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
-    " AND (mb.message_id LIKE 'messages:M%' OR mb.message_id LIKE 'messenger:M%'))) "
+    " AND ((mb.message_id LIKE 'messages:M%' AND mb.snippet = messages.snippet)"
+    " OR mb.message_id LIKE 'messenger:M%'))) "
 )
 
 # The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL

@@ -1,0 +1,139 @@
+"use strict";
+
+// The real Messages content script on a simulated page: conversations switch the way the live client does
+// (address first, then the pane, the selected row last), with a clock the test controls (a2819).
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const read = (name) => fs.readFileSync(path.join(__dirname, "../../extension/chrome", name), "utf8");
+
+// An element whose descendants are listed by the exact selector the script uses.
+function node(attrs, kids, words) {
+  const found = (sel) => (kids && kids[sel]) || [];
+  return { textContent: words || "", src: attrs.src || "", className: "", getAttribute: (n) => attrs[n] ?? null,
+    querySelector: (sel) => found(sel)[0] || null, querySelectorAll: found };
+}
+
+async function openPage(convs, { focused = false, serverUp = true } = {}) {
+  const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [] };
+  const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
+  const changed = () => page.observers.forEach((fn) => fn());
+  page.observers = [];
+  page.open = (cid, redrawMs = 180) => {
+    page.at = cid;
+    changed();
+    later(redrawMs, () => { page.drawn = cid; changed(); });
+    later(redrawMs + 40, () => { page.selected = cid; });
+  };
+  const rows = () => convs.map((c) => {
+    const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)] });
+    const link = node({ "data-e2e-conversation": c.cid, href: "/web/conversations/" + c.cid, "data-e2e-is-unread": String(!!c.unread) });
+    item.querySelector = ((q) => (sel) => (sel === "a[href]" ? link : q(sel)))(item.querySelector);
+    link.closest = () => item;
+    link.click = () => { page.clicked.push(c.cid); page.open(c.cid); };
+    return { c, item, link };
+  });
+  const bubbles = () => convs.find((c) => c.cid === page.drawn).ids.map((id) => {
+    const words = node({ "aria-label": "Someone said: hi " + id + ". Received on December 29, 2026 at 2:34 PM." }, null, "hi " + id);
+    return node({ "msg-id": id, "is-outgoing": "false" },
+      { "mws-text-message-part": [words], img: [node({ src: "https://example.com/face.png" })] });
+  });
+  const document = Object.assign(node({}, {}), {
+    body: {}, documentElement: {}, addEventListener: () => undefined, hasFocus: () => focused,
+    querySelectorAll: (sel) => {
+      if (sel === "mws-conversation-list-item") return rows().map((r) => r.item);
+      if (sel === "a[data-e2e-conversation]") return rows().map((r) => r.link);
+      if (sel.startsWith("a[data-e2e-conversation].selected")) return rows().filter((r) => r.c.cid === page.selected).map((r) => r.link);
+      return sel.startsWith("mws-message-wrapper") ? bubbles() : [];
+    },
+    querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
+  });
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [page.now])); }
+    static now() { return page.now; }
+  }
+  const context = vm.createContext({
+    console, URL, document, Date: FakeDate,
+    location: { hostname: "messages.google.com", host: "messages.google.com", get pathname() { return "/web/conversations/" + page.at; } },
+    setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined,
+    setInterval: (fn) => { page.walk = fn; }, clearInterval: () => undefined,
+    fetch: (url) => (url.endsWith("/api/version") ? Promise.resolve({ ok: serverUp }) : new Promise(() => undefined)),
+    MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
+    chrome: {
+      runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: () => undefined },
+        sendMessage: (m) => { if (m.type === "BENTO_BATCH") page.batches.push(...m.messages); if (m.diag) page.diags.push(m.diag); } },
+      storage: { local: { get: async () => ({ bentoMessagesWalked: { ...page.marks } }), set: async (o) => { page.marks = o.bentoMessagesWalked; } } },
+    },
+  });
+  context.window = context;
+  ["common.js", "messages-content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
+  page.run = async (ms) => {
+    const end = page.now + ms;
+    for (;;) {
+      await new Promise(setImmediate);
+      page.timers.sort((a, b) => a.at - b.at);
+      if (!page.timers.length || page.timers[0].at > end) break;
+      const next = page.timers.shift();
+      page.now = Math.max(page.now, next.at);
+      next.fn();
+    }
+    page.now = end;
+  };
+  page.sync = () => context.Bento.syncNow();
+  // Every stored bubble as "conversation:text".
+  page.filed = () => page.batches.filter((m) => m.source_message_id[0] === "M").map((m) => m.source_thread_id + ":" + m.body_text);
+  await page.run(3000);
+  return page;
+}
+
+const CONVS = () => [
+  { cid: "a", name: "Alex", last: "hi a2", ids: ["a1", "a2"] },
+  { cid: "b", name: "Sam", last: "hi b1", ids: ["b1"] },
+  { cid: "c", name: "Kim", last: "hi c1", ids: ["c1"], unread: true },
+];
+const misfiled = (page) => page.filed().filter((row) => row[0] !== row[row.length - 2]);
+
+test("switching conversations never files one person's texts under another, even when the redraw is slow", async () => {
+  const page = await openPage(CONVS(), { focused: true });
+  page.open("b", 4000);
+  for (let i = 0; i < 60; i++) { page.sync(); await page.run(100); }
+  assert.deepEqual(misfiled(page), []);
+  assert.ok(page.filed().includes("b:hi b1"), "the settled conversation is still collected");
+});
+
+test("the walk collects read conversations, never opens the unread one, and goes back", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  page.walk();
+  await page.run(20000);
+  assert.deepEqual(page.clicked, ["b", "a"]);
+  assert.ok(page.filed().includes("b:hi b1"));
+  assert.deepEqual(misfiled(page), []);
+  assert.deepEqual(Object.keys(page.marks), ["b"]);
+  assert.ok(!JSON.stringify(page.marks).includes("hi"), "the saved marks hold no text");
+  page.walk();
+  await page.run(20000);
+  assert.deepEqual(page.clicked, ["b", "a"]); // nothing new, so nothing opened
+  convs[2].unread = false; // Scott reads it
+  page.walk();
+  await page.run(20000);
+  assert.deepEqual(page.clicked, ["b", "a", "c", "a"]);
+});
+
+test("the walk stays put while Scott is in the tab or Bento is down", async () => {
+  for (const state of [{ focused: true }, { serverUp: false }]) {
+    const page = await openPage(CONVS(), state);
+    page.walk();
+    await page.run(20000);
+    assert.deepEqual(page.clicked, []);
+  }
+});
+
+test("images that aren't the message's own photo are counted, never attempted", async () => {
+  const page = await openPage(CONVS());
+  assert.equal(page.diags.filter((d) => d.type === "messages-photos").length, 0);
+});

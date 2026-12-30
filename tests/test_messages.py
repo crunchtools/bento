@@ -8,6 +8,8 @@ These mirror the Slack/Gmail cases in test_store.py and test_models.py.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from bento import models
@@ -531,3 +533,19 @@ def test_the_misfile_check_looks_bubbles_up_in_its_index(store: Store) -> None:
     check = next(sql for sql in statements if "CROSS JOIN messages" in sql)
     plan = " ".join(str(row["detail"]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + check))
     assert "SEARCH m USING INDEX idx_messages_bubble_suffix" in plan
+
+
+def test_a_new_text_shows_from_the_preview_until_its_own_bubble_is_stored(store: Store) -> None:
+    def shown() -> list[str]:
+        detail = store.get_thread(f"messages:{_CID}")
+        assert detail is not None
+        return [m.message_id for m in detail.messages]
+
+    def line(mid: str, words: str, ts: float) -> IngestMessage:
+        return replace(_text(mid, ts=ts), snippet=words, body_text=words)
+
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_old", "older", _PAST_TS)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"L{_CID}_x", "brand new", _PAST_TS + 60)])
+    assert shown() == [f"messages:M{_CID}_old", f"messages:L{_CID}_x"]
+    store.upsert_messages(MESSAGES_ACCOUNT, [line(f"M{_CID}_new", "brand new", _PAST_TS + 60)])
+    assert shown() == [f"messages:M{_CID}_old", f"messages:M{_CID}_new"]

@@ -63,14 +63,15 @@ test("a reload from chrome://extensions injects it too; a first install does not
 function openPage(leftover) {
   const page = { polls: [], timers: [], observers: [], listeners: 0 };
   const noop = () => undefined;
-  const none = { querySelector: () => null, querySelectorAll: () => [], documentElement: {}, body: {} };
+  const none = { addEventListener: noop, hasFocus: () => true, querySelector: () => null, querySelectorAll: () => [], documentElement: {}, body: {} };
   const context = vm.createContext({
     console, URL, document: none,
     location: { hostname: "messages.google.com", host: "messages.google.com", pathname: "/web/conversations",
       reload: () => assert.fail("the Messages tab was reloaded") },
-    setTimeout: (fn) => page.timers.push(fn), clearTimeout: noop,
+    setTimeout: (fn) => page.timers.push(fn), clearTimeout: noop, setInterval: noop, clearInterval: noop,
     fetch: (url) => { page.polls.push(url.split("v=")[1]); return new Promise((resolve) => { page.answer = resolve; }); },
-    MutationObserver: function () {
+    MutationObserver: function (fn) {
+      this.fire = fn;
       this.observe = () => page.observers.push(this);
       this.disconnect = () => page.observers.splice(page.observers.indexOf(this), 1);
     },
@@ -92,7 +93,7 @@ test("injecting twice into a live page starts one copy", () => {
   page.inject("1.0");
   const { listeners } = page;
   page.inject("1.0");
-  assert.deepEqual([page.polls, page.observers.length, page.listeners], [["1.0"], 1, listeners]);
+  assert.deepEqual([page.polls, page.observers.length, page.listeners], [["1.0"], 2, listeners]);
 });
 
 test("after an extension reload the new copy checks in and the orphan stops", async () => {
@@ -111,6 +112,7 @@ test("a send that throws 'Extension context invalidated' stops the copy and lets
   const page = openPage();
   page.inject("1.0", () => { throw new Error("Extension context invalidated."); });
   page.runTimers();
+  page.observers.slice().forEach((watch) => watch.fire()); // the page changes once more
   assert.equal(page.observers.length, 0);
   page.inject("2.0");
   assert.deepEqual(page.polls, ["1.0", "2.0"]);

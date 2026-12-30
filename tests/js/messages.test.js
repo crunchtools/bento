@@ -32,6 +32,7 @@ const {
   driveDecision,
   probeDiag,
   applyResult,
+  paneNote,
   provenConv: p,
   walkHistory,
   MESSAGES_ACCOUNT,
@@ -796,18 +797,38 @@ test("parseWhen: exact weekday names (full/abbrev, optional clock) still parse t
 });
 
 // --- which conversation is really open (a2819) ---
-const A = { cid: "a", name: "Alex" }, B = { cid: "b", name: "Sam" };
-test("proven only when row, title and address agree", () => {
-  assert.deepEqual(p([A], " Alex ", "a"), { cid: "a", name: "Alex", reason: "" });
-  assert.equal(p([A, A], "Alex", "").cid, "a");
+const A = { cid: "a", name: "Alex", group: false };
+const B = { cid: "b", name: "Sam", group: false };
+// The pane after each [cid, ids] step, one second apart.
+const paneAfter = (...steps) => steps.reduce((pane, [cid, ids], i) => paneNote(pane, cid, ids, i * 1000), null);
+const prove = (over) => p(Object.assign({ selected: [B], pane: paneAfter(["b", ["m9"]]), proven: null, composer: "", now: 99000 }, over));
+
+test("proven: row, address and settled pane agree", () => {
+  assert.deepEqual(prove({}), { cid: "b", name: "Sam", group: false, reason: "" });
+  assert.equal(prove({ composer: "Type an RCS message to Sam" }).cid, "b");
+  assert.equal(prove({ selected: [{ cid: "b", name: "\u202a+1 555\u202c", group: false }], composer: "Type an RCS message to +1\u00a0555" }).cid, "b");
 });
+
 test("mid-switch states harvest nothing", () => {
-  assert.equal(p([A], "Alex", "b").reason, "address-mismatch");
-  assert.equal(p([B], "Alex", "b").reason, "title-mismatch");
-  assert.equal(p([A, B], "Alex", "a").reason, "many-selected-rows");
-  assert.equal(p([], "Alex", "a").reason, "no-selected-row");
-  assert.equal(p([A], "", "a").reason, "no-pane-title");
-  assert.equal(p([{ cid: "a", name: "" }], "", "a").cid, "");
+  assert.equal(prove({ selected: [A] }).reason, "address-mismatch"); // the row's class lags the address
+  assert.equal(prove({ selected: [A, B] }).reason, "many-selected-rows");
+  assert.equal(prove({ selected: [] }).reason, "no-selected-row");
+  assert.equal(prove({ pane: paneAfter(["", []]) }).reason, "nothing-open");
+  assert.equal(prove({ now: 400 }).reason, "settling");
+  assert.equal(prove({ composer: "Type an RCS message to Alex" }).reason, "composer-mismatch");
+  // The address moved on but the previous person's bubbles are still drawn, however long that lasts.
+  assert.equal(prove({ pane: paneAfter(["a", ["m1", "m2"]], ["b", ["m1", "m2"]]) }).reason, "previous-bubbles");
+  assert.equal(prove({ pane: paneAfter(["a", ["m1", "m2"]], ["b", ["m1", "m2"]], ["b", ["m9"]]) }).cid, "b");
+});
+
+test("proven: a quick there-and-back whose bubbles never changed is still that conversation's", () => {
+  const pane = paneAfter(["a", ["m1"]], ["b", ["m1"]], ["a", ["m1"]]);
+  assert.equal(prove({ selected: [A], pane }).reason, "previous-bubbles");
+  assert.equal(prove({ selected: [A], pane, proven: { cid: "a", ids: ["m1"] } }).cid, "a");
+});
+
+test("a group's compose box may name it differently, so it never vetoes", () => {
+  assert.equal(prove({ selected: [{ cid: "b", name: "Sam, Alex", group: true }], composer: "Type an RCS message to group" }).group, true);
 });
 
 // --- the history walk (a2819) ---
@@ -820,6 +841,7 @@ function walkEnv(over) {
     open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
     harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(); },
     saveMarks: () => Promise.resolve(),
+    isUnread: () => false,
     settle: () => { log.push("settle"); return Promise.resolve(); },
   }, over);
   return env;
@@ -838,18 +860,21 @@ test("walk: opens nothing when Scott is there, or when his place can't be proven
   }
 });
 
-test("walk: opens every new conversation one at a time, unread ones last, then returns", async () => {
+test("walk: opens each read conversation one at a time and never an unread one, then returns", async () => {
   const env = walkEnv();
   const marks = {};
-  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 3, leftUnread: 0, unproven: 0 });
-  assert.deepEqual(env.log, ["a", "c", "b"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("open home"));
-  assert.deepEqual(marks, { a: "1", b: "2", c: "3" });
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, leftUnread: 1, unproven: 0 });
+  assert.deepEqual(env.log, ["a", "c"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("open home"));
+  assert.deepEqual(marks, { a: "1", c: "3" });
 });
 
-test("walk: a new text in a conversation already walked is never marked read", async () => {
+test("walk: an unread conversation is collected on the next pass after Scott reads it", async () => {
   const env = walkEnv();
-  assert.deepEqual(await walkHistory(env, CONVS, { a: "1", b: "old", c: "3" }), { opened: 0, leftUnread: 1, unproven: 0 });
+  const marks = { a: "1", c: "3" };
+  await walkHistory(env, CONVS, marks);
   assert.deepEqual(env.log, []);
+  await walkHistory(env, CONVS.map((c) => Object.assign({}, c, { unread: false })), marks);
+  assert.deepEqual(env.log, ["open b", "harvest b", "settle", "open home"]);
 });
 
 test("walk: a conversation the page can't prove is never harvested or marked", async () => {
@@ -903,4 +928,19 @@ test("walk: a conversation that won't open is not harvested or marked, and the e
   await assert.rejects(walkHistory(env, CONVS, marks), /no such row/);
   assert.deepEqual(env.log, ["open home"]);
   assert.deepEqual(marks, {});
+});
+
+test("walk: a text arriving mid-pass keeps its conversation, and the starting one, unopened", async () => {
+  const env = walkEnv({ isUnread: (cid) => cid === "c" || cid === "home" });
+  assert.deepEqual(await walkHistory(env, CONVS, {}), { opened: 1, leftUnread: 2, unproven: 0 });
+  assert.deepEqual(env.log, ["open a", "harvest a", "settle"]);
+});
+
+test("scrapeDiag: an unproven open conversation says why, as a key", () => {
+  assert.equal(scrapeDiag({ unproven: "previous-bubbles" }).openSkipPreviousBubbles, true);
+});
+
+test("messageRow: a bubble the page gave no id is marked weak, one with an id is not", () => {
+  assert.match(messageRow({ cid: "c", body: "ok", index: 0 }, NOW).source_message_id, /^Mc_~/);
+  assert.doesNotMatch(messageRow({ cid: "c", body: "ok", rawId: "x=y" }, NOW).source_message_id, /~/);
 });

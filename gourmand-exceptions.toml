@@ -1487,3 +1487,17 @@ path = "extension/chrome/messages-content.js"
 pattern = "postInboxTruth"
 justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgPaneNote"
+justification = "Pure test seam and exported helper: remembers which bubbles were on screen under the previous conversation. The rule that stops one person's texts being filed under another depends on it, so tests/js/messages.test.js feeds it switch sequences directly, with no browser or clock."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgProvenConv"
+justification = "Pure test seam and exported helper: the whole decision of whether the open conversation is proven, separated from the DOM reads that feed it. Misfiling texts is the worst failure this driver has, so every refusal reason is asserted in isolation by tests/js/messages.test.js."
+classification = "by_design"
