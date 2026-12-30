@@ -545,17 +545,37 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
     );
   }
 
-  function sendSlackReply(draft) {
-    return new Promise(function (resolve) {
+  // Wait until the draft's conversation is open AND its composer is rendered, then call ready(). The
+  // worker navigates the tab to the conversation just before this, and Slack paints it asynchronously,
+  // so we watch the DOM with a MutationObserver -- NOT a page setTimeout, which Chrome throttles to once
+  // a minute in a tab hidden more than five minutes (what stalled Messenger). The worker caps the whole
+  // send at SLACK_SEND_TIMEOUT_MS, so if the conversation never settles this observer simply never fires
+  // ready and the worker fails the send honestly. An onMiss() short-circuits a definite mismatch
+  // (a different workspace) so we fail fast rather than wait out the cap.
+  function waitForSlackReady(draft, ready, onMiss) {
+    function badWorkspace() {
       var ws = workspaceId();
       var name = workspaceName();
-      if (draft.account && ws && name && draft.account !== ws && draft.account !== name) {
-        resolve({ ok: false, error: "a different Slack workspace is open" });
-        return;
-      }
-      // Refuse unless the open page matches the draft's conversation, so we can never post into the
-      // wrong place (see bentoSlackThreadGuard). A channel-thread reply matches the thread-pane root
-      // ts; a DM / group DM / standalone reply matches the open conversation id.
+      return !!(draft.account && ws && name && draft.account !== ws && draft.account !== name);
+    }
+    function isReady() {
+      if (!slackComposer()) return false;
+      // The guard passing means the open page is the draft's conversation (thread-pane root ts, or the
+      // open conversation id); "" == safe to type here.
+      return bentoSlackThreadGuard(draft.slack_channel || "", currentThreadRootTs(), conversationId()) === "";
+    }
+    if (badWorkspace()) { onMiss("a different Slack workspace is open"); return; }
+    if (isReady()) { ready(); return; }
+    var obs = new MutationObserver(function () {
+      if (badWorkspace()) { obs.disconnect(); onMiss("a different Slack workspace is open"); return; }
+      if (isReady()) { obs.disconnect(); ready(); }
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  function composeAndSend(draft, resolve) {
+      // Re-verify the open conversation immediately before typing: the DOM can move between the observer
+      // firing ready and this running, so the guard is the last line of defence against a wrong-place post.
       var guardErr = bentoSlackThreadGuard(
         draft.slack_channel || "", currentThreadRootTs(), conversationId());
       if (guardErr) { resolve({ ok: false, error: guardErr }); return; }
@@ -591,12 +611,17 @@ function bentoSlackRowUnread(className, ariaLabel, hasMarker) {
           }
         }, 900);
       }, 400);
-    });
   }
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_SEND_SLACK") return;
-    sendSlackReply(message.draft || {}).then(function (r) { sendResponse(r); });
+    // Wait for Bento's own navigation to land the draft's conversation + composer (observer-driven),
+    // then type. waitForSlackReady + composeAndSend's re-check are the backstop: we only ever type once
+    // the open page IS the draft's conversation, so a mis-navigation can never post to the wrong place.
+    var draft = message.draft || {};
+    waitForSlackReady(draft,
+      function () { composeAndSend(draft, function (r) { sendResponse(r); }); },
+      function (err) { sendResponse({ ok: false, error: err }); });
     return true; // async response
   });
 

@@ -200,6 +200,8 @@ def test_slack_reply_draft_names_its_conversation_for_the_send_guard(app: BentoA
     )
     assert dm["source"] == "slack"
     assert dm["slack_channel"] == "D0ABC123"
+    # A DM / group DM's conversation id IS the id Bento opens: slack_conv_id mirrors slack_channel.
+    assert dm["slack_conv_id"] == "D0ABC123"
 
     _ingest_slack_thread(app, "1735241234.001200")
     thread = json.loads(
@@ -211,6 +213,40 @@ def test_slack_reply_draft_names_its_conversation_for_the_send_guard(app: BentoA
         ).body
     )
     assert thread["slack_channel"] == "1735241234.001200"
+
+
+def test_slack_channel_reply_draft_carries_the_channel_id_from_the_permalink(app: BentoApp) -> None:
+    # A channel-thread reply's thread_id is the root ts, so Bento can't open the channel from it alone.
+    # The channel id is recovered from the message permalink (…/archives/<CHANNEL>/p<ts>) into
+    # slack_conv_id, so the extension can navigate the Slack tab to the channel thread itself.
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    body = json.dumps(
+        {
+            "account": "workspace",
+            "source": "slack",
+            "messages": [
+                {
+                    "source_message_id": "m-chan",
+                    "subject": "hi",
+                    "source_thread_id": "1735241234.001200",
+                    "ts": 1_700_000_000,
+                    "permalink": "https://acme.slack.com/archives/C0CHAN99/p1735241234001200",
+                },
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    draft = json.loads(
+        app.handle(
+            "POST",
+            "/api/drafts",
+            None,
+            json.dumps({"kind": "reply", "thread_id": "slack:1735241234.001200"}).encode(),
+        ).body
+    )
+    assert draft["slack_channel"] == "1735241234.001200"  # the guard target (root ts)
+    assert draft["slack_conv_id"] == "C0CHAN99"  # the channel to open, from the permalink
 
 
 def test_slack_reply_draft_on_a_derived_thread_has_no_conversation(app: BentoApp) -> None:
@@ -227,6 +263,17 @@ def test_slack_reply_draft_on_a_derived_thread_has_no_conversation(app: BentoApp
     )
     assert draft["source"] == "slack"
     assert draft["slack_channel"] == ""
+    assert draft["slack_conv_id"] == ""  # nothing to open for a synthesised thread
+
+
+def test_slack_conv_from_permalink_helper() -> None:
+    # The permalink->channel-id helper: the /archives/<id>/ segment, or "" when absent/malformed.
+    from bento.webserver._threads import _slack_conv_from_permalink
+
+    assert _slack_conv_from_permalink("https://acme.slack.com/archives/C0CHAN99/p1735241234001200") == "C0CHAN99"
+    assert _slack_conv_from_permalink("https://acme.slack.com/archives/C0CHAN99") == "C0CHAN99"  # no trailing slash
+    assert _slack_conv_from_permalink("https://acme.slack.com/team/U123") == ""  # no /archives/ segment
+    assert _slack_conv_from_permalink("") == ""
 
 
 def _slack_thread_unread(app: BentoApp, thread_id: str) -> bool:

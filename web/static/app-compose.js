@@ -42,7 +42,7 @@
     const chat = bentoIsChatSource(d.source);
     // Slack posts into the open thread via the Slack tab; Messages and Messenger are read-only and never send.
     editorStatus.textContent = d.source === "slack"
-      ? "Open this Slack thread in your Slack tab, then Send."
+      ? "Send posts straight into the Slack conversation."
       : d.source === "messages"
         ? "Messages is read-only — you can't send texts from Bento."
         : d.source === "messenger"

@@ -386,6 +386,28 @@ test("a message of another type never hits the slack-unread endpoint", async () 
   assert.deepEqual(slackUnreadCalls(calls), []);
 });
 
+test("slackDeepLink: a DM/group DM opens its conversation", () => {
+  const worker = loadWorker([], {});
+  assert.equal(
+    worker.slackDeepLink("T0TEAM", { slack_conv_id: "D0ABC123", slack_channel: "D0ABC123" }),
+    "https://app.slack.com/client/T0TEAM/D0ABC123"
+  );
+});
+
+test("slackDeepLink: a channel thread opens the thread pane (channel + root ts)", () => {
+  const worker = loadWorker([], {});
+  assert.equal(
+    worker.slackDeepLink("T0TEAM", { slack_conv_id: "C0CHAN99", slack_channel: "1735241234.001200" }),
+    "https://app.slack.com/client/T0TEAM/C0CHAN99/thread/C0CHAN99-1735241234.001200"
+  );
+});
+
+test("slackDeepLink: no link without a team or a conversation id (so we never guess a target)", () => {
+  const worker = loadWorker([], {});
+  assert.equal(worker.slackDeepLink("", { slack_conv_id: "D0ABC123" }), "");
+  assert.equal(worker.slackDeepLink("T0TEAM", { slack_channel: "1735241234.001200" }), "");
+});
+
 // A worker with no Gmail tabs and one Slack tab, recording which message types the Slack tab is sent.
 // Lets us assert whether syncInboxes pokes the read-only Slack web-API backfill (BENTO_SLACK_BACKFILL).
 // The Slack DOM scrape only sees the open conversation, so a sweep that skipped the backfill left Slack

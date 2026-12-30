@@ -88,6 +88,10 @@ const SENDS_PENDING_ACCOUNTS_PATH = "/api/sends/pending-accounts";
 const SENDS_PENDING_PATH = "/api/sends/pending";
 // One Gmail send: open the thread or compose, fill it, send, and wait for Gmail to confirm.
 const GMAIL_SEND_TIMEOUT_MS = 60000;
+// A Slack send must confirm (composer cleared, or an explicit failure) within this window. The content
+// script's send is best-effort and can hang if the tab never answers; without this the draft sits in
+// 'sending' until the server's 10-min reclaim and no failure is ever surfaced (SL-16).
+const SLACK_SEND_TIMEOUT_MS = 30000;
 const SENDS_REPORT_PATH = "/api/sends/report";
 
 const BODIES_PENDING_ACCOUNTS_PATH = "/api/bodies/pending-accounts";
@@ -797,38 +801,108 @@ function runSlackBackfill() {
   });
 }
 
-// Send one Slack draft through an open Slack tab's composer (best-effort, verifies, fails safe).
-function sendSlackDraft(draft) {
+// The Slack web-client deep link for a draft's conversation: a channel thread opens the thread pane
+// (/client/<team>/<channel>/thread/<channel>-<rootTs>), a DM/group DM opens the conversation
+// (/client/<team>/<conv>). "" when we can't build one (no team, or no conv id on the draft).
+function slackDeepLink(team, draft) {
+  const conv = draft.slack_conv_id || "";
+  if (!team || !conv) return "";
+  const base = "https://app.slack.com/client/" + team + "/" + conv;
+  const want = draft.slack_channel || "";
+  const isRootTs = /^\d+\.\d+$/.test(want);
+  return isRootTs ? base + "/thread/" + conv + "-" + want : base;
+}
+
+// Navigate a tab to url and resolve once it finishes loading (or on a lastError). Bounded by the
+// caller's overall send timeout, so no watchdog of its own.
+function navigateTab(tabId, url) {
   return new Promise((resolve) => {
-    chrome.tabs.query({ url: SLACK_MATCH }, (tabs) => {
-      if (chrome.runtime.lastError || !tabs || !tabs.length) {
-        resolve({ ok: false, error: "no open Slack tab" });
-        return;
+    function onUpdated(id, info) {
+      if (id === tabId && info.status === "complete") {
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        resolve();
       }
-      const tabId = tabs[0].id;
-      chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (resp) => {
-        if (chrome.runtime.lastError || !resp) {
-          // Inject and retry once.
-          chrome.scripting.executeScript(
-            { target: { tabId: tabId }, files: ["common.js", "slack-content.js"] },
-            () => {
-              if (chrome.runtime.lastError) {
-                resolve({ ok: false, error: "Slack tab unreachable" });
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.update(tabId, { url: url }, () => {
+      if (chrome.runtime.lastError) {
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        resolve();
+      }
+    });
+  });
+}
+
+// Ask a Slack tab's content script to send the draft, injecting the scripts first if the tab predates
+// them. Resolves {ok, error}; {ok:false} with a reason on any miss (never throws). The content script
+// waits for the composer to settle (MutationObserver, not a page timer Chrome would throttle in a
+// hidden tab) and guards the open conversation before it types, so this never posts to the wrong place.
+function slackSendViaTab(tabId, draft) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (resp) => {
+      if (chrome.runtime.lastError || !resp) {
+        chrome.scripting.executeScript(
+          { target: { tabId: tabId }, files: ["common.js", "slack-content.js"] },
+          () => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: "Slack tab unreachable" });
+              return;
+            }
+            chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (r2) => {
+              if (chrome.runtime.lastError || !r2) {
+                resolve({ ok: false, error: "no response from Slack tab" });
                 return;
               }
-              chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (r2) => {
-                if (chrome.runtime.lastError || !r2) {
-                  resolve({ ok: false, error: "no response from Slack tab" });
-                  return;
-                }
-                resolve({ ok: !!r2.ok, error: r2.error || "" });
-              });
-            }
-          );
+              resolve({ ok: !!r2.ok, error: r2.error || "" });
+            });
+          }
+        );
+        return;
+      }
+      resolve({ ok: !!resp.ok, error: resp.error || "" });
+    });
+  });
+}
+
+// Send one Slack draft (best-effort, verifies, fails safe). Bento opens the draft's conversation in the
+// Slack tab itself -- Scott never pre-opens a thread -- then drives the composer, then returns the tab
+// to where he was. A send that does not confirm within SLACK_SEND_TIMEOUT_MS fails honestly back to a
+// draft with a reason, so a silent hang can never strand it in 'sending' (SL-16).
+function sendSlackDraft(draft) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: "Slack send timed out; check Slack before retrying" }), SLACK_SEND_TIMEOUT_MS);
+    chrome.tabs.query({ url: SLACK_MATCH }, async (tabs) => {
+      try {
+        if (chrome.runtime.lastError || !tabs || !tabs.length) {
+          finish({ ok: false, error: "no open Slack tab" });
           return;
         }
-        resolve({ ok: !!resp.ok, error: resp.error || "" });
-      });
+        const tab = tabs[0];
+        const tabId = tab.id;
+        const priorUrl = tab.url || "";
+        const team = (priorUrl.match(/\/client\/(T[A-Z0-9]+)/i) || [])[1] || "";
+        const openConv = (priorUrl.match(/\/client\/[^/]+\/([A-Z0-9]+)/i) || [])[1] || "";
+        const target = slackDeepLink(team, draft);
+        // Open the conversation ourselves when we can and it isn't already the open one. If we can't
+        // build a deep link (no team/conv), fall through to the guard, which fails safe.
+        const navigated = !!target && draft.slack_conv_id && openConv !== draft.slack_conv_id;
+        if (navigated) await navigateTab(tabId, target);
+        const r = await slackSendViaTab(tabId, draft);
+        finish(r);
+        // Return the tab to where Scott was, best-effort, after we've answered (never blocks the send).
+        if (navigated && priorUrl) {
+          chrome.tabs.update(tabId, { url: priorUrl }, () => { void chrome.runtime.lastError; });
+        }
+      } catch (e) {
+        finish({ ok: false, error: "Slack send failed: " + (e && e.message ? e.message : String(e)) });
+      }
     });
   });
 }

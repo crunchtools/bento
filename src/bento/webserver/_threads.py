@@ -59,6 +59,19 @@ else:
     _Base = object
 
 
+def _slack_conv_from_permalink(permalink: str) -> str:
+    """The Slack channel id out of a message permalink (``…/archives/<CHANNEL>/p<ts>``), or '' if the
+    URL has no ``/archives/<id>/`` segment. Used to recover the channel to open for a channel-thread
+    reply, whose thread_id carries only the root ts."""
+    marker = "/archives/"
+    i = permalink.find(marker)
+    if i < 0:
+        return ""
+    rest = permalink[i + len(marker) :]
+    j = rest.find("/")
+    return rest[:j] if j >= 0 else rest
+
+
 class ThreadsMixin(_Base):
     """Threads, messages, drafts, newsletters/nuggets, folders, labels, and snooze."""
 
@@ -490,6 +503,7 @@ class ThreadsMixin(_Base):
         # The extension guard matches the open thread-pane root (ts) or the open conversation (id). A
         # derived/placeholder id ("slack:derived:…") is not a real conversation, so it stays empty.
         slack_channel = ""
+        slack_conv_id = ""
         slack_prefix = "slack:"
         if (
             detail.source == "slack"
@@ -497,10 +511,19 @@ class ThreadsMixin(_Base):
             and not thread_id.startswith(slack_prefix + "derived:")
         ):
             slack_channel = thread_id[len(slack_prefix) :]
+            # The conversation id Bento navigates the Slack tab to. A DM / group DM's slack_channel
+            # already IS the conversation id (C/D/G…); a channel thread's is the root ts (holds a "."),
+            # so recover the channel id from a message permalink (…/archives/<CHANNEL>/p<ts>).
+            if "." in slack_channel:
+                perma = next((m.permalink for m in messages if m.permalink), "")
+                slack_conv_id = _slack_conv_from_permalink(perma)
+            else:
+                slack_conv_id = slack_channel
         fields: dict[str, str] = {
             "account": account,
             "gmail_thread_id": gmail_tid,
             "slack_channel": slack_channel,
+            "slack_conv_id": slack_conv_id,
             "source": detail.source,
         }
         if kind in ("reply", "reply_all"):
@@ -539,6 +562,7 @@ class ThreadsMixin(_Base):
             thread_id=thread_id,
             gmail_thread_id=pre.get("gmail_thread_id", ""),
             slack_channel=pick("slack_channel"),
+            slack_conv_id=pre.get("slack_conv_id", ""),
             to_addr=pick("to"),
             cc_addr=pick("cc"),
             subject=pick("subject"),

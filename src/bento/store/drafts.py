@@ -44,6 +44,7 @@ class DraftsMixin(_Base):
         thread_id: str = "",
         gmail_thread_id: str = "",
         slack_channel: str = "",
+        slack_conv_id: str = "",
         to_addr: str = "",
         cc_addr: str = "",
         subject: str = "",
@@ -57,8 +58,8 @@ class DraftsMixin(_Base):
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
-                " slack_channel, to_addr, cc_addr, subject, body, state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
                     account,
                     source,
@@ -66,6 +67,7 @@ class DraftsMixin(_Base):
                     thread_id,
                     gmail_thread_id,
                     slack_channel,
+                    slack_conv_id,
                     to_addr,
                     cc_addr,
                     subject,
@@ -239,14 +241,15 @@ class DraftsMixin(_Base):
     def accounts_with_pending_sends(self) -> list[str]:
         """Accounts with a queued send, so the extension opens a tab only where there's a send. First,
         a send handed out longer than SEND_REPORT_TIMEOUT ago with no report fails back to a draft,
-        telling Scott to check Gmail's Sent before retrying."""
+        telling Scott to check whether it was actually sent before retrying (source-agnostic: Gmail's
+        Sent, or the Slack conversation)."""
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
         with self._lock:
             self._conn.execute(
                 "UPDATE drafts SET state = 'draft', result = ?, updated_at = ?"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
-                    "no report from the extension; check Gmail's Sent before retrying",
+                    "no report from the extension; check whether it was sent before retrying",
                     datetime.now(UTC).isoformat(),
                     cutoff,
                 ),
@@ -268,6 +271,7 @@ class DraftsMixin(_Base):
             "thread_id": str(row["thread_id"]),
             "gmail_thread_id": str(row["gmail_thread_id"]),
             "slack_channel": str(row["slack_channel"]),
+            "slack_conv_id": str(row["slack_conv_id"]),
             "to": str(row["to_addr"]),
             "cc": str(row["cc_addr"]),
             "subject": str(row["subject"]),

@@ -1,0 +1,2 @@
+Fixed
+Sending a Slack reply from Bento now just works: Bento opens the right conversation in your Slack tab itself, posts, and returns the tab to where you were — you no longer have to open the thread in Slack first. A send that doesn't confirm within 30 seconds fails back to a draft with a reason instead of sitting silently, and a channel thread's "Mark unread" is greyed with a note (Slack only reports read state for DMs and group DMs, so Bento can't mark a channel unread).

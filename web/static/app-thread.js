@@ -674,6 +674,13 @@
     const threadSource = (currentThread && (currentThread.source
       || (currentThread.messages || []).map(function (m) { return m && m.source; }).find(Boolean))) || "gmail";
     const isGmailThread = !bentoIsChatSource(threadSource);
+    // A Slack CHANNEL thread (chip "#…"): Slack reports read state to Bento only for DMs and group DMs
+    // (via the sidebar), never per channel, so Bento can't keep a channel's unread in step with Slack.
+    // Mark-unread is therefore greyed with that reason for channels, rather than setting a local-only
+    // unread Slack would never confirm (item 6: grey with a reason, don't fake it).
+    const threadChip = (currentThread && (currentThread.chip
+      || (currentThread.messages || []).map(function (m) { return m && m.chip; }).find(Boolean))) || "";
+    const isSlackChannel = threadSource === "slack" && threadChip.charAt(0) === "#";
     // Primary actions: always visible, even on the narrowest phone (Gmail-app style).
     left.appendChild(act("archive", "Archive", function () {
       if (tid) { doThreadAction("archive", [tid]); exitThread(); }
@@ -681,9 +688,11 @@
     left.appendChild(act("delete", "Delete", function () {
       if (tid) { doThreadAction("trash", [tid]); exitThread(); }
     }));
-    left.appendChild(act("unread", "Mark unread", function () {
-      if (tid) { doThreadAction("unread", [tid]); exitThread(); }
-    }));
+    left.appendChild(act("unread", "Mark unread",
+      isSlackChannel ? null : function () {
+        if (tid) { doThreadAction("unread", [tid]); exitThread(); }
+      },
+      "", isSlackChannel ? "Slack only reports read state for DMs and group DMs, so Bento can't mark a channel unread" : ""));
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       // Report spam is a real Gmail action (mirrors ^s / drops ^i); for a chat source it is greyed

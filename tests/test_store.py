@@ -2236,6 +2236,27 @@ def _queued_draft(store: Store) -> int:
     return int(draft["id"])
 
 
+def test_slack_draft_round_trips_its_conversation_id(store: Store) -> None:
+    # slack_conv_id (the conversation the extension opens) round-trips through create/get and reaches
+    # the extension via pending_sends, distinct from slack_channel (the guard target).
+    draft = store.create_draft(
+        "workspace",
+        "slack",
+        "reply",
+        thread_id="slack:1735241234.001200",
+        slack_channel="1735241234.001200",
+        slack_conv_id="C0CHAN99",
+        body="Thanks",
+    )
+    assert store.get_draft(draft["id"])["slack_conv_id"] == "C0CHAN99"
+    token = store.arm_draft(draft["id"])
+    assert token is not None
+    store.send_draft(draft["id"], token)
+    [send] = store.pending_sends("workspace")
+    assert send["slack_conv_id"] == "C0CHAN99"
+    assert send["slack_channel"] == "1735241234.001200"
+
+
 def test_requeued_send_goes_back_in_the_queue_without_a_failure(store: Store) -> None:
     draft_id = _queued_draft(store)
     [send] = store.pending_sends(_RH)
@@ -2269,7 +2290,7 @@ def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
     draft = store.get_draft(draft_id)
     assert draft is not None
     assert draft["state"] == "draft"
-    assert "check Gmail's Sent" in draft["result"]
+    assert "check whether it was sent" in draft["result"]
 
 
 # ---- Gmail labels flowing back into Bento -------------------------------------------------
