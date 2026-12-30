@@ -779,6 +779,16 @@ test("proveOpenThread: nothing is proven without a current row, a row name, or a
   assert.equal(proveOpenThread({ currentCid: "S", rowName: "Scott McCarty", logName: "" }), "");
 });
 
+test("proveOpenThread: an unnamed group is proven by its member list, joined either way (a2795)", () => {
+  const prove = (rowName, logName) => proveOpenThread({ currentCid: "G", rowName, logName });
+  assert.equal(prove("Ann, Bob, Cy", "Ann, Bob and Cy"), "G");
+  assert.equal(prove("Ann, Bob", "Ann and Bob"), "G");
+  assert.equal(prove("Ann, Bob, Cy", "Ann, Bob, and Cy"), "G");
+  assert.equal(prove("Ann, Bob, Cy", "Ann, Bob and Dee"), ""); // another group, mid-switch
+  assert.equal(prove("Ann, Bob, Cy", "Ann and Bob"), "");
+  assert.equal(prove("Ann", "Ann and Bob"), "");
+});
+
 test("proveOpenThread: a prefix is not proof -- 'Ann' never proves 'Anna' (r5090524136)", () => {
   assert.equal(proveOpenThread({ currentCid: "A", rowName: "Ann", logName: "Anna" }), "");
   assert.equal(proveOpenThread({ currentCid: "A", rowName: "Anna", logName: "Ann" }), "");

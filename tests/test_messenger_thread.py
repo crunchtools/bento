@@ -745,3 +745,12 @@ def test_media_is_kept_cleaned_and_survives_a_thinner_scrape(store: Store) -> No
         {"kind": "link", "url": "https://example.com/a", "title": "A page"},
         {"kind": "link", "url": "", "title": "bad"},
     )
+
+
+def test_a_share_read_before_its_card_drew_never_loses_the_stored_link(store: Store) -> None:
+    line = "One rich content attachment attached"
+    early = replace(_msgr_bubble("42", "M42_s", line), media=({"kind": "link", "url": "", "title": ""},))
+    link = {"kind": "link", "url": "https://example.com/a", "title": "A page"}
+    for media, stored in ((early.media, early.media), ((link,), (link,)), (early.media, (link,))):
+        store.upsert_messages("", [replace(early, media=media)])
+        assert store.get_thread("messenger:42").messages[0].media == stored

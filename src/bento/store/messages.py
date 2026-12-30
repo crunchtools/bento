@@ -488,8 +488,9 @@ class MessagesMixin(_Base):
                 # quoted-reply reference the open-thread harvest captured.
                 reply_to = message.reply_to or (str(existing["reply_to"] or "") if existing is not None else "")
                 media = json.dumps(message.media, ensure_ascii=False) if message.media else ""
-                if not media and existing is not None:
-                    media = str(existing["media"] or "")
+                # A bubble read before its card drew names the kind alone; that never replaces a stored link.
+                if existing is not None and not any(item["url"] or item["title"] for item in message.media):
+                    media = str(existing["media"] or "") or media
                 self._conn.execute(
                     """
                     INSERT INTO messages (

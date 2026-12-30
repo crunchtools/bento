@@ -325,6 +325,9 @@ function bentoMsgrProveOpenThread(facts) {
   var row = rawRow.replace(/(?:…|\.\.\.)$/, "").trim().toLowerCase();
   if (!log || !row) return "";
   if (log === row) return cid;
+  // An unnamed group is its member list, which the row joins with commas ("Ann, Bob, Cy") and the log ends with
+  // "and" ("Ann, Bob and Cy") (live DOM, a2795). The same names in the same order are still required.
+  if (row.indexOf(", ") !== -1 && log.replace(/,? and (?!.* and )/, ", ") === row) return cid;
   return truncated && log.indexOf(row) === 0 ? cid : "";
 }
 

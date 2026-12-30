@@ -187,6 +187,8 @@ function rowSignature(source, msg) {
   if (source === "messages") {
     parts.push(msg.from_address || "", msg.unread ? "unread" : "", JSON.stringify(msg.reactions || []));
   }
+  // A share's card can draw after its bubble was first read; the row goes again once its link is there (a2795).
+  if (source === "messenger") parts.push(JSON.stringify(msg.media || []));
   return parts.join("|");
 }
 
