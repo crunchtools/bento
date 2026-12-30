@@ -6,7 +6,7 @@ Two defects Scott saw on live group threads, fixed here:
 * a conversation's list-summary row ("messenger:L…") double-rendered as a message card beside the real
   bubbles ("messenger:M…"), and even showed a reaction-preview ("X reacted to a message") as a message;
 * the thread title read the chip-folded, comma-split, duplicated member list and the latest preview line
-  ("Group DM: Rich, Uzoma, Chuck, Rich … — Uzoma: <preview>"), and the group's own name leaked in as a
+  ("Group DM: Kim, Dana, Lee, Kim … — Dana: <preview>"), and the group's own name leaked in as a
   participant.
 
 A list row is now the conversation's summary only: when the thread has real bubbles it is dropped from
@@ -77,17 +77,15 @@ def test_named_group_titles_from_the_header_name_not_the_preview(store: Store) -
     store.upsert_messages(
         "",
         [
-            _summary(cid, conv="tripartite talks", from_name="tripartite talks", subject="Tom: still, the film"),
-            _bubble("m1", cid=cid, conv="tripartite talks", from_name="Tom", subject="still, the film"),
-            _bubble(
-                "m2", cid=cid, conv="tripartite talks", from_name="Tom", own=True, subject="They're definitely weird"
-            ),
+            _summary(cid, conv="planning talks", from_name="planning talks", subject="Tom: still on for lunch"),
+            _bubble("m1", cid=cid, conv="planning talks", from_name="Tom", subject="still on for lunch"),
+            _bubble("m2", cid=cid, conv="planning talks", from_name="Tom", own=True, subject="sounds good to me"),
         ],
     )
     detail = store.get_thread(f"messenger:{cid}")
     assert detail is not None
     # the title is the header name, not "Group DM: … — <preview>"
-    assert detail.title == "tripartite talks"
+    assert detail.title == "planning talks"
     # participants are the distinct senders, never the group name itself
     assert detail.participants == ("Tom", "me")
     # the list-summary row is gone from the cards: only the two real bubbles remain
@@ -96,44 +94,44 @@ def test_named_group_titles_from_the_header_name_not_the_preview(store: Store) -
 
 
 def test_unnamed_group_titles_from_its_member_list_name_and_drops_reaction_preview(store: Store) -> None:
-    cid = "1708853733082144"
-    conv = "Uzoma, Chuck, Rich"
+    cid = "1000000000000004"
+    conv = "Dana, Lee, Kim"
     store.upsert_messages(
         "",
         [
             # a reaction-preview summary row that must NEVER become a message card
-            _summary(cid, conv=conv, from_name=conv, subject="Uzoma reacted to a message"),
-            _bubble("m1", cid=cid, conv=conv, from_name="Uzoma", subject="Rubio has the votes"),
+            _summary(cid, conv=conv, from_name=conv, subject="Dana reacted to a message"),
+            _bubble("m1", cid=cid, conv=conv, from_name="Dana", subject="lunch at noon works"),
         ],
     )
     detail = store.get_thread(f"messenger:{cid}")
     assert detail is not None
     assert detail.title == conv  # the member-list name is the header name
-    assert detail.participants == ("Uzoma",)  # deduped senders, no group name, no comma-split dupes
+    assert detail.participants == ("Dana",)  # deduped senders, no group name, no comma-split dupes
     assert len(detail.messages) == 1  # the reaction-preview summary is not a card
     assert detail.messages[0].message_id == f"messenger:M{cid}_m1"
 
 
 def test_group_participants_fold_first_names_into_full_names_and_drop_blanks(store: Store) -> None:
-    # A bubble names the sender by first name ("Michael"); the title names them in full
-    # ("Michael Ellek"). The raw distinct set used to show both, plus an empty entry for a blank
-    # sender -- "Michael, Michael Ellek", "Uzoma,, Uzoma, …". Fold and drop the blanks.
+    # A bubble names the sender by first name ("Casey"); the title names them in full
+    # ("Casey Morgan"). The raw distinct set used to show both, plus an empty entry for a blank
+    # sender -- "Casey, Casey Morgan", "Dana,, Dana, …". Fold and drop the blanks.
     cid = "3003"
     conv = "weekend crew"
     store.upsert_messages(
         "",
         [
-            _summary(cid, conv=conv, from_name=conv, subject="Michael: lunch?"),
-            _bubble("m1", cid=cid, conv=conv, from_name="Michael"),
-            _bubble("m2", cid=cid, conv=conv, from_name="Michael Ellek"),
-            _bubble("m3", cid=cid, conv=conv, from_name="Andrew Holland"),
-            _bubble("m4", cid=cid, conv=conv, from_name="Andrew"),
+            _summary(cid, conv=conv, from_name=conv, subject="Casey: lunch?"),
+            _bubble("m1", cid=cid, conv=conv, from_name="Casey"),
+            _bubble("m2", cid=cid, conv=conv, from_name="Casey Morgan"),
+            _bubble("m3", cid=cid, conv=conv, from_name="Robin Hayes"),
+            _bubble("m4", cid=cid, conv=conv, from_name="Robin"),
             _bubble("m5", cid=cid, conv=conv, from_name="   "),  # a blank sender -> no empty entry
         ],
     )
     detail = store.get_thread(f"messenger:{cid}")
     assert detail is not None
-    assert detail.participants == ("Michael Ellek", "Andrew Holland")
+    assert detail.participants == ("Casey Morgan", "Robin Hayes")
     assert "" not in detail.participants
 
 
@@ -159,21 +157,21 @@ def test_dm_participants_keep_the_contact_even_when_only_the_first_name_shows(st
 
 def test_inbox_list_row_participants_fold_and_drop_the_conversation_name(store: Store) -> None:
     # The inbox name column used the generic path, which showed the L-row's sender (the conversation
-    # name) and the un-folded first names: "Tom, Kirk, tripartite, tripartite talks, me". Fold there too.
+    # name) and the un-folded first names: "Tom, Max, planning, planning talks, me". Fold there too.
     cid = "5005"
-    conv = "tripartite talks"
+    conv = "planning talks"
     store.upsert_messages(
         "",
         [
             _summary(cid, conv=conv, from_name=conv, subject="Tom: hi"),
             _bubble("m1", cid=cid, conv=conv, from_name="Tom"),
-            _bubble("m2", cid=cid, conv=conv, from_name="Kirk"),
-            _bubble("m3", cid=cid, conv=conv, from_name="tripartite"),  # folds into "tripartite talks"
+            _bubble("m2", cid=cid, conv=conv, from_name="Max"),
+            _bubble("m3", cid=cid, conv=conv, from_name="planning"),  # folds into "planning talks"
             _bubble("m4", cid=cid, conv=conv, from_name="Tom", own=True),
         ],
     )
     row = store.list_threads()[0]
-    assert row.participants == ("Tom", "Kirk", "me")  # no conversation name, no first-name echo
+    assert row.participants == ("Tom", "Max", "me")  # no conversation name, no first-name echo
 
 
 def test_summary_row_is_kept_as_the_card_when_the_thread_has_no_bubbles(store: Store) -> None:
@@ -345,10 +343,10 @@ def test_ingest_refuses_a_reprefixed_bubble_suffix_from_another_thread(store: St
     # "M<self>_dup" is stored again as "M<group>_dup". Comparing whole message_ids never collides (194 rows got
     # through that way); comparing the suffix does. The real thread holds it first, so the re-prefixed copy and
     # its whole batch are refused, and the group stays clean.
-    real, group = "2037897640481096", "9348360808521488"
+    real, group = "1000000000000001", "1000000000000002"
     store.upsert_messages("", [_bubble("dup", cid=real, conv="Scott McCarty", from_name="me", own=True)])
-    reprefixed = _bubble("dup", cid=group, conv="MOTO FOOLS", from_name="me", own=True)  # same suffix, wrong thread
-    good = _bubble("g1", cid=group, conv="MOTO FOOLS", from_name="Tom")  # a genuine group bubble in the batch
+    reprefixed = _bubble("dup", cid=group, conv="BOOK CLUB", from_name="me", own=True)  # same suffix, wrong thread
+    good = _bubble("g1", cid=group, conv="BOOK CLUB", from_name="Tom")  # a genuine group bubble in the batch
     store.upsert_messages("", [reprefixed, good])
     detail_group = store.get_thread(f"messenger:{group}")
     assert detail_group is None or len(detail_group.messages) == 0  # whole batch refused; nothing under the group
@@ -391,7 +389,7 @@ def test_messenger_self_chat_marks_own_lines_as_addressed_to_me(store: Store) ->
     )
     assert store.self_identity()["name"] == "Scott McCarty"
 
-    selfcid = "2037897640481096"  # his self-chat: every message is his own, named like him
+    selfcid = "1000000000000001"  # his self-chat: every message is his own, named like him
     line = _bubble("s1", cid=selfcid, conv="Scott McCarty", from_name="me", own=True)
     store.upsert_messages("", [replace(line, source_message_id=f"L{selfcid}"), line])
     own = store._conn.execute(
@@ -434,7 +432,7 @@ def test_self_chat_archived_then_re_ingested_is_not_dragged_back_into_the_inbox(
             )
         ],
     )
-    cid = "2037897640481096"
+    cid = "1000000000000001"
     tid = f"messenger:{cid}"
     line = _bubble("s1", cid=cid, conv="Scott McCarty", from_name="me", own=True)
     row = replace(line, source_message_id=f"L{cid}")
@@ -698,17 +696,17 @@ def _thread_unread(store: Store, cid: str) -> bool:
 
 
 def test_a_self_reply_clears_a_thread_an_incoming_message_left_unread(store: Store) -> None:
-    cid = "6923209671105058"  # Scott's chat with Michael Gorman (the live bug)
+    cid = "1000000000000006"  # an ordinary one-to-one chat
     store.upsert_messages(
         "",
         [
-            _list_row(cid, who="Michael Gorman", subject="you around?", ts=_PAST_TS, unread=True),
-            _incoming(cid, "1", who="Michael Gorman", subject="you around?", ts=_PAST_TS, unread=True),
+            _list_row(cid, who="Drew Palmer", subject="you around?", ts=_PAST_TS, unread=True),
+            _incoming(cid, "1", who="Drew Palmer", subject="you around?", ts=_PAST_TS, unread=True),
         ],
     )
     assert _thread_unread(store, cid) is True  # an incoming message lit it
     # Scott replies in Messenger: his own bubble lands newest. Rule 1: the thread is read for him now.
-    store.upsert_messages("", [_own_reply(cid, "2", to="Michael Gorman", subject="yep", ts=_PAST_TS + 60)])
+    store.upsert_messages("", [_own_reply(cid, "2", to="Drew Palmer", subject="yep", ts=_PAST_TS + 60)])
     assert _thread_unread(store, cid) is False
 
 

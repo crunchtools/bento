@@ -250,7 +250,7 @@ function bentoMsgrParseConvHeader(label) {
   if (s.indexOf(about) === 0) {
     var raw = s.slice(about.length).trim();
     // An UNNAMED group uses the SAME "information about" prefix as a 1:1 DM, but names MULTIPLE members
-    // (comma-separated: "Kurt, Rich, Uzoma, …"); a 1:1 names one person. So a comma in the "about" name is
+    // (comma-separated: "Ira, Kim, Dana, …"); a 1:1 names one person. So a comma in the "about" name is
     // the group signal that the prefix alone misses -- the a2795 QE "group badged DM" bug. The stand-in
     // "a participant" (Messenger's label for a member it won't name) is stripped from the stored name.
     var isGroup = raw.indexOf(",") >= 0;
@@ -444,7 +444,7 @@ function bentoMsgrPickText(spanTexts, name, whenText, nowDate) {
 
 // A conversation name cleaned for storage: the accessible label with a trailing time/age token stripped,
 // NEVER comma-split. The old read took the first comma segment, which truncated group names to their
-// first member ("MOTO", "Nathan,") -- a2795 bug 3. The whole label is the conversation title (a group's
+// first member ("TRIPS", "Alex,") -- a2795 bug 3. The whole label is the conversation title (a group's
 // full member list or its name); only a trailing "… 1w"/"… 2:47 PM" tag is removed. Pure.
 function bentoMsgrCleanName(label, whenText) {
   var s = (label || "").replace(/\s+/g, " ").trim();
@@ -1182,7 +1182,7 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // The conversation name for a row: its aria-label (the accessible conversation title) with a trailing
   // time/age token stripped, NEVER comma-split -- splitting truncated group member lists to one name
-  // ("MOTO", "Nathan,") -- a2795 bug 3. Falls back to the FIRST dir="auto" span that is not a bare time
+  // ("TRIPS", "Alex,") -- a2795 bug 3. Falls back to the FIRST dir="auto" span that is not a bare time
   // label when there is no aria-label. ``wt`` is the row's already-read time, stripped off the label.
   function rowName(row, link, wt) {
     var label = attr(link, "aria-label") || attr(row, "aria-label");

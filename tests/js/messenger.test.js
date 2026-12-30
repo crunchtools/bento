@@ -344,13 +344,13 @@ test("messageRow: an incoming bubble carries the sender as its from_address, nev
   // The list preview has no reliable sender (left blank), but an OPEN-thread bubble parses one from its own
   // accessible label -- so it must name who sent it. A group bubble carries the member; a 1:1 the other party.
   const member = messageRow(
-    { cid: "c1", body: "who's in?", sender: "Tom Baker", convName: "MOTO Riders", group: true, rawId: "r1" }, NOW);
-  assert.equal(member.from_address, "Tom Baker"); // the member, not the group
+    { cid: "c1", body: "who's in?", sender: "Toby Baker", convName: "TRIPS Riders", group: true, rawId: "r1" }, NOW);
+  assert.equal(member.from_address, "Toby Baker"); // the member, not the group
   const oneToOne = messageRow(
-    { cid: "c1", body: "hey", convName: "Michael Gorman", rawId: "r2" }, NOW);
-  assert.equal(oneToOne.from_address, "Michael Gorman"); // falls back to the conversation party in a 1:1
+    { cid: "c1", body: "hey", convName: "Drew Palmer", rawId: "r2" }, NOW);
+  assert.equal(oneToOne.from_address, "Drew Palmer"); // falls back to the conversation party in a 1:1
   // Scott's own send is still "self", never the conv name.
-  const mine = messageRow({ cid: "c1", body: "yo", sender: "You", convName: "Michael Gorman", rawId: "r3" }, NOW);
+  const mine = messageRow({ cid: "c1", body: "yo", sender: "You", convName: "Drew Palmer", rawId: "r3" }, NOW);
   assert.equal(mine.from_address, "self");
 });
 
@@ -642,7 +642,7 @@ test("pickText: drops the name and the age, keeps the real preview", () => {
   // a real preview span survives alongside the name and age spans
   assert.equal(pickText(["Full Name", "see you soon", "1w"], "Full Name", "1w", NOW), "see you soon");
   // a preview that itself contains a colon is untouched when it is not the name
-  assert.equal(pickText(["Alice: let's ride"], "MOTO Riders", "5d", NOW), "Alice: let's ride");
+  assert.equal(pickText(["Alice: let's ride"], "TRIPS Riders", "5d", NOW), "Alice: let's ride");
   // nothing but a name and a time -> "" (no bogus snippet)
   assert.equal(pickText(["Full Name", "1w"], "Full Name", "1w", NOW), "");
 });
@@ -650,17 +650,17 @@ test("pickText: drops the name and the age, keeps the real preview", () => {
 // ---- bug 3: the full conversation name, groups not truncated -----------------------------------
 
 test("cleanName: keeps the whole name (groups not truncated) and strips a trailing age", () => {
-  assert.equal(cleanName("MOTO, Trip Planning, Riders", "5d"), "MOTO, Trip Planning, Riders");
-  assert.equal(cleanName("Nathan Rodriguez", "1w"), "Nathan Rodriguez");
-  assert.equal(cleanName("Nathan Rodriguez 1w", "1w"), "Nathan Rodriguez"); // trailing age tag removed
-  assert.equal(cleanName("Michael Ellek — 9m", "9m"), "Michael Ellek"); // the title's age suffix removed
+  assert.equal(cleanName("TRIPS, Trip Planning, Riders", "5d"), "TRIPS, Trip Planning, Riders");
+  assert.equal(cleanName("Alex Morales", "1w"), "Alex Morales");
+  assert.equal(cleanName("Alex Morales 1w", "1w"), "Alex Morales"); // trailing age tag removed
+  assert.equal(cleanName("Casey Morgan — 9m", "9m"), "Casey Morgan"); // the title's age suffix removed
 });
 
 test("listRow: stores the full group name (the builder sanitises it too, no truncation)", () => {
-  const grp = listRow({ cid: "c1", name: "MOTO, Trip Planning, Riders", snippet: "who's in?", whenText: "5d" }, NOW);
-  assert.equal(grp.from_name, "MOTO, Trip Planning, Riders"); // not cut to "MOTO"
-  const tagged = listRow({ cid: "c1", name: "Nathan Rodriguez 1w", snippet: "hey", whenText: "1w" }, NOW);
-  assert.equal(tagged.from_name, "Nathan Rodriguez"); // trailing age stripped at the builder
+  const grp = listRow({ cid: "c1", name: "TRIPS, Trip Planning, Riders", snippet: "who's in?", whenText: "5d" }, NOW);
+  assert.equal(grp.from_name, "TRIPS, Trip Planning, Riders"); // not cut to "TRIPS"
+  const tagged = listRow({ cid: "c1", name: "Alex Morales 1w", snippet: "hey", whenText: "1w" }, NOW);
+  assert.equal(tagged.from_name, "Alex Morales"); // trailing age stripped at the builder
 });
 
 // ---- bug 5: no phantom messages from the per-message timestamp; title has no age suffix --------
@@ -674,13 +674,13 @@ test("messageRow: a bubble whose whole body is a time/age label is NOT a message
 });
 
 test("subjectOf: an age-only latest line never becomes the title (no '— 9m' suffix)", () => {
-  assert.equal(subjectOf("9m", "Michael Ellek", NOW), "Michael Ellek");
-  assert.equal(subjectOf("", "Michael Ellek", NOW), "Michael Ellek");
-  assert.equal(subjectOf("on my way", "Michael Ellek", NOW), "on my way");
+  assert.equal(subjectOf("9m", "Casey Morgan", NOW), "Casey Morgan");
+  assert.equal(subjectOf("", "Casey Morgan", NOW), "Casey Morgan");
+  assert.equal(subjectOf("on my way", "Casey Morgan", NOW), "on my way");
 });
 
 test("messageRow: the title falls back to the contact when the body is real but the subject empties", () => {
-  const row = messageRow({ cid: "c1", body: "see you", convName: "Michael Ellek", rawId: "r1" }, NOW);
+  const row = messageRow({ cid: "c1", body: "see you", convName: "Casey Morgan", rawId: "r1" }, NOW);
   assert.equal(row.subject, "see you"); // real text drives the subject
 });
 
@@ -689,12 +689,12 @@ test("messageRow: the title falls back to the contact when the body is real but 
 test("parseAriaLabel: splits time, sender and text from the accessible label", () => {
   assert.deepEqual(parseAriaLabel("At 10:00 PM, You: on my way"),
     { timeText: "10:00 PM", sender: "You", text: "on my way" });
-  assert.deepEqual(parseAriaLabel("At 3:15 PM, Tom Baker: see you there"),
-    { timeText: "3:15 PM", sender: "Tom Baker", text: "see you there" });
+  assert.deepEqual(parseAriaLabel("At 3:15 PM, Toby Baker: see you there"),
+    { timeText: "3:15 PM", sender: "Toby Baker", text: "see you there" });
   // a full date carrying its OWN commas (both after the day and after the year) stays with the time:
   // the meridiem anchors the time boundary, not the commas (Prime's live DOM, a2795)
-  assert.deepEqual(parseAriaLabel("At June 8, 2026, 1:31 PM, Nathan Rodriguez: hey there"),
-    { timeText: "June 8, 2026, 1:31 PM", sender: "Nathan Rodriguez", text: "hey there" });
+  assert.deepEqual(parseAriaLabel("At June 8, 2026, 1:31 PM, Alex Morales: hey there"),
+    { timeText: "June 8, 2026, 1:31 PM", sender: "Alex Morales", text: "hey there" });
   assert.deepEqual(parseAriaLabel("At December 21, 2026, 2:15 PM, Tom: hi"),
     { timeText: "December 21, 2026, 2:15 PM", sender: "Tom", text: "hi" });
   // text that itself contains ": " is kept whole
@@ -706,10 +706,10 @@ test("parseAriaLabel: splits time, sender and text from the accessible label", (
 });
 
 test("parseConvHeader: the header control names the thread and flags a group vs a DM", () => {
-  assert.deepEqual(parseConvHeader("Conversation titled MOTO, Trip Planning, Riders"),
-    { group: true, name: "MOTO, Trip Planning, Riders" }); // group: name is the whole group title
-  assert.deepEqual(parseConvHeader("Conversation information about Nathan Rodriguez"),
-    { group: false, name: "Nathan Rodriguez" }); // DM: the contact's name
+  assert.deepEqual(parseConvHeader("Conversation titled TRIPS, Trip Planning, Riders"),
+    { group: true, name: "TRIPS, Trip Planning, Riders" }); // group: name is the whole group title
+  assert.deepEqual(parseConvHeader("Conversation information about Alex Morales"),
+    { group: false, name: "Alex Morales" }); // DM: the contact's name
   // anything else, or an empty name, is not the header control
   assert.equal(parseConvHeader("Conversation titled "), null);
   assert.equal(parseConvHeader("Group options"), null);
@@ -717,12 +717,12 @@ test("parseConvHeader: the header control names the thread and flags a group vs 
 });
 
 test("parseConvHeader: an UNNAMED group uses the DM 'about' prefix but names multiple members -> group", () => {
-  // a2795 QE: an unnamed group reads "Conversation information about Kurt, Rich, Uzoma" -- same prefix as a
+  // a2795 QE: an unnamed group reads "Conversation information about Ira, Kim, Dana" -- same prefix as a
   // 1:1 DM, but comma-separated members. A comma marks the group; a single name stays a DM.
-  assert.deepEqual(parseConvHeader("Conversation information about Kurt, Rich, Uzoma"),
-    { group: true, name: "Kurt, Rich, Uzoma" });
-  assert.deepEqual(parseConvHeader("Conversation information about Michael Gorman"),
-    { group: false, name: "Michael Gorman" });
+  assert.deepEqual(parseConvHeader("Conversation information about Ira, Kim, Dana"),
+    { group: true, name: "Ira, Kim, Dana" });
+  assert.deepEqual(parseConvHeader("Conversation information about Drew Palmer"),
+    { group: false, name: "Drew Palmer" });
   // the "a participant" placeholder is stripped from the stored name on both header forms
   assert.deepEqual(parseConvHeader("Conversation information about a participant, Denise, me"),
     { group: true, name: "Denise, me" });
@@ -730,13 +730,13 @@ test("parseConvHeader: an UNNAMED group uses the DM 'about' prefix but names mul
 
 test("hrefIsNavTrap: the left-rail nav links that also carry a thread id are excluded", () => {
   // From Scott's live DOM (a2795 Sev1): these all carry aria-current + a thread id but are NOT the chat row.
-  assert.equal(hrefIsNavTrap("/t/2037897640481096/?focus_target=1"), true); // the "Chats" nav link
+  assert.equal(hrefIsNavTrap("/t/1000000000000001/?focus_target=1"), true); // the "Chats" nav link
   assert.equal(hrefIsNavTrap("/marketplace/t/123/"), true);
   assert.equal(hrefIsNavTrap("/requests/t/123/"), true);
   assert.equal(hrefIsNavTrap("/archived/t/123/"), true);
   assert.equal(hrefIsNavTrap("/c/somecommunity/t/123/"), true);
-  assert.equal(hrefIsNavTrap("/t/2037897640481096/"), false); // a real chat row
-  assert.equal(hrefIsNavTrap("/e2ee/t/2037897640481096/"), false); // the self-chat row (e2ee)
+  assert.equal(hrefIsNavTrap("/t/1000000000000001/"), false); // a real chat row
+  assert.equal(hrefIsNavTrap("/e2ee/t/1000000000000001/"), false); // the self-chat row (e2ee)
 });
 
 test("isChatListAnchor: only a gridcell row counts; the open chat's earlier nav traps are rejected (a2795 C04)", () => {
@@ -744,19 +744,19 @@ test("isChatListAnchor: only a gridcell row counts; the open chat's earlier nav 
   // come BEFORE the real row in the DOM. Only the /e2ee/t/ row inside a gridcell is a chat-list anchor, so the
   // de-dup can no longer collapse the open chat onto a trap (which left every row action holding, and the L row
   // reading off the trap).
-  assert.equal(isChatListAnchor("/t/2037897640481096/?focus_target=1", "Chats", true), false); // trap, even if in a cell
-  assert.equal(isChatListAnchor("/t/2037897640481096/?focus_target=1", "", false), false);
-  assert.equal(isChatListAnchor("/archived/t/2037897640481096/", "", true), false);
-  assert.equal(isChatListAnchor("/c/somecommunity/t/2037897640481096/", "", true), false);
-  assert.equal(isChatListAnchor("/e2ee/t/2037897640481096/", "", false), false); // real href but NOT in a gridcell
-  assert.equal(isChatListAnchor("/e2ee/t/2037897640481096/", "", true), true); // the real open-chat row
+  assert.equal(isChatListAnchor("/t/1000000000000001/?focus_target=1", "Chats", true), false); // trap, even if in a cell
+  assert.equal(isChatListAnchor("/t/1000000000000001/?focus_target=1", "", false), false);
+  assert.equal(isChatListAnchor("/archived/t/1000000000000001/", "", true), false);
+  assert.equal(isChatListAnchor("/c/somecommunity/t/1000000000000001/", "", true), false);
+  assert.equal(isChatListAnchor("/e2ee/t/1000000000000001/", "", false), false); // real href but NOT in a gridcell
+  assert.equal(isChatListAnchor("/e2ee/t/1000000000000001/", "", true), true); // the real open-chat row
   assert.equal(isChatListAnchor("/t/123/", "", true), true); // an ordinary chat row
   assert.equal(isChatListAnchor("/settings/", "", true), false); // not a thread link at all
 });
 
 test("logName: the message-log label names the conversation the pane is showing", () => {
   assert.equal(logName("Messages in conversation with Scott McCarty"), "Scott McCarty");
-  assert.equal(logName("Messages in conversation titled MOTO FOOLS CHAT!"), "MOTO FOOLS CHAT!");
+  assert.equal(logName("Messages in conversation titled BOOK CLUB CHAT!"), "BOOK CLUB CHAT!");
   assert.equal(logName("Chats"), ""); // not a conversation-log label
 });
 
@@ -768,7 +768,7 @@ test("proveOpenThread: proven when the log and the active row name the same conv
 test("proveOpenThread: a URL-switched-but-DOM-stale pane proves nothing (harvest zero)", () => {
   // The active row is now the group, but the log still shows the previous self-chat (the pane lags) -> the
   // names disagree -> harvest nothing, so the self-chat's bubbles can never land under the group (a2795 Sev1).
-  assert.equal(proveOpenThread({ currentCid: "G", rowName: "MOTO FOOLS CHAT!", logName: "Scott McCarty" }), "");
+  assert.equal(proveOpenThread({ currentCid: "G", rowName: "BOOK CLUB CHAT!", logName: "Scott McCarty" }), "");
 });
 
 test("proveOpenThread: nothing is proven without a current row, a row name, or a log name", () => {
@@ -791,8 +791,8 @@ test("proveOpenThread: a prefix is not proof -- 'Ann' never proves 'Anna' (r5090
   assert.equal(proveOpenThread({ currentCid: "A", rowName: "Ann", logName: "Anna" }), "");
   assert.equal(proveOpenThread({ currentCid: "A", rowName: "Anna", logName: "Ann" }), "");
   // ...but a sidebar row visibly truncated with an ellipsis matches the full log name by prefix.
-  assert.equal(proveOpenThread({ currentCid: "G", rowName: "MOTO FOOLS CH…", logName: "MOTO FOOLS CHAT!" }), "G");
-  assert.equal(proveOpenThread({ currentCid: "G", rowName: "MOTO FOOLS CH...", logName: "MOTO FOOLS CHAT!" }), "G");
+  assert.equal(proveOpenThread({ currentCid: "G", rowName: "BOOK CLUB CH…", logName: "BOOK CLUB CHAT!" }), "G");
+  assert.equal(proveOpenThread({ currentCid: "G", rowName: "BOOK CLUB CH...", logName: "BOOK CLUB CHAT!" }), "G");
 });
 
 test("isUnreadLabel: matches the live leaf-DIV / wrapper-SPAN shape, not just an exact span", () => {
@@ -810,7 +810,7 @@ test("isPlaceholderName / sanitizeNameList: 'a participant' is never a real name
   assert.equal(isPlaceholderName(" A Participant "), true);
   assert.equal(isPlaceholderName("Denise"), false);
   assert.equal(sanitizeNameList("a participant, Denise, me"), "Denise, me");
-  assert.equal(sanitizeNameList("Michael Gorman"), "Michael Gorman"); // a single plain name passes through
+  assert.equal(sanitizeNameList("Drew Palmer"), "Drew Palmer"); // a single plain name passes through
   assert.equal(sanitizeNameList("a participant"), ""); // nothing real left
 });
 
@@ -826,14 +826,14 @@ test("tsOf / parseAriaTime: never yield an epoch-zero (or earlier) time (a2795 s
 test("the header control drives the chip end to end: DM fixture vs group (live-confirmed)", () => {
   // Prime's live DM DOM: [role=main] holds one "Conversation information about <contact>" header and no
   // "titled" header, so parseConvHeader resolves a DM -> the stored row carries the plain "DM" chip.
-  const dm = parseConvHeader("Conversation information about Michael Ellek");
-  assert.deepEqual(dm, { group: false, name: "Michael Ellek" });
+  const dm = parseConvHeader("Conversation information about Casey Morgan");
+  assert.deepEqual(dm, { group: false, name: "Casey Morgan" });
   const dmRow = messageRow(
-    { cid: "c1", body: "on my way", sender: "Michael Ellek", convName: dm.name, group: dm.group, rawId: "mid.$1" }, NOW);
+    { cid: "c1", body: "on my way", sender: "Casey Morgan", convName: dm.name, group: dm.group, rawId: "mid.$1" }, NOW);
   assert.equal(dmRow.chip, "DM");
-  assert.equal(dmRow.from_name, "Michael Ellek");
+  assert.equal(dmRow.from_name, "Casey Morgan");
   // the group counterpart: a "titled" header makes it a Group DM, with the group name as the title
-  const grp = parseConvHeader("Conversation titled MOTO, Trip Planning, Riders");
+  const grp = parseConvHeader("Conversation titled TRIPS, Trip Planning, Riders");
   const grpRow = messageRow(
     { cid: "c2", body: "who's in?", sender: "Tom", convName: grp.name, group: grp.group, rawId: "mid.$2" }, NOW);
   assert.equal(grpRow.chip, "Group DM");
@@ -886,16 +886,16 @@ test("parseWhen: a bare weekday is midnight, but a weekday with a trailing clock
 test("messageRow: the per-message sender drives from_name; 'You' marks Scott's own", () => {
   // an incoming GROUP bubble is attributed to the MEMBER who sent it, not the group's name
   const member = messageRow(
-    { cid: "c1", body: "who's in?", sender: "Tom Baker", convName: "MOTO Riders", group: true, rawId: "mid.$1" }, NOW);
-  assert.equal(member.from_name, "Tom Baker");
-  assert.equal(member.from_address, "Tom Baker"); // the member's identity, carried on the bubble (a2795)
+    { cid: "c1", body: "who's in?", sender: "Toby Baker", convName: "TRIPS Riders", group: true, rawId: "mid.$1" }, NOW);
+  assert.equal(member.from_name, "Toby Baker");
+  assert.equal(member.from_address, "Toby Baker"); // the member's identity, carried on the bubble (a2795)
   assert.equal(member.subject, "who's in?"); // the subject is still the message text, not the member
   // "You" is Scott's own send: self/me, and the conversation is the recipient
   const mine = messageRow(
-    { cid: "c1", body: "on my way", sender: "You", convName: "MOTO Riders", group: true, rawId: "mid.$2" }, NOW);
+    { cid: "c1", body: "on my way", sender: "You", convName: "TRIPS Riders", group: true, rawId: "mid.$2" }, NOW);
   assert.equal(mine.from_name, "me");
   assert.equal(mine.from_address, "self");
-  assert.equal(mine.to, "MOTO Riders");
+  assert.equal(mine.to, "TRIPS Riders");
 });
 
 test("messageRow: a pre-parsed ts wins over the raw displayed time", () => {
@@ -1335,19 +1335,19 @@ test("parseReactions: harvests the known quick reactions from a badge, ignores b
 // --- Settling ids and attachments, from the live page (a2795 M19 + media) ---------------------------------
 
 test("isPending: an encrypted send still under its bare number is pending; both settled id forms are not", () => {
-  assert.equal(isPending(true, "7543882564394605657", false, ""), true);
-  assert.equal(isPending(true, "687900000@msgr.7543882564394605657", false, ""), false);
+  assert.equal(isPending(true, "7000000000000000001", false, ""), true);
+  assert.equal(isPending(true, "687900000@msgr.7000000000000000001", false, ""), false);
   assert.equal(isPending(true, "mid.$cAAAAexample", false, ""), false);
-  assert.equal(isPending(false, "7543882564394605657", false, ""), false); // never skip someone else's message
+  assert.equal(isPending(false, "7000000000000000001", false, ""), false); // never skip someone else's message
 });
 
 test("supersededId: names the row a mid-send harvest stored for the same bubble", () => {
-  const stray = messageRow({ cid: "42", body: "hi", sender: "You", rawId: "7543882564394605657", ts: 1 });
-  const settled = messageRow({ cid: "42", body: "hi", sender: "You", rawId: "687900000@msgr.7543882564394605657", ts: 1 });
+  const stray = messageRow({ cid: "42", body: "hi", sender: "You", rawId: "7000000000000000001", ts: 1 });
+  const settled = messageRow({ cid: "42", body: "hi", sender: "You", rawId: "687900000@msgr.7000000000000000001", ts: 1 });
   assert.notEqual(stray.source_message_id, settled.source_message_id);
   assert.equal(settled.supersedes, stray.source_message_id);
   assert.equal(supersededId("42", "mid.$cAAAAexample"), "");
-  const theirs = messageRow({ cid: "42", body: "hi", sender: "Sam", rawId: "687900000@msgr.7543882564394605657", ts: 1 });
+  const theirs = messageRow({ cid: "42", body: "hi", sender: "Sam", rawId: "687900000@msgr.7000000000000000001", ts: 1 });
   assert.equal("supersedes" in theirs, false);
 });
 

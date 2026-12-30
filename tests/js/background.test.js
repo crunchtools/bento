@@ -416,6 +416,30 @@ test("drainSends: a Messages draft fails explicitly and is never sent through Sl
   assert.deepEqual(worker.__slackSends, []); // the Slack composer was never touched
 });
 
+test("drainSends: a Messenger draft goes only to a tab that can reach the chat, and is held without one", async () => {
+  const outcome = async (probes, draft = {}) => {
+    const worker = loadSendsWorker(["messenger"], { messenger: [{ id: 8, source: "messenger", thread_id: "messenger:42", ...draft }] });
+    const asked = [];
+    worker.chrome.tabs.query = (filter, cb) => cb(String(filter.url).includes("messenger") ? Object.keys(probes).map((id) => ({ id: Number(id) })) : []);
+    worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+      if (message.type === "BENTO_MSGR_PROBE") { cb({ ok: true, openCid: "", rowCids: [], hasGrid: false, ...probes[tabId] }); return; }
+      asked.push([tabId, message.type]);
+      cb({ ok: true, error: "" });
+    };
+    await worker.drainSends();
+    const [{ ok, retry }] = worker.__reported;
+    return [asked, ok, retry];
+  };
+  const lists = { rowCids: ["41"], hasGrid: true };
+  const sentTo = (tabId) => [[[tabId, "BENTO_SEND_MESSENGER"]], true, false];
+  const held = [[], false, true];
+  assert.deepEqual(await outcome({ 1: lists, 2: { rowCids: ["42"], hasGrid: true } }), sentTo(2), "the tab listing the chat");
+  assert.deepEqual(await outcome({ 1: lists, 2: { ...lists, openCid: "42" } }), sentTo(2), "the tab showing the chat");
+  assert.deepEqual(await outcome({ 1: { archived: true }, 2: lists }, { thread_id: "" }), sentTo(2), "a new message needs a chat list");
+  assert.deepEqual(await outcome({ 1: { archived: true } }), held, "a tab on the Archived list");
+  assert.deepEqual(await outcome({}), held, "no tab");
+});
+
 test("drainSends: an unknown source also fails explicitly, not through Slack", async () => {
   const worker = loadSendsWorker(["elsewhere"], { elsewhere: [{ id: 7, source: "elsewhere", account: "elsewhere" }] });
   await worker.drainSends();

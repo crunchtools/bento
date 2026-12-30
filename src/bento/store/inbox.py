@@ -54,13 +54,13 @@ else:
 
 
 def _fold_messenger_participants(names: Iterable[str], conv: str) -> tuple[str, ...]:
-    """Messenger names a sender by first name in a bubble ("Michael") but by full name in the
-    conversation title ("Michael Ellek"), so the raw distinct set doubles them up and a blank sender
+    """Messenger names a sender by first name in a bubble ("Casey") but by full name in the
+    conversation title ("Casey Morgan"), so the raw distinct set doubles them up and a blank sender
     leaves an empty entry. Keep first-seen order and drop blanks; drop a name that is exactly the
     conversation title (the summary L-row and any title-as-sender echo); collapse a first name into a
-    fuller name of ANOTHER participant, so a group's "Michael, Michael Ellek" becomes "Michael Ellek".
+    fuller name of ANOTHER participant, so a group's "Casey, Casey Morgan" becomes "Casey Morgan".
 
-    A first name that is only an echo of the conversation TITLE ("tripartite" for "tripartite talks")
+    A first name that is only an echo of the conversation TITLE ("planning" for "planning talks")
     is the group name, not a person, so it drops too -- EXCEPT when it is the sole other party, which
     is how a DM looks: its contact only ever appears first-name ("Jordan" under the title "Jordan
     Lake"), and folding that away would leave just "me". So the title-echo drop never empties the
@@ -755,7 +755,7 @@ class InboxMixin(_Base):
         message text, which would leak message content into the picker). A thread with no resolvable name is
         dropped; the self-chat appears once as "<name> (you)". Deduped by name. Ordered newest-first and capped
         generously so the cap, if it ever bites, drops the OLDEST conversations rather than an arbitrary half
-        (an un-ordered LIMIT silently dropped live groups like "Homies")."""
+        (an un-ordered LIMIT silently dropped live groups like "Hikers")."""
         self_name = self.self_identity().get("name", "").strip()
         with self._lock:
             rows = self._conn.execute(

@@ -593,18 +593,18 @@ test("reactionIsMine: only an own-flagged reaction is a removal; a scraped aggre
 
 test("detailOwnMessages: drops a foreign Messenger message, keeps the thread's own and the underivable", () => {
   const detail = {
-    thread_id: "messenger:8462327690465669",
+    thread_id: "messenger:1000000000000003",
     source: "messenger",
     messages: [
-      { message_id: "messenger:M7097464940352368_rtwb1j" },   // foreign (another chat) -> dropped (the cards)
-      { message_id: "messenger:M8462327690465669_own1" },      // this thread -> kept
-      { message_id: "messenger:M1708853733082144_jivt7n" },    // foreign (another chat) -> dropped (the subtitle)
-      { message_id: "messenger:L8462327690465669" },           // this thread's list row -> kept
+      { message_id: "messenger:M1000000000000005_rtwb1j" },   // foreign (another chat) -> dropped (the cards)
+      { message_id: "messenger:M1000000000000003_own1" },      // this thread -> kept
+      { message_id: "messenger:M1000000000000004_jivt7n" },    // foreign (another chat) -> dropped (the subtitle)
+      { message_id: "messenger:L1000000000000003" },           // this thread's list row -> kept
     ],
   };
   const own = detailOwnMessages(detail);
   assert.deepEqual(own.map(function (m) { return m.message_id; }),
-    ["messenger:M8462327690465669_own1", "messenger:L8462327690465669"]);
+    ["messenger:M1000000000000003_own1", "messenger:L1000000000000003"]);
 });
 
 test("detailOwnMessages: an explicit per-message thread_id is honoured over the id derivation", () => {

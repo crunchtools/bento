@@ -319,34 +319,6 @@ class StoreBase(_Base):
             log.info(log_msg, dropped)
         return dropped
 
-    def _mark_thread_departed_locked(self, thread_id: str, account: str) -> None:
-        """Tell the GET /api/sync feed a thread LOST a message, so a client updates it rather than keeping the
-        stale (contaminated) copy. The feed keys a thread's change instant on max(its newest message's time,
-        inbox_changed_at) over the LATEST row (see sync_delta._CHANGE_INSTANT / _LATEST_ROW), and tombstones a
-        thread only when its latest row is no longer inbox-visible -- neither notices a message LEAVING (its
-        thread_id changed, or it was deleted): the remaining rows keep their old instants, and a thread emptied
-        of ALL rows has no latest row at all (a2795).
-
-        Two cases. If rows remain, stamp inbox_changed_at=now on the current latest row: that raises the change
-        instant past any live cursor so the slimmed detail is re-sent, and because list order and inbox
-        membership key on ts_utc/received_at and in_inbox (never inbox_changed_at), the thread does not move and
-        does not enter or leave the inbox. (The stamp is the same microsecond ISO 'now' set_inbox_truth writes,
-        so it compares strictly later than a cursor taken the same second.) If NO rows remain, record a
-        thread_tombstones row so the feed can report the now-empty thread as gone -- cleared the moment a message
-        is stored under that id again. Caller holds the lock and will commit."""
-        bumped = self._conn.execute(
-            "UPDATE messages SET inbox_changed_at = ?"
-            " WHERE rowid = (SELECT c.rowid FROM messages c WHERE c.thread_id = ?"
-            " ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)",
-            (datetime.now(UTC).isoformat(), thread_id),
-        ).rowcount
-        if not bumped:
-            self._conn.execute(
-                "INSERT INTO thread_tombstones (thread_id, account, deleted_at) VALUES (?, ?, ?)"
-                " ON CONFLICT(thread_id) DO UPDATE SET account = excluded.account, deleted_at = excluded.deleted_at",
-                (thread_id, account, datetime.now(UTC).isoformat()),
-            )
-
     def clean_cross_thread_contamination(self) -> int:
         """One-shot repair of the a2795 cross-thread contamination: the Messenger harvest, before its settle
         guard existed, could stamp one chat's bubbles with another thread's id, so the SAME

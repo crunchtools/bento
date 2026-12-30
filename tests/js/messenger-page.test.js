@@ -92,6 +92,20 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
       button("Delete chat", confirm), button("Cancel", cancel, { "aria-disabled": "true" })].forEach((b) => dialog.add(b));
     return body.add(dialog);
   };
+  // A dialog that shows one set of buttons after another, each until its last one is pressed; ``page.steps`` names them for each menu item that opens one.
+  page.walk = (screens) => {
+    const dialog = body.add(new Node("div", { role: "dialog" }));
+    const draw = (left) => {
+      dialog.kids = [];
+      if (!left.length) { dialog.remove(); return; }
+      dialog.add(button("Close", () => { page.cancelled++; dialog.remove(); }));
+      left[0].forEach((label) => dialog.add(button(label, () => {
+        page.pressed.push(label);
+        if (label === left[0].at(-1)) later(200, () => draw(left.slice(1)));
+      })));
+    };
+    later(dialogMs, () => draw(screens));
+  };
   page.drop = (cid) => grid.kids.filter((row) => row.querySelector(`a[href="/t/${cid}"]`)).forEach((row) => row.remove());
   // An archived row leaves the list at once but is saved 3 seconds later, and only if the page is still there. With
   // ``archives`` off, Messenger puts it back instead.
@@ -114,7 +128,8 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         const mark = page.unread.has(cid)
           ? item("Mark as read", () => { page.marked.push("read " + cid); page.unread.delete(cid); })
           : item("Mark as unread", () => { page.marked.push("unread " + cid); page.unread.add(cid); });
-        const menu = new Node("div", { role: "menu" }, [mark, item("Archive chat", () => page.archive(cid)),
+        const walked = Object.keys(page.steps || {}).map((label) => item(label, () => page.walk(page.steps[label])));
+        const menu = new Node("div", { role: "menu" }, [mark, ...walked, item("Archive chat", () => page.archive(cid)),
           item("Delete chat", () => { if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); })]);
         body.add(menu);
         page.closeMenu = close;
@@ -768,4 +783,97 @@ test("a list row's text keeps its emoji, so one emoji note after another is a ch
   const rows = page.batched.filter((m) => m.source_message_id[0] === "L")
     .map((m) => [m.source_thread_id, m.from_address, m.snippet]);
   assert.deepEqual(rows, [["41", "self", "\u{1F44D}"], ["42", "", "on: \u{2764}\u{FE0F} ok!"], ["43", "self", "plain"]]);
+});
+
+const STEPS = {
+  Report: [["Something else", "Other"], ["Scam", "Spam"], ["Submit"]],
+  "Mute notifications": [["Next"], ["For 15 minutes", "Until I turn it back on", "Mute"]],
+};
+
+test("report spam and mute: each dialog screen is waited for and only its own button is pressed, in order", async () => {
+  for (const [action, pressed] of [["spam", ["Other", "Spam", "Submit"]], ["mute", ["Next", "Until I turn it back on", "Mute"]]]) {
+    const page = openPage();
+    page.steps = STEPS;
+    assert.equal((await page.apply({ action, dry_run: true })).ok, true);
+    assert.deepEqual(page.pressed, [], "a dry run presses nothing");
+    assert.equal((await page.apply({ action })).ok, true, action);
+    assert.deepEqual(page.pressed, pressed);
+    assert.equal(page.body.querySelector('[role="dialog"]'), null);
+  }
+});
+
+test("report spam: a screen without the expected button stops there, closes the dialog and says so", async () => {
+  const page = openPage();
+  page.steps = { Report: [["Other"], ["Scam", "Nudity"], ["Submit"]] };
+  const outcome = await page.apply({ action: "spam" });
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.error, /confirmation did not appear/);
+  assert.deepEqual([page.pressed, page.cancelled], [["Other"], 1]);
+  assert.equal(page.body.querySelector('[role="dialog"]'), null);
+});
+
+// Two bubbles in the open chat, each with Messenger's own Reply and "React with an emoji" on it. The reaction menu
+// ticks the ones that are his, as ``mine`` says, and pressing one toggles it on the bubble.
+function openWithBubbles({ controls = true, mine = {}, sticky = false } = {}) {
+  const page = openPage({ open: { cid: "42", name: "Pat Lee", bubbles: ["mid.1", "mid.2"].map((id) => ({ id, from: "Pat Lee", text: "hi",
+    parts: controls ? [new Node("div", { role: "button", "aria-label": "Reply" }), new Node("div", { role: "button", "aria-label": "React with an emoji" })] : [] })) } });
+  const main = page.body.querySelector('[role="main"]');
+  main.add(page.composer("42"));
+  page.quoted = [];
+  page.toggled = [];
+  page.bubbles = main.querySelectorAll('[role="article"]');
+  if (controls) page.bubbles.forEach((bubble) => {
+    const id = bubble.attrs["data-message-id"];
+    const pills = bubble.add(new Node("div", { "aria-label": "Reactions" }));
+    const draw = () => { pills.attrs["aria-label"] = mine[id] ? mine[id] + " 1 reaction" : ""; };
+    draw();
+    bubble.querySelector('[aria-label="Reply"]').press = () => page.quoted.push(id);
+    bubble.querySelector('[aria-label="React with an emoji"]').press = () => {
+      const menu = page.body.add(new Node("div", { role: "menu", "aria-label": "Messages reactions" }, ["\u{1F44D}", "\u{1F606}"].map((emoji) =>
+        new Node("div", { role: "menuitemradio", "aria-checked": String(mine[id] === emoji) }, [picture("", 32, emoji)], () => {
+          page.toggled.push([id, emoji]);
+          if (!sticky) { mine[id] = mine[id] === emoji ? "" : emoji; draw(); }
+        }))));
+      page.closeMenu = () => { if (menu.parentElement) menu.remove(); };
+    };
+  });
+  return page;
+}
+const { hash } = require("../../extension/chrome/messenger-content.js");
+const stored = (id) => "M42_" + hash(id);
+
+test("direct reply: Messenger's Reply on that very bubble is pressed, then the words are sent", async () => {
+  const page = openWithBubbles();
+  assert.deepEqual(await page.send({ reply_to_message_id: stored("mid.2") }), { ok: true, error: "" });
+  assert.deepEqual([page.quoted, page.sent], [["mid.2"], [["42", "hello"]]]);
+});
+
+test("direct reply: without the bubble or its Reply button nothing is sent, not even as a plain reply", async () => {
+  for (const [page, id, why] of [[openWithBubbles(), "mid.9", /not rendered/], [openWithBubbles({ controls: false }), "mid.2", /reply control not found/]]) {
+    const outcome = await page.send({ reply_to_message_id: stored(id) });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.error, why);
+    assert.deepEqual([page.quoted, page.sent], [[], []]);
+  }
+});
+
+test("react: only a change is pressed, on that very bubble, and the menu never stays open", async () => {
+  const [thumb, laugh] = ["\u{1F44D}", "\u{1F606}"];
+  const react = async (quirks, ask) => {
+    const page = openWithBubbles(quirks);
+    let reply;
+    const sent = { thread_id: "messenger:42", source_message_id: stored("mid.2"), emoji: thumb, dry_run: false, remove: false, ...ask };
+    page.listeners.forEach((fn) => fn({ type: "BENTO_REACT_MESSENGER", react: sent }, null, (r) => { reply = r; }));
+    await page.run(20000);
+    assert.equal(page.body.querySelector('[role="menu"]'), null, "menu left open");
+    return [reply.ok, page.toggled];
+  };
+  const pressed = [["mid.2", thumb]];
+  assert.deepEqual(await react({}, {}), [true, pressed]);
+  assert.deepEqual(await react({}, { dry_run: true }), [true, []]);
+  assert.deepEqual(await react({ mine: { "mid.2": thumb } }, {}), [true, []], "already his");
+  assert.deepEqual(await react({ mine: { "mid.2": thumb } }, { remove: true }), [true, pressed]);
+  assert.deepEqual(await react({ mine: { "mid.2": laugh } }, { remove: true }), [true, []], "nothing of his to take back");
+  assert.deepEqual(await react({ mine: { "mid.2": thumb }, sticky: true }, { remove: true }), [false, pressed], "still shown");
+  assert.deepEqual(await react({}, { source_message_id: stored("mid.9") }), [false, []]);
 });

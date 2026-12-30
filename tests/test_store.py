@@ -3338,9 +3338,9 @@ def test_messenger_recipients_names_the_conversation_not_message_text(store: Sto
     _insert_messenger_row(store, "messenger:Ma1", "messenger:a1", "friend", fname="Alice Smith", subject="hi there")
     # A thread with NO real name: from_name empty, only message text in the subject. Dropped, body never leaked.
     _insert_messenger_row(store, "messenger:Mb2", "messenger:b2", "friend", fname="", subject="still on for lunch?")
-    # A named GROUP: its name is the conversation title on the bubble's to_line ("Homies"), NOT a member's
+    # A named GROUP: its name is the conversation title on the bubble's to_line ("Hikers"), NOT a member's
     # from_name -- a group has no single sender, so without the title the group was dropped (a2795 M03).
-    _insert_messenger_row(store, "messenger:Mg5", "messenger:g5", "friend", fname="Tom", subject="yo", to_line="Homies")
+    _insert_messenger_row(store, "messenger:Mg5", "messenger:g5", "friend", fname="Tom", subject="yo", to_line="Hikers")
     # The live self-chat has the real shape: every bubble outgoing (from_address 'self'), no name equal to his
     # own, recognised only by the self-addressed stamp (to_line forced to "me" at ingest).
     _insert_messenger_row(store, "messenger:Mc3", "messenger:c3", "self", fname="me", subject="milk", to_line="me")
@@ -3351,7 +3351,7 @@ def test_messenger_recipients_names_the_conversation_not_message_text(store: Sto
     by_name = {str(r["name"]): r for r in recips}
     assert by_name["Alice Smith"]["thread_id"] == "messenger:a1"
     # A named group is offered by its group title, not a member's name or the message body.
-    assert by_name["Homies"]["thread_id"] == "messenger:g5"
+    assert by_name["Hikers"]["thread_id"] == "messenger:g5"
     # The nameless thread is not offered, and its message body never appears as a recipient name.
     assert "messenger:b2" not in {r["thread_id"] for r in recips}
     assert "still on for lunch?" not in by_name

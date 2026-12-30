@@ -838,7 +838,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         // null above (the no-body rule), so an image-only text carries no photos -- a known gap.
         if (row) {
           var imgs = w.querySelectorAll ? w.querySelectorAll("img") : [];
-          var own = Array.prototype.filter.call(imgs, Bento.photoSrc);
+          var own = Array.prototype.filter.call(imgs, function (img) { return Bento.photoSrc(img); });
           photosSkipped += imgs.length - own.length;
           if (own.length) photoRefs[row.source_message_id] = own;
         }

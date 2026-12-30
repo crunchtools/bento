@@ -564,7 +564,7 @@ def test_clean_placeholder_sender_rows_drops_a_participant_bubbles_once(store: S
                 source="messenger",
                 source_message_id="Mreal",
                 source_thread_id="100",
-                from_name="Michael Gorman",
+                from_name="Drew Palmer",
                 body_text="see you then",
                 ts=_PAST_TS,
             ),
