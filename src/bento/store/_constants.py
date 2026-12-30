@@ -216,6 +216,7 @@ _CHAT_SELF_ROW = (
 # to the hour, so a repeat within it is the same line. A group's preview starts with the sender ("Alex: hi") and
 # may be cut short: 40 characters settle it.
 # LinkedIn (a2820): hidden by a message at or after its time, or the same snippet within an hour of it.
+# Gmail (a2821): a row known only by its id is hidden beside real messages until its source fills it in.
 _CHAT_PREVIEW_HIDDEN = (
     " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%' OR message_id LIKE 'linkedin:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
@@ -231,7 +232,9 @@ _CHAT_PREVIEW_HIDDEN = (
     " OR (mb.message_id LIKE 'linkedin:M%'"
     " AND (COALESCE(julianday(mb.ts_utc) >= julianday(messages.ts_utc), 0)"
     " OR (mb.snippet = messages.snippet"
-    " AND COALESCE(ABS(julianday(mb.ts_utc) - julianday(messages.ts_utc)) <= 1.0 / 24, 0))))))) "
+    " AND COALESCE(ABS(julianday(mb.ts_utc) - julianday(messages.ts_utc)) <= 1.0 / 24, 0)))))))"
+    " AND NOT (source = 'gmail' AND ts_utc = '' AND from_address = '' AND subject = '' AND body_text = ''"
+    " AND EXISTS (SELECT 1 FROM messages fb WHERE fb.thread_id = messages.thread_id AND fb.ts_utc <> '')) "
 )
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
@@ -291,6 +294,9 @@ WHERE m.rowid = (
                 AND EXISTS (SELECT 1 FROM messages p WHERE p.thread_id = c.thread_id
                             AND NOT (p.source = 'messenger' AND p.date_raw <> '' AND p.date_raw NOT LIKE '%:%'
                                      AND NOT (p.date_raw GLOB '[0-9]*m' OR p.date_raw GLOB '[0-9]*h')))
+           THEN ''
+           -- A Gmail row still waiting for its source has no time of its own (see _CHAT_PREVIEW_HIDDEN).
+           WHEN c.source = 'gmail' AND c.ts_utc = '' AND c.from_address = '' AND c.subject = '' AND c.body_text = ''
            THEN '' ELSE COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
       -- At the same time the message itself outranks the list row previewing it: only the message knows its
       -- sender when the row was made from an open chat, whose preview has no "You: " (a2825).

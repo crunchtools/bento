@@ -2207,6 +2207,21 @@ def test_ensure_first_message_rows_adds_the_thread_hex(store: Store) -> None:
     assert store.ensure_first_message_rows() == 0
 
 
+def test_a_gmail_row_waiting_for_its_source_is_not_shown(store: Store) -> None:
+    # Added from its id alone, the row has only an ingest time. It must not count as a message, nor date
+    # an old thread as if it had just arrived (a2821). Once its source fills it in, it shows.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m3", _EML_MSG3)])
+    before = store.list_threads()[0]
+    assert store.ensure_first_message_rows() == 1
+    after = store.list_threads()[0]
+    assert (after.message_count, after.timestamp, after.from_name) == (1, before.timestamp, before.from_name)
+    detail = store.get_thread(f"gmail:{_THREAD_HEX}")
+    assert (detail.message_count, len(detail.messages)) == (1, 1)
+    assert store.set_message_body(f"gmail:{_THREAD_HEX}", _EML_MSG1) is True
+    assert store.list_threads()[0].message_count == 2
+    assert len(store.get_thread(f"gmail:{_THREAD_HEX}").messages) == 2
+
+
 def test_ensure_first_message_rows_skips_threads_that_hold_their_first(store: Store) -> None:
     # We already hold the first message (keyed on the thread hex) plus the latest; only a middle reply is
     # missing. The shortcut adds nothing -- the first message is present -- leaving the middle to the
