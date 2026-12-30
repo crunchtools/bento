@@ -74,6 +74,13 @@ test("deleteDraft: a 409 (already being sent) is announced and resolves false, s
     "the toast says plainly it is already being sent");
 });
 
+test("deleteDraft: any other refusal is an error for the caller, not a delete and not 'already being sent' (a2828)", async () => {
+  global.fetch = async () => ({ status: 500, ok: false });
+  global.document.body = makeNode("body");
+  await assert.rejects(deleteDraft("d3"), /^Error: HTTP 500$/);
+  assert.equal(flatten(global.document.body).length, 0);
+});
+
 test("deleteDraft: a normal delete resolves true and says nothing (a2828)", async () => {
   global.fetch = async () => ({ status: 200, ok: true });
   global.document.body = makeNode("body");
