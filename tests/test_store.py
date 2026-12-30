@@ -2878,6 +2878,39 @@ def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> No
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
 
 
+def test_a_row_drawn_before_a_label_change_does_not_undo_it(store: Store) -> None:
+    ids = _label_truth_setup(store)
+    store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])  # queues a relabel
+    store.sync_message_source_labels("gmail:m3", "gmail", [])
+    assert "Customers/Acme" in _paths_on(store, "gmail:m3")
+    [action] = store.pending_actions(_RH)
+    store.complete_action(action["id"], ok=True)
+    store.sync_message_source_labels("gmail:m3", "gmail", [])  # done just now: still guarded
+    assert "Customers/Acme" in _paths_on(store, "gmail:m3")
+    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    store.sync_message_source_labels("gmail:m3", "gmail", [])
+    assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
+
+
+def test_a_row_drawn_before_a_gmail_read_mark_does_not_undo_it(store: Store) -> None:
+    drawn = replace(_gmail_eml_msg("m1", _EML_MSG1), unread=True)
+    store.upsert_messages(_RH, [drawn])
+
+    def unread() -> int:
+        return int(store._conn.execute("SELECT unread FROM messages WHERE message_id = 'gmail:m1'").fetchone()[0])
+
+    assert unread() == 1
+    thread_id = store._conn.execute("SELECT thread_id FROM messages WHERE message_id = 'gmail:m1'").fetchone()[0]
+    store.perform_action("read", thread_id)
+    store.upsert_messages(_RH, [drawn])
+    assert unread() == 0
+    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = ?", (long_ago,))
+    store.upsert_messages(_RH, [drawn])
+    assert unread() == 1
+
+
 def test_gmail_labels_to_learn_caps_and_rotates(store: Store) -> None:
     from bento.store import GMAIL_LABEL_LEARN_MAX
 

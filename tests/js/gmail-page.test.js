@@ -88,14 +88,28 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   const document = { hidden: true, addEventListener() {}, querySelector: look(null), querySelectorAll: look([]), title: "" };
   const context = vm.createContext({
     console, URL, document, XMLHttpRequest: XHR, setTimeout, clearTimeout, BigInt, crypto,
-    location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", hash: "#inbox" },
+    location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", pathname: "/mail/u/0/", hash: "#inbox" },
     addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
     removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
     chrome: { runtime: { lastError: null, sendMessage: (message) => page.told.push(plain(message)), onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
   });
   context.window = context;
   context.postMessage = (data) => setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
-  context.Bento = { q: () => null, attr: () => "", text: () => "", start() {} };
+  // ``rows`` is the drawn list, [{hex, thread, subject, unread, chips}]; page.scrape() reads it as Bento does.
+  const rowNode = (r) => ({
+    subject: r.subject,
+    classList: { contains: (name) => name === "zE" && !!r.unread },
+    getAttribute: (name) => ({ "data-legacy-last-message-id": r.hex, "data-legacy-thread-id": r.thread })[name] || null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => (/div\.at/.test(selector) ? (r.chips || []).map((title) => ({ getAttribute: () => title })) : []),
+  });
+  page.rows = [];
+  document.querySelectorAll = (selector) => (selector === "tr.zA" ? page.rows.map(rowNode) : look([])(selector));
+  context.Bento = {
+    MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
+    q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject } : null),
+    start(_source, scrape) { page.scrape = () => plain(scrape().messages); },
+  };
   ["gmail-sync.js", "content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
   // Gmail's own first request, whose session headers Bento's requests reuse.
   const own = new XHR();
@@ -482,4 +496,17 @@ test("a refused change keeps its own outcome when the look afterwards fails too"
   assert.ok(page.lists.length > 1); // it did look
   assert.deepEqual([r.ok, r.retry, r.error], [false, undefined, refused.error]);
   assert.deepEqual(r.gmail_labels, { before: { [M1]: ["^i"] } });
+
+test("once Bento has changed mail, rows drawn before it are not read as Gmail's word", async () => {
+  const gmail = gmailPage({ mail: conversation("^i"), find: () => true });
+  gmail.rows = [{ hex: M1, thread: T, subject: "Old", unread: true, chips: ["Projects"] }];
+  assert.deepEqual(gmail.scrape().map((m) => [m.source_message_id, m.source_labels]), [[M1, ["Projects"]]]);
+  assert.equal((await gmail.act({ action: "archive", thread_id: "gmail:" + T, gmail_thread_ids: [T] })).ok, true);
+  assert.deepEqual(gmail.scrape(), []);
+  gmail.rows.unshift({ hex: "1a2c600000000001", thread: T, subject: "New", unread: true, chips: ["Projects"] });
+  const [fresh, ...rest] = gmail.scrape();
+  assert.equal(rest.length, 0);
+  assert.equal(fresh.source_message_id, "1a2c600000000001");
+  assert.equal(fresh.unread, true);
+  assert.equal("source_labels" in fresh, false); // the server leaves labels alone without the field
 });
