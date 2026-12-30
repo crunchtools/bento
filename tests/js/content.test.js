@@ -361,3 +361,22 @@ test("bodyLanded: matches on the leading 24 chars, tolerating editor reflow of t
   assert.equal(bodyLanded(body, "This is the first senten"), true, "first 24 chars present");
   assert.equal(bodyLanded(body, "This is the first se"), false, "truncated before 24 chars");
 });
+
+const { gmailSearchHash } = require("../../extension/chrome/content.js");
+
+// --- gmailSearchHash: the fallback search when a reply target's list row isn't drawn -----------
+// Gmail no longer opens a conversation from a legacy-hex hash, so a reply clicks the list row; when
+// the row isn't rendered we search by subject and click the result row whose legacy id matches.
+test("gmailSearchHash: builds an exact-subject Gmail search hash", () => {
+  assert.equal(gmailSearchHash("Hello there"), "#search/" + encodeURIComponent('subject:"Hello there"'));
+});
+
+test("gmailSearchHash: no subject means no search (empty string, not a bare search)", () => {
+  assert.equal(gmailSearchHash(""), "");
+  assert.equal(gmailSearchHash("   "), "");
+  assert.equal(gmailSearchHash(undefined), "");
+});
+
+test("gmailSearchHash: strips quotes so they can't break out of the subject phrase", () => {
+  assert.equal(gmailSearchHash('a "quoted" word'), "#search/" + encodeURIComponent('subject:"a quoted word"'));
+});

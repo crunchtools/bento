@@ -177,6 +177,16 @@ function bentoBodyLanded(body, got) {
   return (got || "").indexOf(want.slice(0, 24)) >= 0;
 }
 
+// The Gmail-search hash that surfaces a conversation we need to reply to when its list row isn't
+// drawn (another tab, or paged out). Searches by exact subject; the caller still clicks only the
+// result row whose legacy id matches, so the query just has to list the thread. "" when there is no
+// subject to search for. Pure and exported for node:test.
+function bentoGmailSearchHash(subject) {
+  var s = (subject || "").trim().replace(/"/g, "");
+  if (!s) return "";
+  return "#search/" + encodeURIComponent('subject:"' + s + '"');
+}
+
 // The Gmail system-label edits each mirrored action makes -- one source of truth the content script
 // and tests share. ^i inbox, ^k trash, ^s spam, ^u unread, ^t starred, ^t_z snoozed; Report spam adds
 // ^s and drops the thread from the inbox, same shape as trash.
@@ -1469,9 +1479,55 @@ var BENTO_ACTION_LABELS = {
     return seen.slice(-8).join("|") || "none";
   }
 
+  // The OPEN conversation's own subject header carries the legacy id -- its presence proves the
+  // thread is open, not merely listed.
+  function conversationHeader(hex) {
+    return q(document, 'h2[data-legacy-thread-id="' + hex + '"]');
+  }
+
+  // The clickable LIST row for a thread: an element carrying the legacy id that is not the open
+  // conversation's subject header. Returns the row container (tr / role=row) when there is one, so
+  // the real click lands on what Gmail's list handler listens to.
+  function conversationRow(hex) {
+    var nodes = document.querySelectorAll('[data-legacy-thread-id="' + hex + '"]');
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.tagName === "H2" || n.closest("h2")) continue;
+      return n.closest('tr,[role="row"]') || n;
+    }
+    return null;
+  }
+
+  // Open a conversation for reply/forward and PROVE it opened. Gmail no longer navigates to a
+  // legacy-hex hash (#all/<hex> changes the hash but leaves the list), so we real-click the list row
+  // carrying the stored legacy id; if it isn't drawn, search for the subject and click the result row
+  // whose legacy id matches. Resolves {ok:true} only once the conversation's own subject header shows
+  // -- never reply in a thread we didn't prove open. {why} otherwise.
+  function openConversation(hex, subject) {
+    if (conversationHeader(hex)) return Promise.resolve({ ok: true });
+    function clickRow() {
+      var row = conversationRow(hex);
+      if (!row) return Promise.resolve(false);
+      press(row);
+      return waitFor(function () { return conversationHeader(hex); }, 8000).then(function (h) { return !!h; });
+    }
+    return clickRow().then(function (opened) {
+      if (opened) return { ok: true };
+      var hash = bentoGmailSearchHash(subject);
+      if (!hash) return { why: "the conversation isn't in the Gmail list and the draft has no subject to search for" };
+      location.hash = hash;
+      return waitFor(function () { return conversationRow(hex); }, 8000).then(function (row) {
+        if (!row) return { why: "could not find the conversation in the Gmail tab or by search" };
+        return clickRow().then(function (ok2) {
+          return ok2 ? { ok: true } : { why: "found the conversation row but it did not open" };
+        });
+      });
+    });
+  }
+
   // Open the compose the draft needs: resolves {body} with its body element, or {why} it couldn't.
-  // A new message uses Gmail's Compose button; a reply opens the thread in place (#all/<hex>, no
-  // reload) and presses Reply / Reply all / Forward on its latest message.
+  // A new message uses Gmail's Compose button; a reply opens the thread (by clicking its list row,
+  // not the dead hash route) and presses Reply / Reply all / Forward on its latest message.
   function openCompose(draft) {
     if (draft.kind === "compose") {
       var button = q(document, '[gh="cm"]');
@@ -1483,21 +1539,19 @@ var BENTO_ACTION_LABELS = {
     }
     var hex = draft.gmail_thread_id || String(draft.thread_id || "").replace(/^gmail:/, "");
     if (!/^[0-9a-f]+$/i.test(hex)) return Promise.resolve({ why: "no Gmail thread for this draft" });
-    location.hash = "#all/" + hex;
     var sels = (REPLY_CONTROLS[draft.kind] || REPLY_CONTROLS.reply).join(",");
-    return waitFor(function () { return q(document, 'h2[data-legacy-thread-id="' + hex + '"]'); }, 10000)
-      .then(function (opened) {
-        if (!opened) return { why: "the conversation did not open in the Gmail tab" };
-        return waitFor(function () { return q(document, sels); }, 4000).then(function (ctrl) {
-          if (!ctrl) return { why: "no " + draft.kind + " button found (controls: " + replyControlsSeen() + ")" };
-          var all = document.querySelectorAll(sels);
-          press(all[all.length - 1] || ctrl);
-          return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
-            return body ? { body: body }
-              : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
-          });
+    return openConversation(hex, draft.subject || "").then(function (res) {
+      if (!res.ok) return { why: res.why || "the conversation did not open in the Gmail tab" };
+      return waitFor(function () { return q(document, sels); }, 4000).then(function (ctrl) {
+        if (!ctrl) return { why: "no " + draft.kind + " button found (controls: " + replyControlsSeen() + ")" };
+        var all = document.querySelectorAll(sels);
+        press(all[all.length - 1] || ctrl);
+        return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
+          return body ? { body: body }
+            : { why: "pressed " + draft.kind + " but no compose appeared (controls: " + replyControlsSeen() + ")" };
         });
       });
+    });
   }
 
   // The whole compose a body sits in, recipients and subject included: a new message's dialog, else
@@ -1689,6 +1743,7 @@ if (typeof module !== "undefined" && module.exports) {
     gmailScrapeCounts: bentoGmailScrapeCounts,
     gmailCountOutcome: bentoGmailCountOutcome,
     bodyLanded: bentoBodyLanded,
+    gmailSearchHash: bentoGmailSearchHash,
     actionLabels: BENTO_ACTION_LABELS
   };
 }
