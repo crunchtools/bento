@@ -158,6 +158,60 @@ def test_list_name_puts_the_contact_first_and_me_last(store: Store) -> None:
     assert row.participants == ("Alex", "me")
 
 
+def test_list_name_dedupes_a_contact_by_full_name(store: Store) -> None:
+    # a2807: the contact is a sender by full name AND rides the to_line by full name. The sender
+    # column shortens "Mike Panetta" to "Mike", so without deduping the row read the same person
+    # twice -- "Mike, Mike Panetta, me". Keep the fuller name only.
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text("m1", from_name="Mike Panetta", from_address="mike", to="", subject="here?", ts=_PAST_TS),
+            _text("m2", from_name="me", from_address="self", to="Mike Panetta", subject="omw", ts=_PAST_TS + 60),
+        ],
+    )
+    row = store.list_threads()[0]
+    assert row.participants == ("Mike Panetta", "me")
+
+
+def test_list_name_keeps_two_distinct_full_names_sharing_a_first_name(store: Store) -> None:
+    # Guard for a2807's dedupe: "Mike Jones" and "Mike Panetta" share a first name but are two
+    # people -- both survive, never collapsed onto one.
+    store.upsert_messages(
+        MESSAGES_ACCOUNT,
+        [
+            _text(
+                "m1",
+                from_name="Mike Jones",
+                from_address="mjones",
+                to="",
+                chip="Group DM",
+                subject="hi",
+                ts=_PAST_TS,
+            ),
+            _text(
+                "m2",
+                from_name="Mike Panetta",
+                from_address="mpanetta",
+                to="",
+                chip="Group DM",
+                subject="yo",
+                ts=_PAST_TS + 60,
+            ),
+            _text(
+                "m3",
+                from_name="me",
+                from_address="self",
+                to="Mike Jones, Mike Panetta",
+                chip="Group DM",
+                subject="hey",
+                ts=_PAST_TS + 120,
+            ),
+        ],
+    )
+    row = store.list_threads()[0]
+    assert row.participants == ("Mike Jones", "Mike Panetta", "me")
+
+
 # ---- 4. unread ingests as unread --------------------------------------------
 
 

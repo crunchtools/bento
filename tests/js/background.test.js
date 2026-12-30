@@ -319,3 +319,81 @@ test("Messages apply survives one action whose probe throws and keeps draining t
   assert.equal(byId[1].dry_run, true); // the others probed normally
   assert.equal(byId[3].dry_run, true);
 });
+
+// A worker whose send endpoints answer from `accounts` and `sendsByAccount`, records the results
+// POSTed to /api/sends/report, and routes a Slack send to a fake Slack tab. Guards the drainSends
+// routing: a non-Slack, non-Gmail account must fail explicitly, never fall through to the Slack
+// composer (whose workspace guard rejects it with a misleading error) -- the a2807 Compose bug.
+function loadSendsWorker(accounts, sendsByAccount, opts) {
+  opts = opts || {};
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const reported = [];
+  const slackSends = [];
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
+    notifications: { create: noop },
+    storage: { local: { get: noop, set: () => Promise.resolve() },
+      session: { get: noop, set: () => Promise.resolve() } },
+    scripting: { executeScript: (inj, cb) => cb && cb() },
+    tabs: {
+      query: (filter, cb) => cb(filter.url === "https://app.slack.com/*" ? (opts.slackTabs || []) : []),
+      sendMessage: (tabId, message, cb) => {
+        if (message.type === "BENTO_SEND_SLACK") { slackSends.push(message.draft); cb({ ok: true }); return; }
+        cb(undefined);
+      },
+      reload: noop,
+    },
+  };
+  const fetch = (url, fopts) => {
+    const u = String(url);
+    let body = {};
+    if (u.indexOf("/api/sends/pending-accounts") >= 0) {
+      body = { accounts: accounts };
+    } else if (u.indexOf("/api/sends/pending") >= 0) {
+      const acct = decodeURIComponent((u.split("account=")[1] || "").split("&")[0]);
+      body = { sends: sendsByAccount[acct] || [] };
+    } else if (u.indexOf("/api/sends/report") >= 0) {
+      (JSON.parse(fopts.body).results || []).forEach((r) => reported.push(r));
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+  };
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  context.importScripts = (name) =>
+    vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  context.__reported = reported;
+  context.__slackSends = slackSends;
+  return context;
+}
+
+test("drainSends: a Messages draft fails explicitly and is never sent through Slack", async () => {
+  const worker = loadSendsWorker(["messages"], { messages: [{ id: 16, source: "messages", account: "messages" }] });
+  await worker.drainSends();
+  assert.deepEqual(worker.__reported, [
+    { id: 16, ok: false, retry: false, error: "sending isn't supported for this account yet" },
+  ]);
+  assert.deepEqual(worker.__slackSends, []); // the Slack composer was never touched
+});
+
+test("drainSends: an unknown source (messenger) also fails explicitly, not through Slack", async () => {
+  const worker = loadSendsWorker(["messenger"], { messenger: [{ id: 7, source: "messenger", account: "messenger" }] });
+  await worker.drainSends();
+  assert.equal(worker.__reported[0].ok, false);
+  assert.equal(worker.__reported[0].error, "sending isn't supported for this account yet");
+  assert.deepEqual(worker.__slackSends, []);
+});
+
+test("drainSends: a Slack draft still routes to the open Slack tab", async () => {
+  const worker = loadSendsWorker(
+    ["ws1"],
+    { ws1: [{ id: 5, source: "slack", account: "ws1" }] },
+    { slackTabs: [{ id: 9 }] },
+  );
+  await worker.drainSends();
+  assert.equal(worker.__reported[0].id, 5);
+  assert.equal(worker.__reported[0].ok, true);
+  assert.equal(worker.__slackSends.length, 1); // the Slack composer was driven
+});

@@ -1158,6 +1158,27 @@ def test_sends_report_retry_requeues_without_failing(app: BentoApp) -> None:
     assert (draft["state"], draft["result"]) == ("queued", "Gmail tab is in view")
 
 
+def test_compose_draft_takes_its_source_from_the_accounts_kind(app: BentoApp) -> None:
+    # a2807: a compose has no thread to take a source from, so it must take it from the account's own
+    # kind -- a Messages compose is stored source='messages' (read-only, routed right), not 'gmail'.
+    _approve_account(app, "messages", "messages")
+    _approve_account(app, "slack", "ws")
+    body = json.dumps({"kind": "compose", "account": "messages"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert draft["source"] == "messages"
+    # A Gmail compose is still gmail; a Slack compose is slack.
+    gmail = json.loads(
+        app.handle(
+            "POST", "/api/drafts", None, json.dumps({"kind": "compose", "account": "you@example.com"}).encode()
+        ).body
+    )
+    assert gmail["source"] == "gmail"
+    slack = json.loads(
+        app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose", "account": "ws"}).encode()).body
+    )
+    assert slack["source"] == "slack"
+
+
 def test_drafts_list_shows_what_needs_scott_and_a_waiting_send_can_be_stopped(app: BentoApp) -> None:
     empty = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
     draft_id = _sending_draft(app)

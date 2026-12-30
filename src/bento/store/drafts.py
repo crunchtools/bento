@@ -27,6 +27,11 @@ class DraftsMixin(_Base):
     # AI" only writes body/subject via update_draft; it can never send.
 
     _DRAFT_KINDS: tuple[str, ...] = ("reply", "reply_all", "forward", "compose")
+    #: The sources a draft can carry. Stored as-is so the sender routes by it (the extension's
+    #: drainSends picks the Gmail/Slack/Messages path from the draft's source); an unknown source
+    #: falls back to gmail. Coercing every non-slack source to gmail stamped Messages drafts 'gmail'
+    #: and sent them down the wrong path (a2807).
+    _DRAFT_SOURCES: tuple[str, ...] = ("gmail", "slack", "messages", "messenger")
     _DRAFT_FIELDS: tuple[str, ...] = (
         "account",
         "to_addr",
@@ -49,15 +54,18 @@ class DraftsMixin(_Base):
         subject: str = "",
         body: str = "",
     ) -> dict[str, Any]:
-        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to
-        gmail unless 'slack'. Opening a reply/reply all/forward on a conversation that already has an
-        unsent draft of that same kind resumes that draft rather than minting a duplicate (a2821):
-        every reply control opens a draft the instant it is clicked, so without this a conversation
-        opened more than once would leave orphan drafts behind. A new message (no thread) is always
-        its own draft."""
+        """Create a draft and return it. ``kind`` and ``source`` are each coerced to a known value
+        (an unknown ``source`` falls back to gmail), so a Messages/Messenger draft keeps its own
+        source and is routed to the right sender rather than down the Gmail path. Opening a Gmail
+        reply/reply all/forward on a conversation that already has an unsent draft of that same kind
+        resumes that draft rather than minting a duplicate (a2821): every reply control opens a draft
+        the instant it is clicked, so without this a conversation opened more than once would leave
+        orphan drafts behind. A new message (no thread) is always its own draft, and so is every chat
+        reply: it is created only as it is sent, so two quick replies sharing a draft would lose the
+        first's words."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
-        source = "slack" if source == "slack" else "gmail"
-        if thread_id and kind in ("reply", "reply_all", "forward"):
+        source = source if source in self._DRAFT_SOURCES else "gmail"
+        if source == "gmail" and thread_id and kind in ("reply", "reply_all", "forward"):
             with self._lock:
                 # Resume only a CLEAN draft: a failed send is also state='draft' but carries a result
                 # (its error) and must keep its own row, or the next reply would overwrite the failed

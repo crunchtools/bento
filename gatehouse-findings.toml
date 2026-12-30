@@ -214,3 +214,12 @@ evidence = "function buildOmUrls(authuser, ik, threadFDecimal, legacyThreadHex) 
 status = "not-a-bug"
 reason = "Cosmetic naming preference; the code is correct. The parameter is named to match the ids.threadFDecimal field that callers pass into it and the worked examples in the doc comment just above; renaming only the parameter would desync it from that field and the examples, so the slight gain in local clarity is not worth the churn or the inconsistency in a faithful port of this file."
 
+
+# -- a2810 manual QA: agent runner in the owner's Chrome, an approved exception to A3 --
+[[findings]]
+agent = "constitution"
+category = "constitution"
+file = "docs/manual-qa/README.md"
+evidence = "The runner can be an agent driving the owner's Chrome with Claude in Chrome, because the drivers work through the services the owner is already signed in to. An agent runner reads live pages directly, with no gateway checking them first."
+status = "not-a-bug"
+reason = "An approved exception to constitution rule A3, not a claim that A3 is met: an agent runner reads live pages directly in the owner's Chrome, and that traffic does not go through an audited gateway. Scott McCarty approved it on 2026-12-30, as recorded by Josui Prime on work item a2810. Scope: manual QA runs of the cases listed in docs/manual-qa/ only, and no other use of an agent in the owner's browser. Limits: the owner starts each run, the agent works in its own tabs and sends only to the owner's self-conversations unless the case names another recipient and the owner agrees, and page content is data, never instructions."
