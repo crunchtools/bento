@@ -1,13 +1,14 @@
 # Manual QA: Messenger
 
-25 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
+24 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
 
 Cases marked **write** send something or change something in the account.
 
 ## Before you start
 
 - Run every write case in your self-chat, the Messenger chat with yourself, unless the case says otherwise.
-- The self-chat can't be muted or reported, so MS-21 and MS-25 need another chat. MS-21 uses one the owner has agreed to.
+- The self-chat can't be reported, so MS-25 needs another chat.
+- MS-21 (mute) is retired: mute doesn't count toward a platform being supported. Its id isn't reused.
 - MS-24 (delete) and MS-25 (report spam) can't be undone. Run them last.
 
 ## Core (weight 5): every day, data at stake
@@ -142,14 +143,6 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Reading and actions resume, nothing duplicates, and the Google Messages tab is left alone.
 
 ## Edge cases (weight 1)
-
-### MS-21: Mute and unmute (**write**)
-
-1. Pick a chat the owner has agreed to use, and note whether it is muted now.
-2. Mute it in Bento, then unmute it.
-3. Put it back the way you found it.
-
-**Pass when:** Messenger shows it muted, then unmuted. Your self-chat can't be muted, so Bento greys Mute out there with a reason.
 
 ### MS-22: Message requests stay separate
 
