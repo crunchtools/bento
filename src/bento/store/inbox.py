@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from bento.emoji import reactions_to_list
 
 from ._constants import (
+    _ANY_AGE_IN_INBOX,
     _CHAT_PREVIEW_HIDDEN,
     _CHAT_SELF_ROW,
     _IN_INBOX,
@@ -172,7 +173,8 @@ class InboxMixin(_Base):
             where.append(f"thread_id NOT IN {_SNOOZED_NOW}")
             where.append(f"thread_id NOT IN {_REQUEST_THREADS}")  # requests stay out of the counts
         if since:
-            where.append("COALESCE(NULLIF(ts_utc, ''), received_at) >= ?")
+            recent = "COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+            where.append(f"({_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else recent)
             params.append(since)
         if accounts is not None:
             where.append("account IN (" + ",".join("?" for _ in accounts) + ")")
@@ -729,7 +731,8 @@ class InboxMixin(_Base):
         ``label_id`` to list only threads with a message carrying that label,
         ``inbox_only`` to list only threads with a message in the inbox, ``since`` (an ISO
         timestamp) to list only threads whose latest message is at or after it (the sync
-        window), or ``accounts`` to list only threads belonging to one of those accounts (the
+        window, which a LinkedIn conversation in the inbox is let off), or ``accounts`` to list
+        only threads belonging to one of those accounts (the
         per-account and All-inboxes views). A snoozed thread is left out of the inbox until it is
         due. ``view`` "archived" lists threads out of the inbox that are not in Trash, Spam or
         Snoozed: what was archived, on any platform. An empty ``accounts`` list yields nothing."""
@@ -742,7 +745,8 @@ class InboxMixin(_Base):
             clauses += " AND m.source = ?"
             params.append(source)
         if since:
-            clauses += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+            recent = "COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+            clauses += f" AND (m.{_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else f" AND {recent}"
             params.append(since)
         if accounts is not None:
             clauses += " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
@@ -1031,13 +1035,13 @@ class InboxMixin(_Base):
         if upserts_only:
             inbox_filter = f" AND {_IN_INBOX} AND {_NOT_SNOOZED}"
             if window:
-                inbox_filter += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                inbox_filter += f" AND (m.{_ANY_AGE_IN_INBOX} OR COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?)"
                 params.append(window)
         clauses = f" AND m.account IN ({account_ph}) AND {self._CHANGE_INSTANT} > ?{inbox_filter}"
         scan = (
             f"SELECT m.thread_id AS thread_id, {self._CHANGE_INSTANT} AS ci,"  # noqa: S608 -- fixed fragments; the only interpolations are placeholder lists and vetted SQL constants above
             " COALESCE(NULLIF(m.ts_utc, ''), m.received_at) AS activity,"
-            f" {_VISIBLE_THREAD} AS visible FROM messages m"
+            f" {_VISIBLE_THREAD} AS visible, m.{_ANY_AGE_IN_INBOX} AS any_age FROM messages m"
             f" WHERE {_LATEST_ROW.format(clauses=clauses)}{clauses} ORDER BY ci ASC, m.rowid ASC LIMIT ?"
         )
         with self._lock:
@@ -1049,7 +1053,7 @@ class InboxMixin(_Base):
             tombstones: list[str] = []
             for r in rows:
                 tid = str(r["thread_id"])
-                in_window = not window or str(r["activity"]) >= window
+                in_window = not window or bool(r["any_age"]) or str(r["activity"]) >= window
                 if r["visible"] and in_window:
                     upsert_ids.append(tid)
                 else:

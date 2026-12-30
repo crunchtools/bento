@@ -3166,6 +3166,27 @@ def test_sync_delta_window_excludes_old_inbox_threads_from_upserts(store: Store)
     assert stale in tomb
 
 
+@pytest.mark.parametrize(("source", "shown"), [("linkedin", True), ("messenger", False)])
+def test_an_old_conversation_in_the_inbox_shows_on_linkedin_only(store: Store, source: str, shown: bool) -> None:
+    accounts, window = ["you@example.com"], "2023-01-01T00:00:00+00:00"
+    old = _inbox(store, "OLD")
+    archived = _inbox(store, "ARCHIVED")
+    store._conn.execute(
+        "UPDATE messages SET source = ?, ts_utc = '2020-01-01T00:00:00+00:00',"
+        " received_at = '2020-01-01T00:00:00+00:00', in_inbox = (thread_id = ?)",
+        (source, old),
+    )
+    store._conn.commit()
+    want = [old] if shown else []
+    assert [t.thread_id for t in store.list_threads(inbox_only=True, since=window, accounts=accounts)] == want
+    assert store.count_threads(inbox_only=True, since=window, accounts=accounts) == len(want)
+    assert store.list_threads(since=window, accounts=accounts) == []
+    for reset in (True, False):
+        up, tomb, _ = store.sync_delta(_EPOCH, accounts, window=window, upserts_only=reset)
+        assert [t.thread_id for t in up] == want
+        assert (archived in tomb) is not reset
+
+
 def test_sync_delta_snoozed_thread_is_a_tombstone_not_an_upsert(store: Store) -> None:
     # A snoozed thread leaves the inbox view, so a changed-and-snoozed thread is a tombstone, never an
     # upsert. (A snooze alone does not touch a message, so the cursor only surfaces it when the thread

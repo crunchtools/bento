@@ -194,6 +194,9 @@ _LATEST_ROW = (
     " FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t)"
 )
 _IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
+#: LinkedIn keeps a conversation in its inbox for years, and Bento's copy has to match it, so the sync window
+#: doesn't hide one there. Messenger's window stays: hundreds of old chats sit in its inbox.
+_ANY_AGE_IN_INBOX = "source = 'linkedin'"
 _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
 #: Threads a Messenger message-request/spam classification keeps out of the inbox and the unread counts
 #: (both kinds hidden from the inbox). The two kinds split across views: "You may know" requests show in the
