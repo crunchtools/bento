@@ -151,6 +151,18 @@ test("a Gmail tab that answers nothing, or can't be asked, has its actions held"
   for (const { reports } of [slow, broken]) assert.deepEqual(reports.map((r) => [r.id, r.ok, r.retry]), [[1, false, true]]);
 });
 
+test("the label ids Gmail showed before and after a change reach the server whichever way the result comes", async () => {
+  const labels = { before: { b1: ["^i"] }, after: { b1: [] } };
+  const w = loadWorker({ actions: [[act(1), act(2)]] });
+  const round = w.worker.drainActions();
+  await settle();
+  const [{ batch, reply }] = w.asked;
+  w.tell({ type: "BENTO_ACTIONS_DONE", batch, done: [{ action: act(1), result: { id: 1, ok: true, gmail_labels: labels } }] });
+  reply({ results: [{ id: 1, ok: true, gmail_labels: labels }, { id: 2, ok: false, retry: true, gmail_labels: labels }] });
+  await round;
+  assert.deepEqual(plain(w.reports).map((r) => [r.id, r.gmail_labels]), [[1, labels], [2, labels]]);
+});
+
 test("an action the Gmail tab's last answer leaves out is held, not forgotten", async () => {
   const w = loadWorker({ actions: [[act(1), act(2)]] });
   const round = w.worker.drainActions();
@@ -205,6 +217,17 @@ test("a Gmail page lost before Send leaves the message waiting; lost after, Scot
       assert.deepEqual(plain(w.tell({ type: "BENTO_GMAIL_PRESSING", attempt })), { ok: false });
     }
   }
+});
+
+test("a worker restarted while a Gmail page prepares a message tells that page not to press Send", async () => {
+  const before = loadWorker({ sends: [[send(5)]] });
+  before.worker.drainSends();
+  await settle();
+  const after = loadWorker({ sends: [[send(5)]] });
+  after.worker.drainSends(); // the message is handed out again, as a try of its own
+  await settle();
+  assert.deepEqual(plain(after.tell({ type: "BENTO_GMAIL_PRESSING", attempt: before.asked[0].attempt })), { ok: false });
+  assert.deepEqual(plain(after.tell({ type: "BENTO_GMAIL_PRESSING", attempt: after.asked[0].attempt })), { ok: true });
 });
 
 test("'may have been sent' reaches the server whichever way a message goes, and is left out otherwise", async () => {

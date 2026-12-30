@@ -248,6 +248,7 @@ test("no answer from Gmail to a change holds it; a refusal still fails it (a2832
       const page = gmailPage({ mail: conversation("^i"), find: () => true, status });
       const done = await page.act({ ...action, gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } });
       assert.deepEqual([done.ok, done.retry], [false, retry], action.action + " " + status);
+      assert.deepEqual(done.gmail_labels.before[M1], ["^i"]); // what Gmail showed first is kept either way
     }
   }
 });
@@ -268,6 +269,7 @@ test("each conversation of a batch is reported as it lands, with the action it w
   const told = page.told.filter((m) => m.type === "BENTO_ACTIONS_DONE");
   assert.deepEqual(told.map((m) => [m.batch, m.done.map((d) => d.action)]), [["b1", [actions[0], actions[2]]], ["b1", [actions[1]]]]);
   assert.deepEqual(told.flatMap((m) => m.done.map((d) => d.result)), results);
+  assert.deepEqual(told[0].done[0].result.gmail_labels, { before: { [M1]: ["^i"] }, after: { [M1]: [] } });
   assert.ok(results.every((r) => r.ok));
 });
 
