@@ -1926,9 +1926,3 @@ def test_settings_rejects_a_malformed_messages_mirror(app: BentoApp) -> None:
 
 def test_messages_mirror_recent_requires_an_account(app: BentoApp) -> None:
     assert app.handle("GET", "/api/messages-mirror/recent", None, b"").status == 400
-
-
-@pytest.mark.parametrize("bad", ["on", {"enabled": "yes"}])
-def test_settings_post_rejects_a_bad_messages_history_walk(app: BentoApp, bad: object) -> None:
-    r = app.handle("POST", "/api/settings", None, json.dumps({"messages_history_walk": bad}).encode())
-    assert r.status == 400

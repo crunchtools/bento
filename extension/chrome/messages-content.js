@@ -632,24 +632,24 @@ function bentoMsgProvenConv(selected, paneTitle, urlCid) {
   return { cid: rows[0].cid, name: name, reason: "" };
 }
 
-// The history walk (a2819), behind the server's messages_history_walk flag, which defaults OFF: opening a
-// conversation marks it read and can send a read receipt, so only Scott may turn it on. Opens each
-// conversation not yet walked, harvests it, and returns to where he was. It never opens an UNREAD one,
-// stops the moment he is using the tab, and harvests only when the page PROVES the conversation it asked
-// for is the one showing. ``marks`` is the persisted high-water mark per conversation ({cid: latest line
-// seen}), so a reload never re-opens a conversation with nothing new. A failed open is not marked. All
-// DOM and timing sit behind ``env``. Resolves counts only.
+// The history walk (a2819). Scott's call: always collect history, though opening a
+// conversation marks it read and can send a read receipt. Opens conversations one at a time, harvests
+// each, and returns to where he was. ``marks`` is the persisted high-water mark per conversation ({cid:
+// latest line seen}). A conversation never walked is opened once even if unread, after the read ones; one
+// already walked is left alone while unread, so a NEW text is never marked read behind his back. Stops the
+// moment he is using the tab, and harvests only what the page PROVES is the conversation it asked for. A
+// failed open is not marked. All DOM and timing sit behind ``env``. Resolves counts only.
 var MESSAGES_WALK_MAX = 5;
 function bentoMsgWalkHistory(env, convs, marks) {
-  var out = { opened: 0, skippedUnread: 0, unproven: 0 };
-  if (!env.enabled() || env.busy()) return Promise.resolve(out);
+  var out = { opened: 0, leftUnread: 0, unproven: 0 };
+  if (env.busy()) return Promise.resolve(out);
   var start = env.provenCid();
   if (!start) return Promise.resolve(out); // can't prove where he is -> couldn't put him back
   var todo = convs.filter(function (c) {
     if (!c || !c.cid || c.cid === start || marks[c.cid] === c.latest) return false;
-    if (c.unread) out.skippedUnread++;
-    return !c.unread;
-  }).slice(0, MESSAGES_WALK_MAX);
+    if (c.unread && marks[c.cid]) { out.leftUnread++; return false; }
+    return true;
+  }).sort(function (a, b) { return Number(!!a.unread) - Number(!!b.unread); }).slice(0, MESSAGES_WALK_MAX);
   if (!todo.length) return Promise.resolve(out);
   return todo.reduce(function (chain, c) {
     return chain.then(function () {
@@ -660,7 +660,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
           out.opened++;
           marks[c.cid] = c.latest;
           return env.saveMarks(marks);
-        });
+        }).then(env.settle);
       });
     });
   }, Promise.resolve()).then(

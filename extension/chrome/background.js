@@ -52,7 +52,7 @@ const SLACK_MATCH = "https://app.slack.com/*";
 // Messages is a DOM source like Slack. It is poked to scrape and reported for tab health, but it is
 // NEVER reloaded, orphan-swept or focused: the Messages web client allows one active web session, so
 // reloading its tab would risk evicting Scott's pairing (issue #46). So MESSAGES_MATCH joins the
-// scrape-poke query only, never reloadMailTabs or the orphan sweep.
+// scrape-poke query only, never refreshOpenTabs or the orphan sweep.
 const MESSAGES_MATCH = "https://messages.google.com/*";
 // Messenger is a DOM source like Slack, but strictly READ-ONLY: it is poked to scrape and reloaded
 // on an extension update (so an orphaned old content script is replaced), yet Bento NEVER drives its
@@ -1160,10 +1160,10 @@ chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH] }, function (tabs) {
 // tabs reload. Google Messages tabs never do (that can evict Scott's phone pairing, #46): they get the
 // manifest's scripts injected in place, and the orphan there shuts itself down. Runs once per worker,
 // on the self-reload flag or onInstalled "update" (which covers the chrome://extensions Reload button).
-let mailTabsReloaded = false;
-function reloadMailTabs() {
-  if (mailTabsReloaded) return;
-  mailTabsReloaded = true;
+let tabsRefreshed = false;
+function refreshOpenTabs() {
+  if (tabsRefreshed) return;
+  tabsRefreshed = true;
   const entry = chrome.runtime.getManifest().content_scripts.find((cs) => cs.matches.includes(MESSAGES_MATCH));
   chrome.tabs.query({ url: MESSAGES_MATCH }, function (tabs) {
     (tabs || []).filter((tab) => !tab.discarded).forEach(function (tab) {
@@ -1182,10 +1182,10 @@ function reloadMailTabs() {
 chrome.storage.local.get("bentoPendingTabReload", function (items) {
   if (!items || !items.bentoPendingTabReload) return;
   chrome.storage.local.remove("bentoPendingTabReload");
-  reloadMailTabs();
+  refreshOpenTabs();
 });
 chrome.runtime.onInstalled.addListener(function (details) {
-  if (details && details.reason === "update") reloadMailTabs();
+  if (details && details.reason === "update") refreshOpenTabs();
 });
 
 // Trigger 2: periodic sweep. Creating the alarm is idempotent, so do it on

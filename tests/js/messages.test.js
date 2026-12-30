@@ -815,12 +815,12 @@ function walkEnv(over) {
   const log = [];
   const env = Object.assign({
     at: "home", log,
-    enabled: () => true,
     busy: () => false,
     provenCid: () => env.at,
     open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
     harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(); },
     saveMarks: () => Promise.resolve(),
+    settle: () => { log.push("settle"); return Promise.resolve(); },
   }, over);
   return env;
 }
@@ -830,20 +830,26 @@ const CONVS = [
   { cid: "c", latest: "3", unread: false },
 ];
 
-test("walk: opens nothing when off, when Scott is there, or when his place can't be proven", async () => {
-  for (const over of [{ enabled: () => false }, { busy: () => true }, { provenCid: () => "" }]) {
+test("walk: opens nothing when Scott is there, or when his place can't be proven", async () => {
+  for (const over of [{ busy: () => true }, { provenCid: () => "" }]) {
     const env = walkEnv(over);
     await walkHistory(env, CONVS, {});
     assert.deepEqual(env.log, []);
   }
 });
 
-test("walk: skips unread and already-walked conversations, then returns to where Scott was", async () => {
+test("walk: opens every new conversation one at a time, unread ones last, then returns", async () => {
   const env = walkEnv();
-  const marks = { c: "3" };
-  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 1, skippedUnread: 1, unproven: 0 });
-  assert.deepEqual(env.log, ["open a", "harvest a", "open home"]);
-  assert.deepEqual(marks, { c: "3", a: "1" });
+  const marks = {};
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 3, leftUnread: 0, unproven: 0 });
+  assert.deepEqual(env.log, ["a", "c", "b"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("open home"));
+  assert.deepEqual(marks, { a: "1", b: "2", c: "3" });
+});
+
+test("walk: a new text in a conversation already walked is never marked read", async () => {
+  const env = walkEnv();
+  assert.deepEqual(await walkHistory(env, CONVS, { a: "1", b: "old", c: "3" }), { opened: 0, leftUnread: 1, unproven: 0 });
+  assert.deepEqual(env.log, []);
 });
 
 test("walk: a conversation the page can't prove is never harvested or marked", async () => {
@@ -858,7 +864,7 @@ test("walk: stops without moving the page once Scott comes back", async () => {
   let here = false;
   const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.resolve(); } });
   await walkHistory(env, CONVS, {});
-  assert.deepEqual(env.log, ["open a"]);
+  assert.deepEqual(env.log, ["open a", "settle"]);
 });
 
 test("walk: a failure returns to where Scott was and reports the original error", async () => {
@@ -887,4 +893,14 @@ test("walk: opens at most five conversations a pass, then goes back", async () =
   const many = Array.from({ length: 8 }, (_, i) => ({ cid: "c" + i, latest: "x", unread: false }));
   assert.equal((await walkHistory(env, many, {})).opened, 5);
   assert.deepEqual(env.log.filter((step) => step.startsWith("open")), ["open c0", "open c1", "open c2", "open c3", "open c4", "open home"]);
+});
+
+test("walk: a conversation that won't open is not harvested or marked, and the error is reported", async () => {
+  const env = walkEnv();
+  const { open } = env;
+  env.open = (cid) => (cid === "a" ? Promise.reject(new Error("no such row")) : open(cid));
+  const marks = {};
+  await assert.rejects(walkHistory(env, CONVS, marks), /no such row/);
+  assert.deepEqual(env.log, ["open home"]);
+  assert.deepEqual(marks, {});
 });

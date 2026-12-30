@@ -140,10 +140,6 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
   triage**: your SMS/RCS conversations come into Bento one card per contact or group, photos in
   a text show inline in the reader, and archiving or read-marking a text can mirror back into
   the Messages web client (a setting, off by default) through the tab you already have open.
-  A second setting, `messages_history_walk`, is reserved for letting Bento open conversations by itself
-  to collect their history. It has no effect yet. Its shape is `{"messages_history_walk": {"enabled":
-  true}}`, sent to `POST /api/settings`. It defaults to off because opening a conversation marks it read
-  and can send the other person a read receipt.
   Bento never sends a text and never opens or reloads that tab (it has one web session); text
   and phone numbers never reach a log, and text summaries use the personal model only. See
   `specs/002-google-messages/`. **Messenger is read-only**: your conversations come into Bento

@@ -301,11 +301,6 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
         for key in ("enabled", "dry_run"):
             if key in messages_mirror and not isinstance(messages_mirror[key], bool):
                 return f"messages_mirror.{key} must be a boolean"
-    history_walk = partial.get("messages_history_walk")
-    if history_walk is not None and not (
-        isinstance(history_walk, dict) and isinstance(history_walk.get("enabled", False), bool)
-    ):
-        return "messages_history_walk must be an object whose 'enabled' is a boolean"
     return None
 
 

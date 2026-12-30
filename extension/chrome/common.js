@@ -31,7 +31,7 @@ var RELOAD_SELF_DELAY_MS = 2000;
 
 // Google Messages' web client allows exactly one active web session, so reloading its tab risks
 // evicting Scott's pairing (issue #46) -- background.js already keeps MESSAGES_MATCH out of
-// reloadMailTabs and the orphan sweep for that reason. The content script's own self-reload must
+// refreshOpenTabs and the orphan sweep for that reason. The content script's own self-reload must
 // honour the same rule, so this host never self-reloads: its pipeline re-opens when the worker
 // re-injects common.js on the next scrape poke after the restart (or on Scott's manual refresh),
 // without a page reload.
