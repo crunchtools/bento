@@ -227,13 +227,13 @@
       return;
     }
     // Messenger compose: resolve the To name to an existing conversation so the send goes INTO that thread; a
-    // name Bento has never seen leaves thread_id empty and carries the name, and the extension runs Messenger's
+    // name Bento has never seen, or has more than one conversation for, leaves thread_id empty and carries the name, and the extension runs Messenger's
     // own New-message search (exact single match only, else fail safe). (a2795 M03)
     if (editorFieldSource(currentDraft) === "messenger" && currentDraft.kind === "compose") {
       const name = editorTo.value.trim().toLowerCase();
-      const match = messengerRecipients.find(function (r) { return (r.name || "").toLowerCase() === name; });
+      const named = messengerRecipients.filter(function (r) { return (r.name || "").toLowerCase() === name; });
       try {
-        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: match ? match.thread_id : "" });
+        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: named.length === 1 ? named[0].thread_id : "" });
       } catch (err) {
         showToast("Couldn't prepare that message.", "danger");
         return;

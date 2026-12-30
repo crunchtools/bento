@@ -180,9 +180,7 @@
       if (when) parts.push(when);
       detailSubtitle.textContent = parts.join("  ·  ");
 
-      // The action toolbar (back + actions + N of M) is the top row, above the subject.
-      detailActionRow.textContent = "";
-      detailActionRow.appendChild(messageToolbar());
+      paintToolbar();
       renderDetailLabelsBar();
       // Open on the account's preferred tab (Gmail→Summary, Slack→Original by default). setViewMode
       // kicks off summary generation itself when Summary is the shown tab, so no extra call here.
@@ -206,6 +204,16 @@
       }
     }
 
+    // The action toolbar (back + actions + N of M) is the top row, above the subject.
+    function paintToolbar() {
+      detailActionRow.textContent = "";
+      detailActionRow.appendChild(messageToolbar());
+    }
+    // Everything the full paint shows. Unread shows only in the toolbar, and opening most threads changes it.
+    function paintSignature(threadDetail) {
+      return JSON.stringify(Object.assign({}, threadDetail, { unread: undefined }));
+    }
+
     // Instant paint from the local cache when we have this thread (the <100 ms open).
     let paintedSig = null;
     if (bentoCache) {
@@ -215,7 +223,7 @@
       // Don't paint a cached detail that is wholly another thread's messages (fully stale/contaminated): it has
       // nothing of this thread to show, so wait for the network copy rather than flash a foreign thread (a2795).
       const usable = cached && !((cached.messages || []).length && bentoDetailOwnMessages(cached).length === 0);
-      if (seq === threadLoadSeq && usable) { paintedSig = JSON.stringify(cached); show(cached); }
+      if (seq === threadLoadSeq && usable) { paintedSig = paintSignature(cached); show(cached); }
     }
     try {
       const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
@@ -224,7 +232,8 @@
       if (bentoCache) bentoCache.putDetail(threadId, threadDetail);
       // Repaint only when we hadn't painted from cache or the server copy actually
       // differs — avoids a redundant re-render and a second summary request.
-      if (paintedSig === null || JSON.stringify(threadDetail) !== paintedSig) show(threadDetail);
+      if (paintedSig === null || paintSignature(threadDetail) !== paintedSig) show(threadDetail);
+      else if (currentThread) { currentThread.unread = threadDetail.unread; paintToolbar(); }
     } catch (err) {
       // Don't show a stale error over a thread the user has since switched to.
       if (seq !== threadLoadSeq) return;

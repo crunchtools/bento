@@ -133,6 +133,8 @@ test("mediaTiles: each kind says what it is and where it opens (a2795 media)", (
   assert.deepEqual(tile([{ kind: "video", url: "", title: "" }], { photos: [{ url: "/api/media?id=P1" }] }),
     { kind: "video", label: "Video", detail: "Open in Messenger", url: home, thumb: "/api/media?id=P1" });
   assert.equal(tile([{ kind: "video" }]).thumb, "");
+  assert.equal(tile([{ kind: "link", url: "https://example.com/a", title: "A" }], { photos: [{ url: "/api/media?id=P2" }] }).thumb,
+    "/api/media?id=P2"); // a shared link's own picture
   assert.deepEqual(tile([{ kind: "link", url: "https://www.facebook.com/share/r/abc/", title: "Trail map" }]),
     { kind: "link", label: "Trail map", detail: "facebook.com", url: "https://www.facebook.com/share/r/abc/", thumb: "" });
   assert.equal(tile([{ kind: "link", url: "javascript:alert(1)", title: "x" }]).url, home);
@@ -280,6 +282,7 @@ global.formatDetailDate = () => "";
 global.parseDate = () => null;
 global.isArchivedView = () => false; // the toolbar reads this to decide whether to offer Move to Inbox
 global.allThreads = [];
+global.searchResults = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
 const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
@@ -425,6 +428,29 @@ function withArmingStubs(run) {
     global.exitThread = saved.exitThread; global.currentThread = saved.currentThread;
   }
 }
+
+test("thread toolbar: one button offers Mark read on an unread thread and Mark unread on a read one (a2795)", () => {
+  withArmingStubs(function (calls) {
+    const open = (unread) => {
+      global.currentThread = { thread_id: "messenger:t9", source: "messenger", unread, messages: [{ source: "messenger" }] };
+      const named = allButtons(messageToolbar()).map((b) => b.getAttribute("aria-label")).filter((n) => /^Mark /.test(n || ""));
+      assert.equal(named.length, 1, "one button, never both");
+      return buttonNamed(messageToolbar(), named[0]);
+    };
+    const press = (unread) => { open(unread).click(); return calls.pop(); };
+    // Opened from outside the loaded list: the thread's own copy decides.
+    assert.deepEqual([press(true).verb, press(false).verb], ["read", "unread"]);
+    assert.equal(open(true).getAttribute("aria-label"), "Mark read");
+    // The list row changes on the click, so it wins over a copy fetched before it, in either list.
+    for (const list of ["allThreads", "searchResults"]) {
+      global[list] = [{ thread_id: "messenger:t9", unread: true }];
+      assert.deepEqual(press(false), { verb: "read", ids: ["messenger:t9"], opts: {} }, list);
+      global[list][0].unread = false;
+      assert.equal(press(true).verb, "unread", list);
+      global[list] = [];
+    }
+  });
+});
 
 test("thread toolbar (Messenger): Delete chat opens an in-page confirm; its red button arms the live action", () => {
   withArmingStubs(function (calls) {

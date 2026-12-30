@@ -191,7 +191,11 @@ _CHAT_SELF_ROW = (
 # row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound.
 _THREAD_ROW_SELECT = """
 SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
-       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.avatar_url, m.request, m.e2ee,
+       m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.request, m.e2ee,
+       -- A Messenger chat's own profile photo, or its latest sender's when it has none (see _store_face_locked).
+       COALESCE((SELECT f.image_url FROM avatar_cache f
+                 WHERE f.cache_key IN (m.thread_id || ':', m.thread_id || ':' || m.from_name)
+                 ORDER BY LENGTH(f.cache_key) LIMIT 1), m.avatar_url) AS avatar_url,
        -- The list timestamp: the latest message, or the time a snooze woke the thread if that is later, so
        -- a woken thread returns to the top of the inbox as Gmail does. ``m`` is already the thread's newest
        -- row (the WHERE below picks it by ts), across both real bubbles (messenger:M…) and the list-summary
@@ -369,12 +373,21 @@ _THREAD_META_SQL = (
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
 )
+# A message's profile photo: on Messenger the sender's own in this chat, and in a one-to-one chat the chat's photo is
+# the other person's (see _store_face_locked). Scott's own lines have none. Elsewhere the one stored on the message.
+_SENDER_FACE_SQL = (
+    "COALESCE((SELECT f.image_url FROM avatar_cache f WHERE messages.from_address <> 'self' AND f.cache_key IN "
+    "(messages.thread_id || ':' || messages.from_name, "
+    "CASE WHEN messages.chip = 'Group DM' THEN '' ELSE messages.thread_id || ':' END) "
+    "ORDER BY LENGTH(f.cache_key) DESC LIMIT 1), avatar_url) AS avatar_url"
+)
 # The full message columns the page queries select (what _row_to_stored_message reads), spelled out in
 # each query as pure literals so there is no dynamic SQL construction at all.
 _THREAD_PAGE_ALL_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + _SENDER_FACE_SQL
+    + ", chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
@@ -382,7 +395,8 @@ _THREAD_PAGE_ALL_SQL = (
 _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + _SENDER_FACE_SQL
+    + ", chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
@@ -390,7 +404,8 @@ _THREAD_PAGE_NEWEST_SQL = (
 _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + _SENDER_FACE_SQL
+    + ", chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"

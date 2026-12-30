@@ -82,6 +82,7 @@ const ACTIONS_REPORT_PATH = "/api/actions/report";
 // A batch of queued actions gets a base allowance plus time per action (one Gmail request each).
 const ACTIONS_APPLY_BASE_MS = 30000;
 const ACTIONS_APPLY_PER_ACTION_MS = 5000;
+const NO_TAB_ANSWER = "no response from tab";
 // Outbound sends: Bento queues a draft only after Scott's token-gated Send.
 const SENDS_PENDING_ACCOUNTS_PATH = "/api/sends/pending-accounts";
 const SENDS_PENDING_PATH = "/api/sends/pending";
@@ -578,6 +579,7 @@ async function probeMessengerTabs() {
         openCid: probe.openCid || "",
         rowCids: new Set(Array.isArray(probe.rowCids) ? probe.rowCids : []),
         hasGrid: !!probe.hasGrid,
+        archived: !!probe.archived,
       });
     }
   }
@@ -625,9 +627,11 @@ async function drainMessengerActions(address) {
     // don't yank Scott's live chat out from under him), then any tab with a grid, then any answering tab.
     let tabId;
     if (action.action === "unarchive") {
-      // Prefer a tab NOT in an open conversation (navigating it to /archived/ never yanks Scott's live chat);
-      // only fall back to a conversation tab when nothing else will do.
-      const pick = tabs.find((t) => !t.openCid && t.hasGrid)
+      // A tab already on the Archived list comes first: an earlier try took it there. Then prefer a tab NOT in an
+      // open conversation (navigating it to /archived/ never yanks Scott's live chat); only fall back to a
+      // conversation tab when nothing else will do.
+      const pick = tabs.find((t) => t.archived)
+        || tabs.find((t) => !t.openCid && t.hasGrid)
         || tabs.find((t) => !t.openCid)
         || tabs.find((t) => t.hasGrid)
         || tabs[0];
@@ -655,9 +659,25 @@ async function drainMessengerActions(address) {
     } else {
       // Hold on a transport miss (like the Messages mirror): a dry-run or a reload race must not fail-and-
       // roll-back a Messenger write on a dropped reply.
-      await applyAndReport(tabId, [action], true);
+      let results = await sendApply(tabId, [action], true);
+      if (action.action === "unarchive" && results[0].error === NO_TAB_ANSWER) {
+        // Going to the Archived list reloaded the page and lost the request: ask the page that loaded.
+        await injectMessenger(tabId);
+        results = await sendApply(tabId, [action], true);
+      }
+      await reportActionResults(results);
     }
   }
+}
+
+// Put the content scripts into a Messenger tab that has just loaded. One still loading is left to answer later.
+function injectMessenger(tabId) {
+  return new Promise((resolve) => {
+    chrome.scripting.executeScript({ target: { tabId: tabId }, files: ["common.js", "messenger-content.js"] }, () => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
+  });
 }
 
 // Ask the Messenger tab to react to one message; resolve a single per-action result. A missing tab or
@@ -720,7 +740,7 @@ function sendApply(tabId, actions, holdOnNoResponse = false) {
         done = true;
         clearTimeout(timer);
         if (chrome.runtime.lastError || !resp || !Array.isArray(resp.results)) {
-          resolve(missAll("no response from tab"));
+          resolve(missAll(NO_TAB_ANSWER));
           return;
         }
         resolve(resp.results);
@@ -946,47 +966,70 @@ function runSlackBackfill() {
   });
 }
 
-// Send one chat draft through an open tab's composer (Slack or Messenger): best-effort, verifies, fails
-// safe. Posts ``msgType`` to the first matching tab, injecting ``injectFiles`` and retrying once if the
-// content script isn't there. The content script verifies the thread and the composer-cleared postcondition.
-function sendChatDraft(match, msgType, injectFiles, draft, tabIdOverride) {
+// Send one Slack draft through an open Slack tab's composer (best-effort, verifies, fails safe).
+function sendSlackDraft(draft) {
   return new Promise((resolve) => {
-    // Messenger routes the send to a chosen tab (one SHOWING the conversation, or whose Chats grid holds its
-    // row -- never one parked on /archived/ or /requests/, which have no Chats grid); Slack keeps the first tab.
-    function withTab(tabId) {
-      chrome.tabs.sendMessage(tabId, { type: msgType, draft: draft }, (resp) => {
+    chrome.tabs.query({ url: SLACK_MATCH }, (tabs) => {
+      if (chrome.runtime.lastError || !tabs || !tabs.length) {
+        resolve({ ok: false, error: "no open Slack tab" });
+        return;
+      }
+      const tabId = tabs[0].id;
+      chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (resp) => {
         if (chrome.runtime.lastError || !resp) {
           // Inject and retry once.
-          chrome.scripting.executeScript({ target: { tabId: tabId }, files: injectFiles }, () => {
-            if (chrome.runtime.lastError) {
-              resolve({ ok: false, error: "chat tab unreachable" });
-              return;
-            }
-            chrome.tabs.sendMessage(tabId, { type: msgType, draft: draft }, (r2) => {
-              if (chrome.runtime.lastError || !r2) {
-                resolve({ ok: false, error: "no response from chat tab" });
+          chrome.scripting.executeScript(
+            { target: { tabId: tabId }, files: ["common.js", "slack-content.js"] },
+            () => {
+              if (chrome.runtime.lastError) {
+                resolve({ ok: false, error: "Slack tab unreachable" });
                 return;
               }
-              resolve({ ok: !!r2.ok, error: r2.error || "" });
-            });
-          });
+              chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_SLACK", draft: draft }, (r2) => {
+                if (chrome.runtime.lastError || !r2) {
+                  resolve({ ok: false, error: "no response from Slack tab" });
+                  return;
+                }
+                resolve({ ok: !!r2.ok, error: r2.error || "" });
+              });
+            }
+          );
           return;
         }
         resolve({ ok: !!resp.ok, error: resp.error || "" });
       });
-    }
-    if (tabIdOverride !== undefined && tabIdOverride !== null) {
-      withTab(tabIdOverride);
-      return;
-    }
-    chrome.tabs.query({ url: match }, (tabs) => {
-      if (chrome.runtime.lastError || !tabs || !tabs.length) {
-        resolve({ ok: false, error: "no open tab" });
-        return;
-      }
-      withTab(tabs[0].id);
     });
   });
+}
+
+// The Messenger drafts whose words a tab has said it is about to type. The page waits for this answer before it
+// types, so a draft that isn't here was never typed.
+const typedDrafts = new Set();
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_MSGR_TYPING") return;
+  typedDrafts.add(message.id);
+  sendResponse({ ok: true });
+});
+
+// Send one draft through a Messenger tab, which verifies the conversation and that the composer cleared. A tab
+// that is loading loses the request or its answer. If the words were never typed it is asked once more, with the
+// scripts injected, and then the draft waits; once they may have gone, it is never sent again on its own.
+async function sendMessengerDraft(tabId, draft) {
+  typedDrafts.delete(draft.id);
+  const ask = () => new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_MESSENGER", draft: draft }, (resp) => {
+      resolve(chrome.runtime.lastError || !resp ? null : resp);
+    });
+  });
+  let reply = await ask();
+  if (!reply && !typedDrafts.has(draft.id)) {
+    await injectMessenger(tabId); // still loading: the question below finds nobody, and the draft waits
+    reply = await ask();
+  }
+  if (reply) return { ok: !!reply.ok, retry: !!reply.retry, error: reply.error || "" };
+  return typedDrafts.has(draft.id)
+    ? { ok: false, error: "no answer from Messenger; check it before sending again" }
+    : { ok: false, retry: true, error: "waiting for the Messenger tab to load" };
 }
 
 // Send one Gmail draft through that account's already-open Gmail tab (never a new tab), driving
@@ -1056,10 +1099,10 @@ async function drainSends() {
           if (tabId === undefined) {
             r = { ok: false, retry: true, error: "waiting for a Messenger tab on the Chats list" };
           } else {
-            r = await sendChatDraft(MESSENGER_MATCH, "BENTO_SEND_MESSENGER", ["common.js", "messenger-content.js"], draft, tabId);
+            r = await sendMessengerDraft(tabId, draft);
           }
         } else if (draft.source === "slack") {
-          r = await sendChatDraft(SLACK_MATCH, "BENTO_SEND_SLACK", ["common.js", "slack-content.js"], draft);
+          r = await sendSlackDraft(draft);
         } else {
           // Route by the draft's own source, never by "not Gmail -> Slack": a Messages or Messenger
           // draft (or any account with no sender yet) must NOT fall through to the Slack composer,

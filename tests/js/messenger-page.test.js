@@ -34,6 +34,10 @@ function matches(el, selector) {
     return !chain.length;
   });
 }
+// An image as Messenger draws it: where it comes from, and how wide it is on the page.
+function picture(src, wide, alt = "") {
+  return Object.assign(new Node("img", { alt }), { src, wide });
+}
 class Node {
   constructor(tag, attrs = {}, kids = [], press = null) {
     Object.assign(this, { tag, attrs, press, tagName: tag.toUpperCase(), kids: [], parentElement: null, heard: [],
@@ -43,6 +47,7 @@ class Node {
   add(kid) { kid.parentElement = this; this.kids.push(kid); return kid; }
   remove() { this.parentElement.kids = this.parentElement.kids.filter((k) => k !== this); this.parentElement = null; }
   get children() { return this.kids; }
+  get childNodes() { return this.words ? [{ textContent: this.words }, ...this.kids] : this.kids; }
   get textContent() { return (this.words || "") + this.kids.map((k) => k.textContent).join(""); }
   get all() { return this.kids.flatMap((k) => [k, ...k.all]); }
   getAttribute(name) { return this.attrs[name] ?? null; }
@@ -51,6 +56,7 @@ class Node {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   closest(selector) { return matches(this, selector) ? this : this.parentElement && this.parentElement.closest(selector); }
   getClientRects() { return [{}]; }
+  getBoundingClientRect() { return { width: this.wide || 0 }; }
   click() { this.dispatchEvent({ type: "click" }); }
   dispatchEvent(event) {
     this.heard.push(event.type);
@@ -61,9 +67,12 @@ class Node {
   }
 }
 
-function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false } = {}) {
-  const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [] };
-  const later = (ms, fn) => page.timers.push({ at: page.now + (ms || 0), fn });
+function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false, sweeps = false,
+  storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, requests = { know: [], spam: [] }, dress = null } = {}) {
+  const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [],
+    kept, broken: { get: storageFails }, visits: [], opened: [], sent: [], batched: [], typing: true };
+  const later = (ms, fn) => page.gone || page.timers.push({ at: page.now + (ms || 0), fn });
+  page.later = later;
   const button = (label, press, attrs = {}) => new Node("div", { role: "button", ...attrs }, [label], press);
   const body = new Node("body");
   const grid = body.add(new Node("div", { role: "grid", "aria-label": "Chats" }));
@@ -84,6 +93,18 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     return body.add(dialog);
   };
   page.drop = (cid) => grid.kids.filter((row) => row.querySelector(`a[href="/t/${cid}"]`)).forEach((row) => row.remove());
+  // An archived row leaves the list at once but is saved 3 seconds later, and only if the page is still there. With
+  // ``archives`` off, Messenger puts it back instead.
+  page.archive = (cid) => {
+    const row = grid.kids.find((r) => r.querySelector(`a[href="/t/${cid}"]`));
+    page.drop(cid);
+    const visits = page.visits.length;
+    later(3000, () => {
+      if (archives && page.visits.length === visits) page.saved.push(cid);
+      if (!archives) grid.add(row);
+      if (page.onArchived) page.onArchived(row);
+    });
+  };
   ["41", "42", "43"].forEach((cid) => {
     const more = button("", () => {
       more.attrs["aria-expanded"] = "true";
@@ -93,21 +114,138 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         const mark = page.unread.has(cid)
           ? item("Mark as read", () => { page.marked.push("read " + cid); page.unread.delete(cid); })
           : item("Mark as unread", () => { page.marked.push("unread " + cid); page.unread.add(cid); });
-        const menu = new Node("div", { role: "menu" }, [mark, item("Archive chat", () => page.drop(cid)),
+        const menu = new Node("div", { role: "menu" }, [mark, item("Archive chat", () => page.archive(cid)),
           item("Delete chat", () => { if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); })]);
         body.add(menu);
         page.closeMenu = close;
         if (page.onMenu) page.onMenu();
       });
     }, { "aria-label": "More options for Someone", "aria-expanded": "false" });
-    const link = new Node("a", { href: "/t/" + cid }, ["Someone"]);
+    const link = new Node("a", { href: "/t/" + cid, "aria-label": "Someone " + cid }, ["Someone"], () => page.open(cid));
     grid.add(new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [link, more])]));
   });
+
+  // The open conversation: its row is the current one, and the pane is named for it.
+  const main = body.add(new Node("div", { role: "main" }));
+  page.show = (cid) => {
+    grid.querySelectorAll("a").forEach((a) => { delete a.attrs["aria-current"]; });
+    grid.querySelector(`a[href="/t/${cid}"]`).attrs["aria-current"] = "page";
+    main.kids = [];
+    const log = main.add(new Node("div", { "aria-label": "Messages in conversation with Someone " + cid }));
+    log.add(new Node("div", { role: "article" }));
+    main.add(page.composer(cid));
+  };
+  page.open = (cid) => {
+    page.opened.push(cid);
+    context.location.pathname = "/t/" + cid;
+    page.show(cid);
+  };
+  page.composer = (to) => {
+    const box = new Node("div", { role: "textbox", contenteditable: "true" }, [""]);
+    Object.defineProperty(box, "innerText", { get: () => box.words });
+    box.focus = () => { page.box = box; };
+    box.dispatchEvent = (e) => {
+      if (e.type !== "keydown" || e.key !== "Enter" || !box.words || !main.kids.includes(box)) return;
+      page.sent.push([to, box.words]);
+      box.words = "";
+    };
+    return box;
+  };
+  // Messenger's own routes: the Archived list, whose rows are drawn a while after it, and back to the Chats list.
+  // With ``reloads`` set, going there ends this page, as it does live. An unarchived row leaves the list at once but
+  // is saved 3 seconds later, and only if the page is still there.
+  const archivedRow = (cid) => {
+    const more = button("", () => {
+      more.attrs["aria-expanded"] = "true";
+      const close = () => { more.attrs["aria-expanded"] = "false"; if (menu.parentElement) menu.remove(); };
+      const menu = body.add(new Node("div", { role: "menu" }, [
+        new Node("div", { role: "menuitem" }, ["Unarchive chat"], () => {
+          close();
+          page.unarchived.push(cid);
+          if (unarchives) later(goneMs, () => row.remove());
+          const visits = page.visits.length;
+          later(3000, () => page.visits.length === visits && page.saved.push(cid));
+        }),
+        new Node("div", { role: "menuitem" }, ["Delete chat"], () => { close(); page.pressed.push(cid); }),
+      ]));
+      page.closeMenu = close;
+    }, { "aria-label": "More options for Someone", "aria-expanded": "false" });
+    const row = new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" },
+      [new Node("a", { href: `/archived/t/${cid}/` }, ["Someone"]), more])]);
+    return row;
+  };
+  page.unarchived = [];
+  page.fetched = [];
+  page.requestsRead = [];
+  page.saved = [];
+  page.go = (where) => {
+    page.visits.push(where);
+    if (page.reloads) { page.timers.length = 0; page.gone = true; return; }
+    context.location.pathname = where;
+    grid.remove();
+    grid.attrs["aria-label"] = where.startsWith("/archived") ? "Archived chats" : "Chats";
+    page.rows = page.rows || grid.kids;
+    grid.kids = where.startsWith("/archived") ? [] : page.rows;
+    if (where.startsWith("/requests")) page.requestTabs();
+    if (where.startsWith("/archived")) later(archivedMs, () => archived.forEach((cid) => grid.add(archivedRow(cid))));
+    body.add(grid);
+  };
+  // The Requests page as it is live: a "Loading..." bar that is never seen and never goes, and tabs whose rows come two
+  // at a time, each time the last one is scrolled to, with placeholders after them for as long as there are more.
+  page.requestTabs = () => {
+    grid.attrs["aria-label"] = "Requests";
+    body.add(new Node("div", { role: "progressbar", "aria-valuetext": "Loading..." }));
+    const draw = (ids) => {
+      const shown = [];
+      const more = () => {
+        shown.push(...ids.slice(shown.length, shown.length + 2));
+        grid.kids = [];
+        let asked = false;
+        shown.forEach((cid) => {
+          const link = new Node("a", { href: `/requests/t/${cid}/` }, ["Someone left the group."]);
+          link.scrollIntoView = () => { if (cid === shown.at(-1) && !asked) { asked = true; later(2500, more); } };
+          grid.add(new Node("div", { role: "row" }, [link]));
+        });
+        if (!ids.length) grid.add(new Node("div", { role: "row" }, ["No message requests"]));
+        if (shown.length < ids.length) grid.add(new Node("div", { "data-visualcompletion": "loading-state" }));
+      };
+      grid.kids = [];
+      later(600, more);
+    };
+    const tabs = [["You may know", requests.know], ["Spam", requests.spam]].map(([label, ids]) => {
+      const tab = new Node("div", { role: "tab", "aria-selected": "false" }, [label], () => {
+        tabs.forEach((t) => { t.attrs["aria-selected"] = String(t === tab); });
+        draw(ids);
+      });
+      return tab;
+    });
+    body.add(new Node("div", { role: "tablist" }, tabs));
+    tabs[0].click();
+  };
+  // The open chat, drawn as the live client draws it: its list row is the current one, and the log names it too.
+  if (open) {
+    const row = grid.kids.find((r) => r.querySelector(`a[href="/t/${open.cid}"]`));
+    Object.assign(row.querySelector("a").attrs, { "aria-current": "page", "aria-label": open.name });
+    row.querySelector("a").kids = [];
+    row.querySelector("a").words = "";
+    row.querySelector("a").add(new Node("span", { dir: "auto" }, [open.name]));
+    main.kids = [];
+    [
+      new Node("div", { role: "button", "aria-label": "Conversation information about " + open.name }),
+      new Node("div", { role: "log", "aria-label": "Messages in conversation with " + open.name },
+        open.bubbles.map((b) => new Node("div", { role: "article", "data-message-id": b.id },
+          [new Node("div", { "aria-label": `At 3:04 PM, ${b.from}: ${b.text}` }), ...(b.parts || [])]))),
+    ].forEach((n) => main.add(n));
+  }
 
   const document = Object.assign(new Node("html", {}, [body]), {
     body, documentElement: body, visibilityState: "visible", hasFocus: () => focused, addEventListener: () => undefined,
     getElementById: () => null, dispatchEvent: (e) => { if (e.key === "Escape" && page.closeMenu) page.closeMenu(); },
+    createElement: (tag) => { const el = new Node(tag, {}, [], () => page.go(el.href)); el.style = {}; return el; },
+    createRange: () => ({ selectNodeContents: () => undefined }),
+    execCommand: (command, ui, words) => { page.box.words = words; },
   });
+  body.appendChild = (el) => body.add(el);
   class FakeDate extends Date {
     constructor(...args) { super(...(args.length ? args : [page.now])); }
     static now() { return page.now; }
@@ -116,19 +254,43 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   const storage = (kept) => ({ getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = String(v); }, removeItem: (k) => { delete kept[k]; } });
   const context = vm.createContext({
     console, URL, document, Date: FakeDate, Event: FakeEvent, MouseEvent: FakeEvent, PointerEvent: FakeEvent, KeyboardEvent: FakeEvent,
-    location: { hostname: "www.messenger.com", host: "www.messenger.com", pathname: "/", search: "" },
-    localStorage: storage(page.stored), sessionStorage: storage({}),
+    location: { hostname: "www.messenger.com", host: "www.messenger.com", pathname: open ? "/t/" + open.cid : "/", search: "" },
+    localStorage: storage(page.stored), sessionStorage: storage(session),
     setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined, setInterval: () => 0,
-    fetch: () => new Promise(() => undefined),
+    // Only Messenger's image servers answer; the server's long poll never does.
+    fetch: (url, how) => {
+      if (!/fbcdn/.test(url)) return new Promise(() => undefined);
+      page.fetched.push([url, how && how.credentials, how && how.referrerPolicy]);
+      const size = /huge/.test(url) ? 3e6 : 30;
+      return Promise.resolve({ ok: true, blob: () => Promise.resolve({ type: "image/jpeg", size, url }) });
+    },
+    FileReader: class { readAsDataURL(blob) { this.result = "data:image/jpeg;base64,bytes of " + blob.url.split("/").pop(); this.onload(); } },
+    getSelection: () => ({ removeAllRanges: () => undefined, addRange: () => undefined }),
     MutationObserver: function () { this.observe = this.disconnect = () => undefined; },
     chrome: { runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
       sendMessage: (m, reply) => {
         if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
+        if (m.type === "BENTO_MSGR_TYPING") {
+          if (page.onTyping) page.onTyping();
+          reply(page.typing ? { ok: true } : undefined);
+          return;
+        }
+        if (m.type === "BENTO_MSGR_BACKFILL_CLAIM") { reply({ granted: sweeps }); return; }
         if (m.diag) page.diags.push(m.diag);
+        if (m.request_classes) page.requestsRead.push([{ ...m.request_classes }, m.complete]);
+        if (m.type === "BENTO_BATCH") page.batched.push(...m.messages);
         if (reply) reply({ ok: true, stored: (m.messages || []).length });
       } } },
   });
+  // The extension's own storage outlives the page: pass one page's ``kept`` to the next to reload it.
+  const reach = (what, fn) => (page.broken[what] ? Promise.reject(new Error("storage is gone")) : Promise.resolve().then(fn));
+  context.chrome.storage = { local: {
+    get: (key) => reach("get", () => (key in kept ? { [key]: JSON.parse(kept[key]) } : {})),
+    set: (items) => reach("set", () => { Object.entries(items).forEach(([k, v]) => { kept[k] = JSON.stringify(v); }); }),
+  } };
   context.window = context;
+  if (dress) dress(body);
+  if (at !== "/") { page.go(at); page.visits.length = 0; }
   ["common.js", "messenger-content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
 
   page.run = async (ms) => {
@@ -146,9 +308,16 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   page.apply = async (action, ms = 30000) => {
     let reply;
     const sent = { id: 484, messenger_thread_id: "42", dry_run: false, ...action };
-    page.listeners.forEach((fn) => fn({ type: "BENTO_APPLY_ACTIONS", actions: [sent] }, null, (r) => { reply = r; }));
+    page.listeners.forEach((fn) => fn({ type: "BENTO_APPLY_ACTIONS", actions: [sent] }, null, (r) => { reply = r; page.savedByReply = [...page.saved]; }));
     await page.run(ms);
     return reply ? { ...reply.results[0] } : null;
+  };
+  page.send = async (draft, ms = 30000) => {
+    let reply;
+    const sent = { id: 7, thread_id: "messenger:42", kind: "reply", to: "", body: "hello", ...draft };
+    page.listeners.forEach((fn) => fn({ type: "BENTO_SEND_MESSENGER", draft: sent }, null, (r) => { reply = r; }));
+    await page.run(ms);
+    return reply && { ...reply };
   };
   return page;
 }
@@ -202,6 +371,39 @@ test("delete: when the reply was lost, the same action finds the chat gone and p
   assert.deepEqual([other.ok, other.retry], [false, true]);
 });
 
+test("delete: a reload never presses the same delete twice, even when the chat is listed again", async () => {
+  // A new page lists chat 42 again, as when someone writes in it after it was deleted.
+  const done = openPage();
+  assert.equal((await done.apply(remove)).ok, true);
+  const after = openPage({ kept: done.kept });
+  assert.equal((await after.apply(remove)).ok, true);
+  assert.deepEqual([after.pressed, after.listed()], [[], ["41", "42", "43"]]);
+  // Pressed, but never seen to go: it is not pressed again either, and says so.
+  const unsure = openPage({ stubborn: true });
+  await unsure.apply(remove, 1000); // the page goes before the script has its answer
+  assert.deepEqual(unsure.pressed, ["42"]);
+  const again = openPage({ kept: unsure.kept });
+  const outcome = await again.apply(remove);
+  assert.deepEqual([outcome.ok, outcome.retry, again.pressed], [false, false, []]);
+  assert.match(outcome.error, /still in Messenger's list/);
+  // A new delete of the same chat is a new decision, and goes through.
+  assert.equal((await again.apply({ ...remove, id: 485 })).ok, true);
+  assert.deepEqual(again.pressed, ["42"]);
+});
+
+test("delete: with its record out of reach nothing is pressed, and other actions still work", async () => {
+  for (const what of ["get", "set"]) {
+    const page = openPage();
+    page.broken[what] = true;
+    const outcome = await page.apply(remove);
+    assert.deepEqual([outcome.ok, outcome.retry, page.pressed], [false, false, []], what);
+    assert.match(outcome.error, /not pressed/);
+    assert.equal(page.body.querySelector('[role="dialog"]'), null, "nothing is left open");
+    assert.equal(page.cancelled, what === "set" ? 1 : 0);
+    assert.equal((await page.apply({ id: 2, action: "archive" })).ok, true, what);
+  }
+});
+
 test("delete: a row the list hands to another chat is left alone", async () => {
   const page = openPage();
   page.onMenu = () => { page.body.querySelector('a[href="/t/42"]').attrs.href = "/t/77"; };
@@ -232,6 +434,46 @@ test("archive: the late menu is waited for too", async () => {
   assert.deepEqual(page.listed(), ["41", "43"]);
 });
 
+test("archive: done only once Messenger has saved it, and nothing of ours loads a page before that", async () => {
+  const page = openPage();
+  page.reloads = true;
+  // Move to Inbox on another chat is right behind it, and that one leaves the page.
+  const archived = page.apply({ action: "archive" });
+  page.apply({ id: 485, action: "unarchive", messenger_thread_id: "90" }, 0);
+  assert.equal((await archived).ok, true);
+  assert.deepEqual([page.savedByReply, page.saved, page.visits], [["42"], ["42"], ["/archived/"]]);
+});
+
+test("archive: a chat Messenger puts back is a failure, unless it is back with a new message", async () => {
+  const undone = openPage({ archives: false });
+  const outcome = await undone.apply({ action: "archive" });
+  assert.deepEqual([outcome.ok, outcome.retry], [false, false]);
+  assert.match(outcome.error, /still in Messenger's list/);
+  const unread = (row) => { row.querySelector("a").attrs["aria-label"] = "Unread message: hi"; };
+  const written = openPage({ archives: false });
+  written.onArchived = unread;
+  assert.equal((await written.apply({ action: "archive" })).ok, true);
+  // One that was unread all along says nothing about a new message.
+  const old = openPage({ archives: false });
+  unread(old.body.querySelector('a[href="/t/42"]').parentElement.parentElement);
+  assert.equal((await old.apply({ action: "archive" })).ok, false);
+});
+
+test("archive: a chat that already left the list is done, but only once the whole list was read", async () => {
+  const page = openPage();
+  assert.equal((await page.apply({ action: "archive" })).ok, true);
+  assert.equal((await page.apply({ id: 485, action: "archive" }, 60000)).ok, true);
+  assert.deepEqual(page.listed(), ["41", "43"]);
+  // Marking it unread has no such answer: that one is held.
+  const held = await page.apply({ id: 486, action: "unread" }, 60000);
+  assert.deepEqual([held.ok, held.retry], [false, true]);
+  // He is looking at the list, so it wasn't read to its end.
+  const busy = openPage({ focused: true });
+  busy.drop("42");
+  const unsure = await busy.apply({ action: "archive" }, 60000);
+  assert.deepEqual([unsure.ok, unsure.retry], [false, true]);
+});
+
 test("read and unread: press Messenger's own item, and leave a chat already in that state alone", async () => {
   const page = openPage();
   page.unread.add("42").add("43");
@@ -246,4 +488,284 @@ test("read and unread: press Messenger's own item, and leave a chat already in t
     assert.deepEqual(page.marked, marked);
     assert.equal(page.body.querySelector('[role="menu"]'), null, "the menu is closed again");
   }
+});
+
+test("send: the chat is opened, and the words go to it once", async () => {
+  const page = openPage();
+  assert.deepEqual(await page.send(), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", "hello"]]);
+});
+
+test("send: it stops the background reading first, which opens nothing more", async () => {
+  for (const lead of [100, 300, 700, 1500, 3000]) {
+    const page = openPage({ sweeps: true });
+    await page.run(15000 + lead); // the first sweep starts 15s after the page loads
+    const outcome = await page.send({}, 60000);
+    assert.equal(outcome.ok, true, `${lead}ms into the sweep: ${outcome.error}`);
+    assert.deepEqual(page.sent, [["42", "hello"]]);
+    assert.equal(page.opened.at(-1), "42");
+    assert.deepEqual(page.visits, []);
+  }
+});
+
+test("send: two at once go one after the other, each to its own chat", async () => {
+  const page = openPage();
+  const [first, second] = await Promise.all([page.send(), page.send({ id: 8, thread_id: "messenger:43", body: "hi" })]);
+  assert.deepEqual([first.ok, second.ok], [true, true]);
+  assert.deepEqual(page.sent, [["42", "hello"], ["43", "hi"]]);
+});
+
+test("send: nothing is typed unless the worker heard it was about to be, and the chat is still the open one", async () => {
+  const unheard = openPage();
+  unheard.typing = false;
+  const moved = openPage();
+  moved.onTyping = () => moved.show("41");
+  for (const page of [unheard, moved]) {
+    const outcome = await page.send();
+    assert.deepEqual([outcome.ok, outcome.retry], [false, true]);
+    assert.deepEqual(page.sent, []);
+    assert.equal(page.box, undefined);
+  }
+});
+
+const unarchive = { action: "unarchive" };
+
+test("unarchive: going to the Archived list reloads the page, and the next ask finishes there and goes back", async () => {
+  const session = {};
+  const before = openPage({ session, open: { cid: "41", name: "Pat Lee", bubbles: [] } });
+  before.reloads = true;
+  assert.equal(await before.apply(unarchive), null); // the page that was asked is gone
+  assert.deepEqual(before.visits, ["/archived/"]);
+  const after = openPage({ session, at: "/archived/", archived: ["90", "42"], archivedMs: 5000 });
+  await after.run(4000);
+  assert.deepEqual(after.visits, []); // not taken home while the unarchive is still to come
+  assert.deepEqual(await after.apply(unarchive), { id: 484, ok: true, retry: false, error: "" });
+  assert.deepEqual([after.unarchived, after.saved, after.pressed, after.visits], [["42"], ["42"], [], ["/t/41"]]);
+});
+
+test("unarchive: a list still loading, or a row that stays, is held; a loaded list without the chat is done", async () => {
+  const loading = openPage({ archived: ["42"], archivedMs: 60000 });
+  const stays = openPage({ archived: ["42"], unarchives: false });
+  for (const page of [loading, stays]) {
+    const outcome = await page.apply(unarchive);
+    assert.deepEqual([outcome.ok, outcome.retry], [false, true]);
+  }
+  const absent = openPage({ archivedMs: 5000 });
+  assert.equal((await absent.apply(unarchive)).ok, true);
+  assert.deepEqual([absent.unarchived, absent.visits], [[], ["/archived/", "/"]]);
+});
+
+test("unarchive: a tab where Scott is looking at the Archived list stays there", async () => {
+  const page = openPage({ at: "/archived/", archived: ["42"], focused: true });
+  assert.equal((await page.apply(unarchive)).ok, true);
+  assert.deepEqual(page.visits, []);
+});
+
+test("send: a chat in neither list is looked for once more, then said to be missing", async () => {
+  const page = openPage();
+  page.drop("42");
+  const first = await page.send();
+  assert.deepEqual([first.ok, first.retry], [false, true]);
+  assert.equal(page.visits.at(-1), "/"); // back on the chat list, where the next try starts
+  const visits = page.visits.length;
+  const second = await page.send();
+  assert.match(second.error, /can't find this chat in Messenger/);
+  assert.ok(!second.retry);
+  assert.equal(page.visits.length, visits);
+  assert.deepEqual(page.sent, []);
+});
+
+test("send: a chat list with no rows yet is waited for", async () => {
+  const page = openPage();
+  ["41", "42", "43"].forEach(page.drop);
+  const outcome = await page.send();
+  assert.deepEqual([outcome.ok, outcome.retry, page.visits], [false, true, []]);
+});
+
+// The New message page as the live client draws it: the matches come in two waves, and only the link inside a
+// match picks the person.
+function newMessage(page, { waves, opens = true }) {
+  const main = page.body.querySelector('[role="main"]');
+  page.drop("42");
+  page.picked = [];
+  page.aborted = 0;
+  page.body.add(new Node("div", { role: "button", "aria-label": "Scott Settings, help and more" }, [new Node("image", { "xlink:href": "https://cdn/me.jpg?a=1" })]));
+  page.body.add(new Node("div", { role: "button", "aria-label": "Delete message draft" }, [], () => { page.aborted++; }));
+  page.body.add(new Node("div", { role: "button", "aria-label": "Start a new message" }, [], () => {
+    main.kids = [];
+    const field = page.asked = main.add(new Node("input", { role: "combobox", type: "search", "aria-label": "Send message to" }));
+    const list = page.body.add(new Node("div", { role: "listbox" }));
+    field.focus = () => undefined;
+    const option = ([name, photo]) => new Node("li", { role: "option", "aria-label": name }, [
+      new Node("a", { role: "none" }, [new Node("image", { "xlink:href": `https://cdn/${photo}?b=2` })], () => {
+        page.picked.push(photo);
+        list.remove();
+        if (!opens) return;
+        main.add(new Node("div", { role: "button", "aria-label": `Remove  ${name} ` }));
+        main.add(new Node("div", { role: "log", "aria-label": "Messages in conversation with " + name }));
+        main.add(page.composer("new chat"));
+      })]);
+    field.dispatchEvent = () => waves.forEach((people, i) => page.later(400 + i * 900, () => {
+      list.kids = [];
+      people.forEach((person) => list.add(option(person)));
+    }));
+  }));
+}
+const compose = { kind: "compose", thread_id: "", to: "Sam Rivera" };
+
+test("send: a new message to someone whose old chat was deleted starts a new one, his own name included", async () => {
+  const page = openPage();
+  newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]], [["Sam Rivera", "sam.jpg"], ["Sam Rivers", "x.jpg"]]] });
+  const draft = { ...compose, thread_id: "messenger:42", to: "Sam Rivera (you)" };
+  assert.equal((await page.send(draft)).retry, true);
+  assert.deepEqual(await page.send(draft), { ok: true, error: "" });
+  assert.equal(page.asked.value, "Sam Rivera");
+  assert.deepEqual(page.sent, [["new chat", "hello"]]);
+});
+
+test("send: a name several people share goes to no one, even when the others are found late", async () => {
+  const page = openPage();
+  newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]], [["Sam Rivera", "sam.jpg"], ["Sam Rivera", "other.jpg"]]] });
+  assert.match((await page.send(compose)).error, /more than one person/);
+  assert.deepEqual([page.picked, page.sent, page.aborted], [[], [], 1]);
+});
+
+test("send: among several people with his own name, the one with his account's photo is him", async () => {
+  const page = openPage();
+  newMessage(page, { waves: [[["Sam Rivera", "x.jpg"], ["Sam Rivera", "me.jpg"], ["Sam Rivera", "y.jpg"]]] });
+  assert.equal((await page.send(compose)).ok, true);
+  assert.deepEqual([page.picked, page.sent], [["me.jpg"], [["new chat", "hello"]]]);
+});
+
+test("send: nothing is typed when picking the person opens no chat", async () => {
+  const page = openPage();
+  newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]]], opens: false });
+  assert.match((await page.send(compose)).error, /didn't open a chat/);
+  assert.deepEqual([page.picked, page.sent, page.aborted], [["sam.jpg"], [], 1]);
+});
+
+test("requests visit: its slot is kept where Messenger can't wipe it, and an unreadable slot means no visit", async () => {
+  const page = openPage({ sweeps: true });
+  await page.run(80000);
+  assert.deepEqual(page.visits.filter((where) => where.startsWith("/requests")), ["/requests/"]);
+  assert.equal(Object.keys(page.kept).length, 1);
+  const unreadable = openPage({ sweeps: true, storageFails: true });
+  await unreadable.run(80000);
+  assert.ok(unreadable.opened.length);
+  assert.ok(!unreadable.visits.some((where) => where.startsWith("/requests")));
+});
+
+test("requests visit: both tabs are read to their real end, then the tab goes back", async () => {
+  const session = { bentoMsgrWalkPending: "1", bentoMsgrReturnPath: "/t/41" };
+  const page = openPage({ session, at: "/requests/", requests: { know: [], spam: ["71", "72", "73", "74", "75"] } });
+  await page.run(60000);
+  const all = { 71: "spam", 72: "spam", 73: "spam", 74: "spam", 75: "spam" };
+  assert.deepEqual(page.requestsRead, [[all, true]]);
+  assert.deepEqual(page.visits, ["/t/41"]);
+});
+
+test("requests visit: it makes way for a send, and clears nothing it didn't get to", async () => {
+  const session = { bentoMsgrWalkPending: "1", bentoMsgrReturnPath: "/t/41" };
+  const page = openPage({ session, at: "/requests/", requests: { know: ["70"], spam: ["71", "72", "73", "74", "75"] } });
+  await page.run(5500); // two of the five are there
+  assert.deepEqual(page.visits, []);
+  page.listeners.forEach((fn) => fn({ type: "BENTO_MSGR_PROBE" }, null, () => undefined));
+  await page.run(1000);
+  assert.deepEqual(page.requestsRead, [[{ 70: "request", 71: "spam", 72: "spam" }, false]]);
+  assert.deepEqual(page.visits, ["/t/41"]);
+});
+
+test("a reply is stored with the message it quotes, and any other bubble without one", async () => {
+  const quote = (words) => new Node("div", { role: "button", "aria-label": "Go to replied message" },
+    [new Node("div", {}, ["Original message:"]), new Node("span", { dir: "auto" }, [words])]);
+  const page = openPage({ open: { cid: "42", name: "Pat Lee", bubbles: [
+    { id: "mid.$a", from: "Pat Lee", text: "lunch?" },
+    { id: "mid.$b", from: "You", text: "yes", parts: [new Node("span", {}, ["You replied to Pat"]), quote("lunch?")] },
+    { id: "mid.$c", from: "Pat Lee", text: "nice one", parts: [quote("Attachment")] },
+  ] } });
+  await page.run(5000);
+  const quotes = page.batched.filter((m) => m.source_message_id.startsWith("M")).map((m) => [m.body_text, m.reply_to]);
+  assert.deepEqual(quotes, [["lunch?", undefined], ["yes", "lunch?"], ["nice one", "Attachment"]]);
+});
+
+test("pictures: what Messenger shows is read without a login; faces, emoji and quoted pictures are told apart", async () => {
+  const cdn = "https://scontent-x.xx.fbcdn.net/";
+  const quoted = new Node("div", { role: "button", "aria-label": "Go to replied message" }, ["Original message:", picture(cdn + "quoted.jpg", 90)]);
+  const page = openPage({
+    open: { cid: "42", name: "Pat Lee", bubbles: [
+      { id: "mid.1", from: "Pat Lee", text: "One image attached",
+        parts: [picture(cdn + "photo.jpg", 127, "Open photo"), picture(cdn + "pat.jpg", 28, "Pat Lee"), picture(cdn + "seen.jpg", 14, "Seen by Pat Lee"), quoted] },
+      { id: "mid.2", from: "Pat Lee", text: "nice \u{1F600}", parts: [picture(cdn + "emoji.png", 32, "\u{1F600}")] },
+      { id: "mid.3", from: "Pat Lee", text: "One image attached",
+        parts: [picture(cdn + "huge.jpg", 127), picture("https://elsewhere.example/fbcdn.net/x.jpg", 127)] },
+    ] },
+    dress: (body) => {
+      const cells = body.querySelectorAll('[role="gridcell"]');
+      cells[0].add(picture(cdn + "chat41.jpg", 56));
+      [37, 37].forEach((wide, i) => cells[2].add(picture(cdn + `member${i}.jpg`, wide))); // an unnamed group
+    },
+  });
+  await page.run(10000);
+  const batched = JSON.parse(JSON.stringify(page.batched));
+  const bubbles = batched.filter((m) => m.source_message_id.startsWith("M"));
+  assert.deepEqual(bubbles.map((m) => (m.photos || []).map((p) => p.data)), [["bytes of photo.jpg"], [], []]);
+  assert.deepEqual(bubbles.map((m) => m.avatar && m.avatar.data), ["bytes of pat.jpg", undefined, undefined]);
+  const rows = Object.fromEntries(batched.filter((m) => m.source_message_id.startsWith("L"))
+    .map((m) => [m.source_thread_id, m.avatar && m.avatar.data]));
+  assert.deepEqual([rows[41], rows[43]], ["bytes of chat41.jpg", undefined]);
+  assert.ok(page.fetched.every(([url, credentials, referrer]) => url.startsWith(cdn) && credentials === "omit" && referrer === "no-referrer"));
+  assert.ok(!page.fetched.some(([url]) => /quoted|seen|emoji|member/.test(url)));
+});
+
+test("a reaction added while the chat is open is sent, and so is its removal, but a redraw is not", async () => {
+  const page = openPage({ open: { cid: "42", name: "Pat Lee", bubbles: [{ id: "mid.1", from: "Pat Lee", text: "hi" }] } });
+  const look = async () => {
+    page.batched.length = 0;
+    page.listeners.forEach((fn) => fn({ type: "BENTO_SCRAPE_NOW" }, null, () => undefined));
+    await page.run(2000);
+    return page.batched.filter((m) => m.source_message_id.startsWith("M")).map((m) => JSON.parse(m.reactions || "[]").map((r) => r.emoji));
+  };
+  await page.run(5000);
+  const bubble = page.body.querySelector('[role="article"]');
+  assert.deepEqual(await look(), []); // sent when the page loaded, and nothing has changed
+  const heart = bubble.add(new Node("img", { alt: "\u2764" }));
+  assert.deepEqual(await look(), [["\u2764"]]);
+  assert.deepEqual(await look(), []);
+  heart.remove();
+  assert.deepEqual(await look(), [[]]);
+});
+
+test("a chat is a group when its row shows two faces, not a face and an emoji", async () => {
+  const page = openPage({ dress: (body) => {
+    const cells = body.querySelectorAll('[role="gridcell"]');
+    [picture("https://x.xx.fbcdn.net/a.jpg", 56), picture("https://x.xx.fbcdn.net/e.png", 16, "\u{1F600}")].forEach((i) => cells[0].add(i));
+    [picture("https://x.xx.fbcdn.net/b.jpg", 37), picture("https://x.xx.fbcdn.net/c.jpg", 37)].forEach((i) => cells[1].add(i));
+  } });
+  await page.run(5000);
+  assert.deepEqual(page.batched.slice(0, 2).map((m) => [m.source_thread_id, m.chip]), [["41", "DM"], ["42", "Group DM"]]);
+});
+
+// A chat's row as Messenger draws it: its name, its last line with each emoji as an image, and its age.
+function listed(cells, name, ...line) {
+  const link = cells.querySelector("a");
+  link.words = "";
+  link.kids = [];
+  link.attrs["aria-label"] = name;
+  const parts = line.map((part) => (/^\p{Extended_Pictographic}/u.test(part)
+    ? picture("https://x.xx.fbcdn.net/e.png", 16, part) : new Node("text", {}, [part])));
+  [new Node("span", { dir: "auto" }, [name]), new Node("span", { dir: "auto" }, parts), new Node("span", { dir: "auto" }, ["1m"])]
+    .forEach((span) => link.add(span));
+}
+
+test("a list row's text keeps its emoji, so one emoji note after another is a change", async () => {
+  const page = openPage({ dress: (body) => {
+    const cells = body.querySelectorAll("[role=gridcell]");
+    listed(cells[0], "Pat Lee", "You: ", "\u{1F44D}");
+    listed(cells[1], "Pat \u{1F680}", "on: ", "\u{2764}\u{FE0F}", " ok!");
+    listed(cells[2], "Sam Roe", "You: plain");
+  } });
+  await page.run(5000);
+  const rows = page.batched.filter((m) => m.source_message_id[0] === "L")
+    .map((m) => [m.source_thread_id, m.from_address, m.snippet]);
+  assert.deepEqual(rows, [["41", "self", "\u{1F44D}"], ["42", "", "on: \u{2764}\u{FE0F} ok!"], ["43", "self", "plain"]]);
 });

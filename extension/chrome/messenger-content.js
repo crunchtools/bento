@@ -686,10 +686,9 @@ function bentoMsgrListRow(f, nowDate) {
     ts: f.ts, // honoured when provided (the synthesized open-conversation row passes the newest bubble's)
     snippet: shown,
     body_text: shown,
-    // Rule 1 (a2795): a "You: …" preview is Scott's own newest line -- that conversation is read for him by
-    // definition, so NEVER let a list row he authored carry unread, even if Messenger paints the row bold for
-    // a beat right after the send. Only a genuinely incoming newest line can light the list row unread.
-    unread: own ? false : !!f.unread,
+    // As Messenger labels it, on his own last line too: that is a chat he marked unread. The server ignores it on
+    // a line that has only just been sent (rule 1, a2795).
+    unread: !!f.unread,
     request: f.request || "", // '' ordinary, 'request'/'spam' for a message-request row
     e2ee: !!f.e2ee // true for an /e2ee/t/ conversation (gates the spam-report action)
   }, nowDate);
@@ -1122,12 +1121,14 @@ function bentoMsgrReactionItem(menu, emoji) {
   // Every dir="auto" span's text within a scope, trimmed, in document order. Messenger renders the name,
   // the preview/message text and the time as separate dir="auto" spans, so reading them all lets the pure
   // pickers tell text from the name and the timestamp (a2795) rather than guessing by position.
+  // An emoji is an image whose alt text is the character. Without it every emoji-only line reads the same.
   function spanTextsOf(scope) {
-    if (!scope || !scope.querySelectorAll) return [];
-    var spans = scope.querySelectorAll('[dir="auto"]');
-    var out = [];
-    for (var i = 0; i < spans.length; i++) out.push(text(spans[i]));
-    return out;
+    var spans = scope && scope.querySelectorAll ? scope.querySelectorAll('[dir="auto"]') : [];
+    return Array.prototype.map.call(spans, function drawn(node) {
+      if (node.tagName === "IMG") return attr(node, "alt");
+      var kids = node.childNodes || [];
+      return kids.length ? Array.prototype.map.call(kids, drawn).join("") : node.textContent || "";
+    }).map(function (t) { return t.trim(); });
   }
 
   // The rendered time text for a scope: an <abbr>/<time> element when present, else a dir="auto" span that
@@ -1217,10 +1218,11 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
 
   // Whether a conversation is a GROUP (vs a 1:1 DM): a group thread stacks 2+ avatar faces in its
-  // row. Best-effort; a missed group only mislabels the chip "DM".
+  // row. An emoji in the name or preview is an image too, but it has its character as alt text and a face has none.
+  // Best-effort; a missed group only mislabels the chip "DM".
   function rowGroup(row) {
     var imgs = row.querySelectorAll ? row.querySelectorAll("img") : [];
-    return imgs && imgs.length >= 2;
+    return Array.prototype.filter.call(imgs, function (img) { return !attr(img, "alt"); }).length >= 2;
   }
 
   // Whether a conversation-list row is PINNED. Pins sit at the top of the list out of time order, so
@@ -1272,7 +1274,11 @@ function bentoMsgrReactionItem(menu, emoji) {
         var wt = whenText(row, spans);
         var name = rowName(row, link, wt);
         listMeta.push({ whenText: wt, pinned: rowPinned(row, link) });
-        return bentoMsgrListRow({
+        // One photo drawn at full size is the chat's own; an unnamed group shows two of its members' smaller.
+        var face = Array.prototype.filter.call(row && row.querySelectorAll ? row.querySelectorAll("img") : [], function (img) {
+          return drawnWidth(img) >= MSGR_CHAT_FACE_PX;
+        })[0];
+        return withFace(face, bentoMsgrListRow({
           cid: bentoMsgrConvIdFromHref(attr(link, "href")),
           name: name,
           // the real preview, with the name and timestamp spans excluded (the last-span guess returned
@@ -1282,7 +1288,7 @@ function bentoMsgrReactionItem(menu, emoji) {
           unread: rowUnread(row, link),
           whenText: wt,
           e2ee: bentoMsgrHrefIsE2ee(attr(link, "href"))
-        });
+        }));
       },
       function (row) {
         messages.push(row);
@@ -1401,18 +1407,12 @@ function bentoMsgrReactionItem(menu, emoji) {
     return bentoMsgrIsPending(outgoing, mid, busy, status);
   }
 
-  // The text of the message this bubble replies to, or "". Messenger shows a reply as "Replied to <name>:
-  // <quoted text>" on a quoted-preview node; read that quoted text so the reader can show it above the reply
-  // (a2795 live-QE #19). Best-effort: the quoted text is Scott's own conversation content, stored like a body.
+  // The text of the message this bubble replies to, or "". A reply holds a "Go to replied message" button reading
+  // "Original message:" and then the quoted text, or "Attachment" when that was a photo or a card (live DOM). It is
+  // Scott's own conversation content, stored like a body.
   function articleReplyTo(art) {
-    if (!art || !art.querySelectorAll) return "";
-    var quoted = "";
-    Array.prototype.forEach.call(art.querySelectorAll("[aria-label]"), function (n) {
-      if (quoted) return;
-      var m = /replied to[^:]*:\s*(.+)$/i.exec(attr(n, "aria-label") || "");
-      if (m && m[1]) quoted = m[1].trim();
-    });
-    return quoted;
+    var quote = q(art, '[role="button"][aria-label*="replied message" i]');
+    return text(quote).replace(/^original message:\s*/i, "").replace(/\s+/g, " ").trim();
   }
 
   // The open conversation's messages, enriching the one conversation Scott has open with full text. Each
@@ -1538,13 +1538,22 @@ function bentoMsgrReactionItem(menu, emoji) {
           media: bentoMsgrReadMedia(p.art, body),
           reply_to: p.replyTo
         });
-        // Stash this bubble's rendered images (Messenger already decrypted and drew them) against the row for
-        // enrichMessengerPhotos to read the bytes from -- images, GIFs and stickers all appear here (a2795 media).
+        // Stash this bubble's rendered images against the row for enrichMessengerPhotos to read the bytes from:
+        // images, GIFs, stickers and a shared link's picture (a2795 media). Messenger decrypts an encrypted chat's
+        // itself; the rest come from its image servers, along with faces and emoji, which are drawn far smaller.
         if (row && p.art && p.art.querySelectorAll) {
           var imgs = p.art.querySelectorAll("img");
-          var own = Array.prototype.filter.call(imgs, Bento.photoSrc);
+          var own = Array.prototype.filter.call(imgs, function (img) {
+            return Bento.photoSrc(img) || (Bento.photoSrc(img, MSGR_CDN) && drawnWidth(img) >= MSGR_PICTURE_PX
+              && !(img.closest && img.closest('[role="button"][aria-label*="replied message" i]')));
+          });
           msgrPhotosSkipped += imgs.length - own.length;
-          if (own.length) msgrPhotoRefs[row.source_message_id] = own;
+          if (own.length) { msgrPhotoRefs[row.source_message_id] = own; row.pictures = own.length; }
+          if (row.from_address !== "self") {
+            withFace(Array.prototype.filter.call(imgs, function (img) {
+              return attr(img, "alt") && attr(img, "alt") === p.info.sender;
+            })[0], row);
+          }
           var video = row.media && row.media[0].kind === "video" ? p.art.querySelector("video") : null;
           if (video && Bento.photoSrc(video)) msgrVideoRefs[row.source_message_id] = video;
         }
@@ -1627,7 +1636,13 @@ function bentoMsgrReactionItem(menu, emoji) {
   // three; a bubble's accessibility placeholder ("One image attached") stays as the body text (a2795 media).
   var MSGR_MAX_PHOTOS_PER_MSG = 6;
   var MSGR_MAX_PHOTOS_PER_BATCH = 24;
-  var MSGR_MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+  var MSGR_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+  var MSGR_MAX_BATCH_CHARS = 8 * 1024 * 1024; // of base64 in one batch, which the server takes up to 25 MB of
+  var MSGR_MAX_FACES_PER_BATCH = 60;
+  var MSGR_MAX_FACE_BYTES = 50 * 1024; // they are 2 to 5 KB
+  var MSGR_CDN = /^https:\/\/[a-z0-9.-]+\.fbcdn\.net\//; // where Messenger's own page gets its pictures
+  var MSGR_PICTURE_PX = 64;    // a picture is drawn at least this wide (127 live); a face beside a bubble is 28
+  var MSGR_CHAT_FACE_PX = 48;  // a chat's photo in the list is drawn 56 wide, each of an unnamed group's two 37
   var MSGR_MAX_VIDEOS_PER_BATCH = 6;
   var MSGR_VIDEO_STILL_PX = 640; // the longer side of a stored still
   var MSGR_VIDEO_WAIT_MS = 3000;
@@ -1635,7 +1650,22 @@ function bentoMsgrReactionItem(menu, emoji) {
   // bytes from; only valid for the pass that filled it, so scrapeMessenger resets it. Never holds bytes.
   var msgrPhotoRefs = Object.create(null);
   var msgrVideoRefs = Object.create(null); // likewise each encrypted video, whose page-local copy can be drawn
-  var msgrPhotosSkipped = 0; // images skipped as non-blob/data (a CDN src we never fetch cross-origin)
+  var msgrPhotosSkipped = 0; // images that are not a message's picture: faces, emoji, a quoted message's
+  var msgrFaceRefs = Object.create(null); // and the profile photo each row shows
+  var msgrFaceBytes = Object.create(null); // address of a photo already read by this page -> its bytes, as a promise
+
+  function drawnWidth(img) {
+    return img.getBoundingClientRect ? img.getBoundingClientRect().width : 0;
+  }
+  // Note the profile photo ``img`` against ``row``, which is returned. Counted with its pictures, so that a photo
+  // drawn after the row was first read sends the row again.
+  function withFace(img, row) {
+    if (row && img && Bento.photoSrc(img, MSGR_CDN)) {
+      msgrFaceRefs[row.source_message_id] = img;
+      row.pictures = (row.pictures || 0) + 1;
+    }
+    return row;
+  }
 
   // A still of the video's current frame as a JPEG, or null when it has not drawn one within the wait.
   function videoStill(video) {
@@ -1663,16 +1693,19 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // enrich hook (the third arg to Bento.start): the shared, source-neutral capture (common.js) over this pass's
   // stashed bubble images, keyed by our media id into the one media table shared with Google Messages (a2795).
-  // Each encrypted video then gets a still. A plain chat's video comes straight from Facebook's servers, which
-  // Bento never fetches, so it has none and the reader shows a play tile instead.
+  // Each encrypted video then gets a still. A plain chat's video is on Facebook's servers and is never fetched, so it
+  // has none and the reader shows a play tile instead. Last, each row's profile photo is read, once per page.
   function enrichMessengerPhotos(rows) {
     var videoRefs = msgrVideoRefs; // this pass's own: another scrape may replace it while the photos are read
+    var faceRefs = msgrFaceRefs;
     return Bento.enrichPhotos(rows, {
       refs: msgrPhotoRefs,
       mediaId: bentoMsgrMediaId,
       maxPerMsg: MSGR_MAX_PHOTOS_PER_MSG,
       maxPerBatch: MSGR_MAX_PHOTOS_PER_BATCH,
       maxBytes: MSGR_MAX_PHOTO_BYTES,
+      maxTotal: MSGR_MAX_BATCH_CHARS,
+      cdn: MSGR_CDN,
       diagType: "messenger-photos",
       skipped: msgrPhotosSkipped
     }).then(function () {
@@ -1681,6 +1714,14 @@ function bentoMsgrReactionItem(menu, emoji) {
         return videoStill(videoRefs[row.source_message_id]).then(function (still) {
           if (still) row.photos = [{ id: bentoMsgrMediaId(row.source_message_id, 0), mime: still.mime, data: still.data }];
         });
+      }));
+    }).then(function () {
+      var faced = rows.filter(function (row) { return faceRefs[row.source_message_id]; });
+      return Promise.all(faced.slice(0, MSGR_MAX_FACES_PER_BATCH).map(function (row) {
+        var img = faceRefs[row.source_message_id];
+        var at = Bento.photoSrc(img, MSGR_CDN);
+        msgrFaceBytes[at] = msgrFaceBytes[at] || Bento.capturePhoto(img, MSGR_MAX_FACE_BYTES, MSGR_CDN);
+        return msgrFaceBytes[at].then(function (face) { if (face) row.avatar = face; else delete msgrFaceBytes[at]; });
       }));
     });
   }
@@ -1691,6 +1732,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     var listMeta = [];
     msgrPhotosSkipped = 0;
     msgrVideoRefs = Object.create(null);
+    msgrFaceRefs = Object.create(null);
     msgrPhotoRefs = Object.create(null); // only the current render's bubble images are valid
     var links = listLinks();
     var fails = scrapeList(messages, inboxIds, listMeta, links);
@@ -1776,16 +1818,22 @@ function bentoMsgrReactionItem(menu, emoji) {
   var BACKFILL_SETTLE_MS = 200;   // poll interval while a conversation opens
   var BACKFILL_OPEN_TICKS = 15;   // ~3s cap waiting for a conversation's articles to render
   var BACKFILL_SCROLL_HOPS = 25;  // scroll the list up to this many pages hunting a row that isn't rendered
-  var ARCHIVED_READY_TICKS = 40;  // wait up to ~8s (x BACKFILL_SETTLE_MS) for /archived/ to route and render
+  var ARCHIVED_FIND_TICKS = 75;   // look for a row on /archived/ for up to ~15s (x BACKFILL_SETTLE_MS)
+  var ARCHIVED_STILL_TICKS = 10;  // a list unchanged for ~2s has finished loading
+  var MOVED_GONE_TRIES = 125;     // ~10s (x APPLY_MENU_SETTLE_MS) for an archived or unarchived row to leave its list for good
+  var MOVED_SAVED_TRIES = 63;     // Messenger drops the row before saving: leaving the page within ~5s undoes it
   var REQUESTS_READY_TICKS = 40;  // ~8s for /requests/ to route and render (M22)
-  var REQUESTS_TAB_TICKS = 25;    // ~5s for a Requests tab switch to flip aria-selected and clear its progressbar
-  // Run the /requests/ walk at most this often, tracked by a TIMESTAMP in localStorage -- an in-memory tick
-  // counter resets whenever the content script reinjects or the tab navigates (which a backfill does every
-  // time it opens a conversation), so it never accumulated and the walk never fired (a2795 M22, Prime live-QE).
+  var REQUESTS_TAB_TICKS = 600;   // ~120s to read one Requests tab to its end; 61 chats took ~56s in a hidden tab
+  var REQUESTS_STILL_TICKS = 5;   // a list that has shown its end for ~1s has been read
+  // Run the /requests/ walk at most this often, tracked by a TIMESTAMP in the extension's own storage. An
+  // in-memory counter resets with every page load, and Messenger wipes localStorage keys it doesn't know as it
+  // loads, so a stamp kept there never held and the walk reloaded the tab after every sweep (a2795).
   var REQUESTS_WALK_INTERVAL_MS = 10 * 60 * 1000;
   var REQUESTS_WALK_TS_KEY = "bentoMsgrRequestsWalkAt";
   var MSGR_RETURN_PATH_KEY = "bentoMsgrReturnPath"; // where a walk started, so a reload mid-walk can return there
   var MSGR_WALK_PENDING_KEY = "bentoMsgrWalkPending"; // a requests walk is in flight across the /requests/ navigation
+  var MSGR_UNARCHIVE_KEY = "bentoMsgrUnarchiveAt"; // when an unarchive took this tab to /archived/
+  var MSGR_UNARCHIVE_MS = 90 * 1000; // how long that page is left there for the unarchive to finish
   // Scott's Messenger tab is ALWAYS a background tab, where Chrome's intensive timer throttling clamps a chained
   // setTimeout (depth >= 5) to ~once a MINUTE after 5 minutes hidden. Every poll below is such a chain, so one
   // walk-back pass stretched to tens of minutes -- past the watchdog, which freed ``backfilling`` mid-pass so the
@@ -1798,11 +1846,55 @@ function bentoMsgrReactionItem(menu, emoji) {
   var backfilling = false;        // a conversation-list backfill sweep is in flight (see runBackfill)
   var backfillGen = 0;            // bumped per pass; an older pass whose gen != this exits at its next step (M22)
   var backfillStartedAt = 0;      // when the in-flight sweep set ``backfilling`` (for the watchdog)
-  var backfillDone = Object.create(null); // cids opened this session, so a sweep doesn't redo them
+  var BACKFILL_DONE_KEY = "bentoMsgrBackfillDone"; // cid -> when a sweep last read it, kept across page loads
+  var BACKFILL_DONE_MS = 60 * 60 * 1000; // then read it again, for messages that came in since
+  var UNLISTED_KEY = "bentoMsgrUnlisted"; // cid -> when it was in neither the Chats nor the Archived list
+  var UNLISTED_MS = 5 * 60 * 1000;
+  var STILL_TICKS = 50;           // ~10s (x BACKFILL_SETTLE_MS) for the background reading to stop for a job
+  var tabJobs = Promise.resolve(); // the sends, reactions and row actions this tab was handed, one at a time
+  var probedAt = 0;               // when the worker last asked this tab what it can see, for a send or action
   var backfillCatalog = null;     // the last enumerated conversation list, reused across ticks
   var backfillSweeps = 0;         // tick counter, so the catalog is re-scrolled only periodically
   var INBOX_SWEEP_MIN = 10;       // never run the authoritative sweep off a walk smaller than this (server owns
                                   // the cross-tab high-water shrink guard; a2795 A01)
+
+  // A {cid: time} map in sessionStorage, which outlives the page loads this tab goes through. Entries older than
+  // ``keepMs`` are dropped as it is read, and unreadable storage is an empty map.
+  function recentCids(key, keepMs) {
+    var kept = {};
+    try {
+      var all = JSON.parse(sessionStorage.getItem(key) || "{}");
+      Object.keys(all).forEach(function (cid) { if (Date.now() - all[cid] < keepMs) kept[cid] = all[cid]; });
+    } catch (e) { void e; }
+    return kept;
+  }
+  function rememberCid(key, keepMs, cid, forget) {
+    var kept = recentCids(key, keepMs);
+    if (forget) delete kept[cid]; else kept[cid] = Date.now();
+    try { sessionStorage.setItem(key, JSON.stringify(kept)); } catch (e) { void e; }
+  }
+
+  // Run one job of Scott's (a send, a reaction, a batch of row actions) alone in this tab: behind any job already
+  // running, and only once the background reading has stopped, so neither can change the open chat under the other.
+  // The new generation is what stops the reading. ``job(still)`` is told false if it hadn't stopped in time.
+  function runTabJob(job) {
+    actionBusy = true;
+    backfillGen++;
+    var mine = tabJobs.then(function () {
+      actionBusy = true; // the job ahead cleared it as it finished
+      return new Promise(function (resolve) {
+        var ticks = 0;
+        (function wait() {
+          if (!backfilling && !walkingBack) { resolve(true); return; }
+          if (++ticks > STILL_TICKS) { resolve(false); return; }
+          bgTick(BACKFILL_SETTLE_MS).then(wait);
+        })();
+      });
+    }).then(job);
+    var over = function () { if (tabJobs === ended) actionBusy = false; };
+    var ended = tabJobs = mine.then(over, over);
+    return mine;
+  }
 
   // True when Scott is actively viewing this tab -- the walk-back and the backfill must not move his view then.
   function userViewing() {
@@ -1884,9 +1976,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   // The walk-back timer: only when a thread is open and Scott is away, and never during a backfill sweep
   // (which runs its own per-conversation walk-back). Reports a counts-only diag (steps, harvests).
   function runWalkBack() {
-    if (walkingBack || backfilling || !openConvId() || userViewing()) return;
+    if (walkingBack || backfilling || actionBusy || !openConvId() || userViewing()) return;
     walkingBack = true;
-    walkBackPass().then(function (r) {
+    var gen = backfillGen;
+    walkBackPass(0, function () { return gen !== backfillGen; }).then(function (r) {
       walkingBack = false;
       chrome.runtime.sendMessage(
         { type: "BENTO_DIAG", diag: { type: "messenger-walkback", steps: r.steps, harvested: r.harvested, restored: r.restored ? 1 : 0, host: location.host } },
@@ -2044,10 +2137,12 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
 
   // Open a conversation by clicking its list row, scrolling the virtualized list to surface it first.
-  // Resolves whether it opened; nudges an add-only scrape when it does.
-  function openConvRow(cid) {
+  // Resolves whether it opened, or null when it has no row; nudges an add-only scrape when it does open.
+  // ``superseded`` is the backfill's guard: once its pass is over, the row is found but never clicked.
+  function openConvRow(cid, superseded) {
     return scrollRowIntoView(cid).then(function (a) {
-      if (!a) return false;
+      if (!a) return null;
+      if (superseded && superseded()) return false;
       try { a.click(); } catch (e) { void e; return false; }
       return settleOpen(cid).then(function (ok) {
         if (ok) harvest();
@@ -2084,12 +2179,17 @@ function bentoMsgrReactionItem(menu, emoji) {
   function requestsWalkPending() {
     try { return sessionStorage.getItem(MSGR_WALK_PENDING_KEY) === "1"; } catch (e) { void e; return false; }
   }
+  // An unarchive took this tab to /archived/ and hasn't finished. The page load ended the script that asked, so
+  // the same action comes round again to this page.
+  function unarchivePending() {
+    try { return Date.now() - Number(sessionStorage.getItem(MSGR_UNARCHIVE_KEY) || 0) < MSGR_UNARCHIVE_MS; } catch (e) { void e; return false; }
+  }
   // Return a tab stranded on /requests/ or /archived/ to the chat list -- the persisted start, else "/" -- but
-  // only when it is safe: no Bento action is mid-flight, no requests walk is mid-resume (that returns on its own),
+  // only when it is safe: no Bento action is mid-flight, no requests walk or unarchive is mid-resume (they return on their own),
   // and Scott isn't looking. Returns true if it navigated.
   function rescueStrandedView() {
     var stranded = location.pathname.indexOf("/requests") === 0 || location.pathname.indexOf("/archived") === 0;
-    if (!stranded || actionBusy || requestsWalkPending() || userViewing()) return false;
+    if (!stranded || actionBusy || requestsWalkPending() || unarchivePending() || userViewing()) return false;
     var back = "";
     try { back = sessionStorage.getItem(MSGR_RETURN_PATH_KEY) || ""; } catch (e) { void e; }
     clearReturnPath();
@@ -2113,56 +2213,79 @@ function bentoMsgrReactionItem(menu, emoji) {
     return location.pathname.indexOf("/archived") === 0
       && !!(q(document, '[role="grid"][aria-label="Archived chats"]') || archivedRowAnchor(""));
   }
-  // Go to /archived/ (if not already there), WAIT for it to render, then scroll ITS list until this
-  // conversation's row appears; resolve the anchor or null. Bounded.
+  // Go to /archived/ (if not already there) and scroll ITS list until this conversation's row appears. Resolves
+  // {row}, or {missing: true} once the whole list has loaded without it, or {} when that can't be told yet: the
+  // grid is drawn seconds before its rows, so an empty list is still a loading one.
   function waitArchivedRow(cid) {
     if (location.pathname.indexOf("/archived") !== 0) navTo("/archived/");
     return new Promise(function (resolve) {
-      var hops = 0;
-      var ready = 0;
+      var ticks = 0, still = 0, last = "";
       (function reach() {
-        // First wait for the SPA to route to /archived/ and paint its grid -- searching the old Chats DOM in
-        // the same tick (before the route lands) always missed and resolved null -> code 3 (Prime live-QE).
-        if (!archivedViewReady()) {
-          if (++ready >= ARCHIVED_READY_TICKS) { resolve(null); return; }
-          bgTick(BACKFILL_SETTLE_MS).then(reach);
-          return;
+        if (archivedViewReady()) {
+          var a = archivedRowAnchor(cid);
+          if (a) { resolve({ row: a }); return; }
+          var el = archivedScroller();
+          var rows = document.querySelectorAll('a[href*="/archived/t/"]').length;
+          var now = [rows, el ? el.scrollTop : 0, el ? el.scrollHeight : 0].join();
+          still = now === last ? still + 1 : 0;
+          last = now;
+          var bottom = !el || el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+          if (rows && bottom && still >= ARCHIVED_STILL_TICKS) { resolve({ missing: true }); return; }
+          if (el && !bottom) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
         }
-        var a = archivedRowAnchor(cid);
-        if (a) { resolve(a); return; }
-        var el = archivedScroller();
-        if (hops >= BACKFILL_SCROLL_HOPS || (el && el.scrollTop + el.clientHeight >= el.scrollHeight)) {
-          resolve(null); return;
-        }
-        hops++;
-        if (el) el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+        if (++ticks >= ARCHIVED_FIND_TICKS) { resolve({}); return; }
         bgTick(BACKFILL_SETTLE_MS).then(reach);
       })();
+    });
+  }
+  // Resolve true once a conversation's row has left its list and stayed away long enough for Messenger to have
+  // saved the move, null if that hasn't happened by the cap. ``listed`` says whether the row is there.
+  function rowMoved(listed) {
+    var gone = 0;
+    return pollFor(function () {
+      gone = listed() ? 0 : gone + 1;
+      return gone >= MOVED_SAVED_TRIES;
+    }, MOVED_GONE_TRIES);
+  }
+  // Take the tab back from /archived/ to where the unarchive found it, once its answer has had time to reach the
+  // worker: this is a page load too. A tab Scott had put on /archived/ himself stays there.
+  function leaveArchived() {
+    if (!unarchivePending()) return;
+    var back = "";
+    try {
+      back = sessionStorage.getItem(MSGR_RETURN_PATH_KEY) || "";
+      sessionStorage.removeItem(MSGR_UNARCHIVE_KEY);
+    } catch (e) { void e; }
+    bgTick(APPLY_MENU_SETTLE_MS * 3).then(function () {
+      if (location.pathname.indexOf("/archived") !== 0 || actionBusy) return; // rescueStrandedView returns it later
+      clearReturnPath();
+      navTo(back || "/");
     });
   }
   // Drive the archived row's menu. ``control.label`` is the item to click ("Unarchive chat"); ``control.exclude``
   // guards it off "Delete chat". REAL pointer clicks -- these buttons ignore a synthetic .click(). Codes match
   // driveRowAction: 0 clicked, 1 dry-run found, 2 not found, 3 could-not-reach-list (hold/retry), 4 click-failed.
-  // IDEMPOTENT: if the archived list rendered but this chat has no row, it is already unarchived -> report done,
-  // never retry, so a duplicate/stale unarchive can't loop forever re-navigating tabs (a2795, Prime live-QE).
-  // Restores the tab to where it was afterwards, so it is never stranded on /archived/ (which strips the Chats
-  // grid other actions need).
+  // IDEMPOTENT: a chat with no row on a fully loaded archived list is already unarchived -> report done, never
+  // retry, so a duplicate/stale unarchive can't loop forever re-navigating tabs (a2795, Prime live-QE).
+  // Going to /archived/ is a page load, so the first call usually dies there and the next one finds the page ready.
+  // Until it has an answer the tab stays on /archived/; then it goes back to where it was.
   function driveUnarchive(cid, control, dryRun) {
-    var startPath = location.pathname + location.search;
-    if (location.pathname.indexOf("/archived") !== 0) persistReturnPath(startPath); // reload-safety before navTo
-    return waitArchivedRow(cid).then(function (a) {
-      var row = a && a.closest ? a.closest('[role="row"]') : null;
-      if (!row) return archivedViewReady() ? (dryRun ? 1 : 0) : 3; // row absent on a rendered list = already done
-      return openRowMenu(a, cid, control, realClick).then(function (menu) {
+    if (location.pathname.indexOf("/archived") !== 0) {
+      persistReturnPath(location.pathname + location.search);
+      try { sessionStorage.setItem(MSGR_UNARCHIVE_KEY, String(Date.now())); } catch (e) { void e; }
+    }
+    return waitArchivedRow(cid).then(function (found) {
+      if (found.missing) return dryRun ? 1 : 0;
+      var row = found.row && found.row.closest ? found.row.closest('[role="row"]') : null;
+      if (!row) return 3;
+      return openRowMenu(found.row, cid, control, realClick).then(function (menu) {
         if (menu.code) return menu.code;
         if (dryRun) { closeMenu(); return 1; } // found + label-checked, never click on dry-run
-        return realClick(menu.item) ? 0 : 8;
+        if (!realClick(menu.item)) return 8;
+        return rowMoved(function () { return archivedRowAnchor(cid); }).then(function (gone) { return gone ? 0 : 3; });
       });
     }).then(function (code) {
-      if (location.pathname.indexOf("/archived") === 0 && startPath.indexOf("/archived") !== 0) {
-        navTo(startPath || "/"); // don't leave the tab parked on /archived/
-      }
-      clearReturnPath(); // returned on its own; drop the reload safety-net
+      if (code !== 3) leaveArchived();
       return code;
     });
   }
@@ -2188,7 +2311,6 @@ function bentoMsgrReactionItem(menu, emoji) {
   // forever. This walk visits BOTH tabs, collects each row's conversation id and class, and posts the complete
   // set to the reconcile, which sets each class and clears any flag no longer present (Prime live-QE map).
   function requestsGrid() { return q(document, '[role="grid"][aria-label="Requests"]'); }
-  function requestsBusy() { return !!q(document, '[role="progressbar"]'); } // Messenger shows one while a tab loads
   function requestsTab(name) {
     var tabs = document.querySelectorAll('[role="tab"]');
     for (var i = 0; i < tabs.length; i++) {
@@ -2196,61 +2318,58 @@ function bentoMsgrReactionItem(menu, emoji) {
     }
     return null;
   }
-  // Collect every conversation id currently rendered in the Requests grid under class ``cls`` into ``map``,
-  // skipping a "<name> left the group" system row (group activity, never a request). The empty-state row links
-  // to settings, not /requests/t/, so it is naturally ignored.
+  // Collect every conversation id currently rendered in the Requests grid under class ``cls`` into ``map``. A
+  // "<name> left the group" row counts too: nearly all of the Spam tab is those, and leaving them out would clear the
+  // flag of chats that are still there. The server only marks chats it already holds, so none is added by this. The
+  // empty-state row links to settings, not /requests/t/, so it is naturally ignored.
   function collectRequestRows(cls, map) {
     var grid = requestsGrid();
     var anchors = grid ? grid.querySelectorAll('a[href*="/requests/t/"]') : [];
     for (var i = 0; i < anchors.length; i++) {
-      var link = anchors[i];
-      var cid = bentoMsgrConvIdFromHref(attr(link, "href"));
-      if (!cid || map[cid]) continue;
-      var row = rowOf(link);
-      if (bentoMsgrIsLeftGroupRow(row && (row.innerText || row.textContent))) continue;
-      map[cid] = cls;
+      var cid = bentoMsgrConvIdFromHref(attr(anchors[i], "href"));
+      if (cid && !map[cid]) map[cid] = cls;
     }
+    return anchors[anchors.length - 1];
   }
-  // Select one Requests tab (synthetic .click switches it -- Prime live-QE), wait for aria-selected to flip and
-  // the progressbar to clear, then scroll ITS grid to the bottom collecting rows. Resolves true once settled and
-  // read, false if the tab never settled. A grid with no scroller (few rows) is "all rendered".
-  function walkRequestTab(name, cls, map) {
+  // Select one Requests tab (synthetic .click switches it -- Prime live-QE) and read its list to the end. Messenger
+  // adds a few rows every couple of seconds as the last one comes into view, and shows grey placeholder rows for as
+  // long as more are to come; an empty tab still has one row saying so. So the end is rows with no placeholders.
+  // Resolves true once that has held, false if it never came or ``stopped`` says to leave off.
+  function walkRequestTab(name, cls, map, stopped) {
     var tab = requestsTab(name);
     if (!tab) return Promise.resolve(false);
     if (attr(tab, "aria-selected") !== "true") { try { tab.click(); } catch (e) { void e; } }
     return new Promise(function (resolve) {
       var ticks = 0;
-      var hops = 0;
+      var still = 0;
       (function step() {
+        if (stopped() || ++ticks > REQUESTS_TAB_TICKS) { resolve(false); return; }
         var cur = requestsTab(name);
-        var selected = cur && attr(cur, "aria-selected") === "true";
-        if (!selected || requestsBusy()) {
-          if (++ticks >= REQUESTS_TAB_TICKS) { resolve(false); return; }
-          bgTick(BACKFILL_SETTLE_MS).then(step);
-          return;
-        }
-        collectRequestRows(cls, map);
-        var el = nearestScroller(requestsGrid());
-        if (!el || hops >= BACKFILL_SCROLL_HOPS || el.scrollTop + el.clientHeight >= el.scrollHeight) {
-          resolve(true); return;
-        }
-        hops++;
-        el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+        var grid = cur && attr(cur, "aria-selected") === "true" ? requestsGrid() : null;
+        var last = grid ? collectRequestRows(cls, map) : null;
+        var ended = grid && q(grid, '[role="row"]') && !q(grid, '[data-visualcompletion="loading-state"]');
+        still = ended ? still + 1 : 0;
+        if (still >= REQUESTS_STILL_TICKS) { resolve(true); return; }
+        if (last && !ended && last.scrollIntoView) last.scrollIntoView({ block: "end" });
         bgTick(BACKFILL_SETTLE_MS).then(step);
       })();
     });
   }
-  // The /requests/ walk's cadence rides a localStorage timestamp (per-origin, so it survives the content
-  // script reinjecting and the tab navigating -- the two things that reset an in-memory counter). Shared across
-  // tabs, but only the backfill-lease holder ever walks, so there is no cross-tab race (a2795 M22).
-  function requestsWalkDue() {
-    try {
-      var last = parseInt(window.localStorage.getItem(REQUESTS_WALK_TS_KEY) || "0", 10);
-      return !last || Date.now() - last >= REQUESTS_WALK_INTERVAL_MS;
-    } catch (e) { void e; return true; } // storage blocked -> don't let that permanently suppress the walk
+  // Take the next /requests/ walk slot: resolves true, with the time recorded, when one is due. The walk reloads
+  // this tab, so anything that can't be read or recorded counts as not due. Shared across tabs, but only the
+  // backfill-lease holder ever walks, so there is no cross-tab race (a2795 M22).
+  function claimRequestsWalk() {
+    return Promise.resolve().then(function () {
+      return chrome.storage.local.get(REQUESTS_WALK_TS_KEY);
+    }).then(function (got) {
+      if (Date.now() - (Number(got[REQUESTS_WALK_TS_KEY]) || 0) < REQUESTS_WALK_INTERVAL_MS) return false;
+      var stamp = {};
+      stamp[REQUESTS_WALK_TS_KEY] = Date.now();
+      return chrome.storage.local.set(stamp).then(function () { return true; });
+    }).catch(function (e) { void e; return false; });
   }
   // Counts-only diag: whether the walk ran (posted/complete/count) or WHY it was skipped (a numeric reason, so
-  // a run that never fires is diagnosable): 3 Scott viewing, 7 not due yet.
+  // a run that never fires is diagnosable): 3 Scott viewing, 6 a job of his is running, 7 not due yet.
   function requestsWalkDiag(fields) {
     fields.type = "messenger-requests-walk";
     fields.host = location.host;
@@ -2270,11 +2389,9 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
   // Start a requests walk. /requests/ is a FULL navigation on messenger.com, so THIS script dies the moment we
   // go there; the walk itself runs in the fresh script that loads on /requests/ (resumeRequestsWalk). So persist
-  // the intent and where to return, mark the slot (a failed resume won't re-trigger for the interval), beacon it,
-  // then navigate. Only ever called while Scott is away (a2795 M22, Prime live).
+  // the intent and where to return, beacon it, then navigate. Only ever called while Scott is away, with the
+  // slot already claimed (a failed resume won't re-trigger for the interval) (a2795 M22, Prime live).
   function triggerRequestsWalk() {
-    // Claim the cadence slot now (a failed resume won't re-trigger for the interval).
-    try { window.localStorage.setItem(REQUESTS_WALK_TS_KEY, String(Date.now())); } catch (e) { void e; }
     persistReturnPath(location.pathname + location.search);
     try { sessionStorage.setItem(MSGR_WALK_PENDING_KEY, "1"); } catch (e) { void e; }
     requestsWalkDiag({ started: 1 }); // a started with no later posted localises a walk that died mid-/requests/
@@ -2285,7 +2402,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   // switches within /requests/ are same-page, so this script survives them), walks both tabs, posts the
   // authoritative {cid: class} map (complete only when BOTH settled), then returns to the saved path. Every wait
   // is bgTick-bounded and it ALWAYS clears the intent, so the tab is never left stranded. No-op unless a walk is
-  // pending, we are on /requests/, and Scott isn't looking.
+  // pending, we are on /requests/, and Scott isn't looking. It takes half a minute, and no send or action can use the
+  // tab meanwhile, so it leaves off as soon as the worker asks after one or he looks; what it read is still posted.
   function resumeRequestsWalk() {
     if (!requestsWalkPending() || location.pathname.indexOf("/requests") !== 0) return;
     var back = "";
@@ -2300,20 +2418,22 @@ function bentoMsgrReactionItem(menu, emoji) {
     // while the tab is still here, rescueStrandedView takes it home.
     if (userViewing()) { finishWalk({ skipped: 3 }, false); return; }
     var ready = 0;
+    var began = Date.now();
+    var stopped = function () { return userViewing() || actionBusy || probedAt >= began; };
     (function reach() {
       if (userViewing()) { finishWalk({ skipped: 3 }, false); return; }
-      var rendered = !!(requestsGrid() || q(document, '[role="tablist"]')) && !requestsBusy();
-      if (!rendered) {
+      if (!requestsGrid() || !requestsTab("spam")) {
         if (++ready >= REQUESTS_READY_TICKS) { finishWalk({ posted: 0 }, true); return; } // never rendered -> go back
         bgTick(BACKFILL_SETTLE_MS).then(reach);
         return;
       }
       var map = Object.create(null);
-      walkRequestTab("you may know", "request", map).then(function (ok1) {
-        return walkRequestTab("spam", "spam", map).then(function (ok2) {
+      walkRequestTab("you may know", "request", map, stopped).then(function (ok1) {
+        return walkRequestTab("spam", "spam", map, stopped).then(function (ok2) {
           var complete = !!(ok1 && ok2);
           postMessengerRequestsReconcile(map, complete);
-          finishWalk({ posted: 1, complete: complete ? 1 : 0, count: Object.keys(map).length }, true);
+          finishWalk({ posted: 1, complete: complete ? 1 : 0, count: Object.keys(map).length },
+            !userViewing() && !unarchivePending()); // an unarchive is taking the tab somewhere itself
         });
       });
     })();
@@ -2363,8 +2483,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     backfilling = true; // reserve locally so overlapping ticks don't double-claim
     backfillStartedAt = Date.now();
     // Generation token: this pass's id. If the watchdog later frees ``backfilling`` and another tick starts a
-    // newer pass, it bumps ``backfillGen``; every step of THIS pass checks ``superseded`` and exits, so the two
-    // never open/scroll at once (a2795 M22). The predicate is handed to every env the pass drives.
+    // newer pass, or Scott's own send or action begins (runTabJob), it bumps ``backfillGen``; every step of THIS
+    // pass checks ``superseded`` and exits, so the two never open/scroll at once (a2795 M22). The predicate is
+    // handed to every env the pass drives.
     var myGen = ++backfillGen;
     var superseded = function () { return myGen !== backfillGen; };
     var listEl = chatListScroller();
@@ -2373,17 +2494,19 @@ function bentoMsgrReactionItem(menu, emoji) {
     // MUST clear, so the final then(clear, clear) is the single, unmissable release of the busy flag.
     claimBackfillLease().then(function (granted) {
       if (!granted) { backfillGate(5, listLinks().length); return; }
+      if (superseded()) { backfillGate(6, listLinks().length); return; }
       backfillGate(0, listLinks().length);
       var env = {
         focused: userViewing,
         superseded: superseded, // generation guard: a newer pass stops this one at its next step (M22)
         currentCid: openConvId,
         enumerate: function () { return enumerateForBackfill(superseded); },
-        done: function (cid) { return !!backfillDone[cid]; },
-        markDone: function (cid) { backfillDone[cid] = true; },
-        openConv: openConvRow,
+        done: function (cid) { return !!recentCids(BACKFILL_DONE_KEY, BACKFILL_DONE_MS)[cid]; },
+        markDone: function (cid) { rememberCid(BACKFILL_DONE_KEY, BACKFILL_DONE_MS, cid); },
+        openConv: function (cid) { return openConvRow(cid, superseded); },
         walkBack: function () { return walkBackPass(BACKFILL_WALK_STEPS, superseded); }, // shallow: breadth over depth
         restore: function (cid) {
+          if (superseded()) return false; // whatever stopped this pass is using the view now
           return Promise.resolve(restoreConv(cid)).then(function (r) {
             if (listEl) listEl.scrollTop = listTop; // restore the list scroll the open-hunt moved
             return r;
@@ -2408,12 +2531,15 @@ function bentoMsgrReactionItem(menu, emoji) {
         // if it has been at least REQUESTS_WALK_INTERVAL_MS since the last walk (timestamp survives navigation).
         // The walk navigates to /requests/ and back, so it is rate-limited and always logs why it skipped.
         if (userViewing()) { requestsWalkDiag({ skipped: 3 }); return undefined; }
-        if (!requestsWalkDue()) { requestsWalkDiag({ skipped: 7 }); return undefined; }
-        // Navigating to /requests/ reloads the content script (full navigation), so the walk can't run here; it
-        // runs in the fresh script via resumeRequestsWalk. This only persists the intent and navigates -- THIS
-        // script is about to be torn down (a2795 M22, Prime live).
-        triggerRequestsWalk();
-        return undefined;
+        if (superseded()) { requestsWalkDiag({ skipped: 6 }); return undefined; }
+        return claimRequestsWalk().then(function (due) {
+          if (!due) { requestsWalkDiag({ skipped: 7 }); return; }
+          if (superseded() || userViewing()) { requestsWalkDiag({ skipped: 6 }); return; }
+          // Navigating to /requests/ reloads the content script (full navigation), so the walk can't run here; it
+          // runs in the fresh script via resumeRequestsWalk. This only persists the intent and navigates -- THIS
+          // script is about to be torn down (a2795 M22, Prime live).
+          triggerRequestsWalk();
+        });
       });
     }).then(function () { backfilling = false; }, function (err) {
       backfilling = false;
@@ -2445,6 +2571,9 @@ function bentoMsgrReactionItem(menu, emoji) {
   var APPLY_REACT_VERIFY_MS = 400; // give Messenger a beat to drop the pill before we confirm a removal
   var NEW_CHAT_POLL_MS = 150;      // M03: the "Start a new message" opener navigates to /new -- poll for the field
   var NEW_CHAT_FIELD_WAIT_MS = 4000; // give up on the New-message recipient field after this long
+  var NEW_CHAT_QUIET_MS = 2000;      // the matches come in waves; read them once they have stopped changing this long
+  var NEW_CHAT_RESULTS_WAIT_MS = 10000;
+  var NEW_CHAT_OPEN_WAIT_MS = 6000;  // for the picked person's chat to be drawn
   var MENU_POLL_TRIES = 25;        // ~2s for a row's menu or its dialog; the live menu takes about 150ms
   var DELETE_VERIFY_TRIES = 100;   // ~8s for a deleted chat to leave the list
   var DELETE_MARKS_KEY = "bentoMsgrDeletes"; // delete action id -> "clicked" or "gone", across reloads and tabs
@@ -2578,16 +2707,34 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
 
   // What became of each delete, by action id: "clicked" once its confirm button was pressed, "gone" once the chat
-  // was seen to have left the list. Kept in the page's storage, because the reply can be lost to a timeout or a
-  // reload after Messenger has acted, and the same action then comes round again.
+  // was seen to have left the list. The reply can be lost to a timeout or a reload after Messenger has acted, and
+  // the same action then comes round again. Kept in the extension's storage: Messenger clears its own page's on
+  // load. Both reject when that storage can't be reached, and then nothing may be pressed.
   function deleteMarks() {
-    try { return JSON.parse(localStorage.getItem(DELETE_MARKS_KEY)) || {}; } catch (e) { void e; return {}; }
+    return Promise.resolve().then(function () { return chrome.storage.local.get(DELETE_MARKS_KEY); })
+      .then(function (kept) { return kept[DELETE_MARKS_KEY] || {}; });
   }
   function markDelete(id, what) {
-    var marks = deleteMarks();
-    marks[id] = what;
-    Object.keys(marks).slice(0, -DELETE_MARKS_MAX).forEach(function (old) { delete marks[old]; });
-    try { localStorage.setItem(DELETE_MARKS_KEY, JSON.stringify(marks)); } catch (e) { void e; }
+    return deleteMarks().then(function (marks) {
+      marks[id] = what;
+      Object.keys(marks).slice(0, -DELETE_MARKS_MAX).forEach(function (old) { delete marks[old]; });
+      var kept = {};
+      kept[DELETE_MARKS_KEY] = marks;
+      return chrome.storage.local.set(kept);
+    });
+  }
+  // The chat is gone, so the delete is done (0) even if that can't be written down.
+  function deleteDone(id) {
+    return markDelete(id, "gone").catch(function (e) { void e; }).then(function () { return 0; });
+  }
+
+  // Wait for a chat whose delete was confirmed to leave the list: 0 once it has, else 9.
+  function awaitDeleted(cid, id) {
+    var absent = 0;
+    return pollFor(function () {
+      absent = !q(document, '[role="dialog"]') && listLinks().length && !convAnchor(cid) ? absent + 1 : 0;
+      return absent >= 3; // held, not a list caught between redraws
+    }, DELETE_VERIFY_TRIES).then(function (gone) { return gone ? deleteDone(id) : 9; });
   }
 
   // Press a delete's confirm button and wait for the chat to leave the list. Messenger closing the dialog is not
@@ -2598,32 +2745,39 @@ function bentoMsgrReactionItem(menu, emoji) {
       dialog = q(document, '[role="dialog"]');
       return dialog && dialogStepTarget(dialog, control.confirm);
     }, MENU_POLL_TRIES).then(function (btn) {
-      if (!btn) {
+      function leave(code) {
         var cancel = dialogStepTarget(dialog, /^\s*(cancel|close)\s*$/i);
         if (!(cancel && realClick(cancel))) closeMenu();
-        return 6;
+        return code;
       }
-      markDelete(id, "clicked"); // first: a click whose outcome is never seen must not be repeated blind
-      if (!realClick(btn)) return 6;
-      var absent = 0;
-      return pollFor(function () {
-        absent = !q(document, '[role="dialog"]') && listLinks().length && !convAnchor(cid) ? absent + 1 : 0;
-        return absent >= 3; // held, not a list caught between redraws
-      }, DELETE_VERIFY_TRIES).then(function (gone) {
-        if (gone) markDelete(id, "gone");
-        return gone ? 0 : 9;
-      });
+      if (!btn) return leave(6);
+      // Marked first: a click whose outcome is never seen must not be repeated blind.
+      return markDelete(id, "clicked").then(function () {
+        if (q(document, '[role="dialog"]') !== dialog || !realClick(btn)) return 6;
+        return awaitDeleted(cid, id);
+      }, function () { return leave(11); });
     });
   }
 
-  // A row that will not surface. Normally that is a hold (3), but a delete whose confirm was already pressed may
-  // have landed: it is done only if the whole list, read to its end, no longer holds the chat.
-  function missingRow(cid, id) {
-    if (deleteMarks()[id] !== "clicked") return Promise.resolve(3);
+  // A row that will not surface. Normally that is a hold (3), but an archive of a chat that already left the list,
+  // or a delete whose confirm was already pressed, is done -- only if the whole list, read to its end, no longer
+  // holds the chat. Held instead, an archive would hide the chat's next message, or put the chat back on giving up.
+  function missingRow(act, mark) {
+    if (mark !== "clicked" && act.action !== "archive") return 3;
+    var cid = act.messenger_thread_id;
     return bentoMsgrListWalk(chatListEnv(), LIST_WALK_MAX_STEPS).then(function (walk) {
       if (!walk.complete || walk.convs.some(function (c) { return c.cid === cid; })) return 3;
-      markDelete(id, "gone");
-      return 0;
+      return act.action === "archive" ? 0 : deleteDone(act.id);
+    });
+  }
+
+  // Archive was clicked: 0 once the chat has stayed out of the list, else 9. The tab's job isn't over until then, so
+  // nothing of ours loads another page before Messenger has saved. A chat that was read and is back unread was
+  // archived and then written in: also 0, or trying again would hide the new message.
+  function awaitArchived(cid, wasUnread) {
+    return rowMoved(function () { return !listLinks().length || convAnchor(cid); }).then(function (gone) {
+      var back = gone ? null : convAnchor(cid);
+      return gone || (back && !wasUnread && rowUnread(rowOf(back), back)) ? 0 : 9;
     });
   }
 
@@ -2631,20 +2785,29 @@ function bentoMsgrReactionItem(menu, emoji) {
   // one of ACTION_ERRORS. Opens the row's menu, label-checks the item, then clicks it (and, for a gated control,
   // its dialog) -- or, on dry_run, finds and verifies it but never clicks. Never opens the chat.
   function driveRowAction(act, control) {
+    if (!control.confirm) return driveRow(act, control, "");
+    return deleteMarks().then(function (marks) {
+      return marks[act.id] === "gone" ? 0 : driveRow(act, control, marks[act.id]); // its reply was lost, not its work
+    }, function () { return 11; });
+  }
+  function driveRow(act, control, mark) {
     var cid = act.messenger_thread_id;
-    if (deleteMarks()[act.id] === "gone") return Promise.resolve(0); // its reply was lost, not its work
     // Scroll the virtualized list to surface the row before acting (it may be below the ~21-row window), and
     // put the list back where Scott had it once we're done so a row action doesn't scroll his sidebar away.
     var scroller = chatListScroller();
     var startTop = scroller ? scroller.scrollTop : 0;
     return scrollRowIntoView(cid).then(function (a) {
-      if (!a || !a.closest('[role="row"]')) return missingRow(cid, act.id);
+      if (!a || !a.closest('[role="row"]')) return missingRow(act, mark);
+      // Confirmed before and still listed: slow to go, or back with a new message. Pressing again could lose that.
+      if (mark) return awaitDeleted(cid, act.id);
+      var wasUnread = rowUnread(rowOf(a), a);
       return openRowMenu(a, cid, control, clickControl).then(function (menu) {
         if (menu.code || !menu.item) return menu.code;
         if (act.dry_run) { closeMenu(); return 1; } // found + label-checked, but DON'T click
         if (control.confirm && q(document, '[role="dialog"]')) { closeMenu(); return 10; } // not ours to confirm in
         if (!clickControl(menu.item)) { closeMenu(); return 8; }
         if (control.steps) return new Promise(function (resolve) { walkDialogSteps(control.steps, 0, resolve); });
+        if (act.action === "archive") return awaitArchived(cid, wasUnread);
         return control.confirm ? confirmDelete(cid, control, act.id) : 0;
       });
     }).then(function (code) {
@@ -2661,8 +2824,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     6: "Messenger's confirmation did not appear",
     7: "the chat's menu did not open",
     8: "the menu item could not be clicked",
-    9: "confirmed, but the chat is still in Messenger's list",
+    9: "clicked, but the chat is still in Messenger's list",
     10: "another Messenger dialog is open",
+    11: "not pressed: Bento's record of earlier deletes could not be reached",
   };
 
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
@@ -2679,9 +2843,8 @@ function bentoMsgrReactionItem(menu, emoji) {
       } catch (e) { void e; }
       return true;
     }
-    actionBusy = true; // pause the backfill so it can't navigate this tab mid-action (a2795 live-QE #17)
     var out = [];
-    list.reduce(function (chain, act) {
+    runTabJob(function () { return list.reduce(function (chain, act) {
       return chain.then(function () {
         var control = bentoMsgrActionControl(act.action);
         var code = control ? control.code : -1;
@@ -2710,13 +2873,11 @@ function bentoMsgrReactionItem(menu, emoji) {
           report(result, ok, retry, ok ? "" : err);
         });
       });
-    }, Promise.resolve()).then(function () {
-      actionBusy = false;
+    }, Promise.resolve()); }).then(function () {
       try { sendResponse({ results: out }); } catch (e) { void e; }
     }, function () {
-      // The apply chain rejected: clear the gate, emit a content-free failure flag, and still answer the caller
-      // with whatever was handled so the request has an explicit outcome rather than a dropped error (gatehouse).
-      actionBusy = false;
+      // The apply chain rejected: emit a content-free failure flag, and still answer the caller with whatever
+      // was handled so the request has an explicit outcome rather than a dropped error (gatehouse).
       chrome.runtime.sendMessage(
         { type: "BENTO_DIAG", diag: { type: "messenger-apply", failed: 1, host: location.host } },
         function () { void chrome.runtime.lastError; }
@@ -2750,23 +2911,30 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
 
   // Run ``act(cid)`` with conversation ``cid`` open: now if the DOM PROVES it is, else click its row first and
-  // re-prove. ``onNoOpen()`` supplies the result when the row won't open or identity can't be proven. Shared by
-  // reply and react. Identity is proven from the rendered pane, never the URL (a2795 Sev1 CRITICAL, finding
-  // r5090524145): the URL can name ``cid`` while the pane still shows the previous chat, so typing or reacting
+  // re-prove. ``onNoOpen(why)`` supplies the result when the row won't open or identity can't be proven: "later"
+  // when the Chats list hasn't loaded, or the Archived list was just searched and the tab is going back to it;
+  // "loading" when the Archived list hasn't loaded; "unlisted" when the chat had no row the last time either;
+  // else "". Shared by reply and react. Identity is proven from
+  // the rendered pane, never the URL (a2795 Sev1 CRITICAL, finding r5090524145): the URL can name ``cid`` while the pane still shows the previous chat, so typing or reacting
   // then would hit the WRONG conversation -- a reply could go to the wrong recipient. Fail safe instead.
   function withOpenConversation(cid, act, onNoOpen) {
     if (provenOpenConvId() === cid) return Promise.resolve(act(cid));
     return openConvRow(cid).then(function (ok) {
+      if (ok !== null) rememberCid(UNLISTED_KEY, UNLISTED_MS, cid, true); // it has a row after all
       if (ok && provenOpenConvId() === cid) return act(cid);
+      if (ok !== null) return onNoOpen("");
+      if (location.pathname.indexOf("/archived") !== 0 && !listLinks().length) return onNoOpen("later");
+      if (recentCids(UNLISTED_KEY, UNLISTED_MS)[cid]) return onNoOpen("unlisted");
       // The row isn't in the Chats list -- it may be archived. Unarchive it via the Archived list (which
-      // returns it to the Chats list, and is what Messenger does when you message an archived chat), then open
-      // and act -- so replying to, and composing into, an archived conversation works (a2795 bug 1).
+      // returns it to the Chats list, and is what Messenger does when you message an archived chat); the next
+      // try opens it there and acts -- so replying to, and composing into, an archived conversation works (a2795 bug 1).
       var unarchive = { label: /^\s*unarchive chat\s*$/i, exclude: /delete/i };
       return driveUnarchive(cid, unarchive, false).then(function (code) {
-        if (code !== 0) return onNoOpen();
-        return openConvRow(cid).then(function (reopened) {
-          return reopened && provenOpenConvId() === cid ? act(cid) : onNoOpen();
-        });
+        if (code !== 0) return onNoOpen(code === 3 ? "loading" : "");
+        rememberCid(UNLISTED_KEY, UNLISTED_MS, cid);
+        // Just unarchived, or gone: the Chats list, freshly loaded, settles which on the next try.
+        if (location.pathname.indexOf("/archived") === 0) navTo("/");
+        return onNoOpen("later");
       });
     });
   }
@@ -2776,7 +2944,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : "";
     var body = (draft && draft.body) || "";
     var replyToSmid = (draft && draft.reply_to_message_id) || "";
-    var recipient = ((draft && draft.to) || "").trim();
+    var recipient = ((draft && draft.to) || "").replace(/\s*\(you\)\s*$/i, "").trim(); // his own name, as Bento lists it
     if (!cid && !recipient) return Promise.resolve({ ok: false, error: "no messenger conversation id" });
     if (!body.trim()) return Promise.resolve({ ok: false, error: "empty reply" });
     // M04 direct reply: drive Messenger's OWN Reply on the exact bubble so the sent message quotes it. The
@@ -2793,11 +2961,30 @@ function bentoMsgrReactionItem(menu, emoji) {
         bgTick(APPLY_MENU_SETTLE_MS).then(function () {
           var btn = controlMatching(art, /^\s*reply\b/i); // "Reply" or "Reply to <name>", not "Replying"
           if (!btn || !clickControl(btn)) { resolve({ ok: false, error: "Messenger reply control not found" }); return; }
-          bgTick(APPLY_MENU_SETTLE_MS).then(function () { typeAndSend().then(resolve); });
+          bgTick(APPLY_MENU_SETTLE_MS).then(function () { typeAndSend(cid).then(resolve); });
         });
       });
     }
-    function typeAndSend() {
+    // ``openCid`` is the chat that must still be the open one; a new message has none, and passes ``stillOpen``.
+    function typeAndSend(openCid, stillOpen) {
+      // Tell the worker the words are about to go in the box. If this page is then lost before it can answer, the
+      // worker knows the message may have been sent and doesn't hand it over again. Unless it confirms, nothing
+      // may be typed.
+      return new Promise(function (resolve) {
+        try {
+          chrome.runtime.sendMessage({ type: "BENTO_MSGR_TYPING", id: draft.id }, function (resp) {
+            void chrome.runtime.lastError;
+            resolve(!!(resp && resp.ok));
+          });
+        } catch (e) { void e; resolve(false); }
+      }).then(function (heard) {
+        if (!heard) return { ok: false, retry: true, error: "waiting for the Bento extension" };
+        if (openCid && provenOpenConvId() !== openCid) return { ok: false, retry: true, error: "waiting for the conversation to open" };
+        if (stillOpen && !stillOpen()) return { ok: false, error: "Messenger didn't open a chat with this person" };
+        return typeWords();
+      });
+    }
+    function typeWords() {
       var box = messengerComposer();
       if (!box) return Promise.resolve({ ok: false, error: "Messenger composer not found" });
       return new Promise(function (resolve) {
@@ -2838,8 +3025,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     // field is input[role=combobox][type=search] aria-label "Send message to"; results are a [role=listbox]
     // ("N suggested searches") of [role=option]s, each aria-labelled with the person's own name. Require
     // EXACTLY ONE option whose aria-label matches the recipient; refuse on 0 or 2+ (never message a near or
-    // wrong match). The exact option label IS the identity proof, so we never type before it matches. On any
-    // failure after the composer opens, abort via the "Delete message draft" button so no draft is left behind.
+    // wrong match). Strangers can share his own name, so among several the one wearing his account's photo is him.
+    // Nothing is typed until the page shows that one person picked and a chat named for them. On any failure
+    // after the composer opens, abort via the "Delete message draft" button so no draft is left behind.
     function composeNewChat() {
       var want = recipient.replace(/\s+/g, " ").trim().toLowerCase();
       if (!want) return Promise.resolve({ ok: false, error: "no recipient name to start a new Messenger chat" });
@@ -2856,6 +3044,45 @@ function bentoMsgrReactionItem(menu, emoji) {
         return q(document, 'input[role="combobox"][type="search"][aria-label="Send message to"]')
           || q(document, 'input[role="combobox"][aria-label="Send message to"]');
       }
+      function norm(label) { return (label || "").replace(/\s+/g, " ").trim().toLowerCase(); }
+      function photoFile(el) {
+        var img = el && (q(el, "image") || q(el, "img"));
+        var src = img ? attr(img, "xlink:href") || attr(img, "href") || attr(img, "src") || "" : "";
+        return src.split("?")[0].split("/").pop();
+      }
+      function isOwnAccount(option) {
+        var photo = photoFile(option);
+        return !!photo && photo === photoFile(controlMatching(document, /settings, help/i));
+      }
+      function namedOptions() {
+        return [].filter.call(document.querySelectorAll('[role="listbox"] [role="option"]'), function (option) {
+          return norm(attr(option, "aria-label")) === want;
+        });
+      }
+      function settledMatches() {
+        var last = "";
+        var quiet = 0;
+        var waited = 0;
+        return (function look() {
+          return bgTick(NEW_CHAT_POLL_MS).then(function () {
+            var options = document.querySelectorAll('[role="listbox"] [role="option"]');
+            var now = [].map.call(options, function (option) { return attr(option, "aria-label") || ""; }).join("\n");
+            quiet = now && now === last ? quiet + NEW_CHAT_POLL_MS : 0;
+            last = now;
+            waited += NEW_CHAT_POLL_MS;
+            if (quiet >= NEW_CHAT_QUIET_MS) return namedOptions();
+            return waited >= NEW_CHAT_RESULTS_WAIT_MS ? [] : look();
+          });
+        })();
+      }
+      function chatIsOpen() {
+        var picked = [].filter.call(document.querySelectorAll('[role="main"] [role="button"][aria-label]'), function (b) {
+          return /^\s*remove\s/i.test(attr(b, "aria-label") || "");
+        });
+        var log = q(document, '[role="main"] [aria-label^="Messages in conversation "]');
+        return picked.length === 1 && norm(attr(picked[0], "aria-label")) === "remove " + want
+          && norm(bentoMsgrLogName(log ? attr(log, "aria-label") : "")) === want && !!messengerComposer();
+      }
       return new Promise(function (resolve) {
         var waited = 0;
         (function awaitField() {
@@ -2869,20 +3096,19 @@ function bentoMsgrReactionItem(menu, emoji) {
           field.focus();
           field.value = recipient;
           field.dispatchEvent(new Event("input", { bubbles: true }));
-          bgTick(LIST_WALK_SETTLE_MS).then(function () {
-            var box = q(document, '[role="listbox"]');
-            var opts = box ? box.querySelectorAll('[role="option"]') : [];
-            var matches = [];
-            for (var i = 0; i < opts.length; i++) {
-              var label = (attr(opts[i], "aria-label") || "").replace(/\s+/g, " ").trim().toLowerCase();
-              if (label === want) matches.push(opts[i]);
-            }
-            if (matches.length !== 1 || !clickControl(matches[0])) {
-              fail(resolve, "no single exact Messenger match for the recipient");
+          settledMatches().then(function (matches) {
+            var mine = matches.length > 1 ? matches.filter(isOwnAccount) : matches;
+            if (mine.length !== 1) {
+              fail(resolve, matches.length > 1
+                ? "more than one person on Messenger has this name; send this one from Messenger"
+                : "no single exact Messenger match for the recipient");
               return;
             }
-            bgTick(APPLY_MENU_SETTLE_MS).then(function () {
-              typeAndSend().then(function (r) {
+            // The option itself ignores a click; the link inside it is what picks the person.
+            if (!clickControl(q(mine[0], "a") || mine[0])) { fail(resolve, "could not pick the recipient"); return; }
+            pollFor(chatIsOpen, NEW_CHAT_OPEN_WAIT_MS / APPLY_MENU_SETTLE_MS).then(function (open) {
+              if (!open) { fail(resolve, "Messenger didn't open a chat with this person"); return; }
+              typeAndSend("", chatIsOpen).then(function (r) {
                 if (!r || !r.ok) abortDraft();
                 resolve(r);
               }, function () { fail(resolve, "could not send the new Messenger chat"); });
@@ -2892,19 +3118,24 @@ function bentoMsgrReactionItem(menu, emoji) {
       });
     }
     if (!cid) return composeNewChat();
-    return withOpenConversation(cid, replyToSmid ? openReplyThenSend : typeAndSend, function () {
-      return { ok: false, error: "could not open the conversation to reply" };
+    return withOpenConversation(cid, replyToSmid ? openReplyThenSend : typeAndSend, function (why) {
+      if (why === "loading") return { ok: false, retry: true, error: "waiting for Messenger's archived list" };
+      if (why === "later") return { ok: false, retry: true, error: "waiting for Messenger's chat list" };
+      if (why !== "unlisted") return { ok: false, error: "could not open the conversation to reply" };
+      // The chat is gone from Messenger. A new message was addressed to a person, so it starts a new chat with them.
+      if (draft.kind === "compose" && recipient) return composeNewChat();
+      return { ok: false, error: "Bento can't find this chat in Messenger, it may have been deleted there; start a new message instead" };
     });
   }
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_SEND_MESSENGER") return undefined;
-    actionBusy = true; // pause the backfill: it must not navigate this tab while the reply opens/types/sends (#12)
-    sendMessengerReply(message.draft || {}).then(function (r) {
-      actionBusy = false;
+    runTabJob(function (still) {
+      if (!still) return { ok: false, retry: true, error: "waiting for the Messenger tab" };
+      return sendMessengerReply(message.draft || {});
+    }).then(function (r) {
       try { sendResponse(r); } catch (e) { void e; }
     }, function () {
-      actionBusy = false;
       chrome.runtime.sendMessage(
         { type: "BENTO_DIAG", diag: { type: "messenger-send", failed: 1, host: location.host } },
         function () { void chrome.runtime.lastError; }
@@ -2993,7 +3224,8 @@ function bentoMsgrReactionItem(menu, emoji) {
         });
       });
     }
-    return withOpenConversation(cid, doReact, function () {
+    return withOpenConversation(cid, doReact, function (why) {
+      if (why === "later" || why === "loading") return { ok: false, retry: true, result: 6, error: "waiting for Messenger's chat list" };
       return { ok: false, result: 6, error: "could not open the conversation to react" };
     });
   }
@@ -3004,6 +3236,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   // all -- ids and counts only, never a name or any message text (a2795 live-QE #12).
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_MSGR_PROBE") return undefined;
+    probedAt = Date.now();
     var links = listLinks();
     var rowCids = [];
     var seen = Object.create(null);
@@ -3012,23 +3245,21 @@ function bentoMsgrReactionItem(menu, emoji) {
       if (c && !seen[c]) { seen[c] = true; rowCids.push(c); }
     }
     try {
-      sendResponse({ ok: true, openCid: openConvId(), rowCids: rowCids, hasGrid: links.length > 0 });
+      sendResponse({ ok: true, openCid: openConvId(), rowCids: rowCids, hasGrid: links.length > 0,
+        archived: location.pathname.indexOf("/archived") === 0 });
     } catch (e) { void e; }
     return true;
   });
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_REACT_MESSENGER") return undefined;
-    actionBusy = true; // pause the backfill so it can't navigate away while we open the thread and react (#17)
-    reactToMessage(message.react || {}).then(function (r) {
-      actionBusy = false;
+    runTabJob(function () { return reactToMessage(message.react || {}); }).then(function (r) {
       chrome.runtime.sendMessage(
         { type: "BENTO_DIAG", diag: { type: "messenger-react", result: r.result, dry: (message.react && message.react.dry_run) ? 1 : 0, remove: (message.react && message.react.remove) ? 1 : 0, host: location.host } },
         function () { void chrome.runtime.lastError; }
       );
       try { sendResponse(r); } catch (e) { void e; }
     }, function () {
-      actionBusy = false;
       chrome.runtime.sendMessage(
         { type: "BENTO_DIAG", diag: { type: "messenger-react", failed: 1, host: location.host } },
         function () { void chrome.runtime.lastError; }

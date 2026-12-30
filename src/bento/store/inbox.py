@@ -1115,10 +1115,11 @@ class InboxMixin(_Base):
                 return None
             # e2ee is a conversation property, read over EVERY row for the thread -- including the messenger:L
             # summary row that _THREAD_META_SQL's preview-hidden filter drops, which is where an /e2ee/t/ chat
-            # records its encryption when its bubbles predate the flag (a2795 live-QE #8).
-            thread_e2ee = bool(
-                self._conn.execute("SELECT MAX(e2ee) FROM messages WHERE thread_id = ?", (thread_id,)).fetchone()[0]
-            )
+            # records its encryption when its bubbles predate the flag (a2795 live-QE #8). Unread is read the
+            # same way, so it always agrees with the list row's.
+            thread_e2ee, thread_unread = self._conn.execute(
+                "SELECT MAX(e2ee), MAX(unread) FROM messages WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
             page_rows, older_cursor = self._thread_page_rows(thread_id, limit, before)
         rows = meta_rows  # title/participants/summary/account all read the whole-thread metadata
         # Messenger: a conversation's list-summary row (message_id 'messenger:L…') is the inbox-list
@@ -1200,8 +1201,9 @@ class InboxMixin(_Base):
             older_cursor=older_cursor,
             # Sticky e2ee for the toolbar's "Report spam" gate: read over EVERY row for the thread (see the
             # thread_e2ee query above), so an /e2ee/t/ chat whose bubbles predate the flag is still e2ee.
-            e2ee=thread_e2ee,
+            e2ee=bool(thread_e2ee),
             self_chat=self_chat,
+            unread=bool(thread_unread),
         )
 
     def _thread_page_rows(self, thread_id: str, limit: int | None, before: str | None) -> tuple[list[sqlite3.Row], str]:

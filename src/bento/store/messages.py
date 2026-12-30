@@ -205,6 +205,7 @@ class MessagesMixin(_Base):
         changes, so a later reconcile bug can be undone surgically."""
         received_at = datetime.now(UTC).isoformat()
         threads: set[str] = set()
+        spoke: set[str] = set()  # threads where a message of Scott's own is stored for the first time in this batch
         departed: set[str] = set()  # threads a re-threaded message LEFT this batch -> re-sent on the next delta
         new_count = 0
         # Scott's own profile name (from his sent Gmail), read before the lock since self_identity() takes it.
@@ -305,6 +306,9 @@ class MessagesMixin(_Base):
                     fallback_stored_threads.add(str(row["tid"]))
                 self._conn.execute("DELETE FROM _ingest_tids")
             twinnable_threads = fallback_threads | fallback_stored_threads
+            pictures_full = any(m.photos and m.source == "messenger" for m in messages) and self._media_full_locked()
+            if pictures_full:
+                log.warning("messenger pictures not kept: the picture store is full")
             for message in messages:
                 message_id = derive_message_id(account, message)
                 thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
@@ -417,8 +421,16 @@ class MessagesMixin(_Base):
                 # himself and it must surface. Unlike a view, that identity is reliable per-message, so
                 # a BRAND-NEW self row defaults INTO the inbox and set_inbox_truth never sweeps it back
                 # out. A re-scrape keeps the stored membership, so a self thread Scott archived stays
-                # archived until a genuinely new self message (a new row) re-surfaces it (a2813).
+                # archived until a genuinely new self message re-surfaces it (a2813).
                 self_msg = is_self_addressed(message.source, from_address, account, to_line)
+                row_kind = (message.source_message_id or "")[:1] if message.source in ("messages", "messenger") else ""
+                # In Google Messages and Messenger only the list row ("L…") says a note-to-self is new: it is rewritten
+                # when a new line is said. A bubble ("M…") is that line's stored copy or collected history,
+                # so it never surfaces the thread, or old notes would flood the inbox (a2819). The list's rough
+                # time can't tell a note repeated word for word from the same one, so that surfaces once.
+                surfaces = self_msg and (
+                    row_kind != "M" if existing is None else row_kind == "L" and snippet != str(existing["snippet"])
+                )
                 # Inbox membership is otherwise NEVER inferred from a scrape's view. Gmail updates the
                 # URL hash before the rendered list catches up, so a system-folder / All-Mail / label
                 # page scraped while the hash still read #inbox wrongly claimed the inbox (this put
@@ -427,21 +439,23 @@ class MessagesMixin(_Base):
                 # and defaults a BRAND-NEW non-self row OUT of the inbox (0). message.in_inbox is
                 # ignored. Membership (1s and 0s) is otherwise owned solely by the #search/in:inbox
                 # truth sweep via set_inbox_truth(), which pages the complete inbox and sets it at once.
-                in_inbox = int(existing["in_inbox"]) if existing is not None else (1 if self_msg else 0)
+                in_inbox = 1 if surfaces else int(existing["in_inbox"]) if existing is not None else 0
                 # A self-addressed Messenger line goes INTO the inbox (Scott's rule) -- the one exception to
                 # "a scrape never sets in_inbox" for an EXISTING row: when it first becomes self-addressed (its
                 # recipient transitions to "me" on a later scrape), surface it ONCE; after that the truth sweep
                 # and his own archive govern, so re-ingest can't drag an archived self-chat back (batch 13). A
-                # brand-new self row is already handled by the self_msg default above (a2813).
-                became_self_addressed = self_addressed and (existing is None or str(existing["to_line"]) != "me")
+                # brand-new row is ``surfaces``'s to decide, and a bubble never surfaces the chat (a2813).
+                became_self_addressed = (
+                    self_addressed and row_kind == "L" and existing is not None and str(existing["to_line"]) != "me"
+                )
                 if became_self_addressed:
                     in_inbox = 1
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
                 if prev_inbox is None or prev_inbox != in_inbox:
-                    if existing is None and self_msg:
-                        inbox_reason = "self-note"  # a2813: a brand-new self message
+                    if surfaces:
+                        inbox_reason = "self-note"  # a2813: a new self message
                     elif became_self_addressed:
                         inbox_reason = "self-addressed"  # batch 13: an existing row that just became self-addressed
                     else:
@@ -453,14 +467,20 @@ class MessagesMixin(_Base):
                 # A self message re-surfaces unread like a received one: a brand-new self row ingests
                 # unread (the source shows Scott's own send as read), and a re-scrape keeps the stored
                 # read state so reading it in Bento sticks rather than being reset to the source's.
+                if existing is None and from_address == "self":
+                    spoke.add(thread_id)
                 if self_msg:
-                    unread = int(existing["unread"]) if existing is not None else 1
-                elif from_address == "self":
+                    unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
+                elif from_address == "self" and not (message.source == "messenger" and message.unread):
                     # A message Scott AUTHORED (his own send to someone else -- e.g. a Messenger reply, whose
                     # list row reads "You: …") is never unread: you have no unread messages from yourself. This
                     # is rule 1 (a2795). A self-ADDRESSED note-to-self is the ``self_msg`` case above, which
                     # keeps a2813's unread behaviour; this branch is only reached for a send to someone else.
                     unread = 0
+                elif message.source == "messenger" and message.from_address == "self" and existing is not None:
+                    # Messenger labels his own last line unread when he marked the chat unread. Just after a send
+                    # it can draw the row bold too, so a line that is new to this row doesn't count (rule 1).
+                    unread = int(snippet == str(existing["snippet"]))
                 else:
                     unread = 1 if message.unread else 0
                 # Messages and Messenger have no machine ts, so the archive guard falls back to
@@ -473,7 +493,10 @@ class MessagesMixin(_Base):
                 # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
                 # that carried no photos (a list row, or the capture failed this time) keeps the refs
                 # an earlier open-conversation scrape stored. The bytes are never logged.
-                photos_json = self._store_photos_locked(message.photos)
+                photos_json = self._store_photos_locked(() if pictures_full else message.photos)
+                if message.avatar and message.source == "messenger" and message.source_thread_id:
+                    is_chat = str(message.source_message_id).startswith("L")
+                    self._store_face_locked(thread_id, "" if is_chat else message.from_name, message.avatar)
                 if not photos_json and existing is not None:
                     photos_json = str(existing["photos"] or "")
                 # The request flag is sticky: a later scrape that doesn't know it (the open thread, the
@@ -614,7 +637,7 @@ class MessagesMixin(_Base):
             # keeps it lit even after Scott replies (rule 1) or reads it in Messenger (rule 2); this clears it.
             for touched in threads:
                 if touched.startswith("messenger:"):
-                    self._clear_messenger_thread_read_locked(touched)
+                    self._clear_messenger_thread_read_locked(touched, touched in spoke)
             # Re-send each thread a message was re-homed OUT of (excluding any it merely moved WITHIN -- those
             # are in `threads` and already re-sent with a fresh row), so a client drops the departed row from
             # that thread's cached detail rather than keeping the contaminated copy; a thread emptied by the move
@@ -628,14 +651,15 @@ class MessagesMixin(_Base):
             self._conn.commit()
         return len(messages), threads, new_count
 
-    def _clear_messenger_thread_read_locked(self, thread_id: str) -> None:
+    def _clear_messenger_thread_read_locked(self, thread_id: str, spoke: bool) -> None:
         """Clear a Messenger thread's unread when Messenger shows the conversation read (a2795 rules 1 & 2).
 
         The thread's unread is MAX(unread) over its messages, so an older incoming bubble keeps the whole
         thread lit even after Scott replies or reads it in Messenger. Two authorities say "read": the
         list row (L, one per conversation, always the latest list state) reads unread 0 -- Scott read it,
         or just sent into it so its preview is "You: …" (rule 2); OR the newest real bubble is Scott's own
-        line (rule 1). Either clears unread on every message in the thread.
+        line, stored for the first time in this batch (``spoke``, rule 1). An older line of his says nothing: he
+        may have marked the chat unread since, or been answered. Either clears every message in the thread.
 
         No-op when the thread carries no lit unread, when Bento's own 'unread' mirror for it is still
         queued/sent (a Bento-set unread must not be reverted before Messenger applies it), or when it is a
@@ -673,7 +697,7 @@ class MessagesMixin(_Base):
             " AND message_id NOT LIKE 'messenger:L%' ORDER BY ts_utc DESC, received_at DESC LIMIT 1",
             (thread_id,),
         ).fetchone()
-        self_newest = newest is not None and newest["from_address"] == "self"
+        self_newest = spoke and newest is not None and newest["from_address"] == "self"
         if list_read or self_newest:
             self._conn.execute(
                 "UPDATE messages SET unread = 0 WHERE thread_id = ? AND source = 'messenger' AND unread = 1",

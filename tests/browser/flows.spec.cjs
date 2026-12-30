@@ -1036,3 +1036,29 @@ test("flow offline: a new deploy is picked up on the next load, dropping the sta
   // And the freshly cached shell still runs: the inbox paints after the swap.
   await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
 });
+
+// Opening a Messenger chat leaves it unread, so the toolbar has to offer the way to mark it read (a2795).
+test("flow 23: an unread Messenger chat stays unread when opened, and its toolbar marks it read", async ({ page }) => {
+  await page.clock.install(); // the action is held behind the undo window, as in flow 8
+  const markRead = page.locator('.bento-mtoolbar button[aria-label="Mark read"]');
+  const markUnread = page.locator('.bento-mtoolbar button[aria-label="Mark unread"]');
+  const unread = () => page.evaluate(() => fetch("/api/threads/messenger%3A7001").then((r) => r.json()).then((t) => t.unread));
+  const openChat = async () => {
+    await openList(page);
+    await page.fill("#search-input", "Unreadchat");
+    await page.press("#search-input", "Enter");
+    await page.locator("li.bento-thread").filter({ hasText: "Unreadchat" }).first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  };
+  await openChat();
+  await expect(markRead).toHaveCount(1);
+  await expect(markUnread).toHaveCount(0);
+  expect(await unread()).toBe(true);
+  await markRead.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
+  await page.clock.fastForward(9_000);
+  await expect.poll(unread).toBe(false);
+  await openChat();
+  await expect(markUnread).toHaveCount(1);
+  await expect(markRead).toHaveCount(0);
+});

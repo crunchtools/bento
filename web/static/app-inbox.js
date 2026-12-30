@@ -144,7 +144,8 @@
   function addAvatarPhoto(av, avatarUrl) {
     if (!avatarUrl) return av;
     const img = el("img", "bento-avatar__img");
-    img.src = "/api/avatar?u=" + encodeURIComponent(avatarUrl);
+    // Messenger's photos are already Bento's own copies; the rest are fetched once and kept by the server.
+    img.src = /^\/api\/media\?/.test(avatarUrl) ? avatarUrl : "/api/avatar?u=" + encodeURIComponent(avatarUrl);
     img.alt = "";
     img.setAttribute("aria-hidden", "true");
     img.addEventListener("error", function () { img.remove(); av.classList.remove("has-photo"); });

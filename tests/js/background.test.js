@@ -435,3 +435,74 @@ test("drainSends: a Slack draft still routes to the open Slack tab", async () =>
   assert.equal(worker.__reported[0].ok, true);
   assert.equal(worker.__slackSends.length, 1); // the Slack composer was driven
 });
+
+// A worker with one Messenger tab. ``answers`` are the page's replies in turn: null is a page lost before it
+// answered, and "typed" one lost after it said it was about to type.
+function messengerSend(answers) {
+  const heard = [];
+  const seen = { asks: 0, injected: 0 };
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const chrome = {
+    runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    scripting: { executeScript: (what, done) => { seen.injected++; done(); } },
+    tabs: { query: (filter, cb) => cb([]), reload: noop,
+      sendMessage: (tabId, message, callback) => {
+        if (message.type !== "BENTO_SEND_MESSENGER") return;
+        const answer = answers[seen.asks++];
+        if (answer !== "typed") { callback(answer || undefined); return; }
+        let ok = false;
+        heard.forEach((fn) => fn({ type: "BENTO_MSGR_TYPING", id: message.draft.id }, {}, (r) => { ok = r.ok; }));
+        assert.equal(ok, true);
+        callback(undefined);
+      } },
+  };
+  const context = vm.createContext({ chrome, console, setTimeout: noop, clearTimeout, setInterval: noop, URL, fetch: noop });
+  context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return context.sendMessengerDraft(1, { id: 7 }).then((r) => ({ ...r, ...seen }));
+}
+
+test("sendMessengerDraft: a page lost before typing is asked once more, then the draft waits", async () => {
+  const again = await messengerSend([null, { ok: true, error: "" }]);
+  assert.deepEqual([again.ok, again.asks, again.injected], [true, 2, 1]);
+  const lost = await messengerSend([null, null]);
+  assert.deepEqual([lost.ok, lost.retry, lost.asks], [false, true, 2]);
+});
+
+test("sendMessengerDraft: once the words may have gone, it is never sent again on its own", async () => {
+  for (const answers of [["typed"], [null, "typed"]]) {
+    const outcome = await messengerSend(answers);
+    assert.equal(outcome.asks, answers.length);
+    assert.deepEqual([outcome.ok, !!outcome.retry], [false, false]);
+    assert.match(outcome.error, /check it before sending again/);
+  }
+});
+
+test("sendMessengerDraft: the page's own wait or failure is passed on", async () => {
+  const held = await messengerSend([{ ok: false, retry: true, error: "waiting" }]);
+  assert.deepEqual([held.ok, held.retry, held.error, held.asks], [false, true, "waiting", 1]);
+});
+
+test("an unarchive goes to the tab already on the Archived list, and is asked again when the page load loses it", async () => {
+  const { worker, reports } = loadApplyWorker([{ id: 5, action: "unarchive", thread_id: "messenger:42" }]);
+  const probes = { 1: { ok: true, rowCids: ["41"], hasGrid: true }, 2: { ok: true, rowCids: [], hasGrid: false, archived: true } };
+  const asked = [];
+  const injected = [];
+  const query = worker.chrome.tabs.query;
+  worker.chrome.tabs.query = (filter, cb) => (String(filter.url).includes("messenger") ? cb([{ id: 1 }, { id: 2 }]) : query(filter, cb));
+  worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+    if (message.type === "BENTO_MSGR_PROBE") { cb(probes[tabId]); return; }
+    if (message.type !== "BENTO_APPLY_ACTIONS") { cb(); return; }
+    asked.push(tabId);
+    cb(asked.length === 1 ? undefined : { results: [{ id: 5, ok: true, retry: false, error: "" }] });
+  };
+  worker.chrome.runtime.getManifest = () => ({ version: "1", content_scripts: [{ matches: ["https://messages.google.com/*"], js: [] }] });
+  worker.chrome.scripting = { executeScript: (what, cb) => { if (probes[what.target.tabId]) injected.push(what.target.tabId); cb(); } };
+  await worker.drainMessengerActions("messenger");
+  assert.deepEqual([asked, injected], [[2, 2], [2]]);
+  assert.deepEqual(plain(reports), [[{ id: 5, ok: true, retry: false, error: "" }]]);
+});

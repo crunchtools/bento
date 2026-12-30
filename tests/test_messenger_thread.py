@@ -223,6 +223,31 @@ def test_thread_detail_carries_the_sticky_e2ee_flag_for_the_toolbar(store: Store
     assert plain_detail is not None and plain_detail.e2ee is False
 
 
+def test_thread_detail_unread_follows_a_read_mark(store: Store) -> None:
+    # The open-thread toolbar offers Mark read or Mark unread from this when the thread is not in the loaded list.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="messenger",
+                source_message_id="Mu_1",
+                source_thread_id="902",
+                from_name="Tom",
+                to="Tom",
+                chip="DM",
+                subject="hi",
+                unread=True,
+                ts=_PAST_TS,
+            )
+        ],
+    )
+    before = store.get_thread("messenger:902")
+    store.perform_action("read", "messenger:902")
+    after = store.get_thread("messenger:902")
+    assert before is not None and before.unread is True
+    assert after is not None and after.unread is False
+
+
 def test_thread_detail_e2ee_comes_from_the_list_row_when_the_bubbles_predate_the_flag(store: Store) -> None:
     # The live-QE #8 recheck: an /e2ee/t/ chat whose real bubbles were harvested BEFORE the e2ee flag existed
     # (so they are e2ee=0) still has its encryption recorded on the list-summary row (messenger:L…, from the
@@ -367,21 +392,15 @@ def test_messenger_self_chat_marks_own_lines_as_addressed_to_me(store: Store) ->
     assert store.self_identity()["name"] == "Scott McCarty"
 
     selfcid = "2037897640481096"  # his self-chat: every message is his own, named like him
-    store.upsert_messages(
-        "",
-        [
-            _bubble("s1", cid=selfcid, conv="Scott McCarty", from_name="me", own=True),
-            _bubble("s2", cid=selfcid, conv="Scott McCarty", from_name="me", own=True),
-        ],
-    )
+    line = _bubble("s1", cid=selfcid, conv="Scott McCarty", from_name="me", own=True)
+    store.upsert_messages("", [replace(line, source_message_id=f"L{selfcid}"), line])
     own = store._conn.execute(
         "SELECT to_line, in_inbox, unread FROM messages WHERE thread_id = ? AND from_address = 'self'",
         (f"messenger:{selfcid}",),
     ).fetchall()
     assert own and all(str(r["to_line"]) == "me" for r in own)
-    # Batch 13: self-addressed at INSERT, so it lands in the inbox, unread -- not left out at in_inbox=0.
-    assert all(int(r["in_inbox"]) == 1 for r in own)
-    assert all(int(r["unread"]) == 1 for r in own)
+    # Batch 13: self-addressed at INSERT, so its list row lands in the inbox, unread. The bubble is that line's copy.
+    assert sorted((int(r["in_inbox"]), int(r["unread"])) for r in own) == [(0, 0), (1, 1)]
 
     dmcid = "9999"  # a DM with a namesake contact: the contact has spoken, so it is NOT the self-chat
     store.upsert_messages(
@@ -417,12 +436,69 @@ def test_self_chat_archived_then_re_ingested_is_not_dragged_back_into_the_inbox(
     )
     cid = "2037897640481096"
     tid = f"messenger:{cid}"
-    store.upsert_messages("", [_bubble("s1", cid=cid, conv="Scott McCarty", from_name="me", own=True)])
+    line = _bubble("s1", cid=cid, conv="Scott McCarty", from_name="me", own=True)
+    row = replace(line, source_message_id=f"L{cid}")
+    store.upsert_messages("", [row])
     assert int(store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = ?", (tid,)).fetchone()[0]) == 1
     store._conn.execute("UPDATE messages SET in_inbox = 0 WHERE thread_id = ?", (tid,))  # Scott archives it
     store._conn.commit()
-    store.upsert_messages("", [_bubble("s1", cid=cid, conv="Scott McCarty", from_name="me", own=True)])  # re-harvest
-    assert int(store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = ?", (tid,)).fetchone()[0]) == 0
+    store.upsert_messages("", [row, line])  # re-harvest
+    assert int(store._conn.execute("SELECT MAX(in_inbox) FROM messages WHERE thread_id = ?", (tid,)).fetchone()[0]) == 0
+
+
+def _self_chat(store: Store) -> None:
+    """Teach the store Scott's name, so a Messenger chat under it is his own."""
+    store.upsert_account("gmail", "scott@example.com", "Personal Gmail")
+    mail = IngestMessage(source="gmail", from_address="scott@example.com", from_name="Scott McCarty", subject="x")
+    store.upsert_messages("scott@example.com", [mail])
+
+
+def _self_note(kind: str, words: str, ts: float = _PAST_TS) -> IngestMessage:
+    """A line of the self-chat: "L" is its one list row, "M..." a message collected from the open chat."""
+    note = _bubble("x", cid="77", conv="Scott McCarty", from_name="me", own=True, subject=words, ts=ts)
+    mid = "L77" if kind == "L" else f"M77_{kind}"
+    return replace(note, source_message_id=mid, snippet=words, body_text=words)
+
+
+def _self_state(store: Store) -> tuple[bool, bool]:
+    """(in the inbox, unread) for the self-chat."""
+    row = next(r for r in store.list_threads(source="messenger") if r.thread_id == "messenger:77")
+    listed = {r.thread_id for r in store.list_threads(source="messenger", inbox_only=True)}
+    return "messenger:77" in listed, row.unread
+
+
+def test_a_new_self_note_seen_only_in_the_list_makes_the_self_chat_unread(store: Store) -> None:
+    _self_chat(store)
+    store.upsert_messages("", [_self_note("L", "first"), _self_note("M1", "first")])
+    assert _self_state(store) == (True, True)
+    store.perform_action("read", "messenger:77")
+    store.perform_action("archive", "messenger:77")
+    assert _self_state(store) == (False, False)
+    store.upsert_messages("", [_self_note("L", "second", _PAST_TS + 60)])  # sent from his phone
+    assert _self_state(store) == (True, True)
+
+
+def test_an_old_self_note_collected_for_the_first_time_changes_nothing(store: Store) -> None:
+    _self_chat(store)
+    store.upsert_messages("", [_self_note("L", "latest"), _self_note("M2", "latest")])
+    store.perform_action("read", "messenger:77")
+    store.upsert_messages("", [_self_note("M1", "old", _PAST_TS - 9e6)])
+    assert _self_state(store) == (True, False)
+    store.perform_action("archive", "messenger:77")
+    store.upsert_messages("", [_self_note("M0", "older", _PAST_TS - 9e7)])
+    assert _self_state(store) == (False, False)
+
+
+def test_a_self_note_marked_read_stays_read_until_the_next_one(store: Store) -> None:
+    _self_chat(store)
+    store.upsert_messages("", [_self_note("L", "note")])
+    store.perform_action("read", "messenger:77")
+    # The message itself is collected, then both again; the list's rough time moves on under the same text.
+    store.upsert_messages("", [_self_note("M1", "note")])
+    store.upsert_messages("", [_self_note("L", "note", _PAST_TS + 3600), _self_note("M1", "note")])
+    assert _self_state(store) == (True, False)
+    store.upsert_messages("", [_self_note("M2", "next", _PAST_TS + 7200), _self_note("L", "next", _PAST_TS + 7200)])
+    assert _self_state(store) == (True, True)
 
 
 def _msgr_bubble(cid: str, sid: str, body: str, ts: float = _PAST_TS) -> IngestMessage:
@@ -678,6 +754,42 @@ def test_a_newer_incoming_after_a_self_reply_keeps_the_thread_lit(store: Store) 
     )
     # The newest line is Bob's, not Scott's, and the list row is bold -> rule 1 does not apply; stays lit.
     assert _thread_unread(store, cid) is True
+
+
+def _row_line(words: str, *, own: bool, unread: bool, ts: float = _PAST_TS) -> IngestMessage:
+    """Bob's list row as the extension sends it: "You: ..." is Scott's line, anything else has no sender."""
+    row = _list_row("558", who="Bob", subject=words, ts=ts, unread=unread)
+    return replace(row, snippet=words, from_address="self" if own else "", from_name="me" if own else "Bob")
+
+
+def test_a_chat_marked_unread_stays_unread_when_the_last_line_is_his(store: Store) -> None:
+    cid = "558"
+    reply = _own_reply(cid, "1", to="Bob", subject="yep", ts=_PAST_TS)
+    store.upsert_messages("", [_row_line("yep", own=True, unread=False), reply])
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": False}})
+    marked = store.perform_action("unread", f"messenger:{cid}")
+    assert marked is not None
+    store.complete_action(marked["id"], ok=True)
+    # Messenger now labels the row unread. Neither that read, nor his reply collected again, undoes the mark.
+    store.upsert_messages("", [_row_line("yep", own=True, unread=True), reply])
+    store.upsert_messages("", [reply])
+    assert _thread_unread(store, cid) is True
+    store.upsert_messages("", [_row_line("yep", own=True, unread=False)])  # read in Messenger
+    assert _thread_unread(store, cid) is False
+
+
+def test_a_new_line_of_his_is_never_unread_however_the_list_draws_it(store: Store) -> None:
+    store.upsert_messages("", [_row_line("you around?", own=False, unread=True)])
+    assert _thread_unread(store, "558") is True
+    store.upsert_messages("", [_row_line("yep", own=True, unread=True, ts=_PAST_TS + 60)])
+    assert _thread_unread(store, "558") is False
+
+
+def test_an_answer_to_his_last_line_shows_unread_from_the_list_alone(store: Store) -> None:
+    reply = _own_reply("558", "1", to="Bob", subject="yep", ts=_PAST_TS)
+    store.upsert_messages("", [_row_line("yep", own=True, unread=False), reply])
+    store.upsert_messages("", [_row_line("new question", own=False, unread=True, ts=_PAST_TS + 60)])
+    assert _thread_unread(store, "558") is True
 
 
 def test_a_queued_unread_mirror_is_not_reverted_by_the_read_reconcile(store: Store) -> None:

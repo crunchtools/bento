@@ -144,6 +144,9 @@ class ThreadDetail:
     #: the conversation name is his own). Messenger's self-chat row menu offers no Report, so the toolbar
     #: greys Report spam off it with a reason rather than queuing an action that can't be mirrored (a2795 M23b).
     self_chat: bool = False
+    #: Whether any message in the thread is unread, as on the list row, so the toolbar can offer Mark read
+    #: on a thread opened from outside the loaded list (search, a direct link).
+    unread: bool = False
 
 
 @dataclass(frozen=True)

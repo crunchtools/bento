@@ -240,6 +240,8 @@ class ThreadsMixin(_Base):
             # Whether this is Scott's Messenger self-chat: the toolbar greys Report spam off it (Messenger's
             # self-chat row menu has no Report), so currentThread must carry it (a2795 M23b).
             "self_chat": detail.self_chat,
+            # Whether the thread is unread, so the toolbar offers Mark read or Mark unread, whichever applies.
+            "unread": detail.unread,
             "messages": [
                 {
                     "message_id": m.message_id,

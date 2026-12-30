@@ -184,7 +184,7 @@ function bentoMediaTiles(m, threadUrl) {
       label: ((x.kind === "call" || (x.kind === "link" && host)) && x.title) || labels[x.kind],
       detail: host || "Open in Messenger",
       url: host ? x.url : threadUrl || "",
-      thumb: x.kind === "video" && photo && photo.url ? photo.url : "",
+      thumb: (x.kind === "video" || x.kind === "link") && photo && photo.url ? photo.url : "",
     };
   });
 }

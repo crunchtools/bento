@@ -234,12 +234,10 @@ test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the sto
   assert.equal(own.to, "Alice");               // the conversation name rides the to-line
 });
 
-test("listRow: a 'You:' preview is never unread -- Scott's own newest line is read by definition (a2795 rule 1)", () => {
-  // Messenger can paint the row bold for a beat right after a send; the list-row parse must not believe it when
-  // the preview is Scott's own ("You: …"). An incoming newest line still lights the row.
+test("listRow: Messenger's unread label is sent whoever wrote the last line", () => {
   const ownBold = listRow({ cid: "c1", name: "Alice", snippet: "You: see you soon", unread: true, whenText: "" }, NOW);
   assert.equal(ownBold.from_address, "self");
-  assert.equal(ownBold.unread, false); // his own newest line -> never unread
+  assert.equal(ownBold.unread, true); // he marked the chat unread; the server knows if the line is new
   const incoming = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", unread: true, whenText: "" }, NOW);
   assert.equal(incoming.unread, true); // a genuinely incoming newest line still lights it
 });

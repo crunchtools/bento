@@ -410,7 +410,7 @@
     if (row.childNodes.length) host.appendChild(row);
   }
 
-  // One attachment tile: a link share's card, a video's still under a play badge, or a labelled placeholder.
+  // One attachment tile: a link share's card with its picture, a video's still under a play badge, or a labelled placeholder.
   // Every string goes in as text, and the address was limited to http(s) before it got here.
   function mediaTile(tile) {
     const box = el(tile.url ? "a" : "div", "bento-msg__media bento-msg__media--" + tile.kind);
@@ -427,9 +427,11 @@
       img.alt = "";
       art.appendChild(img);
     }
-    const badge = el("span", "bento-msg__media-badge");
-    badge.appendChild(svgIcon(tile.kind));
-    art.appendChild(badge);
+    if (!tile.thumb || tile.kind === "video") { // a link's picture speaks for itself
+      const badge = el("span", "bento-msg__media-badge");
+      badge.appendChild(svgIcon(tile.kind));
+      art.appendChild(badge);
+    }
     box.appendChild(art);
     const words = el("span", "bento-msg__media-words");
     words.appendChild(el("span", "bento-msg__media-label", tile.label));
@@ -875,8 +877,13 @@
         onConfirm: function () { doThreadAction(del.verb, [tid], undefined, { confirmLive: true }); exitThread(); },
       });
     }));
-    left.appendChild(act("unread", "Mark unread", function () {
-      if (tid) { doThreadAction("unread", [tid]); exitThread(); }
+    // One button, for whichever change applies: opening a Messenger chat doesn't mark it read, so an
+    // open thread can still be unread. The list row knows best (it changes on the click); a thread opened from
+    // outside the loaded list has only its own copy.
+    const listRow = allThreads.concat(searchResults).find(function (t) { return t.thread_id === tid; });
+    const readVerb = (listRow || currentThread || {}).unread ? "read" : "unread";
+    left.appendChild(act(readVerb, "Mark " + readVerb, function () {
+      if (tid) { doThreadAction(readVerb, [tid]); exitThread(); }
     }));
     // Report spam: live only on a Messenger e2ee chat; greyed (with a reason tooltip) on a non-e2ee
     // Messenger thread, never hidden; inert elsewhere. See bentoReportSpamControl.
