@@ -119,6 +119,17 @@ test("a tab that dies on the job is never asked twice", async () => {
   assert.match(r.error, /check LinkedIn before trying again$/);
 });
 
+test("a job that throws in the worker: a message may have gone and is never sent again, and the next still runs", async () => {
+  const run = (job) => { if (job.draft.id === 3) throw new Error("tab crashed"); return { ok: true }; };
+  const worker = loadWorker({ run, sends: [draft, { ...draft, id: 4 }] });
+  await worker.drainSends();
+  const [thrown, next] = results(worker.log);
+  assert.deepEqual([thrown.id, thrown.ok, thrown.retry, thrown.maybe_sent], [3, false, false, true]);
+  assert.match(thrown.error, /check LinkedIn before trying again$/);
+  assert.deepEqual([next.id, next.ok], [4, true]);
+  assert.deepEqual(worker.log.jobs.map((j) => j.job.draft.id), [3, 4]);
+});
+
 test("a page load mid-job: an action or an untyped message is tried again, one that may have gone is not", async () => {
   const action = loadWorker({ run: () => GONE, actions: [{ id: 5, action: "archive", thread_id: "linkedin:2-ann==" }] });
   await action.drainActions();
