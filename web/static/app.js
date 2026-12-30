@@ -85,6 +85,25 @@ function bentoMessengerThreadUrl(thread) {
     : "https://www.messenger.com/t/" + cid + "/";
 }
 
+// The messages in a thread detail that genuinely belong to it, dropping any a stale/contaminated cache entry
+// carried in from ANOTHER thread (a2795 phone bug: a thread's header showed its own title while the cards and
+// subtitle came from other threads' messages that a pre-fix server had mis-grouped and the cache never dropped).
+// Each message's true thread comes from its OWN id -- a Messenger id embeds its conversation id
+// ("messenger:L<cid>" / "messenger:M<cid>_<suffix>", cid numeric), whose thread is "messenger:<cid>" -- or an
+// explicit thread_id when the payload carries one (future-proof). Drops ONLY a message provably foreign; keeps
+// one whose thread can't be derived, so Gmail/Slack are never filtered. Pure; returns a new array.
+function bentoDetailOwnMessages(detail) {
+  const msgs = detail && Array.isArray(detail.messages) ? detail.messages : [];
+  const tid = detail && detail.thread_id != null ? String(detail.thread_id) : "";
+  if (!tid) return msgs.slice();
+  return msgs.filter(function (m) {
+    if (!m) return false;
+    if (m.thread_id) return String(m.thread_id) === tid;
+    const mm = /^(messenger):[LM](\d+)/.exec(String(m.message_id || ""));
+    return !mm || mm[1] + ":" + mm[2] === tid; // underivable (Gmail/Slack) -> trust the server grouping
+  });
+}
+
 // Which optimistic "pending" chat sends still need showing: the ones whose text has NOT yet turned up as a
 // real harvested message in the thread. After Scott sends a Messenger/Slack reply Bento shows it at once as a
 // pending bubble; once the extension harvests the real bubble (same body) the pending one is reconciled away
@@ -230,6 +249,7 @@ if (typeof module !== "undefined" && module.exports) {
     deleteControl: bentoDeleteControl,
     reportSpamControl: bentoReportSpamControl,
     messengerThreadUrl: bentoMessengerThreadUrl,
+    detailOwnMessages: bentoDetailOwnMessages,
     pendingToShow: bentoPendingToShow,
     addReaction: bentoAddReaction,
     removeReaction: bentoRemoveReaction,

@@ -155,7 +155,13 @@
     // a second (network) paint updates content without re-pushing it on the stack.
     function show(threadDetail) {
       if (seq !== threadLoadSeq) return;
-      currentThread = threadDetail;
+      // Guard against a stale/contaminated detail painting another thread's messages under this thread's header
+      // (a2795 phone 3-way bug): render only the messages whose own ids belong to this thread_id, so the title,
+      // the subtitle (newest message) and the cards can never come from three different threads again.
+      const own = bentoDetailOwnMessages(threadDetail);
+      currentThread = own.length === (threadDetail.messages || []).length
+        ? threadDetail
+        : Object.assign({}, threadDetail, { messages: own });
 
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
       detailTitle.textContent = bentoIsChatSource(threadDetail.source) ? slackUnescape(title) : title;
@@ -163,7 +169,7 @@
       // Subtitle: who last spoke and when, drawn from the NEWEST message (messages are oldest-first, so
       // the last one) to match the list row -- the header had used messages[0], the oldest, and so showed
       // a months-old date on an active thread (a2795 UI).
-      const msgs = threadDetail.messages || [];
+      const msgs = currentThread.messages || [];
       const latest = msgs[msgs.length - 1] || {};
       const who = (latest.from_name || latest.from_address || "").trim();
       const when = formatDetailDate(latest.timestamp, latest.date);
@@ -197,7 +203,10 @@
       // Instant detail paint from cache. getDetail swallows and logs its own
       // failures (returning null), so a cache fault just falls through to fetch.
       const cached = await bentoCache.getDetail(threadId);
-      if (seq === threadLoadSeq && cached) { paintedSig = JSON.stringify(cached); show(cached); }
+      // Don't paint a cached detail that is wholly another thread's messages (fully stale/contaminated): it has
+      // nothing of this thread to show, so wait for the network copy rather than flash a foreign thread (a2795).
+      const usable = cached && !((cached.messages || []).length && bentoDetailOwnMessages(cached).length === 0);
+      if (seq === threadLoadSeq && usable) { paintedSig = JSON.stringify(cached); show(cached); }
     }
     try {
       const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));

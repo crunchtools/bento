@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -430,4 +430,44 @@ test("reactionIsMine: only an own-flagged reaction is a removal; a scraped aggre
   assert.equal(reactionIsMine([{ emoji: "❤", count: 1, mine: true }], "👍"), false); // different emoji
   assert.equal(reactionIsMine(null, "👍"), false);
   assert.equal(reactionIsMine([{ emoji: "👍", count: 1, mine: true }], ""), false);
+});
+
+// a2795 phone 3-way bug: a cached thread detail carried messages from OTHER threads (a pre-fix server had
+// mis-grouped them and the cache never dropped them), so the reader showed one thread's title, a second
+// thread's newest-message subtitle, and a third thread's message cards. detailOwnMessages keeps only the
+// messages whose own id names this thread, so the header, subtitle and cards can't come from three threads.
+
+test("detailOwnMessages: drops a foreign Messenger message, keeps the thread's own and the underivable", () => {
+  const detail = {
+    thread_id: "messenger:8462327690465669",
+    source: "messenger",
+    messages: [
+      { message_id: "messenger:M7097464940352368_rtwb1j" },   // foreign (another chat) -> dropped (the cards)
+      { message_id: "messenger:M8462327690465669_own1" },      // this thread -> kept
+      { message_id: "messenger:M1708853733082144_jivt7n" },    // foreign (another chat) -> dropped (the subtitle)
+      { message_id: "messenger:L8462327690465669" },           // this thread's list row -> kept
+    ],
+  };
+  const own = detailOwnMessages(detail);
+  assert.deepEqual(own.map(function (m) { return m.message_id; }),
+    ["messenger:M8462327690465669_own1", "messenger:L8462327690465669"]);
+});
+
+test("detailOwnMessages: an explicit per-message thread_id is honoured over the id derivation", () => {
+  const detail = { thread_id: "messenger:9", messages: [
+    { message_id: "messenger:M1_x", thread_id: "messenger:9" },   // explicitly this thread -> kept
+    { message_id: "messenger:M9_y", thread_id: "messenger:8" },   // explicitly another -> dropped
+  ] };
+  assert.deepEqual(detailOwnMessages(detail).map(function (m) { return m.message_id; }), ["messenger:M1_x"]);
+});
+
+test("detailOwnMessages: a Gmail detail is never filtered (ids don't encode a thread)", () => {
+  const detail = { thread_id: "gmail:t1", source: "gmail",
+    messages: [{ message_id: "gmail:a" }, { message_id: "gmail:b" }] };
+  assert.equal(detailOwnMessages(detail).length, 2);
+});
+
+test("detailOwnMessages: no thread_id -> returned as-is (nothing to validate against)", () => {
+  const detail = { messages: [{ message_id: "messenger:M1_x" }] };
+  assert.equal(detailOwnMessages(detail).length, 1);
 });
