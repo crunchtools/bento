@@ -29,14 +29,17 @@
       const removeFromView = verb === "trash" ? !inTrashView : isInboxView();
       if (removeFromView) {
         allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
+        // searchResults is a separate array; a search row must change at once too (a2821: a starred
+        // search row stayed an outline, so a second click re-sent star instead of unstar).
+        searchResults = searchResults.filter(function (t) { return !set.has(t.thread_id); });
       }
     } else if (verb === "read" || verb === "unread") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.unread = verb === "unread";
+      [allThreads, searchResults].forEach(function (list) {
+        list.forEach(function (t) { if (set.has(t.thread_id)) t.unread = verb === "unread"; });
       });
     } else if (verb === "star" || verb === "unstar") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.starred = verb === "star";
+      [allThreads, searchResults].forEach(function (list) {
+        list.forEach(function (t) { if (set.has(t.thread_id)) t.starred = verb === "star"; });
       });
     }
   }
