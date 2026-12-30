@@ -19,6 +19,7 @@ from bento.eml import (
     ParsedEml,
     attachment_note,
     compose_eml,
+    media_from_json,
     parse_date_utc,
     parse_display_date_utc,
     parse_eml,
@@ -109,6 +110,8 @@ class StoredMessage:
     #: The text of the message this one replies to (Messenger quoted bubble), so the reader shows a small
     #: quote above it; "" when not a reply.
     reply_to: str = ""
+    #: The video, voice clip, file or shared link this message carries, as ``({"kind","url","title"}, ...)``.
+    media: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -558,7 +561,16 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         attachments=attachment_note(eml),
         photos=_photos_refs(str(row["photos"])) if "photos" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        media=_media_items(str(row["media"])) if "media" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
+
+
+def _media_items(raw: str) -> tuple[dict[str, str], ...]:
+    """The stored ``media`` JSON column, defensively: a bad or empty value is no media, never a raise."""
+    try:
+        return media_from_json(json.loads(raw)) if raw else ()
+    except ValueError:
+        return ()
 
 
 def _photos_refs(raw: str) -> tuple[dict[str, str], ...]:

@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -99,6 +99,51 @@ test("pendingToShow: keeps an optimistic send until its text is harvested, then 
   assert.equal(pendingToShow(pending, []).length, 2);
   // Defensive: empty/absent inputs.
   assert.deepEqual(pendingToShow(null, null), []);
+});
+
+test("pendingToShow: an older message with the same words does not hide a new or failed send (a2795 M19)", () => {
+  const ts = Date.parse("2026-12-30T10:35:20Z") / 1000;
+  const mine = [{ id: "pending:1", body: "ok", ts, failed: true }];
+  assert.equal(pendingToShow(mine, [{ body_text: "ok", timestamp: "2026-12-23T09:00:00+00:00" }]).length, 1);
+  // Messenger's own copy, stamped to the minute, does settle it.
+  assert.equal(pendingToShow(mine, [{ body_text: "ok", timestamp: "2026-12-30T10:35:00+00:00" }]).length, 0);
+});
+
+test("failedSends: a reload puts back this thread's failed replies, and only those (a2795 M19)", () => {
+  const draft = (over) => Object.assign({ id: 1, source: "messenger", kind: "reply", thread_id: "messenger:42",
+    state: "draft", result: "no reply box", body: "hello", updated_at: "2026-12-30T10:00:00+00:00" }, over);
+  const drafts = [
+    draft({ id: 9, body: "later", updated_at: "2026-12-30T11:00:00+00:00" }),
+    draft({ id: 1 }),
+    draft({ id: 2, thread_id: "messenger:43" }), // another conversation
+    draft({ id: 3, state: "queued" }), // still on its way
+    draft({ id: 4, result: "" }), // never tried
+    draft({ id: 5, source: "slack" }),
+    draft({ id: 6 }), // already handled on this page
+  ];
+  const back = failedSends(drafts, "messenger:42", new Set([6]));
+  assert.deepEqual(back.map((p) => [p.draftId, p.body, p.failed, p.why]),
+    [[1, "hello", true, "no reply box"], [9, "later", true, "no reply box"]]);
+  assert.deepEqual(failedSends(null, "messenger:42", new Set()), []);
+});
+
+test("mediaTiles: each kind says what it is and where it opens (a2795 media)", () => {
+  const home = "https://www.messenger.com/t/42/";
+  const tile = (media, over) => mediaTiles(Object.assign({ source: "messenger", media }, over), home)[0];
+  assert.deepEqual(tile([{ kind: "video", url: "", title: "" }], { photos: [{ url: "/api/media?id=P1" }] }),
+    { kind: "video", label: "Video", detail: "Open in Messenger", url: home, thumb: "/api/media?id=P1" });
+  assert.equal(tile([{ kind: "video" }]).thumb, "");
+  assert.deepEqual(tile([{ kind: "link", url: "https://www.facebook.com/share/r/abc/", title: "Trail map" }]),
+    { kind: "link", label: "Trail map", detail: "facebook.com", url: "https://www.facebook.com/share/r/abc/", thumb: "" });
+  assert.equal(tile([{ kind: "link", url: "javascript:alert(1)", title: "x" }]).url, home);
+  assert.equal(tile([{ kind: "call", url: "", title: "Video call · 10 mins" }]).label, "Video call · 10 mins");
+  assert.equal(tile([{ kind: "call", url: "", title: "" }]).label, "Call");
+  // Stored before media was kept: read from the line itself.
+  assert.equal(tile([], { body_text: "One audio file attached" }).label, "Voice message");
+  assert.equal(tile([], { body_text: "One file attached" }).label, "File");
+  assert.equal(tile([], { body_text: "One rich content attachment attached" }).label, "Shared content");
+  assert.equal(tile([], { body_text: "One image attached" }), undefined);
+  assert.deepEqual(mediaTiles({ source: "gmail", body_text: "One file attached" }, home), []);
 });
 
 test("accountKindLabel: each known kind has its own label, unknown falls back to Gmail", () => {
@@ -223,6 +268,8 @@ global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
 global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
+global.bentoMediaTiles = mediaTiles; // real
+global.bentoIsAttachmentLine = isAttachmentLine; // real
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
 global.isOwnMessage = () => false;
@@ -240,6 +287,22 @@ const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
   assert.equal(buttonNamed(card, "React (coming soon)"), undefined);
+});
+
+test("thread card: a Messenger video is a still under a play badge that opens in Messenger, once (a2795 media)", () => {
+  const was = global.currentThread;
+  global.currentThread = { thread_id: "messenger:42", source: "messenger", e2ee: true, account: "", messages: [] };
+  const card = renderMessageCard({ source: "messenger", from_name: "Sam", body_text: "One video attached",
+    media: [{ kind: "video", url: "", title: "" }], photos: [{ id: "P1", url: "/api/media?id=P1" }] }, true, false);
+  global.currentThread = was;
+  const nodes = walkNodes(card);
+  const tile = nodes.find((n) => n.tagName === "a" && /bento-msg__media--video/.test(n.className));
+  assert.equal(tile.href, "https://www.messenger.com/e2ee/t/42/");
+  assert.equal(tile.rel, "noopener noreferrer");
+  assert.deepEqual(nodes.filter((n) => n.tagName === "img").map((n) => n.src), ["/api/media?id=P1"]); // not drawn twice
+  assert.ok(walkNodes(tile).some((n) => n.icon === "video"));
+  // The body is the tile alone: Messenger's "One video attached" line is not repeated above it.
+  assert.equal(nodes.filter((n) => n.className === "bento-message__body").length, 0);
 });
 
 test("thread card: the React button is shown for a chat message (Slack)", () => {

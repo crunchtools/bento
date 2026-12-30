@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -320,7 +321,7 @@ class MessagesMixin(_Base):
                     "SELECT thread_id, from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox, unread,"
                     " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
-                    " expected_count, received_at, photos, request, e2ee, reply_to"
+                    " expected_count, received_at, photos, request, e2ee, reply_to, media"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
                 ).fetchone()
@@ -486,14 +487,18 @@ class MessagesMixin(_Base):
                 # reply_to is sticky like request: a body backfill that doesn't carry it must not wipe the
                 # quoted-reply reference the open-thread harvest captured.
                 reply_to = message.reply_to or (str(existing["reply_to"] or "") if existing is not None else "")
+                media = json.dumps(message.media, ensure_ascii=False) if message.media else ""
+                if not media and existing is not None:
+                    media = str(existing["media"] or "")
                 self._conn.execute(
                     """
                     INSERT INTO messages (
                         message_id, thread_id, source, account, from_name, from_address,
                         to_line, subject, date_raw, snippet, body_text, body_html,
                         eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
-                        reactions, chip, permalink, avatar_url, expected_count, photos, request, e2ee, reply_to
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        reactions, chip, permalink, avatar_url, expected_count, photos, request, e2ee, reply_to,
+                        media
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET
                         thread_id=excluded.thread_id, source=excluded.source,
                         account=excluded.account,
@@ -526,7 +531,8 @@ class MessagesMixin(_Base):
                         photos=excluded.photos,
                         request=excluded.request,
                         e2ee=excluded.e2ee,
-                        reply_to=excluded.reply_to
+                        reply_to=excluded.reply_to,
+                        media=excluded.media
                     """,
                     (
                         message_id,
@@ -557,6 +563,7 @@ class MessagesMixin(_Base):
                         request,
                         e2ee,
                         reply_to,
+                        media,
                     ),
                 )
                 if self._fts:
@@ -591,6 +598,7 @@ class MessagesMixin(_Base):
                     for stale_id in stale_ids:
                         self._delete_message_rows_locked(stale_id)
                 self._collapse_derived_duplicates(message, account, from_address, subject)
+                self._drop_superseded_bubble_locked(message, message_id, thread_id)
                 # Only when this thread actually carries a fallback bubble (this batch or already stored) can a
                 # pending/sent twin exist to collapse; skip the candidate lookup for every other bubble.
                 if thread_id in twinnable_threads:
@@ -1266,6 +1274,22 @@ class MessagesMixin(_Base):
             if _norm_account(str(twin["account"])) != norm:
                 continue
             self._delete_message_rows_locked(str(twin["message_id"]))
+
+    def _drop_superseded_bubble_locked(self, message: IngestMessage, message_id: str, thread_id: str) -> None:
+        """Remove the copy of one of Scott's own Messenger bubbles stored under the id it carried while it was
+        still sending (a2795 M19). The hint only ever removes his own line, in the same conversation, with the
+        same text as the row just stored. The caller holds the lock and will commit."""
+        old_id = f"messenger:{message.supersedes}"
+        if message.source != "messenger" or not message.supersedes.startswith("M") or old_id == message_id:
+            return
+        stray = self._conn.execute(
+            "SELECT 1 FROM messages old JOIN messages new ON new.message_id = ?"
+            " WHERE old.message_id = ? AND old.thread_id = ? AND old.from_address = 'self'"
+            " AND new.from_address = 'self' AND old.body_text = new.body_text",
+            (message_id, old_id, thread_id),
+        ).fetchone()
+        if stray is not None:
+            self._delete_message_rows_locked(old_id)
 
     def _collapse_messenger_bubble_twins(self, thread_id: str, incoming: tuple[str, str, str, str, str, str]) -> None:
         """Remove a just-sent Messenger bubble's PENDING twin -- a BACKSTOP to the extension skipping a still-

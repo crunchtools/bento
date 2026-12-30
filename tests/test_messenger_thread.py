@@ -16,6 +16,8 @@ to-line) and the participants are the distinct senders, deduped, never the group
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from bento.eml import IngestMessage
@@ -694,3 +696,52 @@ def test_a_queued_unread_mirror_is_not_reverted_by_the_read_reconcile(store: Sto
     assert _thread_unread(store, cid) is True
     store.upsert_messages("", [_list_row(cid, who="Cara", subject="note", ts=_PAST_TS, unread=False)])
     assert _thread_unread(store, cid) is True  # the queued mirror holds; reconcile stands down
+
+
+def test_the_copy_stored_while_a_message_was_sending_is_dropped_once_it_settles(store: Store) -> None:
+    """a2795 M19: Messenger renames an encrypted bubble as it settles, which stored one message twice."""
+    store.upsert_messages("", [_msgr_bubble("42", "M42_bare", "on my way")])
+    settled = replace(_msgr_bubble("42", "M42_real", "on my way"), supersedes="M42_bare")
+    store.upsert_messages("", [settled])
+    detail = store.get_thread("messenger:42")
+    assert [m.message_id for m in detail.messages] == ["messenger:M42_real"]
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [
+        _msgr_bubble("42", "M42_bare", "different words"),
+        _msgr_bubble("43", "M42_bare", "on my way"),
+        replace(_msgr_bubble("42", "M42_bare", "on my way"), from_name="Sam", from_address="Sam"),
+    ],
+    ids=["other-text", "other-thread", "not-his"],
+)
+def test_a_supersedes_hint_never_removes_any_other_message(store: Store, stray: IngestMessage) -> None:
+    store.upsert_messages("", [stray])
+    store.upsert_messages("", [replace(_msgr_bubble("42", "M42_real", "on my way"), supersedes="M42_bare")])
+    kept = store.get_thread(f"messenger:{stray.source_thread_id}")
+    assert "messenger:M42_bare" in [m.message_id for m in kept.messages]
+
+
+def test_media_is_kept_cleaned_and_survives_a_thinner_scrape(store: Store) -> None:
+    raw = {
+        "source": "messenger",
+        "source_message_id": "M42_v",
+        "source_thread_id": "42",
+        "from_name": "Sam",
+        "from_address": "Sam",
+        "body_text": "One rich content attachment attached",
+        "ts": _PAST_TS,
+        "media": [
+            {"kind": "link", "url": "https://example.com/a", "title": "A page"},
+            {"kind": "link", "url": "javascript:alert(1)", "title": "bad"},
+            {"kind": "exe", "url": "https://example.com/b"},
+            "junk",
+        ],
+    }
+    store.upsert_messages("", [IngestMessage.from_json(raw)])
+    store.upsert_messages("", [IngestMessage.from_json({**raw, "media": None})])
+    assert store.get_thread("messenger:42").messages[0].media == (
+        {"kind": "link", "url": "https://example.com/a", "title": "A page"},
+        {"kind": "link", "url": "", "title": "bad"},
+    )

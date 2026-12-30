@@ -259,6 +259,7 @@ class ThreadsMixin(_Base):
                     "reactions": list(m.reactions),
                     # The quoted message this one replies to (Messenger), for the small quote above the reply.
                     "reply_to": m.reply_to,
+                    "media": list(m.media),
                     "permalink": m.permalink,
                     "avatar_url": m.avatar_url,
                     # Per-message summary for the Summary tab (summary of THIS message, "" until the

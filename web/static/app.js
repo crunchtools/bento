@@ -126,15 +126,72 @@ function bentoIsMediaPlaceholder(text) {
 // Which optimistic "pending" chat sends still need showing: the ones whose text has NOT yet turned up as a
 // real harvested message in the thread. After Scott sends a Messenger/Slack reply Bento shows it at once as a
 // pending bubble; once the extension harvests the real bubble (same body) the pending one is reconciled away
-// (a2795 live-QE #1/#14). Matches on normalised body text. Pure and DOM-free for tests.
+// (a2795 live-QE #1/#14). Matches on normalised body text, and only on a message no older than the send (give or
+// take two minutes: Messenger's times carry no seconds), so a failed "ok" is not hidden by last week's "ok" (M19).
+// Pure and DOM-free for tests.
 function bentoPendingToShow(pending, serverMessages) {
   function norm(s) { return String(s || "").replace(/\s+/g, " ").trim().toLowerCase(); }
-  const have = Object.create(null);
+  const newest = Object.create(null); // body -> epoch seconds of its latest message; Infinity when undated
   (serverMessages || []).forEach(function (m) {
     const body = norm(m && m.body_text);
-    if (body) have[body] = true;
+    if (!body) return;
+    const at = Date.parse((m && m.timestamp) || "") / 1000;
+    newest[body] = Math.max(newest[body] || 0, isNaN(at) ? Infinity : at);
   });
-  return (pending || []).filter(function (p) { return p && !have[norm(p.body)]; });
+  return (pending || []).filter(function (p) {
+    if (!p) return false;
+    const at = newest[norm(p.body)];
+    return at === undefined || (p.ts ? at < p.ts - 120 : false);
+  });
+}
+
+// The failed chat replies to put back in a thread after a reload, which forgets the page's own pending bubbles:
+// each draft for this thread that came back with a reason, oldest first, skipping any id this page already
+// handled (``known``). Returns pending entries. Pure (a2795 M19).
+function bentoFailedSends(drafts, threadId, known) {
+  return (drafts || []).filter(function (d) {
+    return d && d.source === "messenger" && d.kind === "reply" && d.thread_id === threadId && d.state === "draft"
+      && d.result && (d.body || "").trim() && !known.has(d.id);
+  }).map(function (d) {
+    return { id: "pending:draft-" + d.id, draftId: d.id, body: d.body, failed: true, why: d.result,
+      ts: Date.parse(d.updated_at) / 1000 || 0 };
+  }).sort(function (a, b) { return a.ts - b.ts; });
+}
+
+// The tiles for what a Messenger message carries besides text (a video, voice clip, file, call or shared link), as
+// [{kind, label, detail, url, thumb}]. ``threadUrl`` is the conversation on messenger.com, where everything but
+// a shared link opens. A message stored before its media was kept is read from its "One video attached" line.
+// Pure (a2795 media).
+function bentoMediaTiles(m, threadUrl) {
+  if (!m || m.source !== "messenger") return [];
+  let media = m.media || [];
+  if (!media.length) {
+    const found = /^(?:an?|one|\d+)\s+(video|audio file|voice message|file|rich content attachment)s?\s+attached$/i
+      .exec(String(m.body_text || "").trim());
+    const kinds = { video: "video", "audio file": "audio", "voice message": "audio", file: "file" };
+    if (found) media = [{ kind: kinds[found[1].toLowerCase()] || "link" }];
+  }
+  const labels = { video: "Video", audio: "Voice message", file: "File", link: "Shared content", call: "Call" };
+  const photo = (m.photos || [])[0];
+  return media.filter(function (x) { return x && labels[x.kind]; }).map(function (x) {
+    let host = "";
+    try {
+      const u = new URL(x.url || "");
+      if (/^https?:$/.test(u.protocol)) host = u.hostname.replace(/^www\./, "");
+    } catch (e) { void e; }
+    return {
+      kind: x.kind,
+      label: ((x.kind === "call" || (x.kind === "link" && host)) && x.title) || labels[x.kind],
+      detail: host || "Open in Messenger",
+      url: host ? x.url : threadUrl || "",
+      thumb: x.kind === "video" && photo && photo.url ? photo.url : "",
+    };
+  });
+}
+
+// Whether a message's text is only the line Messenger writes for an attachment, which its tile replaces.
+function bentoIsAttachmentLine(text) {
+  return /^(an?|one|\d+)\s+[a-z ]+\s+attached$/i.test(String(text || "").trim());
 }
 
 // The aggregate count on a reaction entry, defaulting to 1 for a missing or malformed value. Mirrors the
@@ -272,6 +329,9 @@ if (typeof module !== "undefined" && module.exports) {
     viewTabForPaint: bentoViewTabForPaint,
     isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,
+    failedSends: bentoFailedSends,
+    mediaTiles: bentoMediaTiles,
+    isAttachmentLine: bentoIsAttachmentLine,
     addReaction: bentoAddReaction,
     removeReaction: bentoRemoveReaction,
     reactionIsMine: bentoReactionIsMine,

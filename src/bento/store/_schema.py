@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- The text of the message this one is a reply to (Messenger "You replied to …" / a quoted bubble), so the
     -- reader can show a small quote above the reply. '' when the message is not a reply. Added by migration.
     , reply_to TEXT NOT NULL DEFAULT ''
+    -- JSON list of {kind, url, title}: the video, voice clip, file or shared link a Messenger bubble carries.
+    -- '' when none. Added by migration.
+    , media TEXT NOT NULL DEFAULT ''
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a

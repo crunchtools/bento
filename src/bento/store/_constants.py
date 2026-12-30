@@ -374,7 +374,7 @@ _THREAD_META_SQL = (
 _THREAD_PAGE_ALL_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, reply_to, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "avatar_url, chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
@@ -382,7 +382,7 @@ _THREAD_PAGE_ALL_SQL = (
 _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, reply_to, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "avatar_url, chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
@@ -390,7 +390,7 @@ _THREAD_PAGE_NEWEST_SQL = (
 _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
-    "avatar_url, chip, photos, reply_to, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    "avatar_url, chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"

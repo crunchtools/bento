@@ -129,6 +129,8 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE messages ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0")
         if "reply_to" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT ''")
+        if "media" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN media TEXT NOT NULL DEFAULT ''")
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")

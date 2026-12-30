@@ -36,6 +36,11 @@ DEFAULT_SOURCE = "gmail"
 #: endpoint serves it, so it is deliberately excluded here, at ingest and at serve.
 SAFE_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
+#: The attachments a Messenger bubble can name that are not plain pictures.
+MEDIA_KINDS = ("video", "audio", "file", "link", "call")
+MEDIA_MAX_PER_MESSAGE = 10
+MEDIA_MAX_URL = 2000
+
 
 @dataclass(frozen=True)
 class IngestMessage:
@@ -104,6 +109,12 @@ class IngestMessage:
     #: The text of the message this one replies to (Messenger "You replied to …" / a quoted bubble), so the
     #: reader can show a small quote above the reply. "" when not a reply. Best-effort scrape.
     reply_to: str = ""
+    #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
+    #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
+    media: tuple[dict[str, str], ...] = ()
+    #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
+    #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
+    supersedes: str = ""
     #: Whether this row came from a full bubble harvest that actually inspected the reaction area (Messenger
     #: open-thread read). When True, an empty ``reactions`` is authoritative -- Scott took the reaction off --
     #: and clears a stale stored value; when False (a list-summary row, or any thinner scrape) an empty value
@@ -171,6 +182,8 @@ class IngestMessage:
             request=text("request") if text("request") in ("request", "spam") else "",
             e2ee=bool(raw.get("e2ee")),
             reply_to=text("reply_to"),
+            media=media_from_json(raw.get("media")),
+            supersedes=text("supersedes"),
             reactions_read=bool(raw.get("reactions_read")),
         )
 
@@ -200,6 +213,20 @@ def _photos_from_json(value: object) -> tuple[dict[str, str], ...]:
         if not (isinstance(b64, str) and b64):
             continue
         out.append({"id": mid, "mime": mime, "data": b64})
+    return tuple(out)
+
+
+def media_from_json(value: object) -> tuple[dict[str, str], ...]:
+    """A ``media`` list from an ingest batch or the stored column, coerced to clean ``{kind, url, title}``
+    entries. Drops an unknown kind, blanks any url that is not http(s), and never raises."""
+    out: list[dict[str, str]] = []
+    for item in value[:MEDIA_MAX_PER_MESSAGE] if isinstance(value, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in MEDIA_KINDS:
+            continue
+        url, title = item.get("url"), item.get("title")
+        safe = isinstance(url, str) and len(url) <= MEDIA_MAX_URL and url.lower().startswith(("http://", "https://"))
+        words = title[:300] if isinstance(title, str) else ""
+        out.append({"kind": item["kind"], "url": str(url) if safe else "", "title": words})
     return tuple(out)
 
 

@@ -48,6 +48,9 @@ const {
   reactionItem,
   parseReactions,
   isPending,
+  supersededId,
+  shareUrl,
+  readMedia,
   REACTIONS,
   requestClass,
   isLeftGroupRow,
@@ -1314,4 +1317,76 @@ test("parseReactions: harvests the known quick reactions from a badge, ignores b
   // No known reaction -> "".
   assert.equal(parseReactions("See who reacted"), "");
   assert.equal(parseReactions(""), "");
+});
+
+// --- Settling ids and attachments, from the live page (a2795 M19 + media) ---------------------------------
+
+test("isPending: an encrypted send still under its bare number is pending; both settled id forms are not", () => {
+  assert.equal(isPending(true, "7543882564394605657", false, ""), true);
+  assert.equal(isPending(true, "687900000@msgr.7543882564394605657", false, ""), false);
+  assert.equal(isPending(true, "mid.$cAAAAexample", false, ""), false);
+  assert.equal(isPending(false, "7543882564394605657", false, ""), false); // never skip someone else's message
+});
+
+test("supersededId: names the row a mid-send harvest stored for the same bubble", () => {
+  const stray = messageRow({ cid: "42", body: "hi", sender: "You", rawId: "7543882564394605657", ts: 1 });
+  const settled = messageRow({ cid: "42", body: "hi", sender: "You", rawId: "687900000@msgr.7543882564394605657", ts: 1 });
+  assert.notEqual(stray.source_message_id, settled.source_message_id);
+  assert.equal(settled.supersedes, stray.source_message_id);
+  assert.equal(supersededId("42", "mid.$cAAAAexample"), "");
+  const theirs = messageRow({ cid: "42", body: "hi", sender: "Sam", rawId: "687900000@msgr.7543882564394605657", ts: 1 });
+  assert.equal("supersedes" in theirs, false);
+});
+
+test("readMedia: knows Messenger's own attachment lines and leaves pictures and prose alone", () => {
+  const kindOf = (line) => (readMedia({ querySelector: () => null }, line)[0] || {}).kind;
+  assert.equal(kindOf("One video attached"), "video");
+  assert.equal(kindOf("3 videos attached"), "video");
+  assert.equal(kindOf("One audio file attached"), "audio");
+  assert.equal(kindOf("One file attached"), "file");
+  assert.equal(kindOf("One rich content attachment attached"), "link");
+  for (const line of ["One image attached", "One sticker attached", "the video I attached", "see you at 8", ""]) {
+    assert.equal(kindOf(line), undefined, line);
+  }
+});
+
+test("shareUrl: unwraps Facebook's redirect and refuses anything that is not a web address", () => {
+  assert.equal(shareUrl("https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fa&h=x"), "https://example.com/a");
+  assert.equal(shareUrl("https://www.facebook.com/share/r/abc/"), "https://www.facebook.com/share/r/abc/");
+  assert.equal(shareUrl("https://l.facebook.com/l.php?u=javascript%3Aalert(1)"), "");
+  assert.equal(shareUrl("javascript:alert(1)"), "");
+  assert.equal(shareUrl(""), "");
+});
+
+// A bubble as the live page draws it: the new-tab share link, found by the selector the script uses.
+function shareBubble(attrs, words) {
+  const card = { textContent: words, getAttribute: (n) => attrs[n] || null };
+  return { querySelector: (sel) => (sel === 'a[role="link"][target="_blank"][href]' ? card : null) };
+}
+
+test("readMedia: a plain chat's share is titled by its label, an encrypted one by the card's words", () => {
+  const line = "One rich content attachment attached";
+  assert.deepEqual(
+    readMedia(shareBubble({ href: "https://www.facebook.com/share/r/abc/", "aria-label": "Open attachment, Trail  map" }, "Poster"), line),
+    [{ kind: "link", url: "https://www.facebook.com/share/r/abc/", title: "Trail map" }],
+  );
+  assert.deepEqual(
+    readMedia(shareBubble({ href: "https://www.facebook.com/share/r/abc/", "aria-label": "Open reel" }, "View on Facebook"), line),
+    [{ kind: "link", url: "https://www.facebook.com/share/r/abc/", title: "View on Facebook" }],
+  );
+  const bare = { querySelector: () => null };
+  assert.deepEqual(readMedia(bare, line), [{ kind: "link", url: "", title: "" }]);
+  assert.deepEqual(readMedia(bare, "One audio file attached"), [{ kind: "audio", url: "", title: "" }]);
+  assert.deepEqual(readMedia(shareBubble({ href: "https://example.com/" }, "x"), "look at https://example.com/"), []);
+});
+
+test("readMedia: a call's entry is named as the call, not as shared content", () => {
+  const leaf = (words) => ({ children: [], textContent: words });
+  const bubble = { // as the live page draws it: no link, a "Call again" button, the call and its length as text
+    querySelector: (sel) => (sel === '[role="button"][aria-label="Call again"]' ? {} : null),
+    querySelectorAll: () => [{ children: [{}], textContent: "Video call10 mins" }, leaf("You sent"), leaf("Video call"),
+      leaf("10 mins"), leaf("Call again")],
+  };
+  assert.deepEqual(readMedia(bubble, "One rich content attachment attached"),
+    [{ kind: "call", url: "", title: "Video call · 10 mins" }]);
 });

@@ -9,6 +9,9 @@
   // A Messenger/Slack reply shows at once as a pending bubble; bentoPendingToShow reconciles it away once the
   // real bubble (same body) turns up in the thread (a2795 live-QE #1/#14).
   const pendingByThread = {};
+  // Drafts that have had a bubble on this page, so a stale Drafts list never brings back one he retried,
+  // edited or dismissed.
+  const bubbledDrafts = new Set();
 
   // The bubble a Messenger direct reply targets: {smid, snippet} (a2795 M04), or null for a plain reply. Set
   // by a message card's Reply; shows a "Replying to <snippet>" bar over the inline composer, drives Messenger's
@@ -407,6 +410,34 @@
     if (row.childNodes.length) host.appendChild(row);
   }
 
+  // One attachment tile: a link share's card, a video's still under a play badge, or a labelled placeholder.
+  // Every string goes in as text, and the address was limited to http(s) before it got here.
+  function mediaTile(tile) {
+    const box = el(tile.url ? "a" : "div", "bento-msg__media bento-msg__media--" + tile.kind);
+    if (tile.url) {
+      box.href = tile.url;
+      box.target = "_blank";
+      box.rel = "noopener noreferrer";
+    }
+    const art = el("span", "bento-msg__media-art");
+    if (tile.thumb) {
+      const img = el("img", "bento-msg__media-thumb");
+      img.src = tile.thumb;
+      img.loading = "lazy";
+      img.alt = "";
+      art.appendChild(img);
+    }
+    const badge = el("span", "bento-msg__media-badge");
+    badge.appendChild(svgIcon(tile.kind));
+    art.appendChild(badge);
+    box.appendChild(art);
+    const words = el("span", "bento-msg__media-words");
+    words.appendChild(el("span", "bento-msg__media-label", tile.label));
+    words.appendChild(el("span", "bento-msg__media-detail", tile.detail));
+    box.appendChild(words);
+    return box;
+  }
+
   // Inline photos attached to a message (Google Messages SMS/RCS images). Each entry is
   // { id, mime, url } where url is a same-origin Bento endpoint serving the image bytes. The url is
   // set via img.src (a DOM property, never innerHTML) and the bytes stay private — never logged.
@@ -627,9 +658,13 @@
       quote.appendChild(el("span", "bento-msg__replyquote-text", String(m.reply_to)));
       bodyWrap.appendChild(quote);
     }
-    if (summaryMode) renderSummaryBody(m, bodyWrap);
-    else renderMessageBody(m, bodyWrap);
-    renderPhotos(m, bodyWrap);
+    const tiles = bentoMediaTiles(m, bentoMessengerThreadUrl(currentThread));
+    if (!tiles.length || !bentoIsAttachmentLine(m.body_text)) {
+      if (summaryMode) renderSummaryBody(m, bodyWrap);
+      else renderMessageBody(m, bodyWrap);
+    }
+    if (tiles.length) tiles.forEach(function (tile) { bodyWrap.appendChild(mediaTile(tile)); });
+    else renderPhotos(m, bodyWrap);
     card.appendChild(bodyWrap);
     // Reaction pills sit OUTSIDE the collapsible body, directly on the card, so a reaction still shows on a
     // collapsed older bubble -- Messenger shows the pill on every message, and the body (which hides on
@@ -1082,6 +1117,7 @@
     // source (Messages) gets neither.
     const source = (messages[0] && messages[0].source) || currentThread.source;
     if (source === "messenger") {
+      restoreFailedSends(currentThread.thread_id);
       const stillPending = bentoPendingToShow(pendingByThread[currentThread.thread_id] || [], messages);
       pendingByThread[currentThread.thread_id] = stillPending; // reconcile: drop ones now harvested
       stillPending.forEach(function (p) { detailContent.appendChild(pendingBubble(p, source)); });
@@ -1102,7 +1138,7 @@
     const idblock = el("div", "bento-msg__idblock");
     const nameRow = el("div", "bento-msg__namerow");
     nameRow.appendChild(el("span", "bento-msg__name", "me"));
-    nameRow.appendChild(el("span", "bento-msg__pending-tag", p.failed ? "Not sent" : "Sending…"));
+    nameRow.appendChild(el("span", "bento-msg__pending-tag", p.failed ? "Not sent" + (p.why ? ": " + p.why : "") : "Sending…"));
     idblock.appendChild(nameRow);
     head.appendChild(idblock);
     card.appendChild(head);
@@ -1141,15 +1177,24 @@
   // A queued chat send the extension later failed to deliver (pollSendFailures): flip its still-showing
   // pending bubble to "Not sent" so the failure shows ON the message, not only as a toast, and the bubble's
   // Retry/Edit/Dismiss become available (a2795 M19). No-op if the bubble was already reconciled or dismissed.
-  function markPendingSendFailed(draftId) {
+  function markPendingSendFailed(draftId, why) {
     if (!draftId) return;
     let hit = false;
     Object.keys(pendingByThread).forEach(function (tid) {
       (pendingByThread[tid] || []).forEach(function (e) {
-        if (e.draftId === draftId) { e.failed = true; hit = true; }
+        if (e.draftId === draftId) { e.failed = true; e.why = why || ""; hit = true; }
       });
     });
     if (hit && currentThread) renderDetailBody();
+  }
+
+  // Put a thread's failed replies back on it after a reload, so the failure stays on the conversation and not only
+  // in Drafts. True when any were added.
+  function restoreFailedSends(tid) {
+    const lost = bentoFailedSends(draftsNeeding, tid, bubbledDrafts);
+    lost.forEach(function (p) { bubbledDrafts.add(p.draftId); });
+    if (lost.length) pendingByThread[tid] = lost.concat(pendingByThread[tid] || []);
+    return lost.length > 0;
   }
 
   // Drop a pending bubble from its thread's list (after Edit/Dismiss, or a successful Retry harvest).
@@ -1163,6 +1208,7 @@
   // flips it back to "Not sent" with the actions again (a2795 M19).
   function retryPendingSend(p) {
     p.failed = false;
+    p.ts = Date.now() / 1000;
     renderDetailBody();
     retryChatDraft(p.draftId).catch(function (err) {
       console.warn("Bento: chat resend failed", err);
@@ -1220,10 +1266,12 @@
         // Keep the draft id on the pending bubble: a delivery failure that comes back later (pollSendFailures)
         // is matched to this bubble by it, and Retry/Edit act on it (a2795 M19).
         entry.draftId = draftId;
+        bubbledDrafts.add(draftId);
       }, function (err) {
         console.warn("Bento: chat send failed", err);
         entry.failed = true;
         entry.draftId = err && err.draftId;
+        if (entry.draftId) bubbledDrafts.add(entry.draftId);
         showToast("Couldn't send that message.", "danger");
         renderDetailBody();
       });

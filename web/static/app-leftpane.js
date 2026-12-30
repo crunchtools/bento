@@ -325,6 +325,7 @@
     }
     renderSidebar();
     if (!draftsView.hidden) renderDraftsList();
+    if (currentThread && restoreFailedSends(currentThread.thread_id)) renderDetailBody();
   }
 
   // Why a draft is listed, in Scott's words.

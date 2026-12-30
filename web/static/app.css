@@ -1404,6 +1404,36 @@ body { margin: 0; }
   font: inherit;
 }
 .bento-chatcompose__send { flex: 0 0 auto; border-radius: 999px; }
+/* What a Messenger message carries besides text: a shared link's card, a video, a voice clip or a file. */
+.bento-msg__media {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-inline-size: 24rem;
+  margin-block-start: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  background: var(--pf-t--global--background--color--secondary--default, #f2f2f2);
+  color: inherit;
+  text-decoration: none;
+}
+a.bento-msg__media:hover .bento-msg__media-label { text-decoration: underline; }
+.bento-msg__media-art { position: relative; flex: 0 0 auto; display: grid; place-items: center; min-inline-size: 2.5rem; min-block-size: 2.5rem; }
+.bento-msg__media-thumb { display: block; max-inline-size: 9rem; max-block-size: 12rem; border-radius: inherit; }
+.bento-msg__media-badge {
+  display: grid;
+  place-items: center;
+  inline-size: 2.5rem;
+  block-size: 2.5rem;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 60%);
+  color: #fff;
+}
+.bento-msg__media-thumb + .bento-msg__media-badge { position: absolute; inset: 0; margin: auto; }
+.bento-msg__media-words { display: flex; flex-direction: column; min-inline-size: 0; }
+.bento-msg__media-label { font-weight: 600; overflow-wrap: anywhere; }
+.bento-msg__media-detail { font-size: 0.85em; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
 /* A just-sent chat line awaiting its harvested bubble: Scott's own line, dimmed. */
 .bento-msg--pending { opacity: 0.6; }
 .bento-msg__pending-tag {

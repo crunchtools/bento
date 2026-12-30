@@ -641,6 +641,8 @@ function bentoMsgrRow(f, nowDate) {
   // reactions_read, so it can't blank a stored reaction (batch 11).
   if (f.reactions_read) { row.reactions = f.reactions || ""; row.reactions_read = true; }
   else if (f.reactions) { row.reactions = f.reactions; } // JSON "[{emoji,count}]" harvested from the bubble's badge
+  if (f.media && f.media.length) row.media = f.media; // a video, voice clip, file or shared link
+  if (f.supersedes) row.supersedes = f.supersedes; // the id this same bubble had while it was still sending
   if (f.reply_to) row.reply_to = f.reply_to; // the quoted message this bubble replies to (Messenger)
   if (f.request) row.request = f.request; // 'request'/'spam' for a message-request row; '' (omitted) otherwise
   if (f.e2ee) row.e2ee = true; // an /e2ee/t/ conversation; omitted (falsey) for a plain /t/ chat
@@ -749,6 +751,8 @@ function bentoMsgrMessageRow(f, nowDate) {
     snippet: bentoMsgrToSnippet(body),
     body_text: body,
     reactions: f.reactions || "",
+    media: f.media,
+    supersedes: outgoing ? bentoMsgrSupersededId(f.cid || "", f.rawId) : "",
     reactions_read: true, // an open-thread bubble read the reaction area, so "" authoritatively clears it
     reply_to: f.reply_to || ""
   }, nowDate);
@@ -975,6 +979,55 @@ function bentoMsgrParseReactions(raw) {
   return found.length ? JSON.stringify(found) : "";
 }
 
+// An encrypted chat names a bubble "<user>@msgr.<number>" and a plain one "mid.$...". For about 300ms after a
+// send, though, the encrypted bubble carries only the bare "<number>" (live DOM, a2795 M19), and a harvest in
+// that window stored the message under it. This is the source_message_id that harvest would have used for this
+// now settled bubble, so the server can drop the stray copy; "" when its id never had such a form. Pure.
+function bentoMsgrSupersededId(cid, mid) {
+  var m = /^\d+@msgr\.(\d+)$/.exec(String(mid || ""));
+  return cid && m ? "M" + cid + "_" + bentoMsgrHash(m[1]) : "";
+}
+
+// The attachment kinds by the word in the line Messenger writes for one ("One video attached"). A picture is not
+// here: it renders as itself. "Rich content" is a shared link or a call.
+var MSGR_MEDIA_KINDS = { "video": "video", "audio file": "audio", "voice message": "audio", "file": "file",
+  "rich content attachment": "link" };
+
+// A shared link's own address: Facebook's l.php redirect unwrapped, http(s) only, "" for anything else. Pure.
+function bentoMsgrShareUrl(href) {
+  try {
+    var u = new URL(String(href || ""));
+    if (/^l\.(facebook|messenger)\.com$/.test(u.hostname) && u.searchParams.get("u")) u = new URL(u.searchParams.get("u"));
+    return /^https?:$/.test(u.protocol) ? u.href : "";
+  } catch (e) { void e; return ""; }
+}
+
+// A call's entry in the thread, which Messenger words as the same "rich content attachment" as a share. It has a
+// "Call again" button, and its own words name the call and its length ("Video call", "10 mins"). Else null.
+function bentoMsgrReadCall(art) {
+  if (!art || !art.querySelector || !art.querySelector('[role="button"][aria-label="Call again"]')) return null;
+  var words = Array.prototype.filter.call(art.querySelectorAll("span, div"), function (n) { return !n.children.length; })
+    .map(function (n) { return (n.textContent || "").trim(); });
+  function first(re) { return words.filter(function (w) { return re.test(w); })[0] || ""; }
+  var title = [first(/^[a-z ]*\bcall$/i), first(/^\d+ (sec|min|hour|hr)s?$/i)].filter(Boolean).join(" · ");
+  return { kind: "call", url: "", title: title };
+}
+
+// What a bubble carries besides text, as [{kind, url, title}] or []. Only a link share has a url: the card is
+// the bubble's new-tab link, titled by its "Open attachment, <title>" label or, without one, its own words.
+function bentoMsgrReadMedia(art, text) {
+  var line = /^(?:an?|one|\d+)\s+(.+?)s?\s+attached\b/i.exec(String(text || "").trim());
+  var kind = line && MSGR_MEDIA_KINDS[line[1].toLowerCase()];
+  if (!kind) return [];
+  if (kind !== "link") return [{ kind: kind, url: "", title: "" }];
+  var card = art && art.querySelector ? art.querySelector('a[role="link"][target="_blank"][href]') : null;
+  var url = card ? bentoMsgrShareUrl(card.getAttribute("href")) : "";
+  if (!url) return [bentoMsgrReadCall(art) || { kind: "link", url: "", title: "" }];
+  var named = /^open attachment,\s*([\s\S]+)$/i.exec(card.getAttribute("aria-label") || "");
+  var title = (named ? named[1] : card.textContent || "").replace(/\s+/g, " ").trim();
+  return [{ kind: "link", url: url, title: title.slice(0, 300) }];
+}
+
 // Whether an OUTGOING Messenger bubble is still PENDING (sending) and must be SKIPPED this harvest: it has no
 // stable id yet, is marked busy, or shows a "Sending" status (not yet sent/delivered/seen). A pending render
 // carries a transient id and a ts that can fall in the previous minute, so storing it beside the bubble the
@@ -984,6 +1037,7 @@ function bentoMsgrParseReactions(raw) {
 function bentoMsgrIsPending(outgoing, mid, ariaBusy, statusText) {
   if (!outgoing) return false;
   if (!mid) return true; // no stable id yet
+  if (/^\d+$/.test(mid)) return true; // the bare number an encrypted send carries before its lasting id
   if (ariaBusy) return true; // aria-busy while the send is in flight
   return /\bsending\b/i.test(String(statusText || ""));
 }
@@ -1478,6 +1532,7 @@ function bentoMsgrReactionItem(menu, emoji) {
           whenText: p.info.timeText,
           ts: ts,
           reactions: p.reactions,
+          media: bentoMsgrReadMedia(p.art, body),
           reply_to: p.replyTo
         });
         // Stash this bubble's rendered images (Messenger already decrypted and drew them) against the row for
@@ -1487,6 +1542,8 @@ function bentoMsgrReactionItem(menu, emoji) {
           var own = Array.prototype.filter.call(imgs, Bento.photoSrc);
           msgrPhotosSkipped += imgs.length - own.length;
           if (own.length) msgrPhotoRefs[row.source_message_id] = own;
+          var video = row.media && row.media[0].kind === "video" ? p.art.querySelector("video") : null;
+          if (video && Bento.photoSrc(video)) msgrVideoRefs[row.source_message_id] = video;
         }
         return row;
       },
@@ -1592,14 +1649,45 @@ function bentoMsgrReactionItem(menu, emoji) {
   var MSGR_MAX_PHOTOS_PER_MSG = 6;
   var MSGR_MAX_PHOTOS_PER_BATCH = 24;
   var MSGR_MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+  var MSGR_MAX_VIDEOS_PER_BATCH = 6;
+  var MSGR_VIDEO_STILL_PX = 640; // the longer side of a stored still
+  var MSGR_VIDEO_WAIT_MS = 3000;
   // The current render's bubble images, keyed by the row's source_message_id, for enrichMessengerPhotos to read
   // bytes from; only valid for the pass that filled it, so scrapeMessenger resets it. Never holds bytes.
   var msgrPhotoRefs = Object.create(null);
+  var msgrVideoRefs = Object.create(null); // likewise each encrypted video, whose page-local copy can be drawn
   var msgrPhotosSkipped = 0; // images skipped as non-blob/data (a CDN src we never fetch cross-origin)
+
+  // A still of the video's current frame as a JPEG, or null when it has not drawn one within the wait.
+  function videoStill(video) {
+    return new Promise(function (resolve) {
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        try {
+          if (video.readyState < 2 || !video.videoWidth) { resolve(null); return; }
+          var scale = Math.min(1, MSGR_VIDEO_STILL_PX / Math.max(video.videoWidth, video.videoHeight));
+          var canvas = document.createElement("canvas");
+          canvas.width = Math.round(video.videoWidth * scale);
+          canvas.height = Math.round(video.videoHeight * scale);
+          canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+          var jpegBase64 = canvas.toDataURL("image/jpeg", 0.75).split(",")[1] || "";
+          resolve(jpegBase64 ? { mime: "image/jpeg", data: jpegBase64 } : null);
+        } catch (e) { void e; resolve(null); }
+      }
+      if (video.readyState >= 2) { finish(); return; }
+      video.addEventListener("loadeddata", finish, { once: true });
+      setTimeout(finish, MSGR_VIDEO_WAIT_MS);
+    });
+  }
 
   // enrich hook (the third arg to Bento.start): the shared, source-neutral capture (common.js) over this pass's
   // stashed bubble images, keyed by our media id into the one media table shared with Google Messages (a2795).
+  // Each encrypted video then gets a still. A plain chat's video comes straight from Facebook's servers, which
+  // Bento never fetches, so it has none and the reader shows a play tile instead.
   function enrichMessengerPhotos(rows) {
+    var videoRefs = msgrVideoRefs; // this pass's own: another scrape may replace it while the photos are read
     return Bento.enrichPhotos(rows, {
       refs: msgrPhotoRefs,
       mediaId: bentoMsgrMediaId,
@@ -1608,6 +1696,13 @@ function bentoMsgrReactionItem(menu, emoji) {
       maxBytes: MSGR_MAX_PHOTO_BYTES,
       diagType: "messenger-photos",
       skipped: msgrPhotosSkipped
+    }).then(function () {
+      var videos = rows.filter(function (row) { return videoRefs[row.source_message_id]; });
+      return Promise.all(videos.slice(0, MSGR_MAX_VIDEOS_PER_BATCH).map(function (row) {
+        return videoStill(videoRefs[row.source_message_id]).then(function (still) {
+          if (still) row.photos = [{ id: bentoMsgrMediaId(row.source_message_id, 0), mime: still.mime, data: still.data }];
+        });
+      }));
     });
   }
 
@@ -1616,6 +1711,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     var inboxIds = [];
     var listMeta = [];
     msgrPhotosSkipped = 0;
+    msgrVideoRefs = Object.create(null);
     msgrPhotoRefs = Object.create(null); // only the current render's bubble images are valid
     var links = listLinks();
     var fails = scrapeList(messages, inboxIds, listMeta, links);
@@ -2914,6 +3010,9 @@ if (typeof module !== "undefined" && module.exports) {
     reactionItem: bentoMsgrReactionItem,
     parseReactions: bentoMsgrParseReactions,
     isPending: bentoMsgrIsPending,
+    supersededId: bentoMsgrSupersededId,
+    shareUrl: bentoMsgrShareUrl,
+    readMedia: bentoMsgrReadMedia,
     REACTIONS: MESSENGER_REACTIONS,
     requestClass: bentoMsgrRequestClass,
     isLeftGroupRow: bentoMsgrIsLeftGroupRow,
