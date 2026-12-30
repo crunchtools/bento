@@ -625,6 +625,67 @@ def test_a_held_action_says_what_the_page_is_waiting_for(store: Store, tmp_path:
     assert _state(store, action) == ("failed", f"gave up {why}")
 
 
+def _post_texts(app: BentoApp, rows: list[dict[str, object]], waiting: dict[str, object] | None) -> None:
+    app._store.upsert_account("messages", MESSAGES_ACCOUNT)
+    app._store.update_account(app._store.get_account(MESSAGES_ACCOUNT).id, status="approved", enabled=True)
+    payload = {"source": "messages", "account": MESSAGES_ACCOUNT, "messages": rows, "undownloaded": waiting}
+    assert app.handle("POST", "/api/ingest", None, json.dumps(payload).encode()).status == 200
+
+
+def _row(suffix: str, ts: float, body: str, cid: str = "4242") -> dict[str, object]:
+    return {
+        "source": "messages",
+        "source_message_id": f"M{cid}_{suffix}",
+        "source_thread_id": cid,
+        "from_name": "Alex",
+        "subject": body,
+        "body_text": body,
+        "ts": ts,
+    }
+
+
+def _bodies(store: Store, cid: str = "4242") -> list[str]:
+    thread = store.get_thread(f"messages:{cid}")
+    assert thread is not None
+    return [m.body_text for m in thread.messages]
+
+
+def test_a_downloaded_picture_takes_the_place_of_its_stand_in(store: Store, tmp_path: Path) -> None:
+    app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
+    waits, at = "not downloaded", _PAST_TS
+    rows = [_row("m1", at, "hi"), _row("~get_p1", at + 60, waits), _row("~get_p2", at + 120, waits)]
+    _post_texts(app, rows, {"conversation": "4242", "from": at, "until": None, "ids": ["p1", "p2"]})
+    assert _bodies(store) == ["hi", waits, waits]
+    # The first one is downloaded, under an id of its own; the second still waits.
+    photo = [_row("x9", at + 60, "Photo")]
+    _post_texts(app, photo, {"conversation": "4242", "from": at, "until": None, "ids": ["p2"]})
+    assert _bodies(store) == ["hi", "Photo", waits]
+    # Google Messages kept the id this time: still one row.
+    photo = [_row("p2", at + 120, "Photo")]
+    _post_texts(app, photo, {"conversation": "4242", "from": at, "until": None, "ids": []})
+    assert _bodies(store) == ["hi", "Photo", "Photo"]
+
+
+@pytest.mark.parametrize(
+    "waiting",
+    [
+        None,
+        {"conversation": "4242", "from": _PAST_TS + 61, "until": None, "ids": []},  # older than what was drawn
+        {"conversation": "4242", "from": _PAST_TS, "until": _PAST_TS + 60, "ids": []},  # past where the read stopped
+        {"conversation": "4242", "from": _PAST_TS, "until": None, "ids": ["p1"]},  # still waiting
+        {"conversation": "77", "from": _PAST_TS, "until": None, "ids": []},  # another conversation's
+        {"conversation": "4242", "from": None, "until": None, "ids": "p1"},  # not a list
+    ],
+)
+def test_a_stand_in_stays_until_its_page_shows_it_gone(
+    store: Store, tmp_path: Path, waiting: dict[str, object] | None
+) -> None:
+    app = BentoApp(store, web_dir=tmp_path, extension_dir=tmp_path, version="0")
+    _post_texts(app, [_row("m1", _PAST_TS, "hi"), _row("~get_p1", _PAST_TS + 60, "not downloaded")], None)
+    _post_texts(app, [_row("m2", _PAST_TS + 180, "later")], waiting)
+    assert _bodies(store) == ["hi", "not downloaded", "later"]
+
+
 def test_trash_mirrors_as_an_archive_never_a_delete(store: Store) -> None:
     # Prime's decision (a2789): a Bento trash of a text mirrors as an ARCHIVE in Messages -- a text is
     # never deleted. With the mirror on it queues like an archive; the extension maps the trash to the

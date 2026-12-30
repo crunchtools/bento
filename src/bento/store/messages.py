@@ -1520,6 +1520,35 @@ class MessagesMixin(_Base):
         if stray is not None:
             self._delete_message_rows_locked(old_id)
 
+    def drop_downloaded_stand_ins(self, threads: set[str], waiting: object) -> int:
+        """Take out the stand-ins ("Picture message, not downloaded") of a Google Messages conversation that its page
+        no longer draws as waiting: the picture was downloaded and came in as a text of its own (a2819). ``waiting``
+        is the page's word on it, None from any other source: the conversation, the time its read covers (``from``,
+        and ``until`` when it was cut short) and the ``ids`` still waiting. Only for a conversation in ``threads``,
+        the ones this batch stored, so a refused batch removes nothing. Returns how many went."""
+        if not isinstance(waiting, dict):
+            return 0
+        thread_id = f"messages:{waiting.get('conversation')}"
+        start, until, ids = waiting.get("from"), waiting.get("until"), waiting.get("ids")
+        if thread_id not in threads or not isinstance(start, int | float) or not isinstance(ids, list):
+            return 0
+        end = float(until) if isinstance(until, int | float) else float("inf")
+        prefix = f"messages:M{thread_id.removeprefix('messages:')}_~get_"
+        gone = 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, ts_utc FROM messages WHERE thread_id = ? AND substr(message_id, 1, ?) = ?",
+                (thread_id, len(prefix), prefix),
+            ).fetchall()
+            for row in rows:
+                at = _ts_seconds(str(row["ts_utc"]))
+                if at is None or not start <= at < end or str(row["message_id"]).removeprefix(prefix) in ids:
+                    continue
+                self._delete_message_rows_locked(str(row["message_id"]))
+                gone += 1
+            self._conn.commit()
+        return gone
+
     def _collapse_messenger_bubble_twins(self, thread_id: str, incoming: tuple[str, str, str, str, str, str]) -> None:
         """Remove a just-sent Messenger bubble's PENDING twin -- a BACKSTOP to the extension skipping a still-
         sending bubble (batch 13/14/15). An outgoing bubble's optimistic render (no ``data-message-id`` -- a

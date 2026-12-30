@@ -1055,5 +1055,6 @@ test("walk: the conversation he is already in is collected where it is, and noth
 test("mediaLabel: a bubble with no words says what it holds; a wordless or text-only one holds nothing", () => {
   assert.equal(mediaLabel(["DIV", "MWS-IMAGE-MESSAGE-PART", "IMG"]), "Photo");
   assert.match(mediaLabel(["MWS-HOLOGRAM-MESSAGE-PART"]), /^Attachment/);
+  assert.match(mediaLabel(["MWS-MESSAGE-PART-ROUTER", "MWS-AWAITING-DOWNLOAD-PART"]), /^Picture message, not downloaded/);
   assert.equal(mediaLabel(["DIV", "MWS-TEXT-MESSAGE-PART", "MWS-MESSAGE-PART-ROUTER"]), "");
 });

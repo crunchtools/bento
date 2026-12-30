@@ -1492,6 +1492,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     labels: Array.isArray(message.labels) ? message.labels : [],
     view: typeof message.view === "string" ? message.view : ""
   };
+  if (message.undownloaded) payload.undownloaded = message.undownloaded;
   bentoFetch(INGEST_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

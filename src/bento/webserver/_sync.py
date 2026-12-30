@@ -210,6 +210,7 @@ class SyncMixin(_Base):
         # view (it only keeps existing rows and zeroes new ones); this reason just annotates a row.
         reason = "inbox-scrape" if (view == "inbox" or view.startswith("category/")) else "label-ingest"
         stored, threads, new_rows = self._store.upsert_messages(account, messages, reason=reason)
+        self._store.drop_downloaded_stand_ins(threads, payload.get("undownloaded"))
         # Drop the folded view label: an older extension appends the current view's label to every
         # row, which a stale render makes wrong. Keep only the per-row chips Gmail actually drew.
         self._ingest_source_labels(account, raw_messages, messages, exclude_label=_folded_view_label(view))

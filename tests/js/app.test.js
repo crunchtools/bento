@@ -680,6 +680,7 @@ test("thread card (text): Reply and React work on a real text and are greyed wit
   assert.ok(noQuote && noQuote.disabled);
   assert.ok(buttonNamed(sms, "React 😂"), "Google Messages offers reactions on SMS");
   assert.equal(controlReason("slack", "reply"), "");
+  for (const control of ["reply", "react"]) assert.match(controlReason("messages", control, "messages:Mc1_~get_x"), /isn't downloaded yet/);
 });
 
 const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
