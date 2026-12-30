@@ -1319,6 +1319,11 @@ test("sameMessage: a bubble is matched as Messenger draws it, and never by an em
   assert.equal(sameMessage("this is bold too", "this is *bold*"), false);
   assert.equal(sameMessage("\u{1F44D}", "\u{1F44D}"), true);
   assert.equal(sameMessage("\u{1F606}", "\u{1F44D}"), false);
+  // An emoticon on its own is drawn as an emoji; other punctuation is not, and one emoji is never another.
+  for (const typed of [":)", ":D", ";-)", "<3"]) assert.equal(sameMessage("\u{1F642}", typed), true, typed);
+  assert.equal(sameMessage("\u{1F642}", "..."), false);
+  assert.equal(sameMessage("ok", ":)"), false);
+  assert.equal(sameMessage("ok \u{1F642}", ":)"), false);
 });
 
 test("parseReactions: harvests the known quick reactions from a badge, ignores body emoji noise (a2795 #18)", () => {

@@ -348,9 +348,10 @@ function bentoMsgrWords(s) {
 }
 
 // Whether a bubble says what ``body`` does. Messenger draws *bold* without its marks and :) as an emoji, so the
-// same letters and digits are enough; a message with none of those must match as written. Pure.
+// same letters and digits are enough, and an emoticon on its own is any emoji on its own. Pure.
 function bentoMsgrSameMessage(bubble, body) {
   if (bentoMsgrWords(bubble) === bentoMsgrWords(body)) return true;
+  if (/^[:;=<]\S{1,3}$/.test(bentoMsgrWords(body))) return /^\p{Extended_Pictographic}$/u.test(bentoMsgrWords(bubble));
   function letters(s) { return String(s || "").normalize("NFC").replace(/[^\p{L}\p{N}]/gu, ""); }
   return !!letters(body) && letters(bubble) === letters(body);
 }

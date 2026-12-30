@@ -794,6 +794,14 @@ test("send: a new message he is writing himself is neither typed over nor delete
   assert.deepEqual([outcome.ok, outcome.retry, page.sent, page.aborted], [false, true, [], 0]);
 });
 
+test("send: a new message that may have gone is not cleared away (a2830)", async () => {
+  const page = openPage();
+  page.say = () => undefined;
+  newMessage(page, { waves: [[["Sam Rivera", "sam.jpg"]]] });
+  const outcome = await page.send(compose);
+  assert.deepEqual([outcome.ok, outcome.maybe_sent, page.sent.length, page.aborted], [false, true, 1, 0]);
+});
+
 test("requests visit: its slot is kept where Messenger can't wipe it, and an unreadable slot means no visit", async () => {
   const page = openPage({ sweeps: true });
   await page.run(80000);
