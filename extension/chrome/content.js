@@ -302,7 +302,7 @@ function bentoSameText(a, b) {
   return flat(a) === flat(b);
 }
 
-// The addresses in one of Bento's To or Cc lines ('"Lee, Kim" <kim@x.com>, bob@x.com'), each once, or null
+// The addresses in one of Bento's To or Cc lines ('"Lee, Kim" <kim@example.com>, bob@example.com'), each once, or null
 // when any entry has no usable address. Pure, node-tested.
 function bentoRecipients(line) {
   var entries = String(line || "").match(/(?:"(?:[^"\\]|\\.)*"|<[^>]*>|[^,;])+/g) || [];

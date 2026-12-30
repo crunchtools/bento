@@ -20,7 +20,7 @@ test("scanLabelCatalog: a label whose name is all digits or symbols is still a l
 });
 
 test("scanLabelCatalog: a message's label list (tokens only) yields nothing", () => {
-  const root = [[["msg-f:123", [1, "a@b.com", "A"], null, null, null, null, 0, null, null, "snip",
+  const root = [[["msg-f:123", [1, "a@example.com", "A"], null, null, null, null, 0, null, null, "snip",
     ["^i", "^u", "^x_7"]], ["^x_7", "^x_8"], ["^x_7"]]];
   assert.deepEqual(scanLabelCatalog(root), {});
 });
@@ -105,8 +105,8 @@ test("listIsWhole: only Gmail's own \"no more\" counts, and anything unreadable 
   for (const odd of [[0, null, null], [0, null, null, null], [0, null, null, "0"], {}, null]) assert.equal(listIsWhole(odd), false);
 });
 
-const DRAFT = { draft: "msg-a:r42", thread: "thread-f:77", parent: "msg-f:78", from: "me@x.com", name: "Me", to: ["a@x.com"],
-  cc: ["b@x.com"], subject: "Re: Hi", html: "<div>Sure ^f ^i</div>", length: 4, ts: 5 };
+const DRAFT = { draft: "msg-a:r42", thread: "thread-f:77", parent: "msg-f:78", from: "me@example.com", name: "Me", to: ["a@example.com"],
+  cc: ["b@example.com"], subject: "Re: Hi", html: "<div>Sure ^f ^i</div>", length: 4, ts: 5 };
 // Every Gmail label token in a request, leaving out the words Scott wrote.
 const labelTokens = (request) => JSON.stringify(request).replace(DRAFT.html, "").match(/\^[a-z_0-9]+/g) || [];
 
@@ -123,7 +123,7 @@ test("draftRequest: writes, edits and discards one draft, in the slots Gmail's o
   };
   const [create, made] = change("create");
   assert.deepEqual([create, made[0][0], made[1]], [1, "msg-a:r42", "msg-f:78"]);
-  assert.deepEqual([made[0][2], made[0][3], made[0][6], made[0][7]], [[[1, "a@x.com"]], [[1, "b@x.com"]], 5, "Re: Hi"]);
+  assert.deepEqual([made[0][2], made[0][3], made[0][6], made[0][7]], [[[1, "a@example.com"]], [[1, "b@example.com"]], 5, "Re: Hi"]);
   assert.equal(change("update")[0], 13);
   assert.deepEqual(change("discard"), [9, ["msg-a:r42"]]);
 });

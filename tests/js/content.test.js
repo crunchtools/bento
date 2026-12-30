@@ -483,17 +483,17 @@ test("sameText: line breaks and spacing don't matter, words do", () => {
 });
 
 test("recipients: each address once, and nothing at all when an entry isn't one", () => {
-  assert.deepEqual(recipients('"Lee, Kim" <kim@x.com>, bob@x.com; Bob <BOB@x.com>,'), ["kim@x.com", "bob@x.com"]);
-  assert.deepEqual(recipients('"not@this.one" <ann@x.com>'), ["ann@x.com"]);
+  assert.deepEqual(recipients('"Lee, Kim" <kim@example.com>, bob@example.com; Bob <BOB@example.com>,'), ["kim@example.com", "bob@example.com"]);
+  assert.deepEqual(recipients('"not@this.one" <ann@example.com>'), ["ann@example.com"]);
   assert.deepEqual(recipients(" "), []);
-  for (const line of ["Kim", "ann@x.com, Kim", "ann@", "ann@x.com bob@x.com", "Ann <>"]) assert.equal(recipients(line), null);
+  for (const line of ["Kim", "ann@example.com, Kim", "ann@", "ann@example.com bob@example.com", "Ann <>"]) assert.equal(recipients(line), null);
 });
 
 test("sendProblem: only exactly the people and the subject Bento shows may be sent", () => {
-  const draft = { to: "Ann <ann@x.com>", cc: "bob@x.com, cy@x.com", subject: "Re: Plans" };
-  const ok = { to: ["Ann@x.com"], cc: ["cy@x.com", "bob@x.com"], bcc: [], subject: "Re:  Plans" };
+  const draft = { to: "Ann <ann@example.com>", cc: "bob@example.com, cy@example.com", subject: "Re: Plans" };
+  const ok = { to: ["Ann@example.com"], cc: ["cy@example.com", "bob@example.com"], bcc: [], subject: "Re:  Plans" };
   assert.equal(sendProblem(draft, ok), "");
-  for (const off of [{ to: [] }, { to: ["ann@x.com", "eve@x.com"] }, { cc: ["bob@x.com"] }, { bcc: ["eve@x.com"] }]) {
+  for (const off of [{ to: [] }, { to: ["ann@example.com", "eve@example.com"] }, { cc: ["bob@example.com"] }, { bcc: ["eve@example.com"] }]) {
     assert.match(sendProblem(draft, { ...ok, ...off }), /aren't the ones Bento shows/);
   }
   for (const box of ["to", "cc", "bcc"]) assert.match(sendProblem(draft, { ...ok, [box]: null }), /couldn't read/);

@@ -31,7 +31,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
     });
   };
   const draftNodes = () => drafts.map((d) => {
-    const row = Object.assign(new Array(56).fill(null), { 0: d.id, 1: [1, "me@x.com", ""], 6: d.ts, 9: "", 10: ["^r"], 55: d.hex });
+    const row = Object.assign(new Array(56).fill(null), { 0: d.id, 1: [1, "me@example.com", ""], 6: d.ts, 9: "", 10: ["^r"], 55: d.hex });
     return Object.assign(new Array(20).fill(null), { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(T), 4: [row], 19: T });
   });
   // A draft request: slot 1 makes one, 13 edits it, 9 takes it out.
@@ -276,8 +276,8 @@ test("a new snooze is set on the last real message, not on an old reminder", asy
 
 const BENTOS = "msg-a:r42";
 const HOUR_AGO = Date.now() - 3600000;
-const order = (extra) => ({ id: 1, turn: 0, discard: false, account: "me@x.com", from_name: "Me", gmail_thread_id: T, gmail_id: BENTOS,
-  saved_ms: 0, known_ms: [0], stamp_ms: 777, to: "Ann <ann@x.com>", cc: "bob@x.com, cy@x.com", subject: "Re: Hi", body: "One\n\n<b> & two", ...extra });
+const order = (extra) => ({ id: 1, turn: 0, discard: false, account: "me@example.com", from_name: "Me", gmail_thread_id: T, gmail_id: BENTOS,
+  saved_ms: 0, known_ms: [0], stamp_ms: 777, to: "Ann <ann@example.com>", cc: "bob@example.com, cy@example.com", subject: "Re: Hi", body: "One\n\n<b> & two", ...extra });
 const withDrafts = (drafts, extra) => gmailPage({ mail: conversation("^i"), find: () => true, drafts, ...extra });
 const sync = (page, extra) => page.ask({ type: "BENTO_SYNC_GMAIL_DRAFT", draft: order(extra) });
 const held = (ts) => ({ id: BENTOS, hex: "1a2c546600000000", ts });
@@ -287,7 +287,7 @@ test("a draft copy is written as a reply to the last real message, and proved by
   assert.deepEqual(await sync(page), { outcome: "saved", error: "" });
   const [draft] = page.drafts;
   assert.deepEqual([draft.id, draft.ts, draft.parent], [BENTOS, 777, "msg-f:" + dec(M1)]); // never the reminder
-  assert.deepEqual([draft.message[2], draft.message[3]], [[[1, "ann@x.com"]], [[1, "bob@x.com"], [1, "cy@x.com"]]]);
+  assert.deepEqual([draft.message[2], draft.message[3]], [[[1, "ann@example.com"]], [[1, "bob@example.com"], [1, "cy@example.com"]]]);
   assert.equal(draft.message[8][1][0][1], '<div dir="ltr"><div>One</div><div><br></div><div>&lt;b&gt; &amp; two</div></div>');
 });
 

@@ -476,13 +476,13 @@ test("drainGmailDrafts: writes only where the account's tab is open, and stops a
   const worker = loadWorker([], {});
   const [asked, reports, fetched] = [[], [], []];
   const outcomes = [{ outcome: "" }, { outcome: "saved" }, { outcome: "failed", error: "odd" }, { outcome: "saved" }];
-  worker.openGmailTabs = async () => new Map([["a@x.com", 7]]);
+  worker.openGmailTabs = async () => new Map([["a@example.com", 7]]);
   worker.drainSends = () => assert.fail("a draft copy went near sending");
   worker.bentoFetch = async (url, options) => {
     fetched.push(url);
     if (options) { reports.push(JSON.parse(options.body)); return { ok: true }; }
-    const body = url.includes("pending-accounts") ? { accounts: ["a@x.com", "closed@x.com"] }
-      : { drafts: [1, 2, 3, 4].map((id) => ({ id, turn: 0, account: "a@x.com", stamp_ms: 100 + id })) };
+    const body = url.includes("pending-accounts") ? { accounts: ["a@example.com", "closed@example.com"] }
+      : { drafts: [1, 2, 3, 4].map((id) => ({ id, turn: 0, account: "a@example.com", stamp_ms: 100 + id })) };
     return { ok: true, json: async () => body };
   };
   worker.chrome.tabs.sendMessage = (tabId, message, callback) => { asked.push([tabId, message.type, message.draft.id]); callback(outcomes[message.draft.id - 1]); };
@@ -501,10 +501,10 @@ test("a request Bento refuses is logged by path and status, and folders stop the
   await worker.postFolders("you@example.com", 1, [{ ok: true, folders: { a1: [] } }]);
   assert.deepEqual(asked, ["/api/gmail-folders"]);
   // Two lists refused; then one that comes, whose report is refused.
-  worker.openGmailTabs = async () => new Map([["a@x.com", 7]]);
+  worker.openGmailTabs = async () => new Map([["a@example.com", 7]]);
   await worker.drainGmailDrafts();
   worker.bentoFetch = async (url, options) => (options ? { ok: false, status: 503 } : { ok: true,
-    json: async () => (url.includes("accounts") ? { accounts: ["a@x.com"] } : { drafts: [{ id: 1, account: "a@x.com" }] }) });
+    json: async () => (url.includes("accounts") ? { accounts: ["a@example.com"] } : { drafts: [{ id: 1, account: "a@example.com" }] }) });
   worker.chrome.tabs.sendMessage = (_tab, _message, callback) => callback({ outcome: "saved" });
   await worker.drainGmailDrafts();
   assert.deepEqual(warned, ["Bento: /api/gmail-folders answered 500", "Bento: /api/gmail-drafts/pending-accounts answered 500",
@@ -517,13 +517,13 @@ test("reportBodies: message sources go in requests the server takes, and none is
   const calls = [];
   const worker = loadWorkerRecording(calls);
   const item = (id, mb) => ({ message_id: id, sent_id: "s", eml: "x".repeat(mb * 1024 * 1024) });
-  await worker.reportBodies("me@x.com", [item("a", 10), item("b", 10), item("c", 10), item("d", 23), item("e", 1)], ["m1"]);
+  await worker.reportBodies("me@example.com", [item("a", 10), item("b", 10), item("c", 10), item("d", 23), item("e", 1)], ["m1"]);
   const sent = calls.filter((c) => c.path.endsWith("/api/bodies/report")).map((c) => c.body);
   assert.deepEqual(sent.map((b) => b.bodies.map((m) => m.message_id)), [["a", "b"], ["c"], ["d"], ["e"]]);
   assert.deepEqual(sent.map((b) => b.misses), [["m1"], [], [], []]); // counted once
   for (const body of sent) assert.ok(Buffer.byteLength(JSON.stringify(body)) < serverMax);
   calls.length = 0;
-  await worker.reportBodies("me@x.com", [], ["m2"]);
+  await worker.reportBodies("me@example.com", [], ["m2"]);
   assert.deepEqual(calls.map((c) => [c.body.bodies, c.body.misses]), [[[], ["m2"]]]);
 });
 

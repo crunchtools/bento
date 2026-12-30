@@ -2346,7 +2346,7 @@ def test_unarchive_is_refused_where_nothing_could_put_the_thread_back(store: Sto
     # Off Gmail nothing undoes an archive, and a Gmail thread with no Gmail id can't be moved there, so the next
     # inbox sweep would only take it out again.
     chat = IngestMessage(source="messages", source_message_id="l1", from_address="a", source_thread_id="L1")
-    unnamed = IngestMessage(source="gmail", from_address="a@b.com", subject="hi", body_text="x")
+    unnamed = IngestMessage(source="gmail", from_address="a@example.com", subject="hi", body_text="x")
     for message in (chat, unnamed):
         _, threads, _ = store.upsert_messages("you@example.com", [message])
         assert store.perform_action("unarchive", next(iter(threads))) is None

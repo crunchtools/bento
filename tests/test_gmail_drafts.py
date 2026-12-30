@@ -23,7 +23,13 @@ def store() -> Store:
 
 def _reply(store: Store, body: str = "Sounds good", kind: str = "reply", source: str = "gmail") -> int:
     draft = store.create_draft(
-        ME, source, kind, thread_id=f"{source}:t1", gmail_thread_id="1a2c43cf139689bc", to_addr="a@x.com", body=body
+        ME,
+        source,
+        kind,
+        thread_id=f"{source}:t1",
+        gmail_thread_id="1a2c43cf139689bc",
+        to_addr="a@example.com",
+        body=body,
     )
     return int(draft["id"])
 
@@ -45,7 +51,12 @@ def test_a_closed_reply_is_written_once_and_updated_only_when_its_words_change(s
     draft_id = _reply(store)
     assert store.accounts_with_pending_gmail_drafts() == []  # typing alone queues nothing
     order = _saved(store, draft_id)
-    assert (order["body"], order["to"], order["discard"], order["saved_ms"]) == ("Sounds good", "a@x.com", False, 0)
+    assert (order["body"], order["to"], order["discard"], order["saved_ms"]) == (
+        "Sounds good",
+        "a@example.com",
+        False,
+        0,
+    )
     assert order["gmail_id"].startswith("msg-a:r")
     assert not store.copy_draft_to_gmail(draft_id)  # opened and closed with nothing changed
     assert store.accounts_with_pending_gmail_drafts() == []
@@ -136,9 +147,9 @@ def test_a_send_says_whether_gmail_holds_a_copy(store: Store) -> None:
     order = _saved(store, copied)
     send = _sent(store, copied)
     assert send["gmail_copy"]
-    held = {"to": "a@x.com", "cc": "", "subject": "", "body": "Sounds good"}
+    held = {"to": "a@example.com", "cc": "", "subject": "", "body": "Sounds good"}
     assert send["gmail_copy_held"] == {"id": order["gmail_id"], "saved_ms": order["stamp_ms"], **held}
-    plain = _sent(store, int(store.create_draft(ME, "gmail", "compose", to_addr="b@x.com", body="hi")["id"]))
+    plain = _sent(store, int(store.create_draft(ME, "gmail", "compose", to_addr="b@example.com", body="hi")["id"]))
     assert (plain["gmail_copy"], plain["gmail_copy_held"]) == (False, None)
 
 
@@ -146,10 +157,10 @@ def test_a_send_says_whether_gmail_holds_a_copy(store: Store) -> None:
 def test_a_copy_that_differs_from_the_draft_in_anything_is_not_its_copy(store: Store, field: str) -> None:
     draft_id = _reply(store)
     _saved(store, draft_id)
-    store.update_draft(draft_id, **{field: "new@x.com"})  # and sent before the copy could follow
+    store.update_draft(draft_id, **{field: "new@example.com"})  # and sent before the copy could follow
     send = _sent(store, draft_id)
     assert not send["gmail_copy"]
-    assert "new@x.com" not in json.dumps(send["gmail_copy_held"])  # what Gmail has, not what he wrote since
+    assert "new@example.com" not in json.dumps(send["gmail_copy_held"])  # what Gmail has, not what he wrote since
 
 
 @pytest.mark.parametrize("copy_gone", [True, False])
