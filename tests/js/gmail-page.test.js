@@ -278,6 +278,7 @@ test("one conversation that goes wrong unexpectedly is held, and the rest of the
   const broken = { id: 1, action: "archive", gmail_thread_ids: [T], gmail_messages: { [T]: 5 } };
   const { results } = await page.ask({ type: "BENTO_APPLY_ACTIONS", batch: "b1", actions: [broken, { id: 2, action: "star", gmail_thread_ids: [REPLY] }] });
   assert.deepEqual(results.map((r) => [r.id, r.ok, !!r.retry]), [[1, false, true], [2, true, false]]);
+  assert.deepEqual(page.told.filter((m) => m.diag && m.diag.step === "group-failed").map((m) => [m.diag.action, m.diag.count]), [["archive", 1]]);
 });
 
 test("a message missing from a list that was cut off is left undecided, not put in no folder", async () => {

@@ -2397,6 +2397,8 @@ var BENTO_ACTION_LABELS = {
         var chain = Promise.resolve();
         bentoGroupActions(actions).forEach(function (group) {
           chain = chain.then(function () { return applyGroup(group); }).catch(function (err) {
+            console.warn("Bento: applying actions " + group.map(function (a) { return a.id; }).join(", ") + " failed", err);
+            actionDiag({ step: "group-failed", action: group[0].action, count: group.length });
             return group.map(function (a) { return { id: a.id, ok: false, retry: true, error: String(err) }; });
           }).then(function (rs) {
             rs.forEach(function (r) { results.push(r); });
