@@ -94,6 +94,12 @@ if (typeof module !== "undefined" && module.exports) {
   // the server learns per cycle already surfaces in its gmail-labels diagnostic, so nothing is logged
   // here -- no label name or id reaches the console.
   var discoveredLabels = {};
+  // Content-free observability for the scan (a2821): top-level COUNTS only, never a name, an id or any
+  // body. The content script reads these (gm "labels") and the worker logs them so a reload shows where
+  // the chain breaks -- 0 responses means the hook never saw Gmail's stream, ids but 0 pairs means the
+  // pairing walk is wrong. xIds is the distinct count of '^x_' tokens seen across every scanned body.
+  var observerStats = { responses: 0, bytes: 0, pairs: 0 };
+  var xIdsSeen = {};
 
   XMLHttpRequest.prototype.send = function (body) {
     var match = SYNC_RE.exec(this.__bentoUrl || "");
@@ -113,9 +119,13 @@ if (typeof module !== "undefined" && module.exports) {
           text = xhr.responseText || "";
         } catch (err) { return; }
         if (!text) return;
+        observerStats.responses += 1;
+        observerStats.bytes += text.length;
+        (text.match(/\^x_\d+/g) || []).forEach(function (t) { xIdsSeen[t] = true; });
         var pairs;
         try { pairs = scanLabelCatalog(JSON.parse(text)); } catch (err) { return; }
         Object.keys(pairs).forEach(function (name) { discoveredLabels[name] = pairs[name]; });
+        observerStats.pairs = Object.keys(discoveredLabels).length;
       });
     }
     return origSend.apply(this, arguments);
@@ -306,11 +316,16 @@ if (typeof module !== "undefined" && module.exports) {
       return Promise.resolve({ session: !!session });
     },
 
-    // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far. The content
-    // script merges these into the ids it learns, so a label a search can't resolve (an empty one)
-    // still gets its id. A plain read of accumulated state; sends nothing to Gmail.
+    // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
+    // content-free observer counts. The content script merges the pairs into the ids it learns, so a
+    // label a search can't resolve (an empty one) still gets its id, and forwards the counts to the
+    // worker diagnostic. A plain read of accumulated state; sends nothing to Gmail.
     labels: function () {
-      return Promise.resolve({ pairs: Object.assign({}, discoveredLabels) });
+      return Promise.resolve({
+        pairs: Object.assign({}, discoveredLabels),
+        stats: { responses: observerStats.responses, bytes: observerStats.bytes,
+          xIds: Object.keys(xIdsSeen).length, pairs: observerStats.pairs }
+      });
     },
 
     // Label changes on threads, the request Gmail sends for archive, delete, read, star and label.

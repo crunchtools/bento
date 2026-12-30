@@ -398,21 +398,34 @@ async function learnLabelIds(account, tabId) {
   const toLearn = await res.json();
   const paths = Array.isArray(toLearn.paths) ? toLearn.paths.slice(0, 5) : [];
   if (!paths.length) return;
-  const ids = await new Promise((resolve) => {
+  const resp = await new Promise((resolve) => {
     const timer = setTimeout(() => resolve({}), LABEL_LEARN_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_RESOLVE_LABELS", paths: paths, known: toLearn.known || {} }, (resp) => {
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_RESOLVE_LABELS", paths: paths, known: toLearn.known || {} }, (r) => {
       clearTimeout(timer);
-      resolve(!chrome.runtime.lastError && resp && resp.ids ? resp.ids : {});
+      resolve(!chrome.runtime.lastError && r ? r : {});
     });
   });
+  const ids = resp.ids || {};
   const learned = {};
   paths.forEach((path) => { if (ids[path]) learned[path] = ids[path]; });
   workerDiag("gmail-labels", { account: account, asked: paths.length, learned: Object.keys(learned).length });
-  if (!Object.keys(learned).length) return;
-  await bentoFetch(GMAIL_LABEL_IDS_PATH, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ account: account, label_ids: learned })
+  const posted = Object.keys(learned).length;
+  let accepted = 0;
+  if (posted) {
+    const res = await bentoFetch(GMAIL_LABEL_IDS_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account: account, label_ids: learned })
+    });
+    if (res.ok) accepted = (await res.json()).recorded || 0;
+  }
+  // Content-free observer trace (a2821): the page script's scan counts plus what this cycle posted and
+  // the server accepted (rows whose Gmail id it actually cached). Counts only; no name, id or body.
+  const obs = resp.observer || {};
+  workerDiag("gmail-labels-observer", {
+    account: account,
+    responses: obs.responses || 0, bytes: obs.bytes || 0,
+    xIds: obs.xIds || 0, extracted: obs.pairs || 0, posted: posted, accepted: accepted
   });
 }
 

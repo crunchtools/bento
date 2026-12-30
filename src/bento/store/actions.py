@@ -440,21 +440,25 @@ class ActionsMixin(_Base):
         if act is not None:
             self.record_account_gmail_label_ids(str(act["account"]), label_ids)
 
-    def record_account_gmail_label_ids(self, account: str, label_ids: dict[str, str]) -> None:
+    def record_account_gmail_label_ids(self, account: str, label_ids: dict[str, str]) -> int:
         """Cache Gmail label ids for ``account``: ``label_ids`` maps a Bento label path to Gmail's
         internal id ('^x_N'). Only a gmail ``label_sources`` row that already maps the path for that
-        account is updated; a value not shaped like a Gmail user-label id is ignored."""
+        account is updated; a value not shaped like a Gmail user-label id is ignored. Returns the number
+        of rows actually updated (a path with no gmail row for the account updates nothing), so a caller
+        can tell how many ids were really cached versus merely offered."""
         with self._lock:
-            self._conn.executemany(
-                "UPDATE label_sources SET gmail_label_id = ? WHERE source = 'gmail' AND account = ?"
-                " AND label_id = (SELECT id FROM labels WHERE path = ?)",
-                [
-                    (gmail_id, account, path)
-                    for path, gmail_id in label_ids.items()
-                    if isinstance(path, str) and isinstance(gmail_id, str) and _GMAIL_USER_LABEL_ID.match(gmail_id)
-                ],
-            )
+            accepted = 0
+            for path, gmail_id in label_ids.items():
+                if not (isinstance(path, str) and isinstance(gmail_id, str) and _GMAIL_USER_LABEL_ID.match(gmail_id)):
+                    continue
+                cur = self._conn.execute(
+                    "UPDATE label_sources SET gmail_label_id = ? WHERE source = 'gmail' AND account = ?"
+                    " AND label_id = (SELECT id FROM labels WHERE path = ?)",
+                    (gmail_id, account, path),
+                )
+                accepted += cur.rowcount
             self._conn.commit()
+            return accepted
 
     def gmail_labels_to_learn(self, account: str, limit: int = GMAIL_LABEL_LEARN_MAX) -> dict[str, object]:
         """The few labels of ``account`` whose Gmail id is still unknown, for the extension to resolve

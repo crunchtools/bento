@@ -507,8 +507,10 @@ class SyncMixin(_Base):
         label_ids = parsed.get("label_ids")
         if not isinstance(account, str) or not account or not isinstance(label_ids, dict):
             return _json(400, {"error": "account and label_ids are required"}, origin)
-        self._store.record_account_gmail_label_ids(account, label_ids)
-        return _json(200, {"recorded": len(label_ids)}, origin)
+        accepted = self._store.record_account_gmail_label_ids(account, label_ids)
+        # ``recorded`` is rows actually cached (a name with no matching Gmail label row updates none), so
+        # the extension's observer diagnostic can show accepted vs posted. ``offered`` is what it sent.
+        return _json(200, {"recorded": accepted, "offered": len(label_ids)}, origin)
 
     def _sync_request(self, origin: str | None) -> Response:
         """A phone Refresh: wake the extension and wait briefly for it to finish a scrape."""

@@ -1202,7 +1202,13 @@ def test_full_read_gmail_labels_reach_bento_and_learned_ids_are_stored(app: Bent
         "paths"
     ] == ["Orders"]
     body = json.dumps({"account": "you@example.com", "label_ids": {"Orders": "^x_15"}}).encode()
-    assert app.handle("POST", "/api/gmail-labels/ids", None, body).status == 200
+    r = app.handle("POST", "/api/gmail-labels/ids", None, body)
+    assert r.status == 200
+    # recorded counts rows actually cached; a name with no matching Gmail label row for the account
+    # records none (the observer feeds in guesses that the server must be able to drop silently).
+    assert json.loads(r.body) == {"recorded": 1, "offered": 1}
+    nomatch = json.dumps({"account": "you@example.com", "label_ids": {"Nope/NotAReal": "^x_99"}}).encode()
+    assert json.loads(app.handle("POST", "/api/gmail-labels/ids", None, nomatch).body) == {"recorded": 0, "offered": 1}
 
     row = {"source": "gmail", "source_message_id": "m1", "source_thread_id": "t1", "subject": "x"}
 

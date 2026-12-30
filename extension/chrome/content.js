@@ -1828,10 +1828,12 @@ var BENTO_ACTION_LABELS = {
       // a label a search can't resolve -- an EMPTY label (a2821) -- still gets its id this way, and a
       // label already named there costs no search request.
       var learnPaths = Array.isArray(message.paths) ? message.paths.slice(0, 5) : [];
+      var observer = null;
       gm("labels").then(function (seen) {
+        observer = seen && seen.stats ? seen.stats : null;
         var known = Object.assign({}, (seen && seen.pairs) || {}, message.known || {});
         return resolveLabelIds(learnPaths, known);
-      }).then(function (r) { sendResponse({ ids: r.ids }); });
+      }).then(function (r) { sendResponse({ ids: r.ids, observer: observer }); });
       return true; // async response
     }
     if (message.type === "BENTO_SEND_GMAIL") {
