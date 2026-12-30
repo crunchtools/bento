@@ -2088,6 +2088,34 @@ def test_relabel_skips_bento_only_and_other_account_labels(store: Store) -> None
     assert store.pending_actions(_RH) == []
 
 
+def test_labels_for_account_flags_bento_only_labels(store: Store) -> None:
+    ids = _relabel_setup(store)
+    # Apply the Bento-only label to a message in this account so it joins the account's label tree.
+    store.set_message_labels("gmail:m1", [ids["Bento only"]], [])
+    flags = {label.path: label.local_only for label in store.labels_for_account(_RH)}
+    # A Gmail-sourced label mirrors to Gmail (not local-only); the Bento-created one never will.
+    assert flags["Customers/Acme"] is False
+    assert flags["Projects/RHEL"] is False
+    assert flags["Bento only"] is True
+
+
+def test_tried_and_unresolved_label_is_mirror_pending_and_not_queued(store: Store) -> None:
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"], ids["Bento only"]], [])
+    # Hand the label to the extension to resolve; it stamps gmail_id_tried_at but, with no mail
+    # carrying an empty Gmail label, the search finds no id -- tried and couldn't.
+    store.gmail_labels_to_learn(_RH)
+    pending = {label.path: label.mirror_pending for label in store.labels_for_account(_RH)}
+    assert pending["Projects/RHEL"] is True
+    assert pending["Customers/Acme"] is True
+    assert pending["Bento only"] is False
+
+    # Applying a tried-and-unresolved label does not queue a mirror that would fail three times.
+    before = len(_relabels(store))
+    store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])
+    assert len(_relabels(store)) == before
+
+
 def test_relabel_pending_payload_and_label_id_cache(store: Store) -> None:
     ids = _relabel_setup(store)
     store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])

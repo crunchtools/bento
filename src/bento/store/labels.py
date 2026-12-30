@@ -43,6 +43,11 @@ class LabelsMixin(_Base):
     # ---- labels -------------------------------------------------------------
 
     def _row_to_label(self, row: sqlite3.Row) -> LabelRow:
+        # local_only is only present on the labels_for_account query; absent elsewhere -> False.
+        # (sqlite3.Row membership tests values, not columns, so check the column name list.)
+        columns = row.keys()
+        has_local_only = "local_only" in columns
+        has_mirror_pending = "mirror_pending" in columns
         return LabelRow(
             id=int(row["id"]),
             name=str(row["name"]),
@@ -50,6 +55,8 @@ class LabelsMixin(_Base):
             color=str(row["color"]),
             path=str(row["path"]),
             count=int(row["count"]),
+            local_only=bool(row["local_only"]) if has_local_only else False,
+            mirror_pending=bool(row["mirror_pending"]) if has_mirror_pending else False,
         )
 
     def _get_label(self, label_id: int) -> LabelRow | None:
@@ -113,13 +120,24 @@ class LabelsMixin(_Base):
                 SELECT l.id, l.name, l.parent_id, l.color, l.path,
                        (SELECT COUNT(DISTINCT m.thread_id)
                           FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
-                         WHERE ml.label_id = l.id AND m.account = ?) AS count
+                         WHERE ml.label_id = l.id AND m.account = ?) AS count,
+                       -- Bento-only here: no Gmail source for this account, so applying it never
+                       -- mirrors to Gmail (matches the _queue_relabel_locked mirror criterion).
+                       (NOT EXISTS (SELECT 1 FROM label_sources s
+                                     WHERE s.label_id = l.id AND s.source = 'gmail' AND s.account = ?)) AS local_only,
+                       -- Has a Gmail source for this account that Bento TRIED to resolve and couldn't
+                       -- (empty label: no mail carries it, so the id can't be found by search).
+                       -- Applying it stays Bento-local -- no mirror is queued -- until the id is known.
+                       -- A never-tried label is not flagged: the extension resolves it live at apply time.
+                       (EXISTS (SELECT 1 FROM label_sources s
+                                 WHERE s.label_id = l.id AND s.source = 'gmail' AND s.account = ?
+                                   AND s.gmail_label_id IS NULL AND s.gmail_id_tried_at != '')) AS mirror_pending
                 FROM labels l
                 WHERE l.id IN (SELECT id FROM base)
                    OR EXISTS (SELECT 1 FROM base b WHERE b.path LIKE l.path || '/%')
                 ORDER BY l.path
                 """,
-                (address, address, address),
+                (address, address, address, address, address),
             )
             if label.path not in RESERVED_LABEL_PATHS
         ]

@@ -215,11 +215,17 @@ class ActionsMixin(_Base):
             return
         thread_id = str(msg["thread_id"])
         account = str(msg["account"])
+        # Don't mirror a label Bento has TRIED to resolve and couldn't -- an empty Gmail label (no mail
+        # carries it, so its id can't be found by search). Queuing it would fail every attempt and roll
+        # back; instead it stays Bento-local until the id is learned (a2821). A label whose id is merely
+        # not cached yet (never tried) is still mirrored: the extension resolves it live at apply time,
+        # which works for any label that has mail.
         gmail_paths = {
             int(row["id"]): str(row["path"])
             for row in self._conn.execute(
                 "SELECT l.id, l.path FROM labels l JOIN label_sources s ON s.label_id = l.id"
-                " WHERE s.source = 'gmail' AND s.account = ?",
+                " WHERE s.source = 'gmail' AND s.account = ?"
+                " AND NOT (s.gmail_label_id IS NULL AND s.gmail_id_tried_at != '')",
                 (account,),
             )
         }

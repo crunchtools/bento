@@ -660,7 +660,7 @@
       const anchor = e && (e.currentTarget || (e.target && e.target.closest("button")));
       if (currentThread) openLabelPicker(currentThread.messages || [], function () {
         renderDetailLabelsBar(); renderDetailBody();
-      }, { anchor: anchor });
+      }, { anchor: anchor, account: currentThread.account || "" });
     }
     // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to
     // and Labels all apply to Slack and Messages too — Bento applies them locally and (for Gmail)

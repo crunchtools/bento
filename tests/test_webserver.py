@@ -656,6 +656,8 @@ def test_label_create_list_patch_delete(app: BentoApp) -> None:
         "parent_id": None,
         "color": "#f00",
         "count": 0,
+        "local_only": False,
+        "mirror_pending": False,
     }
     child = _create_label(app, "Acme", parent_id=parent["id"])
     assert child["path"] == "Customers/Acme"

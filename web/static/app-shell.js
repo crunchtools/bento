@@ -275,7 +275,10 @@
       showLabelUndoToast();
       loadLabels();
       loadFolders(); // refresh sidebar label counts (a customer label strips @-labels, changing counts)
-      loadThreads();
+      // In server-search mode loadThreads() would exit the search and snap back to the inbox's Primary
+      // tab; re-render the search results in place instead so the just-labelled row stays visible.
+      if (searchMode) applyCurrentView();
+      else loadThreads();
       pickerDirty = false;
     }
 

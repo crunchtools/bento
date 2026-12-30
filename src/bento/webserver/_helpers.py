@@ -483,6 +483,12 @@ def _label_json(label: LabelRow) -> dict[str, object]:
         "parent_id": label.parent_id,
         "color": label.color,
         "count": label.count,
+        # Per-account (labels_for_account): True when the label has no Gmail source here, so the
+        # picker can mark it as Bento-only. False for the account-agnostic label lists.
+        "local_only": label.local_only,
+        # Per-account: True when the label has a Gmail source here but its Gmail id isn't learned yet
+        # (an empty label), so the picker can say it won't reach Gmail until it has mail.
+        "mirror_pending": label.mirror_pending,
     }
 
 
