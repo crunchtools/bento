@@ -41,23 +41,41 @@ function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages";
 }
 
+// Whether what is done to a chat of this source in Bento goes out to the site too. Google Messages also has a dry run.
+function bentoMirrorOn(source, settings) {
+  const mirror = (settings || {})[source + "_mirror"];
+  return !!(mirror && mirror.enabled) && !(source === "messages" && mirror.dry_run);
+}
+
 // The thread toolbar's delete control for a source. Only when the Messenger mirror is ON can Bento really
 // delete the chat on Messenger (irreversible, via the extension), so only then does it read "Delete chat",
 // use the "delete" verb, and ask an explicit confirm. Otherwise -- any other source, or Messenger with the
 // mirror off -- Delete is Bento-local trash: reversible (the undo toast is enough), plain label, no confirm.
 // Gating the scary confirm on the mirror keeps it honest: it never promises a Messenger delete Bento can't do.
-function bentoDeleteControl(sourceOrKind, messengerMirrorOn, name) {
-  if (sourceOrKind === "messenger" && messengerMirrorOn) {
+// A text is never deleted in Google Messages: with its mirror on, Delete archives it there, and says so (a2789).
+function bentoDeleteControl(sourceOrKind, mirrorOn, name) {
+  if (sourceOrKind === "messages" && mirrorOn) {
+    return { label: "Delete here, archive in Google Messages", verb: "trash", confirm: "" };
+  }
+  if (sourceOrKind === "messenger" && mirrorOn) {
     const who = name ? " with " + name : "";
     return { label: "Delete chat", verb: "delete", confirm: "Delete chat" + who + " in Messenger. This can't be undone." };
   }
   return { label: "Delete", verb: "trash", confirm: "" };
 }
 
+// What the "Moved to Trash" message adds when every conversation is a text that gets archived in Google Messages.
+// Worded as still to come: it goes out once Undo has passed.
+function bentoTrashNote(verb, threadIds, mirrorOn) {
+  const texts = threadIds.every(function (id) { return id.startsWith("messages:"); });
+  if (verb !== "trash" || !texts || !mirrorOn) return "";
+  return "; archives " + (threadIds.length === 1 ? "it" : "them") + " in Google Messages";
+}
+
 // The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
 // the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
 // is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
-// other chat source (Slack, Messages) cannot report spam at all, so it is greyed with that reason. Greying
+// other chat source (Slack, Messages) is greyed with its own reason. Greying
 // (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
 function bentoReportSpamControl(source, e2ee, name) {
   if (source === "messenger") {
@@ -66,7 +84,11 @@ function bentoReportSpamControl(source, e2ee, name) {
       ? { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." }
       : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
   }
-  if (source === "slack" || source === "messages") {
+  if (source === "messages") {
+    // Google Messages has its own Block & report spam; Bento never drives it, so point there.
+    return { active: false, reason: "report it in Google Messages, with its own Block & report spam" };
+  }
+  if (source === "slack") {
     return { active: false, reason: "only Gmail mail can be reported as spam" };
   }
   return { active: true, verb: "spam", confirm: "" }; // Gmail (and any mail source): a normal spam report
@@ -343,6 +365,8 @@ if (typeof module !== "undefined" && module.exports) {
     controlReason: bentoControlReason,
     accountKindLabel: bentoAccountKindLabel,
     deleteControl: bentoDeleteControl,
+    mirrorOn: bentoMirrorOn,
+    trashNote: bentoTrashNote,
     reportSpamControl: bentoReportSpamControl,
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,
