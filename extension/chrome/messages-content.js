@@ -79,10 +79,11 @@ function bentoMsgHash(s) {
   return h.toString(36);
 }
 
-// The conversation id out of a "/web/conversations/<id>" href (or path). "" when absent.
+// The conversation id out of a "/web/conversations/<id>" href (or path). "" when absent, and for "new", the
+// Start chat page: no conversation is open there.
 function bentoMsgConvIdFromHref(href) {
   var m = (href || "").match(/conversations\/([^/?#]+)/);
-  return m ? m[1] : "";
+  return m && m[1] !== "new" ? m[1] : "";
 }
 
 // Google Messages' timestamp element stacks TWO spans -- a screen-reader LONG form and the visible SHORT
@@ -244,6 +245,10 @@ function bentoMsgAriaSender(label) {
   return m ? m[1].trim() : "";
 }
 
+// The words out of a bubble's aria-label: what stands between "said: " and the last "Received on"/"Sent on" with its
+// date. For a text of emoji alone, which the page draws as an animation with no text in it.
+var BENTO_MSG_ARIA_WORDS_RE = /^[^\n]+? said: ([\s\S]+)\. (?:received|sent) on [a-z]+ \d{1,2}, \d{4} at /i;
+
 // Whether a bubble's aria-label names Scott as the sender ("You said: …"). A best-effort cross-check of
 // the wrapper's is-outgoing attribute (the attribute wins; this only catches a missing/odd one). Pure.
 function bentoMsgAriaOutgoing(label) {
@@ -344,6 +349,8 @@ function bentoMsgRemovalSkipKey(reason) {
  * @param {number} d.failures       rows that threw while scraping, a selector-drift signal (-> diag.failures)
  * @param {{floor: (number|null), reason: string}} d.removal  the removal pass result (bentoMsgRemovalPass)
  * @param {Object} [d.bubbles]      open-thread bubble counts {seen,text,withId,timed,skippedNoText,skippedTimeOnly}
+ * @param {string} [d.unproven]     why the open conversation could not be proven (bentoMsgProvenConv)
+ * @param {Object} [d.seen]         counts describing the pane, added only when it could not be proven
  * @param {number} d.open           1 when a conversation is open, else 0
  * @param {string} d.host           location.host of the scraped tab
  * @param {Date} [d.now]            injectable "now" for the coarse floor age; defaults to new Date()
@@ -377,6 +384,9 @@ function bentoMsgScrapeDiag(d) {
     diag.bubblesSkippedNoText = b.skippedNoText || 0;
     diag.bubblesSkippedTimeOnly = b.skippedTimeOnly || 0;
   }
+  // Why the open conversation was not read this time, as a key: an unproven pane harvests nothing.
+  if (o.unproven) Object.assign(diag, o.seen);
+  if (o.unproven) diag["openSkip" + o.unproven.split("-").map(function (w) { return w.charAt(0).toUpperCase() + w.slice(1); }).join("")] = true;
   var removal = o.removal;
   if (removal && removal.floor !== null && removal.floor !== undefined) {
     diag.removalFired = true;
@@ -397,7 +407,7 @@ function bentoMsgRow(f, nowDate) {
   if (!cid) return null;
   var row = {
     source: "messages",
-    source_message_id: f.prefix + cid + "_" + bentoMsgHash(f.idSeed),
+    source_message_id: f.prefix + cid + "_" + (f.weakId ? "~" : "") + bentoMsgHash(f.idSeed),
     source_thread_id: cid,
     from_name: f.from_name,
     from_address: f.from_address,
@@ -469,7 +479,10 @@ function bentoMsgMessageRow(f, nowDate) {
     prefix: "M",
     // The wrapper's msg-id is a stable identity (Google Messages exposes it and it does not drift), so a
     // re-scrape updates the row in place. Fall back to index+body only for a bubble that somehow has none.
+    // That fallback is not unique across conversations, so it is marked weak ("~"): the server's
+    // one-bubble-one-conversation check must not read a shared "ok" as a misfiled message.
     idSeed: f.rawId ? f.rawId : (String(f.index || 0) + "\x1f" + body),
+    weakId: !f.rawId,
     from_name: f.outgoing ? "me" : (f.sender || f.convName || ""),
     from_address: f.outgoing ? "self" : "",
     // An outgoing bubble is from "me", so the conversation name is the recipient; an incoming bubble is
@@ -484,6 +497,33 @@ function bentoMsgMessageRow(f, nowDate) {
     snippet: bentoMsgToSnippet(body),
     body_text: body
   }, nowDate);
+}
+
+// What a bubble with no words holds, from the tags drawn inside it ("MWS-IMAGE-MESSAGE-PART" -> "Photo"), or
+// "" when it holds no such part. A kind not seen before is named plainly rather than dropped. Pure.
+function bentoMsgMediaLabel(tags) {
+  var names = { IMAGE: "Photo", VIDEO: "Video", AUDIO: "Voice message", FILE: "File", LOCATION: "Location" };
+  for (var i = 0; i < tags.length; i++) {
+    var kind = String(tags[i]).toUpperCase().match(/^MWS-(.+)-MESSAGE-PART$/);
+    if (kind && kind[1] !== "TEXT") return names[kind[1]] || "Attachment (open Google Messages to see it)";
+  }
+  return "";
+}
+
+// Google Messages gives its times to the minute, so texts of one minute need their order kept some other way: each
+// gets its place in the minute, 1 for the first, which is added to its time as milliseconds (a2819). Called once per
+// drawn bubble, in order, with its minute; returns the place, or 0 when it can't be known, because the minute is the
+// first one drawn and may have begun above. ``whole``: nothing is above, so the first minute counts too. Pure.
+function bentoMsgPlaces(whole) {
+  var places = Object.create(null);
+  var cut = whole ? "" : null;
+  return function (minute) {
+    if (!minute) return 0;
+    if (cut === null) cut = minute;
+    if (minute === cut) return 0;
+    places[minute] = (places[minute] || 0) + 1;
+    return Math.min(places[minute], 999);
+  };
 }
 
 // Run extract(i) for each index and hand each truthy result to onRow; a row whose extract THROWS is
@@ -532,13 +572,14 @@ function bentoMsgNotReadyResults(actions) {
 }
 
 // Which message verb an action maps to for the web client: "archive" drives the conversation's own
-// Archive control; "read"/"unread" drive mark-as-(un)read; a Bento "trash" ARCHIVES (Prime's
+// Archive control; "read"/"unread" drive mark-as-(un)read; "unarchive" works the Archived box; a Bento "trash" ARCHIVES (Prime's
 // decision -- a trash of a Messages conversation is never a delete in the web client). Anything else
 // is not mirrored here. Pure, for node tests.
 function bentoMsgActionKind(action) {
   if (action === "archive") return "archive";
   if (action === "trash") return "archive";
   if (action === "read" || action === "unread") return "read";
+  if (action === "unarchive") return "unarchive";
   return "";
 }
 
@@ -588,16 +629,16 @@ function bentoMsgProbeDiag(d) {
   return diag;
 }
 
-// Map a per-action outcome from the drive reason, so applyOne's one settle point is pure and testable.
+// Map a per-action outcome from the drive reason. Pure (DOM-free), for node tests.
 // "absent": conversation not in the list even after scrolling -- it was archived out of view, so the
-//   archive/trash/read goal is already met; COMPLETES as a no-op ({ok:true}) in both modes, never re-probed
-//   or rolled back. (Its one false positive: a conversation below the bounded scroll in a very long inbox.)
+//   archive/trash/read goal is already met; COMPLETES as a no-op ({ok:true}) in both modes, never rolled back.
+//   (Its one false positive: a conversation below the bounded scroll in a very long inbox.)
+// "already": it is read or unread as asked, so there is nothing to press and no such control in its menu.
 // "timeout": the per-action cap fired on a hung menu -- transient, so HELD (retry:true), never burned.
 // "driver": the real result r -- dry-run returns a content-free probe that keeps the action queued; live, an
 //   allowed click is ok and a refused/missing/failed control is a retryable miss the server rolls back.
-// Pure (DOM-free), for node tests.
 function bentoMsgApplyResult(id, reason, r, dryRun) {
-  if (reason === "absent") return { id: id, ok: true, noop: true, error: "" };
+  if (reason === "absent" || reason === "already") return { id: id, ok: true, noop: true, error: "" };
   if (reason === "timeout") return { id: id, ok: false, retry: true, error: "apply timed out" };
   var d = r || {};
   if (dryRun) {
@@ -609,14 +650,178 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   return { id: id, ok: false, error: "Messages control not found" };
 }
 
+// Whether one of HIS texts is drawn under the page's own placeholder: a just-sent text comes first under a random
+// UUID, then again under its real id about half a second later, and the first stays on screen until the page is
+// reloaded. Only for a text he sent: every RCS text he receives has a UUID for its real id, and keeps it.
+function bentoMsgIsPlaceholderId(id) {
+  return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id || "");
+}
+
+// How long the open pane must sit unchanged before it is believed. A switch redraws in about 0.2s.
+var MESSAGES_SETTLE_MS = 500;
+
+// Remember what the open pane showed, as {cid, ids, stale, since}. ``cid`` is the address's conversation and
+// ``ids`` the drawn msg-ids. When the address moves on, the ids still drawn belong to the PREVIOUS
+// conversation and become ``stale``. ``since`` is when either last changed. Pure.
+function bentoMsgPaneNote(pane, cid, ids, nowMs) {
+  var p = pane || { cid: "", ids: [], stale: [], since: nowMs };
+  var moved = p.cid !== cid;
+  if (!moved && p.ids.join() === ids.join()) return p;
+  return { cid: cid, ids: ids, stale: moved ? p.ids : p.stale, since: nowMs };
+}
+
+// "Type an RCS message to <name>" on the compose box; while quoting, ". This is a reply to ..." follows the name.
+var BENTO_MSG_COMPOSER_RE = /\bmessage to (.+)$/i;
+/**
+ * Which conversation the open pane REALLY shows, or why that can't be proven (a2819). The address and the
+ * pane don't change together, so filing by address alone can put one person's texts in another's thread
+ * (Messenger misfiled ~450 rows that way).
+ *
+ * Always required: the address names a listed conversation; the pane has sat still for MESSAGES_SETTLE_MS;
+ * none of its bubbles were on screen under the previous conversation, unless this one was already proven to
+ * own them (a quick there-and-back); and in a one-to-one chat the compose box names nobody else. Then one
+ * positive proof: this conversation is the one selected in the list, or the pane's own compose box names it
+ * and no other listed conversation shares that name. (A background tab can leave the old row selected.)
+ *
+ * @param {Object} f  {row: {cid, name, group, shared}|null, selected: [cid], pane, proven, composer, now};
+ *   ``shared`` is true when another listed conversation has the same name
+ * @returns {{cid: string, name: string, group: boolean, reason: string}} cid is "" whenever reason is set
+ */
+function bentoMsgProvenConv(f) {
+  function no(reason) { return { cid: "", name: "", group: false, reason: reason }; }
+  // Names carry invisible direction marks around phone numbers; compare what a reader sees.
+  function norm(s) { return String(s || "").replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").replace(/\s+/g, " ").trim(); }
+  function overlaps(a, b) { var known = new Set(b); return a.some(function (id) { return known.has(id); }); }
+  if (!f.pane || !f.pane.cid) return no("nothing-open");
+  var row = f.row;
+  if (!row) return no("not-listed");
+  if (f.now - f.pane.since < MESSAGES_SETTLE_MS) return no("settling");
+  var owned = f.proven && f.proven.cid === row.cid && overlaps(f.pane.ids, f.proven.ids);
+  if (!owned && overlaps(f.pane.ids, f.pane.stale)) return no("previous-bubbles");
+  var to = norm(f.composer).match(BENTO_MSG_COMPOSER_RE);
+  var name = norm(row.name);
+  var named = !!to && !!name && (to[1] === name || to[1].indexOf(name + ". This is a reply to ") === 0);
+  if (to && !row.group && !named) return no("composer-mismatch");
+  var selected = f.selected.length === 1 && f.selected[0] === row.cid;
+  if (!owned && !selected && !(named && !row.shared)) return no("unconfirmed");
+  return { cid: row.cid, name: row.name, group: !!row.group, reason: "" };
+}
+
+/**
+ * The history walk (a2819). Scott's call: always collect history, opening conversations one at a time and
+ * returning to where he was. An UNREAD conversation is never opened, not even to return to it: that would
+ * mark a text read on his phone that he hasn't seen. A later pass collects it once he has read it, so unread
+ * is checked again right before every open. Harvests only what the page PROVES is the conversation it asked
+ * for. Stops when he uses the tab, and at the first conversation it can't prove or Bento doesn't store.
+ *
+ * It ends with no conversation open when it began that way, or when the one he was in has an unread text by then:
+ * one left open would mark the next text in it read before he has seen it.
+ *
+ * Two jobs, marked apart. A conversation's NEWEST page is collected whether or not the window is showing, and those
+ * come first. Its OLDER pages load only while Chrome draws the window, which it stops doing when another window
+ * covers it: until then a conversation with only older pages left is not opened at all.
+ *
+ * @param {Object} env  the page, all DOM and timing: busy() and isUnread(cid) return booleans; provenCid()
+ *   the proven open conversation or ""; noneOpen() whether none is open and leave() can bring that back; drawing() resolves whether the window is being drawn; open(cid), harvest(cid)
+ *   (resolves whether Bento stored it all), older(cid) (loads one more page above, resolves "page", "end" when there is
+ *   none, "covered" when the window stopped being drawn, or "" when it can't tell), settle() and
+ *   saveMarks(marks, finished) return promises
+ * @param {Array<{cid: string, latest: string, unread: boolean}>} convs  the listed conversations, in order
+ * @param {Object<string, string>} marks  the ``latest`` whose newest page was collected, per conversation; updated in place
+ * @param {Object<string, string>} finished  the same for the ones with every older page collected too
+ * @returns {Promise<{opened: number, olderPages: number, leftUnread: number, unproven: number, unsaved: number,
+ *   waiting: number}>} counts only (``waiting``: left for when the window is drawn); rejects with the first error from
+ *   open, harvest or saveMarks, after going back
+ */
+var MESSAGES_WALK_MAX = 5;
+var MESSAGES_WALK_PAGES = 10; // pages of older history per conversation, up to 50 bubbles each
+function bentoMsgWalkHistory(env, convs, marks, finished) {
+  var out = { opened: 0, olderPages: 0, leftUnread: 0, unproven: 0, unsaved: 0, waiting: 0 };
+  if (env.busy()) return Promise.resolve(out);
+  var start = env.provenCid();
+  if (!start && !env.noneOpen()) return Promise.resolve(out); // can't prove where he is -> couldn't put him back
+  var drawn = false;
+  var moved = false; // whether the page was asked to leave where he was, even if it hasn't yet
+  function isNew(c) { return marks[c.cid] !== c.latest; }
+  function goBack() {
+    if (!moved || env.busy()) return Promise.resolve();
+    return start && !env.isUnread(start) ? env.open(start) : env.leave();
+  }
+  function harvest(c) {
+    return env.harvest(c.cid).then(function (stored) {
+      if (!stored) out.unsaved++;
+      return stored;
+    });
+  }
+  // Page after page above what is drawn, until there is no more, the limit, or something stops it.
+  function older(c, pages) {
+    if (!pages) return finish(c);
+    if (env.busy()) return undefined;
+    return env.older(c.cid).then(function (found) {
+      if (found === "end") return finish(c);
+      if (found === "covered") { drawn = false; out.waiting++; }
+      if (found !== "page") return undefined;
+      if (env.provenCid() !== c.cid) { out.unproven++; return undefined; }
+      out.olderPages++;
+      return harvest(c).then(function (stored) { return stored ? older(c, pages - 1) : undefined; });
+    });
+  }
+  function finish(c) {
+    finished[c.cid] = c.latest;
+    return env.saveMarks(marks, finished);
+  }
+  function visit(c) {
+    if (env.busy() || out.unproven || out.unsaved) return undefined;
+    if (!isNew(c) && !drawn) { out.waiting++; return undefined; } // covered part-way through this pass
+    if (env.isUnread(c.cid)) { out.leftUnread++; return undefined; }
+    var stay = !moved && c.cid === start; // where he already is needs no opening
+    moved = !stay;
+    return (stay ? Promise.resolve() : env.open(c.cid)).then(function () {
+      // Go no further: another click now could land while this conversation is still on its way in.
+      if (env.provenCid() !== c.cid) { out.unproven++; return undefined; }
+      return harvest(c).then(function (stored) {
+        out.opened++;
+        if (!stored) return undefined;
+        marks[c.cid] = c.latest;
+        return env.saveMarks(marks, finished).then(function () {
+          if (drawn) return older(c, MESSAGES_WALK_PAGES);
+          out.waiting++;
+          return undefined;
+        });
+      }).then(env.settle);
+    });
+  }
+  return env.drawing().then(function (drawing) {
+    drawn = drawing;
+    var left = convs.filter(function (c) {
+      if (!c || !c.cid || (!isNew(c) && finished[c.cid] === c.latest)) return false;
+      if (c.unread) out.leftUnread++;
+      return !c.unread;
+    });
+    var fresh = left.filter(isNew);
+    var unfinished = left.filter(function (c) { return !isNew(c); });
+    if (!drawn) out.waiting += unfinished.length;
+    return fresh.concat(drawn ? unfinished : []).slice(0, MESSAGES_WALK_MAX).reduce(function (chain, c) {
+      return chain.then(function () { return visit(c); });
+    }, Promise.resolve());
+  }).then(
+    function () { return goBack().then(function () { return out; }); },
+    function (err) {
+      function rethrow() { throw err; } // the walk's own error, even when going back fails too
+      return goBack().then(rethrow, rethrow);
+    }
+  );
+}
+
 (function () {
   "use strict";
 
   // Pure-helper require under node (tests) skips all browser wiring.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoMessagesStarted) return;
-  window.__bentoMessagesStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoMessagesStarted === window.Bento) return;
+  window.__bentoMessagesStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;
@@ -627,7 +832,26 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   // scrapeOpen and read by enrichPhotos. Reset at the start of each scrape so it only ever holds the
   // current render's elements (a blob: URL is invalid once the app rerenders). Never logged.
   var photoRefs = Object.create(null);
+  // Images drawn in a message that aren't its photos (a contact's face, an emoji, a link preview): they load
+  // from the web, not from the page's own decrypted data, so they are counted and never attempted.
   var photosSkipped = 0;
+  var readingOlder = false; // the walk is loading a conversation's older history
+  var topOf = Object.create(null); // conversation -> the id of its very first bubble, once the walk has reached it
+
+  var WAIT_STEP_MS = 5 * 1000; // the longest single delay asked of the worker
+
+  // A delay timed by the worker: once a tab has been hidden five minutes, Chrome wakes its own chained timers
+  // only once a minute. Without the worker it falls back to the page's timer: slower, never stuck.
+  function wait(ms) {
+    if (ms > WAIT_STEP_MS) return wait(WAIT_STEP_MS).then(function () { return wait(ms - WAIT_STEP_MS); });
+    return new Promise(function (resolve) {
+      if (!Bento.alive()) { setTimeout(resolve, ms); return; }
+      chrome.runtime.sendMessage({ type: "BENTO_BG_TICK", ms: ms }, function () {
+        if (chrome.runtime.lastError) setTimeout(resolve, ms);
+        else resolve();
+      });
+    });
+  }
 
   function openConvId() {
     return bentoMsgConvIdFromHref(location.pathname || "");
@@ -664,16 +888,47 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     return elementTimeText(q(scope, "mws-absolute-timestamp")) || elementTimeText(q(scope, "mws-relative-timestamp"));
   }
 
-  // The list item for the open conversation, so its name/group flag label the open messages.
-  function activeItem() {
-    var openId = openConvId();
-    var items = document.querySelectorAll("mws-conversation-list-item");
-    for (var i = 0; i < items.length; i++) {
-      var a = q(items[i], "a[href]");
-      if (a && openId && bentoMsgConvIdFromHref(attr(a, "href")) === openId) return items[i];
-    }
-    var sel = q(document, "mws-conversation-list-item a[aria-selected='true']");
-    return sel && sel.closest ? sel.closest("mws-conversation-list-item") : null;
+  // What the open pane has shown, and the last conversation it was proven to be (see bentoMsgProvenConv).
+  var pane = null;
+  var proven = null;
+  var looks = { pane: null, left: 0 }; // how many more times an unproven pane is looked at again
+
+  // Runs on every page change, so it stays cheap: a live collection the browser keeps up to date, and the
+  // ids re-read only when the address or the pane's ends moved.
+  var wraps = document.getElementsByTagName("mws-message-wrapper");
+  var paneKey = "";
+  function notePane() {
+    var last = wraps.length - 1;
+    var key = [openConvId(), last, attr(wraps[0], "msg-id"), attr(wraps[last], "msg-id")].join(" ");
+    if (pane && key === paneKey) return;
+    paneKey = key;
+    var ids = Array.prototype.map.call(wraps, function (w) { return attr(w, "msg-id"); });
+    pane = bentoMsgPaneNote(pane, openConvId(), ids, Date.now());
+  }
+
+  function composerEl() {
+    return q(document, "[data-e2e-message-input-box]");
+  }
+
+  // The conversation the page proves is open right now, or the reason it can't.
+  function proveOpen() {
+    notePane();
+    var link = rowFor(pane.cid);
+    var item = link && (link.closest("mws-conversation-list-item") || link);
+    var name = itemName(item);
+    var sameName = Array.prototype.filter.call(document.querySelectorAll("mws-conversation-list-item"), function (other) {
+      return itemName(other) === name;
+    });
+    var proof = bentoMsgProvenConv({
+      row: link && { cid: pane.cid, name: name, group: !!q(item, "mws-group-avatar"), shared: sameName.length > 1 },
+      selected: Array.prototype.map.call(
+        document.querySelectorAll("a[data-e2e-conversation].selected, a[data-e2e-conversation][aria-selected='true']"),
+        rowId
+      ),
+      pane: pane, proven: proven, composer: attr(composerEl(), "aria-label"), now: Date.now()
+    });
+    if (proof.cid) proven = { cid: proof.cid, ids: pane.ids };
+    return proof;
   }
 
   function itemName(item) {
@@ -681,13 +936,12 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   }
 
   // Whether a conversation list item is PINNED. Pins sit at the top of the list out of time order, so
-  // one present makes the recency-ordered floor untrustworthy and the removal pass is skipped. The
-  // signal is best-effort and UNVERIFIED on the live client: a data flag, else Material's "keep" pin
-  // icon or a control/label naming a pin. A missed pin is still fenced by the floor; a detected one is
-  // the clean cue to fall back to add-only (bentoMsgRemovalFloor returns null when any row is pinned).
+  // they never set the removal floor. The row's own data flag decides (captured live); a build without it
+  // falls back to Material's "keep" pin icon or a label naming a pin.
   function itemPinned(item) {
     if (!item || !item.querySelectorAll) return false;
-    if (q(item, "[data-e2e-is-pinned='true']")) return true;
+    var flagged = q(item, "[data-e2e-is-pinned]");
+    if (flagged) return attr(flagged, "data-e2e-is-pinned") === "true";
     var els = item.querySelectorAll("mat-icon,[aria-label],[title]");
     for (var i = 0; i < els.length; i++) {
       var label = (text(els[i]) || attr(els[i], "aria-label") || attr(els[i], "title") || "").trim();
@@ -759,17 +1013,45 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   // aria-label ("<Name> said: … Received on Mon D, YYYY at H:MM AM/PM. …") the sender and the exact
   // instant. A wrapper with no mws-text-message-part is a non-text message (image etc.): no body is read
   // and none is invented. Fills ``counts`` (content-free) for the coarse diag. Returns the throw count.
-  function scrapeOpen(messages, counts) {
-    var cid = openConvId();
+  function tagsIn(el) {
+    return Array.prototype.map.call(el.querySelectorAll("*"), function (child) { return child.tagName; });
+  }
+
+  // The reactions drawn on a bubble: [{emoji, count}], [] when none. The heart loses its variation selector, so
+  // it is the same emoji Bento's own picker sends. One Google Messages has marked as leaving was taken back: it only
+  // waits for its fade, which Chrome doesn't run while the window is covered.
+  function scrapeReactions(wrap) {
+    return Array.prototype.filter.call(wrap.querySelectorAll("[data-e2e-reaction]"), function (badge) {
+      return !badge.closest(".leaving");
+    }).map(function (badge) {
+      var emoji = text(q(badge, "[data-e2e-reaction-emoji]"));
+      return { emoji: emoji.replace(/\ufe0f/g, ""), count: parseInt(text(badge).replace(emoji, ""), 10) || 1 };
+    }).filter(function (reaction) { return reaction.emoji; });
+  }
+
+  // A bubble's words. Emoji alone are drawn as an animation, with the words only in the bubble's label.
+  function bubbleWords(w) {
+    var part = q(w, "mws-text-message-part");
+    if (!q(w, "[data-e2e-animated-emoji]")) return text(q(w, ".text-msg-content") || part);
+    var said = attr(part, "aria-label").match(BENTO_MSG_ARIA_WORDS_RE);
+    return said ? said[1].trim() : "";
+  }
+
+  function scrapeOpen(messages, counts, open) {
+    var cid = open.cid;
     if (!cid) return 0;
-    var item = activeItem();
-    var convName = item ? itemName(item) : "";
-    var group = item ? !!q(item, "mws-group-avatar") : false;
+    var convName = open.name;
+    var group = open.group;
     var wraps = document.querySelectorAll("mws-message-wrapper");
+    // More bubbles than one batch holds: the newest ones, or the oldest while older history is being loaded.
+    var skip = readingOlder ? 0 : Math.max(0, wraps.length - (Bento.MAX_ROWS - messages.length));
+    var lastWhen = ""; // the time of the bubble above, for one that shows none
+    var placeIn = bentoMsgPlaces(!skip && !!wraps.length && topOf[cid] === attr(wraps[0], "msg-id"));
     return bentoMsgCollect(
-      wraps.length,
-      function (i) {
+      wraps.length - skip,
+      function (n) {
         if (messages.length >= Bento.MAX_ROWS) return null;
+        var i = skip + n;
         var w = wraps[i];
         if (counts) counts.seen++;
         if (w.closest && w.closest("mws-tombstone-message-wrapper")) { // system line
@@ -792,6 +1074,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         } else {
           outgoing = (w.className || "").indexOf("outgoing") >= 0 || !!q(w, ".outgoing"); // legacy class, last resort
         }
+        if (outgoing && bentoMsgIsPlaceholderId(rawId)) return null; // the same text comes again under its real id
         // The text part carries the body AND, in its aria-label, the sender and the EXACT time. No text
         // part -> a non-text (image) message: take no body and invent none (null below), and never read
         // a timestamp element's text as the time (that produced the no-ts_utc rows). Fall back to any
@@ -805,7 +1088,12 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
             if (/ said: | (?:received|sent) on /i.test(al)) { ariaLabel = al; break; }
           }
         }
-        var body = text(q(w, ".text-msg-content") || part);
+        var ariaWhen = bentoMsgAriaWhen(ariaLabel); // "Mon D, YYYY at H:MM AM/PM" or ""
+        if (ariaWhen) lastWhen = ariaWhen;
+        var place = placeIn(lastWhen); // counted even if it is skipped below, or a photo drawing late would shift the rest
+        var body = bubbleWords(w);
+        // A photo, video or file with no words still belongs in the conversation, so it says what it is.
+        if (!body && rawId) body = bentoMsgMediaLabel(tagsIn(w));
         if (!body) {
           if (counts) counts.skippedNoText++;
           return null;
@@ -814,7 +1102,10 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
           if (counts) counts.skippedTimeOnly++;
           return null;
         }
-        var ariaWhen = bentoMsgAriaWhen(ariaLabel); // "Mon D, YYYY at H:MM AM/PM" or ""
+        if (!part && !lastWhen) { // media with no time to place it by: a later look, with more above it
+          if (counts) counts.skippedNoText++;
+          return null;
+        }
         if (!outgoing && bentoMsgAriaOutgoing(ariaLabel)) outgoing = true; // aria cross-check for direction
         var sender = outgoing ? "" : bentoMsgAriaSender(ariaLabel); // the real sender (names a group member)
         if (counts) {
@@ -831,11 +1122,17 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
           sender: sender,
           rawId: rawId,
           index: i,
-          whenText: ariaWhen // the exact absolute time; "" when the label had none (never the scrape clock)
+          // the exact absolute time; "" when the label had none (never the scrape clock)
+          whenText: ariaWhen || (part ? "" : lastWhen)
         });
+        if (row) {
+          if (row.ts && place) row.ts += place / 1000;
+          row.reactions = scrapeReactions(w);
+          row.sms = attr(q(w, "[data-e2e-message-rcs]"), "data-e2e-message-rcs") === "false"; // it can't be quoted
+          row.reactions_read = true; // none drawn means none left, so Bento drops one that was taken back
+        }
         // Stash the wrapper's rendered images (the app already decrypted and drew them) against this
-        // row, for enrichPhotos to read the bytes from. A message with only an image and no text is
-        // null above (the no-body rule), so an image-only text carries no photos -- a known gap.
+        // row, for enrichPhotos to read the bytes from.
         if (row) {
           var imgs = w.querySelectorAll ? w.querySelectorAll("img") : [];
           var own = Array.prototype.filter.call(imgs, function (img) { return Bento.photoSrc(img); });
@@ -867,7 +1164,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   // Counts-only diagnostic: never a name, a number, or any message text. ``failures`` surfaces rows
   // that threw during scraping, so a selector drift is observable without logging content. Best-effort,
   // like every chrome.runtime.sendMessage in common.js: the callback clears lastError, no re-wrap.
-  function sendDiag(convCount, msgCount, unreadCount, failures, removal, bubbles) {
+  function sendDiag(convCount, msgCount, unreadCount, failures, removal, bubbles, unproven) {
     var diag = bentoMsgScrapeDiag({
       conversations: convCount,
       rows: msgCount,
@@ -875,6 +1172,14 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
       failures: failures,
       removal: removal,
       bubbles: bubbles,
+      unproven: unproven,
+      seen: {
+        openInAttributes: document.querySelectorAll("a[data-e2e-conversation='" + openConvId().replace(/[^\w=%.-]/g, "") + "']").length,
+        openInLinks: rowFor(openConvId()) ? 1 : 0,
+        openIsNew: openConvId() === "new" ? 1 : 0,
+        selectedRows: document.querySelectorAll("a[data-e2e-conversation].selected").length,
+        composerNamesSomeone: BENTO_MSG_COMPOSER_RE.test(attr(composerEl(), "aria-label")) ? 1 : 0
+      },
       open: openConvId() ? 1 : 0,
       host: location.host,
       now: new Date()
@@ -907,13 +1212,18 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     var fails = scrapeList(messages, inboxIds, listMeta);
     var listTruncated = messages.length >= Bento.MAX_ROWS; // list scraped first, so this is the list's own cap
     var bubbles = { seen: 0, text: 0, withId: 0, timed: 0, skippedNoText: 0, skippedTimeOnly: 0 };
-    fails += scrapeOpen(messages, bubbles);
+    var open = proveOpen();
+    // Nothing may be added to the page once a switch settles (the selected row only changes class), so look
+    // again shortly: a few times per pane, then leave it to the next change or poke.
+    if (looks.pane !== pane) looks = { pane: pane, left: 5 };
+    if (open.reason && open.reason !== "nothing-open" && looks.left-- > 0) wait(MESSAGES_SETTLE_MS).then(function () { Bento.syncNow(); });
+    fails += scrapeOpen(messages, bubbles, open);
     var unread = 0;
     for (var i = 0; i < messages.length; i++) if (messages[i].unread) unread++;
     // Decide the removal pass BEFORE the diag so the diag can report its floor or the reason it skipped.
     // The two DOM gates (truncated, top-drawn) and the pure floor math all live in bentoMsgRemovalPass.
     var removal = bentoMsgRemovalPass(listMeta, listTruncated, listTopDrawn(), new Date());
-    sendDiag(inboxIds.length, messages.length, unread, fails, removal, bubbles);
+    sendDiag(inboxIds.length, messages.length, unread, fails, removal, bubbles, open.reason);
     if (inboxIds.length) {
       // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
       // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
@@ -972,7 +1282,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     var lastTop = -1;
     (function step() {
       scroller.scrollTop = (scroller.scrollTop || 0) + Math.max((scroller.clientHeight || 0) - 40, 120);
-      setTimeout(function () {
+      wait(LIST_SCROLL_WAIT_MS).then(function () {
         var found = itemForConv(convId);
         if (found) { cb(found); return; }
         var top = scroller.scrollTop || 0;
@@ -981,7 +1291,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         if (steps >= LIST_SCROLL_STEPS || top === lastTop) { cb(null); return; }
         lastTop = top;
         step();
-      }, LIST_SCROLL_WAIT_MS);
+      });
     })();
   }
 
@@ -1040,10 +1350,11 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
 
   // Close an opened overflow menu WITHOUT actuating anything -- an Escape keydown, exactly how a user
   // dismisses it. Used after a dry-run locates the action control, so the probe never leaves a menu open
-  // or clicks the control. Best-effort: any failure is swallowed.
+  // or clicks the control. Best-effort: any failure is swallowed. Sent to the body: an open menu listens there, and
+  // an event sent to the document itself never passes through it.
   function pressEscape() {
     try {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
     } catch (e) { void e; }
   }
 
@@ -1056,7 +1367,7 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
       });
     } catch (e) { void e; }
-    setTimeout(fn, 60);
+    wait(60).then(fn);
   }
 
   // Turn a located candidate control into the STRUCTURED driver result, enforcing the allow-list and the
@@ -1100,13 +1411,13 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         if (!more) { resolveDrive(null, false, "archive", dryRun, resolve); return; }
         var opened = clickControl(more);
         if (opened !== "clicked") { resolveDrive(null, false, "archive", dryRun, resolve); return; }
-        setTimeout(function () {
+        wait(80).then(function () {
           // The menu's Archive item by its data hook first, then the whole-word Archive label (never
           // Unarchive). The cdk menu overlay is appended to the body, so search the whole document.
           var mi = document.querySelector(MESSAGES_MENU_ARCHIVE_SEL)
             || controlMatching(document, MESSAGES_ARCHIVE_RE, MESSAGES_UNARCHIVE_RE);
           resolveDrive(mi, true, "archive", dryRun, resolve);
-        }, 80);
+        });
       });
     });
   }
@@ -1114,20 +1425,20 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   // Locate mark-as-(un)read for the conversation via its overflow menu and resolve the same structured
   // result. The expected verb is "read" or "unread" by the ``read`` arg, so the allow-list guard refuses
   // the wrong one even if the menu labels drift.
-  function driveRead(item, read, dryRun) {
-    var want = read ? /mark as read|mark read/i : /mark as unread|mark unread/i;
-    var expected = read ? "read" : "unread";
+  function driveUnread(item, dryRun) {
+    var want = /mark as unread|mark unread/i;
+    var expected = "unread";
     return new Promise(function (resolve) {
       withHover(item, function () {
         var more = menuButton(item);
         if (!more) { resolveDrive(null, false, expected, dryRun, resolve); return; }
         var opened = clickControl(more);
         if (opened !== "clicked") { resolveDrive(null, false, expected, dryRun, resolve); return; }
-        setTimeout(function () {
-          // Mark as (un)read carries no data hook on the live client, so match its menu-item text.
+        wait(80).then(function () {
+          // Mark as unread carries no data hook on the live client, so match its menu-item text.
           var mi = controlMatching(document, want);
           resolveDrive(mi, true, expected, dryRun, resolve);
-        }, 80);
+        });
       });
     });
   }
@@ -1153,6 +1464,11 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     var kind = bentoMsgActionKind(a.action);
     var dryRun = a.messages_mirror_dry_run === true;
     if (!convId || !kind) return Promise.resolve({ id: a.id, ok: false, error: "unsupported messages action" });
+    if (kind === "unarchive" || a.action === "read") {
+      if (dryRun) return Promise.resolve(bentoMsgApplyResult(a.id, "driver", MESSAGES_NO_CONTROL, true));
+      return (a.action === "read" ? readByOpening(convId) : unarchive(convId, a.conversation_name, a.conversation_snippet))
+        .then(function (r) { r.id = a.id; return r; });
+    }
     return new Promise(function (resolve) {
       var settled = false;
       // Settle ONCE, from one of three reasons. "driver": the drive result r (dry-run sends the content-free
@@ -1163,7 +1479,6 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
       function finish(reason, r) {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
         if (dryRun && reason === "driver") {
           chrome.runtime.sendMessage(
             { type: "BENTO_DIAG", diag: bentoMsgProbeDiag({ found: r.found, allowed: r.allowed, verb: r.verb, role: r.role, host: location.host }) },
@@ -1177,13 +1492,91 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
         }
         resolve(bentoMsgApplyResult(a.id, reason, r, dryRun));
       }
-      var timer = setTimeout(function () { finish("timeout", MESSAGES_NO_CONTROL); }, APPLY_ONE_TIMEOUT_MS);
+      wait(APPLY_ONE_TIMEOUT_MS).then(function () { finish("timeout", MESSAGES_NO_CONTROL); });
       // Find the conversation, scrolling the virtualised list for an off-screen one. A conversation absent
       // from the list drives nothing: it was archived out of view, so the mirror goal is already met.
       locateConv(convId, function (item) {
         if (!item) { finish("absent", MESSAGES_NO_CONTROL); return; }
-        (kind === "archive" ? driveArchive(item, dryRun) : driveRead(item, a.action === "read", dryRun))
+        if (a.action === "unread" && attr(q(item, "a[href]"), "data-e2e-is-unread") === "true") {
+          finish("already", MESSAGES_NO_CONTROL);
+          return;
+        }
+        (kind === "archive" ? driveArchive(item, dryRun) : driveUnread(item, dryRun))
           .then(function (r) { finish("driver", r); });
+      });
+    });
+  }
+
+  var ARCHIVE_LOAD_MS = 15 * 1000; // how long the Archived box gets to load; seen from 1 to over 6 seconds
+
+  // Actions running in this tab right now; the history walk waits for them.
+  var applying = 0;
+
+  // What ``look`` finds, asked every half second until it finds something or ``ms`` is up.
+  function waitFor(look, ms) {
+    var found = look();
+    if (found || ms <= 0) return Promise.resolve(found);
+    return wait(MESSAGES_SETTLE_MS).then(function () { return waitFor(look, ms - MESSAGES_SETTLE_MS); });
+  }
+
+  // Mark a conversation read. Google Messages has no control for it: it does so when one is opened, and only on the
+  // way in, so one already on screen is left for its Start chat page first. The row losing its mark is the proof.
+  function readByOpening(convId) {
+    if (inHisHands(IDLE_MS)) return Promise.resolve(waiting());
+    return new Promise(function (resolve) { locateConv(convId, resolve); }).then(function (item) {
+      if (!item || attr(q(item, "a[href]"), "data-e2e-is-unread") !== "true") return { ok: true, noop: true, error: "" }; // archived out of view, or already so
+      var start = openConvId() === convId && startChat();
+      if (start) start.click();
+      return waitFor(function () { return openConvId() !== convId; }, APPLY_ONE_TIMEOUT_MS).then(function (away) {
+        if (away) rowFor(convId).click();
+        return waitFor(function () { var row = rowFor(convId); return row && attr(row, "data-e2e-is-unread") !== "true"; }, APPLY_ONE_TIMEOUT_MS);
+      }).then(function (read) {
+        return read ? { ok: true, error: "" } : { ok: false, error: "Google Messages didn't mark it read" };
+      });
+    });
+  }
+
+  // Put a conversation back in the inbox. Google Messages keeps archived ones in a box whose rows carry no id,
+  // so a row is picked by the name Bento knows, then by the latest text when two share it, and never on a guess.
+  // The proof is the conversation's own link back in the list. Never logs the name or the text.
+  function unarchive(convId, name, snippet) {
+    function no(error) { return { ok: false, error: error }; }
+    function squash(s) { return String(s || "").replace(/\s+/g, ""); }
+    if (itemForConv(convId)) return Promise.resolve({ ok: true, noop: true, error: "" });
+    if (Date.now() - lastTouch < IDLE_MS) return Promise.resolve(waiting());
+    if (!name) return Promise.resolve(no("Bento doesn't know this conversation's name in Google Messages"));
+    var menu = q(document, "[data-e2e-branded-header-menu-button]");
+    if (!menu) return Promise.resolve(no("Google Messages' menu wasn't found"));
+    // While the window is covered Chrome runs no closing animation, so the menu an earlier unarchive closed is still
+    // there, and pressing its Archived does nothing (seen live, a2819). Only one that this press opened counts.
+    function entries() { return Array.prototype.slice.call(document.querySelectorAll("[data-e2e-nav-item='ARCHIVED']")); }
+    var old = entries();
+    menu.click();
+    return waitFor(function () { return entries().filter(function (e) { return old.indexOf(e) < 0; })[0]; }, APPLY_ONE_TIMEOUT_MS).then(function (nav) {
+      if (!nav) return null;
+      nav.click();
+      return waitFor(function () { return q(document, "[data-e2e-archived-conversation]"); }, ARCHIVE_LOAD_MS);
+    }).then(function (loaded) {
+      var opened = !!q(document, "mat-dialog-container");
+      var named = Array.prototype.filter.call(document.querySelectorAll("[data-e2e-archived-conversation]"), function (row) {
+        return Array.prototype.some.call(row.querySelectorAll("*"), function (part) { return text(part).toLowerCase() === name.toLowerCase(); });
+      });
+      var latest = squash(snippet);
+      if (named.length > 1 && latest) named = named.filter(function (row) { return squash(text(row)).indexOf(latest) >= 0; });
+      var button = named.length === 1 && q(named[0], "[data-e2e-unarchive-button]");
+      if (button) button.click();
+      var loading = !!q(document, "mat-dialog-container mat-progress-spinner");
+      return wait(MESSAGES_SETTLE_MS).then(function () {
+        var done = q(document, "mat-dialog-container button.primary-button.action-button");
+        if (done) done.click();
+        else pressEscape();
+        // It fetches the archive from his phone: while that is still under way, an empty list says nothing.
+        if (!loaded && loading) return { ok: false, retry: true, error: "waiting: Google Messages' archive didn't load" };
+        if (!opened) return { ok: false, retry: true, error: "waiting: Google Messages' Archived box didn't open" };
+        if (!button) return no(named.length ? "more than one archived conversation has that name" : "it isn't in Google Messages' archive");
+        return waitFor(function () { return itemForConv(convId); }, APPLY_ONE_TIMEOUT_MS).then(function (back) {
+          return back ? { ok: true, error: "" } : no("Google Messages didn't put it back in the list");
+        });
       });
     });
   }
@@ -1217,7 +1610,8 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
     // Always answer: on the happy path with the per-action results, and even if the batch throws with a
     // retry:true result per action so the worker holds them (queued) rather than the worker timing out and
     // the actions stranding in 'sent'. A silent batch is the one failure the mirror must never have.
-    applyActions(message.actions).then(
+    applying++;
+    applyActions(message.actions).finally(function () { applying--; }).then(
       function (results) { try { sendResponse({ results: results }); } catch (e) { void e; } },
       function () { try { sendResponse({ results: bentoMsgNotReadyResults(Array.isArray(message.actions) ? message.actions : []) }); } catch (e) { void e; } }
     );
@@ -1225,6 +1619,488 @@ function bentoMsgApplyResult(id, reason, r, dryRun) {
   });
 
   Bento.start("messages", scrapeMessages, enrichPhotos);
+
+  // --- The history walk's page side (see bentoMsgWalkHistory) ---
+  var WALK_OPEN_MS = 10 * 1000;        // give up on a conversation that hasn't opened by now
+  var WALK_OLDER_MS = 10 * 1000;       // at the top of a window being drawn, no older page by now means there is none
+  var FRAME_MS = 1000;                 // a window being drawn has shown a new frame by now
+  var IDLE_MS = 60 * 1000;             // how long after Scott's last touch the tab counts as free
+  var WALK_READING_MS = 5 * 60 * 1000; // the walk waits longer when the tab is in front: he may be reading it
+  var WALK_STUCK_MS = 10 * 60 * 1000;  // longer than any honest pass: past this it is retired
+  // Drawn only while a reply is being written. The quote itself is marked the same in every reply already sent.
+  var CLOSE_REPLY_SEL = "[data-e2e-close-reply-mode-button]";
+  // Renamed when the walk starts recording something new, so conversations it already collected are read again.
+  var WALK_MARKS_KEY = "bentoMessagesWalked3";
+  var WALK_FINISHED_KEY = "bentoMessagesFinished2"; // the same, for conversations whose older pages are all in
+  var walkSince = 0; // when the running pass began; 0 when none is
+  var walkGen = 0;   // the current pass's number: an older one may click nothing
+  var walkMisses = Object.create(null); // cid -> opens that couldn't be proven, so those are tried last
+  // Focus can't say he is using the tab: a window left in front keeps it for good. A copy that starts in a
+  // focused tab can't know when he last touched it, so it takes that as just now.
+  var lastTouch = document.hasFocus() ? Date.now() : 0;
+
+  // Watch the pane between scrapes too: a switch must be seen while the old bubbles are still drawn.
+  var paneWatch = new MutationObserver(function () {
+    if (Bento.alive()) notePane();
+    else paneWatch.disconnect(); // orphaned by an extension reload
+  });
+  paneWatch.observe(document.documentElement, { childList: true, subtree: true });
+  notePane(); // the settling clock starts now, not at the first poke
+  ["pointerdown", "keydown", "wheel", "input", "compositionstart"].forEach(function (type) {
+    // isTrusted: only Scott's own input counts, never a click this script makes.
+    document.addEventListener(type, function (e) { if (e.isTrusted) lastTouch = Date.now(); }, true);
+  });
+
+  function walkError(code) {
+    var err = new Error(code);
+    err.code = code;
+    return err;
+  }
+
+  // A list row's conversation, from its link: the same id its Bento thread carries. Its data attribute only
+  // stands in for a missing link.
+  function rowId(a) {
+    return bentoMsgConvIdFromHref(attr(a, "href")) || attr(a, "data-e2e-conversation");
+  }
+
+  function rowFor(cid) {
+    var rows = document.querySelectorAll("a[data-e2e-conversation]");
+    for (var i = 0; i < rows.length; i++) if (rowId(rows[i]) === cid) return rows[i];
+    return null;
+  }
+
+  // Scott is using the tab, has an unsent text typed in it, or an archive/read action is running here.
+  // Says which as a diagnostic key, "" when the tab is free. ``idleMs``: how long without a touch is free.
+  function busyWith(idleMs) {
+    if (!Bento.alive()) return "Orphaned";
+    return applying > 0 ? "Action" : inHisHands(idleMs);
+  }
+
+  // The part of that which is Scott's own: "Draft" for words he left typed or quoted, or a name he began typing on
+  // the Start chat page, "Touched", or "".
+  function inHisHands(idleMs) {
+    var box = composerEl();
+    var to = q(document, "[data-e2e-contact-input]");
+    if ((box && (box.value || text(box))) || (to && to.value) || q(document, CLOSE_REPLY_SEL)) return "Draft";
+    return Date.now() - lastTouch < idleMs ? "Touched" : "";
+  }
+
+  function tabBusy() {
+    return !!busyWith(IDLE_MS);
+  }
+
+  // One line per tick on why the walk ran or didn't, so a skip or a stuck pass is never silent.
+  function walkDiag(counts) {
+    if (!Bento.alive()) return;
+    counts.type = "messages-walk";
+    counts.host = location.host;
+    chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: counts }, function () { void chrome.runtime.lastError; });
+  }
+
+  // The drawn conversations. ``latest`` is a hash of the latest line, so the saved marks hold no text; the
+  // row's time is left out because its label drifts ("5 min" -> "Mon") with nothing new said.
+  function drawnConvs() {
+    return Array.prototype.map.call(document.querySelectorAll("a[data-e2e-conversation]"), function (a) {
+      var item = a.closest("mws-conversation-list-item") || a;
+      return {
+        cid: rowId(a),
+        latest: bentoMsgHash(text(q(item, "mws-conversation-snippet"))),
+        unread: attr(a, "data-e2e-is-unread") === "true"
+      };
+    });
+  }
+
+  function openConv(cid) {
+    var row = rowFor(cid);
+    if (!row) return Promise.reject(walkError("RowNotDrawn"));
+    var deadline = Date.now() + WALK_OPEN_MS;
+    row.click(); // the app's own router switches in place: no page load, no new tab
+    return (function poll() {
+      return wait(MESSAGES_SETTLE_MS).then(function () {
+        if (proveOpen().cid === cid) return undefined;
+        if (Date.now() <= deadline) return poll();
+        walkMisses[cid] = (walkMisses[cid] || 0) + 1;
+        return undefined;
+      });
+    })();
+  }
+
+  function startChat() {
+    return q(document, "a[data-e2e-start-button]");
+  }
+
+  // Close the open conversation: Google Messages' own Start chat page, which has none open.
+  function leaveConv() {
+    var start = startChat();
+    if (start) start.click();
+    return waitFor(function () { return !openConvId(); }, APPLY_ONE_TIMEOUT_MS).then(function (left) {
+      if (!left) throw walkError("ChatLeftOpen");
+    });
+  }
+
+  function olderScroller() {
+    return q(document, "mws-bottom-anchored.container");
+  }
+
+  // Whether Chrome is drawing this window. Covered by another one it stops, while the page still reports itself
+  // visible and in front; Google Messages then loads no older texts, however it is scrolled (seen live, a2819).
+  function drawing() {
+    return Promise.race([
+      new Promise(function (resolve) { requestAnimationFrame(function () { resolve(true); }); }),
+      wait(FRAME_MS).then(function () { return false; })
+    ]);
+  }
+
+  // Scroll to the top of the open conversation, which loads the page above. Resolves "page" when one came, "end" when
+  // there is none, "covered" when the window stopped being drawn, or "" when it can't tell.
+  function loadOlder() {
+    var scroller = olderScroller();
+    if (!scroller) return Promise.resolve("");
+    var before = document.querySelectorAll("mws-message-wrapper").length;
+    var deadline = Date.now() + WALK_OLDER_MS;
+    function poll() {
+      return Promise.all([drawing(), wait(MESSAGES_SETTLE_MS)]).then(function (now) {
+        var late = Date.now() >= deadline;
+        var came = document.querySelectorAll("mws-message-wrapper").length > before;
+        if (came && (late || proveOpen().reason !== "settling")) return "page";
+        if (!now[0]) return "covered";
+        if (!late) return poll();
+        return scroller.scrollTop <= LIST_SCROLL_TOP_SLOP ? "end" : "";
+      });
+    }
+    return drawing().then(function (drawn) {
+      if (!drawn) return "covered";
+      readingOlder = true;
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+      return poll();
+    });
+  }
+
+  function runWalk() {
+    if (!Bento.alive()) return;
+    var gate = walkSince ? "Running" : busyWith(document.hasFocus() ? WALK_READING_MS : IDLE_MS);
+    if (walkSince && Date.now() - walkSince > WALK_STUCK_MS) {
+      // Retire the stuck pass: it can click nothing more. This tick starts nothing; the next one may.
+      walkGen++;
+      walkSince = 0;
+      gate = "Stuck";
+    }
+    if (!gate) {
+      var here = proveOpen();
+      if (here.reason === "nothing-open") gate = startChat() ? "" : "NoWayBack";
+      else if (!here.cid) gate = "Unproven";
+    }
+    var tick = { ran: gate ? 0 : 1, hidden: document.hidden ? 1 : 0 };
+    if (gate) tick["gate" + gate] = true;
+    walkDiag(tick);
+    if (gate) return;
+    var mine = ++walkGen;
+    walkSince = Date.now();
+    // The switch that stops the walk is the Google Messages account's own, in Bento's Settings: off, nothing
+    // is opened. The worker asks, because the server never answers this page about accounts.
+    chrome.runtime.sendMessage({ type: "BENTO_ACCOUNT_STATE", account: MESSAGES_ACCOUNT }).then(function (state) {
+      if (state !== "On") throw walkError(state || "BentoDown");
+      return chrome.storage.local.get([WALK_MARKS_KEY, WALK_FINISHED_KEY]);
+    }).then(function (saved) {
+      // forceAll: an earlier pass may have sent these rows already without Bento storing them.
+      // The first look at a conversation only; the pages above it are new to this tab.
+      function harvest(cid) {
+        return Promise.race([
+          new Promise(function (resolve) {
+            Bento.syncNow({ forceAll: !readingOlder, enrich: true, onStored: resolve });
+          }),
+          wait(WALK_OPEN_MS).then(function () { return false; })
+        ]).then(function (stored) {
+          if (!stored) walkMisses[cid] = (walkMisses[cid] || 0) + 1;
+          return stored;
+        });
+      }
+      return bentoMsgWalkHistory({
+        busy: function () { return mine !== walkGen || tabBusy(); },
+        provenCid: function () { return proveOpen().cid; },
+        noneOpen: function () { return !openConvId() && !!startChat(); },
+        leave: leaveConv,
+        isUnread: function (cid) { var row = rowFor(cid); return !!row && attr(row, "data-e2e-is-unread") === "true"; },
+        open: openConv,
+        harvest: harvest,
+        drawing: drawing,
+        // One that was cut short goes last next time, so it never holds up the others.
+        older: function (cid) {
+          return loadOlder().then(function (found) {
+            if (found !== "page" && found !== "end") walkMisses[cid] = (walkMisses[cid] || 0) + 1;
+            if (found !== "end" || proveOpen().cid !== cid) return found;
+            // Nothing is above, so the texts of its first minute can be told apart now: once more, for those.
+            topOf[cid] = attr(q(document, "mws-message-wrapper"), "msg-id");
+            return harvest(cid).then(function (stored) { return stored ? "end" : ""; });
+          });
+        },
+        settle: function () {
+          var scroller = readingOlder && olderScroller();
+          readingOlder = false;
+          if (scroller) scroller.scrollTop = scroller.scrollHeight; // back to the newest, where he left it
+          return wait(MESSAGES_SETTLE_MS);
+        },
+        saveMarks: function (marks, finished) {
+          var o = {};
+          o[WALK_MARKS_KEY] = marks;
+          o[WALK_FINISHED_KEY] = finished;
+          return chrome.storage.local.set(o);
+        }
+      }, drawnConvs().sort(function (a, b) { return (walkMisses[a.cid] || 0) - (walkMisses[b.cid] || 0); }), saved[WALK_MARKS_KEY] || {}, saved[WALK_FINISHED_KEY] || {});
+    }).then(
+      function (r) {
+        var counts = { opened: r.opened, olderPages: r.olderPages, leftUnread: r.leftUnread, unproven: r.unproven,
+          unsaved: r.unsaved, waiting: r.waiting, failed: 0 };
+        if (r.waiting) counts.gateNotDrawn = true;
+        return counts;
+      },
+      function (err) { // a code of ours or the error's class, never its text
+        var gate = err.code === "Off" || err.code === "BentoDown";
+        var counts = { failed: gate ? 0 : 1 };
+        counts[(gate ? "gateAccount" : "failed") + (err.code || err.name)] = true;
+        return counts;
+      }
+    ).then(function (counts) {
+      if (mine === walkGen) {
+        walkSince = 0;
+        readingOlder = false;
+      }
+      counts.done = 1;
+      walkDiag(counts);
+    });
+  }
+  // No timer of its own: it rides the worker's periodic scrape poke.
+  chrome.runtime.onMessage.addListener(function (message) {
+    if (message && message.type === "BENTO_SCRAPE_NOW") runWalk();
+  });
+
+  // --- Put a text Scott wrote in Bento into the message box, for him to press Send on ---
+  // Google Messages takes Send only from a person, on purpose. Nothing here presses it (a2819).
+  var SEND_TAKEN_MS = 3 * 1000;        // how long the page gets to take the words in
+  var SEND_CONFIRM_MS = 15 * 1000;     // from the box emptying to the text showing up in the conversation
+  var SEND_WAIT_MS = 8 * 60 * 1000;    // how long Bento waits for his press; the server gives up at ten minutes
+  var CHECK_FIRST = "; check Google Messages before trying again"; // it may have gone
+  var awaitingSend = false; // one text is in the box, waiting for his press
+
+  // Compared without spaces: a line break in the box or a bubble can come back as no character at all.
+  function letters(s) {
+    return String(s || "").replace(/\s+/g, "");
+  }
+
+  function waiting() {
+    return { ok: false, retry: true, error: inHisHands(IDLE_MS) === "Draft"
+      ? "waiting: there's an unsent text typed in Google Messages" : "waiting until you're not using the Google Messages tab" };
+  }
+
+  // The drawn bubble a Bento message came from, by the same id the scrape gave it, or null.
+  function bubbleFor(cid, messageId) {
+    return Array.prototype.filter.call(document.querySelectorAll("mws-message-wrapper"), function (w) {
+      return attr(w, "msg-id") && "M" + cid + "_" + bentoMsgHash(attr(w, "msg-id")) === messageId;
+    })[0] || null;
+  }
+
+  // Press one of a bubble's own buttons and resolve with what it opens (``opens``, a selector), or null. The page
+  // draws those buttons only for a real pointer or for keyboard focus; a made-up hover is ignored, focus isn't.
+  function pressOnBubble(bubble, selector, opens) {
+    (q(bubble, "mws-message-part-content, mws-image-message-part") || bubble).dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    return waitFor(function () { return q(bubble, selector); }, SEND_TAKEN_MS).then(function (button) {
+      if (!button) return null;
+      button.click();
+      return waitFor(function () { return q(document, opens); }, SEND_TAKEN_MS);
+    });
+  }
+
+  // Quote the bubble a reply answers. Resolves whether the page shows its quote bar.
+  function quoteBubble(cid, messageId) {
+    var bubble = bubbleFor(cid, messageId);
+    return bubble ? pressOnBubble(bubble, "[data-e2e-reply-to-message-button]", CLOSE_REPLY_SEL) : Promise.resolve(null);
+  }
+
+  function clearComposer(box) {
+    var close = q(document, CLOSE_REPLY_SEL);
+    if (close) close.click();
+    box.focus();
+    document.execCommand("selectAll", false, null);
+    document.execCommand("delete", false, null);
+  }
+
+  // Add or take back Scott's reaction to one text. The picker itself says which reaction is his, so it is read
+  // before pressing (already as he wants it: nothing is pressed) and opened again after, as the proof.
+  function reactTo(react) {
+    var cid = String(react.thread_id || "").replace(/^messages:/, "");
+    var want = !react.remove;
+    function no(error) { return { ok: false, retry: false, error: error }; }
+    if (tabBusy()) return Promise.resolve(waiting());
+    // Resolves the button for this emoji, freshly opened; an error in words when the page won't show it.
+    function openPicker() {
+      var bubble = proveOpen().cid === cid && bubbleFor(cid, react.source_message_id);
+      if (!bubble) return Promise.reject(walkError("that text isn't on screen in Google Messages"));
+      return pressOnBubble(bubble, "[data-e2e-message-reactions-menu]", "button[data-e2e-message-reaction]").then(function (shown) {
+        if (!shown) throw walkError("Google Messages didn't show its reactions for that text");
+        // The heart may carry a variation selector that the page or Bento leaves off.
+        var bare = function (emoji) { return String(emoji || "").replace(/\ufe0f/g, ""); };
+        var button = Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-message-reaction]"), function (b) {
+          return bare(attr(b, "data-e2e-message-reaction")) === bare(react.emoji);
+        })[0];
+        if (!button) throw walkError("Google Messages' reaction picker didn't offer that emoji");
+        return button;
+      });
+    }
+    function isHis(button) { return attr(button, "aria-pressed") === "true"; }
+    applying++;
+    return (proveOpen().cid === cid ? Promise.resolve() : openConv(cid)).then(openPicker).then(function (button) {
+      if (isHis(button) === want) return { ok: true, retry: false, error: "" };
+      button.click();
+      return wait(MESSAGES_SETTLE_MS).then(openPicker).then(function (after) {
+        return isHis(after) === want ? { ok: true, retry: false, error: "" }
+          : no("Google Messages didn't keep the reaction");
+      });
+    }).catch(function (err) {
+      return no(err.code === "RowNotDrawn" ? "that conversation isn't near the top of the list in Google Messages"
+        : err.code || "Google Messages didn't respond as expected");
+    }).finally(function () {
+      pressEscape();
+      applying--;
+    });
+  }
+
+  // Scott asked Bento to show him this conversation here. His own open, so an unread one is opened too.
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_SHOW_MESSAGES") return undefined;
+    lastTouch = Date.now(); // he is here now: the walk and the queue keep off the tab
+    var row = rowFor(message.conversation);
+    if (row) row.click();
+    sendResponse(!!row);
+    return undefined;
+  });
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_REACT_MESSAGES") return undefined;
+    reactTo(message.react || {}).then(sendResponse);
+    return true; // answers once the reaction is confirmed or refused
+  });
+
+  // Resolves {ok, error}: ok once the words sit in the right conversation's box, ready for his Send, and from then
+  // on awaitPress reports what became of them. Anything short of that leaves the box as it was, and he is told why.
+  function prepareText(draft) {
+    var cid = /^messages:/.test(draft.thread_id || "") ? draft.thread_id.slice("messages:".length) : "";
+    var body = String(draft.body || "").trim();
+    var quoted = String(draft.reply_to_message_id || "").replace(/^messages:/, "");
+    function no(error) { return { ok: false, error: error + "; not sent" }; }
+
+    // Each part on its own, so a miss can be told apart. A disabled Send is the page's own sign that it hasn't
+    // taken the words in.
+    function checks() {
+      return {
+        rightPerson: proveOpen().cid === cid, wordsMatch: letters(text(composerEl())) === letters(body),
+        buttons: Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-send-text-button]"), function (b) {
+          return !b.disabled && b.offsetParent !== null;
+        }).length,
+        quoteRight: !!q(document, CLOSE_REPLY_SEL) === !!quoted
+      };
+    }
+
+    function ready() {
+      var now = checks();
+      return now.rightPerson && now.wordsMatch && now.quoteRight && now.buttons === 1;
+    }
+
+    // Put the words in the box: by the page's own paste, or typed if that left it empty. Never both.
+    function fillBox(box) {
+      return chrome.runtime.sendMessage({ type: "BENTO_TYPE_MESSAGES", words: body }).then(function () {
+        return waitFor(function () { return text(box); }, SEND_TAKEN_MS);
+      }).then(function (there) {
+        if (!there) {
+          box.focus();
+          document.execCommand("insertText", false, body);
+        }
+        return waitFor(ready, SEND_TAKEN_MS);
+      });
+    }
+
+    function fill() {
+      var box = composerEl();
+      if (proveOpen().cid !== cid) return no("couldn't confirm the right conversation was open");
+      if (!box) return no("Google Messages has no message box for this conversation");
+      return (quoted ? quoteBubble(cid, quoted) : Promise.resolve(true)).then(function (quoting) {
+        if (!quoting) return no("couldn't quote that text in Google Messages");
+        return fillBox(box).then(function (there) {
+          var stood = checks(); // no words, no names
+          chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: {
+            type: "messages-prepare", ready: !!there, rightPerson: stood.rightPerson, wordsMatch: stood.wordsMatch,
+            buttons: stood.buttons, quoteRight: stood.quoteRight, hidden: document.hidden, host: location.host
+          } }, function () { void chrome.runtime.lastError; });
+          if (there) return { ok: true, error: "" };
+          clearComposer(box);
+          return no(stood.rightPerson ? "Google Messages didn't take the text" : "couldn't confirm the right conversation was open");
+        });
+      });
+    }
+
+    if (!cid || !body) return Promise.resolve(no("nothing to send, or no conversation to send it to"));
+    if (awaitingSend) return Promise.resolve(no("another text is still waiting for you to press Send in Google Messages"));
+    awaitingSend = true;
+    // He asked for this just now, from Bento, so a recent touch here doesn't hold it up; his own words here do.
+    return waitFor(function () { return !applying; }, SEND_CONFIRM_MS).then(function () {
+      if (ready()) return { ok: true, error: "" }; // still there from an earlier try
+      var busy = busyWith(0);
+      if (busy) return no(busy === "Draft" ? "there's an unsent text typed in Google Messages" : "Google Messages was busy with something else");
+      applying++; // holds the history walk off this tab
+      return (proveOpen().cid === cid ? Promise.resolve() : openConv(cid)).then(fill).catch(function (err) {
+        return no(err.code === "RowNotDrawn" ? "that conversation isn't near the top of the list in Google Messages"
+          : "Google Messages didn't respond as expected");
+      }).finally(function () { applying--; });
+    }).then(function (reply) {
+      awaitingSend = reply.ok;
+      if (reply.ok) awaitPress(draft.id, cid, body);
+      return reply;
+    });
+  }
+
+  // The words are in the box and the press is his. Watch, touching nothing, and tell Bento once: sent, when the text
+  // shows up in the conversation; otherwise that it couldn't be confirmed, and why.
+  function awaitPress(id, cid, body) {
+    function drawn() { return Array.prototype.slice.call(document.querySelectorAll("mws-message-wrapper")); }
+    var known = drawn().map(function (w) { return attr(w, "msg-id"); });
+    var until = Date.now() + SEND_WAIT_MS;
+    var emptied = 0; // when the words left the box
+    function trouble() {
+      var here = proveOpen().cid;
+      var typed = letters(text(composerEl()));
+      if (here && here !== cid) return "you left that conversation before Bento saw it go out";
+      if (!emptied && typed && typed !== letters(body)) return "you changed the text in Google Messages";
+      if (!emptied && !typed) emptied = Date.now();
+      if (emptied) return Date.now() - emptied > SEND_CONFIRM_MS ? "it left the message box but didn't show up in the conversation" : "";
+      return Date.now() > until ? "it was still waiting for you to press Send in Google Messages" : "";
+    }
+    function look() {
+      if (!Bento.alive()) return; // the server says so itself, in time
+      var why = trouble();
+      // Proof is a text of his newer than every bubble there before, under its real id. Reading stops at the newest
+      // of those, so an old "ok" drawn by scrolling up is never taken for this one.
+      var fresh = drawn().reverse();
+      fresh = fresh.slice(0, fresh.findIndex(function (w) { return known.indexOf(attr(w, "msg-id")) >= 0; }) >>> 0);
+      var sent = !!emptied && fresh.some(function (w) {
+        return attr(w, "is-outgoing") === "true" && !bentoMsgIsPlaceholderId(attr(w, "msg-id")) &&
+          letters(bubbleWords(w)) === letters(body);
+      });
+      if (!sent && !why) {
+        wait(MESSAGES_SETTLE_MS).then(look);
+        return;
+      }
+      awaitingSend = false;
+      chrome.runtime.sendMessage({ type: "BENTO_TEXT_OUTCOME", id: id, ok: sent, error: sent ? "" : why + CHECK_FIRST },
+        function () { void chrome.runtime.lastError; });
+    }
+    look();
+  }
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_PREPARE_MESSAGES") return undefined;
+    prepareText(message.draft || {}).then(sendResponse);
+    return true; // answers once the words are in the box, or can't be
+  });
 })();
 
 if (typeof module !== "undefined" && module.exports) {
@@ -1250,11 +2126,16 @@ if (typeof module !== "undefined" && module.exports) {
     messageRow: bentoMsgMessageRow,
     collect: bentoMsgCollect,
     mediaId: bentoMsgMediaId,
+    mediaLabel: bentoMsgMediaLabel,
     notReadyResults: bentoMsgNotReadyResults,
     actionKind: bentoMsgActionKind,
     driveDecision: bentoMsgDriveDecision,
     probeDiag: bentoMsgProbeDiag,
     applyResult: bentoMsgApplyResult,
+    paneNote: bentoMsgPaneNote,
+    provenConv: bentoMsgProvenConv,
+    walkHistory: bentoMsgWalkHistory,
+    places: bentoMsgPlaces,
     MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
   };
 }

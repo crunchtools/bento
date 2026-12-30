@@ -112,6 +112,8 @@ class StoredMessage:
     reply_to: str = ""
     #: The video, voice clip, file or shared link this message carries, as ``({"kind","url","title"}, ...)``.
     media: tuple[dict[str, str], ...] = ()
+    #: Whether this went as plain SMS/MMS, so the reader greys the reply that quotes it.
+    sms: bool = False
 
 
 @dataclass(frozen=True)
@@ -572,6 +574,7 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         photos=_photos_refs(str(row["photos"])) if "photos" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         media=_media_items(str(row["media"])) if "media" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        sms=bool(row["sms"]) if "sms" in row.keys() else False,  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
 
 

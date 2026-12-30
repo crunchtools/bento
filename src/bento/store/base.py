@@ -97,6 +97,8 @@ class StoreBase(_Base):
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
         if "ts_utc" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN ts_utc TEXT NOT NULL DEFAULT ''")
+        # Finds a conversation's newest line by its own time (_CHAT_PREVIEW_HIDDEN) without reading them all.
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread_when ON messages(thread_id, ts_utc)")
         if "in_inbox" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN in_inbox INTEGER NOT NULL DEFAULT 1")
         if "unread" not in columns:
@@ -142,6 +144,8 @@ class StoreBase(_Base):
                 "UPDATE messages SET body_misses = 0 WHERE source = 'gmail' AND body_misses > 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
             )
+        if "sms" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN sms INTEGER NOT NULL DEFAULT 0")
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")

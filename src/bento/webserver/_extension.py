@@ -190,6 +190,23 @@ class ExtensionMixin(_Base):
         log.info("sweep queued: full=%s account=%r", full, account)
         return _json(200, {"ok": True, "queued": {"full": full, "account": account}}, origin)
 
+    def _messages_open(self, origin: str | None, body: bytes) -> Response:
+        """Bring the Google Messages tab Scott already has forward, on one conversation: POST
+        /api/messages/open {"thread_id"}. A link can't do this: it would open a second tab, and that can
+        break the phone pairing (#46). One-shot, handed out by the next long-poll, and never kept for later:
+        with no extension listening it answers opening:false, so no tab jumps forward long after the click."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        thread_id = str(parsed.get("thread_id") or "")
+        if not thread_id.startswith("messages:"):
+            return _json(400, {"error": "thread_id must name a Google Messages conversation"}, origin)
+        if not self._sync.status().connected:
+            return _json(200, {"opening": False}, origin)
+        self._messages_open_requested = thread_id.removeprefix("messages:")
+        self._sync.poke()
+        return _json(200, {"opening": True}, origin)
+
     def _extension_info(self) -> Response:
         """What Settings shows about the browser extension: the version this server serves,
         the version the extension last reported, whether it is connected, and its last

@@ -70,9 +70,17 @@ class SyncMixin(_Base):
         # Hand off a queued sweep command (one-shot): the content script relays it to the worker.
         sweep = self._sweep_requested
         self._sweep_requested = None
+        open_messages = self._messages_open_requested
+        self._messages_open_requested = ""
         return _json(
             200,
-            {"sync": requested, "reload": reload_needed, "sweep": sweep, "boot_id": self._boot_id},
+            {
+                "sync": requested,
+                "reload": reload_needed,
+                "sweep": sweep,
+                "open_messages": open_messages,
+                "boot_id": self._boot_id,
+            },
         )
 
     def _window_since(self) -> str | None:

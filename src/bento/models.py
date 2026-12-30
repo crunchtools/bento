@@ -90,6 +90,9 @@ MESSENGER_ACCOUNT = "messenger"
 # so a bad emoji never queues. Kept in step with messenger-content.js MESSENGER_REACTIONS.
 MESSENGER_REACTIONS: tuple[str, ...] = ("❤", "😆", "😮", "😢", "😡", "👍")
 
+# The six Google Messages offers above a text, written the same way (a bare heart). Its laugh is a different one.
+MESSAGES_REACTIONS: tuple[str, ...] = ("👍", "❤", "😂", "😮", "😢", "😡")
+
 
 def personal_accounts(settings: dict[str, Any]) -> set[str]:
     """The allowlist of OpenRouter (personal) accounts, lower-cased. ``settings['openrouter_accounts']``

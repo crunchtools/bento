@@ -150,7 +150,7 @@
   async function renderThread(threadId) {
     if (!threadId) return;
     const seq = ++threadLoadSeq;
-    markGmailThreadReadOnOpen(threadId);
+    markThreadReadOnOpen(threadId);
 
     // Apply a thread-detail object to the detail UI. Called for the instant cached
     // paint and again for the fresh server copy; the overlay is opened only once, so

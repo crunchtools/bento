@@ -118,6 +118,8 @@ class IngestMessage:
     #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
     #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
     supersedes: str = ""
+    #: Whether Google Messages carried this bubble as plain SMS/MMS, which it offers no Reply on.
+    sms: bool = False
     #: Whether this row came from a full bubble harvest that actually inspected the reaction area (Messenger
     #: open-thread read). When True, an empty ``reactions`` is authoritative -- Scott took the reaction off --
     #: and clears a stale stored value; when False (a list-summary row, or any thinner scrape) an empty value
@@ -188,6 +190,7 @@ class IngestMessage:
             reply_to=text("reply_to"),
             media=media_from_json(raw.get("media")),
             supersedes=text("supersedes"),
+            sms=bool(raw.get("sms")),
             reactions_read=bool(raw.get("reactions_read")),
         )
 
