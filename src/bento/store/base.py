@@ -325,6 +325,10 @@ class StoreBase(_Base):
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
         # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+        # The label trees ask, label by label, which accounts have it.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_label_sources_label ON label_sources(label_id, source, account)"
+        )
         # Holds every column that scan reads, so a poll never walks past the message bodies.
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_change_feed"
