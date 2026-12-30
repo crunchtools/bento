@@ -59,9 +59,12 @@ class DraftsMixin(_Base):
         source = "slack" if source == "slack" else "gmail"
         if thread_id and kind in ("reply", "reply_all", "forward"):
             with self._lock:
+                # Resume only a CLEAN draft: a failed send is also state='draft' but carries a result
+                # (its error) and must keep its own row, or the next reply would overwrite the failed
+                # words and Retry would send the new ones. An armed draft (send_token set) is excluded too.
                 row = self._conn.execute(
                     "SELECT id FROM drafts WHERE thread_id = ? AND kind = ? AND state = 'draft'"
-                    " ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    " AND result = '' AND send_token = '' ORDER BY updated_at DESC, id DESC LIMIT 1",
                     (thread_id, kind),
                 ).fetchone()
             if row is not None:

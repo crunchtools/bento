@@ -2246,6 +2246,23 @@ def test_create_draft_does_not_cross_kinds_or_threads(store: Store) -> None:
     assert len({reply["id"], reply_all["id"], forward["id"], other["id"]}) == 4
 
 
+def test_create_draft_does_not_resume_a_failed_send(store: Store) -> None:
+    # A failed send is also state='draft' (back from 'sending' with the error in result). Opening a new
+    # reply must NOT take over that row, or the failed words are lost and Retry sends the new ones.
+    tid = f"gmail:{_THREAD_HEX}"
+    failed = store.create_draft(_RH, "gmail", "reply", thread_id=tid, body="my careful words")
+    token = store.arm_draft(failed["id"])
+    assert token is not None
+    store.send_draft(failed["id"], token)
+    store.pending_sends(_RH)  # queued -> sending
+    reverted = store.complete_send(failed["id"], ok=False, error="Gmail refused the send")
+    assert reverted is not None and (reverted["state"], reverted["result"]) == ("draft", "Gmail refused the send")
+    reopened = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    assert reopened["id"] != failed["id"], "a failed send keeps its own row"
+    kept = store.get_draft(failed["id"])
+    assert kept is not None and kept["body"] == "my careful words", "the failed words are intact"
+
+
 def test_create_draft_never_reuses_a_compose_or_a_queued_draft(store: Store) -> None:
     one = store.create_draft(_RH, "gmail", "compose")
     two = store.create_draft(_RH, "gmail", "compose")
