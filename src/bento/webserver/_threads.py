@@ -49,6 +49,7 @@ from ._helpers import (
     _label_json,
     _label_update_fields,
     _recipients_json,
+    _reply_recipients,
     _str_param,
 )
 
@@ -502,6 +503,10 @@ class ThreadsMixin(_Base):
                 # Everyone on the last message's To, minus our own account.
                 others = [a.strip() for a in (last.to or "").split(",") if a.strip()]
                 fields["cc"] = ", ".join(a for a in others if account.lower() not in a.lower())
+            if detail.source == "gmail" and last is not None:
+                fields |= _reply_recipients(last, account, everyone=kind == "reply_all")
+                if kind == "reply_all" and not any(_recipients_json(last.eml, last.to).values()):
+                    fields["recipients_unread"] = "yes"
         elif kind == "forward":
             fields["subject"] = base_subject if base_subject.lower().startswith("fwd:") else f"Fwd: {base_subject}"
         return fields
@@ -540,7 +545,8 @@ class ThreadsMixin(_Base):
             subject=pick("subject"),
             body=pick("body"),
         )
-        return _json(200, draft, origin)
+        # Reply all on a message Bento has only the summary of: the editor says the list may be short.
+        return _json(200, {**draft, "recipients_unread": "recipients_unread" in pre}, origin)
 
     def _draft_get(self, raw_id: str) -> Response:
         draft_id = self._as_int(raw_id)

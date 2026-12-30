@@ -56,7 +56,9 @@
         ? "Messages is read-only — you can't send texts from Bento."
         : d.source === "messenger"
           ? "Messenger is read-only — you can't send messages from Bento."
-          : "";
+          : d.recipients_unread
+            ? "Bento hasn't read who else got this message; check To and Cc."
+            : "";
     editorTo.closest(".bento-editor__row").hidden = chat;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;

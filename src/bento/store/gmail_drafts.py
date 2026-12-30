@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,12 @@ _STAMPS_KEPT = 20
 #: Gmail's own draft ids are random numbers of about this size.
 _DRAFT_ID_BITS = 62
 _NS_PER_MS = 1_000_000
+
+
+def copied_words(draft: sqlite3.Row) -> str:
+    """What a draft's Gmail copy carries, as stored with the copy: a copy is the draft's own only while this
+    is the same for both, recipients included."""
+    return json.dumps([str(draft[key]) for key in ("to_addr", "cc_addr", "subject", "body")])
 
 
 class GmailDraftsMixin(_Base):
@@ -51,7 +58,7 @@ class GmailDraftsMixin(_Base):
                 self._drop_gmail_copy_locked(draft_id)
                 self._conn.commit()
                 return copy is not None
-            content = json.dumps([str(draft[key]) for key in ("to_addr", "cc_addr", "subject", "body")])
+            content = copied_words(draft)
             if copy is None:
                 # Gmail's own web client makes up a draft's id in this form, so Bento knows it before it writes.
                 gmail_id = f"msg-a:r{secrets.randbits(_DRAFT_ID_BITS) + 1}"

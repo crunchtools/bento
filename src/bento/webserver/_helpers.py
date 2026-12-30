@@ -23,6 +23,7 @@ from bento.newsletter import (
 from bento.store import (
     Account,
     LabelRow,
+    StoredMessage,
 )
 
 from ._constants import (
@@ -336,6 +337,26 @@ def _recipients_json(eml: str, to_line: str) -> dict[str, list[dict[str, str]]]:
         ]
         for field, value in (("to", headers.get("To") or to_line), ("cc", headers.get("Cc")))
     }
+
+
+def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> dict[str, str]:
+    """To and Cc for a reply to a Gmail message, as Gmail itself fills them in: the sender (or the Reply-To they
+    asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
+    people it went to. A reply goes to exactly these people, so nobody may be missing."""
+
+    def addresses(*pairs: list[dict[str, str]]) -> list[str]:
+        return list(dict.fromkeys(p["address"] for people in pairs for p in people if "@" in p["address"]))
+
+    sent = _recipients_json(message.eml, message.to)
+    asked = HeaderParser().parsestr(message.eml or "", headersonly=True).get_all("Reply-To") or []
+    reply_to = [address for _, address in getaddresses([str(value) for value in asked]) if "@" in address]
+    mine = message.from_address.casefold() == account.casefold()
+    to = addresses(sent["to"]) if mine else reply_to
+    to = to or [message.from_address]
+    skip = {address.casefold() for address in [*to, account]}
+    rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
+    cc = [address for address in rest if address.casefold() not in skip] if everyone else []
+    return {"to": ", ".join(to), "cc": ", ".join(cc)}
 
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:

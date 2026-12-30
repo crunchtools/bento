@@ -13,7 +13,7 @@ const baseURL = process.env.BENTO_BASE_URL || "http://127.0.0.1:8777";
 
 module.exports = {
   testDir: __dirname,
-  testMatch: /flows\.spec\.cjs$/,
+  testMatch: /(flows|gmail)\.spec\.cjs$/,
   // Generous timeouts: the suite shares a loaded, egress-restricted fleet host with
   // other seats, so a poll that is comfortable in isolation is marginal under
   // contention. Headroom here, not flaky gates.

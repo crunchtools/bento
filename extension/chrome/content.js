@@ -262,6 +262,39 @@ function bentoSameText(a, b) {
   return flat(a) === flat(b);
 }
 
+// The addresses in one of Bento's To or Cc lines ('"Lee, Kim" <kim@x.com>, bob@x.com'), each once, or null
+// when any entry has no usable address. Pure, node-tested.
+function bentoRecipients(line) {
+  var entries = String(line || "").match(/(?:"(?:[^"\\]|\\.)*"|<[^>]*>|[^,;])+/g) || [];
+  var found = [];
+  for (var i = 0; i < entries.length; i++) {
+    var entry = entries[i].trim();
+    if (!entry) continue;
+    var angled = /<([^<>]*)>$/.exec(entry);
+    var address = (angled ? angled[1] : entry).trim();
+    if (!/^[^\s@"<>(),;:]+@[^\s@"<>(),;:]+$/.test(address)) return null;
+    if (!bentoHasAddress(found, address)) found.push(address);
+  }
+  return found;
+}
+
+function bentoHasAddress(list, address) {
+  return list.some(function (other) { return other.toLowerCase() === address.toLowerCase(); });
+}
+
+// Whether two address lists name the same people. A list that couldn't be read (null) matches nothing. Pure.
+function bentoSamePeople(a, b) {
+  return !!a && !!b && a.length === b.length && a.every(function (address) { return bentoHasAddress(b, address); });
+}
+
+// Why a compose must not be sent, or "": ``shown`` is who Gmail has on it, {to, cc, bcc}, each a list or null
+// when it couldn't be read. It has to be exactly who Bento shows, and nobody in Bcc. Pure, node-tested.
+function bentoRecipientProblem(draft, shown) {
+  if (!shown.to || !shown.cc || !shown.bcc) return "Not sent: Bento couldn't read who Gmail would send this to";
+  var same = bentoSamePeople(bentoRecipients(draft.to), shown.to) && bentoSamePeople(bentoRecipients(draft.cc), shown.cc);
+  return same && !shown.bcc.length ? "" : "Not sent: the recipients in Gmail aren't the ones Bento shows";
+}
+
 // Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
 // Gmail's class letters (bkH/bkG/bkI) are NOT stable across layouts -- on a one-recipient thread the
 // second control is Forward, not Reply all -- so match on each control's VISIBLE TEXT (case-folded),
@@ -1632,9 +1665,13 @@ var BENTO_ACTION_LABELS = {
   // has it, or "" to try again later. A change counts only once Gmail's list shows it.
   function syncGmailDraft(want) {
     function failed(why) { return { outcome: "failed", error: why }; }
+    // A half-typed address stays in Bento; Gmail gets the copy once the line is right.
+    var to = bentoRecipients(want.to);
+    var cc = bentoRecipients(want.cc);
+    if (!want.discard && (!to || !cc)) return Promise.resolve(failed("To or Cc has something that isn't an address"));
     function write(op, parent) {
       return gm("draft", { op: op, draft: want.gmail_id, thread: hexToDecimal(want.gmail_thread_id), parent: parent,
-        from: want.account, name: want.from_name, to: addressesIn(want.to), cc: addressesIn(want.cc),
+        from: want.account, name: want.from_name, to: to, cc: cc,
         subject: want.subject, html: bentoDraftHtml(want.body), length: want.body.length, ts: want.stamp_ms
       }).then(function (resp) {
         if (resp.status !== 200) return failed("Gmail answered " + resp.status + (resp.error ? ": " + resp.error : ""));
@@ -1662,9 +1699,6 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
-  // The bare addresses in a To or Cc line ('Ann <ann@x.com>, bob@x.com').
-  function addressesIn(line) { return String(line || "").match(/[^\s<>,;"]+@[^\s<>,;"]+/g) || []; }
-
   // --- Sending a Gmail draft through Gmail's own compose, in this already-open tab -------------
   //
   // A Gmail web send can't be replayed (its commit carries a token Gmail's own script mints), so Bento
@@ -1679,6 +1713,8 @@ var BENTO_ACTION_LABELS = {
   var COMPOSE_BODY = 'div[aria-label="Message Body"],div[g_editable="true"]';
   var SEND_BUTTON = '[role="button"][data-tooltip^="Send"],[role="button"][aria-label^="Send"]';
   var SEND_CONFIRM_MS = 15000;
+  // Never press Send so late that background.js has already told Bento it got no answer (GMAIL_SEND_TIMEOUT_MS).
+  var SEND_PREPARE_MS = 40000;
 
   // Gmail's controls answer the full mouse sequence, not a bare click().
   function press(el) {
@@ -1844,18 +1880,13 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
-  // The whole compose a body sits in, recipients and subject included: a new message's dialog, else
-  // the widest ancestor still holding just this one compose body and no page chrome. The recipient
-  // rows sit above the body, outside the part composeOf() finds around the body and Send button.
+  // The whole compose a body sits in, recipients and subject included: a new message's dialog, else the
+  // nearest ancestor that also holds the recipients, which sit above the part composeOf() finds. No wider,
+  // because the conversation around a reply is full of other people's addresses.
   function composeWindow(bodyEl, compose) {
-    var dialog = bodyEl.closest('[role="dialog"]');
-    if (dialog) return dialog;
-    var node = compose;
-    while (node.parentElement && node.parentElement.querySelectorAll(COMPOSE_BODY).length === 1 &&
-           !node.parentElement.querySelector('[role="main"],[role="navigation"],[role="search"]')) {
-      node = node.parentElement;
-    }
-    return node;
+    var node = bodyEl.closest('[role="dialog"]') || compose;
+    while (node && !node.querySelector('div[name="to"]')) node = node.parentElement;
+    return node && node.querySelectorAll(COMPOSE_BODY).length === 1 ? node : compose;
   }
 
   // The labels of a compose's input fields (Gmail's UI words, never what is typed in them), so a
@@ -1866,32 +1897,93 @@ var BENTO_ACTION_LABELS = {
     }).filter(Boolean).slice(0, 8).join("|");
   }
 
-  // Type a recipient list into the compose's To or Cc field (revealing Cc first). Resolves false
-  // when the field never appears; an empty value needs no field.
-  function fillRecipients(compose, name, value) {
-    if (!value) return Promise.resolve(true);
-    var sel = 'input[aria-label^="' + name + '" i],textarea[name="' + name + '"],input[name="' + name + '"],' +
-      '[name="' + name + '"] input';
-    var reveal = name === "cc" && !q(compose, sel) && q(compose, '[aria-label^="Add Cc" i],[data-tooltip^="Add Cc" i]');
-    if (reveal) press(reveal);
-    return waitFor(function () { return q(compose, sel); }, 3000).then(function (field) {
-      if (!field) return false;
-      field.focus();
-      setInputValue(field, value);
-      field.blur(); // Gmail turns the typed addresses into recipients when the field loses focus
-      return true;
+  // Gmail keeps To, Cc and Bcc each in a box of that name, one chip per person carrying the address, even
+  // while a reply shows only its one-line summary. Focus and typing are sent as events, since a hidden tab
+  // gets no real ones.
+  function recipientBox(compose, name) {
+    var boxes = compose.querySelectorAll('div[name="' + name + '"]');
+    return boxes.length === 1 ? boxes[0] : null;
+  }
+
+  // Who a compose has in one box, or null when that can't be told: no such box, a chip without an address,
+  // or words typed there that never became a chip.
+  function shownIn(compose, name) {
+    var box = recipientBox(compose, name);
+    if (!box) return null;
+    var typed = q(box, "input");
+    var people = Array.prototype.map.call(box.querySelectorAll('[role="option"]'), function (chip) {
+      return chip.getAttribute("data-hovercard-id") || "";
+    });
+    var readable = people.every(function (address) { return address.indexOf("@") > 0; });
+    return readable && !(typed && typed.value.trim()) ? people : null;
+  }
+
+  function focusOn(el) {
+    el.focus();
+    if (document.hasFocus()) return;
+    el.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    el.dispatchEvent(new FocusEvent("focus"));
+  }
+
+  function pressKey(el, key, code) {
+    ["keydown", "keypress", "keyup"].forEach(function (type) {
+      el.dispatchEvent(new KeyboardEvent(type, { key: key, code: key, keyCode: code, which: code, bubbles: true, cancelable: true }));
     });
   }
 
-  // Fill the opened compose: recipients and subject for a new message (To for a forward), then
-  // the body, checked to have landed. Resolves "" when ready to send, else what went wrong.
+  // Open a box for typing: a reply's one-line summary opens on focus, and Cc has its own button. Resolves
+  // the box's input, or null.
+  function recipientInput(compose, name) {
+    var to = recipientBox(compose, "to");
+    var line = q(compose, "span[email]");
+    var summary = line && line.closest("[tabindex]");
+    if (to && !to.offsetParent && summary && compose.contains(summary)) focusOn(summary);
+    var field = 'div[name="' + name + '"] input';
+    if (name === "cc" && !q(compose, field)) {
+      var reveal = q(compose, '[aria-label^="Add Cc" i],[data-tooltip^="Add Cc" i]');
+      if (reveal) press(reveal);
+    }
+    return waitFor(function () { return q(compose, field); }, 3000);
+  }
+
+  // Make one box hold exactly ``wanted``: take everyone out, then add them one at a time. Resolves false when
+  // the box can't be typed in. Whether it worked is judged later, from what Gmail then shows.
+  function setRecipients(compose, name, wanted) {
+    if (bentoSamePeople(wanted, shownIn(compose, name))) return Promise.resolve(true);
+    return recipientInput(compose, name).then(function (input) {
+      if (!input) return false;
+      var box = recipientBox(compose, name);
+      function count() { return box.querySelectorAll('[role="option"]').length; }
+      // Backspace in the empty field selects the last chip; Backspace on the list takes it out.
+      function clear() {
+        var before = count();
+        if (!before) return Promise.resolve(true);
+        focusOn(input);
+        pressKey(input, "Backspace", 8);
+        pressKey(q(box, '[role="listbox"]') || input, "Backspace", 8);
+        return waitFor(function () { return count() < before; }, 2000).then(function (gone) { return gone ? clear() : false; });
+      }
+      return clear().then(function (cleared) {
+        return cleared && wanted.reduce(function (chain, address) {
+          return chain.then(function () {
+            focusOn(input);
+            setInputValue(input, address);
+            pressKey(input, "Enter", 13);
+            return waitFor(function () { return bentoHasAddress(shownIn(compose, name) || [], address); }, 3000);
+          });
+        }, Promise.resolve()).then(function () { return true; });
+      });
+    });
+  }
+
+  // Fill the opened compose: exactly the To and Cc Bento shows, the subject for a new message, then the
+  // body, checked to have landed. Resolves "" when filled, else what went wrong.
   function fillCompose(draft, compose, bodyEl) {
-    var isNew = draft.kind === "compose";
-    var to = isNew || draft.kind === "forward" ? draft.to : "";
-    return fillRecipients(compose, "to", to).then(function (toOk) {
-      if (!toOk) return "To field not found (fields: " + fieldLabels(compose) + ")";
-      return fillRecipients(compose, "cc", isNew ? draft.cc : "").then(function (ccOk) {
-        if (!ccOk) return "Cc field not found (fields: " + fieldLabels(compose) + ")";
+    return setRecipients(compose, "to", bentoRecipients(draft.to)).then(function (toOk) {
+      if (!toOk) return "To field not found or not editable (fields: " + fieldLabels(compose) + ")";
+      return setRecipients(compose, "cc", bentoRecipients(draft.cc)).then(function (ccOk) {
+        if (!ccOk) return "Cc field not found or not editable (fields: " + fieldLabels(compose) + ")";
+        var isNew = draft.kind === "compose";
         var subject = q(compose, 'input[name="subjectbox"]');
         if (isNew && draft.subject && !subject) return "Subject field not found";
         if (isNew && draft.subject) setInputValue(subject, draft.subject);
@@ -1913,6 +2005,12 @@ var BENTO_ACTION_LABELS = {
     if (document.querySelector('[g_editable="true"]')) {
       return Promise.resolve({ ok: false, retry: true, error: "a compose is open in the Gmail tab" });
     }
+    var to = bentoRecipients(draft.to);
+    if (!to || !bentoRecipients(draft.cc)) {
+      return Promise.resolve({ ok: false, error: "Not sent: To or Cc has something that isn't an email address" });
+    }
+    if (!to.length) return Promise.resolve({ ok: false, error: "Not sent: there is nobody in To" });
+    var giveUpAt = Date.now() + SEND_PREPARE_MS;
     var savedHash = location.hash;
     function finish(result) {
       if (location.hash !== savedHash) location.hash = savedHash;
@@ -1924,7 +2022,11 @@ var BENTO_ACTION_LABELS = {
       var inner = composeOf(bodyEl);
       if (!inner) return { ok: false, error: "Gmail compose opened but Bento couldn't find its Send button" };
       var compose = composeWindow(bodyEl, inner);
-      return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (problem) {
+      return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (filled) {
+        // The last look before Send, whoever put the recipients there.
+        var problem = filled || bentoRecipientProblem(draft, {
+          to: shownIn(compose, "to"), cc: shownIn(compose, "cc"), bcc: shownIn(compose, "bcc")
+        }) || (Date.now() > giveUpAt ? "Not sent: Gmail took too long to get the message ready" : "");
         if (problem) {
           // Close a new-message overlay (Gmail keeps it as a draft) so it can't block the next send.
           var close = q(compose, '[aria-label^="Save & close" i]');
@@ -2059,6 +2161,8 @@ if (typeof module !== "undefined" && module.exports) {
     bodyLanded: bentoBodyLanded,
     gmailSearchHash: bentoGmailSearchHash,
     pickControl: bentoPickControl,
+    recipients: bentoRecipients,
+    recipientProblem: bentoRecipientProblem,
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
     isReminder: bentoIsReminder,

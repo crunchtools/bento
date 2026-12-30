@@ -1555,6 +1555,58 @@ def test_gmail_messages_carry_to_and_cc_from_their_headers(app: BentoApp) -> Non
     assert recipients["cc"] == [{"name": "Lee, Kim", "address": "kim@example.com"}]
 
 
+_GROUP = 'To: You@example.com, "Lee, Kim" <kim@example.com>\r\nCc: Jo <jo@example.com>, ann@example.com\r\n'
+
+
+@pytest.mark.parametrize(
+    ("headers", "kind", "to", "cc"),
+    [
+        (f"From: Ann <ann@example.com>\r\n{_GROUP}", "reply", "ann@example.com", ""),
+        (f"From: ann@example.com\r\n{_GROUP}", "reply_all", "ann@example.com", "kim@example.com, jo@example.com"),
+        (
+            f"From: ann@example.com\r\nReply-To: Desk <desk@example.com>\r\n{_GROUP}",
+            "reply_all",
+            "desk@example.com",
+            "kim@example.com, jo@example.com, ann@example.com",
+        ),
+        # His own mail: on to the people it went to, not back to himself.
+        ("From: you@example.com\r\nTo: kim@example.com\r\nCc: jo@example.com\r\n", "reply", "kim@example.com", ""),
+        (
+            "From: you@example.com\r\nTo: kim@example.com\r\nCc: jo@example.com\r\n",
+            "reply_all",
+            "kim@example.com",
+            "jo@example.com",
+        ),
+        ("From: you@example.com\r\nTo: you@example.com\r\n", "reply", "you@example.com", ""),
+    ],
+)
+def test_a_gmail_reply_starts_with_the_people_gmail_would_pick(
+    app: BentoApp, headers: str, kind: str, to: str, cc: str
+) -> None:
+    app._store.upsert_messages(
+        "you@example.com",
+        [
+            webserver.IngestMessage(
+                subject="Plans", source_message_id="m1", source_thread_id="t1", eml=f"{headers}Subject: Plans\r\n\r\nhi"
+            )
+        ],
+    )
+    body = json.dumps({"kind": kind, "thread_id": "gmail:t1"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["to"], draft["cc"], draft["recipients_unread"]) == (to, cc, False)
+
+
+def test_reply_all_says_when_bento_has_not_read_who_else_got_the_mail(app: BentoApp) -> None:
+    message = webserver.IngestMessage(
+        from_address="ann@example.com", subject="Plans", source_message_id="m1", source_thread_id="t1"
+    )
+    app._store.upsert_messages("you@example.com", [message])
+    for kind, unread in (("reply", False), ("reply_all", True)):
+        body = json.dumps({"kind": kind, "thread_id": "gmail:t1"}).encode()
+        draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+        assert (draft["to"], draft["recipients_unread"]) == ("ann@example.com", unread)
+
+
 def test_slack_thread_title_names_the_conversation_and_lists_participants(app: BentoApp) -> None:
     store = app._store
     store.upsert_messages(

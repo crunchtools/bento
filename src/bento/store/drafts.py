@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
+from .gmail_drafts import copied_words
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -214,7 +215,7 @@ class DraftsMixin(_Base):
 
     def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
-        draft isn't sent twice."""
+        draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now."""
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -226,9 +227,12 @@ class DraftsMixin(_Base):
                 "UPDATE drafts SET state = 'sending', updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
-            copied = {int(r[0]) for r in self._conn.execute("SELECT draft_id FROM gmail_drafts WHERE state = 'saved'")}
+            copies = {
+                (int(r["draft_id"]), str(r["content"]))
+                for r in self._conn.execute("SELECT draft_id, content FROM gmail_drafts WHERE state = 'saved'")
+            }
             self._conn.commit()
-        return [{**self._draft_dict(r), "gmail_copy": int(r["id"]) in copied} for r in rows]
+        return [{**self._draft_dict(r), "gmail_copy": (int(r["id"]), copied_words(r)) in copies} for r in rows]
 
     def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure

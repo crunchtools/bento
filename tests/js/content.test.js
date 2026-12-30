@@ -421,7 +421,7 @@ test("pickControl: the last text match wins (footer controls sit after per-messa
   assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
 });
 
-const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText } = require("../../extension/chrome/content.js");
+const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText, recipients, recipientProblem } = require("../../extension/chrome/content.js");
 
 // --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
 // Gmail applies a label change only to the message ids named, so an archive must name EVERY message
@@ -478,4 +478,22 @@ test("draftHtml: text stays text, so nothing in a reply can become markup in Gma
 test("sameText: line breaks and spacing don't matter, words do", () => {
   assert.ok(sameText("One\n\ntwo ", "One two"));
   assert.ok(!sameText("One two", "One two three")); // his added words are never taken for Bento's
+});
+
+test("recipients: each address once, and nothing at all when an entry isn't one", () => {
+  assert.deepEqual(recipients('"Lee, Kim" <kim@x.com>, bob@x.com; Bob <BOB@x.com>,'), ["kim@x.com", "bob@x.com"]);
+  assert.deepEqual(recipients('"not@this.one" <ann@x.com>'), ["ann@x.com"]);
+  assert.deepEqual(recipients(" "), []);
+  for (const line of ["Kim", "ann@x.com, Kim", "ann@", "ann@x.com bob@x.com", "Ann <>"]) assert.equal(recipients(line), null);
+});
+
+test("recipientProblem: only exactly the people Bento shows may be sent to", () => {
+  const draft = { to: "Ann <ann@x.com>", cc: "bob@x.com, cy@x.com" };
+  const ok = { to: ["Ann@x.com"], cc: ["cy@x.com", "bob@x.com"], bcc: [] };
+  assert.equal(recipientProblem(draft, ok), "");
+  for (const off of [{ to: [] }, { to: ["ann@x.com", "eve@x.com"] }, { cc: ["bob@x.com"] }, { bcc: ["eve@x.com"] }]) {
+    assert.match(recipientProblem(draft, { ...ok, ...off }), /aren't the ones Bento shows/);
+  }
+  for (const box of ["to", "cc", "bcc"]) assert.match(recipientProblem(draft, { ...ok, [box]: null }), /couldn't read/);
+  assert.notEqual(recipientProblem({ ...draft, cc: "Kim" }, ok), "");
 });
