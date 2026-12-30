@@ -206,6 +206,11 @@ def _int_param(query: dict[str, list[str]], name: str, default: int) -> int:
         return default
 
 
+def _strings(value: object) -> list[str]:
+    """The strings in a JSON list; nothing for anything else."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     values = query.get(name)
     return values[0] if values else default

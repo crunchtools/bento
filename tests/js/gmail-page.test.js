@@ -137,6 +137,41 @@ test("a suspected reminder is confirmed only by Gmail's reminder label", async (
   assert.deepEqual(found, { ok: true, folders: { [M1]: [] }, reminders: [REMINDER] });
 });
 
+// The copy of a reply Bento saved in Gmail and later threw away, and the reply that went out (seen live).
+const GHOST = "1a2c5e7c2576c7cc";
+const REPLY = "1a2c5e9550df7f8f";
+const filedAt = (hex) => Number(BigInt("0x" + hex) >> 20n);
+const byMinute = (query, m) => {
+  const span = /after:(\d+) before:(\d+)/.exec(query);
+  return !!span && filedAt(m.hex) >= span[1] * 1000 && filedAt(m.hex) < span[2] * 1000;
+};
+const filed = (hex, ...labels) => ({ thread: T, hex, labels, ts: filedAt(hex) });
+const findGone = async (gmail, draft = false) => {
+  const page = gmailPage({ find: byMinute, ...gmail });
+  return page.ask({ type: "BENTO_FIND_GONE", suspects: [{ id: GHOST, thread: T, draft }] });
+};
+
+test("a message is gone only when Gmail shows its conversation without it", async () => {
+  const rest = [filed(T, "^i"), filed(REPLY, "^f")];
+  assert.deepEqual(await findGone({ mail: rest }), { ok: true, gone: [GHOST], here: [] });
+  for (const label of ["^f", "^k", "^s", "^r"]) { // sent, in Trash, in Spam, or still a draft
+    assert.deepEqual(await findGone({ mail: rest.concat(filed(GHOST, label)) }), { ok: true, gone: [], here: [GHOST] });
+  }
+});
+
+test("a message Gmail merely doesn't show is not called gone", async () => {
+  const rest = [filed(T, "^i"), filed(REPLY, "^f")];
+  const unsettled = { ok: true, gone: [], here: [] };
+  assert.deepEqual(await findGone({ mail: rest, more: 1 }), unsettled); // the list was cut off
+  assert.deepEqual(await findGone({ mail: [] }), unsettled); // nor is its conversation there to vouch for it
+  // The search brought the conversation up, so something in it matched, but Gmail left that message out.
+  assert.deepEqual(await findGone({ mail: rest, find: () => true }), unsettled);
+  const broken = await findGone({ mail: rest, find: () => { throw new Error("no answer"); } });
+  assert.deepEqual([broken.ok, broken.gone], [false, []]);
+  // A draft that was the whole conversation takes it along when it goes.
+  assert.deepEqual(await findGone({ mail: [] }, true), { ok: true, gone: [GHOST], here: [] });
+});
+
 test("archive takes the reminder out of Gmail's inbox too, or the conversation would stay there", async () => {
   const mail = conversation("^i");
   const page = gmailPage({ mail, find: () => true });

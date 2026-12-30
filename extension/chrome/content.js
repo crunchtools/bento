@@ -156,7 +156,8 @@ function bentoGmailScrapeCounts() {
     parsed: 0,
     skipped: 0,
     skipped_no_subject_or_sender: 0,
-    skipped_malformed_row: 0
+    skipped_malformed_row: 0,
+    skipped_draft: 0
   };
 }
 function bentoGmailCountOutcome(counts, outcome) {
@@ -165,6 +166,7 @@ function bentoGmailCountOutcome(counts, outcome) {
   counts.skipped += 1;
   if (outcome === "no_subject_or_sender") counts.skipped_no_subject_or_sender += 1;
   else if (outcome === "malformed_row") counts.skipped_malformed_row += 1;
+  else if (outcome === "draft") counts.skipped_draft += 1;
   return counts;
 }
 
@@ -506,6 +508,9 @@ var BENTO_ACTION_LABELS = {
     var threadIdRaw = rowAttr(row, "data-thread-id");
     var legacyThreadHex = rowAttr(row, "data-legacy-thread-id");
     var legacyMsgHex = rowAttr(row, "data-legacy-last-message-id");
+    // The latest message that isn't a draft: a different one, or none, when the latest is. Without that id,
+    // Gmail's own "Draft" beside the senders says it.
+    var lastMail = row.querySelector("[data-legacy-last-non-draft-message-id]");
     // data-thread-id reads "#thread-f:<decimal>" (sometimes without the "#"); the
     // om permmsgid wants just that decimal.
     var fMatch = /thread-f:(\d+)/.exec(threadIdRaw || "");
@@ -514,6 +519,7 @@ var BENTO_ACTION_LABELS = {
       threadFDecimal: fMatch ? fMatch[1] : "",
       legacyThreadHex: legacyThreadHex,
       legacyMsgHex: legacyMsgHex,
+      isDraft: lastMail ? attr(lastMail, "data-legacy-last-non-draft-message-id") !== legacyMsgHex : !!q(row, ".yW .boq"),
       hasThreadId: !!threadIdRaw,
       hasLegacyThread: !!legacyThreadHex,
       hasLegacyMsg: !!legacyMsgHex
@@ -1165,6 +1171,12 @@ var BENTO_ACTION_LABELS = {
         // the real legacy message id as source_message_id is what stops the
         // derived-id fallback and fixes de-dup, even if the om fetch later fails.
         var ids = readGmailIds(row);
+        // An unsent draft is the row's latest message, and its time and words are what the row shows: that is
+        // not mail. The conversation's real messages come from Gmail's own lists.
+        if (ids.isDraft) {
+          bentoGmailCountOutcome(counts, "draft");
+          continue;
+        }
         if (ids.hasThreadId) hadThreadId++;
         if (ids.hasLegacyThread) hadLegacyThread++;
         if (ids.hasLegacyMsg) hadLegacyMsg++;
@@ -1678,6 +1690,41 @@ var BENTO_ACTION_LABELS = {
       return { ok: true, error: "", rows: rows, ids: ids, folders: folders,
         complete: resp.whole === true, shapes: resp.shapes || {} };
     });
+  }
+
+  // Which of these messages Gmail no longer has anywhere: {ok, gone, here}, by hex id. ``suspects`` is
+  // [{id, thread, draft}]. Not finding one is not proof by itself, so it is gone only when whole answers
+  // to the search for its minute show it neither as mail nor as a draft, and its conversation, found another
+  // way, is listed without it. A former ``draft`` may have been all there was, so that one needs no
+  // conversation. One in neither list is unsettled, and a failed read ends the round.
+  function findGone(suspects) {
+    return suspects.reduce(function (chain, s) {
+      return chain.then(function (found) {
+        var query = bentoGmailWindowQuery(s.id);
+        if (!found.ok || !query) return found;
+        return Promise.all([readGmailList(query, 0), gm("list", { query: query, count: INBOX_LIST_MAX, parse: "drafts" })])
+          .then(function (reads) {
+            var mail = reads[0];
+            var drafts = reads[1];
+            found.ok = mail.ok && drafts.status === 200;
+            if (!found.ok) return found;
+            var still = (drafts.threads || []).some(function (t) {
+              return t.messages.some(function (m) { return decimalToHex(m.id) === s.id; });
+            });
+            if (still || mail.ids.indexOf(s.id) >= 0) { found.here.push(s.id); return found; }
+            // The conversation came up, but not the message that matched: Gmail left some of it out.
+            var own = mail.messages.filter(function (m) { return m.thread === s.thread; });
+            var filed = Number(BigInt("0x" + s.id) >> 20n);
+            var explained = !own.length || own.some(function (m) { return Math.abs(m.ts - filed) < 61000; });
+            if (!mail.complete || drafts.whole !== true || !explained) return found;
+            return readThread(s.thread, []).then(function (thread) {
+              found.ok = thread.ok;
+              if (thread.ok && (thread.messages.length || s.draft)) found.gone.push(s.id);
+              return found;
+            });
+          });
+      });
+    }, Promise.resolve({ ok: true, gone: [], here: [] }));
   }
 
   // Look up single messages by id, one search at a time: {ok, folders, reminders}. A message of ``hexes``
@@ -2213,6 +2260,12 @@ var BENTO_ACTION_LABELS = {
     if (message.type === "BENTO_READ_MESSAGES") {
       var few = function (list) { return Array.isArray(list) ? list.slice(0, 10) : []; };
       readGmailMessages(few(message.ids), few(message.reminders)).then(sendResponse, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_FIND_GONE") {
+      findGone(message.suspects).then(sendResponse, function (err) {
         sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
       });
       return true; // async response

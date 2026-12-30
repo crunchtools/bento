@@ -435,22 +435,30 @@ test("postFolders: one map from every read that worked, then the doubtful ones l
   const worker = loadWorkerRecording([]);
   const posts = [];
   const reminders = [];
-  let asked = null;
+  const settled = [];
+  const asks = {};
   worker.bentoFetch = (url, opts) => {
     if (url !== "/api/gmail-folders") return Promise.resolve({ ok: true });
     posts.push(JSON.parse(opts.body).folders);
     reminders.push(JSON.parse(opts.body).reminders);
-    const reply = posts.length === 1 ? { changed: 2, check: ["b1"], reminders: ["e1", "e2"] } : { changed: 1, check: [] };
+    settled.push([JSON.parse(opts.body).gone, JSON.parse(opts.body).here]);
+    const reply = posts.length === 1 ? { changed: 2, check: ["b1"], reminders: ["e1", "e2"], ghosts: [{ id: "g1", thread: "t1", draft: true }] }
+      : { changed: 1, check: [] };
     return Promise.resolve({ ok: true, json: () => Promise.resolve(reply) });
   };
-  worker.chrome.tabs.sendMessage = (tabId, message, callback) => { asked = message; callback({ ok: true, folders: { b1: [] }, reminders: ["e1"] }); };
+  worker.chrome.tabs.sendMessage = (tabId, message, callback) => {
+    asks[message.type] = message;
+    callback(message.type === "BENTO_FIND_GONE" ? { ok: true, gone: ["g1"], here: ["g2"] } : { ok: true, folders: { b1: [] }, reminders: ["e1"] });
+  };
   await worker.postFolders("you@example.com", 1, [
     { ok: true, folders: { a1: [] }, reminders: ["e0"] }, { ok: false, folders: { zz: ["Spam"] } }, { ok: true, folders: { s1: ["Spam"] } }]);
   assert.deepEqual(posts, [{ a1: [], s1: ["Spam"] }, { b1: [] }]);
-  assert.equal(asked.type, "BENTO_READ_MESSAGES");
+  const asked = asks.BENTO_READ_MESSAGES;
   assert.deepEqual([...asked.ids], ["b1"]);
   assert.deepEqual([...asked.reminders], ["e1", "e2"]);
   assert.deepEqual(reminders, [["e0"], ["e1"]]); // seen by a read, then only the one Gmail confirmed
+  assert.deepEqual(plain(asks.BENTO_FIND_GONE.suspects), [{ id: "g1", thread: "t1", draft: true }]);
+  assert.deepEqual(settled, [[undefined, undefined], [["g1"], ["g2"]]]);
 });
 
 test("drainGmailDrafts: writes only where the account's tab is open, and stops at an answer it can't read", async () => {

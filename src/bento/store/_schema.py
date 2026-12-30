@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 1 when this Gmail message's real source is stored and it holds files but no text, so its empty body is
     -- the whole truth and the body backfill must not ask for it again. Added by migration.
     , files_only INTEGER NOT NULL DEFAULT 0
+    -- 1 when this was a Gmail draft and no longer is: sent, edited (Gmail gives each edit a new id) or
+    -- discarded. Never filed as Sent, and removed once Gmail confirms it is gone. Added by migration.
+    , former_draft INTEGER NOT NULL DEFAULT 0
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a

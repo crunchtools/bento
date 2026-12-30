@@ -211,3 +211,35 @@ test("a refused message leaves nothing of Bento's in Gmail, and nobody else's dr
     expect(out.discarded).toEqual([]);
   });
 });
+
+// Gmail's list as the row reader sees it, one row per ``rows`` entry {thread, last, mail, from}: its latest
+// message, and its latest that isn't a draft ("" for none), as Gmail names them on the row.
+async function readRows(page, rows) {
+  const html = rows.map((r) => `<tr class="zA yO"><td class="yX"><div class="yW">${r.from}</div></td>
+    <td class="xY"><div class="y6"><span class="bog"><span data-thread-id="#thread-f:1" data-legacy-thread-id="${r.thread}"
+      data-legacy-last-message-id="${r.last}" ${r.mail === undefined ? "" : `data-legacy-last-non-draft-message-id="${r.mail}"`}>Plans</span></span></div>
+    <span class="y2"> - Sounds good</span></td><td class="xW"><span title="Wed, Dec 30, 2026, 7:43 AM">7:43 AM</span></td></tr>`).join("");
+  await page.route("https://mail.google.com/**", (route) => route.fulfill({ contentType: "text/html",
+    body: `<body><a aria-label="Google Account: Me (me@x.com)"></a><div role="main"><table>${html}</table></div></body>` }));
+  await page.goto("https://mail.google.com/mail/u/0/#inbox");
+  await page.evaluate(() => {
+    window.chrome = { runtime: { lastError: null, sendMessage() {}, onMessage: { addListener() {} } } };
+    window.Bento = { MAX_ROWS: 200, q: (el, sel) => el && el.querySelector(sel), attr: (el, name) => (el && el.getAttribute(name)) || "",
+      text: (el) => ((el && el.textContent) || "").trim(), start(_source, scrape) { window.scrape = scrape; } };
+  });
+  await page.addScriptTag({ content: fs.readFileSync(path.join(EXTENSION, "content.js"), "utf8") });
+  return page.evaluate(() => window.scrape().messages.map((m) => [m.source_thread_id, m.source_message_id]));
+}
+
+test("a row whose latest message is an unsent draft is not read as mail", async ({ page }) => {
+  const me = '<span class="yP" email="me@x.com" name="me">me</span>';
+  const ann = '<span class="yP" email="ann@x.com" name="Ann">Ann</span>';
+  const draft = '<span class="yP boq">Draft</span>';
+  expect(await readRows(page, [
+    { thread: "a1", last: "b1", mail: "b1", from: ann },
+    { thread: "a2", last: "b9", mail: "b2", from: `${ann}, ${draft}` }, // a reply not sent yet: Bento's copy or his own
+    { thread: "a3", last: "b3", mail: "", from: draft }, // a new message not sent yet
+    { thread: "a5", last: "b5", from: `${me}, ${draft}` }, // Gmail names no such id: its own word for it does
+    { thread: "a4", last: "b4", mail: "b4", from: me },
+  ])).toEqual([["a1", "b1"], ["a4", "b4"]]);
+});

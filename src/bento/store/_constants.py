@@ -330,6 +330,12 @@ GMAIL_LABEL_LEARN_MAX = 5
 GMAIL_FOLDER_LABELS = ("Spam", "Trash", "Sent")
 #: How many messages one full read looks up singly to settle their folder; each costs one search.
 GMAIL_FOLDER_CHECK_MAX = 10
+#: How many messages one full read asks Gmail about because they may be a draft it no longer has (up to
+#: four searches each), and how old one must be, so Gmail's search has had time to list it.
+GMAIL_GHOST_CHECK_MAX = 5
+GMAIL_GHOST_MIN_AGE = timedelta(minutes=10)
+#: Gmail empties mail out of Trash by itself after 30 days; a day less leaves room for clocks.
+GMAIL_TRASH_KEEPS = timedelta(days=29)
 #: The sender Gmail gives the reminder it adds to a conversation when a snooze ends. It is not mail.
 GMAIL_REMINDER_SENDER = "(unknown sender)"
 

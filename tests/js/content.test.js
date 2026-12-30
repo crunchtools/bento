@@ -276,13 +276,15 @@ test("gmailScrapeCounts: counts rows seen, parsed, and skipped by coarse reason"
     "parsed",
     "malformed_row",
     "no_subject_or_sender",
+    "draft",
   ]);
   assert.deepEqual(counts, {
-    seen: 6,
+    seen: 7,
     parsed: 3,
-    skipped: 3,
+    skipped: 4,
     skipped_no_subject_or_sender: 2,
     skipped_malformed_row: 1,
+    skipped_draft: 1,
   });
   // seen == parsed + skipped, always: no row is both kept and dropped or neither.
   assert.equal(counts.seen, counts.parsed + counts.skipped);
@@ -313,7 +315,7 @@ test("gmailScrapeCounts: the tally is counts-only -- no content can leak into th
   // the function never echoes its input, so no name, address, id or message text can ride into the diag.
   const counts = tally(["parsed", "sensitive@example.com", "Re: secret subject"]);
   assert.deepEqual(Object.keys(counts).sort(), [
-    "parsed", "seen", "skipped", "skipped_malformed_row", "skipped_no_subject_or_sender",
+    "parsed", "seen", "skipped", "skipped_draft", "skipped_malformed_row", "skipped_no_subject_or_sender",
   ]);
   Object.values(counts).forEach(function (v) { assert.equal(typeof v, "number"); });
   assert.equal(counts.seen, 3);
@@ -321,7 +323,7 @@ test("gmailScrapeCounts: the tally is counts-only -- no content can leak into th
 });
 
 test("gmailScrapeCounts: empty, missing, or non-array input is safe and never throws", () => {
-  const zero = { seen: 0, parsed: 0, skipped: 0, skipped_no_subject_or_sender: 0, skipped_malformed_row: 0 };
+  const zero = { seen: 0, parsed: 0, skipped: 0, skipped_no_subject_or_sender: 0, skipped_malformed_row: 0, skipped_draft: 0 };
   assert.deepEqual(tally([]), zero);
   assert.deepEqual(tally(undefined), zero);
   assert.deepEqual(tally(null), zero);
@@ -334,7 +336,7 @@ test("gmailCountOutcome: folds a row in place and returns the same object (no pe
   assert.equal(same, counts, "increments the caller's object in place rather than allocating");
   gmailCountOutcome(counts, "no_subject_or_sender");
   assert.deepEqual(counts, {
-    seen: 2, parsed: 1, skipped: 1, skipped_no_subject_or_sender: 1, skipped_malformed_row: 0,
+    seen: 2, parsed: 1, skipped: 1, skipped_no_subject_or_sender: 1, skipped_malformed_row: 0, skipped_draft: 0,
   });
 });
 

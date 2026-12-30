@@ -6,8 +6,9 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from bento.eml import IngestMessage, html_to_text, list_attachments, parse_date_utc, parse_eml
 from bento.emoji import demojize_to_unicode, normalize_reactions
@@ -19,7 +20,10 @@ from ._constants import (
     _ENUM_PENDING_SQL_ALL,
     _SLACK_TO_HANDLE_RE,
     GMAIL_FOLDER_CHECK_MAX,
+    GMAIL_GHOST_CHECK_MAX,
+    GMAIL_GHOST_MIN_AGE,
     GMAIL_REMINDER_SENDER,
+    GMAIL_TRASH_KEEPS,
 )
 from ._rows import (
     _CHAT_SOURCES,
@@ -1021,6 +1025,62 @@ class MessagesMixin(_Base):
                 removed += 1
             self._conn.commit()
         return removed
+
+    def gmail_ghost_candidates(self, account: str, floor: str | None = None) -> list[dict[str, Any]]:
+        """Up to GMAIL_GHOST_CHECK_MAX of ``account``'s own stored messages that may be a draft Gmail no longer
+        has, former drafts first: [{id, thread, draft}]. Bento once took a draft for sent mail when it read one
+        off a list row (a2821), and those rows carry no mark, so any other message of his own that no read has
+        shown is asked about too. Only within the sync window, which the reads cover, and only while it is
+        younger than Gmail's 30 days in Trash, so mail Gmail purged by itself is never in question. Nothing
+        newer than 10 minutes: Gmail's search may not have it yet. A look is not proof: see
+        remove_gmail_ghosts."""
+        now = datetime.now(UTC)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, thread_id, former_draft FROM messages"
+                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(account)"
+                " AND message_id NOT LIKE 'gmail:derived:%' AND thread_id NOT LIKE 'gmail:derived:%'"
+                " AND COALESCE(NULLIF(ts_utc, ''), received_at) < ?"
+                " AND (former_draft = 1 OR COALESCE(NULLIF(ts_utc, ''), received_at) >= ?)"
+                " AND message_id NOT IN (SELECT ml.message_id FROM message_labels ml"
+                "   JOIN labels l ON l.id = ml.label_id WHERE l.path = 'Drafts')"
+                " ORDER BY former_draft DESC, COALESCE(NULLIF(ts_utc, ''), received_at) DESC",
+                (
+                    account,
+                    (now - GMAIL_GHOST_MIN_AGE).isoformat(),
+                    max(floor or "", (now - GMAIL_TRASH_KEEPS).isoformat()),
+                ),
+            ).fetchall()
+        found = []
+        for row in rows:
+            hex_id = str(row["message_id"]).removeprefix("gmail:")
+            if hex_id not in self._gmail_shown:
+                thread = str(row["thread_id"]).removeprefix("gmail:")
+                found.append({"id": hex_id, "thread": thread, "draft": bool(row["former_draft"])})
+        return found[:GMAIL_GHOST_CHECK_MAX]
+
+    def note_gmail_shown(self, hex_ids: Iterable[str]) -> None:
+        """Gmail showed these as real mail, so they aren't asked about again while Bento runs, and one that was
+        a draft is mail now."""
+        shown = set(hex_ids) - self._gmail_shown
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE messages SET former_draft = 0 WHERE message_id = ? AND former_draft = 1",
+                [(f"gmail:{hex_id}",) for hex_id in shown],
+            )
+            self._conn.commit()
+        self._gmail_shown |= shown
+
+    def remove_gmail_ghosts(self, account: str, hex_ids: list[str], floor: str | None = None) -> int:
+        """Remove the messages Gmail was asked about and no longer has (``hex_ids``). Only ones Bento would still
+        ask about, whatever the ids say. Returns how many were removed."""
+        ghosts = [g for g in self.gmail_ghost_candidates(account, floor) if g["id"] in hex_ids]
+        with self._lock:
+            for ghost in ghosts:
+                self._delete_message_rows_locked(f"gmail:{ghost['id']}")
+                self._mark_thread_departed_locked(f"gmail:{ghost['thread']}", account)
+            self._conn.commit()
+        return len(ghosts)
 
     def _collapse_derived_duplicates(
         self, message: IngestMessage, account: str, from_address: str, subject: str

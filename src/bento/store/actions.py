@@ -506,7 +506,8 @@ class ActionsMixin(_Base):
         """Put every Gmail message the account itself sent in its Sent folder: Gmail's Sent is mail
         from the account's own address. A Gmail DRAFT is also from the account's own address but is
         not sent mail, so a message carrying the reserved Drafts label (set by the drafts sweep) is
-        excluded -- a draft belongs in Drafts, never Sent. Add-only, since sent mail stays sent.
+        excluded -- a draft belongs in Drafts, never Sent -- and so is one that was a draft until lately
+        (see gmail_ghost_candidates). Add-only, since sent mail stays sent.
         Returns how many messages gained it."""
         if "@" not in account:
             return 0  # no address to match: a blank sender must not read as the account's own
@@ -518,7 +519,7 @@ class ActionsMixin(_Base):
             added = self._conn.execute(
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
                 " SELECT message_id, ? FROM messages"
-                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?)"
+                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?) AND former_draft = 0"
                 " AND message_id NOT IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
                 (label_id, account, account, drafts_id if drafts_id is not None else -1),
             ).rowcount
@@ -536,8 +537,9 @@ class ActionsMixin(_Base):
         page-through. The seen ids ARE that account's current Gmail drafts: within the window
         ``floor``, link exactly those rows to the Drafts label and unlink every OTHER in-window row
         of this account from it -- a draft sent or discarded in Gmail leaves the folder on the next
-        sweep. Drafts is a reserved folder label pre-registered with a gmail source, so (unlike
-        set_label_truth, which refuses reserved paths) this owns it directly. An EMPTY confirmed set
+        sweep, and is remembered as a former draft until Gmail says what became of it. Drafts is a
+        reserved folder label pre-registered with a gmail source, so (unlike set_label_truth, which
+        refuses reserved paths) this owns it directly. An EMPTY confirmed set
         clears the folder (every draft gone). A draft that slipped into Sent (its own address) is
         pulled out of Sent as it is claimed here, so a message is never in both. Returns
         (added, removed). The caller gates on complete:true; floor is required."""
@@ -560,6 +562,12 @@ class ActionsMixin(_Base):
                 " AND m.message_id IN (SELECT mid FROM _drafts_truth)",
                 [label_id, account, source, floor],
             ).rowcount
+            self._conn.execute(
+                "UPDATE messages SET former_draft = message_id NOT IN (SELECT mid FROM _drafts_truth)"
+                " WHERE account = ? AND source = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                " AND message_id IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
+                (account, source, floor, label_id),
+            )
             removed = self._conn.execute(
                 "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
                 " SELECT m.message_id FROM messages m"

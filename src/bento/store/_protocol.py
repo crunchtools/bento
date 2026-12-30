@@ -21,6 +21,7 @@ class StoreProtocol(Protocol):
     _lock: threading.Lock
     _display_tz: tzinfo
     _fts: bool
+    _gmail_shown: set[str]
     _path: str
 
     def _clear_thread_level_summaries(self) -> None: ...

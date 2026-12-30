@@ -1630,6 +1630,67 @@ def test_drafts_truth_fills_the_drafts_folder_and_keeps_them_out_of_sent(store: 
     assert _labelled(store, "Drafts") == ["Draft one"]
 
 
+def _own_mail(store: Store, *hex_ids: str, minutes_ago: int = 60, thread: str = "a1") -> None:
+    ts = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).timestamp()
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="You@example.com",
+                subject=h,
+                source_message_id=h,
+                source_thread_id=thread,
+                ts=ts,
+            )
+            for h in hex_ids
+        ],
+    )
+    store.label_own_mail_sent("you@example.com")
+
+
+def _ghosts(store: Store, floor: str | None = None) -> list[tuple[str, bool]]:
+    return [(g["id"], g["draft"]) for g in store.gmail_ghost_candidates("you@example.com", floor)]
+
+
+def test_a_draft_that_left_gmail_is_never_sent_and_goes_once_gmail_confirms(store: Store) -> None:
+    me = "you@example.com"
+    _own_mail(store, "d1", "d2")
+    store.set_drafts_truth(me, "gmail", {"d1", "d2"}, floor=_DRAFTS_FLOOR)
+    store.set_drafts_truth(me, "gmail", set(), floor=_DRAFTS_FLOOR)  # one discarded, one sent under its own id
+    assert store.label_own_mail_sent(me) == 0
+    assert _labelled(store, "Sent") == []
+    assert sorted(_ghosts(store)) == [("d1", True), ("d2", True)]
+    store.note_gmail_shown(["d2"])
+    assert store.label_own_mail_sent(me) == 1
+    assert _labelled(store, "Sent") == ["d2"]
+    assert store.remove_gmail_ghosts(me, ["d1", "d2"]) == 1  # d2 is mail, whatever the request says
+    assert [m.subject for m in store.get_thread("gmail:a1").messages] == ["d2"]
+
+
+def test_a_draft_that_comes_back_is_a_draft_again(store: Store) -> None:
+    _own_mail(store, "d1")
+    for seen in ({"d1"}, set(), {"d1"}):
+        store.set_drafts_truth("you@example.com", "gmail", seen, floor=_DRAFTS_FLOOR)
+    assert _ghosts(store) == [] and _labelled(store, "Drafts") == ["d1"]
+
+
+def test_only_his_own_recent_unseen_mail_is_ever_in_question(store: Store) -> None:
+    me, day = "you@example.com", 24 * 60
+    _own_mail(store, "ab")  # what the row reader left behind: labelled Sent, no other mark
+    _own_mail(store, "c1", minutes_ago=5)  # Gmail's search may not list it yet
+    _own_mail(store, "c2", minutes_ago=29 * day + 60)  # Gmail may have emptied it from Trash by itself
+    _own_mail(store, "c3")
+    store.note_gmail_shown(["c3"])
+    other = IngestMessage(source="gmail", from_address="ann@example.com", source_message_id="c4", source_thread_id="a1")
+    unread = IngestMessage(source="gmail", from_address=me, subject="no Gmail id")
+    store.upsert_messages(me, [other, unread])
+    assert _ghosts(store) == [("ab", False)]
+    assert _ghosts(store, floor=datetime.now(UTC).isoformat()) == []  # outside what the reads cover
+    assert store.remove_gmail_ghosts(me, ["ab", "c1", "c2", "c3", "c4"]) == 1
+    assert store.remove_gmail_ghosts("ann@example.com", ["c3"]) == 0
+
+
 def test_set_drafts_truth_pulls_a_draft_back_out_of_sent(store: Store) -> None:
     from bento.eml import IngestMessage
 

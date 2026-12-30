@@ -320,26 +320,30 @@ async function postRows(account, rows, labelTruth, drafts) {
 }
 
 // Tell Bento which of Spam, Trash and Sent Gmail has each message in, and which are snooze reminders rather
-// than mail, off the labels every read of this sweep carried. Then look up the few it is unsure of and tell
-// it those too.
+// than mail, off the labels every read of this sweep carried. Then look up the few it is unsure of, and the
+// ones that look like a draft Gmail no longer has, and tell it those too.
 async function postFolders(account, tabId, reads) {
-  const post = async (folders, reminders) => {
+  const post = async (fields) => {
     const res = await bentoFetch(GMAIL_FOLDERS_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ account: account, folders: folders, reminders: reminders })
+      body: JSON.stringify(Object.assign({ account: account }, fields))
     });
     return res.ok ? res.json() : {};
   };
   const good = reads.filter((r) => r.ok);
-  const first = await post(Object.assign({}, ...good.map((r) => r.folders || {})), good.flatMap((r) => r.reminders || []));
+  const first = await post({ folders: Object.assign({}, ...good.map((r) => r.folders || {})),
+    reminders: good.flatMap((r) => r.reminders || []) });
   const check = Array.isArray(first.check) ? first.check : [];
   const suspects = Array.isArray(first.reminders) ? first.reminders : [];
   const looked = check.length || suspects.length
     ? await readListInTab(tabId, "BENTO_READ_MESSAGES", 0, { ids: check, reminders: suspects }) : {};
-  const second = looked.folders ? await post(looked.folders, looked.reminders || []) : {};
+  const ghosts = Array.isArray(first.ghosts) ? first.ghosts : [];
+  const sought = ghosts.length ? await readListInTab(tabId, "BENTO_FIND_GONE", 0, { suspects: ghosts }) : {};
+  const second = looked.folders || sought.gone ? await post({ folders: looked.folders || {},
+    reminders: looked.reminders || [], gone: sought.gone || [], here: sought.here || [] }) : {};
   workerDiag("gmail-folders", { account: account, changed: (first.changed || 0) + (second.changed || 0),
-    checked: Object.keys(looked.folders || {}).length });
+    checked: Object.keys(looked.folders || {}).length, sought: ghosts.length, gone: (sought.gone || []).length });
 }
 
 function workerDiag(type, fields) {

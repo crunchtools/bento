@@ -40,6 +40,8 @@ class StoreBase(_Base):
         if self._path != ":memory:":
             Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
+        self._gmail_shown: set[str] = set()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -112,6 +114,8 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE messages ADD COLUMN body_misses INTEGER NOT NULL DEFAULT 0")
         if "photos" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN photos TEXT NOT NULL DEFAULT ''")
+        if "former_draft" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN former_draft INTEGER NOT NULL DEFAULT 0")
         if "files_only" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN files_only INTEGER NOT NULL DEFAULT 0")
             # Mail with files but no text used to be thrown away as unreadable: ask for all of those once more.

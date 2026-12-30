@@ -8,6 +8,7 @@ import copy
 import json
 import re
 import ssl
+from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -1381,8 +1382,36 @@ def test_gmail_folders_follow_gmails_labels_not_the_page_a_row_was_listed_on(app
     # Gmail showed neither of these, so neither moves; only the doubtful Sent one is worth a lookup.
     assert paths("c1") == {"Sent", "Trash"} and paths("b1") == {"Sent"}
     assert reply["check"] == ["b1"]
-    assert post("/api/gmail-folders", folders={"b1": []}) == {"changed": 1, "check": [], "reminders": []}
+    assert post("/api/gmail-folders", folders={"b1": []}) == {
+        "changed": 1,
+        "check": [],
+        "reminders": [],
+        "ghosts": [],
+    }
     assert paths("b1") == set()
+
+
+def test_a_stored_draft_goes_only_once_gmail_no_longer_has_it(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def post(**payload: object) -> dict:
+        r = app.handle("POST", "/api/gmail-folders", None, json.dumps({"account": me, **payload}).encode())
+        assert r.status == 200
+        return json.loads(r.body)
+
+    ts = datetime.now(UTC).timestamp() - 3600
+    row = {"source_thread_id": "a1", "from_address": me, "ts": ts}
+    rows = [{**row, "source_message_id": h, "subject": h} for h in ("a1", "bad", "a2")]
+    batch = json.dumps({"account": me, "source": "gmail", "messages": rows}).encode()
+    assert app.handle("POST", "/api/ingest", None, batch).status == 200
+
+    first = post(folders={"a1": ["Sent"]})
+    assert sorted(g["id"] for g in first["ghosts"]) == ["a2", "bad"]
+    assert {g["thread"] for g in first["ghosts"]} == {"a1"}
+    assert post(folders={}, gone=["bad", 7], here=["a2"])["ghosts"] == []
+    assert [m.subject for m in store.get_thread("gmail:a1").messages] == ["a1", "a2"]
+    assert post(folders={}, gone=["a1", "a2"])["ghosts"] == []  # both seen: nothing to remove
+    assert len(store.get_thread("gmail:a1").messages) == 2
 
 
 def test_stored_snooze_reminders_go_only_once_gmail_confirms_them(app: BentoApp) -> None:

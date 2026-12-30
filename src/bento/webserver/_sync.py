@@ -28,6 +28,7 @@ from ._helpers import (
     _raw_source_labels,
     _resolve_chat_removal_floor,
     _str_param,
+    _strings,
 )
 
 if TYPE_CHECKING:
@@ -415,8 +416,10 @@ class SyncMixin(_Base):
         """Which of Spam, Trash and Sent Gmail has each message in, from a full read:
         {account, folders: {message hex: [folder, ...]}, reminders: [message hex, ...]}, where reminders
         are the ones Gmail labels as snooze reminders, which are not mail and are taken out. Replies
-        {changed, check, reminders}: check lists messages whose folder is in doubt and wasn't covered, and
-        reminders ones that look like a reminder, for the extension to look up and post back."""
+        {changed, check, reminders, ghosts}: check lists messages whose folder is in doubt and wasn't covered,
+        reminders ones that look like a reminder, and ghosts his own that may be a draft Gmail no longer has,
+        for the extension to look up. It posts those back too: gone for the ones Gmail no longer has, which are
+        removed, and here for the ones it does."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -425,15 +428,21 @@ class SyncMixin(_Base):
         if not isinstance(account, str) or not account or not isinstance(raw_folders, dict):
             return _json(400, {"error": "account and folders are required"}, origin)
         folders = {hex_id: names for hex_id, names in raw_folders.items() if isinstance(names, list)}
-        changed, check = self._store.set_gmail_folders(account, folders, floor=self._window_since_for(account))
+        floor = self._window_since_for(account)
+        changed, check = self._store.set_gmail_folders(account, folders, floor=floor)
+        here = [hex_id for hex_id, names in folders.items() if "Sent" in names] + _strings(parsed.get("here"))
+        self._store.note_gmail_shown(here)
         log.info("gmail folders: %d change(s) from %d message(s), %d to check", changed, len(folders), len(check))
-        raw_reminders = parsed.get("reminders")
-        confirmed = [h for h in raw_reminders if isinstance(h, str)] if isinstance(raw_reminders, list) else []
-        removed = self._store.remove_gmail_reminders(account, confirmed)
+        removed = self._store.remove_gmail_reminders(account, _strings(parsed.get("reminders")))
         candidates = self._store.gmail_reminder_candidates(account)
         if removed or candidates:
             log.info("gmail reminders: removed %d, %d more to confirm", removed, len(candidates))
-        return _json(200, {"changed": changed, "check": check, "reminders": candidates}, origin)
+        removed = self._store.remove_gmail_ghosts(account, _strings(parsed.get("gone")), floor=floor)
+        ghosts = self._store.gmail_ghost_candidates(account, floor=floor)
+        if removed or ghosts:
+            log.info("gmail former drafts: removed %d, %d more to confirm", removed, len(ghosts))
+        reply = {"changed": changed, "check": check, "reminders": candidates, "ghosts": ghosts}
+        return _json(200, reply, origin)
 
     def _diag(self, origin: str | None, body: bytes) -> Response:
         """Accept a small privacy-safe diagnostics report from the extension (no message
