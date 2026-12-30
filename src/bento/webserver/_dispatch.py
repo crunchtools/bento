@@ -238,7 +238,7 @@ class AppBase(_Base):
             "/api/models": lambda: self._api_models(query),
             "/api/folders": self._api_folders,
             "/api/drafts": lambda: _json(200, {"drafts": self._store.list_drafts()}),
-            "/api/messenger/recipients": self._messenger_recipients,
+            "/api/messenger/recipients": lambda: self._messenger_recipients(query),
             "/api/accounts": self._api_accounts,
             "/api/labels": self._api_labels,
             "/api/settings": self._api_settings,

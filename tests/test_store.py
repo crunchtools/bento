@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -347,6 +348,49 @@ def test_slack_scrape_never_overwrites_api_resolved_name(store: Store) -> None:
     assert detail.messages[0].to == "Max Placeholder, me"  # to-line preserved
 
 
+def test_linkedin_row_reingest_rewrites_attribution(store: Store) -> None:
+    # The a2820 direction leftover: a LinkedIn list row stored BEFORE the self-fix carried a from_name that
+    # was the joined participant list (with Scott) and a to-line that named Scott. Re-observing the same row
+    # with the corrected attribution -- the actual sender, Scott excluded -- must REWRITE it in place, not be
+    # pinned by the merge rule (which kept any stored non-empty name for a non-gmail source, an insert-or-
+    # ignore on attribution). LinkedIn names are never from_name_sourced (observed, not API-resolved).
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="linkedin",
+                source_message_id="L2-abc_h1",
+                source_thread_id="2-abc",
+                from_name="Ned Porter, Scott McCarty",  # the buggy joined list
+                to="me",
+                subject="Ned Porter, Scott McCarty",
+                snippet="see you then",
+                ts=1_700_000_000.0,
+            )
+        ],
+    )
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(
+                source="linkedin",
+                source_message_id="L2-abc_h1",
+                source_thread_id="2-abc",
+                from_name="Ned Porter",  # corrected: the actual sender, Scott excluded
+                to="Ned Porter",
+                subject="see you then",
+                snippet="see you then",
+                ts=1_700_000_000.0,
+            )
+        ],
+    )
+    detail = store.get_thread("linkedin:2-abc")
+    assert detail is not None
+    assert detail.messages[0].from_name == "Ned Porter"  # the corrected sender wins
+    assert detail.messages[0].to == "Ned Porter"  # Scott no longer on the to-line
+    assert "Scott McCarty" not in (detail.title or "")  # and the thread title is the counterpart only
+
+
 def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
     # Grid refuses conversations.members, so a group-DM member known only by the handle in the
     # conversation's "mpdm-" name arrives as "@handle". The server names it from mail it has seen
@@ -484,7 +528,13 @@ def test_update_settings_merges_and_persists(store: Store) -> None:
     store.update_settings({"model": {"project": "p1"}, "sync_interval_seconds": 60})
     settings = store.get_settings()
     # siblings untouched
-    assert settings["sources"] == {"gmail": False, "slack": True, "messages": True, "messenger": True}
+    assert settings["sources"] == {
+        "gmail": False,
+        "slack": True,
+        "messages": True,
+        "messenger": True,
+        "linkedin": True,
+    }
     assert settings["model"]["project"] == "p1"
     assert settings["model"]["backend"] == "vertex"  # default kept
     assert settings["sync_interval_seconds"] == 60
@@ -3868,3 +3918,398 @@ def test_slack_says_whose_reaction_it_is(store: Store) -> None:
     assert _slack_reactions(store, ts) == [{"emoji": "❤️", "count": 1}]
     _slack_reactable(store, "D1", ts, reactions="", reactions_read=True)
     assert _slack_reactions(store, ts) == []
+
+
+# ---- LinkedIn: a two-way source, modelled on messenger (and slack for always-queued) (a2820) ------------
+_LI_TID = "linkedin:2-abc"
+_LI_CID = "2-abc"
+
+
+def _li_bubble(
+    mid: str = "m1",
+    *,
+    cid: str = _LI_CID,
+    own: bool = False,
+    unread: bool = False,
+    reactions: str = "",
+    reactions_read: bool = False,
+    chip: str = "DM",
+    snippet: str = "see you then",
+    ts: float = 1_700_000_000.0,
+) -> IngestMessage:
+    """A real LinkedIn bubble (prefix 'M'), the open-conversation shape."""
+    return IngestMessage(
+        source="linkedin",
+        source_message_id=f"M{cid}_{mid}",
+        source_thread_id=cid,
+        from_name="me" if own else "Ned Porter",
+        from_address="self" if own else "",
+        to="Ned Porter",
+        chip=chip,
+        subject=snippet,
+        snippet=snippet,
+        body_text=snippet,
+        unread=unread,
+        reactions=reactions,
+        reactions_read=reactions_read,
+        ts=ts,
+    )
+
+
+def _li_list(
+    mid: str = "h1",
+    *,
+    cid: str = _LI_CID,
+    from_name: str = "Ned Porter",
+    to: str = "Ned Porter",
+    chip: str = "DM",
+    snippet: str = "see you then",
+    ts: float = 1_700_000_000.0,
+    unread: bool = False,
+    from_address: str = "",
+    source: str = "linkedin",
+) -> IngestMessage:
+    """A LinkedIn conversation list-preview row (prefix 'L')."""
+    return IngestMessage(
+        source=source,
+        unread=unread,
+        from_address=from_address,
+        source_message_id=f"L{cid}_{mid}",
+        source_thread_id=cid,
+        from_name=from_name,
+        to=to,
+        chip=chip,
+        subject=snippet,
+        snippet=snippet,
+        body_text=snippet,
+        ts=ts,
+    )
+
+
+def _li_reactions(store: Store, mid: str = "m1") -> list[dict[str, object]]:
+    detail = store.get_thread(_LI_TID)
+    assert detail is not None
+    by_id = {m.message_id: m for m in detail.messages}
+    return list(by_id[f"linkedin:M{_LI_CID}_{mid}"].reactions)
+
+
+# item 1 -- drafts
+def test_linkedin_draft_source_is_kept(store: Store) -> None:
+    # A LinkedIn reply rides the shared draft/outbox queue: create_draft keeps source="linkedin" rather than
+    # coercing it to gmail, so the send routes to the LinkedIn tab.
+    draft = store.create_draft(account="linkedin", source="linkedin", kind="reply", thread_id=_LI_TID, body="ok")
+    assert draft["source"] == "linkedin"
+
+
+def test_linkedin_send_timeout_hint_names_linkedin(store: Store) -> None:
+    draft = store.create_draft(account="linkedin", source="linkedin", kind="reply", thread_id=_LI_TID, body="ok")
+    failed = store.complete_send(draft["id"], ok=False, error="no report; check whether it was sent before retrying")
+    assert failed is not None
+    assert failed["result"].endswith("check LinkedIn before retrying")
+
+
+def test_linkedin_send_must_name_an_existing_conversation(store: Store) -> None:
+    # A name is not an identity on LinkedIn, so a send with no thread_id is refused on the single send path --
+    # nothing can bypass the web's own check (a2820).
+    draft = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id="", body="hi")
+    refused = store.send_draft(draft["id"], store.arm_draft(draft["id"]) or "")
+    assert refused is not None and "refused" in refused
+    # Nor may it go into another service's thread (a From switched mid-compose).
+    crossed = store.create_draft(account="linkedin", source="linkedin", kind="compose", thread_id="messenger:9")
+    refused = store.send_draft(crossed["id"], store.arm_draft(crossed["id"]) or "")
+    assert refused is not None and "refused" in refused
+    # The same draft with a thread sends fine.
+    into = store.create_draft(account="linkedin", source="linkedin", kind="reply", thread_id=_LI_TID, body="hi")
+    ok = store.send_draft(into["id"], store.arm_draft(into["id"]) or "")
+    assert ok is not None and "refused" not in ok and ok["state"] == "queued"
+
+
+# item 2 -- react
+def test_linkedin_reactions_set() -> None:
+    from bento.models import LINKEDIN_REACTIONS
+
+    assert LINKEDIN_REACTIONS == ("👍", "❤", "👏", "😂", "😮", "😊")  # bare U+2764
+
+
+def test_linkedin_react_is_always_queued_and_optimistic(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    summary = store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
+    assert summary is not None
+    assert summary["state"] == "queued"  # like Slack: always queued, no mirror toggle, never dry-run
+    assert any(r["emoji"] == "👍" and r.get("mine") for r in _li_reactions(store))
+
+
+def test_linkedin_react_keeps_his_other_reactions_like_slack(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍")
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "❤")  # a second of his own stays (one person, several)
+    mine = {r["emoji"] for r in _li_reactions(store) if r.get("mine")}
+    assert mine == {"👍", "❤"}
+
+
+def test_linkedin_react_rejects_unknown_emoji_and_preview_rows(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1"), _li_list("h1")])
+    assert store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "🤯") is None  # not an offered reaction
+    assert store.queue_messenger_react(_LI_TID, f"L{_LI_CID}_h1", "👍") is None  # a preview row has no bubble
+
+
+def test_linkedin_authoritative_read_governs_ownership_like_slack(store: Store) -> None:
+    # A row read authoritatively (reactions_read) is the truth including whose is "mine", same as slack.
+    store.upsert_messages(
+        "linkedin",
+        [_li_bubble("m1", reactions='[{"emoji":"👍","count":2,"mine":true}]', reactions_read=True)],
+    )
+    assert _li_reactions(store) == [{"emoji": "👍", "count": 2, "mine": True}]
+    # A later authoritative read with the emoji gone clears it (the read wins).
+    store.upsert_messages("linkedin", [_li_bubble("m1", reactions="", reactions_read=True)])
+    assert _li_reactions(store) == []
+
+
+# item 3 -- perform_action
+def test_linkedin_archive_unarchive_apply_locally_and_queue(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    arch = store.perform_action("archive", _LI_TID)
+    assert arch is not None and arch["state"] == "queued"
+    un = store.perform_action("unarchive", _LI_TID)
+    assert un is not None and un["state"] == "queued"
+
+
+def test_linkedin_mute_unmute_are_allowed_and_queued(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    assert store.perform_action("mute", _LI_TID)["state"] == "queued"
+    assert store.perform_action("unmute", _LI_TID)["state"] == "queued"
+
+
+def test_linkedin_read_unread_queue_only_when_changed_and_only_latest(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1", unread=True)])
+    # read changes something -> queued; a second read changes nothing -> local (share Slack's rule).
+    assert store.perform_action("read", _LI_TID)["state"] == "queued"
+    assert store.perform_action("read", _LI_TID)["state"] == "local"
+    # unread then read: only the latest stays queued.
+    store.perform_action("unread", _LI_TID)
+    store.perform_action("read", _LI_TID)
+    queued = [p for p in store.pending_actions("linkedin") if p["action"] in ("read", "unread")]
+    assert len(queued) == 1 and queued[0]["action"] == "read"
+
+
+@pytest.mark.parametrize("source", ["linkedin", "messages"])
+def test_the_list_row_decides_unread_for_the_whole_chat(store: Store, source: str) -> None:
+    thread_id = f"{source}:{_LI_CID}"
+    store.update_settings({"messages_mirror": {"enabled": True, "dry_run": False}})
+
+    def lit() -> int:
+        sql = "SELECT MAX(unread) FROM messages WHERE thread_id = ?"
+        return int(store._conn.execute(sql, (thread_id,)).fetchone()[0])
+
+    def scrape(*, unread: bool) -> None:
+        row = _li_list("h1", from_name="me", from_address="self", unread=unread, source=source)
+        store.upsert_messages(source, [row])
+
+    def land() -> None:
+        store._conn.execute("UPDATE actions SET state = 'done' WHERE thread_id = ?", (thread_id,))
+
+    scrape(unread=False)
+    store.upsert_messages(source, [replace(_li_bubble("m1"), source=source)])
+    # He marks it unread, though the last line is his. A look before the site has the mark doesn't undo it.
+    store.perform_action("unread", thread_id)
+    scrape(unread=False)
+    assert lit() == 1
+    land()
+    scrape(unread=True)
+    assert lit() == 1
+    # He reads it on his phone: the message underneath goes read with the list row.
+    scrape(unread=False)
+    assert lit() == 0
+    # A read mark on its way isn't undone by a look that still sees it unread.
+    scrape(unread=True)
+    store.perform_action("read", thread_id)
+    scrape(unread=True)
+    assert lit() == 0
+
+
+def test_linkedin_delete_is_refused_unless_confirmed(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    assert store.perform_action("delete", _LI_TID) is None  # irreversible -> refused without the confirm
+    armed = store.perform_action("delete", _LI_TID, confirm_live=True)
+    assert armed is not None and armed["state"] == "queued"
+
+
+def test_linkedin_trash_and_spam_are_refused(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    assert store.perform_action("trash", _LI_TID) is None  # LinkedIn has no Trash
+    assert store.perform_action("spam", _LI_TID) is None  # report it in LinkedIn's own Report/Block
+
+
+def test_linkedin_duplicate_queued_mirror_action_collapses(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    store.perform_action("archive", _LI_TID)
+    first = store.perform_action("mute", _LI_TID)
+    second = store.perform_action("mute", _LI_TID)  # a second mute while one's in flight collapses into it
+    assert first["id"] == second["id"]
+    mutes = [p for p in store.pending_actions("linkedin") if p["action"] == "mute"]
+    assert len(mutes) == 1
+
+
+# item 4 -- pending_actions payload
+def test_linkedin_pending_action_carries_source_and_thread_id(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    store.perform_action("archive", _LI_TID)
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "archive"]
+    assert entry["source"] == "linkedin"
+    assert entry["linkedin_thread_id"] == _LI_CID  # the conversation id, no "linkedin:" prefix
+
+
+def test_linkedin_pending_react_carries_its_payload(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    store.queue_messenger_react(_LI_TID, f"M{_LI_CID}_m1", "👍", remove=True)
+    [entry] = [p for p in store.pending_actions("linkedin") if p["action"] == "react"]
+    assert entry["source"] == "linkedin"
+    assert entry["linkedin_thread_id"] == _LI_CID
+    assert entry["source_message_id"] == f"M{_LI_CID}_m1"
+    assert entry["emoji"] == "👍"
+    assert entry["remove"] is True
+
+
+# item 5 -- recipients
+def test_linkedin_recipients_names_the_other_party_and_drops_sponsored(store: Store) -> None:
+    store.upsert_messages(
+        "linkedin",
+        [
+            _li_list("h1", cid="2-aaa", to="Ned Porter"),
+            _li_list("h2", cid="2-bbb", to="Dana Scully", chip="Group DM"),
+            _li_list("h3", cid="2-ccc", to="An Ad", chip="Sponsored"),  # an ad: excluded
+        ],
+    )
+    recs = store.messenger_recipients(source="linkedin")
+    by_name = {r["name"]: r for r in recs}
+    assert by_name["Ned Porter"]["thread_id"] == "linkedin:2-aaa"
+    assert "Dana Scully" in by_name
+    assert "An Ad" not in by_name  # Sponsored rows are left out
+    assert all(set(r.keys()) == {"name", "thread_id"} for r in recs)  # the simpler {name, thread_id} shape
+
+
+def test_linkedin_recipients_collapses_a_shared_name_to_no_thread(store: Store) -> None:
+    # Two conversations with the same name (case-insensitively) are ambiguous: the name is offered once with
+    # an empty thread_id so nothing is guessed.
+    store.upsert_messages(
+        "linkedin",
+        [_li_list("h1", cid="2-aaa", to="John Smith"), _li_list("h2", cid="2-bbb", to="john smith")],
+    )
+    recs = [r for r in store.messenger_recipients(source="linkedin") if r["name"].casefold() == "john smith"]
+    assert len(recs) == 1
+    assert recs[0]["thread_id"] == ""
+
+
+# item 6 -- preview hiding
+def test_linkedin_preview_row_stays_when_it_is_the_newest_line(store: Store) -> None:
+    # A new message known only from the list (its L row is newer than every bubble) must stay visible -- the
+    # old rule hid the L wherever any bubble existed, losing the new line (a2820).
+    store.upsert_messages("linkedin", [_li_bubble("m1", snippet="older", ts=1_700_000_000.0)])
+    store.upsert_messages("linkedin", [_li_list("h1", snippet="a brand new line", ts=1_700_100_000.0)])
+    detail = store.get_thread(_LI_TID)
+    assert detail is not None
+    assert any("new line" in (m.body_text or "") for m in detail.messages)  # the newer preview is shown
+
+
+def test_linkedin_preview_row_is_hidden_behind_an_equal_or_newer_bubble(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_list("h1", snippet="see you then", ts=1_700_000_000.0)])
+    store.upsert_messages("linkedin", [_li_bubble("m1", snippet="a real reply", ts=1_700_000_000.0)])
+    detail = store.get_thread(_LI_TID)
+    assert detail is not None
+    assert [m.message_id for m in detail.messages] == [f"linkedin:M{_LI_CID}_m1"]  # only the bubble
+
+
+def test_linkedin_preview_row_is_hidden_by_same_snippet_within_the_hour(store: Store) -> None:
+    store.upsert_messages("linkedin", [_li_list("h1", snippet="see you then", ts=1_700_003_000.0)])
+    store.upsert_messages("linkedin", [_li_bubble("m1", snippet="see you then", ts=1_700_000_000.0)])  # ~50 min earlier
+    detail = store.get_thread(_LI_TID)
+    assert detail is not None
+    assert [m.message_id for m in detail.messages] == [f"linkedin:M{_LI_CID}_m1"]  # same line -> preview hidden
+
+
+# item 7 -- chips
+def test_linkedin_chips_show_and_sponsored_stays_out_of_the_inbox(store: Store) -> None:
+    for chip in ("DM", "Group DM", "InMail", "Other"):
+        store.upsert_messages("linkedin", [_li_list(f"h-{chip}", cid=f"2-{chip}", chip=chip)])
+    rows = {r.thread_id: r for r in store.list_threads(inbox_only=False, source="linkedin")}
+    assert rows["linkedin:2-InMail"].chip == "InMail"  # the chip rides through to the list/header
+    assert rows["linkedin:2-Other"].chip == "Other"
+    # A Sponsored row is forced out of the inbox at ingest, even if it was previously in.
+    store.upsert_messages("linkedin", [_li_list("hs", cid="2-spon", chip="DM")])
+    store._conn.execute("UPDATE messages SET in_inbox = 1 WHERE thread_id = 'linkedin:2-spon'")
+    store._conn.commit()
+    store.upsert_messages("linkedin", [_li_list("hs", cid="2-spon", chip="Sponsored")])
+    row = store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = 'linkedin:2-spon'").fetchone()
+    assert int(row["in_inbox"]) == 0
+
+
+@pytest.mark.parametrize("source", ["linkedin", "messenger", "messages"])
+def test_the_thread_list_counts_a_message_and_its_preview_once(store: Store, source: str) -> None:
+    # Live: one message, held as its bubble and as the list's copy of it, read "Milo Sandberg, me 2" in the inbox
+    # while opening it showed one. The list row must agree with the open thread, for every scraped chat (a2820).
+    def row(
+        mid: str, *, who: str = "Milo Sandberg", text: str = "see you then", ts: float = 1_700_000_000.0
+    ) -> IngestMessage:
+        own = who == "me"
+        return IngestMessage(
+            source=source,
+            source_message_id=mid,
+            source_thread_id="c1",
+            from_name=who,
+            from_address="self" if own else "",
+            to="Milo Sandberg" if own else "me",
+            chip="DM",
+            subject=text,
+            snippet=text,
+            body_text=text + "\n" * mid.startswith("M"),
+            ts=ts,
+        )
+
+    def listed() -> tuple[int, tuple[str, ...]]:
+        [thread] = store.list_threads()
+        detail = store.get_thread(f"{source}:c1")
+        assert detail is not None
+        assert thread.message_count == detail.message_count == len(detail.messages)
+        return thread.message_count, thread.participants
+
+    store.upsert_messages(source, [row("Lc1_h1", who="Someone Stale"), row("Mc1_a")])
+    count, names = listed()
+    assert count == 1
+    assert not any("Someone" in name for name in names)  # the hidden preview names nobody
+    answer = {"who": "me", "text": "ok", "ts": 1_700_000_060.0}
+    store.upsert_messages(source, [row("Mc1_b", **answer), row("Lc1_h2", **answer)])  # the list shows it too
+    assert listed()[0] == 2
+
+
+@pytest.mark.parametrize("source", ["linkedin", "messages"])
+def test_the_thread_list_counts_a_new_line_known_only_from_its_preview(store: Store, source: str) -> None:
+    def row(mid: str, text: str, ts: float) -> IngestMessage:
+        return IngestMessage(
+            source=source, source_message_id=mid, source_thread_id="c1", from_name="Milo Sandberg", to="me", chip="DM",
+            subject=text, snippet=text, body_text=text, ts=ts,
+        )  # fmt: skip
+
+    store.upsert_messages(source, [row("Mc1_a", "older", 1_700_000_000.0), row("Lc1_h", "brand new", 1_700_100_000.0)])
+    [thread] = store.list_threads()
+    detail = store.get_thread(f"{source}:c1")
+    assert detail is not None
+    assert thread.message_count == len(detail.messages) == 2
+
+
+def test_older_linkedin_messages_collected_later_arrive_read_and_stay_out_of_the_inbox(store: Store) -> None:
+    # The history walk files pages of old messages long after the conversation was put away (a2820).
+    def row(mid: str, ts: float, **more: object) -> IngestMessage:
+        text = f"line {mid}"
+        return IngestMessage(
+            source="linkedin", source_message_id=mid, source_thread_id="c1", from_name="Milo Sandberg", to="me",
+            chip="DM", subject=text, snippet=text, body_text=text, ts=ts, **more,
+        )  # fmt: skip
+
+    store.upsert_messages("linkedin", [row("Lc1_h", 1_700_000_000.0), row("Mc1_new", 1_700_000_000.0)])
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, remove=False)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    store.upsert_messages("linkedin", [row(f"Mc1_{i}", 1_600_000_000.0 + i) for i in range(20)])
+    [thread] = store.list_threads()
+    assert (thread.message_count, thread.unread) == (21, False)
+    inbox = store._conn.execute("SELECT COUNT(*) FROM messages WHERE in_inbox = 1").fetchone()[0]
+    assert inbox == 0

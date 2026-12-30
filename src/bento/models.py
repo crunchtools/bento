@@ -97,6 +97,17 @@ MESSAGES_REACTIONS: tuple[str, ...] = ("👍", "❤", "😂", "😮", "😢", "�
 # stores Slack's own (this heart carries its variation selector). background.js names each one for Slack.
 SLACK_REACTIONS: tuple[str, ...] = ("👍", "❤️", "😂", "🎉", "👀", "✅")
 
+# The six Bento offers on a LinkedIn message, as the bare emoji (the heart is U+2764 with NO variation
+# selector). LinkedIn takes any emoji; linkedin-actions.js finds each of these in its quick row or emoji
+# keyboard. Kept in step with app-thread.js. Like Slack, one person may add several different reactions.
+LINKEDIN_REACTIONS: tuple[str, ...] = ("👍", "❤", "👏", "😂", "😮", "😊")
+
+# The one fixed LinkedIn account. Modelled on MESSENGER_ACCOUNT: a LinkedIn chat is private data,
+# personal BY DESIGN (always OpenRouter, never Vertex) and routes to the personal summary provider,
+# failing closed to NO AI when OpenRouter is unconfigured. The scraper (linkedin-content.js)
+# hard-codes this same account id.
+LINKEDIN_ACCOUNT = "linkedin"
+
 
 def personal_accounts(settings: dict[str, Any]) -> set[str]:
     """The allowlist of OpenRouter (personal) accounts, lower-cased. ``settings['openrouter_accounts']``
@@ -110,10 +121,10 @@ def personal_accounts(settings: dict[str, Any]) -> set[str]:
 
 def is_personal(address: str, settings: dict[str, Any]) -> bool:
     """True only when ``address`` is on the explicit personal allowlist -> OpenRouter-only, OR it is
-    the fixed Messages or Messenger account (texts and chats are personal by design). Every other
-    account (Red Hat, Slack, unknown, future) is False -> Vertex-only. Fail-closed."""
+    the fixed Messages, Messenger or LinkedIn account (texts and chats are personal by design). Every
+    other account (Red Hat, Slack, unknown, future) is False -> Vertex-only. Fail-closed."""
     addr = (address or "").strip().lower()
-    return addr in (MESSAGES_ACCOUNT, MESSENGER_ACCOUNT) or addr in personal_accounts(settings)
+    return addr in (MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT) or addr in personal_accounts(settings)
 
 
 def provider_for(address: str, settings: dict[str, Any]) -> str:

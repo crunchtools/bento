@@ -1,0 +1,1002 @@
+"use strict";
+
+// The real LinkedIn scripts (observer, reader, actions) together on a simulated messaging page: the structure is
+// the live page's, read on 2026-12-30, and the data has the shapes its own requests return. The clock is the test's.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const read = (name) => fs.readFileSync(path.join(__dirname, "../../extension/chrome", name), "utf8");
+const START = Date.UTC(2026, 11, 30, 15, 0, 0);
+const ME = "ACoAAself";
+const PAGE = 20; // messages LinkedIn gives at a time
+const MARKS = "bentoLinkedinSpans";
+
+// ---- Just enough of a page ----------------------------------------------------------------------------------
+function matches(el, selector) {
+  return selector.split(",").some((one) => {
+    const steps = one.trim().split(/\s+(?![^[]*\])/);
+    const fits = (node, step) => (step.match(/^[a-z]+|\.[\w-]+|\[[^\]]+\]/gi) || []).every((bit) => {
+      if (bit[0] === ".") return node.classList.contains(bit.slice(1));
+      if (bit[0] !== "[") return node.tag === bit;
+      const [, name, op, value] = bit.match(/^\[([\w-]+)(?:(\*?=)["']([^"']*)["'])?\]$/);
+      const has = name === "class" ? node.cls : node.attrs[name];
+      return has !== undefined && (!op || (op === "=" ? has === value : has.includes(value)));
+    });
+    if (!fits(el, steps.pop())) return false;
+    let up = el.parent;
+    while (steps.length) {
+      while (up && !fits(up, steps[steps.length - 1])) up = up.parent;
+      if (!up) return false;
+      steps.pop();
+      up = up.parent;
+    }
+    return true;
+  });
+}
+
+class El {
+  constructor(spec, attrs = {}, kids = [], on = {}) {
+    const [tag, ...classes] = spec.split(".");
+    Object.assign(this, { tag, cls: classes.join(" "), attrs, on, own: "", kids: [], parent: null, isConnected: true });
+    this.classList = { contains: (c) => this.cls.split(" ").includes(c) };
+    [].concat(kids).forEach((k) => (typeof k === "string" ? (this.own += k) : this.add(k)));
+  }
+  add(k) { k.parent = this; this.kids.push(k); return k; }
+  get textContent() { return this.own + this.kids.map((k) => k.textContent).join(" "); }
+  get offsetParent() { return this.attrs.hidden ? null : {}; }
+  get disabled() { return !!this.attrs.disabled; }
+  getAttribute(n) { return n === "class" ? this.cls : this.attrs[n] ?? null; }
+  matches(s) { return matches(this, s); }
+  contains(o) { return o === this || this.kids.some((k) => k.contains(o)); }
+  closest(s) { return matches(this, s) ? this : this.parent && this.parent.closest(s); }
+  querySelectorAll(s) { return this.kids.flatMap((k) => (matches(k, s) ? [k] : []).concat(k.querySelectorAll(s))); }
+  querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+  click() { if (this.on.click) this.on.click(); }
+  get parentElement() { return this.parent; }
+  get tagName() { return this.tag.toUpperCase(); }
+  focus() { if (this.on.focus) this.on.focus(); }
+  requestSubmit() { this.on.submit?.(); }
+  dispatchEvent(e) { return this.on[e.type] ? this.on[e.type](e) !== false : true; }
+}
+
+const person = (id, name) => ({ hostIdentityUrn: "urn:li:fsd_profile:" + id, participantType: { member: { distance: id === ME ? "SELF" : "DISTANCE_1",
+  firstName: { text: name.split(" ")[0] }, lastName: { text: name.split(" ").slice(1).join(" ") } } } });
+const convUrn = (cid) => `urn:li:msg_conversation:(urn:li:fsd_profile:${ME},${cid})`;
+const message = (cid, id, from, body, at, more) => ({ entityUrn: `urn:li:msg_message:(urn:li:fsd_profile:${ME},2-${id})`,
+  body: { text: body }, deliveredAt: at, sender: { hostIdentityUrn: "urn:li:fsd_profile:" + from }, conversation: { entityUrn: convUrn(cid) },
+  reactionSummaries: [], ...more });
+
+const PEOPLE = { ann: "Ann Archer", bob: "Bob Baker", cat: "Cat Cole" };
+
+function conversation(cid, who, last, more) {
+  return { entityUrn: convUrn(cid), unreadCount: 0, read: true, groupChat: who.length > 1, categories: ["INBOX", "PRIMARY_INBOX"],
+    conversationParticipants: [person(ME, "Scott McCarty"), ...who.map((w) => person(w, PEOPLE[w]))], messages: { elements: [last] }, ...more };
+}
+
+// Opens the page on 2-ann==. ``quirks`` turns on ways the real one can differ.
+async function openPage(quirks = {}) {
+  const at = (min) => START - min * 60000;
+  const threads = {
+    "2-ann==": [message("2-ann==", "a1", "ann", "Hello there", at(300)), message("2-ann==", "a2", ME, "Hi Ann", at(299))],
+    "2-bob==": [message("2-bob==", "b1", "bob", "Older note", at(900)), message("2-bob==", "b2", "bob", "Lunch?", at(200))],
+    "2-cat==": [message("2-cat==", "c1", "cat", "Are you free", at(100))]
+  };
+  const convs = {
+    "2-ann==": conversation("2-ann==", ["ann"], threads["2-ann=="][1]),
+    "2-bob==": conversation("2-bob==", ["bob"], threads["2-bob=="][1]),
+    "2-cat==": conversation("2-cat==", ["cat"], threads["2-cat=="][0], { unreadCount: 1, read: false })
+  };
+  if (quirks.unknown) delete convs[quirks.unknown].conversationParticipants;
+  const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], store: {}, listeners: [], heard: [], opened: [],
+    archived: {}, deleted: [], drafts: 0, focused: false, reactions: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
+  const location = { pathname: "/messaging/thread/2-ann==/", host: "www.linkedin.com", hostname: "www.linkedin.com", origin: "https://www.linkedin.com" };
+  const at_ = () => location.pathname.split("/")[3] || "";
+  const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
+
+  // -- drawing: the page is redrawn from its state whenever it is looked at
+  const el = (spec, attrs, kids, on) => new El(spec, attrs, kids, on);
+  page.box = el("div.msg-form__contenteditable", { contenteditable: "true", role: "textbox" });
+  page.box.on = { focus: () => { page.active = quirks.focusStolen ? null : page.box; }, keydown: (e) => { if (e.key !== "Enter" || quirks.enter === "dead" || quirks.button) return true; post(); return false; } };
+  const form = el("form.msg-form", {}, [page.box], { submit: () => { page.submits = (page.submits || 0) + 1; post(); } });
+  const quoteBar = form.add(el("div.quote"));
+  if (quirks.button) form.add(el("button.msg-form__send-button", {}, ["Send"], { click: () => post() }));
+  function post() {
+    const words = page.box.own;
+    const cid = at_();
+    if (!words || quirks.enter === "ignored") return;
+    page.box.own = quoteBar.own = "";
+    if (quirks.offline) return;
+    const id = "s" + ++page.drafts;
+    const made = message(cid, id, ME, words, page.now);
+    page.posted = (page.posted || []).concat({ cid, words, quoted: page.quoted });
+    (threads[cid] = threads[cid] || []).push(made);
+    later(600, () => { if (!quirks.silent) emit("created", { value: { ...made, sender: undefined } }); });
+  }
+  // Another chat open on the same page, as LinkedIn's floating Messaging window does it: the same parts under the
+  // same class names. Anything typed or pressed in it is a message or a change to the wrong person.
+  const floatBox = el("div.msg-form__contenteditable", { contenteditable: "true", role: "textbox" });
+  page.floatBox = floatBox;
+  const wrong = (what) => () => { (page.wrong = page.wrong || []).push(what); };
+  const floating = ({ cid, cls, blank }) => el("div" + cls, { role: "dialog" }, [
+    ...(blank ? [] : [Object.assign(el("div.msg-s-message-list", {}, threads[cid].map(bubble)), { on: { scroll: wrong("scroll") } }),
+      el("button.msg-thread-actions__control", { "aria-expanded": "false" }, [], { click: wrong("menu") }),
+      el("div.msg-thread-actions__dropdown-option", { role: "button" }, ["Archive"], { click: wrong("Archive") })]),
+    el("form.msg-form", {}, [floatBox, el("button.msg-form__send-button", {}, ["Send"], { click: wrong("Send") })], { submit: wrong("submit") }),
+    el("button", {}, ["👍"], { click: wrong("emoji") }), "delete", el("button", {}, ["Dismiss"], { click: wrong("Dismiss") })]);
+  Object.assign(floatBox.on, { focus: () => { page.active = floatBox; }, keydown: wrong("Enter") });
+  const bubble = (m) => {
+    const id = m.entityUrn;
+    const his = page.reactions[id] || "";
+    const item = el("div." + ["msg-s-event-listitem"].concat(m.sender.hostIdentityUrn.endsWith(ME) ? [] : "msg-s-event-listitem--other").join("."),
+      { "data-event-urn": id }, [el("p.msg-s-event-listitem__body", {}, [m.body.text])], { mouseover: () => { page.hovered = id; } });
+    const li = el("li", {}, [item]);
+    const toggle = (emoji) => () => { if (quirks.undone) later(3000, () => { page.reactions[id] = ""; }); if (!quirks.noReact) page.reactions[id] = page.reactions[id] === emoji ? "" : emoji; };
+    if (his) {
+      li.add(el("ul.msg-reactions-reaction-summary-presenter__container", {}, [
+        el("li.x__pill-container", {}, [el("button.x__pill.x__pill--viewer-reacted", {}, [his + " 1"], { click: toggle(his) })])]));
+    }
+    if (page.hovered === id) {
+      li.add(el("button", {}, ["👏"], { click: toggle("👏") }));
+      li.add(el("button.msg-reactions__entry-point", { "aria-label": "Open Emoji Keyboard", "aria-controls": "reaction-keyboard", "aria-expanded": String(page.keyboardOn === id) }, [], { click: () => {
+        page.keyboardOn = page.keyboardOn === id ? "" : id;
+        if (page.keyboardOn) page.reactWith = toggle;
+      } }));
+      li.add(el("button.msg-s-event-listitem__hover-action-button", { "aria-label": "Reply to Ann" }, [], { click: () => { page.quoted = m.body.text; quoteBar.own = m.body.text; } }));
+    }
+    return li;
+  };
+  const row = (cid) => {
+    const list = threads[cid];
+    const last = list[list.length - 1];
+    const name = page.rowText[cid]?.name || (convs[cid].conversationParticipants || []).slice(1).map((p) => p.participantType.member.firstName.text + " " + p.participantType.member.lastName.text).join(", ");
+    const shown = page.rowText[cid] || {};
+    const card = "msg-conversation-card__";
+    return el("li.msg-conversation-listitem", {}, [el("div.msg-conversation-listitem__link", {}, [
+      el("h3." + card + "participant-names", {}, [name]), el("p." + card + "message-snippet", {}, [shown.snippet || last.body.text]),
+      el("time." + card + "time-stamp", {}, [shown.time || "Dec 29"]), ...(shown.pill ? [el("span." + card + "pill", {}, [shown.pill])] : []),
+      ...(shown.unread ? [el("span." + card + "unread-count", {}, ["1"])] : [])], { click: () => go(cid) }),
+      // Every row has a menu of its own, under the same class names as the open conversation's.
+      el("button.msg-thread-actions__control", { "aria-expanded": String(page.rowMenu === cid) }, [], { click: () => { page.rowMenu = page.rowMenu === cid ? "" : cid; } }),
+      ...(page.rowMenu === cid ? ["Archive", "Mark as unread", "Mute", "Delete conversation"].map((words) =>
+        el("div.msg-thread-actions__dropdown-option", { role: "button" }, [words], { click: () => assert.fail("pressed " + words + " on a row in the list") })) : [])]);
+  };
+  const menu = () => {
+    const cid = at_();
+    const items = { "Move to Other": null, [page.archived[cid] ? "Unarchive" : "Archive"]: () => {
+        if (quirks.stuck) return;
+        page.archived[cid] = !page.archived[cid];
+        page.changedAt = page.now;
+        if (quirks.undone) later(3000, () => { page.archived[cid] = !page.archived[cid]; });
+        if (quirks.leaves) location.pathname = "/messaging/thread/2-bob==/";
+      },
+      "Mark as unread": () => { page.markedUnread = cid; }, Mute: () => { page.muted = cid; }, "Report / Block": () => assert.fail("pressed Report"),
+      "Delete conversation": () => { page.asking = true; } };
+    if (page.markedUnread === cid) { items["Mark as read"] = null; delete items["Mark as unread"]; }
+    return Object.entries(items).map(([words, press]) => el("div.msg-thread-actions__dropdown-option", { role: "button" }, [" " + words + "\n"],
+      { click: () => { page.pressed = words; page.menuOpen = false; if (press) press(); } }));
+  };
+  function body() {
+    const cid = at_();
+    const kids = [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), el("ul", {}, Object.keys(convs).filter((c) => !page.archived[c] && !page.unlisted[c]).map(row))];
+    const drawn = page.pane || cid; // the pane can still show the conversation before
+    const inside = [];
+    if (drawn && threads[drawn]) inside.push(Object.assign(el("div.msg-s-message-list", {}, drawnOf(drawn).map(bubble)), { scrollHeight: 900, scrollTop: 0, on: { scroll: () => scrolled(drawn, inside.find((e) => "scrollTop" in e).scrollTop) } }));
+    inside.push(form, el("button.msg-thread-actions__control", { "aria-expanded": String(!!page.menuOpen) }, [], { click: () => { page.menuOpen = !page.menuOpen; page.menuFilled = !page.hidden; },
+      transitionstart: (e) => { if (e.propertyName === "visibility" && e.bubbles && page.menuOpen) page.menuFilled = true; } }));
+    if (page.menuOpen && page.menuFilled) inside.push(...menu());
+    kids.push(el("div.msg-pane", {}, inside));
+    // One keyboard for every message: filled on first use, and hidden, not emptied, when it is shut.
+    if (page.reactWith && !page.emojis) page.emojis = ["👍", "❤️", "😂"].map((e) => el("li", {}, [el("button", {}, [e], { click: () => { page.reactWith(e)(); page.keyboardOn = ""; } })]));
+    kids.push(el("div", { id: "message-box-keyboard", "aria-hidden": "false" }, [el("button", {}, ["😂"], { click: wrong("emoji for the message box") })]),
+      el("div", { id: "reaction-keyboard", "aria-hidden": String(!page.keyboardOn) }, page.emojis || []));
+    if (page.asking) {
+      const answer = (yes) => () => { page.asking = false; if (yes) { page.deleted.push(cid); location.pathname = "/messaging/"; } };
+      kids.push(el("div", { role: "alertdialog" }, ["Delete this conversation?", el("button", {}, ["Cancel"], { click: answer(false) }),
+        el("button", {}, [quirks.oddAnswer || "Delete"], { click: answer(true) })]));
+    }
+    return el("body", {}, kids);
+  }
+
+  // -- the page's own data, through the real observer
+  const window = { location, listeners: [] };
+  function emit(kind, json) {
+    const urls = { messages: "/voyager/api/voyagerMessagingGraphQL/graphql?queryId=messengerMessages.1", conversations: "/voyager/api/voyagerMessagingGraphQL/graphql?queryId=messengerConversations.1",
+      created: "/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage", marked: "/voyager/api/voyagerMessagingDashMessengerConversations?ids=List(x)" };
+    const xhr = new window.XMLHttpRequest();
+    xhr.open(kind === "messages" || kind === "conversations" ? "GET" : "POST", urls[kind]);
+    xhr.responseText = kind === "marked" ? "" : JSON.stringify(json);
+    xhr.send(kind === "marked" ? JSON.stringify(json) : null);
+    xhr.load();
+  }
+  page.emit = emit;
+  class XMLHttpRequest {
+    constructor() { this.on = {}; this.status = 200; }
+    open() {}
+    send() {}
+    addEventListener(type, fn) { this.on[type] = fn; }
+    load() { if (this.on.load) this.on.load(); }
+    progress(text) { this.responseText = (this.responseText || "") + text; if (this.on.progress) this.on.progress(); }
+  }
+  const stream = () => { const x = new window.XMLHttpRequest(); x.open("GET", "https://www.linkedin.com/realtime/connect?rc=1"); x.send(); return x; };
+  function go(cid) {
+    page.opened.push(cid);
+    location.pathname = "/messaging/thread/" + cid + "/";
+    if (page.slow[cid] > 0) { // loads too late for whoever asked
+      page.slow[cid]--;
+      page.pane = "2-ann==";
+      return;
+    }
+    page.pane = "";
+    const held = page.long[cid];
+    if (held && held.cached && held.heard) return; // drawn again from what the page kept, with no new request
+    if (held) held.drawn = PAGE;
+    if (held && held.unheard) return; // drawn, but its data never reaches Bento
+    later((held && held.late) || 300, () => { if (held) held.heard = true; emit("messages", { data: { elements: drawnOf(cid) } }); });
+  }
+  // A long conversation (page.long) shows its newest page, and one more each time it is scrolled to the top.
+  function drawnOf(cid) {
+    return page.long[cid] ? threads[cid].slice(-page.long[cid].drawn) : threads[cid];
+  }
+  function scrolled(cid, top) {
+    page.scrolled?.(top);
+    const held = page.long[cid];
+    if (!held || top !== -900 || held.drawn >= threads[cid].length || held.stuck) return;
+    later(300, () => {
+      const older = threads[cid].slice(0, -held.drawn).slice(-PAGE);
+      held.drawn += PAGE;
+      held.asked = (held.asked || 0) + 1;
+      if (held.unheardAbove) return;
+      emit("messages", { data: { elements: older } });
+    });
+  }
+  page.go = go;
+
+  const document = { get hidden() { return !!page.hidden; },
+    get body() { return body(); }, documentElement: {}, hasFocus: () => page.focused, get activeElement() { return page.active || null; },
+    addEventListener: (type, fn) => { if (type === "keydown") page.touch = () => fn({ isTrusted: true }); },
+    querySelectorAll: (s) => body().querySelectorAll(s), querySelector: (s) => body().querySelector(s),
+    getElementById: (id) => body().querySelector("[id='" + id + "']"),
+    execCommand: (what, _ui, words) => {
+      if (what === "insertText") page.box.own += quirks.garbles ? words.slice(1) : words;
+      if (what === "insertLineBreak") page.box.own += "\n";
+      if (what === "delete") page.box.own = "";
+    }
+  };
+  class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
+  Object.assign(window, { XMLHttpRequest, document, navigator: { get onLine() { return page.online; } },
+    addEventListener: (type, fn) => window.listeners.push(fn),
+    postMessage: (data) => window.listeners.forEach((fn) => fn({ source: page.self, data: JSON.parse(JSON.stringify(data)) })),
+    getSelection: () => ({ selectAllChildren: () => undefined, collapseToEnd: () => undefined }) });
+  const chrome = {
+    runtime: { id: "x", lastError: undefined, getManifest: () => ({ version: "1" }),
+      onMessage: { addListener: (fn) => page.listeners.push(fn) },
+      sendMessage: (m, cb) => {
+        if (m.type === "BENTO_BG_TICK") { later(m.ms, () => cb({ ok: true })); return; }
+        if (m.type === "BENTO_BATCH") {
+          if (page.down) { cb({ ok: false }); return; }
+          page.sent.push(...m.messages);
+          cb({ ok: true, stored: m.messages.length });
+          return;
+        }
+        if (m.type === "BENTO_LOOKBACK") { cb(page.lookback); return; }
+        if (m.type === "BENTO_LI_TYPING") { page.typing = (page.typing || []).concat({ id: m.id, box: page.box.own }); if (quirks.workerGone) { cb(); return; } }
+        if (m.type === "BENTO_DIAG") page.diags.push(m.diag);
+        if (m.type === "BENTO_INBOX_TRUTH") page.truths.push(m.ids);
+        if (cb) cb({ ok: true });
+      } },
+    storage: { local: { get: async (k) => ({ [k]: page.store[k] }), set: async (o) => { Object.assign(page.store, JSON.parse(JSON.stringify(o))); }, remove: async (keys) => { keys.forEach((k) => delete page.store[k]); } } }
+  };
+  class FakeDate extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } }
+  const warned = [];
+  const context = vm.createContext(Object.assign(window, { window, chrome, Date: FakeDate, TextDecoder, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
+    MutationObserver: class { observe() {} disconnect() {} }, fetch: () => new Promise(() => undefined),
+    console: { ...console, warn: (...a) => warned.push(a.join(" ")) },
+    setTimeout: (fn, ms) => { const t = { at: page.now + (ms || 0), fn }; page.timers.push(t); return t; },
+    clearTimeout: (t) => { page.timers = page.timers.filter((x) => x !== t); } }));
+  page.self = vm.runInContext("window", context); // the page's own view of itself
+  ["linkedin-graphql.js", "common.js", "linkedin-content.js", "linkedin-actions.js"].forEach((f) => vm.runInContext(read(f), context, { filename: f }));
+  page.warned = warned;
+
+  // Let ``ms`` pass, one timer at a time.
+  page.pass = async (ms) => {
+    const end = page.now + ms;
+    for (;;) {
+      await new Promise(setImmediate); // everything already promised happens first
+      const due = page.timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      page.timers = page.timers.filter((t) => t !== due);
+      page.now = Math.max(page.now, due.at);
+      due.fn();
+    }
+    page.now = end;
+  };
+  page.poke = (m) => { let answer; page.listeners.forEach((fn) => fn(m, {}, (r) => { answer = r; })); return () => answer; };
+  page.run = async (job) => {
+    let at = 0;
+    let answer;
+    page.listeners.forEach((fn) => fn({ type: "BENTO_LI_RUN", job }, {}, (r) => { answer = r; at = page.now; }));
+    await page.pass(90000);
+    page.answeredAt = at;
+    return { ...answer };
+  };
+  page.rows = (cid, kind) => Object.values(Object.fromEntries(page.sent.filter((r) => r.source_thread_id === cid && r.source_message_id[0] === kind).map((r) => [r.source_message_id, r])));
+  page.last = (cid, kind) => page.sent.filter((r) => r.source_thread_id === cid && r.source_message_id[0] === kind).pop();
+  page.smid = (cid, words) => page.rows(cid, "M").find((r) => r.body_text === words).source_message_id;
+  page.realtime = stream();
+  emit("conversations", { data: { elements: Object.values(convs) } });
+  emit("messages", { data: { elements: threads["2-ann=="] } });
+  await page.pass(2000);
+  return page;
+}
+
+const send = (cid, body, more) => ({ draft: { id: 1, thread_id: "linkedin:" + cid, body, reply_to_message_id: "", ...more } });
+const act = (action, more) => ({ action: { id: 1, action, thread_id: "linkedin:2-ann==", ...more } });
+
+// ---- Reading ------------------------------------------------------------------------------------------------
+test("his own messages are labelled his, and everyone else's by name", async () => {
+  const page = await openPage();
+  const [hello, hi] = ["Hello there", "Hi Ann"].map((words) => page.rows("2-ann==", "M").find((r) => r.body_text === words));
+  assert.deepEqual([hello.from_name, hello.from_address], ["Ann Archer", ""]);
+  assert.deepEqual([hi.from_name, hi.from_address, hi.to], ["me", "self", "Ann Archer"]);
+  assert.equal(page.diags.filter((d) => d.type === "linkedin-scrape").pop().selfProven, true);
+});
+
+test("a conversation whose people aren't known yet waits, and is never filed as a note to himself", async () => {
+  const page = await openPage({ unknown: "2-bob==" });
+  assert.equal(page.rows("2-bob==", "L").length + page.rows("2-bob==", "M").length, 0);
+  assert.ok(page.rows("2-ann==", "L").length > 0);
+});
+
+test("someone LinkedIn once sends without a name keeps the one it gave before, or gets it when it comes", async () => {
+  const page = await openPage();
+  const bare = (id) => { const p = person(id, "x y"); Object.assign(p.participantType.member, { firstName: null, lastName: null }); return p; };
+  const again = (cid, who) => ({ data: { elements: [{ entityUrn: convUrn(cid), conversationParticipants: [person(ME, "Scott McCarty"), who] }] } });
+  const seen = () => { page.sent.length = 0; page.emit("messages", { data: { elements: [message("2-ann==", "z" + page.now, "ann", "Now " + page.now, page.now)] } }); };
+  page.emit("conversations", again("2-ann==", bare("ann")));
+  seen();
+  await page.pass(1000);
+  assert.equal(page.last("2-ann==", "L").from_name, "Ann Archer");
+  PEOPLE.new = "Nia New";
+  const hers = conversation("2-new==", ["new"], message("2-new==", "n1", "new", "Hey", page.now));
+  hers.conversationParticipants[1] = bare("new");
+  page.emit("conversations", { data: { elements: [hers] } });
+  await page.pass(1000);
+  assert.equal(page.last("2-new==", "L").from_name, "LinkedIn Member");
+  page.emit("conversations", again("2-new==", person("new", "Nia New")));
+  await page.pass(1000);
+  assert.equal(page.last("2-new==", "L").from_name, "Nia New");
+});
+
+test("a message to a conversation nobody has open arrives by the realtime stream, unread, once", async () => {
+  const page = await openPage();
+  const said = message("2-bob==", "b3", "bob", "Are you there?", page.now);
+  const event = JSON.stringify({ "com.linkedin.realtimefrontend.DecoratedEvent": { payload: { data: { result: said } } } });
+  // Cut anywhere, with a heartbeat between: only whole lines count.
+  page.realtime.progress('data: {"com.linkedin.realtimefrontend.Heartbeat":{}}\n\ndata: ' + event.slice(0, 40));
+  await page.pass(1000);
+  assert.equal(page.rows("2-bob==", "M").some((r) => r.body_text === "Are you there?"), false);
+  page.realtime.progress(event.slice(40) + "\n\n");
+  await page.pass(1000);
+  assert.equal(page.rows("2-bob==", "M").filter((r) => r.body_text === "Are you there?").length, 1);
+  const top = page.last("2-bob==", "L");
+  assert.deepEqual([top.snippet, top.unread, top.ts], ["Are you there?", true, Math.floor(said.deliveredAt / 1000)]);
+});
+
+test("reading it on LinkedIn, here or on his phone, clears unread in Bento", async () => {
+  const page = await openPage();
+  assert.equal(page.last("2-cat==", "L").unread, true);
+  page.emit("marked", { entities: { [convUrn("2-cat==")]: { patch: { $set: { read: true } } } } });
+  await page.pass(1000);
+  assert.equal(page.last("2-cat==", "L").unread, false);
+  page.realtime.progress("data: " + JSON.stringify({ result: { entityUrn: convUrn("2-cat=="), unreadCount: 1, read: false } }) + "\n");
+  await page.pass(1000);
+  assert.equal(page.last("2-cat==", "L").unread, true);
+  page.realtime.progress("data: " + JSON.stringify({ result: { entityUrn: convUrn("2-cat=="), unreadCount: 0, read: true } }) + "\n");
+  await page.pass(1000);
+  const row = page.last("2-cat==", "L");
+  assert.deepEqual([row.unread, row.from_name, row.snippet], [false, "Cat Cole", "Are you free"]); // the update said nothing else
+});
+
+test("with the stream unheard, a changed list row still brings the new line, at the time it was seen", async () => {
+  const page = await openPage();
+  page.rowText["2-bob=="] = { snippet: "Bob: Running late", time: "3:01 PM", unread: true };
+  page.poke({ type: "BENTO_SCRAPE_NOW", manual: true });
+  const row = page.last("2-bob==", "L");
+  assert.deepEqual([row.snippet, row.from_name, row.unread, row.ts], ["Running late", "Bob Baker", true, Math.floor(page.now / 1000)]);
+  delete page.rowText["2-bob=="].unread;
+  page.poke({ type: "BENTO_SCRAPE_NOW", manual: true });
+  assert.equal(page.last("2-bob==", "L").unread, false);
+  assert.equal(page.last("2-bob==", "L").source_message_id, row.source_message_id);
+});
+
+test("ads stay out of the inbox; InMail and Other are labelled; an archived one isn't put back", async () => {
+  const page = await openPage();
+  const extra = (cid, who, more) => conversation(cid, [who], message(cid, cid.slice(2, 5), who, "Hey " + cid, page.now), more);
+  Object.assign(PEOPLE, { adv: "Ad Vert", rec: "Rae Cruiter", oth: "Otto Ther", arc: "Archie Ved" });
+  page.emit("conversations", { data: { elements: [extra("2-adv==", "adv", { conversationTypeText: { text: "Sponsored" } }), extra("2-rec==", "rec", { conversationTypeText: { text: "InMail" } }),
+    extra("2-oth==", "oth", { categories: ["INBOX", "SECONDARY_INBOX"] }), extra("2-arc==", "arc", { categories: ["ARCHIVE"] })] } });
+  await page.pass(1000);
+  assert.deepEqual(["2-adv==", "2-rec==", "2-oth==", "2-ann=="].map((c) => page.last(c, "L").chip), ["Sponsored", "InMail", "Other", "DM"]);
+  const inbox = page.truths.pop().join(" ");
+  assert.deepEqual(["2-adv==", "2-arc==", "2-rec==", "2-oth=="].map((c) => inbox.includes(c)), [false, false, true, true]);
+});
+
+test("files, posts, links, replies and system lines show as what they are", async () => {
+  const page = await openPage();
+  const say = (id, body, more) => message("2-ann==", id, "ann", body, page.now, more);
+  page.emit("messages", { data: { elements: [
+    say("f", "", { renderContent: [{ file: { name: "plan.pdf" }, audio: null }] }), say("p", "Look", { renderContent: [{ hostUrnData: { type: "FEED_UPDATE" } }] }),
+    say("n", "", { renderContent: [{ somethingNew: { a: 1 } }] }), say("x", "", { messageBodyRenderFormat: "RECALLED" }),
+    say("q", "Yes!", { renderContent: [{ repliedMessageContent: { originalMessage: say("a2", "Hi Ann", { sender: undefined }) } }] }),
+    say("j", "Ann joined the conversation", { messageBodyRenderFormat: "SYSTEM" })] } });
+  await page.pass(1000);
+  const rows = page.rows("2-ann==", "M");
+  const by = (words) => rows.find((r) => r.body_text === words);
+  ["[File: plan.pdf]", "Look\n[Shared post]", "[Attachment]", "[Message deleted]"].forEach((words) => assert.ok(by(words), words));
+  assert.equal(by("Yes!").reply_to, "Hi Ann");
+  assert.equal(rows.filter((r) => r.body_text === "Hi Ann").length, 1); // the quoted copy isn't a message
+  assert.equal(by("Ann joined the conversation").from_name, "LinkedIn");
+});
+
+test("nothing it logs holds a name, a word of a message or an id", async () => {
+  const page = await openPage();
+  await page.run(send("2-ann==", "secret words"));
+  const logged = JSON.stringify(page.diags) + page.warned.join();
+  assert.doesNotMatch(logged, /Ann|Bob|Hello|Lunch|secret|ACoAA|urn:|2_?-?ann/);
+  assert.ok(page.diags.some((d) => d.type === "linkedin-keys"));
+});
+
+// ---- Sending ------------------------------------------------------------------------------------------------
+for (const [how, quirks] of [["Enter to send", {}], ["a Send button", { button: true }], ["Enter unheard, so the form is asked", { enter: "dead" }]]) {
+  test("a message is sent once, line breaks and all: " + how, async () => {
+    const page = await openPage(quirks);
+    assert.deepEqual(await page.run(send("2-ann==", "First line\nSecond")), { ok: true, retry: false, error: "" });
+    assert.deepEqual(page.posted.map((p) => [p.cid, p.words]), [["2-ann==", "First line\nSecond"]]);
+    const row = page.rows("2-ann==", "M").find((r) => r.body_text.startsWith("First"));
+    assert.deepEqual([row.from_address, row.to], ["self", "Ann Archer"]);
+  });
+}
+
+test("a send nobody confirms says so, and is never pressed twice", async () => {
+  const page = await openPage({ offline: true });
+  const answer = await page.run(send("2-ann==", "Hello?"));
+  assert.deepEqual([answer.ok, answer.retry], [false, false]);
+  assert.match(answer.error, /couldn't confirm it was sent; check LinkedIn/);
+  assert.equal(page.submits, undefined);
+});
+
+test("words the box doesn't take whole are cleared and not sent", async () => {
+  const page = await openPage({ garbles: true });
+  assert.match((await page.run(send("2-ann==", "Hello"))).error, /not sent$/);
+  assert.deepEqual([page.posted, page.box.own], [undefined, ""]);
+});
+
+test("the wrong conversation open: nothing is typed", async () => {
+  const page = await openPage();
+  const answer = await page.run(send("2-bob==", "For Bob"));
+  assert.equal(answer.ok, false);
+  assert.deepEqual([page.posted, page.box.own], [undefined, ""]);
+});
+
+test("the address names the conversation but the pane still shows another: nothing is typed or pressed", async () => {
+  const page = await openPage();
+  page.emit("messages", { data: { elements: page.threads["2-bob=="] } });
+  page.pane = "2-bob==";
+  const answer = await page.run(send("2-ann==", "For Ann"));
+  assert.deepEqual([answer.ok, answer.retry, page.posted, page.typing], [false, false, undefined, undefined]);
+  assert.match(answer.error, /not sent$/);
+  const archive = await page.run(act("archive"));
+  assert.deepEqual([archive.ok, archive.retry, page.pressed], [false, true, undefined]); // not done, so tried again
+});
+
+test("the worker hears of a message before its first word is typed, and unheard nothing is typed", async () => {
+  const page = await openPage();
+  await page.run(send("2-ann==", "Hello"));
+  assert.deepEqual(page.typing, [{ id: 1, box: "" }]);
+  const alone = await openPage({ workerGone: true });
+  assert.match((await alone.run(send("2-ann==", "Hello"))).error, /not sent$/);
+  assert.deepEqual([alone.posted, alone.box.own], [undefined, ""]);
+});
+
+test("while he is using the tab, or has words in its box, a job waits", async () => {
+  const page = await openPage();
+  page.focused = true;
+  page.touch();
+  assert.equal((await page.run(send("2-ann==", "x"))).retry, true);
+  page.now += 61000; // the tab still in front, but he has walked away
+  assert.equal((await page.run(send("2-ann==", "y"))).ok, true);
+  page.box.own = "half a thou";
+  assert.equal((await page.run(send("2-ann==", "z"))).retry, true);
+  assert.equal(page.box.own, "half a thou");
+});
+
+test("a reply quotes the message it answers", async () => {
+  const page = await openPage();
+  const answer = await page.run(send("2-ann==", "Hello yourself", { reply_to_message_id: page.smid("2-ann==", "Hello there") }));
+  assert.equal(answer.ok, true);
+  assert.equal(page.posted[0].quoted, "Hello there");
+  assert.match((await page.run(send("2-ann==", "To what?", { reply_to_message_id: "M2-ann==_gone" }))).error, /not sent$/);
+  assert.equal(page.posted.length, 1);
+});
+
+// ---- Reactions and the menu ------------------------------------------------------------------------------------
+for (const [where, emoji] of [["beside the message", "👏"], ["in the emoji keyboard", "❤"]]) {
+  test("a reaction " + where + " goes on, is his in Bento, and comes off", async () => {
+    const page = await openPage();
+    const on = { source_message_id: page.smid("2-ann==", "Hello there"), emoji };
+    assert.equal((await page.run(act("react", on))).ok, true);
+    const pills = () => JSON.parse(page.sent.filter((r) => r.source_message_id === on.source_message_id).pop().reactions || "[]");
+    assert.deepEqual([pills()[0].emoji.replace("\uFE0F", ""), pills()[0].mine], [emoji, true]);
+    assert.equal((await page.run(act("react", on))).ok, true); // already there: not pressed again
+    assert.equal(pills().length, 1);
+    assert.equal((await page.run(act("react", { ...on, remove: true }))).ok, true);
+    assert.deepEqual(pills(), []);
+  });
+}
+
+test("a second reaction from the keyboard goes on the message it is for, not the one before", async () => {
+  const page = await openPage();
+  const [hello, hi] = page.threads["2-ann=="].map((m) => m.entityUrn);
+  assert.equal((await page.run(act("react", { source_message_id: page.smid("2-ann==", "Hello there"), emoji: "👍" }))).ok, true);
+  assert.equal((await page.run(act("react", { source_message_id: page.smid("2-ann==", "Hi Ann"), emoji: "😂" }))).ok, true);
+  assert.deepEqual([page.reactions[hello], page.reactions[hi], page.wrong], ["👍", "😂", undefined]);
+});
+
+test("a reaction LinkedIn doesn't show, or doesn't offer, is reported as failed", async () => {
+  const deaf = await openPage({ noReact: true });
+  const on = { source_message_id: deaf.smid("2-ann==", "Hello there"), emoji: "👏" };
+  assert.equal((await deaf.run(act("react", on))).ok, false);
+  assert.match((await deaf.run(act("react", { ...on, emoji: "🦄" }))).error, /doesn't offer/);
+});
+
+test("a reaction or an archive LinkedIn takes back before saving it is never called done", async () => {
+  const page = await openPage({ undone: true });
+  const on = { source_message_id: page.smid("2-ann==", "Hello there"), emoji: "👏" };
+  assert.equal((await page.run(act("react", on))).ok, false);
+  assert.equal((await page.run(act("archive"))).ok, false);
+});
+
+for (const [how, quirks] of [["stays in", {}], ["leaves", { leaves: true }]]) {
+  test("an archive is answered only once LinkedIn has had 5 seconds to save it, when it " + how + " the pane", async () => {
+    const page = await openPage(quirks);
+    assert.equal((await page.run(act("archive"))).ok, true);
+    assert.ok(page.answeredAt - page.changedAt >= 5000, String(page.answeredAt - page.changedAt));
+  });
+}
+
+test("read is answered only once LinkedIn has had 5 seconds to save it", async () => {
+  const page = await openPage();
+  const asked = page.now;
+  assert.equal((await page.run(act("read"))).ok, true);
+  assert.ok(page.answeredAt - asked >= 5000);
+});
+
+test("a conversation no longer in LinkedIn: archive and delete are done already, and the rest fail at once", async () => {
+  const page = await openPage(); // LinkedIn opened Ann's instead
+  const lost = { thread_id: "linkedin:2-lost==" };
+  for (const verb of ["archive", "delete"]) assert.equal((await page.run(act(verb, lost))).ok, true);
+  const unread = await page.run(act("unread", lost));
+  assert.deepEqual([unread.ok, unread.retry], [false, false]);
+  assert.equal((await page.run(send("2-lost==", "Hi"))).ok, false);
+  assert.deepEqual([page.pressed, page.posted], [undefined, undefined]);
+  // One LinkedIn still lists only hasn't opened yet.
+  const slow = await page.run(act("archive", { thread_id: "linkedin:2-bob==" }));
+  assert.deepEqual([slow.ok, slow.retry], [false, true]);
+});
+
+test("archive, unarchive and mark unread press exactly that item, and a second time change nothing", async () => {
+  const page = await openPage();
+  assert.equal((await page.run(act("archive"))).ok, true);
+  assert.deepEqual([page.pressed, page.archived["2-ann=="]], ["Archive", true]);
+  assert.equal((await page.run(act("archive"))).ok, true);
+  assert.equal(page.archived["2-ann=="], true);
+  assert.equal((await page.run(act("unarchive"))).ok, true);
+  assert.equal(page.archived["2-ann=="], false);
+  assert.equal((await page.run(act("unread"))).ok, true);
+  assert.equal(page.markedUnread, "2-ann==");
+  const stuck = await openPage({ stuck: true });
+  assert.equal((await stuck.run(act("archive"))).ok, false);
+});
+
+test("the menu works in a background tab, where the page leaves an open one empty", async () => {
+  const page = await openPage();
+  page.hidden = true;
+  for (const verb of ["unread", "archive", "unarchive", "delete"]) assert.equal((await page.run(act(verb))).ok, true, verb);
+  assert.deepEqual(page.deleted, ["2-ann=="]);
+});
+
+test("delete answers LinkedIn's own question, and cancels one it doesn't know", async () => {
+  const page = await openPage();
+  assert.equal((await page.run(act("delete"))).ok, true);
+  assert.deepEqual(page.deleted, ["2-ann=="]);
+  const odd = await openPage({ oddAnswer: "Report and leave" });
+  assert.match((await odd.run(act("delete"))).error, /nothing was deleted/);
+  assert.deepEqual([odd.deleted, odd.asking], [[], false]); // it pressed Cancel
+});
+
+// ---- Another chat on the same page ------------------------------------------------------------------------------
+// Every job, with a chat to someone else open in front of the right one, and its window's class names known or not.
+for (const [which, cls] of [["LinkedIn's floating window", ".msg-overlay-conversation-bubble"], ["a window of unknown name", ".something-new"]]) {
+  for (const blank of [false, true]) {
+    test("every job stays out of " + which + (blank ? ", with a new message started in it" : ""), async () => {
+      const page = await openPage();
+      page.emit("messages", { data: { elements: page.threads["2-cat=="] } });
+      page.floats = [{ cid: "2-cat==", cls, blank }];
+      const hello = page.smid("2-ann==", "Hello there");
+      assert.equal((await page.run(send("2-ann==", "For Ann only"))).ok, true);
+      assert.equal((await page.run(send("2-ann==", "And this", { reply_to_message_id: hello }))).ok, true);
+      assert.deepEqual(page.posted.map((p) => [p.cid, p.words]), [["2-ann==", "For Ann only"], ["2-ann==", "And this"]]);
+      assert.equal((await page.run(act("react", { source_message_id: hello, emoji: "👍" }))).ok, true);
+      assert.equal((await page.run(act("react", { source_message_id: hello, emoji: "👍", remove: true }))).ok, true);
+      for (const verb of ["unread", "archive", "unarchive", "delete"]) assert.equal((await page.run(act(verb))).ok, true, verb);
+      assert.deepEqual([page.wrong, page.floatBox.own, page.deleted], [undefined, "", ["2-ann=="]]);
+    });
+  }
+}
+
+test("a conversation shown only in a floating window is not the open one: nothing is typed", async () => {
+  const page = await openPage();
+  page.emit("messages", { data: { elements: page.threads["2-cat=="] } });
+  page.floats = [{ cid: "2-ann==", cls: ".msg-overlay-conversation-bubble" }];
+  page.pane = "2-cat==";
+  assert.match((await page.run(send("2-ann==", "For Ann"))).error, /not sent$/);
+  assert.deepEqual([page.posted, page.wrong, page.floatBox.own, page.box.own], [undefined, undefined, "", ""]);
+});
+
+test("words he is writing in a floating window hold a job back", async () => {
+  const page = await openPage();
+  page.floats = [{ cid: "2-cat==", cls: ".msg-overlay-conversation-bubble" }];
+  page.floatBox.own = "half a thou";
+  assert.equal((await page.run(send("2-ann==", "x"))).retry, true);
+  assert.equal(page.floatBox.own, "half a thou");
+});
+
+test("if the message box doesn't take the cursor, nothing is typed anywhere", async () => {
+  const page = await openPage({ focusStolen: true });
+  assert.match((await page.run(send("2-ann==", "Hello"))).error, /not sent$/);
+  assert.deepEqual([page.posted, page.box.own], [undefined, ""]);
+});
+
+test("a message he sends from a floating window is never filed under the conversation behind it", async () => {
+  const page = await openPage();
+  page.floats = [{ cid: "2-cat==", cls: ".msg-overlay-conversation-bubble" }];
+  const made = message("2-cat==", "f1", ME, "Meant for Cat", page.now);
+  page.emit("created", { value: { ...made, sender: undefined, conversation: undefined } });
+  await page.pass(1000);
+  assert.equal(page.sent.some((r) => r.body_text === "Meant for Cat"), false); // nor under one made up from its own id
+  page.emit("messages", { data: { elements: [made] } }); // the page's own data then says where it went
+  await page.pass(1000);
+  assert.equal(page.rows("2-cat==", "M").filter((r) => r.body_text === "Meant for Cat").length, 1);
+});
+
+// ---- The history walk -------------------------------------------------------------------------------------------
+// The worker tells one tab to walk (linkedin-worker.test.js). The poke every tab gets starts none.
+const startWalk = (page, before = page.now + 2000) => page.poke({ type: "BENTO_LI_WALK", before })();
+
+test("the poke every tab gets doesn't start a walk, nor does word that comes too late", async () => {
+  const page = await openPage();
+  page.poke({ type: "BENTO_SCRAPE_NOW" });
+  await page.pass(60000);
+  assert.equal(startWalk(page, page.now - 1).started, false); // a tab Chrome had frozen: another has been picked
+  await page.pass(60000);
+  assert.deepEqual(page.opened, []);
+  assert.equal(startWalk(page).started, true);
+});
+
+test("the walk collects a read conversation, never opens an unread one, and goes back", async () => {
+  const page = await openPage();
+  startWalk(page);
+  await page.pass(120000);
+  assert.deepEqual(page.opened, ["2-bob==", "2-ann=="]);
+  assert.ok(page.rows("2-bob==", "M").some((r) => r.body_text === "Older note"));
+  startWalk(page);
+  await page.pass(120000);
+  assert.equal(page.opened.length, 2); // collected already
+});
+
+// Conversations the page's data holds, each {who, more, listed}; all read, with one message.
+function addConversations(page, list) {
+  list.forEach(({ cid, who, name, listed, more }, i) => {
+    PEOPLE[who] = name;
+    page.threads[cid] = [message(cid, cid.slice(2, 5), who, "Hey " + cid, page.now - (i + 1) * 1000)];
+    page.convs[cid] = conversation(cid, [who], page.threads[cid][0], more);
+    if (!listed) page.unlisted[cid] = true;
+  });
+  page.emit("conversations", { data: { elements: list.map((c) => page.convs[c.cid]) } });
+}
+const pass = async (page) => { startWalk(page); await page.pass(120000); };
+
+test("the walk counts a conversation of a single message as collected, and doesn't open it again", async () => {
+  const page = await openPage();
+  addConversations(page, [{ cid: "2-one==", who: "one", name: "Una Uno", listed: true }]);
+  await pass(page);
+  assert.equal(page.opened.filter((c) => c === "2-one==").length, 1);
+  assert.equal(page.store[MARKS]["2-one=="].whole, true);
+  assert.deepEqual([page.diags.filter((d) => d.type === "linkedin-walk").pop()].map((d) => [d.opened, d.missed]), [[3, 0]]); // with Bob's and the one already open
+  await pass(page);
+  assert.equal(page.opened.filter((c) => c === "2-one==").length, 1);
+});
+
+test("conversations with no row in the list don't use up the walk's turns, and the inbox goes first", async () => {
+  const page = await openPage();
+  const away = (n) => ({ cid: "2-ar" + n + "==", who: "ar" + n, name: "Archie " + "abcd"[n], more: { categories: ["ARCHIVE"] } });
+  addConversations(page, [away(0), away(1), away(2), { ...away(3), listed: true }]);
+  await pass(page);
+  assert.deepEqual(page.opened.slice(0, 3), ["2-bob==", "2-ann==", "2-ar3=="]); // newest, but put away on LinkedIn
+  assert.equal(page.diags.filter((d) => d.type === "linkedin-walk").pop().missed, 0);
+});
+
+test("the walk scrolls to the oldest message, in a list the page draws from the bottom up", async () => {
+  const page = await openPage();
+  const tops = [];
+  page.scrolled = (top) => tops.push(top);
+  await pass(page);
+  assert.ok(tops.length && tops.every((top) => top === -900), String(tops));
+});
+
+test("a conversation that is slow to open is tried on later passes, but only so often", async () => {
+  const page = await openPage();
+  page.slow["2-bob=="] = 1;
+  await pass(page);
+  assert.equal(page.store[MARKS]?.["2-bob=="], undefined);
+  assert.equal(page.opened.pop(), "2-ann=="); // and the tab isn't left there
+  await pass(page);
+  assert.ok(page.store[MARKS]["2-bob=="]);
+  const never = await openPage();
+  never.slow["2-bob=="] = 99;
+  for (let i = 0; i < 6; i++) await pass(never);
+  assert.equal(never.opened.filter((c) => c === "2-bob==").length, 3);
+});
+
+test("the walk never opens an unread conversation: not by a namesake's row, nor one written to meanwhile", async () => {
+  const page = await openPage(); // Cat's is unread, and its row doesn't say so
+  addConversations(page, [{ cid: "2-cta==", who: "cta", name: "Cat Cole", more: { categories: ["ARCHIVE"] } }]);
+  await pass(page);
+  assert.equal(page.opened.includes("2-cat=="), false);
+  const late = await openPage();
+  addConversations(late, [{ cid: "2-one==", who: "one", name: "Una Uno", listed: true }]);
+  startWalk(late);
+  await late.pass(3000);
+  assert.deepEqual(late.opened, ["2-one=="]);
+  late.realtime.progress("data: " + JSON.stringify({ result: message("2-bob==", "b9", "bob", "New!", late.now) }) + "\n");
+  await late.pass(120000);
+  assert.equal(late.opened.includes("2-bob=="), false);
+});
+
+// Bob's conversation made ``count`` messages long, one every ``hours``; his is the only one the walk has to do.
+async function longPage(count, { hours = 1, ...held } = {}) {
+  const page = await openPage();
+  const newest = page.threads["2-bob=="].at(-1);
+  page.threads["2-bob=="] = Array.from({ length: count - 1 }, (_, i) =>
+    message("2-bob==", "h" + i, i % 2 ? ME : "bob", "Line " + i, newest.deliveredAt - (count - 1 - i) * hours * 3600000)).concat(newest);
+  page.long["2-bob=="] = { drawn: PAGE, ...held };
+  page.unlisted["2-ann=="] = true;
+  page.bobs = () => page.rows("2-bob==", "M").length;
+  page.visits = () => page.opened.filter((c) => c === "2-bob==").length;
+  return page;
+}
+
+for (const cached of [false, true]) {
+  test("a conversation longer than one pass is carried on where the last one stopped" + (cached ? ", when the page kept what it had" : ""), async () => {
+    const page = await longPage(170, { cached });
+    await pass(page);
+    assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [80, false]);
+    await pass(page);
+    assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [140, false]);
+    await pass(page);
+    assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [170, true]);
+    await pass(page);
+    assert.equal(page.visits(), 3); // nothing left to collect
+    const rows = page.rows("2-bob==", "M");
+    assert.equal(rows.some((r) => r.unread), false);
+    const inbox = new Set(page.truths.flat());
+    assert.equal(rows.some((r) => inbox.has(r.source_message_id)), false);
+    // The conversation open before is still known when the page draws it again from what it kept.
+    page.long["2-ann=="] = { drawn: PAGE, cached: true, heard: true };
+    page.go("2-ann==");
+    assert.equal((await page.run(send("2-ann==", "Still here"))).ok, true);
+  });
+}
+
+for (const count of [PAGE, 2 * PAGE, 4 * PAGE]) {
+  test("a conversation of exactly " + count + " messages, ending where a page does, is collected whole", async () => {
+    const page = await longPage(count);
+    for (let i = 0; i < 3; i++) await pass(page);
+    assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [count, true]);
+    assert.ok(page.visits() <= 2, String(page.visits()));
+  });
+}
+
+test("a walk cut short leaves no mark that it is done, and the next one finishes", async () => {
+  const page = await longPage(50);
+  startWalk(page);
+  await page.pass(6000);
+  page.touch(); // he is back at the tab
+  await page.pass(120000);
+  const mark = page.store[MARKS]?.["2-bob=="];
+  assert.ok(page.bobs() < 50);
+  assert.equal(!!(mark && mark.whole), false);
+  await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [50, true]);
+});
+
+test("what Bento couldn't store isn't marked as collected, and is sent again", async () => {
+  const page = await longPage(50, { cached: true });
+  page.down = true;
+  await pass(page);
+  assert.equal(page.store[MARKS]?.["2-bob=="], undefined);
+  page.down = false;
+  await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [50, true]);
+});
+
+test("older messages stop at the account's lookback, and go on if it is made longer", async () => {
+  const page = await longPage(100, { hours: 24 });
+  page.lookback = 30;
+  await pass(page);
+  assert.equal(page.bobs(), 40); // the page that reaches 30 days back is the last
+  await pass(page);
+  assert.equal(page.visits(), 1);
+  page.lookback = 0;
+  await pass(page);
+  assert.equal(page.bobs(), 100);
+});
+
+test("with no lookback to go by, Bento being down, nothing is opened", async () => {
+  const page = await longPage(50);
+  page.lookback = null;
+  await pass(page);
+  assert.deepEqual(page.opened, []);
+});
+
+test("a new message in a collected conversation is caught up with, not walked all the way back again", async () => {
+  const page = await longPage(70);
+  await pass(page);
+  await pass(page);
+  assert.equal(page.store[MARKS]["2-bob=="].whole, true);
+  const before = page.long["2-bob=="].asked;
+  const said = message("2-bob==", "n1", ME, "One more", page.now);
+  page.threads["2-bob=="].push(said);
+  page.realtime.progress("data: " + JSON.stringify({ result: said }) + "\n");
+  await page.pass(1000);
+  await pass(page);
+  assert.equal(page.long["2-bob=="].asked, before);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [71, true]);
+  const visits = page.visits();
+  await pass(page);
+  assert.equal(page.visits(), visits);
+});
+
+test("a list that never gives the older messages it had before isn't taken for the start of the conversation", async () => {
+  const page = await longPage(170);
+  await pass(page);
+  page.long["2-bob=="].stuck = true;
+  await pass(page);
+  assert.equal(page.store[MARKS]["2-bob=="].whole, false);
+  page.long["2-bob=="].stuck = false;
+  for (let i = 0; i < 2; i++) await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [170, true]);
+});
+
+test("with the network gone, no older messages coming isn't taken for the start of the conversation", async () => {
+  const page = await longPage(50);
+  Object.assign(page.long["2-bob=="], { stuck: true });
+  page.online = false;
+  await pass(page);
+  assert.equal(page.store[MARKS]["2-bob=="].whole, false);
+  page.online = true;
+  page.long["2-bob=="].stuck = false;
+  await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [50, true]);
+});
+
+const lastWalk = (page) => page.diags.filter((d) => d.type === "linkedin-walk").pop();
+
+test("a conversation isn't marked while a message on screen is unknown to Bento, and the walk counts it", async () => {
+  const page = await longPage(20, { unheard: true });
+  await pass(page);
+  assert.equal(page.store[MARKS]?.["2-bob=="], undefined);
+  assert.deepEqual([lastWalk(page).opened, lastWalk(page).unheard], [1, 1]);
+  page.long["2-bob=="].unheard = false;
+  await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole, lastWalk(page).unheard], [20, true, 0]);
+});
+
+test("one that never becomes known is tried on a few passes, and doesn't take the others' turns for good", async () => {
+  const page = await longPage(20, { unheard: true });
+  for (let i = 0; i < 6; i++) await pass(page);
+  assert.equal(page.visits(), 3);
+});
+
+test("messages drawn before their data arrives are waited for", async () => {
+  const page = await longPage(20, { late: 8000 });
+  await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole, lastWalk(page).unheard], [20, true, 0]);
+});
+
+test("an unknown page further up stops the walk there, and what was marked below it stands", async () => {
+  const page = await longPage(60, { unheardAbove: true });
+  await pass(page);
+  const mark = page.store[MARKS]["2-bob=="];
+  assert.deepEqual([page.bobs(), mark.whole, lastWalk(page).unheard], [20, false, 1]);
+  page.long["2-bob=="].unheardAbove = false;
+  await pass(page);
+  assert.deepEqual([page.bobs(), page.store[MARKS]["2-bob=="].whole], [60, true]);
+});
+
+test("with the conversation gone from the page, another chat's words are never taken for proof of a send", async () => {
+  const page = await openPage({ silent: true });
+  page.floats = [{ cid: "2-cat==", cls: ".msg-overlay-conversation-bubble" }];
+  const job = page.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Same words") });
+  while (!page.posted) await page.pass(100);
+  page.threads["2-ann=="].pop(); // not shown as sent
+  page.pane = "2-none==";
+  page.threads["2-cat=="].push(message("2-cat==", "9same", ME, "Same words", page.now));
+  page.floats = [{ cid: "2-cat==", cls: ".msg-overlay-conversation-bubble" }];
+  await page.pass(60000);
+  assert.equal(job().ok, false);
+});
+
+test("a job's answer says whether he used the tab meanwhile", async () => {
+  const page = await openPage();
+  page.touch();
+  await page.pass(61000); // long enough ago: the tab is free
+  assert.equal((await page.run(send("2-ann==", "Untouched"))).touched, undefined);
+  const job = page.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Touched") });
+  await page.pass(100);
+  page.touch();
+  await page.pass(60000);
+  assert.equal(job().touched, true);
+});
+
+test("two identical messages in one second are both kept, whichever is heard of first", async () => {
+  const at = START - 5000;
+  const twins = [message("2-ann==", "t1", "ann", "Ha", at), message("2-ann==", "t2", "ann", "Ha", at + 300)];
+  const ids = async (order) => {
+    const page = await openPage();
+    for (const twin of order) {
+      page.emit("messages", { data: { elements: [twin] } });
+      await page.pass(5000);
+    }
+    return page.rows("2-ann==", "M").filter((r) => r.body_text === "Ha").map((r) => r.source_message_id).sort();
+  };
+  const [alone] = await ids([twins[1]]);
+  const both = await ids(twins);
+  assert.equal(both.length, 2);
+  assert.ok(both.includes(alone), "one of them keeps the id it has when it is the only one");
+  assert.deepEqual(await ids([twins[1], twins[0]]), both);
+  assert.equal((await ids([twins[0], message("2-ann==", "t1-again", "ann", "Ha", at)])).length, 1, "one message under two names");
+});
+
+test("the marks of earlier builds are cleared away", async () => {
+  const page = await longPage(20);
+  Object.assign(page.store, { bentoLinkedinWalked: { "2-bob==": 9e9 }, bentoLinkedinCollected: { "2-bob==": 9e9 },
+    bentoLinkedinHistory: { "2-bob==": { at: 9e9, back: 0, whole: true } } });
+  await pass(page);
+  assert.deepEqual(Object.keys(page.store), [MARKS]);
+  assert.equal(page.visits(), 1);
+});
+
+test("the walk doesn't start in front of him, and gives way to something he asked for", async () => {
+  const page = await openPage();
+  page.focused = true;
+  startWalk(page);
+  await page.pass(60000);
+  assert.deepEqual(page.opened, []);
+  page.focused = false;
+  startWalk(page);
+  await page.pass(1000);
+  assert.equal(startWalk(page).started, false); // one at a time
+  const look = page.poke({ type: "BENTO_LI_LOOK" })();
+  assert.deepEqual([look.walking, look.front], [true, false]);
+  assert.match(look.busy, /still running/);
+  await page.pass(5000);
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().walking, true); // only asked: it goes on
+  page.poke({ type: "BENTO_LI_LOOK", wanted: true });
+  await page.pass(15000);
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().busy, "");
+});

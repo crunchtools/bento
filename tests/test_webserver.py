@@ -2951,6 +2951,101 @@ def test_open_in_google_messages_is_handed_out_once_and_never_kept_for_later(app
     assert (wait(), wait()) == ("c1", "")
 
 
+# ---- LinkedIn: a two-way source through the HTTP layer (a2820) ----------------------------------
+def _li_rows(app: BentoApp) -> None:
+    app._store.upsert_messages(
+        "linkedin",
+        [
+            webserver.IngestMessage(
+                source="linkedin",
+                source_message_id="M2-abc_m1",
+                source_thread_id="2-abc",
+                from_name="Ned Porter",
+                to="Ned Porter",
+                chip="DM",
+                subject="hi",
+                snippet="hi",
+                ts=1_700_000_000.0,
+            )
+        ],
+    )
+
+
+def test_linkedin_react_endpoint_queues_through_the_generic_path(app: BentoApp) -> None:
+    # LinkedIn reacts through the SAME /api/messenger/react endpoint and queue as Messenger/Slack (a2820).
+    _li_rows(app)
+    bad = json.dumps({"thread_id": "linkedin:2-abc", "source_message_id": "M2-abc_m1", "emoji": "🤯"})
+    assert app.handle("POST", "/api/messenger/react", None, bad.encode()).status == 400
+    good = json.dumps({"thread_id": "linkedin:2-abc", "source_message_id": "M2-abc_m1", "emoji": "👍"})
+    assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
+    [pending] = app._store.pending_actions("linkedin")
+    assert pending["action"] == "react" and pending["source"] == "linkedin"
+    assert pending["emoji"] == "👍" and pending["source_message_id"] == "M2-abc_m1"
+
+
+def test_linkedin_recipients_endpoint_uses_the_source_query(app: BentoApp) -> None:
+    app._store.upsert_messages(
+        "linkedin",
+        [
+            webserver.IngestMessage(
+                source="linkedin",
+                source_message_id="L2-aaa_h1",
+                source_thread_id="2-aaa",
+                from_name="Ned Porter",
+                to="Ned Porter",
+                chip="DM",
+                subject="hi",
+                snippet="hi",
+                ts=1_700_000_000.0,
+            )
+        ],
+    )
+    data = json.loads(app.handle("GET", "/api/messenger/recipients?source=linkedin", None, b"").body)
+    by_name = {r["name"]: r for r in data["recipients"]}
+    assert by_name["Ned Porter"]["thread_id"] == "linkedin:2-aaa"
+    # The default (no source) is still Messenger, and never returns the LinkedIn rows.
+    default = json.loads(app.handle("GET", "/api/messenger/recipients", None, b"").body)
+    assert "Ned Porter" not in {r["name"] for r in default["recipients"]}
+
+
+def test_linkedin_reply_draft_is_not_stored_as_gmail(app: BentoApp) -> None:
+    body = json.dumps({"kind": "reply", "thread_id": "linkedin:2-abc"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert draft["source"] == "linkedin"
+
+
+def test_linkedin_reply_send_carries_the_thread_to_the_extension(app: BentoApp) -> None:
+    body = json.dumps({"kind": "reply", "thread_id": "linkedin:2-abc"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    patch = json.dumps({"account": "linkedin", "body": "on it"}).encode()
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, patch)
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    [pending] = app._store.pending_sends("linkedin")
+    assert pending["source"] == "linkedin" and pending["thread_id"] == "linkedin:2-abc"
+
+
+def test_linkedin_send_with_no_thread_is_refused_over_http(app: BentoApp) -> None:
+    # A LinkedIn compose that never resolved to an existing conversation is refused on the single send path,
+    # even though it was armed -- so nothing bypasses the web's own "pick an existing conversation" guard.
+    body = json.dumps({"kind": "compose"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    patch = {"account": "linkedin", "source": "linkedin", "thread_id": "", "to": "Ned", "body": "hi"}
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, json.dumps(patch).encode())
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    resp = app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    assert resp.status == 403
+    assert app._store.pending_sends("linkedin") == []
+
+
+def test_linkedin_delete_is_refused_without_confirm_over_http(app: BentoApp) -> None:
+    _li_rows(app)
+    plain = json.dumps({"action": "delete", "thread_ids": ["linkedin:2-abc"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, plain.encode()).body)["applied"] == 0
+    armed = json.dumps({"action": "delete", "thread_ids": ["linkedin:2-abc"], "confirm_live": True})
+    assert json.loads(app.handle("POST", "/api/actions", None, armed.encode()).body)["applied"] == 1
+
+
 def test_slack_light_read_adds_to_the_inbox_and_leaves_an_archived_chat_archived(app: BentoApp) -> None:
     # The five-minute Slack read (a2805) lists only the newest page of each search. It puts what it lists in the
     # inbox and takes nothing out, and a conversation Scott archived returns only for a message newer than that.

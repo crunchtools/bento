@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, isMediaPlaceholder, pendingToShow, failedSends, mediaTiles, isAttachmentLine, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor } = require("../../web/static/app.js");
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -17,11 +17,12 @@ test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknow
   assert.equal(isChatSource("Slack"), false); // exact token only
 });
 
-test("sourceCanSend: Gmail, Slack and Messenger can send; Messages is read-only", () => {
+test("sourceCanSend: Gmail, Slack, Messenger and LinkedIn can send; only Messages is read-only", () => {
   assert.equal(sourceCanSend("gmail"), true);
   assert.equal(sourceCanSend("slack"), true); // Slack posts a reply into the thread
   assert.equal(sourceCanSend("messenger"), true); // Messenger replies via its Lexical composer
-  assert.equal(sourceCanSend("messages"), false); // Google Messages stays read-only in Bento
+  assert.equal(sourceCanSend("linkedin"), true); // LinkedIn replies via its own composer (a2820)
+  assert.equal(sourceCanSend("messages"), false); // Google Messages alone stays read-only in Bento
 });
 
 test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, confirmed); else trash", () => {
@@ -37,6 +38,37 @@ test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, 
     assert.equal(c.verb, "trash"); // Bento-local trash, reversible via the undo toast
     assert.equal(c.confirm, ""); // no confirm needed
   }
+  // LinkedIn's delete is always the irreversible "Delete chat" (no mirror toggle), behind a confirm that
+  // names LinkedIn; the verb is "delete" (the server refuses it unless that confirm armed it) (a2820).
+  const li = deleteControl("linkedin", false, "Ned Porter");
+  assert.equal(li.label, "Delete chat");
+  assert.equal(li.verb, "delete");
+  assert.match(li.confirm, /Delete chat with Ned Porter in LinkedIn\. This can't be undone\./);
+});
+
+test("linkedinComposeTarget: a new LinkedIn message may only go into an existing conversation (a2820)", () => {
+  const recs = [
+    { name: "Ned Porter", thread_id: "linkedin:2-aaa" },
+    { name: "John Smith", thread_id: "" }, // a shared name the recipients list collapsed to no thread
+  ];
+  // A matched, unambiguous name resolves to its thread.
+  assert.deepEqual(linkedinComposeTarget("Ned Porter", recs), { thread_id: "linkedin:2-aaa" });
+  assert.deepEqual(linkedinComposeTarget("  ned porter ", recs), { thread_id: "linkedin:2-aaa" }); // trim + case
+  // An unknown name is refused (no guessing a new thread), editor stays open.
+  assert.match(linkedinComposeTarget("Nobody", recs).error, /Pick someone you already have a LinkedIn conversation/);
+  // A shared name (present but with no thread_id) is refused with the "open the right one" why.
+  assert.match(linkedinComposeTarget("John Smith", recs).error, /More than one LinkedIn conversation/);
+});
+
+test("failedSends: a failed LinkedIn reply is restored to its thread like a Messenger one (a2820)", () => {
+  const drafts = [
+    { id: 7, source: "linkedin", kind: "reply", thread_id: "linkedin:2-abc", state: "draft",
+      result: "no report; check LinkedIn before retrying", body: "on it", updated_at: "2026-12-30T00:00:00Z" },
+  ];
+  const restored = failedSends(drafts, "linkedin:2-abc", new Set());
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].draftId, 7);
+  assert.equal(restored[0].body, "on it");
 });
 
 test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ a reason otherwise", () => {
@@ -55,6 +87,11 @@ test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm
     assert.equal(c.active, false);
     assert.ok(/Gmail/i.test(c.reason));
   }
+  // LinkedIn is greyed too, but with its OWN reason (LinkedIn has its own Report / Block) -- it must NOT
+  // fall through to the live Gmail spam path (it has no e2ee flag, so a bare source check decides it).
+  const li = reportSpamControl("linkedin", true);
+  assert.equal(li.active, false);
+  assert.ok(/LinkedIn/i.test(li.reason) && /Report/i.test(li.reason));
   // Gmail (and any mail source): a normal, live spam report with no extra confirm.
   for (const src of ["gmail", "", undefined]) {
     const c = reportSpamControl(src, false);
@@ -82,6 +119,41 @@ test("messengerThreadUrl: e2ee vs plain messenger.com link; empty for any other 
   // Defensive: a missing thread, or a Messenger row with no cid, yields "".
   assert.equal(messengerThreadUrl(null), "");
   assert.equal(messengerThreadUrl({ source: "messenger", thread_id: "messenger:" }), "");
+});
+
+test("linkedinThreadUrl: rebuilds the linkedin.com thread link; empty for any other source", () => {
+  // The cid is the thread_id without the "linkedin:" prefix -- exactly the /messaging/thread/<cid>/ fragment.
+  assert.equal(
+    linkedinThreadUrl({ source: "linkedin", thread_id: "linkedin:2-abc==" }),
+    "https://www.linkedin.com/messaging/thread/2-abc==/"
+  );
+  // A bare cid (no prefix) still rebuilds.
+  assert.equal(
+    linkedinThreadUrl({ source: "linkedin", thread_id: "2-xyz==" }),
+    "https://www.linkedin.com/messaging/thread/2-xyz==/"
+  );
+  // Non-LinkedIn sources have no LinkedIn link.
+  for (const src of ["gmail", "slack", "messages", "messenger"]) {
+    assert.equal(linkedinThreadUrl({ source: src, thread_id: "x:1" }), "");
+  }
+  // Defensive: a missing thread, or a LinkedIn row with no cid, yields "".
+  assert.equal(linkedinThreadUrl(null), "");
+  assert.equal(linkedinThreadUrl({ source: "linkedin", thread_id: "linkedin:" }), "");
+});
+
+test("controlReason: a real LinkedIn bubble can reply/react; only its list-preview row is greyed (a2820)", () => {
+  // A real harvested LinkedIn bubble ("linkedin:M…") can be replied to and reacted to -- no reason.
+  assert.equal(controlReason("linkedin", "reply", "linkedin:M2-abc_1"), "");
+  assert.equal(controlReason("linkedin", "react", "linkedin:M2-abc_1"), "");
+  // Only the list-PREVIEW row ("linkedin:L…", not yet a bubble) is greyed, like Google Messages: react says
+  // "only a preview", reply says that plus "use the box below".
+  assert.ok(/preview of this message/i.test(controlReason("linkedin", "react", "linkedin:L2-abc_1")));
+  assert.match(controlReason("linkedin", "reply", "linkedin:L2-abc_1"), /box below/);
+  assert.equal(controlReason("linkedin", "star", "linkedin:L2-abc_1"), "");
+  // Sources that can act have no reason (the control stays live).
+  assert.equal(controlReason("slack", "reply"), "");
+  assert.equal(controlReason("slack", "react"), "");
+  assert.equal(controlReason("messenger", "react"), "");
 });
 
 test("pendingToShow: keeps an optimistic send until its text is harvested, then reconciles it away", () => {
@@ -159,6 +231,7 @@ test("accountKindLabel: each known kind has its own label, unknown falls back to
   assert.equal(accountKindLabel("slack"), "Slack");
   assert.equal(accountKindLabel("messages"), "Messages");
   assert.equal(accountKindLabel("messenger"), "Messenger");
+  assert.equal(accountKindLabel("linkedin"), "LinkedIn");
   assert.equal(accountKindLabel("gmail"), "Gmail");
   assert.equal(accountKindLabel(""), "Gmail");
   assert.equal(accountKindLabel(undefined), "Gmail");
@@ -280,6 +353,7 @@ global.bentoReportSpamControl = reportSpamControl; // real control under test (t
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
 global.bentoMediaTiles = mediaTiles; // real
 global.bentoIsAttachmentLine = isAttachmentLine; // real
+global.bentoLinkedinThreadUrl = linkedinThreadUrl; // real helper under test (toolbar Open in LinkedIn)
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
 global.isOwnMessage = () => false;
@@ -327,7 +401,7 @@ test("thread card (Slack): React offers six emoji and Reply is live", () => {
 });
 
 test("thread card: More is greyed with its reason on every source, since there is nothing behind it", () => {
-  for (const source of ["gmail", "slack", "messenger", "messages"]) {
+  for (const source of ["gmail", "slack", "messenger", "messages", "linkedin"]) {
     const more = buttonNamed(renderMessageCard({ source, from_name: "Bob", message_id: source + ":M1" }, true, false),
       "More \u2014 Bento has no other actions for a single message");
     assert.ok(more && more.disabled && /no other actions/.test(more.title), source);
@@ -341,7 +415,63 @@ test("thread card (Slack): a pill Bento offers is clickable, his own removes, an
   assert.equal(buttonNamed(card, "React :parrot:"), undefined);
 });
 
-test("markThreadReadOnOpen: opening marks Slack read, but never Messenger", () => {
+test("thread card (LinkedIn): a real bubble offers the LinkedIn reaction set and a live Reply (a2820)", () => {
+  global.currentThread = { thread_id: "linkedin:2-abc", source: "linkedin", account: "", messages: [{ source: "linkedin" }] };
+  const card = renderMessageCard({ source: "linkedin", from_name: "Ned", message_id: "linkedin:M2-abc_m1" }, true, false);
+  // The picker offers exactly the server's LINKEDIN_REACTIONS (bare U+2764), and Reply is live, not greyed.
+  for (const name of ["React", "Reply", "React \u{1F44D}", "React \u2764", "React \u{1F44F}", "React \u{1F60A}"]) {
+    const button = buttonNamed(card, name);
+    assert.ok(button && !button.disabled, name);
+  }
+  assert.equal(buttonNamed(card, "React (coming soon)"), undefined, "the react picker is live, not the inert icon");
+});
+
+test("thread card (LinkedIn): a list-PREVIEW row greys React and Reply with a 'preview only' why (a2820)", () => {
+  global.currentThread = { thread_id: "linkedin:2-abc", source: "linkedin", account: "", messages: [{ source: "linkedin" }] };
+  const card = renderMessageCard({ source: "linkedin", from_name: "Ned", message_id: "linkedin:L2-abc_h1" }, true, false);
+  const react = buttonNamed(card, "React — " + controlReason("linkedin", "react", "linkedin:L2-abc_h1"));
+  assert.ok(react && react.disabled, "React greyed with the preview-only reason on a list row");
+  const reply = buttonNamed(card, "Reply — " + controlReason("linkedin", "reply", "linkedin:L2-abc_h1"));
+  assert.ok(reply && reply.disabled, "Reply greyed with the box-below reason on a list row");
+});
+
+test("thread card (LinkedIn): his own pill is a clickable toggle that POSTs a removal to the SHARED react endpoint (a2820)", () => {
+  const posts = [];
+  const saved = {
+    post: global.postJSON, ct: global.currentThread, toast: global.showToast, ta: global.textArea,
+    dc: global.detailContent, vm: global.viewMode,
+    add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine,
+  };
+  global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
+  global.showToast = () => null;
+  // sendReaction redraws the thread before POSTing; with no messages renderDetailBody returns at once.
+  global.textArea = null;
+  global.detailContent = makeNode("div");
+  global.viewMode = "full";
+  global.bentoAddReaction = addReaction;
+  global.bentoRemoveReaction = removeReaction;
+  global.bentoReactionIsMine = reactionIsMine;
+  global.currentThread = { thread_id: "linkedin:2-abc", source: "linkedin", account: "", messages: [] };
+  try {
+    const card = renderMessageCard(
+      { source: "linkedin", from_name: "Ned", message_id: "linkedin:M2-abc_m3", reactions: [{ emoji: "\u{1F44D}", count: 1, mine: true }] },
+      true, false);
+    const pill = buttonNamed(card, "Remove reaction \u{1F44D}");
+    assert.ok(pill, "his own LinkedIn reaction renders as a clickable removal pill");
+    pill.click();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].url, "/api/messenger/react", "LinkedIn reacts through the shared endpoint, not a LinkedIn-only one");
+    assert.equal(posts[0].body.source_message_id, "M2-abc_m3", "the linkedin: prefix is stripped");
+    assert.equal(posts[0].body.remove, true, "clicking his own pill removes it");
+  } finally {
+    global.postJSON = saved.post; global.currentThread = saved.ct; global.textArea = saved.ta;
+    global.detailContent = saved.dc; global.viewMode = saved.vm;
+    global.showToast = saved.toast; global.bentoAddReaction = saved.add; global.bentoRemoveReaction = saved.rm;
+    global.bentoReactionIsMine = saved.mine;
+  }
+});
+
+test("markThreadReadOnOpen: opening marks Slack read, but never LinkedIn or Messenger (a2820)", () => {
   const saved = { all: global.allThreads, nav: global.nav, side: global.renderSidebar, view: global.applyCurrentView, fetch: global.fetch };
   const posts = [];
   global.renderSidebar = () => null;
@@ -349,10 +479,10 @@ test("markThreadReadOnOpen: opening marks Slack read, but never Messenger", () =
   global.nav = { accounts: [] };
   global.fetch = (url, opts) => { posts.push({ url, body: JSON.parse(opts.body) }); return Promise.resolve({ ok: true }); };
   try {
-    global.allThreads = ["slack", "messenger"].map((source) =>
+    global.allThreads = ["slack", "linkedin", "messenger"].map((source) =>
       ({ thread_id: source + ":1", source, unread: true, account: "" }));
     global.allThreads.forEach((t) => markThreadReadOnOpen(t.thread_id));
-    assert.deepEqual(global.allThreads.map((t) => t.unread), [false, true]);
+    assert.deepEqual(global.allThreads.map((t) => t.unread), [false, true, true]);
     assert.deepEqual(posts.map((p) => p.body), [{ action: "read", thread_ids: ["slack:1"] }]);
   } finally {
     global.allThreads = saved.all; global.nav = saved.nav; global.renderSidebar = saved.side;
@@ -468,11 +598,11 @@ test("thread toolbar (archived): Move to Inbox shows for Gmail and every chat so
     global.currentThread = { thread_id: source + ":t9", source: source, account: "", messages: [{ source: source }] };
     return !!buttonNamed(messageToolbar(), "Move to Inbox");
   };
-  const sources = ["gmail", "slack", "messages", "messenger"];
-  assert.deepEqual(sources.map(offered), [false, false, false, false]);
+  const sources = ["gmail", "slack", "messages", "messenger", "linkedin"];
+  assert.deepEqual(sources.map(offered), [false, false, false, false, false]);
   global.isArchivedView = () => true;
   try {
-    assert.deepEqual(sources.map(offered), [true, true, true, true]);
+    assert.deepEqual(sources.map(offered), [true, true, true, true, true]);
   } finally {
     global.isArchivedView = () => false;
   }
@@ -490,6 +620,24 @@ test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason",
     (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
   );
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
+});
+
+test("thread toolbar (LinkedIn): Open in LinkedIn is a real link-out; Report spam is greyed with the LinkedIn reason", () => {
+  global.currentThread = { thread_id: "linkedin:2-abc==", source: "linkedin", account: "", messages: [{ source: "linkedin" }] };
+  const toolbar = messageToolbar();
+  // LinkedIn threads have a real web link (/messaging/thread/<id>/), so Open in LinkedIn is enabled, not greyed.
+  const openLi = buttonNamed(toolbar, "Open in LinkedIn");
+  assert.ok(openLi && !openLi.disabled, "Open in LinkedIn is an enabled link-out for a LinkedIn thread");
+  // Report spam is greyed (LinkedIn has its own Report / Block), never live, on both the inline and overflow paths.
+  const spams = allButtons(toolbar).filter(
+    (b) => b.getAttribute("aria-label") === "Report spam — report it in LinkedIn, with its own Report / Block"
+  );
+  assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the LinkedIn Report/Block reason on both paths");
+  // Labels and Move to are greyed with the LinkedIn no-labels reason.
+  assert.ok(buttonNamed(toolbar, "Labels — LinkedIn has no labels or folders"), "Labels greyed on LinkedIn");
+  assert.ok(buttonNamed(toolbar, "Move to — LinkedIn has no labels or folders"), "Move to greyed on LinkedIn");
+  // Delete reads "Delete chat" (irreversible, confirm-gated), not the plain reversible trash.
+  assert.ok(buttonNamed(toolbar, "Delete chat"), "Delete is the irreversible Delete chat on LinkedIn");
 });
 
 test("thread toolbar: no Mute or Unmute, on any source", () => {

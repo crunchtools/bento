@@ -58,11 +58,25 @@
     return d && d.kind === "compose" ? (accountKindByAddress[editorFrom.value] || "gmail") : (d && d.source) || "gmail";
   }
 
-  async function loadMessengerRecipients() {
+  // Load the To-picker's known conversations for a chat compose. Messenger by default; LinkedIn passes
+  // ?source=linkedin (a2820). Both fill the same ``messengerRecipients`` datalist, so the old names are
+  // dropped first and an answer that comes back after another From was picked is ignored: a name must never
+  // resolve to the other service's conversation.
+  let recipientsSource = "";
+  async function loadMessengerRecipients(source) {
+    recipientsSource = source;
+    messengerRecipients = [];
+    const q = source === "linkedin" ? "?source=linkedin" : "";
+    let found = [];
     try {
-      const res = await getJSON("/api/messenger/recipients");
-      messengerRecipients = (res && res.recipients) || [];
-    } catch (err) { console.warn("Bento: couldn't load Messenger recipients", err); messengerRecipients = []; }
+      const res = await getJSON("/api/messenger/recipients" + q);
+      found = (res && res.recipients) || [];
+    } catch (err) {
+      console.warn("Bento: couldn't load chat recipients", err);
+      showToast("Couldn't load who you can message. Reopen the message to try again.", "danger");
+    }
+    if (recipientsSource !== source) return;
+    messengerRecipients = found;
     const list = document.getElementById("editor-to-list");
     if (!list) return;
     list.textContent = "";
@@ -79,27 +93,29 @@
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
-    // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Messenger replies use the
-    // inline chat composer; Slack still uses this overlay. A NEW Messenger message DOES need a recipient, so
-    // for that one case To stays visible as a contact picker (a2795 M03) while Cc/Subject stay hidden. A text goes
-    // out from its conversation.
+    // Chat (Slack, Messages, Messenger, LinkedIn) has no email recipient/subject fields. Messenger and
+    // LinkedIn replies use the inline chat composer; Slack still uses this overlay. A NEW Messenger or
+    // LinkedIn message DOES need a recipient, so for those To stays visible as a contact picker (a2795 M03,
+    // a2820) while Cc/Subject stay hidden. A text goes out from its conversation.
     const source = editorFieldSource(d);
     const chat = bentoIsChatSource(source);
-    const messengerCompose = source === "messenger" && d.kind === "compose";
+    const chatPickerCompose = (source === "messenger" || source === "linkedin") && d.kind === "compose";
     editorStatus.textContent = source === "slack"
       ? "Send posts straight into the Slack conversation."
       : source === "messenger"
         ? "Sent through your open Messenger tab."
-        : source === "messages"
-          ? "To send a text, open its conversation."
-          : d.recipients_unread
-            ? "Bento hasn't read who else got this message; check To and Cc."
-            : "";
-    editorTo.closest(".bento-editor__row").hidden = chat && !messengerCompose;
+        : source === "linkedin"
+          ? "Sent through your open LinkedIn tab."
+          : source === "messages"
+            ? "To send a text, open its conversation."
+            : d.recipients_unread
+              ? "Bento hasn't read who else got this message; check To and Cc."
+              : "";
+    editorTo.closest(".bento-editor__row").hidden = chat && !chatPickerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
-    // Messenger compose: To is a picker over known conversations (datalist); other modes are free text.
-    if (messengerCompose) {
+    // A Messenger/LinkedIn compose: To is a picker over known conversations (datalist); other modes are free text.
+    if (chatPickerCompose) {
       editorTo.setAttribute("list", "editor-to-list");
       editorTo.placeholder = "Who to message";
     } else {
@@ -121,7 +137,8 @@
       const d = await getDraft();
       currentDraft = d;
       await populateEditorFrom(d.account);
-      if (editorFieldSource(d) === "messenger") await loadMessengerRecipients();
+      const fs = editorFieldSource(d);
+      if (fs === "messenger" || fs === "linkedin") await loadMessengerRecipients(fs);
       fillEditorFields(d);
       openOverlay(editorView, editorPanel);
     } catch (err) {
@@ -154,7 +171,10 @@
   async function onEditorFromChange() {
     if (currentDraft && currentDraft.kind === "compose") {
       currentDraft.source = accountKindByAddress[editorFrom.value] || "gmail";
-      if (currentDraft.source === "messenger" && !messengerRecipients.length) await loadMessengerRecipients();
+      if (currentDraft.source === "messenger" || currentDraft.source === "linkedin") {
+        await loadMessengerRecipients(currentDraft.source);
+        if (!currentDraft) return; // closed while the names loaded
+      }
       fillEditorFields(currentDraft);
     }
     scheduleEditorSave();
@@ -233,14 +253,30 @@
       showToast("Add a recipient first.", "danger");
       return;
     }
-    // Messenger compose: resolve the To name to an existing conversation so the send goes INTO that thread; a
-    // name Bento has never seen, or has more than one conversation for, leaves thread_id empty and carries the name, and the extension runs Messenger's
-    // own New-message search (exact single match only, else fail safe). (a2795 M03)
-    if (editorFieldSource(currentDraft) === "messenger" && currentDraft.kind === "compose") {
-      const name = editorTo.value.trim().toLowerCase();
-      const named = messengerRecipients.filter(function (r) { return (r.name || "").toLowerCase() === name; });
+    // Messenger/LinkedIn compose: resolve the To name to an existing conversation so the send goes INTO that
+    // thread. On Messenger a name Bento has never seen, or has more than one conversation for, leaves thread_id
+    // empty and carries the name, and the extension runs Messenger's own New-message search (exact single match
+    // only, else fail safe) (a2795 M03).
+    const fieldSource = editorFieldSource(currentDraft);
+    if ((fieldSource === "messenger" || fieldSource === "linkedin") && currentDraft.kind === "compose") {
+      let threadId;
+      if (fieldSource === "linkedin") {
+        // Asked again now: someone sharing the name may have written since the editor opened.
+        await loadMessengerRecipients("linkedin");
+        if (!currentDraft) return; // closed while the names loaded
+        // A name is NOT an identity on LinkedIn (many share one), so a new message may only go into an
+        // EXISTING conversation: refuse an unknown or ambiguous name (and keep the editor open), rather than
+        // guessing a thread (a2820). The pure decision lives in bentoLinkedinComposeTarget.
+        const target = bentoLinkedinComposeTarget(editorTo.value, messengerRecipients);
+        if (target.error) { showToast(target.error, "danger"); return; }
+        threadId = target.thread_id;
+      } else {
+        const name = editorTo.value.trim().toLowerCase();
+        const named = messengerRecipients.filter(function (r) { return (r.name || "").toLowerCase() === name; });
+        threadId = named.length === 1 ? named[0].thread_id : ""; // else sends empty; the extension runs the search
+      }
       try {
-        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: named.length === 1 ? named[0].thread_id : "" });
+        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: threadId });
       } catch (err) {
         showToast("Couldn't prepare that message.", "danger");
         return;

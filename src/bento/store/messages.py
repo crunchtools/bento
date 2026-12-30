@@ -230,6 +230,20 @@ class MessagesMixin(_Base):
                 _keep(projected.date, existing, "date_raw"),
                 self._finest_time(message, projected.date, existing),
             )
+        # LinkedIn resolves per-row identity -- sender name/address and the counterpart to-line -- afresh and
+        # authoritatively from the conversation's GraphQL on every observe (the sender urn mapped to a name,
+        # self excluded), so it must FOLLOW the latest observation: a corrected attribution overwrites a stale
+        # stored one rather than being pinned by the merge-on-empty rule below. Without this, a row stored
+        # before the self-fix kept its old from_name/to-line forever (an insert-or-ignore on attribution), so a
+        # thread title still named Scott. Keep stored date/ts on empty, as the other list-row sources do.
+        if message.source == "linkedin" and projected.from_name:
+            return (
+                projected.from_name,
+                projected.from_address,
+                projected.to,
+                _keep(projected.date, existing, "date_raw"),
+                _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
+            )
         if message.from_name_sourced and projected.from_name:
             from_name = projected.from_name
         elif message.source != "gmail" and existing is not None and str(existing["from_name"]):
@@ -491,11 +505,15 @@ class MessagesMixin(_Base):
                 reactions = normalize_reactions(projected.reactions)
                 if not reactions and existing is not None and not message.reactions_read:
                     reactions = str(existing["reactions"])
-                elif reactions and existing is not None and not (message.source == "slack" and message.reactions_read):
+                elif (
+                    reactions
+                    and existing is not None
+                    and not (message.source in ("slack", "linkedin") and message.reactions_read)
+                ):
                     # A scrape reports only aggregate counts, no ownership. Carry Scott's own 'mine' flag across
                     # from the stored set so an overwrite doesn't forget his reaction (a2795 C02 / r5090156736);
-                    # an emoji gone from the scrape still clears (the authoritative read wins). Slack says
-                    # whose each one is, so an authoritative read there keeps the scrape's own flag.
+                    # an emoji gone from the scrape still clears (the authoritative read wins). Slack and LinkedIn
+                    # say whose each one is, so an authoritative read there keeps the scrape's own flag.
                     reactions = preserve_own_reactions(reactions, str(existing["reactions"]))
                 # Conversation chip ('#channel'/'DM'/'Group DM'/''): preserve-on-empty like the rest.
                 chip = _keep(projected.chip, existing, "chip")
@@ -585,6 +603,11 @@ class MessagesMixin(_Base):
                 )
                 if became_self_addressed:
                     in_inbox = 1
+                # A Sponsored LinkedIn row is an ad, never an inbox conversation: force it out and keep it
+                # out, even if a prior state (or the truth sweep) had it in the inbox (item 7, a2820).
+                sponsored = message.source == "linkedin" and chip == "Sponsored"
+                if sponsored:
+                    in_inbox = 0
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
@@ -593,6 +616,8 @@ class MessagesMixin(_Base):
                         inbox_reason = "self-note"  # a2813: a new self message
                     elif became_self_addressed:
                         inbox_reason = "self-addressed"  # batch 13: an existing row that just became self-addressed
+                    elif sponsored:
+                        inbox_reason = "sponsored"  # a2820: a LinkedIn ad is never an inbox conversation
                     else:
                         inbox_reason = reason
                     inbox_changed_at = received_at
@@ -606,23 +631,13 @@ class MessagesMixin(_Base):
                     spoke.add(thread_id)
                 if self_msg:
                     unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
-                elif from_address == "self" and not (message.source == "messenger" and message.unread):
-                    # A message Scott AUTHORED (his own send to someone else -- e.g. a Messenger reply, whose
-                    # list row reads "You: …") is never unread: you have no unread messages from yourself. This
-                    # is rule 1 (a2795). A self-ADDRESSED note-to-self is the ``self_msg`` case above, which
-                    # keeps a2813's unread behaviour; this branch is only reached for a send to someone else.
-                    unread = 0
-                elif message.source == "messenger" and message.from_address == "self" and existing is not None:
-                    # Messenger labels his own last line unread when he marked the chat unread. Just after a send
-                    # it can draw the row bold too, so a line that is new to this row doesn't count (rule 1).
-                    unread = int(snippet == str(existing["snippet"]))
                 else:
-                    unread = 1 if message.unread else 0
-                # Messages and Messenger have no machine ts, so the archive guard falls back to
+                    unread = self._unread_locked(message, existing, thread_id, from_address, snippet)
+                # Messages, Messenger and LinkedIn have no machine ts, so the archive guard falls back to
                 # received_at; keep an existing chat row's received_at STABLE so a no-op re-scrape can't
                 # churn it past an archive stamp and resurrect an archived conversation (a2760).
                 row_received_at = received_at
-                if existing is not None and message.source in ("messages", "messenger"):
+                if existing is not None and message.source in ("messages", "messenger", "linkedin"):
                     row_received_at = str(existing["received_at"]) or received_at
                 # Photos (Messages step 3): write each image's bytes to the media table and keep
                 # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
@@ -746,7 +761,9 @@ class MessagesMixin(_Base):
                 # stale L row with an empty ts_utc then drags the whole thread to the ingest time. On
                 # ingesting a list-preview row, drop any OTHER list-preview row for the same thread so the
                 # newest supersedes it, whatever formula minted the old id. Bubbles (M) keep their own ids.
-                if message.source in ("messages", "messenger") and (message.source_message_id or "").startswith("L"):
+                if message.source in ("messages", "messenger", "linkedin") and (
+                    message.source_message_id or ""
+                ).startswith("L"):
                     stale_ids = [
                         str(r["message_id"])
                         for r in self._conn.execute(
@@ -787,6 +804,47 @@ class MessagesMixin(_Base):
             self._wake_snoozes_locked(threads)
             self._conn.commit()
         return stored, threads, new_count
+
+    def _unread_locked(
+        self,
+        message: IngestMessage,
+        existing: sqlite3.Row | None,
+        thread_id: str,
+        from_address: str,
+        snippet: str,
+    ) -> int:
+        """The unread flag to store for a message that isn't a note to himself. ``from_address`` and ``snippet`` are
+        as they will be stored. Caller holds the lock."""
+        if message.source in ("messages", "linkedin") and str(message.source_message_id).startswith("L"):
+            # Their list row carries the site's own unread flag for the whole chat, which holds even when
+            # the last line is Scott's: he can mark any chat unread. A mark of his still on its way to
+            # the site wins until it lands.
+            unread = self._read_mark_on_its_way_locked(thread_id)
+            if unread is None:
+                unread = 1 if message.unread else 0
+            if not unread:
+                self._conn.execute("UPDATE messages SET unread = 0 WHERE thread_id = ? AND unread = 1", (thread_id,))
+            return unread
+        if from_address == "self" and not (message.source == "messenger" and message.unread):
+            # A message Scott AUTHORED (his own send to someone else -- e.g. a Messenger reply, whose
+            # list row reads "You: …") is never unread: you have no unread messages from yourself. This
+            # is rule 1 (a2795). A self-ADDRESSED note-to-self never comes here: it keeps a2813's unread behaviour.
+            return 0
+        if message.source == "messenger" and message.from_address == "self" and existing is not None:
+            # Messenger labels his own last line unread when he marked the chat unread. Just after a send
+            # it can draw the row bold too, so a line that is new to this row doesn't count (rule 1).
+            return int(snippet == str(existing["snippet"]))
+        return 1 if message.unread else 0
+
+    def _read_mark_on_its_way_locked(self, thread_id: str) -> int | None:
+        """The unread flag Scott's latest read or unread mark asked for while it is still queued or sent, else
+        None. Caller holds the lock."""
+        mark = self._conn.execute(
+            "SELECT action FROM actions WHERE thread_id = ? AND action IN ('read', 'unread')"
+            " AND state IN ('queued', 'sent') ORDER BY id DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        return None if mark is None else int(mark["action"] == "unread")
 
     def _clear_messenger_thread_read_locked(self, thread_id: str, spoke: bool) -> None:
         """Clear a Messenger thread's unread when Messenger shows the conversation read (a2795 rules 1 & 2).
@@ -1208,9 +1266,9 @@ class MessagesMixin(_Base):
         return {"sourced_rows": sourced, "updated_rows": updated}
 
     def backfill_chat_to_lines(self) -> int:
-        """One-off: fill the recipient ('to') line on chat rows (Slack, Messages, Messenger) stored
-        before the collectors recorded one -- Slack channel posts (shown by their #chip), a group DM
-        whose members the API could not resolve, and older Messages/Messenger rows -- so the thread
+        """One-off: fill the recipient ('to') line on chat rows (Slack, Messages, Messenger, LinkedIn)
+        stored before the collectors recorded one -- Slack channel posts (shown by their #chip), a group DM
+        whose members the API could not resolve, and older Messages/Messenger/LinkedIn rows -- so the thread
         header names who the message went to instead of a bare 'to …'. Derives each line the way ingest
         now does, naming an OWN message's recipient from the whole thread's other participants (which a
         single row cannot see). Updates the row and its FTS index. Idempotent and self-limiting: a

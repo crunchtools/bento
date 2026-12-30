@@ -513,6 +513,7 @@
     messenger: ["❤", "😆", "😮", "😢", "😡", "👍"],
     messages: ["👍", "❤", "😂", "😮", "😢", "😡"],
     slack: ["👍", "❤️", "😂", "🎉", "👀", "✅"],
+    linkedin: ["👍", "❤", "👏", "😂", "😮", "😊"],
   };
 
   // A message's id as its own service knows it, without Bento's "<source>:" in front.
@@ -650,7 +651,7 @@
     else if (bentoSourceCanSend(m.source) || m.source === "messages") {
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (!currentThread) return;
-        if (m.source === "messenger" || m.source === "messages") {
+        if (m.source === "messenger" || m.source === "messages" || m.source === "linkedin") {
           replyTarget = { tid: currentThread.thread_id,
             smid: bareMessageId(m),
             snippet: (m.snippet || (m.body_text || "").slice(0, 80) || "").trim() };
@@ -924,7 +925,7 @@
         onConfirm: function () { doThreadAction(del.verb, [tid], undefined, { confirmLive: true }); exitThread(); },
       });
     }));
-    // One button, for whichever change applies: opening a Messenger chat doesn't mark it read, so an
+    // One button, for whichever change applies: opening a Messenger or LinkedIn chat doesn't mark it read, so an
     // open thread can still be unread. The list row knows best (it changes on the click); a thread opened from
     // outside the loaded list has only its own copy.
     const listRow = allThreads.concat(searchResults).find(function (t) { return t.thread_id === tid; });
@@ -947,12 +948,14 @@
     const spamCtl = isSelfChat
       ? { active: false, reason: "Messenger has no spam report for your own self-chat" }
       : rawSpamCtl;
-    // Labels and Move-to apply Bento's Gmail-backed labels/folders; Messenger has neither, so both are greyed
-    // with a reason on a Messenger thread rather than offering the Gmail label picker (a2795 M23a).
-    const orgReason = threadSource === "messenger" ? "Messenger has no labels or folders" : "";
+    // Labels and Move-to apply Bento's Gmail-backed labels/folders; Messenger and LinkedIn have neither, so
+    // both are greyed with a reason rather than offering the Gmail label picker (a2795 M23a, a2820).
+    const orgReason = threadSource === "messenger" ? "Messenger has no labels or folders"
+      : threadSource === "linkedin" ? "LinkedIn has no labels or folders" : "";
     // "Move to Inbox" (unarchive) shows only in the Archived view. It puts the thread back in the inbox and, for
-    // Gmail and Messenger, in the inbox there too.
-    const canUnarchive = isArchivedView() && ["gmail", "slack", "messages", "messenger"].includes(threadSource);
+    // Gmail, Messenger and LinkedIn, in the inbox there too.
+    const canUnarchive = isArchivedView()
+      && ["gmail", "slack", "messages", "messenger", "linkedin"].includes(threadSource);
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       ...(canUnarchive ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {
@@ -996,10 +999,12 @@
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
     // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens its web permalink, Messenger opens
-    // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise); Google Messages
-    // has no link to give (a second tab can break its pairing), so the extension brings the open one forward.
+    // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise), LinkedIn
+    // opens the conversation on linkedin.com (/messaging/thread/<id>/); Google Messages has no
+    // link to give (a second tab can break its pairing), so the extension brings the open one forward.
     const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";
     const messengerUrl = bentoMessengerThreadUrl(currentThread);
+    const linkedinUrl = bentoLinkedinThreadUrl(currentThread);
     right.appendChild(
       slackPermalink
         ? act("openNew", "Open in Slack", function () { window.open(slackPermalink, "_blank", "noopener"); },
@@ -1010,9 +1015,12 @@
           : messengerUrl
             ? act("openNew", "Open in Messenger",
               function () { window.open(messengerUrl, "_blank", "noopener"); }, "bento-mtoolbar__secondary")
-            : threadSource === "messages"
-              ? act("openNew", "Open in Google Messages", function () { showInGoogleMessages(tid); }, "bento-mtoolbar__secondary")
-              : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary", "this source has no web link")
+            : linkedinUrl
+              ? act("openNew", "Open in LinkedIn",
+                function () { window.open(linkedinUrl, "_blank", "noopener"); }, "bento-mtoolbar__secondary")
+              : threadSource === "messages"
+                ? act("openNew", "Open in Google Messages", function () { showInGoogleMessages(tid); }, "bento-mtoolbar__secondary")
+                : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary", "this source has no web link")
     );
     toolbar.appendChild(right);
     return toolbar;
@@ -1160,12 +1168,12 @@
       detailContent.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
     });
 
-    // Footer. Messenger gets an INLINE chat composer at the bottom of the thread, plus any optimistic pending
-    // bubbles not yet reconciled with a harvested one (a2795 live-QE #14/#1). Gmail and Slack keep the
-    // email-shaped Reply/Forward pills (Slack still posts via its own tab through the overlay, and
-    // shows the same bubble until the message comes back: a2805). Google Messages has its own message box (app-texts.js).
+    // Footer. Messenger and LinkedIn get an INLINE chat composer at the bottom of the thread, plus any
+    // optimistic pending bubbles not yet reconciled with a harvested one (a2795 live-QE #14/#1, a2820). Gmail
+    // and Slack keep the email-shaped Reply/Forward pills (Slack still posts via its own tab through the
+    // overlay, and shows the same bubble until the message comes back: a2805). Google Messages has its own message box (app-texts.js).
     const source = (messages[0] && messages[0].source) || currentThread.source;
-    if (source === "messenger") {
+    if (source === "messenger" || source === "linkedin") {
       restoreFailedSends(currentThread.thread_id);
       drawPending(source, messages);
       detailContent.appendChild(chatComposer());
@@ -1492,11 +1500,11 @@
     });
   }
 
-  // Opening a Gmail, Google Messages or Slack conversation marks it read, like the app itself. Fire the existing
-  // read action (it mirrors through the extension and flips Bento's unread at once, so the badge stays
-  // dropped after the next nav refresh) and drop the unread indicators immediately -- no undo toast,
-  // because opening isn't a destructive action. Messenger is left untouched: marking a chat read there can
-  // show the other person "Seen", so that waits for Mark as read.
+  // Opening a Gmail, Google Messages or Slack conversation marks it read, like the app itself. Fire
+  // the existing read action (it mirrors through the extension and flips Bento's unread at once, so the badge
+  // stays dropped after the next nav refresh) and drop the unread indicators immediately -- no undo toast,
+  // because opening isn't a destructive action. Messenger and LinkedIn are left untouched: marking one read
+  // there can show the other person "Seen", so that waits for Mark as read (a2795, a2820).
   function markThreadReadOnOpen(threadId) {
     const t = allThreads.find(function (x) { return x.thread_id === threadId; });
     if (!t || !t.unread
