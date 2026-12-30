@@ -1319,6 +1319,9 @@ test("sameMessage: a bubble is matched as Messenger draws it, and never by an em
   assert.equal(sameMessage("this is bold too", "this is *bold*"), false);
   assert.equal(sameMessage("great \u{1F600} see you", "great :D see you"), true);
   assert.equal(sameMessage("hello?", "hello!"), false, "what Messenger doesn't change has to match");
+  assert.equal(sameMessage("hello \u{1F44D}", "hello \u{1F4A3}"), false, "an emoji he chose is not another");
+  assert.equal(sameMessage("a.b (c) see x_y", "*a.b* (c)\nsee x_y"), true);
+  assert.equal(sameMessage("", "***"), false);
   assert.equal(sameMessage("\u{1F44D}", "\u{1F44D}"), true);
   assert.equal(sameMessage("\u{1F606}", "\u{1F44D}"), false);
   // An emoticon on its own is drawn as an emoji; other punctuation is not, and one emoji is never another.
