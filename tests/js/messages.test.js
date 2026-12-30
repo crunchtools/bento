@@ -860,3 +860,24 @@ test("walk: stops without moving the page once Scott comes back", async () => {
   await walkHistory(env, CONVS, {});
   assert.deepEqual(env.log, ["open a"]);
 });
+
+test("walk: a failure returns to where Scott was and reports the original error", async () => {
+  const boom = () => Promise.reject(new Error("harvest broke"));
+  const env = walkEnv({ harvest: boom });
+  const marks = {};
+  await assert.rejects(walkHistory(env, CONVS, marks), /harvest broke/);
+  assert.deepEqual(env.log, ["open a", "open home"]);
+  assert.deepEqual(marks, {});
+  // Going back fails too: the first error still wins.
+  const lost = walkEnv({ harvest: boom });
+  const { open } = lost;
+  lost.open = (cid) => (cid === "home" ? Promise.reject(new Error("no way back")) : open(cid));
+  await assert.rejects(walkHistory(lost, CONVS, {}), /harvest broke/);
+});
+
+test("walk: a failure while Scott is using the tab never moves his page", async () => {
+  let here = false;
+  const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.reject(new Error("harvest broke")); } });
+  await assert.rejects(walkHistory(env, CONVS, {}), /harvest broke/);
+  assert.deepEqual(env.log, ["open a"]);
+});

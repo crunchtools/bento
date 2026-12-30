@@ -665,7 +665,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
     });
   }, Promise.resolve()).then(
     function () { return env.busy() ? out : env.open(start).then(function () { return out; }); },
-    function (err) { return env.open(start).then(function () { throw err; }); }
+    function (err) {
+      function rethrow() { throw err; } // the walk's own error, even when going back fails too
+      return env.busy() ? rethrow() : env.open(start).then(rethrow, rethrow);
+    }
   );
 }
 
