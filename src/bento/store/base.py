@@ -26,7 +26,8 @@ log = logging.getLogger("bento.store")
 
 # Fixed PRAGMA statements for the one-shot repairs' version gate (PRAGMA takes no bound parameter, and these
 # are literals so the version is never string-formatted into SQL). One entry per one-shot repair.
-_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2"}
+_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2", 3: "PRAGMA user_version = 3"}
+_GMAIL_REPAIRED = 3
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -72,14 +73,18 @@ class StoreBase(_Base):
         self._ensure_folder_labels()
         # Repair any thread whose replies were stamped with the thread's first message (the om
         # permmsgid bug), so the per-message backfill refills each reply with its own source. Takes
-        # its own lock, so it runs after the init block. Idempotent and self-limiting.
-        self.repair_duplicated_gmail_bodies()
+        # its own lock, so it runs after the init block. Both this and the resync below read every
+        # stored source, which held a start up for half a minute, so they run once (user_version 3).
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if version < _GMAIL_REPAIRED:
+            self.repair_duplicated_gmail_bodies()
         # Re-derive sender/recipients/timestamp and the thread-size estimate for rows that ALREADY
         # hold real source: a row backfilled before set_message_body re-derived identity kept the list
         # row's conversation-level sender (a reply showing the thread's displayed name, never "me") and
         # had expected_count 0 (so the enumeration worklist never noticed its missing siblings). Both
         # are recomputed from the row's own stored eml. Idempotent and self-limiting.
-        self._resync_identity_from_eml()
+        if version < _GMAIL_REPAIRED:
+            self._resync_identity_from_eml()
         # Add the first message of every short thread that is missing it (the thread hex IS the first
         # message's id). Runs after the resync so expected_count is set and short threads are visible;
         # the backfill then fills each. Idempotent and self-limiting.
@@ -96,6 +101,9 @@ class StoreBase(_Base):
         # system notice Messenger could not attribute). The scrape now skips these, so a re-harvest never
         # re-ingests them -- the rows stored before that fix would otherwise linger forever (a2795 QE #9).
         self.clean_placeholder_sender_rows()
+        if version < _GMAIL_REPAIRED:
+            # Stamped last: a higher version would make the two repairs above skip.
+            self._conn.execute(_SET_USER_VERSION[_GMAIL_REPAIRED])
 
     @contextmanager
     def _tx(self) -> Iterator[str]:

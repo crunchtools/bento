@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -50,3 +51,14 @@ def test_the_account_label_tree_counts_every_label_in_one_pass(store: Store) -> 
     ]
     assert not [step for step in plan if step.startswith("SCAN s")]
     assert any("idx_label_sources_label" in step for step in plan)
+
+
+def test_the_gmail_repairs_run_on_the_first_start_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[str] = []
+    for name in ("repair_duplicated_gmail_bodies", "_resync_identity_from_eml"):
+        monkeypatch.setattr(Store, name, lambda _self, name=name: ran.append(name))
+    db = tmp_path / "bento.db"
+    Store(db).close()
+    assert ran == ["repair_duplicated_gmail_bodies", "_resync_identity_from_eml"]
+    Store(db).close()
+    assert len(ran) == 2
