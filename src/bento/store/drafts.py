@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
+from ._rows import failure_counts
 from .gmail_drafts import copied_words
 
 if TYPE_CHECKING:
@@ -33,6 +34,8 @@ _RESEND_HINT: dict[str, str] = {
 # re-derived for the draft's actual source. Genuine send errors (a guard miss, "composer not cleared")
 # never end this way, so they are left untouched.
 _RESEND_HINT_RE = re.compile(r"check .*before retrying\.?$")
+# How an extension too old to report ``maybe_sent`` ends the reason when a send may have gone out.
+_MAYBE_SENT_RE = re.compile(r"check .*before (retrying|sending again|trying again)\.?$")
 
 
 def _resend_result(result: str, source: str) -> str:
@@ -99,12 +102,12 @@ class DraftsMixin(_Base):
         source = source if source in self._DRAFT_SOURCES else "gmail"
         if source == "gmail" and thread_id and kind in ("reply", "reply_all", "forward"):
             with self._lock:
-                # Resume only a CLEAN draft: a failed send is also state='draft' but carries a result
-                # (its error) and must keep its own row, or the next reply would overwrite the failed
-                # words and Retry would send the new ones. An armed draft (send_token set) is excluded too.
+                # Resume only a CLEAN draft. A failed send is also state='draft' but carries a result (its error),
+                # and one that may have gone out says so: each must keep its own row, or the next reply would
+                # overwrite its words and Retry would send the new ones. An armed draft is excluded too.
                 row = self._conn.execute(
                     "SELECT id FROM drafts WHERE thread_id = ? AND kind = ? AND state = 'draft'"
-                    " AND result = '' AND send_token = '' ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    " AND result = '' AND maybe_sent = 0 AND send_token = '' ORDER BY updated_at DESC, id DESC LIMIT 1",
                     (thread_id, kind),
                 ).fetchone()
             if row is not None:
@@ -150,11 +153,15 @@ class DraftsMixin(_Base):
 
     def update_draft(self, draft_id: int, **fields: object) -> dict[str, Any] | None:
         """Autosave editable fields (account/to/cc/subject/body/slack_channel). Never touches
-        state or the send token, so a save can never send. Returns the updated draft, or None."""
+        state or the send token, so a save can never send. Returns the updated draft, None for an unknown
+        one, or {"refused": ...} once it is on its way: what goes out is what he pressed Send on."""
         sets = {k: v for k, v in fields.items() if k in self._DRAFT_FIELDS and v is not None}
         with self._tx() as now:
-            if self._conn.execute("SELECT 1 FROM drafts WHERE id = ?", (draft_id,)).fetchone() is None:
+            row = self._conn.execute("SELECT state FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+            if row is None:
                 return None
+            if row["state"] != "draft":
+                return {"refused": f"draft is {row['state']}, not editable"}
             if sets:
                 assignments = ", ".join(f"{k} = ?" for k in sets)
                 # Editing clears any prior send-failure note, so it stops being reported as a failure.
@@ -200,21 +207,25 @@ class DraftsMixin(_Base):
         return self.get_draft(draft_id)
 
     def delete_draft(self, draft_id: int) -> bool:
-        """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone."""
+        """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone or is being sent
+        right now, when deleting it would only lose the record of a message that still goes out."""
         with self._tx():
-            cur = self._conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
-            self._drop_gmail_copy_locked(draft_id)
+            cur = self._conn.execute("DELETE FROM drafts WHERE id = ? AND state != 'sending'", (draft_id,))
+            if cur.rowcount:
+                self._drop_gmail_copy_locked(draft_id)
         return cur.rowcount > 0
 
-    def arm_draft(self, draft_id: int) -> str | None:
+    def arm_draft(self, draft_id: int, confirm_resend: bool = False) -> str | None:
         """Issue a one-time send token for a draft (the Send button calls this on click, then
         calls send_draft with it). Returns the token, or None if the draft is gone or not a
-        draft. Re-arming replaces any prior unused token."""
+        draft, or may have gone out already and Scott hasn't said to send it anyway (``confirm_resend``).
+        Re-arming replaces any prior unused token."""
         token = secrets.token_urlsafe(_SEND_TOKEN_BYTES)
         with self._tx() as now:
             cur = self._conn.execute(
-                "UPDATE drafts SET send_token = ?, updated_at = ? WHERE id = ? AND state = 'draft'",
-                (token, now, draft_id),
+                "UPDATE drafts SET send_token = ?, updated_at = ? WHERE id = ? AND state = 'draft'"
+                " AND (maybe_sent = 0 OR ?)",
+                (token, now, draft_id, confirm_resend),
             )
         return token if cur.rowcount > 0 else None
 
@@ -249,7 +260,8 @@ class DraftsMixin(_Base):
     def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
         draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
-        ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else."""
+        ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else.
+        ``turn``: which hand-out this is, for the report to name."""
         with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT * FROM drafts WHERE state = 'queued' AND account = ? ORDER BY id ASC",
@@ -257,7 +269,7 @@ class DraftsMixin(_Base):
             ).fetchall()
             ids = [int(r["id"]) for r in rows]
             self._conn.executemany(
-                "UPDATE drafts SET state = 'sending', updated_at = ? WHERE id = ?",
+                "UPDATE drafts SET state = 'sending', turn = turn + 1, updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
             copies = {
@@ -275,38 +287,51 @@ class DraftsMixin(_Base):
                 words = zip(("to", "cc", "subject", "body"), json.loads(copy["content"]), strict=True)
                 held = {"id": str(copy["gmail_id"]), "saved_ms": int(copy["saved_ms"]), **dict(words)}
             same = copy is not None and str(copy["content"]) == copied_words(row)
-            sends.append({**self._draft_dict(row), "gmail_copy": same, "gmail_copy_held": held})
+            sends.append(
+                {**self._draft_dict(row), "turn": int(row["turn"]) + 1, "gmail_copy": same, "gmail_copy_held": held}
+            )
         return sends
 
-    def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
+    def complete_send(
+        self, draft_id: int, ok: bool | None, error: str = "", turn: int | None = None
+    ) -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure
-        so Scott can retry. Returns the draft, or None for an unknown id."""
+        so Scott can retry. ``turn`` is the try the report is for (None from an extension too old to say). It
+        went out, however late the report: that also stops a retry still waiting. A failure counts only from
+        the try now out. ``ok`` is None when nobody could tell: it may have gone out, so the draft can't be sent
+        again until Scott says so. Returns the draft, or None for an unknown id."""
         with self._tx() as now:
-            row = self._conn.execute("SELECT state FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+            row = self._conn.execute("SELECT state, turn FROM drafts WHERE id = ?", (draft_id,)).fetchone()
             if row is None:
                 return None
             if ok:
                 self._conn.execute(
-                    "UPDATE drafts SET state = 'sent', result = '', updated_at = ? WHERE id = ?",
+                    "UPDATE drafts SET state = 'sent', result = '', maybe_sent = 0, updated_at = ? WHERE id = ?",
                     (now, draft_id),
                 )
                 self._drop_gmail_copy_locked(draft_id)
-            else:
+            elif failure_counts(row, turn, "sending"):
                 self._conn.execute(
-                    "UPDATE drafts SET state = 'draft', result = ?, updated_at = ? WHERE id = ?",
-                    (error[:500], now, draft_id),
+                    "UPDATE drafts SET state = 'draft', result = ?, maybe_sent = ?, updated_at = ? WHERE id = ?",
+                    (
+                        error[:500] or ("no confirmation" if ok is None else ""),
+                        ok is None or bool(_MAYBE_SENT_RE.search(error)),
+                        now,
+                        draft_id,
+                    ),
                 )
         return self.get_draft(draft_id)
 
-    def requeue_send(self, draft_id: int, waiting_on: str = "") -> dict[str, Any] | None:
+    def requeue_send(self, draft_id: int, waiting_on: str = "", turn: int | None = None) -> dict[str, Any] | None:
         """Put a draft the extension took but did not try to send back in the queue, with no failure
         recorded: the Gmail tab was in Scott's view or had his own compose open, so it waits for a
         better moment, kept in ``result`` so Scott can see what it waits on. Only a draft still
-        'sending' moves. Returns the draft, or None if unknown."""
+        'sending' in that same ``turn`` moves. Returns the draft, or None if unknown."""
         with self._tx() as now:
             self._conn.execute(
-                "UPDATE drafts SET state = 'queued', result = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
-                (waiting_on, now, draft_id),
+                "UPDATE drafts SET state = 'queued', result = ?, updated_at = ? WHERE id = ? AND state = 'sending'"
+                " AND turn = COALESCE(?, turn)",
+                (waiting_on, now, draft_id, turn),
             )
         return self.get_draft(draft_id)
 
@@ -317,7 +342,7 @@ class DraftsMixin(_Base):
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
         with self._tx() as now:
             self._conn.execute(
-                "UPDATE drafts SET state = 'draft', updated_at = ?,"
+                "UPDATE drafts SET state = 'draft', maybe_sent = 1, updated_at = ?,"
                 " result = CASE source WHEN 'messages' THEN ? WHEN 'linkedin' THEN ? ELSE ? END"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
@@ -352,5 +377,6 @@ class DraftsMixin(_Base):
             "reply_to_message_id": str(row["reply_to_message_id"]),
             "state": str(row["state"]),
             "result": _resend_result(str(row["result"]), str(row["source"])),
+            "maybe_sent": bool(row["maybe_sent"]),
             "updated_at": str(row["updated_at"]),
         }

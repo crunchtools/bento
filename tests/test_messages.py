@@ -368,6 +368,7 @@ def test_a_reaction_to_a_text_is_queued_live_and_rolls_back_when_google_messages
     assert detail is not None
     assert detail.messages[0].reactions == ({"emoji": "😂", "count": 1, "mine": True},)
     for _ in range(3):
+        store.pending_actions("messages")
         store.complete_action(summary["id"], ok=False, error="refused")
     detail = store.get_thread(tid)
     assert detail is not None
@@ -562,6 +563,7 @@ def test_a_move_that_fails_goes_back_to_before_the_archive_it_replaced(store: St
     _act(store, "archive", tid)
     unarchive = _act(store, "unarchive", tid)
     for _ in range(3):
+        store.pending_actions(source)
         store.complete_action(unarchive, ok=False, error="no")
     assert [f["id"] for f in store.failed_actions_since("")] == [unarchive]
     assert _inbox_ids(store) == [tid]
@@ -620,9 +622,13 @@ def test_a_held_action_says_what_the_page_is_waiting_for(store: Store, tmp_path:
     why = "waiting: Google Messages' Archived box didn't open"
     action = _act(store, "unarchive", _chat(store, "messages"))
     report = json.dumps({"results": [{"id": action, "ok": False, "retry": True, "error": why}]}).encode()
+    store.pending_actions("messages")
     assert app.handle("POST", "/api/actions/report", None, report).status == 200
     assert _state(store, action) == ("queued", why)
     for _ in range(ACTION_MAX_RETRIES):
+        store._conn.execute("UPDATE actions SET retry_after = ''")  # the wait before the next try is over
+        store._conn.commit()
+        store.pending_actions("messages")
         store.hold_action_not_ready(action, why)
     assert _state(store, action) == ("failed", f"gave up {why}")
 

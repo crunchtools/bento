@@ -1731,6 +1731,13 @@ justification = "The detector matched the shape every row-by-row removal shares:
 classification = "by_design"
 
 [[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/_constants.py"
+pattern = "SELECT thread_id, state, undo FROM actions"
+justification = "_ACTIONS_IN_FLIGHT: the SQL joins two fixed fragments of this module and its one value is bound as a ? parameter, so there is no injection surface. ruff's S608 cannot see that the fragment is a constant; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messenger-content.js"
 pattern = "bentoMsgrSameMessage"

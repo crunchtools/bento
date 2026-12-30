@@ -658,3 +658,9 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
         else:
             merged[key] = value
     return merged
+
+
+def failure_counts(row: sqlite3.Row, turn: int | None, handed_out: str) -> bool:
+    """Whether a report that something did not land says anything about it now: only while it is still handed
+    out, and only from the try it was last handed out for. ``turn`` is None from an extension too old to say."""
+    return str(row["state"]) == handed_out and turn in (None, int(row["turn"]))

@@ -506,10 +506,16 @@ class LabelsMixin(_Base):
         RESERVED labels (the system folders and the inbox categories) are NEVER touched here: they are
         not drawn as row chips, so a chip-based replace would wrongly drop them. They are owned by their
         own authoritative sweeps (category-truth and the folder sweep). Without this guard the All-Mail
-        label sweep -- which scrapes rows whose chips omit the category -- would wipe category links."""
+        label sweep -- which scrapes rows whose chips omit the category -- would wipe category links.
+
+        A thread whose labels Bento itself is changing, or just changed, is left alone: the row may have been drawn
+        before the change (a2821)."""
         reserved = tuple(RESERVED_LABEL_PATHS)
         reserved_ph = ",".join("?" for _ in reserved)
         with self._tx():
+            row = self._conn.execute("SELECT thread_id FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+            if row is not None and self._thread_mid_change_locked(str(row["thread_id"]), "relabel", "delabel"):
+                return
             have = {
                 int(row["label_id"])
                 for row in self._conn.execute(
@@ -562,14 +568,7 @@ class LabelsMixin(_Base):
         one lookup, while older mail from another of Scott's addresses would be asked about forever."""
         with self._tx():
             label_ids = {path: self._label_id_locked(path) for path in GMAIL_FOLDER_LABELS}
-            busy = {
-                str(row["thread_id"])
-                for row in self._conn.execute(
-                    "SELECT thread_id FROM actions WHERE account = ? AND (state IN ('queued', 'sent')"
-                    " OR updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))",
-                    (account,),
-                )
-            }
+            busy = self._mid_change_locked()
             stored = self._conn.execute(
                 "SELECT message_id, thread_id, LOWER(from_address) = LOWER(account) AS own,"
                 " COALESCE(NULLIF(ts_utc, ''), received_at) >= ? AS in_window FROM messages"

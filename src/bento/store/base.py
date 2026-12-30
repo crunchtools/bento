@@ -173,6 +173,10 @@ class StoreBase(_Base):
         draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
         if "slack_conv_id" not in draft_cols:
             self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")
+        if "turn" not in draft_cols:
+            self._conn.execute("ALTER TABLE drafts ADD COLUMN turn INTEGER NOT NULL DEFAULT 0")
+        if "maybe_sent" not in draft_cols:
+            self._conn.execute("ALTER TABLE drafts ADD COLUMN maybe_sent INTEGER NOT NULL DEFAULT 0")
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -184,6 +188,8 @@ class StoreBase(_Base):
             # '' until the action's first tab-not-ready hold; the retry window ages from this, not
             # created_at, so a hold never age-fails an action that only just started waiting on a tab.
             self._conn.execute("ALTER TABLE actions ADD COLUMN held_since TEXT NOT NULL DEFAULT ''")
+        if "turn" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN turn INTEGER NOT NULL DEFAULT 0")
         account_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
         if "lookback_days" not in account_cols:
             # Nullable: NULL inherits the global sync_window_days (see the accounts schema note).

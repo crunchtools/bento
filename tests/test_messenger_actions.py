@@ -229,6 +229,7 @@ def test_a_read_messenger_refuses_comes_back_unread(store: Store) -> None:
     queued = store.perform_action("read", f"messenger:{_CID}")
     assert queued is not None
     for _ in range(3):
+        store.pending_actions(MESSENGER_ACCOUNT)
         store.complete_action(queued["id"], ok=False, error="the menu has no such item: read")
     assert _unread(store) == 1
 
@@ -352,6 +353,7 @@ def test_react_rolls_the_local_pill_back_when_the_mirror_fails(store: Store) -> 
     assert detail is not None and any(r["emoji"] == "❤" for r in detail.messages[0].reactions)
     out = None
     for _ in range(10):
+        store.pending_actions(MESSENGER_ACCOUNT)
         out = store.complete_action(summary["id"], ok=False, error="reaction still shown after removal")
         if out is not None and out["state"] == "failed":
             break
@@ -395,6 +397,7 @@ def test_a_failed_messenger_mirror_action_surfaces_in_the_failures_feed(store: S
     assert summary is not None and summary["state"] == "queued"
     out = None
     for _ in range(10):
+        store.pending_actions(MESSENGER_ACCOUNT)
         out = store.complete_action(summary["id"], ok=False, error="messenger control not actuated")
         if out is not None and out["state"] == "failed":
             break
@@ -657,6 +660,7 @@ def test_a_delete_that_fails_after_newer_actions_is_still_reported_and_restored(
     before = poll(seed["cursor"])
     assert before["failures"] == []
     for _ in range(3):
+        store.pending_actions(MESSENGER_ACCOUNT)
         store.complete_action(deleted["id"], ok=False, error="the chat's menu did not open: delete")
     after = poll(before["cursor"])
     assert [(f["id"], f["action"]) for f in after["failures"]] == [(deleted["id"], "delete")]

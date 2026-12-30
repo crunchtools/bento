@@ -313,7 +313,7 @@ class AppBase(_Base):
         if action == "ai":
             return self._draft_ai(draft_id, origin)
         if action == "arm":
-            return self._draft_arm(draft_id, origin)
+            return self._draft_arm(draft_id, origin, body)
         if action == "send":
             return self._draft_send(draft_id, origin, body)
         if action == "unqueue":

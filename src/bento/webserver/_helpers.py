@@ -218,6 +218,12 @@ def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     return values[0] if values else default
 
 
+def _reported_turn(item: dict[str, object]) -> int | None:
+    """Which hand-out of an action or send a report is for; None from an extension too old to say."""
+    turn = item.get("turn")
+    return turn if isinstance(turn, int) and not isinstance(turn, bool) else None
+
+
 def _diag_shape(value: object) -> str:
     """A privacy-safe descriptor of one diag value for the server log. Scalars (bool/int/float/
     None) ARE the diagnostic signal, so they go in verbatim via repr; a string is reduced to its

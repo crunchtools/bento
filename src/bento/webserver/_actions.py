@@ -28,6 +28,7 @@ from ._helpers import (
     Response,
     _json,
     _json_object_body,
+    _reported_turn,
     _str_param,
 )
 
@@ -242,16 +243,18 @@ class ActionsMixin(_Base):
             if isinstance(raw_id, bool) or not isinstance(raw_id, int):
                 continue
             error = item.get("error")
+            turn = _reported_turn(item)
             # Not now (the Gmail tab was in view, or Scott had a compose open): the extension never
-            # touched the send, so it goes back in the queue without counting as a failure.
-            if item.get("retry") is True and not item.get("ok"):
+            # touched the send, so it goes back in the queue without counting as a failure. One that may have gone
+            # out never does: it waits for Scott.
+            maybe_sent = item.get("maybe_sent") is True and not item.get("ok")
+            if item.get("retry") is True and not item.get("ok") and not maybe_sent:
                 waiting_on = error if isinstance(error, str) else ""
                 log.info("send %d waits: %s", raw_id, waiting_on or "no reason given")
-                summary = self._store.requeue_send(raw_id, waiting_on)
+                summary = self._store.requeue_send(raw_id, waiting_on, turn)
             else:
-                summary = self._store.complete_send(
-                    raw_id, bool(item.get("ok")), error if isinstance(error, str) else ""
-                )
+                ok = None if maybe_sent else bool(item.get("ok"))
+                summary = self._store.complete_send(raw_id, ok, error if isinstance(error, str) else "", turn)
                 if item.get("copy_gone") is True and not item.get("ok"):
                     self._store.forget_gmail_copy(raw_id)
             if summary is not None:
@@ -364,6 +367,7 @@ class ActionsMixin(_Base):
                 continue
             raw_id = item["id"]
             error = item.get("error")
+            turn = _reported_turn(item)
             # Riders, no-ops unless the item carried them: the Gmail @-label dry-run strip log (item 6),
             # and the Gmail label ids a relabel resolved so the next one need not search. Both store
             # methods tolerate an empty payload, so no truthiness guard is needed here.
@@ -380,13 +384,14 @@ class ActionsMixin(_Base):
             # spending a terminal refusal try. else: the real outcome -- done, or retried then rolled back.
             if item.get("dry_run") is True:
                 probe = item.get("probe")
-                summary = self._store.note_messages_mirror_dryrun(raw_id, probe if isinstance(probe, dict) else {})
+                probed = probe if isinstance(probe, dict) else {}
+                summary = self._store.note_messages_mirror_dryrun(raw_id, probed, turn)
             elif bool(item.get("retry")):
                 said = error if isinstance(error, str) and error.startswith("waiting: ") else ""
-                summary = self._store.hold_action_not_ready(raw_id, said[:500], gmail_labels)
+                summary = self._store.hold_action_not_ready(raw_id, said[:500], gmail_labels, turn=turn)
             else:
                 err = error if isinstance(error, str) else ""
-                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels)
+                summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels, turn=turn)
             if summary is not None:
                 done += 1
         return _json(200, {"recorded": done}, origin)

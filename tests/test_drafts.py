@@ -38,6 +38,7 @@ def test_a_failed_send_keeps_its_own_words_and_a_new_reply_does_not_overwrite_th
     token = store.arm_draft(d1["id"])
     assert token
     assert store.send_draft(d1["id"], token).get("state") == "queued"
+    store.pending_sends("")
     store.complete_send(d1["id"], ok=False, error="offline")
     failed = store.get_draft(d1["id"])
     assert failed["state"] == "draft" and failed["body"] == "first" and failed["result"]  # text preserved

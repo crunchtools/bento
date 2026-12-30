@@ -12,9 +12,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from bento.eml import IngestMessage, html_to_text, list_attachments, parse_date_utc, parse_eml
-from bento.emoji import demojize_to_unicode, normalize_reactions, preserve_own_reactions
+from bento.emoji import demojize_to_unicode, normalize_reactions, predates_own_reaction, preserve_own_reactions
 
 from ._constants import (
+    _ACTIONS_IN_FLIGHT,
     _BODY_COLLISION_LIMIT,
     _BODY_MISS_LIMIT,
     _ENUM_PENDING_SQL_ACCOUNT,
@@ -455,6 +456,8 @@ class MessagesMixin(_Base):
                 log.warning("messenger pictures not kept: the picture store is full")
             misfiled = self._misfiled_messages_threads_locked(account, messages)
             own_texts = self._own_text_threads_locked(messages, text_self_name) if text_self_name else set()
+            marked = self._read_marks_to_keep_locked()
+            clicked = self._own_reactions_on_their_way_locked()
             stored = 0
             for message in messages:
                 message_id = derive_message_id(account, message)
@@ -503,7 +506,12 @@ class MessagesMixin(_Base):
                 # stored value. A thinner re-scrape that never inspected the reaction area preserves the stored
                 # set, like the other fields (batch 11).
                 reactions = normalize_reactions(projected.reactions)
-                if not reactions and existing is not None and not message.reactions_read:
+                if existing is not None and any(
+                    predates_own_reaction(reactions, str(existing["reactions"]), emoji, remove)
+                    for emoji, remove in clicked.get(message_id, ())
+                ):
+                    reactions = str(existing["reactions"])  # read before his own click: a later read settles it
+                elif not reactions and existing is not None and not message.reactions_read:
                     reactions = str(existing["reactions"])
                 elif (
                     reactions
@@ -631,6 +639,14 @@ class MessagesMixin(_Base):
                     spoke.add(thread_id)
                 if self_msg:
                     unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
+                elif (
+                    existing is not None
+                    and thread_id in marked
+                    and (not (message.source_message_id or "").startswith("L") or snippet == str(existing["snippet"]))
+                ):
+                    # What was read may be older than a mark he just made in Bento, so a message Bento already
+                    # holds keeps its mark. A list row stands for the latest line, so only while that is the same.
+                    unread = int(existing["unread"])
                 else:
                     unread = self._unread_locked(message, existing, thread_id, from_address, snippet)
                 # Messages, Messenger and LinkedIn have no machine ts, so the archive guard falls back to
@@ -684,18 +700,7 @@ class MessagesMixin(_Base):
                         ts_utc=excluded.ts_utc, in_inbox=excluded.in_inbox,
                         inbox_reason=excluded.inbox_reason,
                         inbox_changed_at=excluded.inbox_changed_at,
-                        -- Unread normally follows the scrape (excluded.unread). But a Messenger read or unread
-                        -- that Scott set in Bento stays sticky until its mirror action is CONFIRMED done: while
-                        -- that action for this thread is still queued/sent, a scrape that shows the old state
-                        -- (Messenger hasn't applied the mirror yet) must not revert it; once the action
-                        -- completes the scrape governs again (a2795 live-QE #6).
-                        unread=CASE
-                            WHEN excluded.source = 'messenger' AND EXISTS (
-                                SELECT 1 FROM actions a WHERE a.thread_id = excluded.thread_id
-                                AND a.action IN ('read', 'unread') AND a.state IN ('queued', 'sent')
-                            ) THEN unread
-                            ELSE excluded.unread
-                        END,
+                        unread=excluded.unread,
                         reactions=excluded.reactions,
                         chip=excluded.chip,
                         permalink=excluded.permalink,
@@ -804,6 +809,29 @@ class MessagesMixin(_Base):
             self._wake_snoozes_locked(threads)
         return stored, threads, new_count
 
+    def _read_marks_to_keep_locked(self) -> set[str]:
+        """The threads whose read mark in Bento outranks what a site shows: those just marked (see
+        ``_mid_change_locked``), and the texts whose last mark stayed in Bento, since Google Messages never hears of
+        that one. The caller holds the lock."""
+        latest = self._conn.execute(
+            "SELECT thread_id, state, MAX(id) FROM actions WHERE action IN ('read', 'unread')"
+            " AND thread_id LIKE 'messages:%' GROUP BY thread_id"
+        )
+        only_here = {str(row["thread_id"]) for row in latest if str(row["state"]) == "local"}
+        gmail = {tid for tid in self._mid_change_locked("read", "unread") if tid.startswith("gmail:")}
+        return only_here | gmail | self._mid_change_locked("read", "unread", landed=False)
+
+    def _own_reactions_on_their_way_locked(self) -> dict[str, list[tuple[str, bool]]]:
+        """Scott's own reactions a read may be too old to show: message id -> [(emoji, taken off)]. The caller
+        holds the lock."""
+        clicks: dict[str, list[tuple[str, bool]]] = {}
+        for row in self._conn.execute(_ACTIONS_IN_FLIGHT, (json.dumps(["react"]),)):
+            undo = json.loads(row["undo"] or "{}")
+            react = undo.get("react") or {}
+            for message_id in undo.get("reactions_restore") or {}:
+                clicks.setdefault(message_id, []).append((str(react.get("emoji")), bool(react.get("remove"))))
+        return clicks
+
     def _unread_locked(
         self,
         message: IngestMessage,
@@ -814,16 +842,14 @@ class MessagesMixin(_Base):
     ) -> int:
         """The unread flag to store for a message that isn't a note to himself. ``from_address`` and ``snippet`` are
         as they will be stored. Caller holds the lock."""
+        if message.source == "slack" and not message.unread and existing is not None:
+            return int(existing["unread"])  # no read of the messages says so: only the sidebar does (set_slack_unread)
         if message.source in ("messages", "linkedin") and str(message.source_message_id).startswith("L"):
             # Their list row carries the site's own unread flag for the whole chat, which holds even when
-            # the last line is Scott's: he can mark any chat unread. A mark of his still on its way to
-            # the site wins until it lands.
-            unread = self._read_mark_on_its_way_locked(thread_id)
-            if unread is None:
-                unread = 1 if message.unread else 0
-            if not unread:
+            # the last line is Scott's: he can mark any chat unread.
+            if not message.unread:
                 self._conn.execute("UPDATE messages SET unread = 0 WHERE thread_id = ? AND unread = 1", (thread_id,))
-            return unread
+            return int(message.unread)
         if from_address == "self" and not (message.source == "messenger" and message.unread):
             # A message Scott AUTHORED (his own send to someone else -- e.g. a Messenger reply, whose
             # list row reads "You: …") is never unread: you have no unread messages from yourself. This
@@ -835,16 +861,6 @@ class MessagesMixin(_Base):
             return int(snippet == str(existing["snippet"]))
         return 1 if message.unread else 0
 
-    def _read_mark_on_its_way_locked(self, thread_id: str) -> int | None:
-        """The unread flag Scott's latest read or unread mark asked for while it is still queued or sent, else
-        None. Caller holds the lock."""
-        mark = self._conn.execute(
-            "SELECT action FROM actions WHERE thread_id = ? AND action IN ('read', 'unread')"
-            " AND state IN ('queued', 'sent') ORDER BY id DESC LIMIT 1",
-            (thread_id,),
-        ).fetchone()
-        return None if mark is None else int(mark["action"] == "unread")
-
     def _clear_messenger_thread_read_locked(self, thread_id: str, spoke: bool) -> None:
         """Clear a Messenger thread's unread when Messenger shows the conversation read (a2795 rules 1 & 2).
 
@@ -855,21 +871,15 @@ class MessagesMixin(_Base):
         line, stored for the first time in this batch (``spoke``, rule 1). An older line of his says nothing: he
         may have marked the chat unread since, or been answered. Either clears every message in the thread.
 
-        No-op when the thread carries no lit unread, when Bento's own 'unread' mirror for it is still
-        queued/sent (a Bento-set unread must not be reverted before Messenger applies it), or when it is a
+        No-op when the thread carries no lit unread, when Bento's own 'unread' mark for it is on
+        its way (Messenger doesn't show it yet), or when it is a
         note-to-self -- a self line addressed to "me" -- which a2813 keeps unread so each new self note
         re-surfaces. Caller holds the lock."""
         lit = self._conn.execute(
             "SELECT 1 FROM messages WHERE thread_id = ? AND source = 'messenger' AND unread = 1 LIMIT 1",
             (thread_id,),
         ).fetchone()
-        if lit is None:
-            return
-        pending = self._conn.execute(
-            "SELECT 1 FROM actions WHERE thread_id = ? AND action = 'unread' AND state IN ('queued', 'sent') LIMIT 1",
-            (thread_id,),
-        ).fetchone()
-        if pending is not None:
+        if lit is None or self._thread_mid_change_locked(thread_id, "unread", landed=False):
             return
         # A note-to-self (self line addressed to "me") stays unread per a2813 -- never reconciled read here.
         # An ordinary self reply to a contact carries that contact on its to-line, not "me", so it is spared.

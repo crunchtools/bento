@@ -659,6 +659,8 @@ class ThreadsMixin(_Base):
         if isinstance(raw_thread, str):
             fields["thread_id"] = raw_thread
         draft = self._store.update_draft(draft_id, **fields)
+        if draft is not None and "refused" in draft:
+            return _json(409, {"error": draft["refused"]}, origin)
         return _json(200, draft, origin) if draft else _json(404, {"error": "no such draft"}, origin)
 
     def _draft_delete(self, raw_id: str, origin: str | None) -> Response:
@@ -666,6 +668,8 @@ class ThreadsMixin(_Base):
         ok = self._store.delete_draft(draft_id) if draft_id is not None else False
         if ok:
             self._sync.poke()  # a copy of it in Gmail goes too
+        elif draft_id is not None and self._store.get_draft(draft_id) is not None:
+            return _json(409, {"error": "it is being sent"}, origin)
         return _json(200, {"deleted": ok}, origin) if ok else _json(404, {"error": "no such draft"}, origin)
 
     def _draft_close(self, raw_id: str, origin: str | None) -> Response:
@@ -698,14 +702,23 @@ class ThreadsMixin(_Base):
         if not text:
             return _json(200, {**draft, "unavailable": True}, origin)
         updated = self._store.update_draft(draft_id, body=text)
+        if updated is not None and "refused" in updated:
+            return _json(409, {"error": updated["refused"]}, origin)
         return _json(200, updated or draft, origin)
 
-    def _draft_arm(self, raw_id: str, origin: str | None) -> Response:
+    def _draft_arm(self, raw_id: str, origin: str | None, body: bytes) -> Response:
         """Issue the one-time send token for Scott's Send click. The only producer of a token the
-        send path will accept."""
+        send path will accept. A draft that may already have gone out needs ``confirm_resend``."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
         draft_id = self._as_int(raw_id)
-        token = self._store.arm_draft(draft_id) if draft_id is not None else None
+        confirmed = parsed.get("confirm_resend") is True
+        token = self._store.arm_draft(draft_id, confirmed) if draft_id is not None else None
         if token is None:
+            draft = self._store.get_draft(draft_id) if draft_id is not None else None
+            if draft is not None and draft["maybe_sent"] and not confirmed:
+                return _json(409, {"error": "it may already have been sent", "maybe_sent": True}, origin)
             return _json(409, {"error": "draft not armable (missing or already sent)"}, origin)
         return _json(200, {"token": token}, origin)
 

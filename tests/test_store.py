@@ -1727,6 +1727,7 @@ def test_spam_drops_from_inbox_adds_the_spam_label_and_rolls_back(store: Store) 
 
     [aid] = [r["id"] for r in store._conn.execute("SELECT id FROM actions WHERE action = 'spam'")]
     for _ in range(ACTION_MAX_ATTEMPTS):
+        store.pending_actions("you@example.com")
         store.complete_action(aid, ok=False)
     assert sorted(t.subject for t in store.list_threads(inbox_only=True, accounts=["you@example.com"])) == [
         "Kept",
@@ -3858,6 +3859,7 @@ def test_a_slack_mark_slack_refuses_is_taken_back_in_bento(store: Store) -> None
     action = store.perform_action("unread", "slack:D1")
     assert action is not None
     for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
+        store.pending_actions("workspace")
         store.complete_action(action["id"], ok=False, error="refused")
     assert _slack_unread_by_thread(store)["slack:D1"] == 0
 
@@ -3919,6 +3921,7 @@ def test_slack_reactions_add_up_and_a_refused_one_is_taken_back(store: Store) ->
     assert second is not None
     assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀", "✅"]  # both his: Slack allows several
     for _ in range(3):  # ACTION_MAX_ATTEMPTS refusals
+        store.pending_actions("workspace")
         store.complete_action(second["id"], ok=False, error="refused")
     assert [r["emoji"] for r in _slack_reactions(store, ts)] == ["👀"]
 
@@ -4018,6 +4021,8 @@ def test_linkedin_draft_source_is_kept(store: Store) -> None:
 
 def test_linkedin_send_timeout_hint_names_linkedin(store: Store) -> None:
     draft = store.create_draft(account="linkedin", source="linkedin", kind="reply", thread_id=_LI_TID, body="ok")
+    store.send_draft(draft["id"], store.arm_draft(draft["id"]) or "")
+    store.pending_sends("linkedin")
     failed = store.complete_send(draft["id"], ok=False, error="no report; check whether it was sent before retrying")
     assert failed is not None
     assert failed["result"].endswith("check LinkedIn before retrying")
