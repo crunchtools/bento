@@ -341,7 +341,6 @@ class MessagesMixin(_Base):
         count of brand-new messages)``. Idempotent: re-ingesting the same message overwrites it.
         ``reason`` records why in_inbox is at its value for any row whose membership this call
         changes, so a later reconcile bug can be undone surgically."""
-        received_at = datetime.now(UTC).isoformat()
         threads: set[str] = set()
         spoke: set[str] = set()  # threads where a message of Scott's own is stored for the first time in this batch
         departed: set[str] = set()  # threads a re-threaded message LEFT this batch -> re-sent on the next delta
@@ -368,7 +367,7 @@ class MessagesMixin(_Base):
             if any(m.source == "messages" and m.from_address == "self" for m in messages)
             else ""
         )
-        with self._lock:
+        with self._tx() as received_at:
             # Cross-thread contamination backstop (a2795 Sev1): a fast chat-switch harvest can stamp one chat's
             # bubbles with another thread's id. A bubble id is messenger:M<thread>_<suffix>; the suffix (a hash of
             # the bubble's data-message-id, thread-INDEPENDENT) gets re-prefixed under the wrong thread, so whole
@@ -803,7 +802,6 @@ class MessagesMixin(_Base):
             # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
             self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
             self._wake_snoozes_locked(threads)
-            self._conn.commit()
         return stored, threads, new_count
 
     def _unread_locked(
@@ -943,7 +941,7 @@ class MessagesMixin(_Base):
             where.append("COALESCE(NULLIF(ts_utc, ''), received_at) >= ?")
             params.append(cutoff)
         capped = max(1, min(int(limit), 200))
-        with self._lock:
+        with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT message_id, thread_id FROM messages WHERE "  # noqa: S608 — WHERE built from constant fragments; all values are ? params
                 + " AND ".join(where)
@@ -952,12 +950,10 @@ class MessagesMixin(_Base):
                 (*params, capped),
             ).fetchall()
             if rows:
-                now = datetime.now(UTC).isoformat()
                 self._conn.executemany(
                     "UPDATE messages SET backfill_tried_at = ? WHERE message_id = ?",
                     [(now, str(r["message_id"])) for r in rows],
                 )
-                self._conn.commit()
         out: list[dict[str, str]] = []
         for row in rows:
             thread_id = str(row["thread_id"])
@@ -998,7 +994,6 @@ class MessagesMixin(_Base):
                 "UPDATE messages SET backfill_tried_at = ? WHERE message_id = ?",
                 (datetime.now(UTC).isoformat(), message_id),
             )
-            self._conn.commit()
             log.warning(
                 "set_message_body: backing off %s -- Message-ID %s is a confirmed duplicate of %s in "
                 "thread %s after %d heals",
@@ -1032,12 +1027,11 @@ class MessagesMixin(_Base):
         (attachment- or calendar-only mail, an unparseable source) or one the extension could not fetch
         at all stops being re-requested every cycle. Mirrors the body-collision backoff; no-op when the
         row is gone."""
-        with self._lock:
+        with self._tx():
             self._conn.execute(
                 "UPDATE messages SET body_misses = COALESCE(body_misses, 0) + 1 WHERE message_id = ?",
                 (message_id,),
             )
-            self._conn.commit()
 
     def message_eml(self, message_id: str) -> str:
         """The stored ``.eml`` source of one message, or "" when Bento has no such message."""
@@ -1070,7 +1064,7 @@ class MessagesMixin(_Base):
             # Count it so the row stops being handed out once it has missed _BODY_MISS_LIMIT times.
             self.note_body_miss(message_id)
             return False
-        with self._lock:
+        with self._tx():
             existing = self._conn.execute(
                 "SELECT thread_id, subject, from_name, from_address, to_line, snippet, ts_utc,"
                 " expected_count, body_collisions, body_text, body_html FROM messages WHERE message_id = ?",
@@ -1150,7 +1144,6 @@ class MessagesMixin(_Base):
                         str(existing["snippet"]),
                     ),
                 )
-            self._conn.commit()
         return True
 
     def repair_duplicated_gmail_bodies(self) -> dict[str, int]:
@@ -1167,7 +1160,7 @@ class MessagesMixin(_Base):
         its own source back on the next backfill. Returns ``{multi_message_threads, repaired_rows}``
         and logs both -- the before count of multi-message Gmail threads and how many duplicated
         bodies were cleared for refetch."""
-        with self._lock:
+        with self._tx():
             multi_threads = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM ("
@@ -1200,7 +1193,6 @@ class MessagesMixin(_Base):
                         "UPDATE messages_fts SET body_text = '' WHERE message_id = ?",
                         (mid,),
                     )
-            self._conn.commit()
         if victims:
             log.info(
                 "repair: %d multi-message Gmail thread(s); cleared %d duplicated message "
@@ -1221,7 +1213,7 @@ class MessagesMixin(_Base):
         source (a parsed Message-ID); a composed shell has none and is left for the body backfill.
         Idempotent -- re-deriving from the same source yields the same values. Returns
         ``{sourced_rows, updated_rows}`` and logs the updated count."""
-        with self._lock:
+        with self._tx():
             rows = self._conn.execute(
                 "SELECT message_id, from_name, from_address, to_line, ts_utc, subject, snippet,"
                 " expected_count, eml FROM messages"
@@ -1265,7 +1257,6 @@ class MessagesMixin(_Base):
                         (mid,),
                     )
                 updated += 1
-            self._conn.commit()
         if updated:
             log.info("resync: re-derived identity/thread-size from source for %d of %d Gmail row(s)", updated, sourced)
         return {"sourced_rows": sourced, "updated_rows": updated}
@@ -1281,7 +1272,7 @@ class MessagesMixin(_Base):
         outside the init lock; takes its own lock."""
         # The chat sources as a parameter list, so the one constant (_CHAT_SOURCES) drives the SQL too.
         chat_in = ", ".join("?" * len(_CHAT_SOURCES))
-        with self._lock:
+        with self._tx():
             empties = self._conn.execute(
                 "SELECT message_id, source, thread_id, from_address, from_name, chip FROM messages"  # noqa: S608 — IN list is '?' placeholders; all values are params
                 f" WHERE source IN ({chat_in}) AND TRIM(COALESCE(to_line, '')) = ''",
@@ -1318,7 +1309,6 @@ class MessagesMixin(_Base):
                 if self._fts:
                     self._conn.execute("UPDATE messages_fts SET to_line = ? WHERE message_id = ?", (to_line, mid))
                 filled += 1
-            self._conn.commit()
         if filled:
             log.info("backfill: filled the recipient line on %d chat row(s)", filled)
         return filled
@@ -1379,7 +1369,7 @@ class MessagesMixin(_Base):
         """Record one enumeration of a thread. Nothing new read: hold it back from the worklist for a
         week. Something new: clear any hold, since the thread may still be short and worth one more pass."""
         thread_id = f"gmail:{thread_hex}"
-        with self._lock:
+        with self._tx():
             if added:
                 self._conn.execute("DELETE FROM enum_attempts WHERE thread_id = ?", (thread_id,))
             else:
@@ -1388,7 +1378,6 @@ class MessagesMixin(_Base):
                     " VALUES (?, strftime('%Y-%m-%dT%H:%M:%S', 'now'))",
                     (thread_id,),
                 )
-            self._conn.commit()
 
     def ensure_first_message_rows(self, limit: int = 100000) -> int:
         """Add the FIRST message of each short Gmail thread we don't already hold. Gmail's legacy thread
@@ -1498,7 +1487,7 @@ class MessagesMixin(_Base):
         """Remove the stored messages Gmail itself labels as snooze reminders (``hex_ids``). A row that
         carries a real sender is never touched, whatever the ids say. Returns how many were removed."""
         removed = 0
-        with self._lock:
+        with self._tx():
             for hex_id in hex_ids:
                 message_id = f"gmail:{hex_id}"
                 row = self._conn.execute(
@@ -1512,7 +1501,6 @@ class MessagesMixin(_Base):
                 self._delete_message_rows_locked(message_id)
                 self._mark_thread_departed_locked(str(row["thread_id"]), account)
                 removed += 1
-            self._conn.commit()
         return removed
 
     def gmail_ghost_candidates(self, account: str, floor: str | None = None) -> list[dict[str, Any]]:
@@ -1552,24 +1540,22 @@ class MessagesMixin(_Base):
         """Gmail showed these as real mail, so they aren't asked about again while Bento runs, and one that was
         a draft is mail now."""
         shown = set(hex_ids) - self._gmail_shown
-        with self._lock:
+        with self._tx():
             self._conn.executemany(
                 "UPDATE messages SET former_draft = 0 WHERE message_id = ? AND former_draft = 1",
                 [(f"gmail:{hex_id}",) for hex_id in shown],
             )
-            self._conn.commit()
         self._gmail_shown |= shown
 
     def remove_gmail_ghosts(self, account: str, hex_ids: list[str], floor: str | None = None) -> int:
         """Remove the messages Gmail was asked about and no longer has (``hex_ids``). Only ones Bento would still
         ask about, whatever the ids say. Returns how many were removed."""
         ghosts = [g for g in self.gmail_ghost_candidates(account, floor) if g["id"] in hex_ids]
-        with self._lock:
+        with self._tx():
             for ghost in ghosts:
                 self._conn.because("gmail former draft")
                 self._delete_message_rows_locked(f"gmail:{ghost['id']}")
                 self._mark_thread_departed_locked(f"gmail:{ghost['thread']}", account)
-            self._conn.commit()
         return len(ghosts)
 
     def _collapse_derived_duplicates(
@@ -1629,7 +1615,7 @@ class MessagesMixin(_Base):
         end = float(until) if isinstance(until, int | float) else float("inf")
         prefix = f"messages:M{thread_id.removeprefix('messages:')}_~get_"
         kept = {prefix + i for i in ids if isinstance(i, str)}
-        with self._lock:
+        with self._tx():
             stand_ins = self._conn.execute(
                 "SELECT message_id, ts_utc FROM messages WHERE thread_id = ? AND substr(message_id, 1, ?) = ?",
                 (thread_id, len(prefix), prefix),
@@ -1642,7 +1628,6 @@ class MessagesMixin(_Base):
             for message_id in gone:
                 self._conn.because("picture downloaded")
                 self._delete_message_rows_locked(message_id)
-            self._conn.commit()
         return len(gone)
 
     def _collapse_messenger_bubble_twins(self, thread_id: str, incoming: tuple[str, str, str, str, str, str]) -> None:
@@ -1699,9 +1684,8 @@ class MessagesMixin(_Base):
     def set_message_summary(self, message_id: str, summary: str) -> bool:
         """Store a model summary on ONE message (the Summary tab shows a summary per message now).
         Returns False if no message with that id exists."""
-        with self._lock:
+        with self._tx():
             cursor = self._conn.execute("UPDATE messages SET summary = ? WHERE message_id = ?", (summary, message_id))
-            self._conn.commit()
         return cursor.rowcount > 0
 
     def get_brief(self) -> dict[str, str] | None:
@@ -1712,15 +1696,13 @@ class MessagesMixin(_Base):
 
     def set_brief(self, content: str) -> dict[str, str]:
         """Cache the Inbox brief (replaces any prior one). Returns it with its timestamp."""
-        created_at = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as created_at:
             self._conn.execute(
                 "INSERT INTO inbox_brief (id, content, created_at) VALUES (1, ?, ?)"
                 " ON CONFLICT(id) DO UPDATE SET content = excluded.content,"
                 " created_at = excluded.created_at",
                 (content, created_at),
             )
-            self._conn.commit()
         return {"content": content, "created_at": created_at}
 
     def get_brief_groups(self) -> dict[str, dict[str, str]]:
@@ -1733,13 +1715,11 @@ class MessagesMixin(_Base):
     def set_brief_group(self, grp: str, content: str) -> dict[str, str]:
         """Cache one provider group's brief ('work'|'personal'), replacing that group's prior one and
         leaving the other group untouched. Returns it with its timestamp."""
-        created_at = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as created_at:
             self._conn.execute(
                 "INSERT INTO inbox_brief_group (grp, content, created_at) VALUES (?, ?, ?)"
                 " ON CONFLICT(grp) DO UPDATE SET content = excluded.content,"
                 " created_at = excluded.created_at",
                 (grp, content, created_at),
             )
-            self._conn.commit()
         return {"content": content, "created_at": created_at}

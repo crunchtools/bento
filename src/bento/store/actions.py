@@ -168,8 +168,7 @@ class ActionsMixin(_Base):
         settings = self.get_settings()
         messages_mirror = bool((settings.get("messages_mirror") or {}).get("enabled", False))
         messenger_mirror = bool((settings.get("messenger_mirror") or {}).get("enabled", False))
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT message_id, in_inbox, unread, account, source, archived_at, e2ee"
                 " FROM messages WHERE thread_id = ?",
@@ -362,7 +361,6 @@ class ActionsMixin(_Base):
                             (json.dumps(dup_undo), now, int(dup["id"])),
                         )
                     self._settle_cause_locked(mark, "action", int(dup["id"]))
-                    self._conn.commit()
                     return {
                         "id": int(dup["id"]),
                         "action": action,
@@ -390,7 +388,6 @@ class ActionsMixin(_Base):
             if action_id is None:  # INSERT always sets lastrowid
                 raise RuntimeError("inserting the action did not set a rowid")
             self._settle_cause_locked(mark, "action", action_id)
-            self._conn.commit()
         return {
             "id": action_id,
             "action": action,
@@ -413,8 +410,7 @@ class ActionsMixin(_Base):
         messages, or a thread of another source. The payload (which message, which emoji, add-or-remove) rides in
         ``undo`` for the extension to read back."""
         messenger_mirror = bool((self.get_settings().get("messenger_mirror") or {}).get("enabled", False))
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT source, account FROM messages WHERE thread_id = ?", (thread_id,)
             ).fetchall()
@@ -466,7 +462,6 @@ class ActionsMixin(_Base):
                 "UPDATE messages SET reactions = ? WHERE message_id = ? AND thread_id = ?",
                 (apply_own_reaction(prior, emoji, remove, source), full_mid, thread_id),
             )
-            self._conn.commit()
         return {
             "id": action_id,
             "action": "react",
@@ -682,8 +677,7 @@ class ActionsMixin(_Base):
         # The Messenger write mirror defaults to dry-run the same way: the extension finds and label-checks
         # the control but does not click until Scott/Prime confirm it live and turn dry_run off.
         messenger_dry_run = bool((settings.get("messenger_mirror") or {}).get("dry_run", True))
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT id, action, thread_id, gmail_thread_ids, undo FROM actions"
                 " WHERE state = 'queued' AND account = ? AND (retry_after = '' OR retry_after <= ?)"
@@ -695,7 +689,6 @@ class ActionsMixin(_Base):
                 "UPDATE actions SET state = 'sent', updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
-            self._conn.commit()
             known_ids = self._known_gmail_label_ids_locked(account)
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -830,7 +823,7 @@ class ActionsMixin(_Base):
         account is updated; a value not shaped like a Gmail user-label id is ignored. Returns the number
         of rows actually updated (a path with no gmail row for the account updates nothing), so a caller
         can tell how many ids were really cached versus merely offered."""
-        with self._lock:
+        with self._tx():
             accepted = 0
             for path, gmail_id in label_ids.items():
                 if not (isinstance(path, str) and isinstance(gmail_id, str) and _GMAIL_USER_LABEL_ID.match(gmail_id)):
@@ -841,7 +834,6 @@ class ActionsMixin(_Base):
                     (gmail_id, account, path),
                 )
                 accepted += cur.rowcount
-            self._conn.commit()
             return accepted
 
     def gmail_labels_to_learn(self, account: str, limit: int = GMAIL_LABEL_LEARN_MAX) -> dict[str, object]:
@@ -852,7 +844,7 @@ class ActionsMixin(_Base):
         mail (which search can't resolve) rotates to the back. System folders and categories are
         never asked about."""
         limit = max(0, min(limit, GMAIL_LABEL_LEARN_MAX))
-        with self._lock:
+        with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT s.source_label_id, l.path FROM label_sources s JOIN labels l ON l.id = s.label_id"
                 " WHERE s.source = 'gmail' AND s.account = ? AND s.gmail_label_id IS NULL"
@@ -863,9 +855,8 @@ class ActionsMixin(_Base):
             self._conn.executemany(
                 "UPDATE label_sources SET gmail_id_tried_at = ?"
                 " WHERE source = 'gmail' AND account = ? AND source_label_id = ?",
-                [(datetime.now(UTC).isoformat(), account, str(r["source_label_id"])) for r in picked],
+                [(now, account, str(r["source_label_id"])) for r in picked],
             )
-            self._conn.commit()
             known = self._known_gmail_label_ids_locked(account)
         return {"paths": [str(r["path"]) for r in picked], "known": known}
 
@@ -878,21 +869,19 @@ class ActionsMixin(_Base):
         Returns how many messages gained it."""
         if "@" not in account:
             return 0  # no address to match: a blank sender must not read as the account's own
-        with self._lock:
+        with self._tx():
             label_id = self._label_id_locked("Sent")
             if label_id is None:
                 return 0
             drafts_id = self._label_id_locked("Drafts")
             self._conn.because("ingest")
-            added = self._conn.execute(
+            return self._conn.execute(
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
                 " SELECT message_id, ? FROM messages"
                 " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?) AND former_draft = 0"
                 " AND message_id NOT IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
                 (label_id, account, account, drafts_id if drafts_id is not None else -1),
             ).rowcount
-            self._conn.commit()
-        return added
 
     def set_drafts_truth(
         self,
@@ -917,7 +906,7 @@ class ActionsMixin(_Base):
         if label_id is None:
             return (0, 0)
         seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
-        with self._lock:
+        with self._tx():
             self._conn.because("drafts read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _drafts_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _drafts_truth")
@@ -961,7 +950,6 @@ class ActionsMixin(_Base):
                     (sent_id, account, source, floor),
                 )
             self._conn.execute("DELETE FROM _drafts_truth")
-            self._conn.commit()
         return (added, removed)
 
     def apply_gmail_user_labels(self, account: str, labels_by_message: dict[str, list[str]]) -> int:
@@ -978,7 +966,7 @@ class ActionsMixin(_Base):
         mirror = self.get_settings().get("gmail_label_mirror") or {}
         mirror_live = bool(mirror.get("enabled", True)) and mirror.get("dry_run", True) is False
         skipped_paths = RESERVED_LABEL_PATHS if mirror_live else RESERVED_LABEL_PATHS | set(ACTION_LABEL_PATHS)
-        with self._lock:
+        with self._tx():
             mapping = {
                 str(row["gmail_label_id"]): int(row["label_id"])
                 for row in self._conn.execute(
@@ -1026,7 +1014,6 @@ class ActionsMixin(_Base):
                     [(message_id, label_id) for label_id in have - want],
                 )
                 changed += len(want ^ have)
-            self._conn.commit()
         return changed
 
     def _gmail_message_hexes(self, thread_hex: str) -> list[str]:
@@ -1047,8 +1034,7 @@ class ActionsMixin(_Base):
         clean = [str(p) for p in labels if isinstance(p, str) and p]
         if not clean:
             return
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             act = self._conn.execute("SELECT account, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
             if act is None:
                 return
@@ -1063,7 +1049,6 @@ class ActionsMixin(_Base):
                 " SELECT id FROM label_mirror_log WHERE account = ? ORDER BY id DESC LIMIT 40)",
                 (account, account),
             )
-            self._conn.commit()
 
     def recent_label_mirror(self, account: str, limit: int = 8) -> list[dict[str, Any]]:
         """The most recent dry-run @-label strip observations for ``account``, newest first, each
@@ -1110,8 +1095,7 @@ class ActionsMixin(_Base):
         account/thread from the action row; stores only the content-free probe (see _clean_mirror_probe);
         keeps the most recent ~40 rows per account. No-op on an unknown id."""
         clean = self._clean_mirror_probe(probe if isinstance(probe, dict) else {})
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             act = self._conn.execute("SELECT account, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
             if act is None:
                 return
@@ -1125,7 +1109,6 @@ class ActionsMixin(_Base):
                 " SELECT id FROM messages_mirror_log WHERE account = ? ORDER BY id DESC LIMIT 40)",
                 (account, account),
             )
-            self._conn.commit()
 
     def note_messages_mirror_dryrun(self, action_id: int, probe: dict[str, Any]) -> dict[str, Any] | None:
         """Record a Messages mirror dry-run probe AND keep its action queued, in one step. A dry-run
@@ -1135,8 +1118,7 @@ class ActionsMixin(_Base):
         Attempts are NOT bumped, so a later real refusal still has its full retry budget. Returns a small
         summary, or None for an unknown id."""
         self.record_messages_mirror_dryrun(action_id, probe)
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             row = self._conn.execute("SELECT action, thread_id FROM actions WHERE id = ?", (action_id,)).fetchone()
             if row is None:
                 return None
@@ -1150,7 +1132,6 @@ class ActionsMixin(_Base):
                 "UPDATE actions SET state = 'queued', retry_after = '', updated_at = ? WHERE id = ?",
                 (now, action_id),
             )
-            self._conn.commit()
         return {"id": action_id, "state": "queued", "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
     def recent_messages_mirror(self, account: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -1183,8 +1164,7 @@ class ActionsMixin(_Base):
         conversation id on the row (its gmail_thread_ids was empty). Idempotent: only 'local' rows are
         touched, so re-enabling never re-queues one already queued, sent or done. Returns how many were
         re-queued."""
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             # All local messages actions; the mirrorable-verb filter is applied in Python so the SQL
             # stays a constant string (no dynamic IN list), and the id-locatable check reuses the locator.
             rows = self._conn.execute(
@@ -1201,7 +1181,6 @@ class ActionsMixin(_Base):
                     (now, int(row["id"])),
                 )
                 requeued += 1
-            self._conn.commit()
         return requeued
 
     def complete_action(
@@ -1213,8 +1192,7 @@ class ActionsMixin(_Base):
         ready, so nothing was attempted, use ``hold_action_not_ready`` -- that is not a refusal.)
         ``labels`` is what Gmail showed before and after the try (see clean_label_ids). Returns a small summary, or
         None for an unknown id."""
-        with self._lock:
-            now = datetime.now(UTC).isoformat()  # under the lock, so the failure poll's cursor can't pass it
+        with self._tx() as now:
             row = self._conn.execute(
                 "SELECT action, thread_id, undo, attempts FROM actions WHERE id = ?", (action_id,)
             ).fetchone()
@@ -1224,7 +1202,6 @@ class ActionsMixin(_Base):
             gave_way = None if ok else self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
                 self._record_attempt_locked(action_id, outcome, error, labels)
-                self._conn.commit()
                 return gave_way
             attempts = int(row["attempts"]) + 1
             if ok:
@@ -1243,7 +1220,6 @@ class ActionsMixin(_Base):
                 "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ? WHERE id = ?",
                 (state, result, attempts, now, action_id),
             )
-            self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
     def hold_action_not_ready(
@@ -1264,9 +1240,8 @@ class ActionsMixin(_Base):
         reason the UI can show. ``why`` is what the page said it is waiting for, kept in place of the
         general reason when given, ``labels`` what Gmail showed (see clean_label_ids), and ``reported`` is false
         when the extension never answered at all. Returns a small summary, or None for an unknown id."""
-        with self._lock:
-            now_dt = datetime.now(UTC)  # under the lock, as in complete_action
-            now = now_dt.isoformat()
+        with self._tx() as now:
+            now_dt = datetime.fromisoformat(now)
             row = self._conn.execute(
                 "SELECT action, thread_id, undo, retries, held_since FROM actions WHERE id = ?",
                 (action_id,),
@@ -1277,7 +1252,6 @@ class ActionsMixin(_Base):
             gave_way = self._gave_way_locked(action_id, row, now)
             if gave_way is not None:
                 self._record_attempt_locked(action_id, outcome, why, labels)
-                self._conn.commit()
                 return gave_way
             retries = int(row["retries"]) + 1
             # The window ages from the first hold. On the first hold held_since is '', so waiting
@@ -1314,7 +1288,6 @@ class ActionsMixin(_Base):
                 " held_since = ?, updated_at = ? WHERE id = ?",
                 (state, result, retries, retry_after, held_since, now, action_id),
             )
-            self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
     def _delete_removed_labels_locked(self, undo: dict[str, Any], keys: tuple[tuple[str, str], ...]) -> None:

@@ -202,7 +202,7 @@ class InboxMixin(_Base):
             return 0
         seen = sorted(seen_ids)
         placeholders = ",".join("?" for _ in seen)
-        with self._lock:
+        with self._tx() as now:
             if floor is None:
                 floor_row = self._conn.execute(
                     "SELECT MIN(COALESCE(NULLIF(ts_utc, ''), received_at)) AS floor"  # noqa: S608
@@ -212,7 +212,6 @@ class InboxMixin(_Base):
                 floor = floor_row["floor"] if floor_row else None
             if not floor:
                 return 0
-            now = datetime.now(UTC).isoformat()
             self._conn.because("inbox read")
             cursor = self._conn.execute(
                 "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragment, bound values
@@ -222,7 +221,6 @@ class InboxMixin(_Base):
                 f" AND message_id NOT IN ({placeholders})",
                 [now, account, source, floor, *seen],
             )
-            self._conn.commit()
         return cursor.rowcount
 
     def reconcile_messenger_inbox(self, account: str, seen_thread_ids: set[str]) -> list[str]:
@@ -240,7 +238,7 @@ class InboxMixin(_Base):
         seen = sorted(seen_thread_ids)
         placeholders = ",".join("?" for _ in seen)
         cutoff = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
-        with self._lock:
+        with self._tx() as now:
             victims = [
                 str(r["thread_id"])
                 for r in self._conn.execute(
@@ -258,7 +256,6 @@ class InboxMixin(_Base):
             ]
             if not victims:
                 return []
-            now = datetime.now(UTC).isoformat()
             vph = ",".join("?" for _ in victims)
             self._conn.because("inbox read")
             self._conn.execute(
@@ -267,7 +264,6 @@ class InboxMixin(_Base):
                 f" WHERE account = ? AND source = 'messenger' AND in_inbox = 1 AND thread_id IN ({vph})",
                 [now, account, *victims],
             )
-            self._conn.commit()
         return victims
 
     def reconcile_messenger_requests(self, account: str, seen: dict[str, str], complete: bool) -> dict[str, object]:
@@ -279,7 +275,7 @@ class InboxMixin(_Base):
         so a stale flag can't strand a conversation in the Requests/Spam view forever. A partial walk
         (``complete`` false) only sets, never clears. Returns {set, cleared:[thread ids]}."""
         set_count = 0
-        with self._lock:
+        with self._tx():
             for thread_id, cls in seen.items():
                 if cls not in ("request", "spam"):
                     continue
@@ -309,7 +305,6 @@ class InboxMixin(_Base):
                         f" WHERE account = ? AND source = 'messenger' AND thread_id IN ({vph})",
                         [account, *cleared],
                     )
-            self._conn.commit()
         return {"set": set_count, "cleared": cleared}
 
     def _set_messenger_sweep_state(
@@ -317,7 +312,7 @@ class InboxMixin(_Base):
     ) -> None:
         """Upsert the per-account A01 sweep state (high-water bar + first-walk candidate). Takes its own lock,
         so never call it while holding ``self._lock`` (it is not reentrant)."""
-        with self._lock:
+        with self._tx():
             self._conn.execute(
                 "INSERT INTO messenger_sweep_state (account, high_water, candidate_count, candidate_at)"
                 " VALUES (?, ?, ?, ?)"
@@ -325,7 +320,6 @@ class InboxMixin(_Base):
                 " candidate_count = excluded.candidate_count, candidate_at = excluded.candidate_at",
                 (account, high_water, candidate_count, candidate_at),
             )
-            self._conn.commit()
 
     def _do_messenger_sweep(self, account: str, seen_thread_ids: set[str], new_bar: int) -> dict[str, object]:
         """Run the A01 sweep, set the high-water bar to ``new_bar`` and clear the candidate. Returns the outcome."""
@@ -370,9 +364,8 @@ class InboxMixin(_Base):
         more than ten minutes later: the change never took in Gmail. Queue it again, and once
         ACTION_MAX_ATTEMPTS of them since his change have not taken, let Gmail win and put the thread
         back in Bento's inbox. Returns (queued again, put back)."""
-        now = datetime.now(UTC).isoformat()
         repushed = restored = 0
-        with self._lock:
+        with self._tx() as now:
             threads = self._conn.execute(
                 "SELECT thread_id, MAX(inbox_reason) AS reason, MAX(inbox_changed_at) AS changed,"
                 " GROUP_CONCAT(message_id) AS mids FROM messages"
@@ -423,7 +416,6 @@ class InboxMixin(_Base):
                     ),
                 )
                 repushed += 1
-            self._conn.commit()
         return repushed, restored
 
     def set_inbox_truth(
@@ -455,8 +447,7 @@ class InboxMixin(_Base):
         if not floor:
             return (0, 0)
         seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             self._conn.because("inbox read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _inbox_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _inbox_truth")
@@ -541,7 +532,6 @@ class InboxMixin(_Base):
                 (*strip_paths, account, source),
             )
             self._conn.execute("DELETE FROM _inbox_truth")
-            self._conn.commit()
         return (added, removed)
 
     def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
@@ -561,7 +551,7 @@ class InboxMixin(_Base):
         if not want_by_tid:
             return (0, 0)
         lit = cleared = 0
-        with self._lock:
+        with self._tx():
             # A temp table joined into two set-based UPDATEs (one to light, one to clear), so a large
             # sidebar is a couple of statements, not one per conversation -- the same idiom set_inbox_truth
             # uses, and with no dynamic SQL.
@@ -581,7 +571,6 @@ class InboxMixin(_Base):
                 " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
             ).rowcount
             self._conn.execute("DELETE FROM _slack_unread")
-            self._conn.commit()
         return (lit, cleared)
 
     def set_category_truth(
@@ -604,7 +593,7 @@ class InboxMixin(_Base):
         if label_id is None:
             return (0, 0)
         seen = {f"gmail:{i.split(':', 1)[1]}" if ":" in i else f"gmail:{i}" for i in seen_ids}
-        with self._lock:
+        with self._tx():
             self._conn.because("category read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _cat_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _cat_truth")
@@ -627,7 +616,6 @@ class InboxMixin(_Base):
                 [label_id, account, source, floor],
             ).rowcount
             self._conn.execute("DELETE FROM _cat_truth")
-            self._conn.commit()
         return (added, removed)
 
     def set_label_truth(
@@ -652,7 +640,7 @@ class InboxMixin(_Base):
         if label_id is None:
             return (0, 0)
         seen = {f"gmail:{i.split(':', 1)[1]}" if ":" in i else f"gmail:{i}" for i in seen_ids}
-        with self._lock:
+        with self._tx():
             # Only own a label that is actually gmail-sourced; a manual Bento-only label is never swept.
             sourced = self._conn.execute(
                 "SELECT 1 FROM label_sources WHERE label_id = ? AND source = ?", (label_id, source)
@@ -681,7 +669,6 @@ class InboxMixin(_Base):
                 [label_id, account, source, floor],
             ).rowcount
             self._conn.execute("DELETE FROM _label_truth")
-            self._conn.commit()
         return (added, removed)
 
     def count_primary_unread(self, account: str, source: str = "gmail", since: str | None = None) -> int:

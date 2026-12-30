@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import AbstractContextManager
 from datetime import tzinfo
 from typing import Any, Protocol
 
@@ -24,6 +25,8 @@ class StoreProtocol(Protocol):
     _fts: bool
     _gmail_shown: set[str]
     _path: str
+
+    def _tx(self) -> AbstractContextManager[str]: ...
 
     def _clear_thread_level_summaries(self) -> None: ...
 

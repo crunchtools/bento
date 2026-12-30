@@ -105,6 +105,7 @@ def _conversation(store: Store, source: str) -> str:
     store.upsert_messages(_ME, messages)
     first, second, _third = [m["message_id"] for m in _rows(store)]
     store._conn.execute("UPDATE messages SET in_inbox = 1 WHERE message_id <> ?", (first,))
+    store._conn.commit()
     for path in ("@Action", "@Read", "organizations/Customers/Acme", "Projects/X"):
         store.find_or_create_source_label(SourceLabel("gmail", path, path.rsplit("/", 1)[-1], path), _ME)
     for message_id, path in ((first, "Starred"), (second, "@Action"), (second, "@Read"), (first, "Projects/X")):
@@ -112,6 +113,7 @@ def _conversation(store: Store, source: str) -> str:
             "INSERT INTO message_labels (message_id, label_id) SELECT ?, id FROM labels WHERE path = ?",
             (message_id, path),
         )
+        store._conn.commit()
     store._conn.commit()
     store.update_settings(
         {"messenger_mirror": {"enabled": True}, "messages_mirror": {"enabled": True, "dry_run": False}}
@@ -274,15 +276,18 @@ def test_an_update_that_changes_nothing_writes_nothing(store: Store) -> None:
         " ts_utc = ts_utc, body_text = body_text, body_html = body_html"
     )
     store._conn.execute("INSERT OR IGNORE INTO message_labels SELECT * FROM message_labels")
+    store._conn.commit()
     assert _history(store, start) == []
 
 
 def test_a_first_body_is_not_logged_but_a_replaced_or_emptied_one_keeps_the_old_copy(store: Store) -> None:
     store.upsert_messages(_ME, [IngestMessage(source="gmail", source_message_id="b1", source_thread_id="b1")])
     store._conn.execute("UPDATE messages SET body_text = 'one', body_html = '<p>one</p>'")
+    store._conn.commit()
     assert _history(store) == []
     store._conn.execute("UPDATE messages SET body_text = 'two'")
     store._conn.execute("UPDATE messages SET body_text = '', body_html = ''")
+    store._conn.commit()
     kept = {(r["field"], r["old"], r["new"]) for r in _history(store)}
     assert kept == {("body_text", "one", "two"), ("body_text", "two", ""), ("body_html", "<p>one</p>", "")}
 
@@ -313,6 +318,7 @@ def test_the_cause_never_outlives_its_transaction(tmp_path: Path) -> None:
     store._conn.because("half done")
     store._conn.rollback()
     store._conn.execute("UPDATE messages SET unread = 1 - unread")
+    store._conn.commit()
     assert _history(store)[-1]["cause"] == ""
     store.close()
 
@@ -454,6 +460,7 @@ def test_a_try_nobody_reported_on_is_kept_too(store: Store, source: str) -> None
     assert store.perform_action("unread", thread)
     assert store.pending_actions(_ME)
     store._conn.execute("UPDATE actions SET updated_at = '2020-01-01T00:00:00+00:00'")
+    store._conn.commit()
     store.accounts_with_pending_actions()
     assert [outcome for outcome, _error in _attempts(store)] == ["no report"]
 
@@ -532,6 +539,7 @@ def test_old_rows_and_old_copies_are_pruned(store: Store, caplog: pytest.LogCapt
     thread = _conversation(store, "gmail")
     store._conn.execute("UPDATE messages SET body_text = 'secret words', unread = 1 WHERE message_id = 'gmail:a1'")
     store._conn.execute("DELETE FROM messages WHERE message_id = 'gmail:a3'")
+    store._conn.commit()
     action = store.perform_action("star", thread)
     assert action is not None
     store.complete_action(action["id"], ok=True)
@@ -540,6 +548,7 @@ def test_old_rows_and_old_copies_are_pruned(store: Store, caplog: pytest.LogCapt
         at = (datetime.now(UTC) - timedelta(days=days)).isoformat()
         store._conn.execute("UPDATE message_history SET at = ?", (at,))
         store._conn.execute("UPDATE action_attempts SET at = ?", (at,))
+        store._conn.commit()
 
     age(59)
     assert store.prune_history() == (0, 0)
@@ -606,6 +615,7 @@ def db(tmp_path: Path) -> Path:
     for _ in range(3):
         store.complete_action(action["id"], ok=False, error="no", labels=labels)
     store._conn.execute("UPDATE messages SET body_text = 'other', subject = 'Changed' WHERE message_id = 'gmail:a2'")
+    store._conn.commit()
     with store._lock:
         store._delete_message_rows_locked("gmail:a3")
     store._conn.commit()
@@ -791,6 +801,7 @@ def test_nothing_of_a_message_reaches_the_log(tmp_path: Path, caplog: pytest.Log
         for _ in range(3):
             store.complete_action(action["id"], ok=False, error="no")
         store._conn.execute("UPDATE messages SET subject = 'Changed', body_text = 'other'")
+        store._conn.commit()
         store.prune_history()
         store.close()
     assert not [word for word in ("Plans", "Changed", "other", "Ann", "example.com") if word in caplog.text]

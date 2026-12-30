@@ -1955,6 +1955,7 @@ def test_gmail_folders_follow_gmails_labels_not_the_page_a_row_was_listed_on(app
         store._conn.execute(
             "INSERT OR IGNORE INTO message_labels SELECT ?, id FROM labels WHERE path = ?", (f"gmail:{hex_id}", wrong)
         )
+        store._conn.commit()
     reply = post("/api/gmail-folders", folders={"d1": [], "5a": ["Spam"]})
     assert paths("d1") == {"Sent"}  # from his own address; the drafts pass owns taking a draft out of Sent
     assert paths("5a") == {"Spam"}

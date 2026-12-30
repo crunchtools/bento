@@ -156,6 +156,7 @@ def seed(db_path: str) -> None:
         "VALUES (4, 'messenger', 'messenger', 'Messenger', ' ', 1)"
     )
 
+    c.commit()  # the store starts its own transactions, so nothing may be left open
     arow = c.execute("SELECT id FROM labels WHERE path = '@Action'").fetchone()
     act_id = arow[0] if arow else st.create_label("@Action").id
     c.execute(
@@ -256,6 +257,7 @@ def seed(db_path: str) -> None:
             "ts": "2026-12-22T09:00:00+00:00",
         },
     )
+    c.commit()
     st.put_media(_PHOTO_MEDIA_ID, "image/png", _ONE_PX_PNG)
     c.execute(
         "UPDATE messages SET photos = ? WHERE message_id = ?",

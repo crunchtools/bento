@@ -430,6 +430,7 @@ def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
     old = IngestMessage(source_message_id="a1", source_thread_id="t1", subject="Hi", ts=1_700_000_000.0)
     store.upsert_messages("", [old])
     store._conn.execute("UPDATE messages SET in_inbox = 1")  # membership is owned by the inbox sweep
+    store._conn.commit()
     assert [r.thread_id for r in store.list_threads(inbox_only=True)] == ["gmail:t1"]
     assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00-05:00")
     assert store.snoozed_until("gmail:t1") == "2099-01-04T13:00:00+00:00"
@@ -1991,6 +1992,7 @@ def test_action_handed_out_with_no_report_is_queued_again(store: Store) -> None:
     assert store.accounts_with_pending_actions() == []
     handed_out = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
     store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (handed_out, action["id"]))
+    store._conn.commit()
     assert store.accounts_with_pending_actions() == ["worker@example.com"]
     assert [a["id"] for a in store.pending_actions("worker@example.com")] == [action["id"]]
 
@@ -2521,6 +2523,7 @@ def test_move_to_inbox_is_queued_to_gmail_and_no_sweep_undoes_it_meanwhile(store
 
     store.perform_action("archive", tid)
     store._conn.execute("UPDATE actions SET state = 'done', created_at = '2020-01-01', updated_at = '2020-01-01'")
+    store._conn.commit()
     moved = store.perform_action("unarchive", tid)
     assert moved is not None and moved["state"] == "queued" and moved["gmail_thread_ids"] == ["a1"]
     assert tid in inbox()
@@ -2529,6 +2532,7 @@ def test_move_to_inbox_is_queued_to_gmail_and_no_sweep_undoes_it_meanwhile(store
     assert inbox() == {tid, other}
     # Once it is long done, Gmail's inbox is the truth again.
     store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2020-01-01' WHERE action = 'unarchive'")
+    store._conn.commit()
     store.set_inbox_truth(me, "gmail", kept, floor=floor)
     assert inbox() == {other}
 
@@ -2584,6 +2588,7 @@ def test_queued_snooze_is_superseded_and_cancels_with_unsnooze(store: Store) -> 
 def test_non_gmail_snooze_stays_local(store: Store) -> None:
     store.upsert_messages("", [_msg(subject="A", source_thread_id="T1")])
     store._conn.execute("UPDATE messages SET thread_id = 'slack:C1'")  # a Slack conversation
+    store._conn.commit()
     assert store.snooze_thread("slack:C1", "2099-01-04T08:00:00+00:00")
     assert _snooze_actions(store) == []
 
@@ -2741,6 +2746,7 @@ def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
     store.pending_sends(_RH)
     handed_out = (datetime.now(UTC) - SEND_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
     store._conn.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (handed_out, draft_id))
+    store._conn.commit()
     assert store.accounts_with_pending_sends() == []
     draft = store.get_draft(draft_id)
     assert draft is not None
@@ -2759,6 +2765,7 @@ def test_an_unreported_text_says_to_check_google_messages(store: Store) -> None:
     assert [d["source"] for d in store.pending_sends("messages")] == ["messages"]
     handed_out = (datetime.now(UTC) - SEND_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
     store._conn.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (handed_out, draft_id))
+    store._conn.commit()
     store.accounts_with_pending_sends()
     draft = store.get_draft(draft_id)
     assert draft is not None
@@ -2850,6 +2857,7 @@ def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> No
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0  # done just now: still guarded
     long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
     store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    store._conn.commit()
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 1
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
 
@@ -2880,6 +2888,7 @@ def test_gmail_labels_leave_triage_labels_alone_until_the_mirror_is_live(store: 
     # Default: mirror enabled in dry run. Gmail still has @Action, Bento's filing rule stripped it.
     assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_3"]}) == 0
     store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m3', ?)", (action.id,))
+    store._conn.commit()
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0
     store.update_settings({"gmail_label_mirror": {"enabled": False, "dry_run": False}})
     assert store.apply_gmail_user_labels(_RH, {"gmail:m1": ["^x_3"]}) == 0
@@ -2895,6 +2904,7 @@ def _filed_under_customer(store: Store) -> None:
     _relabel_setup(store)
     action = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH)
     store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)", (action.id,))
+    store._conn.commit()
     path = "organizations/Customers/Acme"
     customer = store.find_or_create_source_label(SourceLabel("gmail", path, "Acme", path), "me@example.com")
     store.set_message_labels("gmail:m1", [customer.id], [])
@@ -2918,6 +2928,7 @@ def test_dry_run_and_disabled_delabels_strip_nothing_in_gmail(store: Store) -> N
     store.complete_action(action["id"], ok=True)
     store.update_settings({"gmail_label_mirror": {"enabled": False, "dry_run": False}})
     store._conn.execute("UPDATE actions SET state = 'queued' WHERE id = ?", (action["id"],))
+    store._conn.commit()
     [again] = store.pending_actions(_RH)
     assert again["remove_labels"] == []
     assert again["label_ids"] == {}
@@ -2929,6 +2940,7 @@ def test_live_archive_carries_the_stripped_triage_label_ids(store: Store) -> Non
     action = store.find_or_create_source_label(SourceLabel("gmail", "@Read", "@Read", "@Read"), _RH)
     store.record_account_gmail_label_ids(_RH, {"@Read": "^x_4"})
     store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)", (action.id,))
+    store._conn.commit()
     store.perform_action("archive", f"gmail:{_THREAD_HEX}")
     [archive] = store.pending_actions(_RH)
     assert (archive["remove_labels"], archive["label_ids"]) == (["@Read"], {"@Read": "^x_4"})
@@ -3739,6 +3751,7 @@ def test_messages_action_handed_out_with_no_report_is_held_not_failed(store: Sto
     assert entry["id"] == action["id"]
     stale = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
     store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (stale, action["id"]))
+    store._conn.commit()
 
     store.accounts_with_pending_actions()  # triggers the stale-'sent' reclaim
     [(state, attempts, retries, retry_after)] = store._conn.execute(
@@ -3834,6 +3847,7 @@ def test_an_unreported_slack_mark_is_held_not_failed(store: Store) -> None:
     store.pending_actions("workspace")
     stale = (datetime.now(UTC) - ACTION_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
     store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (stale, action["id"]))
+    store._conn.commit()
     store.accounts_with_pending_actions()
     [row] = store._conn.execute("SELECT state, attempts, retries FROM actions WHERE id = ?", (action["id"],)).fetchall()
     assert tuple(row) == ("queued", 0, 1)
@@ -4108,6 +4122,7 @@ def test_the_list_row_decides_unread_for_the_whole_chat(store: Store, source: st
 
     def land() -> None:
         store._conn.execute("UPDATE actions SET state = 'done' WHERE thread_id = ?", (thread_id,))
+        store._conn.commit()
 
     scrape(unread=False)
     store.upsert_messages(source, [replace(_li_bubble("m1"), source=source)])

@@ -111,8 +111,7 @@ class DraftsMixin(_Base):
                 existing = self.get_draft(row["id"])
                 if existing is not None:
                     return existing
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             cur = self._conn.execute(
                 "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
                 " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, reply_to_message_id,"
@@ -138,7 +137,6 @@ class DraftsMixin(_Base):
             draft_id = cur.lastrowid
             if draft_id is None:  # INSERT always sets lastrowid
                 raise RuntimeError("inserting the draft did not set a rowid")
-            self._conn.commit()
         result = self.get_draft(draft_id)
         if result is None:  # unreachable: just inserted
             raise RuntimeError("draft vanished after insert")
@@ -154,7 +152,7 @@ class DraftsMixin(_Base):
         """Autosave editable fields (account/to/cc/subject/body/slack_channel). Never touches
         state or the send token, so a save can never send. Returns the updated draft, or None."""
         sets = {k: v for k, v in fields.items() if k in self._DRAFT_FIELDS and v is not None}
-        with self._lock:
+        with self._tx() as now:
             if self._conn.execute("SELECT 1 FROM drafts WHERE id = ?", (draft_id,)).fetchone() is None:
                 return None
             if sets:
@@ -163,9 +161,8 @@ class DraftsMixin(_Base):
                 self._conn.execute(
                     f"UPDATE drafts SET {assignments}, result = '', updated_at = ?"  # noqa: S608
                     " WHERE id = ?",
-                    [*[str(v) for v in sets.values()], datetime.now(UTC).isoformat(), draft_id],
+                    [*[str(v) for v in sets.values()], now, draft_id],
                 )
-                self._conn.commit()
         return self.get_draft(draft_id)
 
     def failed_sends_since(self, since: str) -> list[dict[str, Any]]:
@@ -195,20 +192,18 @@ class DraftsMixin(_Base):
     def unqueue_draft(self, draft_id: int) -> dict[str, Any] | None:
         """Stop a send that is still waiting to go out: it goes back to an editable draft. A send the
         extension has already taken ('sending') can't be stopped. Returns the draft, or None."""
-        with self._lock:
+        with self._tx() as now:
             self._conn.execute(
                 "UPDATE drafts SET state = 'draft', result = '', updated_at = ? WHERE id = ? AND state = 'queued'",
-                (datetime.now(UTC).isoformat(), draft_id),
+                (now, draft_id),
             )
-            self._conn.commit()
         return self.get_draft(draft_id)
 
     def delete_draft(self, draft_id: int) -> bool:
         """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone."""
-        with self._lock:
+        with self._tx():
             cur = self._conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
             self._drop_gmail_copy_locked(draft_id)
-            self._conn.commit()
         return cur.rowcount > 0
 
     def arm_draft(self, draft_id: int) -> str | None:
@@ -216,13 +211,11 @@ class DraftsMixin(_Base):
         calls send_draft with it). Returns the token, or None if the draft is gone or not a
         draft. Re-arming replaces any prior unused token."""
         token = secrets.token_urlsafe(_SEND_TOKEN_BYTES)
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             cur = self._conn.execute(
                 "UPDATE drafts SET send_token = ?, updated_at = ? WHERE id = ? AND state = 'draft'",
                 (token, now, draft_id),
             )
-            self._conn.commit()
         return token if cur.rowcount > 0 else None
 
     def send_draft(self, draft_id: int, token: str) -> dict[str, Any] | None:
@@ -231,7 +224,7 @@ class DraftsMixin(_Base):
         draft). Consumes the token so it can't be replayed. Returns the queued draft, None if the
         draft doesn't exist, or {"refused": ...} when the token is missing/wrong. No other method
         sets state to 'queued'."""
-        with self._lock:
+        with self._tx() as now:
             row = self._conn.execute(
                 "SELECT state, send_token, source, thread_id FROM drafts WHERE id = ?", (draft_id,)
             ).fetchone()
@@ -249,17 +242,15 @@ class DraftsMixin(_Base):
                 return {"refused": "a LinkedIn message must go into an existing conversation"}
             self._conn.execute(
                 "UPDATE drafts SET state = 'queued', send_token = '', result = '', updated_at = ? WHERE id = ?",
-                (datetime.now(UTC).isoformat(), draft_id),
+                (now, draft_id),
             )
-            self._conn.commit()
         return self.get_draft(draft_id)
 
     def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
         draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
         ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else."""
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             rows = self._conn.execute(
                 "SELECT * FROM drafts WHERE state = 'queued' AND account = ? ORDER BY id ASC",
                 (account,),
@@ -276,7 +267,6 @@ class DraftsMixin(_Base):
                     " WHERE state = 'saved' AND draft_id IS NOT NULL"
                 )
             }
-            self._conn.commit()
         sends = []
         for row in rows:
             copy = copies.get(int(row["id"]))
@@ -291,8 +281,7 @@ class DraftsMixin(_Base):
     def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure
         so Scott can retry. Returns the draft, or None for an unknown id."""
-        now = datetime.now(UTC).isoformat()
-        with self._lock:
+        with self._tx() as now:
             row = self._conn.execute("SELECT state FROM drafts WHERE id = ?", (draft_id,)).fetchone()
             if row is None:
                 return None
@@ -307,7 +296,6 @@ class DraftsMixin(_Base):
                     "UPDATE drafts SET state = 'draft', result = ?, updated_at = ? WHERE id = ?",
                     (error[:500], now, draft_id),
                 )
-            self._conn.commit()
         return self.get_draft(draft_id)
 
     def requeue_send(self, draft_id: int, waiting_on: str = "") -> dict[str, Any] | None:
@@ -315,12 +303,11 @@ class DraftsMixin(_Base):
         recorded: the Gmail tab was in Scott's view or had his own compose open, so it waits for a
         better moment, kept in ``result`` so Scott can see what it waits on. Only a draft still
         'sending' moves. Returns the draft, or None if unknown."""
-        with self._lock:
+        with self._tx() as now:
             self._conn.execute(
                 "UPDATE drafts SET state = 'queued', result = ?, updated_at = ? WHERE id = ? AND state = 'sending'",
-                (waiting_on, datetime.now(UTC).isoformat(), draft_id),
+                (waiting_on, now, draft_id),
             )
-            self._conn.commit()
         return self.get_draft(draft_id)
 
     def accounts_with_pending_sends(self) -> list[str]:
@@ -328,20 +315,19 @@ class DraftsMixin(_Base):
         a send handed out longer than SEND_REPORT_TIMEOUT ago with no report fails back to a draft,
         telling Scott where to check before retrying."""
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
-        with self._lock:
+        with self._tx() as now:
             self._conn.execute(
                 "UPDATE drafts SET state = 'draft', updated_at = ?,"
                 " result = CASE source WHEN 'messages' THEN ? WHEN 'linkedin' THEN ? ELSE ? END"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
-                    datetime.now(UTC).isoformat(),
+                    now,
                     "no report from the extension; check Google Messages before retrying",
                     "no report from the extension; check LinkedIn before retrying",
                     "no report from the extension; check whether it was sent before retrying",
                     cutoff,
                 ),
             )
-            self._conn.commit()
             rows = self._conn.execute(
                 "SELECT DISTINCT account FROM drafts WHERE state = 'queued' AND account != ''"
             ).fetchall()

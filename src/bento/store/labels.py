@@ -184,7 +184,7 @@ class LabelsMixin(_Base):
         clean = name.strip()
         if not clean:
             raise ValueError("label name is required")
-        with self._lock:
+        with self._tx():
             parent_path = ""
             if parent_id is not None:
                 parent = self._conn.execute("SELECT path FROM labels WHERE id = ?", (parent_id,)).fetchone()
@@ -195,7 +195,6 @@ class LabelsMixin(_Base):
             if self._conn.execute("SELECT 1 FROM labels WHERE path = ?", (path,)).fetchone():
                 raise ValueError(f"label already exists: {path}")
             label_id = self._insert_label(clean, parent_id, color, path)
-            self._conn.commit()
         return LabelRow(id=label_id, name=clean, parent_id=parent_id, color=color, path=path, count=0)
 
     def update_label(
@@ -209,7 +208,7 @@ class LabelsMixin(_Base):
         and every descendant's. Returns the updated label, or None if it does not exist.
         Raises ValueError on a blank name, a bad move (cycle/unknown parent), or a path that
         would collide with another label."""
-        with self._lock:
+        with self._tx():
             existing = self._conn.execute(
                 "SELECT id, name, parent_id, color, path FROM labels WHERE id = ?", (label_id,)
             ).fetchone()
@@ -239,7 +238,6 @@ class LabelsMixin(_Base):
                     "UPDATE labels SET path = ? || substr(path, ?) WHERE path LIKE ?",
                     (new_path, len(old_path) + 1, f"{old_path}/%"),
                 )
-            self._conn.commit()
             return self._get_label(label_id)
 
     def _resolve_move_path(self, label_id: int, new_name: str, new_parent: object, old_path: str) -> str:
@@ -260,7 +258,7 @@ class LabelsMixin(_Base):
     def delete_label(self, label_id: int) -> bool:
         """Delete a label and all its descendants, with their message_labels and
         label_sources rows. Returns False if the label does not exist."""
-        with self._lock:
+        with self._tx():
             row = self._conn.execute("SELECT path FROM labels WHERE id = ?", (label_id,)).fetchone()
             if row is None:
                 return False
@@ -275,7 +273,6 @@ class LabelsMixin(_Base):
             self._conn.executemany("DELETE FROM message_labels WHERE label_id = ?", keys)
             self._conn.executemany("DELETE FROM label_sources WHERE label_id = ?", keys)
             self._conn.executemany("DELETE FROM labels WHERE id = ?", keys)
-            self._conn.commit()
         return True
 
     def set_message_labels(self, message_id: str, add_ids: list[int], remove_ids: list[int]) -> list[int] | None:
@@ -288,7 +285,7 @@ class LabelsMixin(_Base):
 
         For a Gmail message, the labels this call actually added or removed are also mirrored to
         Gmail through a thread-level 'relabel' action (see _queue_relabel_locked)."""
-        with self._lock:
+        with self._tx():
             msg = self._conn.execute(
                 "SELECT thread_id, account, source FROM messages WHERE message_id = ?",
                 (message_id,),
@@ -349,7 +346,6 @@ class LabelsMixin(_Base):
                 "SELECT label_id FROM message_labels WHERE message_id = ? ORDER BY label_id",
                 (message_id,),
             ).fetchall()
-            self._conn.commit()
         return [int(r["label_id"]) for r in rows]
 
     def labels_for_message(self, message_id: str) -> list[LabelRow]:
@@ -390,7 +386,7 @@ class LabelsMixin(_Base):
         by path (creating ancestor labels per path segment, nesting preserved), record the mapping
         under ``account``, and return it. ``account`` scopes the mapping so a full catalog sync can
         reconcile one Gmail account's labels without touching another's."""
-        with self._lock:
+        with self._tx():
             mapped = self._conn.execute(
                 "SELECT label_id FROM label_sources WHERE source = ? AND account = ? AND source_label_id = ?",
                 (spec.source, account, spec.source_label_id),
@@ -405,7 +401,6 @@ class LabelsMixin(_Base):
                 "INSERT OR REPLACE INTO label_sources (label_id, source, account, source_label_id) VALUES (?,?,?,?)",
                 (leaf_id, spec.source, account, spec.source_label_id),
             )
-            self._conn.commit()
             resolved = self._get_label(leaf_id)
         if resolved is None:  # unreachable: we just created or found it
             raise RuntimeError("label vanished during find_or_create_source_label")
@@ -431,7 +426,7 @@ class LabelsMixin(_Base):
             self.find_or_create_source_label(spec, account)
         if not self._LABEL_PRUNE_ENABLED:
             return
-        with self._lock:
+        with self._tx():
             stale = self._conn.execute(
                 "SELECT source_label_id, label_id FROM label_sources WHERE source = ? AND account = ?",
                 (source, account),
@@ -442,7 +437,6 @@ class LabelsMixin(_Base):
             # treat it as suspect: keep the creations, skip the pruning.
             to_prune = [r for r in stale if str(r["source_label_id"]) not in keep_ids]
             if stale and len(to_prune) > max(5, len(stale) // 3):
-                self._conn.commit()
                 return
             orphan_label_ids: list[int] = []
             for row in stale:
@@ -455,7 +449,6 @@ class LabelsMixin(_Base):
                 orphan_label_ids.append(int(row["label_id"]))
             for label_id in orphan_label_ids:
                 self._delete_label_if_orphan(label_id)
-            self._conn.commit()
 
     def _delete_label_if_orphan(self, label_id: int) -> None:
         """Delete this label, then walk up its ancestors, deleting each one that is now empty:
@@ -516,7 +509,7 @@ class LabelsMixin(_Base):
         label sweep -- which scrapes rows whose chips omit the category -- would wipe category links."""
         reserved = tuple(RESERVED_LABEL_PATHS)
         reserved_ph = ",".join("?" for _ in reserved)
-        with self._lock:
+        with self._tx():
             have = {
                 int(row["label_id"])
                 for row in self._conn.execute(
@@ -550,7 +543,6 @@ class LabelsMixin(_Base):
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)",
                 [(message_id, label_id) for label_id in want - have],
             )
-            self._conn.commit()
 
     def set_gmail_folders(
         self, account: str, folders: dict[str, list[str]], floor: str | None = None
@@ -568,7 +560,7 @@ class LabelsMixin(_Base):
         ids filed as Sent but written by someone else that this read didn't cover, to look up. Only ones
         newer than ``floor``, the sync window: the read lists all sent mail in it, so each is settled by
         one lookup, while older mail from another of Scott's addresses would be asked about forever."""
-        with self._lock:
+        with self._tx():
             label_ids = {path: self._label_id_locked(path) for path in GMAIL_FOLDER_LABELS}
             busy = {
                 str(row["thread_id"])
@@ -617,7 +609,6 @@ class LabelsMixin(_Base):
                             "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?", (message_id, label_id)
                         )
                     changed += 1
-            self._conn.commit()
         return changed, to_check[:GMAIL_FOLDER_CHECK_MAX]
 
     @staticmethod

@@ -225,7 +225,7 @@ class HistoryMixin(_Base):
         how many of each."""
         now = datetime.now(UTC)
         oldest = (now - HISTORY_KEEP).isoformat()
-        with self._lock:
+        with self._tx():
             rows = sum(
                 self._conn.execute(sql, (oldest,)).rowcount
                 for sql in ("DELETE FROM message_history WHERE at < ?", "DELETE FROM action_attempts WHERE at < ?")
@@ -235,7 +235,6 @@ class HistoryMixin(_Base):
                 " AND field IN ('body_text', 'body_html', 'deleted')",
                 ((now - BODY_COPY_KEEP).isoformat(),),
             ).rowcount
-            self._conn.commit()
         if rows or copies:
             log.info("history: pruned %d old row(s) and %d old copy(ies) of message text", rows, copies)
         return rows, copies
