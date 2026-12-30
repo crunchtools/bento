@@ -16,6 +16,7 @@ const DRAFT = { id: 1, kind: "reply", source: "gmail", account: "me@x.com", gmai
 // the subject go back to Gmail's own; ``unlisted`` shows the conversation only once a search by date finds it.
 function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }) {
   window.sent = [];
+  window.discarded = [];
   Object.defineProperty(document, "hidden", { get: () => true });
   document.hasFocus = () => false;
   ["focus", "blur", "focusin", "focusout"].forEach((type) => // a hidden tab gets no real focus events
@@ -26,11 +27,11 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
   const make = (html) => { const t = document.createElement("template"); t.innerHTML = html; return t.content.firstElementChild; };
   const people = (cell, name) => [...cell.querySelectorAll(`div[name="${name}"] [role="option"]`)].map((c) => c.dataset.hovercardId);
 
-  window.compose = ({ to = [], cc = [], bcc = [], subject = "", body = "" }, dialog) => {
+  window.compose = ({ id = "msg-a:r7", to = [], cc = [], bcc = [], subject = "", body = "" }, dialog) => {
     const cell = make(`<div ${dialog ? 'role="dialog"' : ""}><div tabindex="1" class="line"><span email="${to[0] || ""}">x</span></div>
       <span role="link" aria-label="Add Cc recipients">Cc</span>
       ${["to", "cc", "bcc"].map((n) => `<div name="${n}" hidden><div role="listbox"></div></div>`).join("")}
-      <input name="subjectbox"><div aria-label="Message Body" g_editable="true" contenteditable="true"></div>
+      <input type="hidden" name="draft"><input name="subjectbox"><div aria-label="Message Body" g_editable="true" contenteditable="true"></div>
       <div role="button" data-tooltip="Send">Send</div><div role="button" data-tooltip="Discard draft">x</div></div>`);
     const box = (name) => cell.querySelector(`div[name="${name}"]`);
     const chip = (name, address) => box(name).querySelector('[role="listbox"]').append(make(`<div role="option" data-hovercard-id="${address}">x</div>`));
@@ -53,6 +54,8 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
     cell.querySelector("[aria-label^='Add Cc']").addEventListener("click", () => { box("cc").hidden = false; typing("cc"); });
     Object.entries({ to, cc, bcc }).forEach(([name, list]) => list.forEach((a) => chip(name, a)));
     cell.querySelector("[g_editable]").innerText = body;
+    cell.querySelector("[name=draft]").value = "#" + id;
+    cell.querySelector("[data-tooltip='Discard draft']").addEventListener("click", () => { window.discarded.push(id); cell.remove(); });
     const title = cell.querySelector("[name=subjectbox]");
     title.value = subject;
     if (fixedSubject) title.addEventListener("input", () => { title.value = subject; });
@@ -80,18 +83,24 @@ function standIn({ thread, defaults, open, stuck, swap, fixedSubject, unlisted }
   document.querySelector('[gh="cm"]').addEventListener("click", () => window.compose({}, true));
 }
 
-// Hand Bento's Gmail script one draft to send; {result, sent}: its answer, and what Gmail sent.
-async function send(page, draft, gmail = {}) {
+// Hand Bento's Gmail script one draft to send; {result, sent, discarded}: its answer, what Gmail sent, and the
+// ids of the drafts thrown away. ``saved`` is Gmail's drafts list, [{native, ts}]; ``cut`` says it isn't whole.
+async function send(page, draft, { saved = [], cut = false, ...gmail } = {}) {
   await page.route("https://mail.google.com/**", (route) => route.fulfill({ contentType: "text/html",
     body: `<body><div gh="cm" role="button">Compose</div><div role="main"><table><tr><td><span data-legacy-thread-id="${THREAD}">Plans</span></td></tr></table></div></body>` }));
   await page.goto("about:blank"); // the same address again would keep the last send's page
   await page.goto("https://mail.google.com/mail/u/0/#inbox");
   await page.evaluate(standIn, { thread: THREAD, defaults: { to: ["ann@x.com"] }, ...gmail });
   await page.evaluate(() => { window.Bento = { q: (el, sel) => el.querySelector(sel), attr: () => "", text: () => "", start() {} }; });
-  for (const name of ["gmail-sync.js", "content.js"]) await page.addScriptTag({ content: fs.readFileSync(path.join(EXTENSION, name), "utf8") });
+  await page.evaluate(([messages, whole]) => window.addEventListener("message", ({ data }) => { // Gmail's sync service
+    if (data.bento !== "gm-req") return;
+    const answer = data.kind === "list" ? { status: 200, whole, threads: [{ messages }] } : {};
+    window.postMessage({ bento: "gm-resp", id: data.id, ...answer }, location.origin);
+  }), [saved, !cut]);
+  await page.addScriptTag({ content: fs.readFileSync(path.join(EXTENSION, "content.js"), "utf8") });
   const result = await page.evaluate((d) => new Promise((resolve) =>
     window.heard.forEach((fn) => fn({ type: "BENTO_SEND_GMAIL", draft: d }, null, resolve))), { ...DRAFT, ...draft });
-  return { result, sent: await page.evaluate(() => window.sent) };
+  return { result, ...await page.evaluate(() => ({ sent: window.sent, discarded: window.discarded })) };
 }
 const sentTo = ({ result, sent }) => { expect(result).toEqual({ ok: true, error: "" }); return sent.map((m) => [m.to, m.cc]); };
 const notSent = ({ result, sent }, why) => {
@@ -146,4 +155,24 @@ test("a message goes with exactly the subject Bento shows, or not at all", async
   notSent(await send(page, { subject: "New plans" }, { fixedSubject: true }), /subject in Gmail isn't/);
   const open = { to: ["ann@x.com"], subject: "Re: Old plans", body: DRAFT.body };
   notSent(await send(page, { gmail_copy: true }, { open }), /subject in Gmail isn't/);
+});
+
+test("a refused message leaves nothing of Bento's in Gmail, and nobody else's draft is touched", async ({ page }) => {
+  const refused = { swap: "kimberly@x.com" };
+  for (const kind of ["reply", "compose"]) {
+    const out = await send(page, { kind, to: "kim@x.com" }, refused);
+    notSent(out, /aren't the ones Bento shows$/);
+    expect(out.discarded).toEqual(["msg-a:r7"]);
+    await expect(page.locator("[g_editable]")).toHaveCount(0); // so the next try starts clean
+  }
+  // Pressing Reply brought up a draft that was in Gmail already: not a word is typed into it.
+  const his = await send(page, {}, { saved: [{ native: "msg-a:r7", ts: 5 }] });
+  notSent(his, /different draft open/);
+  // The list was cut off, so whose draft this is can't be told.
+  const unsure = await send(page, { to: "kim@x.com" }, { ...refused, cut: true });
+  notSent(unsure, /aren't the ones Bento shows/);
+  // The copy Gmail had open is not one Bento opened.
+  const open = { to: ["old@x.com"], subject: "Re: Plans", body: DRAFT.body };
+  const copy = await send(page, { gmail_copy: true }, { open });
+  for (const out of [his, unsure, copy]) expect(out.discarded).toEqual([]);
 });
