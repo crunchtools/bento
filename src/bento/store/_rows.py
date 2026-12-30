@@ -138,6 +138,13 @@ class LabelRow:
     color: str
     path: str
     count: int
+    #: True when this label has no Gmail source for the account it was fetched for, so applying it
+    #: only tags the thread inside Bento and never mirrors to Gmail. Only labels_for_account sets it.
+    local_only: bool = False
+    #: True when the label HAS a Gmail source for the account but its Gmail id isn't learned yet (an
+    #: empty label: no mail carries it). Applying it stays Bento-local until the id is known, so the
+    #: picker can say it won't reach Gmail until it has mail. Only labels_for_account sets it.
+    mirror_pending: bool = False
 
 
 @dataclass(frozen=True)

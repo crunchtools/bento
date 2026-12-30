@@ -39,6 +39,14 @@ async function bentoFetch(path, opts) {
   return res;
 }
 
+// The same, for a request whose refusal would otherwise look like an empty answer: it is logged, by path and
+// status only.
+async function bentoFetchNoted(path, opts) {
+  const res = await bentoFetch(path, opts);
+  if (!res.ok) console.warn("Bento: " + path.split("?")[0] + " answered " + res.status);
+  return res;
+}
+
 const ALARM_NAME = "bento-periodic-sync";
 const ALARM_PERIOD_MINUTES = 5;
 const BADGE_CLEAR_MS = 4000;
@@ -71,6 +79,7 @@ const CATEGORY_TRUTH_PATH = "/api/category-truth";
 const INBOX_CATEGORIES = ["primary", "promotions", "social", "updates", "forums", "purchases"];
 // Drafts mirror read-only into Bento's Drafts folder; a full, complete read is the truth for it.
 const DRAFTS_TRUTH_PATH = "/api/drafts-truth";
+const GMAIL_FOLDERS_PATH = "/api/gmail-folders";
 // Label ids: the few labels to learn on a full read, and where the learned ids go.
 const GMAIL_LABELS_TO_LEARN_PATH = "/api/gmail-labels/to-learn";
 const GMAIL_LABEL_IDS_PATH = "/api/gmail-labels/ids";
@@ -86,6 +95,11 @@ const ACTIONS_APPLY_PER_ACTION_MS = 5000;
 // Outbound sends: Bento queues a draft only after Scott's token-gated Send.
 const SENDS_PENDING_ACCOUNTS_PATH = "/api/sends/pending-accounts";
 const SENDS_PENDING_PATH = "/api/sends/pending";
+// Copies of Bento's unsent replies in Gmail's Drafts: their own queue, which never sends anything.
+const GMAIL_DRAFTS_ACCOUNTS_PATH = "/api/gmail-drafts/pending-accounts";
+const GMAIL_DRAFTS_PENDING_PATH = "/api/gmail-drafts/pending";
+const GMAIL_DRAFTS_REPORT_PATH = "/api/gmail-drafts/report";
+const GMAIL_DRAFT_TIMEOUT_MS = 60000;
 // One Gmail send: open the thread or compose, fill it, send, and wait for Gmail to confirm.
 const GMAIL_SEND_TIMEOUT_MS = 60000;
 // A Slack send must confirm (composer cleared, or an explicit failure) within this window. The content
@@ -98,6 +112,8 @@ const BODIES_PENDING_ACCOUNTS_PATH = "/api/bodies/pending-accounts";
 const BODIES_PENDING_PATH = "/api/bodies/pending";
 const BODIES_REPORT_PATH = "/api/bodies/report";
 const BODIES_FETCH_TIMEOUT_MS = 180000;
+// Room for the request's own wrapping and its list of misses under the server's MAX_BODY_BYTES (25 MB).
+const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
 
 // Sender photos are harvested from users.info during the Slack backfill (BENTO_EMAIL_AVATARS relay)
 // and reported here. A per-address lookupByEmail is unavailable to this token type, so the harvest
@@ -268,11 +284,11 @@ async function findAnsweringMessagesTab() {
 
 // Read one account's inbox (BENTO_READ_INBOX) or sent mail (BENTO_READ_SENT) in its open tab:
 // {ok, error, rows, ids, complete}.
-function readListInTab(tabId, type, cutoffMs) {
+function readListInTab(tabId, type, cutoffMs, lookup) {
   return new Promise((resolve) => {
     // A tab that reloads or hangs mid-read must not hold the read forever.
     setTimeout(() => resolve({ ok: false, error: "read timed out" }), INBOX_READ_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: type, cutoffMs: cutoffMs }, (resp) => {
+    chrome.tabs.sendMessage(tabId, Object.assign({ type: type, cutoffMs: cutoffMs }, lookup), (resp) => {
       if (chrome.runtime.lastError || !resp) {
         resolve({ ok: false, error: "no response from tab" });
         return;
@@ -330,6 +346,34 @@ async function postRows(account, rows, labelTruth, drafts) {
         drafts: drafts === true })
     });
   }
+}
+
+// Tell Bento which of Spam, Trash and Sent Gmail has each message in, and which are snooze reminders rather
+// than mail, off the labels every read of this sweep carried. Then look up the few it is unsure of, and the
+// ones that look like a draft Gmail no longer has, and tell it those too. If Bento refuses the first, it stops.
+async function postFolders(account, tabId, reads) {
+  const post = async (fields) => {
+    const res = await bentoFetchNoted(GMAIL_FOLDERS_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ account: account }, fields))
+    });
+    return res.ok ? res.json() : null;
+  };
+  const good = reads.filter((r) => r.ok);
+  const first = await post({ folders: Object.assign({}, ...good.map((r) => r.folders || {})),
+    reminders: good.flatMap((r) => r.reminders || []) });
+  if (!first) return;
+  const check = Array.isArray(first.check) ? first.check : [];
+  const suspects = Array.isArray(first.reminders) ? first.reminders : [];
+  const looked = check.length || suspects.length
+    ? await readListInTab(tabId, "BENTO_READ_MESSAGES", 0, { ids: check, reminders: suspects }) : {};
+  const ghosts = Array.isArray(first.ghosts) ? first.ghosts : [];
+  const sought = ghosts.length ? await readListInTab(tabId, "BENTO_FIND_GONE", 0, { suspects: ghosts }) : {};
+  const second = looked.folders || sought.gone ? await post({ folders: looked.folders || {},
+    reminders: looked.reminders || [], gone: sought.gone || [], here: sought.here || [] }) : null;
+  workerDiag("gmail-folders", { account: account, changed: (first.changed || 0) + ((second && second.changed) || 0),
+    checked: Object.keys(looked.folders || {}).length, sought: ghosts.length, gone: (sought.gone || []).length });
 }
 
 function workerDiag(type, fields) {
@@ -396,6 +440,9 @@ async function syncInboxes(full) {
               complete: drafts.complete === true })
           });
         }
+        await postFolders(account, tabId, [read, sent, drafts,
+          await readListInTab(tabId, "BENTO_READ_SPAM", cutoffMs),
+          await readListInTab(tabId, "BENTO_READ_TRASH", cutoffMs)]);
       }
     }
     // A full sweep also refreshes Slack. syncInboxes only walks Gmail tabs, and the Slack DOM scrape
@@ -416,30 +463,51 @@ async function syncInboxes(full) {
   }
 }
 
-// Learn Gmail's ids for a few of this account's labels (the server hands out at most five, least
-// recently tried first), one search each in the open tab, so labels set in Gmail can map into Bento.
-// Never all labels at once: a burst of requests is what got the account locked.
+// The label ids a tab reported that Bento does not hold yet, or holds wrongly: what is worth posting.
+function newLabelIds(ids, known) {
+  const fresh = {};
+  Object.keys(ids).forEach((path) => { if (ids[path] !== known[path]) fresh[path] = ids[path]; });
+  return fresh;
+}
+
+// Learn Gmail's ids for this account's labels, so labels set in Gmail can map into Bento. The tab hands
+// over the whole catalog Gmail sent it, which costs Gmail nothing. The labels the server asks about (at
+// most five, least recently tried first) that are not in it cost one search each; never all labels at
+// once, because a burst of requests is what got the account locked.
 async function learnLabelIds(account, tabId) {
   const res = await bentoFetch(GMAIL_LABELS_TO_LEARN_PATH + "?account=" + encodeURIComponent(account));
   if (!res.ok) return;
   const toLearn = await res.json();
   const paths = Array.isArray(toLearn.paths) ? toLearn.paths.slice(0, 5) : [];
-  if (!paths.length) return;
-  const ids = await new Promise((resolve) => {
+  const known = toLearn.known || {};
+  const resp = await new Promise((resolve) => {
     const timer = setTimeout(() => resolve({}), LABEL_LEARN_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_RESOLVE_LABELS", paths: paths, known: toLearn.known || {} }, (resp) => {
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_RESOLVE_LABELS", paths: paths, known: known }, (r) => {
       clearTimeout(timer);
-      resolve(!chrome.runtime.lastError && resp && resp.ids ? resp.ids : {});
+      resolve(!chrome.runtime.lastError && r ? r : {});
     });
   });
-  const learned = {};
-  paths.forEach((path) => { if (ids[path]) learned[path] = ids[path]; });
-  workerDiag("gmail-labels", { account: account, asked: paths.length, learned: Object.keys(learned).length });
-  if (!Object.keys(learned).length) return;
-  await bentoFetch(GMAIL_LABEL_IDS_PATH, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ account: account, label_ids: learned })
+  const ids = resp.ids || {};
+  const learned = newLabelIds(ids, known);
+  workerDiag("gmail-labels", { account: account, asked: paths.length,
+    learned: paths.filter((path) => ids[path]).length });
+  const posted = Object.keys(learned).length;
+  let accepted = 0;
+  if (posted) {
+    const res = await bentoFetch(GMAIL_LABEL_IDS_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account: account, label_ids: learned })
+    });
+    if (res.ok) accepted = (await res.json()).recorded || 0;
+  }
+  // Content-free observer trace (a2821): the page script's scan counts plus what this cycle posted and
+  // the server accepted (rows whose Gmail id it actually cached). Counts only; no name, id or body.
+  const obs = resp.observer || {};
+  workerDiag("gmail-labels-observer", {
+    account: account,
+    responses: obs.responses || 0, bytes: obs.bytes || 0,
+    xIds: obs.xIds || 0, extracted: obs.pairs || 0, posted: posted, accepted: accepted
   });
 }
 
@@ -682,6 +750,33 @@ function sendBackfill(tabId, bodies) {
   });
 }
 
+// Send message sources to Bento in as many requests as their size needs: it refuses a whole request over its
+// limit, and every message in it with it. The content script has already cut any single source to fit.
+async function reportBodies(address, bodies, misses) {
+  const batches = [[]];
+  let bytes = 0;
+  for (const item of bodies) {
+    const size = new TextEncoder().encode(JSON.stringify(item)).length;
+    if (bytes && bytes + size > BODIES_REPORT_MAX_BYTES) {
+      batches.push([]);
+      bytes = 0;
+    }
+    batches[batches.length - 1].push(item);
+    bytes += size;
+  }
+  for (const [i, batch] of batches.entries()) {
+    const res = await bentoFetch(BODIES_REPORT_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // ``misses`` are rows fetched but unfillable (no usable source): reported so the server backs
+      // them off after a few tries rather than re-handing them out forever (the empty-body loop).
+      body: JSON.stringify({ account: address, bodies: batch, misses: i ? [] : misses })
+    });
+    // Not lost: the server hands these messages out again until it has their text.
+    if (!res.ok) console.warn("Bento: " + batch.length + " message bodies refused with " + res.status);
+  }
+}
+
 // Pull one batch of bodyless messages for this account, fetch their source in the open tab, and
 // report what came back. Returns true to keep going, false to ask the caller to back off: a 429, or
 // an empty run (fetches attempted but nothing usable came back) means Gmail is pushing back.
@@ -702,13 +797,7 @@ async function backfillForAccount(tabId, address) {
   const misses = Array.isArray(r.misses) ? r.misses : [];
   if (r.bodies.length || misses.length) {
     try {
-      await bentoFetch(BODIES_REPORT_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // ``misses`` are rows fetched but unfillable (no usable source): reported so the server backs
-        // them off after a few tries rather than re-handing them out forever (the empty-body loop).
-        body: JSON.stringify({ account: address, bodies: r.bodies, misses: misses })
-      });
+      await reportBodies(address, r.bodies, misses);
     } catch (err) {
       console.warn("Bento: body-backfill report failed", err);
     }
@@ -763,6 +852,7 @@ async function drainBodies() {
 // the compose and reply tabs that used to send them are gone.
 
 let sendingDrafts = false;
+let savingGmailDrafts = false;
 
 // Trigger the Slack web-API backfill in an open Slack tab (best-effort, fire-and-forget). The
 // backfill itself runs read-only in slack-api.js: it enumerates the window's DMs/mentions via
@@ -964,7 +1054,7 @@ function sendGmailInTab(tabId, draft) {
         resolve({ ok: false, error: "no response from the Gmail tab; check Sent before retrying" });
         return;
       }
-      resolve({ ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "" });
+      resolve({ ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "", copy_gone: !!resp.copy_gone });
     });
   });
 }
@@ -984,6 +1074,11 @@ async function drainSends() {
   }
   if (!accounts.length) return;
   sendingDrafts = true;
+  // A Gmail send that lands means the thread has a new (sent) message Bento hasn't ingested; until it
+  // does, the thread sorts by its older messages and an action on it can miss the sent message (a2821).
+  // Pull the inbox once after the drain so the sent message is ingested -- fixing ordering and
+  // completing the thread's stored message set for the next action.
+  let sweepAfterGmailSend = false;
   try {
     // Gmail accounts are addresses: each sends only through its own open tab.
     const gmailTabs = accounts.some((account) => account.indexOf("@") >= 0) ? await openGmailTabs() : new Map();
@@ -1014,8 +1109,9 @@ async function drainSends() {
           // Fail it explicitly instead -- a terminal failure (no retry), matching the greyed-out UI.
           r = { ok: false, retry: false, error: "sending isn't supported for this account yet" };
         }
-        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
+        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error, copy_gone: !!r.copy_gone });
       }
+      if (gmailTabs.has(address) && results.some((r) => r.ok && !r.retry)) sweepAfterGmailSend = true;
       try {
         await bentoFetch(SENDS_REPORT_PATH, {
           method: "POST",
@@ -1030,6 +1126,48 @@ async function drainSends() {
     console.warn("Bento: send drain failed", err);
   } finally {
     sendingDrafts = false;
+  }
+  // syncInboxes queues behind any read in progress (pendingFullSweep), so this is safe after the drain.
+  if (sweepAfterGmailSend) syncInboxes(true);
+}
+
+// Write or discard the queued Gmail copies of Bento's drafts, each in its account's open tab, reporting each
+// one as it finishes. The first answer from Gmail that isn't understood ends the round.
+async function drainGmailDrafts() {
+  if (savingGmailDrafts) return;
+  savingGmailDrafts = true;
+  try {
+    const list = async (path, key) => {
+      const res = await bentoFetchNoted(path);
+      return res.ok ? (await res.json())[key] || [] : [];
+    };
+    const accounts = await list(GMAIL_DRAFTS_ACCOUNTS_PATH, "accounts");
+    const tabs = accounts.length ? await openGmailTabs() : new Map();
+    const drafts = [];
+    for (const account of accounts.filter((a) => tabs.has(a))) {
+      drafts.push(...await list(GMAIL_DRAFTS_PENDING_PATH + "?account=" + encodeURIComponent(account), "drafts"));
+    }
+    for (const draft of drafts) {
+      const r = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({}), GMAIL_DRAFT_TIMEOUT_MS);
+        chrome.tabs.sendMessage(tabs.get(draft.account), { type: "BENTO_SYNC_GMAIL_DRAFT", draft: draft }, (resp) => {
+          clearTimeout(timer);
+          resolve(!chrome.runtime.lastError && resp ? resp : {});
+        });
+      });
+      if (!r.outcome) continue; // no answer, or not yet: it stays queued
+      await bentoFetchNoted(GMAIL_DRAFTS_REPORT_PATH, { // if refused, the copy stays queued for the next round
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: draft.id, turn: draft.turn, outcome: r.outcome, stamp_ms: draft.stamp_ms,
+          error: r.error || "" })
+      });
+      if (r.outcome === "failed") break;
+    }
+  } catch (err) {
+    console.warn("Bento: Gmail draft copies failed", err);
+  } finally {
+    savingGmailDrafts = false;
   }
 }
 
@@ -1130,6 +1268,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       // opportunistically (no-op when nothing is queued), so a web-side archive/star/send acts promptly.
       drainActions();
       drainSends();
+      drainGmailDrafts();
       // New mail in an open Gmail tab -> a quick add-only inbox read so it shows in Bento's inbox at
       // once (membership is never taken from the tab's view itself). Gate on NEW messages, not stored:
       // a tab re-sends rows whose snippet or relative date changed, and those need no read.
@@ -1258,6 +1397,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   // scrape's own drain runs only when the tab had new rows to send.
   drainActions();
   drainSends();
+  drainGmailDrafts();
   requestQuickSweep();
   sendResponse({ ok: true });
   return false;
@@ -1344,6 +1484,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     maybeSlackBackfillOnAlarm(); // 30-min Slack backfill, independent of the Gmail sweep guard
     drainActions();
     drainSends();
+    drainGmailDrafts();
     drainBodies();              // fill real source for messages we only hold a shell for
   }
 });
@@ -1353,6 +1494,7 @@ chrome.action.onClicked.addListener(function () {
   requestScrape(true);
   drainActions();
   drainSends();
+  drainGmailDrafts();
   drainBodies();
   syncInboxes(true);
 });

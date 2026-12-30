@@ -11,9 +11,96 @@
 // script gets only results (status codes and thread/message ids, senders, subjects, snippets, labels).
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
-// {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "mutate", "snooze", "list", "refresh".
+// {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "labels", "mutate", "snooze",
+// "draft", "list", "refresh".
+// Matches a Gmail user-label id: a caret, x, underscore, then digits. System folders and categories
+// are not user labels and carry no learnable id, so they are excluded. Top-level and exported so the
+// parse runs under node:test; the browser wiring below is skipped when there is no window.
+var USER_LABEL_TOKEN = /^\^x_\d+$/;
+
+// Walk a parsed sync response for the label catalog and return it as {'^x_N': path}. Gmail sends one
+// row per user label, [id, full path, ...], in the first "s" response of a page load (seen live on a
+// 20-label and a 1,014-label account, a2821; every row matched the sidebar's path). Only that shape
+// counts, id first and path second, because Bento stores these ids and labels real mail with them: a
+// looser match could tie an id to a subject line. A message's own label list holds tokens only, so it
+// never matches. Pure and exported for tests.
+function scanLabelCatalog(root) {
+  var catalog = {};
+  (function walk(node) {
+    if (!Array.isArray(node)) return;
+    if (typeof node[0] === "string" && USER_LABEL_TOKEN.test(node[0])
+        && typeof node[1] === "string" && node[1] && node[1].charAt(0) !== "^") {
+      catalog[node[0]] = node[1];
+      return;
+    }
+    node.forEach(walk);
+  })(root);
+  return catalog;
+}
+
+// The most conversations to ask Gmail for in one list. It never returns more than 250, and at 250 it says
+// there is no more even when there is (seen live on a longer Trash). Below that its answer is right.
+var LIST_MAX = 249;
+
+// Whether a list response holds everything that matched. Gmail puts 1 in slot 3 when there is more and 0
+// when there isn't; anything else is an answer Bento can't read, so it counts as cut off and nothing is
+// removed on its word. Pure and exported for tests.
+function listIsWhole(root) {
+  return Array.isArray(root) && root[3] === 0;
+}
+
+// The labels Gmail's own client puts on a draft it saves. The request below names no others.
+var DRAFT_LABELS = ["^all", "^r", "^r_bt", "^io_im", "^io_imc3"];
+
+// The request Gmail's own reply box sends to save or discard a draft (recorded from it, a2821), as one
+// change to one conversation. ``req``: {op, draft, thread, parent, from, name, to, cc, subject, html, length,
+// ts}, with thread and parent as Gmail's own ids. A new draft goes in slot 1 of the change, an edit of one
+// in slot 13, and slot 9 takes one out. Those three are all this can build. Sending is a different request,
+// with a token only Gmail's page can make, and none of that is here. null for anything that isn't exactly
+// one of the three on a draft id of the kind Bento makes. Pure and exported for tests.
+function draftRequest(req, now) {
+  var nulls = function (n) { return new Array(n).fill(null); };
+  if (!/^msg-a:r\d+$/.test(req.draft || "") || !/^thread-[af]:/.test(req.thread || "")) return null;
+  var change;
+  if (req.op === "discard") {
+    change = nulls(9).concat([[req.draft]]);
+  } else if ((req.op === "create" || req.op === "update") && /^msg-[af]:/.test(req.parent || "")) {
+    var people = function (list) { return list.length ? list.map(function (a) { return [1, a]; }) : null; };
+    var number = BigInt(req.draft.slice(7)).toString(36);
+    var message = nulls(78);
+    message[0] = req.draft;
+    message[1] = [1, req.from, req.name || ""].concat(nulls(6), [req.from]);
+    message[2] = people(req.to);
+    message[3] = people(req.cc);
+    message[6] = req.ts;
+    message[7] = req.subject;
+    message[8] = [null, [[0, req.html]], null, null, null, null, 1];
+    message[10] = DRAFT_LABELS;
+    message[15] = "<CA" + number + "-" + number + "@mail.gmail.com>";
+    message[17] = req.ts;
+    message[35] = nulls(5).concat([0]);
+    message[36] = nulls(3).concat([0]);
+    message[41] = 0;
+    message[42] = [0, 0, req.length, null, 0];
+    message[77] = [];
+    change = nulls(req.op === "create" ? 1 : 13).concat([[message, req.parent, 1, null, [now]]]);
+  } else {
+    return null;
+  }
+  return [null, [[[2, [req.thread, change]]]], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
+}
+
 (function () {
   "use strict";
+  // Where a thread row and a message row carry the legacy hex id (see decimalId).
+  var THREAD_HEX_SLOT = 19;
+  var MESSAGE_HEX_SLOT = 55;
+  // The parsers are pure: node:test loads this file for them, and stops before the browser wiring.
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
+      parseThreads: parseThreads, parseDrafts: parseDrafts };
+  }
+  if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
   window.__bentoGmailSync = true;
 
@@ -44,10 +131,46 @@
     if (this.__bentoHeaders) this.__bentoHeaders[name] = value;
     return origSetHeader.apply(this, arguments);
   };
+  // Gmail's label catalog as this page has seen it, {'^x_N': path}. Keyed by id so a label renamed
+  // while the tab is open replaces its old path. The content script PULLS it (gm "labels"): a load that
+  // scans before the content script is listening still hands over what it found. No label name or id
+  // reaches the console.
+  var labelCatalog = {};
+  var catalogWhole = false; // the catalog holds every label, because Bento asked Gmail for the list
+  // What Gmail posts to "s" when it starts with an empty cache; the answer holds every user label. Gmail
+  // often starts from its cache and never sends it, so a tab can stay open for days without the list.
+  var CATALOG_REQUEST = [[1, null, null, 0], null, [1, null, null, null, [null, 25], null, 1], [null, 0, null, 0], 1];
+  // Content-free observability for the scan (a2821): top-level COUNTS only, never a name, an id or any
+  // body. The content script reads these (gm "labels") and the worker logs them so a reload shows where
+  // the chain breaks -- 0 responses means the hook never saw Gmail's stream, ids but 0 pairs means the
+  // pairing walk is wrong. xIds is the distinct count of '^x_' tokens seen across every scanned body.
+  var observerStats = { responses: 0, bytes: 0, pairs: 0 };
+  var xIdsSeen = {};
+
   XMLHttpRequest.prototype.send = function (body) {
     var match = SYNC_RE.exec(this.__bentoUrl || "");
     if (match && !this.__bentoOwn && this.__bentoHeaders["X-Framework-Xsrf-Token"]) {
       session = { url: this.__bentoUrl, headers: Object.assign({}, this.__bentoHeaders) };
+    }
+    // Watch Gmail's own sync responses at load for the label catalog (name -> id), which rides the
+    // first sync stream and nowhere else Bento can reach, and fold it into labelCatalog. A
+    // listener never clobbers Gmail's own onload; reading responseText is passive. Our own requests
+    // ("__bentoOwn") are skipped. responseText throws for a non-text responseType, so it is guarded.
+    if (match && !this.__bentoOwn) {
+      var xhr = this;
+      xhr.addEventListener("load", function () {
+        var text;
+        try {
+          if (xhr.responseType && xhr.responseType !== "text") return;
+          text = xhr.responseText || "";
+        } catch (err) { return; }
+        if (!text) return;
+        observerStats.responses += 1;
+        observerStats.bytes += text.length;
+        (text.match(/\^x_\d+/g) || []).forEach(function (t) { xIdsSeen[t] = true; });
+        try { Object.assign(labelCatalog, scanLabelCatalog(JSON.parse(text))); } catch (err) { return; }
+        observerStats.pairs = Object.keys(labelCatalog).length;
+      });
     }
     return origSend.apply(this, arguments);
   };
@@ -94,48 +217,74 @@
     }); });
   }
 
-  function idOf(value, prefix) {
-    return typeof value === "string" && value.indexOf(prefix) === 0 ? value.slice(prefix.length) : "";
+  // Gmail names the same mail two ways. Mail that arrived is "thread-f:<decimal>" / "msg-f:<decimal>".
+  // Mail composed in Gmail -- a conversation Scott started, or his reply in someone else's -- is
+  // "thread-a:r<n>" / "msg-a:r<n>", whose number is NOT the id Bento, the page and Gmail's links use.
+  // Both rows carry that id too, as hex, in a fixed slot (see the slots above). Reading only the "f" form hid 43 of the last
+  // 100 sent conversations and three in four sent messages from Bento (seen live, a2821).
+  // The decimal id Bento uses for a native Gmail id, or "" when it can't be told.
+  function decimalId(native, hex) {
+    var parts = /^(?:thread|msg)-([af]):(.+)$/.exec(typeof native === "string" ? native : "");
+    if (!parts) return "";
+    if (parts[1] === "f") return /^\d+$/.test(parts[2]) ? parts[2] : "";
+    return typeof hex === "string" && /^[0-9a-f]{10,16}$/.test(hex) ? BigInt("0x" + hex).toString() : "";
   }
+
+  // Native ids of the "a" kind seen in any list this page read, by decimal id. A change must name mail
+  // by its native id, or Gmail has no such message to change.
+  var natives = {}; // "thread" or "msg" plus the decimal id -> the native id
+  function rememberNativeIds(threads) {
+    threads.forEach(function (t) {
+      if (/^thread-a:/.test(t.native)) natives["thread" + t.thread] = t.native;
+      t.messages.forEach(function (m) { if (/^msg-a:/.test(m.native)) natives["msg" + m.id] = m.native; });
+    });
+    return threads;
+  }
+  function nativeId(kind, decimal) { return natives[kind + decimal] || kind + "-f:" + decimal; }
 
   // Build one parsed thread row from an itemlist node. A thread entry is [subject, snippet, ts,
   // "thread-f:<id>", [message, ...], ...]; a message is ["msg-f:<id>", [1, email, name], ..., ts at 6,
-  // ..., snippet at 9, labels at 10]. ``msgId`` pulls each message's decimal id -- normal mail strips
-  // "msg-f:", drafts accept "msg-a:" too -- so parseThreads and parseDrafts share this one builder and
-  // differ only in how they walk and gate the tree. A message whose id does not parse is dropped.
-  function threadRow(node, thread, msgId) {
+  // ..., snippet at 9, labels at 10]. ``draft`` says which of its messages to keep: drafts (Gmail's ^r
+  // label) or real mail. A thread holds both once a reply to it is started, and an unsent draft must
+  // not read as a message of the conversation. A message whose id does not parse is dropped.
+  function threadRow(node, draft) {
     return {
-      thread: thread,
+      thread: decimalId(node[3], node[THREAD_HEX_SLOT]),
+      native: typeof node[3] === "string" ? node[3] : "",
       subject: typeof node[0] === "string" ? node[0] : "",
       snippet: typeof node[1] === "string" ? node[1] : "",
       ts: typeof node[2] === "number" ? node[2] : 0,
-      messages: node[4].map(function (m) {
+      messages: node[4].filter(Array.isArray).map(function (m) {
         var from = Array.isArray(m[1]) ? m[1] : [];
         return {
-          id: msgId(m[0]),
+          id: decimalId(m[0], m[MESSAGE_HEX_SLOT]),
+          native: m[0],
           email: typeof from[1] === "string" ? from[1] : "",
           name: typeof from[2] === "string" ? from[2] : "",
           ts: typeof m[6] === "number" ? m[6] : 0,
           snippet: typeof m[9] === "string" ? m[9] : "",
           labels: Array.isArray(m[10]) ? m[10].filter(function (l) { return typeof l === "string"; }) : []
         };
-      }).filter(function (m) { return m.id; })
+      }).filter(function (m) { return m.id && (m.labels.indexOf("^r") >= 0) === draft; })
     };
   }
 
-  function msgFId(value) { return idOf(value, "msg-f:"); }
+  // A thread entry has its messages at 4, each led by a native message id.
+  function isThreadNode(node) {
+    return Array.isArray(node[4]) && Array.isArray(node[4][0]) && /^msg-[af]:/.test(node[4][0][0]);
+  }
 
-  // Normal mail: a node with a "thread-f:" thread id and a "msg-f:" first message is a thread.
+  // Normal mail: every conversation in the response with the real messages it holds.
   function parseThreads(root) {
     var out = [];
     var seen = {};
     (function walk(node) {
       if (!Array.isArray(node)) return;
-      var thread = idOf(node[3], "thread-f:");
-      if (thread && Array.isArray(node[4]) && Array.isArray(node[4][0]) && msgFId(node[4][0][0])) {
-        if (!seen[thread]) {
-          seen[thread] = true;
-          out.push(threadRow(node, thread, msgFId));
+      if (isThreadNode(node) && /^thread-[af]:/.test(node[3])) {
+        var row = threadRow(node, false);
+        if (row.thread && row.messages.length && !seen[row.thread]) {
+          seen[row.thread] = true;
+          out.push(row);
         }
         return;
       }
@@ -155,7 +304,7 @@
     if (!text) return undefined;
     var threads;
     try {
-      threads = parseThreads(JSON.parse(text));
+      threads = rememberNativeIds(parseThreads(JSON.parse(text)));
     } catch (err) {
       // A body that is not the itemlist JSON we expect: surface WHY (so a changed response shape is
       // visible in the console), then leave confirmation to the HTTP status rather than guess.
@@ -175,13 +324,6 @@
     return Object.keys(map).length ? map : undefined;
   }
 
-  // Strip "msg-f:" or "msg-a:" off a draft message id and keep the decimal remainder. Draft message
-  // ids do not all use "msg-f:" the way normal mail does (a draft may be "msg-a:<id>"), so accept
-  // either; "" for anything that matches neither (that message is then dropped).
-  function draftMsgId(value) {
-    return idOf(value, "msg-f:") || idOf(value, "msg-a:");
-  }
-
   // Classify an id slot into a short, CONTENT-FREE prefix token for the shapes tally: the part up to
   // and including the first ":" of a "prefix:..." string, "(bare)" for a non-empty string with no
   // ":", "(none)" for anything absent or non-string. Carries a prefix only, never any id body.
@@ -191,14 +333,12 @@
     return colon >= 0 ? value.slice(0, colon + 1) : "(bare)";
   }
 
-  // Draft-aware parse, kept separate from parseThreads so the normal path is untouched. Walks the
-  // same itemlist tree but tolerates Gmail's draft id shapes, which differ from normal mail and are
-  // not fully known: a message id may be "msg-a:" rather than "msg-f:", and a brand-new compose draft
-  // may carry NO "thread-f:" thread id. Returns {threads, shapes}: threads has parseThreads' row
-  // shape (thread "" when the node has no thread-f: id, so the content script falls it back to the
-  // message id); shapes is a content-free tally of the id prefixes seen in node[3] and node[4][*][0]
-  // of each candidate node, so the server can log what draft id shapes Gmail really uses without any
-  // subject, snippet, address, name or raw id leaking out.
+  // Draft-aware parse, kept separate from parseThreads because a brand-new compose draft may carry no
+  // thread id at all. Returns {threads, shapes}: threads has parseThreads' row shape, holding only the
+  // drafts (thread "" when the node has none, so the content script falls it back to the message id);
+  // shapes is a content-free tally of the id prefixes seen in node[3] and node[4][*][0] of each
+  // candidate node, so the server can log what draft id shapes Gmail really uses without any subject,
+  // snippet, address, name or raw id leaking out.
   function parseDrafts(root) {
     var out = [];
     var shapes = {};
@@ -206,15 +346,15 @@
     function tally(token) { shapes[token] = (shapes[token] || 0) + 1; }
     (function walk(node) {
       if (!Array.isArray(node)) return;
-      if (Array.isArray(node[4]) && Array.isArray(node[4][0]) && draftMsgId(node[4][0][0])) {
+      if (isThreadNode(node)) {
         // Content-free id-shape tally over this candidate node's thread and message id slots.
         tally(shapeToken(node[3]));
         node[4].forEach(function (m) { tally(shapeToken(Array.isArray(m) ? m[0] : null)); });
-        var thread = idOf(node[3], "thread-f:");
-        var key = thread || draftMsgId(node[4][0][0]);
-        if (!seen[key]) {
+        var row = threadRow(node, true);
+        var key = row.messages.length ? row.thread || row.messages[0].id : "";
+        if (key && !seen[key]) {
           seen[key] = true;
-          out.push(threadRow(node, thread, draftMsgId));
+          out.push(row);
         }
         return;
       }
@@ -237,6 +377,30 @@
       return Promise.resolve({ session: !!session });
     },
 
+    // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
+    // content-free observer counts. The content script hands every pair to the worker, so a label a
+    // search can't resolve (an empty one) still gets its id, and forwards the counts to the worker
+    // diagnostic. ``ask`` first requests the whole list from Gmail, one read per page load; without it
+    // nothing is sent. ``whole`` in the reply means a label missing from pairs is not in Gmail.
+    labels: function (req) {
+      if (req.ask && !catalogWhole) {
+        return post("s", CATALOG_REQUEST).then(function (resp) {
+          if (resp.status !== 200) return { status: resp.status, error: resp.error || "label list failed" };
+          labelCatalog = scanLabelCatalog(JSON.parse(resp.text));
+          catalogWhole = true;
+          return HANDLERS.labels({});
+        });
+      }
+      var pairs = {};
+      Object.keys(labelCatalog).forEach(function (id) { pairs[labelCatalog[id]] = id; });
+      return Promise.resolve({
+        pairs: pairs,
+        whole: catalogWhole,
+        stats: { responses: observerStats.responses, bytes: observerStats.bytes,
+          xIds: Object.keys(xIdsSeen).length, pairs: observerStats.pairs }
+      });
+    },
+
     // Label changes on threads, the request Gmail sends for archive, delete, read, star and label.
     // Each change is {thread, messages, add, remove}; thread and messages are Gmail's decimal ids.
     // Gmail ignores a change that names no message, so the caller always passes the thread's messages.
@@ -247,8 +411,8 @@
     mutate: function (req) {
       var changes = Array.isArray(req.changes) ? req.changes : [];
       var ops = changes.map(function (change, i) {
-        var messages = change.messages.map(function (m) { return "msg-f:" + m; });
-        return [i + 2, ["thread-f:" + change.thread,
+        var messages = change.messages.map(function (m) { return nativeId("msg", m); });
+        return [i + 2, [nativeId("thread", change.thread),
           [null, null, null, null, null, null, [change.add, change.remove, messages]]]];
       });
       var now = Date.now();
@@ -263,9 +427,10 @@
     // sets the wake time on the thread's latest message, with the date in the browser's local time.
     // req: {thread, messages, latest, wakeMs}, ids decimal. Unsnooze is a plain mutate.
     snooze: function (req) {
-      var thread = "thread-f:" + req.thread;
-      var latest = "msg-f:" + req.latest;
-      var messages = (Array.isArray(req.messages) ? req.messages : []).map(function (m) { return "msg-f:" + m; });
+      var thread = nativeId("thread", req.thread);
+      var latest = nativeId("msg", req.latest);
+      var messages = (Array.isArray(req.messages) ? req.messages : [])
+        .map(function (m) { return nativeId("msg", m); });
       var wakeMs = Number(req.wakeMs);
       var wake = new Date(wakeMs);
       var now = Date.now();
@@ -285,13 +450,21 @@
       });
     },
 
+    // Save or discard one of Bento's own drafts (see draftRequest); thread and parent come as decimal ids.
+    draft: function (req) {
+      var payload = draftRequest(Object.assign({}, req, { thread: nativeId("thread", req.thread),
+        parent: req.parent ? nativeId("msg", req.parent) : "" }), Date.now());
+      if (!payload) return Promise.resolve({ status: 0, error: "not a draft request" });
+      return post("s", payload).then(function (resp) { return { status: resp.status, error: resp.error || "" }; });
+    },
+
     // A Gmail search in one request: the list request Gmail sends for a search (view type 123),
     // rebuilt for any query, since Gmail's inbox view sends a shape that takes none. Replies with
-    // {status, threads: [{thread, subject, snippet, ts, messages: [{id, email, name, ts, snippet,
-    // labels}]}]}, ids decimal.
+    // {status, whole, threads: [{thread, subject, snippet, ts, messages: [{id, email, name, ts, snippet,
+    // labels}]}]}, ids decimal; ``whole`` is false when the list was cut off (see listIsWhole).
     list: function (req) {
       var query = String(req.query || "");
-      var count = Number(req.count) || 50;
+      var count = Math.min(Number(req.count) || 50, LIST_MAX);
       var now = Date.now();
       var tzOffsetMs = -new Date().getTimezoneOffset() * 60000;
       var options = [null, null, null, null, 0, null, null, null, null, null, null, now, tzOffsetMs,
@@ -305,11 +478,13 @@
         if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed" };
         // Draft mode (req.parse === "drafts") uses the draft-tolerant parse and also returns a
         // content-free id-shape tally; every other caller keeps the normal threads parse unchanged.
+        var root = JSON.parse(resp.text);
+        var whole = listIsWhole(root);
         if (req.parse === "drafts") {
-          var drafts = parseDrafts(JSON.parse(resp.text));
-          return { status: 200, threads: drafts.threads, shapes: drafts.shapes };
+          var drafts = parseDrafts(root);
+          return { status: 200, whole: whole, threads: rememberNativeIds(drafts.threads), shapes: drafts.shapes };
         }
-        return { status: 200, threads: parseThreads(JSON.parse(resp.text)) };
+        return { status: 200, whole: whole, threads: rememberNativeIds(parseThreads(root)) };
       });
     },
 

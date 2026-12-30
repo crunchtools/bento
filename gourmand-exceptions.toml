@@ -756,6 +756,34 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "listIsWhole"
+justification = "The one rule for when a Gmail list may be trusted as complete, which is what allows Bento to take mail out of its inbox. Pure and exported so node:test pins that any answer other than Gmail's own 'no more' counts as cut off."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoGmailFolders"
+justification = "The rule that decides which Bento folders a Gmail message is in, from the message's own labels and never from the list it was read out of. Pure and exported so node:test pins that rule on its own; inlined in readGmailList it could only be tested through a DOM and a page-bridge stub."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoGmailWindowQuery"
+justification = "Has two callers: readGmailMessages calls it, and readThread passes it to ids.map by name, which the check does not count as a call. It is also exported so node:test pins how a Gmail id's filing time becomes a search."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "readGmailMessages"
+justification = "The one-search-at-a-time lookup of single messages by id, a third read entry point beside readGmailList and readGmailDrafts. Called from the message listener, which only routes; its serial chain and stop-on-failure rule would bury that routing if inlined."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "extension/chrome/content.js"
 pattern = "parseDisplayMs"
 justification = "Parses Gmail's display-date string to epoch ms across several format branches; a named concept, and inlining its branches into oldestMs's loop would breach the complexity gate."
@@ -1486,4 +1514,34 @@ check = "CH012-copy_paste_detection"
 path = "extension/chrome/messages-content.js"
 pattern = "postInboxTruth"
 justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
+classification = "by_design"
+
+# ---- a2821 Gmail label catalog ----
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "scanLabelCatalog"
+justification = "Pure parser of Gmail's label catalog rows, kept outside the browser-only closure so tests/js/gmail-sync.test.js can run it under node. Bento labels real mail with the ids it returns, so what does and does not count as a catalog row is asserted in isolation."
+classification = "by_design"
+
+# ---- a2821 Gmail draft copies ----
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainGmailDrafts"
+justification = "drainGmailDrafts is the top-level guard of the fire-and-forget draft-copy round, as drainActions is for actions; a failure is logged at warning with context and must not crash the service worker. The server still holds the copies as queued, so the next round is the recovery."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoDraftHtml"
+justification = "A security boundary with its own test: turns plain reply text into the HTML of a Gmail draft and escapes it, so nothing typed or generated in Bento can become markup in Gmail. Exported and tested on its own for that reason."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/gmail_drafts.py"
+pattern = "_drop_gmail_copy_locked"
+justification = "_drop_gmail_copy_locked (queue one Gmail draft copy for discarding, unless Gmail's version won) and MessagesMixin._delete_message_rows_locked (delete a message with its labels and index row) both run a few SQL statements on one id and share nothing else: different tables, different statements, one an UPDATE that must keep the row."
 classification = "by_design"

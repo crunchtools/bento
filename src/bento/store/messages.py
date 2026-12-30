@@ -6,10 +6,11 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from bento.eml import IngestMessage, html_to_text, parse_date_utc, parse_eml
+from bento.eml import IngestMessage, html_to_text, list_attachments, parse_date_utc, parse_eml
 from bento.emoji import demojize_to_unicode, normalize_reactions
 
 from ._constants import (
@@ -18,6 +19,11 @@ from ._constants import (
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
     _SLACK_TO_HANDLE_RE,
+    GMAIL_FOLDER_CHECK_MAX,
+    GMAIL_GHOST_CHECK_MAX,
+    GMAIL_GHOST_MIN_AGE,
+    GMAIL_REMINDER_SENDER,
+    GMAIL_TRASH_KEEPS,
 )
 from ._rows import (
     _CHAT_SOURCES,
@@ -404,6 +410,9 @@ class MessagesMixin(_Base):
             # Summaries are PER MESSAGE now: a new message in a thread carries no summary of its own
             # (the worker picks it up), and its siblings' summaries still describe their own bodies,
             # so there is nothing to clear thread-wide here.
+            # A thread that just received a message is alive again: drop any tombstone so the feed stops
+            # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
+            self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
             self._wake_snoozes_locked(threads)
             self._conn.commit()
         return len(messages), threads, new_count
@@ -428,9 +437,11 @@ class MessagesMixin(_Base):
         messages were re-requested every cycle and starved the fetchable ones below them.
 
         "No body" means no text AND no html: an HTML-only message that yielded no extractable text
-        still has its real source stored, so it is done and must not churn in the worklist forever."""
+        still has its real source stored, so it is done and must not churn in the worklist forever. So
+        is one that holds only files (``files_only``)."""
         where = [
             "source = 'gmail'",
+            "files_only = 0",
             "TRIM(COALESCE(body_text, '')) = ''",
             "TRIM(COALESCE(body_html, '')) = ''",
             # A row that has collided with a sibling's Message-ID this many times is a confirmed
@@ -516,7 +527,8 @@ class MessagesMixin(_Base):
             )
             return collisions, True
         self._conn.execute(
-            "UPDATE messages SET body_text = '', body_html = '', eml = '', backfill_tried_at = '' WHERE message_id = ?",
+            "UPDATE messages SET body_text = '', body_html = '', eml = '', files_only = 0,"
+            " backfill_tried_at = '' WHERE message_id = ?",
             (collider,),
         )
         if self._fts:
@@ -544,12 +556,18 @@ class MessagesMixin(_Base):
             )
             self._conn.commit()
 
+    def message_eml(self, message_id: str) -> str:
+        """The stored ``.eml`` source of one message, or "" when Bento has no such message."""
+        with self._lock:
+            row = self._conn.execute("SELECT eml FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+        return "" if row is None else str(row["eml"])
+
     def set_message_body(self, message_id: str, eml: str) -> bool:
         """Replace one message's composed shell with real source, in place and keyed on the exact
         ``message_id`` (no id re-derivation). Parses ``eml`` to body_text/body_html, AND re-derives
         the header projection (sender, recipients, timestamp) from THIS message's own source,
         updates the row and re-indexes FTS. Returns False when the row is gone, the source carries
-        no usable body, or the source's Message-ID is already held by another message of the same
+        neither a usable body nor a file, or the source's Message-ID is already held by another message of the same
         thread (a fetch that resolved to the wrong message -- e.g. the thread's first instead of this
         row's own), so a failed or mis-targeted fetch never buries a good snippet or stamps a
         sibling's body onto this row.
@@ -561,26 +579,24 @@ class MessagesMixin(_Base):
         where the scrape left it empty, except recipients -- the scrape never has them, so the parsed
         To line is always taken."""
         parsed = parse_eml(eml)
-        if parsed is None:
-            # Real source that will not parse is a miss, not a transient skip: count it so a row whose
-            # fetch is forever unparseable backs off the worklist instead of churning (the empty-body loop).
-            self.note_body_miss(message_id)
-            return False
-        body_text = demojize_to_unicode(parsed.body_text.strip())
-        body_html = parsed.body_html.strip()
-        if not body_text and not body_html:
-            # Parsed, but no extractable text or html (attachment- or calendar-only mail): a miss. Count
-            # it so the row stops being handed out once it has missed _BODY_MISS_LIMIT times.
+        body_text = demojize_to_unicode(parsed.body_text.strip()) if parsed else ""
+        body_html = parsed.body_html.strip() if parsed else ""
+        files_only = not body_text and not body_html
+        if parsed is None or (files_only and not list_attachments(eml)):
+            # Source that won't parse, or has no text, html or file to show (calendar-only mail), is a miss.
+            # Count it so the row stops being handed out once it has missed _BODY_MISS_LIMIT times.
             self.note_body_miss(message_id)
             return False
         with self._lock:
             existing = self._conn.execute(
                 "SELECT thread_id, subject, from_name, from_address, to_line, snippet, ts_utc,"
-                " expected_count, body_collisions FROM messages WHERE message_id = ?",
+                " expected_count, body_collisions, body_text, body_html FROM messages WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
             if existing is None:
                 return False
+            if files_only:  # never blank a text that came another way
+                body_text, body_html = str(existing["body_text"]), str(existing["body_html"])
             # Identity guard: a message's RFC Message-ID is unique within its thread, so if this
             # source's Message-ID already belongs to a SIBLING row, one of the two is the duplicated-body
             # bug's residue. The fetch was keyed on THIS row's own id, so its source is authoritative for
@@ -612,7 +628,7 @@ class MessagesMixin(_Base):
             expected_count = max(_expected_count(parsed), int(existing["expected_count"]))
             self._conn.execute(
                 "UPDATE messages SET body_text = ?, body_html = ?, eml = ?, from_name = ?,"
-                " from_address = ?, to_line = ?, ts_utc = ?, expected_count = ?, body_collisions = ?"
+                " from_address = ?, to_line = ?, ts_utc = ?, expected_count = ?, body_collisions = ?, files_only = ?"
                 " WHERE message_id = ?",
                 (
                     body_text,
@@ -624,6 +640,7 @@ class MessagesMixin(_Base):
                     ts_utc,
                     expected_count,
                     collisions,
+                    int(files_only),
                     message_id,
                 ),
             )
@@ -686,7 +703,7 @@ class MessagesMixin(_Base):
             ]
             for mid in victims:
                 self._conn.execute(
-                    "UPDATE messages SET body_text = '', body_html = '', eml = '',"
+                    "UPDATE messages SET body_text = '', body_html = '', eml = '', files_only = 0,"
                     " backfill_tried_at = '' WHERE message_id = ?",
                     (mid,),
                 )
@@ -938,7 +955,7 @@ class MessagesMixin(_Base):
         only when there is work. Empty once the backfill has caught up."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT account FROM messages WHERE source = 'gmail'"
+                "SELECT DISTINCT account FROM messages WHERE source = 'gmail' AND files_only = 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND account <> ''"
             ).fetchall()
         return [str(row["account"]) for row in rows]
@@ -956,18 +973,114 @@ class MessagesMixin(_Base):
             # A row "needs" a body while it has neither text nor html and has not backed off; once it hits
             # either cap it is "stuck" (a confirmed duplicate, or past the empty-body miss limit).
             needing = self._conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE source = 'gmail'"
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail' AND files_only = 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
                 " AND COALESCE(body_collisions, 0) < ? AND COALESCE(body_misses, 0) < ?",
                 (_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT),
             ).fetchone()[0]
             stuck = self._conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE source = 'gmail'"
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail' AND files_only = 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
                 " AND (COALESCE(body_collisions, 0) >= ? OR COALESCE(body_misses, 0) >= ?)",
                 (_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT),
             ).fetchone()[0]
         return {"total": int(total), "with_body": int(with_body), "needing": int(needing), "stuck": int(stuck)}
+
+    def _delete_message_rows_locked(self, message_id: str) -> None:
+        """Delete one message and its dependent rows (labels, and the FTS index when enabled). The caller
+        holds the lock and will commit. The single place the message/label/FTS delete-triple lives."""
+        self._conn.execute("DELETE FROM messages WHERE message_id = ?", (message_id,))
+        self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (message_id,))
+        if self._fts:
+            self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+
+    def gmail_reminder_candidates(self, account: str) -> list[str]:
+        """Up to GMAIL_FOLDER_CHECK_MAX stored messages of ``account`` (Gmail hex ids) that look like a
+        snooze reminder: the sender is the one Gmail gives them. A look is not proof, so the extension
+        asks Gmail about each before remove_gmail_reminders takes it out."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM messages WHERE account = ? AND source = 'gmail' AND from_address = ?"
+                " AND message_id NOT LIKE 'gmail:derived:%' ORDER BY received_at DESC LIMIT ?",
+                (account, GMAIL_REMINDER_SENDER, GMAIL_FOLDER_CHECK_MAX),
+            ).fetchall()
+        return [str(row["message_id"]).removeprefix("gmail:") for row in rows]
+
+    def remove_gmail_reminders(self, account: str, hex_ids: list[str]) -> int:
+        """Remove the stored messages Gmail itself labels as snooze reminders (``hex_ids``). A row that
+        carries a real sender is never touched, whatever the ids say. Returns how many were removed."""
+        removed = 0
+        with self._lock:
+            for hex_id in hex_ids:
+                message_id = f"gmail:{hex_id}"
+                row = self._conn.execute(
+                    "SELECT thread_id FROM messages WHERE message_id = ? AND account = ? AND source = 'gmail'"
+                    " AND from_address = ?",
+                    (message_id, account, GMAIL_REMINDER_SENDER),
+                ).fetchone()
+                if row is None:
+                    continue
+                self._delete_message_rows_locked(message_id)
+                self._mark_thread_departed_locked(str(row["thread_id"]), account)
+                removed += 1
+            self._conn.commit()
+        return removed
+
+    def gmail_ghost_candidates(self, account: str, floor: str | None = None) -> list[dict[str, Any]]:
+        """Up to GMAIL_GHOST_CHECK_MAX of ``account``'s own stored messages that may be a draft Gmail no longer
+        has, former drafts first: [{id, thread, draft}]. Bento once took a draft for sent mail when it read one
+        off a list row (a2821), and those rows carry no mark, so any other message of his own that no read has
+        shown is asked about too. Only within the sync window, which the reads cover, and only while it is
+        younger than Gmail's 30 days in Trash, so mail Gmail purged by itself is never in question. Nothing
+        newer than 10 minutes: Gmail's search may not have it yet. A look is not proof: see
+        remove_gmail_ghosts."""
+        now = datetime.now(UTC)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id, thread_id, former_draft FROM messages"
+                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(account)"
+                " AND message_id NOT LIKE 'gmail:derived:%' AND thread_id NOT LIKE 'gmail:derived:%'"
+                " AND COALESCE(NULLIF(ts_utc, ''), received_at) < ?"
+                " AND (former_draft = 1 OR COALESCE(NULLIF(ts_utc, ''), received_at) >= ?)"
+                " AND message_id NOT IN (SELECT ml.message_id FROM message_labels ml"
+                "   JOIN labels l ON l.id = ml.label_id WHERE l.path = 'Drafts')"
+                " ORDER BY former_draft DESC, COALESCE(NULLIF(ts_utc, ''), received_at) DESC",
+                (
+                    account,
+                    (now - GMAIL_GHOST_MIN_AGE).isoformat(),
+                    max(floor or "", (now - GMAIL_TRASH_KEEPS).isoformat()),
+                ),
+            ).fetchall()
+        found = []
+        for row in rows:
+            hex_id = str(row["message_id"]).removeprefix("gmail:")
+            if hex_id not in self._gmail_shown:
+                thread = str(row["thread_id"]).removeprefix("gmail:")
+                found.append({"id": hex_id, "thread": thread, "draft": bool(row["former_draft"])})
+        return found[:GMAIL_GHOST_CHECK_MAX]
+
+    def note_gmail_shown(self, hex_ids: Iterable[str]) -> None:
+        """Gmail showed these as real mail, so they aren't asked about again while Bento runs, and one that was
+        a draft is mail now."""
+        shown = set(hex_ids) - self._gmail_shown
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE messages SET former_draft = 0 WHERE message_id = ? AND former_draft = 1",
+                [(f"gmail:{hex_id}",) for hex_id in shown],
+            )
+            self._conn.commit()
+        self._gmail_shown |= shown
+
+    def remove_gmail_ghosts(self, account: str, hex_ids: list[str], floor: str | None = None) -> int:
+        """Remove the messages Gmail was asked about and no longer has (``hex_ids``). Only ones Bento would still
+        ask about, whatever the ids say. Returns how many were removed."""
+        ghosts = [g for g in self.gmail_ghost_candidates(account, floor) if g["id"] in hex_ids]
+        with self._lock:
+            for ghost in ghosts:
+                self._delete_message_rows_locked(f"gmail:{ghost['id']}")
+                self._mark_thread_departed_locked(f"gmail:{ghost['thread']}", account)
+            self._conn.commit()
+        return len(ghosts)
 
     def _collapse_derived_duplicates(
         self, message: IngestMessage, account: str, from_address: str, subject: str
@@ -993,11 +1106,7 @@ class MessagesMixin(_Base):
         for twin in twins:
             if _norm_account(str(twin["account"])) != norm:
                 continue
-            twin_id = str(twin["message_id"])
-            self._conn.execute("DELETE FROM messages WHERE message_id = ?", (twin_id,))
-            self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (twin_id,))
-            if self._fts:
-                self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (twin_id,))
+            self._delete_message_rows_locked(str(twin["message_id"]))
 
     # --- Summaries and the Inbox brief ------------------------------------------------
 

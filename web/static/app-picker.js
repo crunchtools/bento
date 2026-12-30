@@ -104,7 +104,7 @@
     // Order by path so nested labels (Parent/Child) read sensibly; filter by the search box
     // (case-insensitive substring on the full path, so "jpmc" finds organizations/Customers/JPMC).
     const q = pickerFilter.trim().toLowerCase();
-    const ordered = labels
+    const ordered = pickerLabels
       .filter(function (l) {
         return !q || String(l.path || l.name || "").toLowerCase().indexOf(q) !== -1;
       })
@@ -112,7 +112,7 @@
         return String(a.path || a.name || "").localeCompare(String(b.path || b.name || ""));
       });
 
-    if (!labels.length) {
+    if (!pickerLabels.length) {
       pickerListEl.appendChild(el("p", "bento-note", "No labels yet. Create one below."));
     } else if (q && !ordered.length) {
       pickerListEl.appendChild(el("p", "bento-note", "No labels match “" + pickerFilter + "”."));
@@ -120,11 +120,18 @@
 
     ordered.forEach(function (label) {
       const name = label.path || label.name || "";
+      // A Bento-only label (no Gmail source for this account) never mirrors to Gmail; mark it so. A
+      // mirror-pending label has a Gmail source but no learned id yet (empty in Gmail) -- applying it
+      // stays local until it has mail -- so mark that too.
+      const bentoOnly = !!label.local_only;
+      const mirrorPending = !bentoOnly && !!label.mirror_pending;
       // "Move to" mode: each label is a single click that applies it AND archives, Gmail-style.
       if (pickerMoveHandler) {
         const rowBtn = el("button", "bento-picker__row bento-picker__row--move");
         rowBtn.type = "button";
         rowBtn.appendChild(el("span", "bento-picker__name", name));
+        if (bentoOnly) markBentoOnly(rowBtn);
+        else if (mirrorPending) markMirrorPending(rowBtn);
         rowBtn.addEventListener("click", function () { pickMoveLabel(label); });
         pickerListEl.appendChild(rowBtn);
         return;
@@ -149,9 +156,24 @@
       });
       row.appendChild(input);
       row.appendChild(el("span", "bento-picker__name", name));
+      if (bentoOnly) markBentoOnly(row);
+      else if (mirrorPending) markMirrorPending(row);
       pickerListEl.appendChild(row);
     });
     renderPickerFooter();
+  }
+
+  // Tag a picker row as Bento-only: a muted "· Bento only" suffix plus a tooltip, so Scott sees the
+  // label won't appear in Gmail. Unobtrusive and non-blocking — the label still applies.
+  function markMirrorPending(rowEl) {
+    rowEl.appendChild(el("span", "bento-picker__hint", "· won't reach Gmail until it has mail"));
+    rowEl.title = "This Gmail label is empty, so Bento can't learn its id yet — applying it tags the "
+      + "thread in Bento and will reach Gmail once the label has mail.";
+  }
+
+  function markBentoOnly(rowEl) {
+    rowEl.appendChild(el("span", "bento-picker__hint", "· Bento only"));
+    rowEl.title = "Bento-only label — applying it tags the thread in Bento but won't appear in Gmail.";
   }
 
   function pickerFootLink(text, fn) {
@@ -389,18 +411,23 @@
     // Gather each target thread's messages (id + current labels) so the label applies across the whole
     // conversation, as the label picker does.
     let messages = [];
+    // Scope the picker to one account when every target shares it; a mixed set falls back to all labels.
+    const accounts = new Set();
     if (currentThread && ids.length === 1 && currentThread.thread_id === ids[0]) {
       messages = currentThread.messages || [];
+      if (currentThread.account) accounts.add(currentThread.account);
     } else {
       for (let i = 0; i < ids.length; i++) {
         try {
           const d = await getJSON("/api/threads/" + encodeURIComponent(ids[i]));
           messages = messages.concat(d.messages || []);
+          if (d && d.account) accounts.add(d.account);
         } catch (e) { console.warn("Bento: skipping a thread that could not be loaded", e); }
       }
     }
     if (!messages.length) { showToast("Couldn't move that conversation.", "danger"); return; }
     openLabelPicker(messages, null, {
+      account: accounts.size === 1 ? Array.from(accounts)[0] : "",
       moveTo: function (move) {
         // The label is already applied; refresh the sidebar counts, then archive as one undoable
         // action whose undo also reverts the label.
@@ -418,6 +445,33 @@
     });
   }
 
+  // The labels the picker should offer for a target account: this account's own labels (its Gmail
+  // labels plus any Bento label its mail already carries, each with its local_only / mirror_pending
+  // flag) UNION every Bento-only label (one no Gmail account claims), since those are global and can be
+  // applied anywhere -- including a brand-new or never-yet-applied one, which the account tree omits.
+  // Only ANOTHER Gmail account's labels are hidden. An empty/unknown account (a mixed-target move) or
+  // a source with no labels of its own (Slack, Messages) still gets every Bento-only label.
+  function pickerLabelsForAccount(account) {
+    const own = new Map(); // id -> this account's flagged label
+    if (account) {
+      const acct = (nav.accounts || []).find(function (a) { return a.address === account; });
+      (acct && acct.labels ? acct.labels : []).forEach(function (l) { own.set(l.id, l); });
+    }
+    // A label a Gmail account sources (local_only false in some account) is that account's own; every
+    // other label is Bento-only and belongs in every picker.
+    const gmailOwned = new Set();
+    (nav.accounts || []).forEach(function (a) {
+      (a.labels || []).forEach(function (l) { if (!l.local_only) gmailOwned.add(l.id); });
+    });
+    return labels
+      .filter(function (l) { return own.has(l.id) || !gmailOwned.has(l.id); })
+      .map(function (l) {
+        if (own.has(l.id)) return own.get(l.id);
+        // A global label no Gmail account claims is Bento-only wherever it's offered.
+        return Object.assign({}, l, { local_only: true });
+      });
+  }
+
   // Open the picker for an explicit set of message objects (each needs a
   // message_id and a .labels array). onApplied refreshes the caller's chips.
   function openLabelPicker(messages, onApplied, opts) {
@@ -426,6 +480,9 @@
     pickerOnApplied = onApplied || null;
     pickerMoveHandler = opts.moveTo || null;
     pickerAnchor = opts.anchor || null;
+    // Scope the list to the target thread's account's labels (Gmail labels are per-account); fall
+    // back to the full list when the account is unknown or absent from the nav (e.g. a mixed set).
+    pickerLabels = pickerLabelsForAccount(opts.account || "");
     const pickerTitleEl = document.getElementById("picker-title");
     if (pickerTitleEl) pickerTitleEl.textContent = pickerMoveHandler ? "Move to:" : "Label as:";
     pickerDirty = false;
@@ -440,7 +497,7 @@
     // nothing counts as touched until the user clicks a checkbox.
     pickerInitialState = new Map();
     pickerDesiredState = new Map();
-    labels.forEach(function (l) {
+    pickerLabels.forEach(function (l) {
       const st = labelTriState(l.id);
       pickerInitialState.set(l.id, st);
       pickerDesiredState.set(l.id, st);
@@ -474,7 +531,7 @@
       // Reflect the change on the row immediately from the edited messages.
       thread.labels = threadLabelObjects(messages);
       applyCurrentView();
-    }, { anchor: anchor || null });
+    }, { anchor: anchor || null, account: thread.account || (detail && detail.account) || "" });
   }
 
   // Add a brand-new label, then apply it to the current target.
@@ -491,7 +548,10 @@
       showPickerStatus("danger", "Couldn't create that label.");
       return;
     }
+    // A brand-new label has no Gmail source yet, so it's Bento-only until the mirror learns it.
+    created.local_only = true;
     labels.push(created);
+    if (pickerLabels !== labels) pickerLabels.push(created);
     labelsById.set(created.id, created);
     renderSidebar();
     pickerNewName.value = "";
@@ -508,3 +568,7 @@
     renderPicker();
   }
 
+// Test-only surface (node); the browser never sees it, same guard as app-thread.js.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { pickerLabelsForAccount };
+}

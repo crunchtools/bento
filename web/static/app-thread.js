@@ -234,7 +234,8 @@
       return;
     }
     const body = el("div", "bento-message__body");
-    if (!text) text = "Only the preview was captured; open Gmail to fetch the full message.";
+    if (!text) text = m.files && m.files.length ? "(no message text)"
+      : "Only the preview was captured; open Gmail to fetch the full message.";
     appendLinkified(text, body);
     host.appendChild(body);
   }
@@ -526,6 +527,22 @@
     else renderMessageBody(m, bodyWrap);
     renderPhotos(m, bodyWrap);
     renderReactions(m, bodyWrap);
+    // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads.
+    if (m.files && m.files.length) {
+      const files = el("div", "bento-msg__files");
+      m.files.forEach(function (f) {
+        if (!f.url) { // the message was too big for Bento to hold its files
+          files.appendChild(el("span", "bento-msg__file", f.name + " (too big for Bento; open in Gmail)"));
+          return;
+        }
+        const link = el("a", "bento-msg__file", f.name);
+        link.href = f.url;
+        link.target = "_blank";
+        link.rel = "noopener";
+        files.appendChild(link);
+      });
+      bodyWrap.appendChild(files);
+    }
     card.appendChild(bodyWrap);
 
     // Click the head (or preview) to toggle collapse, except on interactive controls.
@@ -658,7 +675,7 @@
       const anchor = e && (e.currentTarget || (e.target && e.target.closest("button")));
       if (currentThread) openLabelPicker(currentThread.messages || [], function () {
         renderDetailLabelsBar(); renderDetailBody();
-      }, { anchor: anchor });
+      }, { anchor: anchor, account: currentThread.account || "" });
     }
     // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to
     // and Labels all apply to Slack and Messages too — Bento applies them locally and (for Gmail)
@@ -693,6 +710,10 @@
       "", isSlackChannel ? "Slack only reports read state for DMs and group DMs, so Bento can't mark a channel unread" : ""));
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
+      // Only in the Archived view, and only for Gmail, which puts the thread back in its inbox too.
+      ...(isGmailThread && isArchivedView() ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {
+        if (tid) { doThreadAction("unarchive", [tid]); exitThread(); }
+      } }] : []),
       // Report spam is a real Gmail action (mirrors ^s / drops ^i); for a chat source it is greyed
       // with the reason, since only Gmail mail can be reported as spam.
       { icon: "spam", label: "Report spam",
@@ -887,7 +908,7 @@
   // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its
   // attachments ("2 images, 1 PDF"). Falls back to the verbatim body when there is no summary yet
   // (never blank) or when the original is already no longer than its summary (a one-liner is shown
-  // as-is rather than "expanded"). Images/attachments collapse to the note only in the summary path.
+  // as-is rather than "expanded"). The note shows only for a message whose files aren't listed by name.
   function renderSummaryBody(m, host) {
     const digest = m.newsletter && m.newsletter.digest;
     const senderToggle = m.source === "gmail" && m.newsletter && m.newsletter.sender ? newsletterSenderToggle(m) : null;
@@ -913,7 +934,7 @@
       const body = el("div", "bento-message__body");
       body.textContent = summary; // model-derived text: textContent-safe, CSS preserves wrapping
       host.appendChild(body);
-      const note = (m.attachments || "").trim();
+      const note = m.files && m.files.length ? "" : (m.attachments || "").trim(); // the names say it better
       if (note) host.appendChild(el("div", "bento-message__attnote", note));
     }
     if (senderToggle) host.appendChild(senderToggle);

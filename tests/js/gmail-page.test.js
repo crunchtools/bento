@@ -1,0 +1,334 @@
+"use strict";
+// Bento's two Gmail scripts together, against a stand-in for Gmail's sync service: what they ask Gmail
+// for, what they change there, and what they hand back to Bento.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const EXTENSION = path.join(__dirname, "../../extension/chrome");
+const read = (name) => fs.readFileSync(path.join(EXTENSION, name), "utf8");
+const plain = (v) => JSON.parse(JSON.stringify(v));
+const dec = (hex) => BigInt("0x" + hex).toString();
+
+// ``mail`` is [{thread, hex, labels, email, ts}] (hex ids). ``find(query, message)`` says what a search
+// matches; Gmail returns every message of a matching thread. ``more`` is the flag it puts on the list.
+// ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
+// do nothing, and ``status`` is how it answers one. ``catalog`` is its answer to a request for the label list.
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]" }) {
+  const page = { listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
+  const messageRow = (m) => {
+    const row = new Array(56).fill(null);
+    Object.assign(row, { 0: "msg-f:" + dec(m.hex), 1: [1, m.email || "a@example.com", ""], 6: m.ts || 1, 9: "", 10: m.labels.slice(), 55: m.hex });
+    return row;
+  };
+  const listOf = (query) => {
+    const threads = [...new Set(mail.filter((m) => find(query, m)).map((m) => m.thread))];
+    return threads.map((t) => {
+      const node = new Array(20).fill(null);
+      return Object.assign(node, { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(t), 4: mail.filter((m) => m.thread === t).map(messageRow), 19: t });
+    });
+  };
+  const draftNodes = () => drafts.map((d) => {
+    const row = Object.assign(new Array(56).fill(null), { 0: d.id, 1: [1, "me@example.com", ""], 6: d.ts, 9: "", 10: ["^r"], 55: d.hex });
+    return Object.assign(new Array(20).fill(null), { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(T), 4: [row], 19: T });
+  });
+  // A draft request: slot 1 makes one, 13 edits it, 9 takes it out.
+  const applyDraft = (slots) => {
+    if (slots[9]) drafts.splice(0, drafts.length, ...drafts.filter((d) => !slots[9].includes(d.id)));
+    const written = slots[1] || slots[13];
+    if (!written) return;
+    const [message, parent] = written;
+    const at = drafts.findIndex((d) => d.id === message[0]);
+    const draft = { id: message[0], hex: "1a2c5466" + String(page.posts.length).padStart(8, "0"), ts: message[6], message, parent };
+    if (at >= 0) drafts[at] = draft; else drafts.push(draft);
+  };
+  // A label change: [add, remove, [message ids]], wherever it sits in the request.
+  const applyChange = (node) => {
+    if (!Array.isArray(node)) return;
+    const [add, remove, ids] = node;
+    if (Array.isArray(ids) && ids.length && ids.every((id) => /^msg-/.test(id))) {
+      const hexes = ids.map((id) => BigInt(id.slice(6)).toString(16));
+      page.changes.push({ add: add || [], remove: remove || [], hexes });
+      mail.filter((m) => hexes.includes(m.hex)).forEach((m) => {
+        m.labels = m.labels.filter((l) => !(remove || []).includes(l)).concat((add || []).filter((l) => !m.labels.includes(l)));
+      });
+      return;
+    }
+    node.forEach(applyChange);
+  };
+  function XHR() { this.status = 200; }
+  Object.assign(XHR.prototype, {
+    open(_method, url) { this.url = url; },
+    setRequestHeader() {},
+    addEventListener(_type, fn) { this.loaded = fn; },
+    send(body) {
+      const payload = JSON.parse(body);
+      if (/\/i\/bv/.test(this.url)) {
+        const [, count, , query] = payload[0];
+        page.lists.push({ query, count });
+        this.responseText = JSON.stringify([0, null, null, more, query === "in:draft" ? draftNodes() : listOf(query)]);
+      } else {
+        page.posts.push(payload);
+        this.status = status;
+        const slots = payload[1] && payload[1][0] && payload[1][0][0][1][1];
+        if (deaf || status !== 200) { /* nothing happens */ } else if (slots && (slots[1] || slots[13] || slots[9])) applyDraft(slots);
+        else applyChange(payload);
+        this.responseText = catalog;
+      }
+      if (this.onload) setImmediate(() => this.onload());
+    },
+  });
+  const heard = [];
+  // Nothing Bento does here may look for a control on the page, least of all Send; ``touched`` counts it.
+  const look = (none) => (selector) => { if (/Send|button|Message Body|editable/.test(selector)) page.touched += 1; return none; };
+  const document = { hidden: true, addEventListener() {}, querySelector: look(null), querySelectorAll: look([]), title: "" };
+  const context = vm.createContext({
+    console, URL, document, XMLHttpRequest: XHR, setTimeout, clearTimeout, BigInt, crypto,
+    location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", hash: "#inbox" },
+    addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
+    removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
+    chrome: { runtime: { lastError: null, sendMessage() {}, onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
+  });
+  context.window = context;
+  context.postMessage = (data) => setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
+  context.Bento = { q: () => null, attr: () => "", text: () => "", start() {} };
+  ["gmail-sync.js", "content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
+  // Gmail's own first request, whose session headers Bento's requests reuse.
+  const own = new XHR();
+  own.open("POST", "https://mail.google.com/sync/u/0/i/s?c=1");
+  own.setRequestHeader("X-Framework-Xsrf-Token", "t");
+  own.send("[]");
+  page.posts.length = 0; // from here on, only what Bento sends
+  // Gmail gets an answer to a request of its own.
+  page.gmailHears = (text) => {
+    const xhr = new XHR();
+    xhr.open("POST", "https://mail.google.com/sync/u/0/i/s?c=2");
+    xhr.send("[]");
+    page.posts.pop(); // that one was Gmail's, not Bento's
+    xhr.responseText = text;
+    xhr.loaded();
+  };
+  page.ask = (message) => new Promise((resolve) => { page.listeners.forEach((fn) => fn(message, null, (r) => resolve(plain(r)))); });
+  page.act = async (action) => (await page.ask({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, ...action }] })).results[0];
+  return page;
+}
+
+const T = "1a2c43cf139689bc";
+const M1 = "1a2c43cf182b3a92";
+const REMINDER = "1a2c532103b864b7";
+const conversation = (label) => [
+  { thread: T, hex: M1, labels: label ? [label] : [], ts: 100 },
+  { thread: T, hex: REMINDER, labels: ["^t_r", "^excl"].concat(label ? [label] : []), email: "(unknown sender)", ts: 200 },
+];
+
+test("an inbox read is whole only when Gmail says there is no more, and never asks past what it can tell", async () => {
+  for (const [more, complete] of [[0, true], [1, false], [null, false]]) {
+    const page = gmailPage({ mail: conversation("^i"), find: () => true, more });
+    assert.equal((await page.ask({ type: "BENTO_READ_INBOX", cutoffMs: 0 })).complete, complete);
+    assert.equal((await page.ask({ type: "BENTO_READ_DRAFTS", cutoffMs: 0 })).complete, complete);
+    assert.ok(page.lists.every((l) => l.count < 250)); // at 250 Gmail says "no more" even when there is
+  }
+});
+
+test("a snooze reminder is named, never handed over as mail", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  const inbox = await page.ask({ type: "BENTO_READ_INBOX", cutoffMs: 0 });
+  assert.deepEqual(inbox.rows.map((r) => r.source_message_id), [M1]);
+  assert.deepEqual(inbox.reminders, [REMINDER]);
+});
+
+test("a suspected reminder is confirmed only by Gmail's reminder label", async () => {
+  const find = (query, m) => (query.startsWith("label:^t_r ") ? m.labels.includes("^t_r") : !m.labels.includes("^excl"));
+  const page = gmailPage({ mail: conversation(""), find });
+  const found = await page.ask({ type: "BENTO_READ_MESSAGES", ids: [M1], reminders: [REMINDER, M1] });
+  assert.deepEqual(found, { ok: true, folders: { [M1]: [] }, reminders: [REMINDER] });
+});
+
+// The copy of a reply Bento saved in Gmail and later threw away, and the reply that went out (seen live).
+const GHOST = "1a2c5e7c2576c7cc";
+const REPLY = "1a2c5e9550df7f8f";
+const filedAt = (hex) => Number(BigInt("0x" + hex) >> 20n);
+const byMinute = (query, m) => {
+  const span = /after:(\d+) before:(\d+)/.exec(query);
+  return !!span && filedAt(m.hex) >= span[1] * 1000 && filedAt(m.hex) < span[2] * 1000;
+};
+const filed = (hex, ...labels) => ({ thread: T, hex, labels, ts: filedAt(hex) });
+const findGone = async (gmail, draft = false) => {
+  const page = gmailPage({ find: byMinute, ...gmail });
+  return page.ask({ type: "BENTO_FIND_GONE", suspects: [{ id: GHOST, thread: T, draft }] });
+};
+
+test("a message is gone only when Gmail shows its conversation without it", async () => {
+  const rest = [filed(T, "^i"), filed(REPLY, "^f")];
+  assert.deepEqual(await findGone({ mail: rest }), { ok: true, gone: [GHOST], here: [] });
+  for (const label of ["^f", "^k", "^s", "^r"]) { // sent, in Trash, in Spam, or still a draft
+    assert.deepEqual(await findGone({ mail: rest.concat(filed(GHOST, label)) }), { ok: true, gone: [], here: [GHOST] });
+  }
+});
+
+test("a message Gmail merely doesn't show is not called gone", async () => {
+  const rest = [filed(T, "^i"), filed(REPLY, "^f")];
+  const unsettled = { ok: true, gone: [], here: [] };
+  assert.deepEqual(await findGone({ mail: rest, more: 1 }), unsettled); // the list was cut off
+  assert.deepEqual(await findGone({ mail: [] }), unsettled); // nor is its conversation there to vouch for it
+  // The search brought the conversation up, so something in it matched, but Gmail left that message out.
+  assert.deepEqual(await findGone({ mail: rest, find: () => true }), unsettled);
+  const broken = await findGone({ mail: rest, find: () => { throw new Error("no answer"); } });
+  assert.deepEqual([broken.ok, broken.gone], [false, []]);
+  // The search for its minute misses it, but its conversation still has it: it is there.
+  const missed = (query, m) => m.hex === T && byMinute(query, m);
+  assert.deepEqual(await findGone({ mail: rest.concat(filed(GHOST, "^f")), find: missed }),
+    { ok: true, gone: [], here: [GHOST] });
+  // A draft that was the whole conversation takes it along when it goes.
+  assert.deepEqual(await findGone({ mail: [] }, true), { ok: true, gone: [GHOST], here: [] });
+});
+
+test("what Gmail's own answers hold is counted across them, each label once, and handed on", async () => {
+  const page = gmailPage({ mail: [], find: () => false });
+  const first = JSON.stringify([["^x_7", "Archives"], ["^x_9", "Customers/Acme"], ["^x_9"]]);
+  const second = JSON.stringify([["^x_9", "Customers/Acme"], ["^x_11"]]); // the last names no label
+  const broken = ")]}' ^x_7 ^x_12";
+  [first, second, broken, ""].forEach(page.gmailHears);
+  const { ids, observer } = await page.ask({ type: "BENTO_RESOLVE_LABELS", paths: ["Archives"], known: {} });
+  assert.deepEqual(ids, { Archives: "^x_7", "Customers/Acme": "^x_9" });
+  assert.deepEqual(observer, { responses: 3, bytes: (first + second + broken).length, xIds: 4, pairs: 2 });
+  assert.deepEqual(page.posts, []); // it knew the label already, so Gmail was asked nothing
+});
+
+test("the label list is asked for once, when a label is wanted that the tab hasn't seen", async () => {
+  const learn = (page, path) => page.ask({ type: "BENTO_RESOLVE_LABELS", paths: [path], known: {} });
+  const page = gmailPage({ mail: [], find: () => false, catalog: JSON.stringify([["^x_7", "Archives"], ["^x_9", "Empty"]]) });
+  assert.deepEqual((await learn(page, "Empty")).ids, { Archives: "^x_7", Empty: "^x_9" });
+  assert.deepEqual((await learn(page, "Nowhere")).ids, { Archives: "^x_7", Empty: "^x_9" });
+  assert.deepEqual([page.posts.length, page.lists.length], [1, 0]); // the whole list, so no search and no second request
+  // Without a list it can read, the label is searched for, and the list is asked for again next time.
+  for (const odd of [{ status: 500 }, { catalog: "<html>" }]) {
+    const mail = [{ thread: T, hex: M1, labels: ["^i", "^x_9"] }];
+    const refused = gmailPage({ mail, find: (query) => query === 'label:"Empty"', ...odd });
+    assert.deepEqual((await learn(refused, "Empty")).ids, { Empty: "^x_9" });
+    await learn(refused, "Nowhere");
+    assert.equal(refused.posts.length, 2);
+  }
+});
+
+test("a conversation outside the inbox is found by when it began, or by its stored mail, and changed there", async () => {
+  const star = { action: "star", gmail_thread_ids: [T], gmail_messages: { [T]: [M1, REPLY] } };
+  const only = (hex) => (query, m) => m.hex === hex && byMinute(query, m); // its other messages match no search
+  for (const [found, searches] of [[T, 1], [M1, 1], [REPLY, 3]]) { // T and M1 were filed in the same minute
+    const mail = [filed(T, "^k"), filed(M1, "^k"), filed(REPLY, "^k")]; // in Trash
+    const page = gmailPage({ mail, find: only(found) });
+    assert.equal((await page.act(star)).ok, true);
+    assert.ok(mail.every((m) => m.labels.includes("^t")));
+    assert.equal(page.lists.length, searches * 2); // once to change it, once to confirm
+  }
+  const mail = [filed(T, "^i")];
+  const page = gmailPage({ mail, find: (query) => query === "in:inbox" });
+  assert.equal((await page.act(star)).ok, true);
+  assert.equal(page.lists.at(-1).query, "in:inbox");
+});
+
+test("a conversation Gmail doesn't show, or can't be asked about, is not changed", async () => {
+  const star = { action: "star", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } };
+  const nowhere = gmailPage({ mail: [filed(T, "^i")], find: () => false });
+  const missing = await nowhere.act(star);
+  assert.deepEqual([missing.ok, !!missing.retry, nowhere.changes], [false, false, []]);
+  const silent = gmailPage({ mail: [filed(T, "^i")], find: () => { throw new Error("no answer"); } });
+  const unread = await silent.act(star);
+  assert.deepEqual([unread.ok, unread.retry, silent.changes], [false, true, []]); // tried again later
+});
+
+test("a message missing from a list that was cut off is left undecided, not put in no folder", async () => {
+  const ask = (page) => page.ask({ type: "BENTO_READ_MESSAGES", ids: [M1], reminders: [] });
+  const other = [{ thread: REPLY, hex: REPLY, labels: ["^i"] }];
+  assert.deepEqual((await ask(gmailPage({ mail: other, find: () => true, more: 1 }))).folders, {});
+  assert.deepEqual((await ask(gmailPage({ mail: other, find: () => true }))).folders, { [M1]: [] });
+  const shown = other.concat({ thread: T, hex: M1, labels: ["^k"] });
+  assert.deepEqual((await ask(gmailPage({ mail: shown, find: () => true, more: 1 }))).folders, { [M1]: ["Trash"] });
+});
+
+test("archive takes the reminder out of Gmail's inbox too, or the conversation would stay there", async () => {
+  const mail = conversation("^i");
+  const page = gmailPage({ mail, find: () => true });
+  assert.equal((await page.act({ action: "archive", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } })).ok, true);
+  assert.ok(mail.every((m) => !m.labels.includes("^i")));
+});
+
+test("Move to Inbox puts Gmail's inbox label back on the conversation and checks that it took", async () => {
+  const mail = conversation("");
+  const page = gmailPage({ mail, find: () => true });
+  const done = await page.act({ action: "unarchive", gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } });
+  assert.equal(done.ok, true);
+  assert.deepEqual(page.changes.map((c) => [c.add, c.remove]), [[["^i"], []]]);
+  assert.ok(mail[0].labels.includes("^i"));
+});
+
+test("a new snooze is set on the last real message, not on an old reminder", async () => {
+  const mail = conversation("^i");
+  const page = gmailPage({ mail, find: () => true });
+  assert.equal((await page.act({ action: "snooze", gmail_thread_ids: [T], wake_ms: 4102444800000 })).ok, true);
+  assert.ok(mail.every((m) => m.labels.includes("^t_z") && !m.labels.includes("^i"))); // the whole conversation goes
+  const [, [, [, schedule]]] = page.posts.find((p) => p[1] && p[1][0]).at(1)[0]; // the second of its two parts
+  assert.ok(JSON.stringify(schedule).includes(dec(M1)));
+  assert.ok(!JSON.stringify(schedule).includes(dec(REMINDER)));
+});
+
+const BENTOS = "msg-a:r42";
+const HOUR_AGO = Date.now() - 3600000;
+const order = (extra) => ({ id: 1, turn: 0, discard: false, account: "me@example.com", from_name: "Me", gmail_thread_id: T, gmail_id: BENTOS,
+  saved_ms: 0, known_ms: [0], stamp_ms: 777, to: "Ann <ann@example.com>", cc: "bob@example.com, cy@example.com", subject: "Re: Hi", body: "One\n\n<b> & two", ...extra });
+const withDrafts = (drafts, extra) => gmailPage({ mail: conversation("^i"), find: () => true, drafts, ...extra });
+const sync = (page, extra) => page.ask({ type: "BENTO_SYNC_GMAIL_DRAFT", draft: order(extra) });
+const held = (ts) => ({ id: BENTOS, hex: "1a2c546600000000", ts });
+
+test("a draft copy is written as a reply to the last real message, and proved by reading it back", async () => {
+  const page = withDrafts([]);
+  assert.deepEqual(await sync(page), { outcome: "saved", error: "" });
+  const [draft] = page.drafts;
+  assert.deepEqual([draft.id, draft.ts, draft.parent], [BENTOS, 777, "msg-f:" + dec(M1)]); // never the reminder
+  assert.deepEqual([draft.message[2], draft.message[3]], [[[1, "ann@example.com"]], [[1, "bob@example.com"], [1, "cy@example.com"]]]);
+  assert.equal(draft.message[8][1][0][1], '<div dir="ltr"><div>One</div><div><br></div><div>&lt;b&gt; &amp; two</div></div>');
+});
+
+test("a draft copy is edited or discarded only while it is exactly as Bento left it", async () => {
+  const his = { id: "msg-a:r9", hex: "1a2c546600000009", ts: 5 };
+  let page = withDrafts([held(HOUR_AGO), his]);
+  assert.equal((await sync(page, { saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] })).outcome, "saved");
+  assert.deepEqual(page.drafts.map((d) => [d.id, d.ts]), [[BENTOS, 777], ["msg-a:r9", 5]]);
+  page = withDrafts([held(HOUR_AGO), his]);
+  assert.equal((await sync(page, { discard: true, saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] })).outcome, "discarded");
+  assert.deepEqual(page.drafts, [his]); // the one Scott wrote in Gmail is untouched
+  for (const discard of [false, true]) {
+    page = withDrafts([held(HOUR_AGO + 1)]); // edited in Gmail since
+    assert.equal((await sync(page, { discard, saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] })).outcome, "left");
+    assert.deepEqual([page.drafts.length, page.posts.length], [1, 0]); // Gmail wins, and nothing was sent to it
+  }
+});
+
+test("a copy that is gone from Gmail is never written back, unless the list may be behind or cut off", async () => {
+  const was = { saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] };
+  assert.equal((await sync(withDrafts([]), was)).outcome, "left");
+  assert.equal((await sync(withDrafts([]), { ...was, discard: true })).outcome, "discarded");
+  assert.equal((await sync(withDrafts([]), { saved_ms: Date.now(), known_ms: [Date.now()] })).outcome, "");
+  assert.equal((await sync(withDrafts([], { more: 1 }), was)).outcome, "");
+  assert.equal((await sync(withDrafts([], { more: 1 }))).outcome, ""); // nor made, when it might be there already
+});
+
+test("an answer Gmail shouldn't give stops the copy instead of being taken as done", async () => {
+  for (const odd of [{ deaf: true }, { status: 500 }, { status: 204 }]) {
+    assert.equal((await sync(withDrafts([], odd))).outcome, "failed");
+    const was = { discard: true, saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] };
+    assert.equal((await sync(withDrafts([held(HOUR_AGO)], odd), was)).outcome, "failed");
+  }
+});
+
+test("copying a draft presses nothing on the page and posts only draft requests", async () => {
+  const page = withDrafts([]);
+  await sync(page);
+  await sync(page, { saved_ms: 777, known_ms: [777], stamp_ms: 888 });
+  await sync(page, { saved_ms: 888, known_ms: [888], discard: true });
+  assert.deepEqual([page.touched, page.drafts.length], [0, 0]);
+  const slots = page.posts.map((p) => p[1][0][0][1][1].map((v, i) => (v ? i : -1)).filter((i) => i >= 0));
+  assert.deepEqual(slots, [[1], [13], [9]]);
+});

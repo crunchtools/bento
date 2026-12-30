@@ -82,7 +82,8 @@
   // Scott's own identity (name + address from his sent Gmail), loaded from /api/accounts, for the
   // initial on his own-message avatars. Account display names are account labels, not his name.
   let selfIdent = { name: "", address: "" };
-  let labels = []; // flat list from /api/labels, for the label picker
+  let labels = []; // flat list from /api/labels (every account), the picker's fallback
+  let pickerLabels = []; // the open picker's list: the target thread's account's labels, or `labels`
   const labelsById = new Map(); // id -> label object (union across accounts, for titles)
   const expandedLabels = new Set(); // ids of labels whose children are shown
   const expandedAccounts = new Set(); // addresses of account sections shown open

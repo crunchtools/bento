@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import sqlite3
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
+from .gmail_drafts import copied_words
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -81,9 +83,29 @@ class DraftsMixin(_Base):
     ) -> dict[str, Any]:
         """Create a draft and return it. ``kind`` and ``source`` are each coerced to a known value
         (an unknown ``source`` falls back to gmail), so a Messages/Messenger draft keeps its own
-        source and is routed to the right sender rather than down the Gmail path."""
+        source and is routed to the right sender rather than down the Gmail path. Opening a Gmail
+        reply/reply all/forward on a conversation that already has an unsent draft of that same kind
+        resumes that draft rather than minting a duplicate (a2821): every reply control opens a draft
+        the instant it is clicked, so without this a conversation opened more than once would leave
+        orphan drafts behind. A new message (no thread) is always its own draft, and so is every chat
+        reply: it is created only as it is sent, so two quick replies sharing a draft would lose the
+        first's words."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
         source = source if source in self._DRAFT_SOURCES else "gmail"
+        if source == "gmail" and thread_id and kind in ("reply", "reply_all", "forward"):
+            with self._lock:
+                # Resume only a CLEAN draft: a failed send is also state='draft' but carries a result
+                # (its error) and must keep its own row, or the next reply would overwrite the failed
+                # words and Retry would send the new ones. An armed draft (send_token set) is excluded too.
+                row = self._conn.execute(
+                    "SELECT id FROM drafts WHERE thread_id = ? AND kind = ? AND state = 'draft'"
+                    " AND result = '' AND send_token = '' ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    (thread_id, kind),
+                ).fetchone()
+            if row is not None:
+                existing = self.get_draft(row["id"])
+                if existing is not None:
+                    return existing
         now = datetime.now(UTC).isoformat()
         with self._lock:
             cur = self._conn.execute(
@@ -178,6 +200,7 @@ class DraftsMixin(_Base):
         """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
+            self._drop_gmail_copy_locked(draft_id)
             self._conn.commit()
         return cur.rowcount > 0
 
@@ -219,7 +242,8 @@ class DraftsMixin(_Base):
 
     def pending_sends(self, account: str) -> list[dict[str, Any]]:
         """Queued drafts for one account, marked 'sending' as handed to the extension so the same
-        draft isn't sent twice."""
+        draft isn't sent twice. ``gmail_copy``: Gmail holds a copy of this draft exactly as it is now.
+        ``gmail_copy_held``: the copy as Bento last saved it, so the extension can tell it from anything else."""
         now = datetime.now(UTC).isoformat()
         with self._lock:
             rows = self._conn.execute(
@@ -231,8 +255,24 @@ class DraftsMixin(_Base):
                 "UPDATE drafts SET state = 'sending', updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
+            copies = {
+                int(r["draft_id"]): r
+                for r in self._conn.execute(
+                    "SELECT draft_id, gmail_id, content, saved_ms FROM gmail_drafts"
+                    " WHERE state = 'saved' AND draft_id IS NOT NULL"
+                )
+            }
             self._conn.commit()
-        return [self._draft_dict(r) for r in rows]
+        sends = []
+        for row in rows:
+            copy = copies.get(int(row["id"]))
+            held = None
+            if copy is not None:
+                words = zip(("to", "cc", "subject", "body"), json.loads(copy["content"]), strict=True)
+                held = {"id": str(copy["gmail_id"]), "saved_ms": int(copy["saved_ms"]), **dict(words)}
+            same = copy is not None and str(copy["content"]) == copied_words(row)
+            sends.append({**self._draft_dict(row), "gmail_copy": same, "gmail_copy_held": held})
+        return sends
 
     def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure
@@ -247,6 +287,7 @@ class DraftsMixin(_Base):
                     "UPDATE drafts SET state = 'sent', result = '', updated_at = ? WHERE id = ?",
                     (now, draft_id),
                 )
+                self._drop_gmail_copy_locked(draft_id)
             else:
                 self._conn.execute(
                     "UPDATE drafts SET state = 'draft', result = ?, updated_at = ? WHERE id = ?",

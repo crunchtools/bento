@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from datetime import UTC, tzinfo
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,6 +40,8 @@ class StoreBase(_Base):
         if self._path != ":memory:":
             Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
+        self._gmail_shown: set[str] = set()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -119,6 +121,15 @@ class StoreBase(_Base):
         draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
         if "slack_conv_id" not in draft_cols:
             self._conn.execute("ALTER TABLE drafts ADD COLUMN slack_conv_id TEXT NOT NULL DEFAULT ''")
+        if "former_draft" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN former_draft INTEGER NOT NULL DEFAULT 0")
+        if "files_only" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN files_only INTEGER NOT NULL DEFAULT 0")
+            # Mail with files but no text used to be thrown away as unreadable: ask for all of those once more.
+            self._conn.execute(
+                "UPDATE messages SET body_misses = 0 WHERE source = 'gmail' AND body_misses > 0"
+                " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
+            )
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -265,6 +276,34 @@ class StoreBase(_Base):
     def has_fts(self) -> bool:
         """True when this build's SQLite has FTS5 and the index is live."""
         return self._fts
+
+    def _mark_thread_departed_locked(self, thread_id: str, account: str) -> None:
+        """Tell the GET /api/sync feed a thread LOST a message, so a client updates it rather than keeping the
+        stale (contaminated) copy. The feed keys a thread's change instant on max(its newest message's time,
+        inbox_changed_at) over the LATEST row (see sync_delta._CHANGE_INSTANT / _LATEST_ROW), and tombstones a
+        thread only when its latest row is no longer inbox-visible -- neither notices a message LEAVING (its
+        thread_id changed, or it was deleted): the remaining rows keep their old instants, and a thread emptied
+        of ALL rows has no latest row at all (a2795).
+
+        Two cases. If rows remain, stamp inbox_changed_at=now on the current latest row: that raises the change
+        instant past any live cursor so the slimmed detail is re-sent, and because list order and inbox
+        membership key on ts_utc/received_at and in_inbox (never inbox_changed_at), the thread does not move and
+        does not enter or leave the inbox. (The stamp is the same microsecond ISO 'now' set_inbox_truth writes,
+        so it compares strictly later than a cursor taken the same second.) If NO rows remain, record a
+        thread_tombstones row so the feed can report the now-empty thread as gone -- cleared the moment a message
+        is stored under that id again. Caller holds the lock and will commit."""
+        bumped = self._conn.execute(
+            "UPDATE messages SET inbox_changed_at = ?"
+            " WHERE rowid = (SELECT c.rowid FROM messages c WHERE c.thread_id = ?"
+            " ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)",
+            (datetime.now(UTC).isoformat(), thread_id),
+        ).rowcount
+        if not bumped:
+            self._conn.execute(
+                "INSERT INTO thread_tombstones (thread_id, account, deleted_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(thread_id) DO UPDATE SET account = excluded.account, deleted_at = excluded.deleted_at",
+                (thread_id, account, datetime.now(UTC).isoformat()),
+            )
 
     def close(self) -> None:
         """Close the underlying SQLite connection. The store is unusable afterwards."""

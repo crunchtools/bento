@@ -23,6 +23,7 @@ from bento.newsletter import (
 from bento.store import (
     Account,
     LabelRow,
+    StoredMessage,
 )
 
 from ._constants import (
@@ -205,6 +206,11 @@ def _int_param(query: dict[str, list[str]], name: str, default: int) -> int:
         return default
 
 
+def _strings(value: object) -> list[str]:
+    """The strings in a JSON list; nothing for anything else."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def _str_param(query: dict[str, list[str]], name: str, default: str) -> str:
     values = query.get(name)
     return values[0] if values else default
@@ -336,6 +342,26 @@ def _recipients_json(eml: str, to_line: str) -> dict[str, list[dict[str, str]]]:
         ]
         for field, value in (("to", headers.get("To") or to_line), ("cc", headers.get("Cc")))
     }
+
+
+def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> dict[str, str]:
+    """To and Cc for a reply to a Gmail message, as Gmail itself fills them in: the sender (or the Reply-To they
+    asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
+    people it went to. A reply goes to exactly these people, so nobody may be missing."""
+
+    def addresses(*pairs: list[dict[str, str]]) -> list[str]:
+        return list(dict.fromkeys(p["address"] for people in pairs for p in people if "@" in p["address"]))
+
+    sent = _recipients_json(message.eml, message.to)
+    asked = HeaderParser().parsestr(message.eml or "", headersonly=True).get_all("Reply-To") or []
+    reply_to = [address for _, address in getaddresses([str(value) for value in asked]) if "@" in address]
+    mine = message.from_address.casefold() == account.casefold()
+    to = addresses(sent["to"]) if mine else reply_to
+    to = to or [message.from_address]
+    skip = {address.casefold() for address in [*to, account]}
+    rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
+    cc = [address for address in rest if address.casefold() not in skip] if everyone else []
+    return {"to": ", ".join(to), "cc": ", ".join(cc)}
 
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
@@ -483,6 +509,12 @@ def _label_json(label: LabelRow) -> dict[str, object]:
         "parent_id": label.parent_id,
         "color": label.color,
         "count": label.count,
+        # Per-account (labels_for_account): True when the label has no Gmail source here, so the
+        # picker can mark it as Bento-only. False for the account-agnostic label lists.
+        "local_only": label.local_only,
+        # Per-account: True when the label has a Gmail source here but its Gmail id isn't learned yet
+        # (an empty label), so the picker can say it won't reach Gmail until it has mail.
+        "mirror_pending": label.mirror_pending,
     }
 
 

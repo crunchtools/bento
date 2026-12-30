@@ -36,7 +36,7 @@ class ActionsMixin(_Base):
     # the extension to mirror in Gmail. If Gmail refuses, complete_action rolls Bento back
     # from the undo snapshot. Delete means Gmail Trash, never an outright delete.
 
-    _ACTIONS: tuple[str, ...] = ("archive", "trash", "spam", "read", "unread", "star", "unstar")
+    _ACTIONS: tuple[str, ...] = ("archive", "unarchive", "trash", "spam", "read", "unread", "star", "unstar")
 
     #: The Messages actions Bento can mirror back into the web client's own controls (step 3). Archive,
     #: read/unread, and trash -- a Bento TRASH mirrors as an ARCHIVE in Messages (Prime's decision), never
@@ -44,7 +44,7 @@ class ActionsMixin(_Base):
     #: 'trash' to the web client's Archive control (bentoMsgActionKind).
     _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread", "trash")
 
-    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
+    def perform_action(self, action: str, thread_id: str, actor: str = "web") -> dict[str, Any] | None:  # noqa: C901, PLR0912, PLR0915 -- perform_action dispatches over the action verbs (archive/trash/read/star/...)
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
@@ -65,6 +65,11 @@ class ActionsMixin(_Base):
                 return None
             account = str(rows[0]["account"])
             source = str(rows[0]["source"])
+            # Unarchive ("Move to Inbox"): Gmail's inbox is its own label state, so it is queued like an archive
+            # and Gmail puts the thread back; a Gmail thread Bento can't name in Gmail is refused, since the
+            # next inbox sweep would only take it out again. No other source has it.
+            if action == "unarchive" and (source != "gmail" or self._gmail_thread_id(thread_id) is None):
+                return None
             message_ids = [str(r["message_id"]) for r in rows]
             undo: dict[str, Any] = {}
 
@@ -93,6 +98,18 @@ class ActionsMixin(_Base):
                         removed_actions[path] = got
                 if removed_actions:
                     undo["removed_action_labels"] = removed_actions
+            if action == "unarchive":
+                # "Move to Inbox": the inverse of archive. Put the thread back in the inbox and
+                # clear the archived_at stamp, or set_inbox_truth's archive guard would drop it straight back
+                # out. Snapshot both for rollback. (No label changes: archive cleared the triage labels, and
+                # unarchive does not presume to restore them.)
+                undo["in_inbox"] = {str(r["message_id"]): int(r["in_inbox"]) for r in rows}
+                undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
+                self._conn.executemany(
+                    "UPDATE messages SET in_inbox = 1, archived_at = '', inbox_reason = ?,"
+                    " inbox_changed_at = ? WHERE message_id = ?",
+                    [("user:unarchive", now, mid) for mid in message_ids],
+                )
             if action == "trash":
                 undo["removed_trash"] = self._add_label_to_messages_locked("Trash", message_ids)
             if action == "spam":
@@ -227,11 +244,17 @@ class ActionsMixin(_Base):
             return
         thread_id = str(msg["thread_id"])
         account = str(msg["account"])
+        # Don't mirror a label Bento has TRIED to resolve and couldn't -- an empty Gmail label (no mail
+        # carries it, so its id can't be found by search). Queuing it would fail every attempt and roll
+        # back; instead it stays Bento-local until the id is learned (a2821). A label whose id is merely
+        # not cached yet (never tried) is still mirrored: the extension resolves it live at apply time,
+        # which works for any label that has mail.
         gmail_paths = {
             int(row["id"]): str(row["path"])
             for row in self._conn.execute(
                 "SELECT l.id, l.path FROM labels l JOIN label_sources s ON s.label_id = l.id"
-                " WHERE s.source = 'gmail' AND s.account = ?",
+                " WHERE s.source = 'gmail' AND s.account = ?"
+                " AND NOT (s.gmail_label_id IS NULL AND s.gmail_id_tried_at != '')",
                 (account,),
             )
         }
@@ -446,21 +469,25 @@ class ActionsMixin(_Base):
         if act is not None:
             self.record_account_gmail_label_ids(str(act["account"]), label_ids)
 
-    def record_account_gmail_label_ids(self, account: str, label_ids: dict[str, str]) -> None:
+    def record_account_gmail_label_ids(self, account: str, label_ids: dict[str, str]) -> int:
         """Cache Gmail label ids for ``account``: ``label_ids`` maps a Bento label path to Gmail's
         internal id ('^x_N'). Only a gmail ``label_sources`` row that already maps the path for that
-        account is updated; a value not shaped like a Gmail user-label id is ignored."""
+        account is updated; a value not shaped like a Gmail user-label id is ignored. Returns the number
+        of rows actually updated (a path with no gmail row for the account updates nothing), so a caller
+        can tell how many ids were really cached versus merely offered."""
         with self._lock:
-            self._conn.executemany(
-                "UPDATE label_sources SET gmail_label_id = ? WHERE source = 'gmail' AND account = ?"
-                " AND label_id = (SELECT id FROM labels WHERE path = ?)",
-                [
-                    (gmail_id, account, path)
-                    for path, gmail_id in label_ids.items()
-                    if isinstance(path, str) and isinstance(gmail_id, str) and _GMAIL_USER_LABEL_ID.match(gmail_id)
-                ],
-            )
+            accepted = 0
+            for path, gmail_id in label_ids.items():
+                if not (isinstance(path, str) and isinstance(gmail_id, str) and _GMAIL_USER_LABEL_ID.match(gmail_id)):
+                    continue
+                cur = self._conn.execute(
+                    "UPDATE label_sources SET gmail_label_id = ? WHERE source = 'gmail' AND account = ?"
+                    " AND label_id = (SELECT id FROM labels WHERE path = ?)",
+                    (gmail_id, account, path),
+                )
+                accepted += cur.rowcount
             self._conn.commit()
+            return accepted
 
     def gmail_labels_to_learn(self, account: str, limit: int = GMAIL_LABEL_LEARN_MAX) -> dict[str, object]:
         """The few labels of ``account`` whose Gmail id is still unknown, for the extension to resolve
@@ -491,7 +518,8 @@ class ActionsMixin(_Base):
         """Put every Gmail message the account itself sent in its Sent folder: Gmail's Sent is mail
         from the account's own address. A Gmail DRAFT is also from the account's own address but is
         not sent mail, so a message carrying the reserved Drafts label (set by the drafts sweep) is
-        excluded -- a draft belongs in Drafts, never Sent. Add-only, since sent mail stays sent.
+        excluded -- a draft belongs in Drafts, never Sent -- and so is one that was a draft until lately
+        (see gmail_ghost_candidates). Add-only, since sent mail stays sent.
         Returns how many messages gained it."""
         if "@" not in account:
             return 0  # no address to match: a blank sender must not read as the account's own
@@ -503,7 +531,7 @@ class ActionsMixin(_Base):
             added = self._conn.execute(
                 "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
                 " SELECT message_id, ? FROM messages"
-                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?)"
+                " WHERE account = ? AND source = 'gmail' AND LOWER(from_address) = LOWER(?) AND former_draft = 0"
                 " AND message_id NOT IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
                 (label_id, account, account, drafts_id if drafts_id is not None else -1),
             ).rowcount
@@ -521,8 +549,9 @@ class ActionsMixin(_Base):
         page-through. The seen ids ARE that account's current Gmail drafts: within the window
         ``floor``, link exactly those rows to the Drafts label and unlink every OTHER in-window row
         of this account from it -- a draft sent or discarded in Gmail leaves the folder on the next
-        sweep. Drafts is a reserved folder label pre-registered with a gmail source, so (unlike
-        set_label_truth, which refuses reserved paths) this owns it directly. An EMPTY confirmed set
+        sweep, and is remembered as a former draft until Gmail says what became of it. Drafts is a
+        reserved folder label pre-registered with a gmail source, so (unlike set_label_truth, which
+        refuses reserved paths) this owns it directly. An EMPTY confirmed set
         clears the folder (every draft gone). A draft that slipped into Sent (its own address) is
         pulled out of Sent as it is claimed here, so a message is never in both. Returns
         (added, removed). The caller gates on complete:true; floor is required."""
@@ -545,6 +574,12 @@ class ActionsMixin(_Base):
                 " AND m.message_id IN (SELECT mid FROM _drafts_truth)",
                 [label_id, account, source, floor],
             ).rowcount
+            self._conn.execute(
+                "UPDATE messages SET former_draft = message_id NOT IN (SELECT mid FROM _drafts_truth)"
+                " WHERE account = ? AND source = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                " AND message_id IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
+                (account, source, floor, label_id),
+            )
             removed = self._conn.execute(
                 "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
                 " SELECT m.message_id FROM messages m"

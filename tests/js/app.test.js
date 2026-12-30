@@ -127,6 +127,7 @@ global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
 global.isOwnMessage = () => false;
+global.isArchivedView = () => false;
 global.selfInitial = () => "S";
 global.addAvatarPhoto = (av) => av;
 global.labelChipRow = () => global.el("div");
@@ -181,6 +182,27 @@ test("thread card: the email-style \"to …\" recipient line still renders on a 
   assert.equal(nodesWithClass(card, "bento-msg__to").length, 1, "email bubbles keep the \"to …\" line");
 });
 
+test("thread card (Gmail): each attached file is a named link that opens in a new tab", () => {
+  const files = [{ name: "report.pdf", url: "/api/attachment?id=gmail%3Am1&n=0" }, { name: "a.png", url: "/api/attachment?id=gmail%3Am1&n=1" }];
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files }, true, false);
+  const links = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") links.push(c); walk(c); }); })(card);
+  assert.deepEqual(links.map((l) => [l.textContent, l.href, l.target]),
+    files.map((f) => [f.name, f.url, "_blank"]));
+});
+
+test("thread card (Gmail): a file Bento couldn't hold is named, and says where it is instead of opening empty", () => {
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files: [{ name: "film.mov", url: "" }] }, true, false);
+  const shown = [];
+  (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") shown.push(c); walk(c); }); })(card);
+  assert.deepEqual(shown.map((n) => [n.textContent, n.href]), [["film.mov (too big for Bento; open in Gmail)", ""]]);
+  // The files are the whole message: Bento has it all, so it doesn't send him to Gmail for the text.
+  const said = [];
+  (function walk(n) { said.push(n.textContent || ""); (n.childNodes || n.children || []).forEach(walk); })(card);
+  assert.match(said.join(" "), /\(no message text\)/);
+  assert.doesNotMatch(said.join(" "), /Only the preview was captured/);
+});
+
 test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {
   global.currentThread = { thread_id: "gmail:abc", source: "gmail", account: "me@x.com", messages: [{ source: "gmail" }] };
   const toolbar = messageToolbar();
@@ -212,6 +234,20 @@ test("thread toolbar (chat): Report spam is greyed with a specific reason, on in
   assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
 });
 
+test("thread toolbar (archived): Move to Inbox shows for Gmail only, and only in the Archived view", () => {
+  const offered = (source) => {
+    global.currentThread = { thread_id: source + ":t9", source: source, account: "", messages: [{ source: source }] };
+    return !!buttonNamed(messageToolbar(), "Move to Inbox");
+  };
+  assert.equal(offered("gmail"), false);
+  global.isArchivedView = () => true;
+  try {
+    assert.deepEqual(["gmail", "slack", "messages", "messenger"].map(offered), [true, false, false, false]);
+  } finally {
+    global.isArchivedView = () => false;
+  }
+});
+
 test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", () => {
   assert.equal(
     gmailThreadUrl({ thread_id: "gmail:18f0abc", account: "me@x.com" }),
@@ -220,4 +256,24 @@ test("gmailThreadUrl: opens the thread in Gmail with the account's authuser", ()
   // No account -> no authuser query; no id -> no link.
   assert.equal(gmailThreadUrl({ thread_id: "gmail:18f0abc" }), "https://mail.google.com/mail/u/0/#all/18f0abc");
   assert.equal(gmailThreadUrl({ thread_id: "" }), "");
+});
+
+const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
+
+test("label picker: an account's own labels and Bento-only ones, never another Gmail account's (a2821)", () => {
+  const saved = { nav: global.nav, labels: global.labels };
+  global.labels = [{ id: 1, path: "Mine" }, { id: 2, path: "Theirs" }, { id: 3, path: "Bento" }];
+  global.nav = { accounts: [
+    { address: "a@example.com", labels: [{ id: 1, path: "Mine", mirror_pending: true }] },
+    { address: "b@example.com", labels: [{ id: 2, path: "Theirs" }, { id: 3, path: "Bento", local_only: true }] },
+    { address: "slack", labels: [] },
+  ] };
+  const offered = (account) => pickerLabelsForAccount(account).map((l) => l.path);
+  assert.deepEqual(offered("a@example.com"), ["Mine", "Bento"]);
+  assert.equal(pickerLabelsForAccount("a@example.com")[0].mirror_pending, true, "the account's own flags are kept");
+  assert.equal(pickerLabelsForAccount("a@example.com")[1].local_only, true);
+  assert.deepEqual(offered("b@example.com"), ["Theirs", "Bento"]);
+  assert.deepEqual(offered("slack"), ["Bento"]);
+  assert.deepEqual(offered(""), ["Bento"], "mixed or unknown accounts get only what works anywhere");
+  Object.assign(global, saved);
 });
