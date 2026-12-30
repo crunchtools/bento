@@ -232,6 +232,36 @@ function bentoGmailWindowQuery(hex) { return bentoGmailMinute("in:anywhere", hex
 // archive and trash must still cover it. Pure and exported for node:test.
 function bentoIsReminder(labels) { return Array.isArray(labels) && labels.indexOf("^t_r") >= 0; }
 
+// What to do about a draft Bento keeps a copy of in Gmail. ``want`` is the server's order {discard, saved_ms,
+// known_ms}; ``copy`` is that draft as Gmail has it now ({ts}) or null; ``whole`` says the drafts list wasn't
+// cut off. Gmail gives a draft a new time on each edit, so a time Bento didn't set means Scott changed it
+// there, and his version stays. "create", "update", "discard", "gone" (nothing left to discard), "left"
+// (Gmail's now, hands off) or "wait" (can't tell yet: a list lags a change by a moment). Pure, node-tested.
+var BENTO_DRAFT_LAG_MS = 60000;
+function bentoDraftStep(want, copy, whole, now) {
+  if (copy) {
+    if (want.known_ms.indexOf(copy.ts) < 0) return "left";
+    return want.discard ? "discard" : "update";
+  }
+  if (!whole || now - want.saved_ms < BENTO_DRAFT_LAG_MS) return "wait";
+  if (want.discard) return "gone";
+  return want.saved_ms ? "left" : "create";
+}
+
+// A plain-text reply as the HTML Gmail's own editor makes of it: one block per line, nothing live. Pure.
+function bentoDraftHtml(text) {
+  var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n").map(function (line) {
+    return "<div>" + (line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") || "<br>") + "</div>";
+  });
+  return '<div dir="ltr">' + lines.join("") + "</div>";
+}
+
+// The same words, whatever the line breaks and spacing an editor made of them. Pure, node-tested.
+function bentoSameText(a, b) {
+  var flat = function (s) { return String(s || "").replace(/\s+/g, " ").trim(); };
+  return flat(a) === flat(b);
+}
+
 // Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
 // Gmail's class letters (bkH/bkG/bkI) are NOT stable across layouts -- on a one-recipient thread the
 // second control is Forward, not Reply all -- so match on each control's VISIBLE TEXT (case-folded),
@@ -1550,7 +1580,8 @@ var BENTO_ACTION_LABELS = {
           // message's own hex rather than drop the draft for lack of a thread.
           var threadHex = (t.thread && decimalToHex(t.thread)) || hex;
           ids.push(hex);
-          rows.push(gmailRow(t.subject, hex, threadHex, m, false));
+          // Gmail's own id for the draft, so Bento can tell a copy of its own draft from the rest.
+          rows.push(Object.assign(gmailRow(t.subject, hex, threadHex, m, false), { gmail_draft_id: m.native }));
         });
       });
       var folders = {};
@@ -1580,6 +1611,59 @@ var BENTO_ACTION_LABELS = {
       });
     }, Promise.resolve({ ok: true, folders: {}, reminders: [] }));
   }
+
+  // --- Keeping a copy of Bento's unsent reply in Gmail's Drafts ---------------------------------
+  //
+  // Separate from sending on purpose: this makes sync requests only. It opens no compose, touches no
+  // control on the page, and gmail-sync.js can build nothing here but a draft.
+
+  // The draft ``id`` (Gmail's own) as Gmail has it now: {ok, whole, copy}, copy null when it isn't listed.
+  function readDraftCopy(id) {
+    return gm("list", { query: "in:draft", count: INBOX_LIST_MAX, parse: "drafts" }).then(function (resp) {
+      var copy = null;
+      (resp.threads || []).forEach(function (t) {
+        t.messages.forEach(function (m) { if (m.native === id) copy = m; });
+      });
+      return { ok: resp.status === 200, whole: resp.whole === true, copy: copy };
+    });
+  }
+
+  // Carry out one order from the server on one copy: {outcome, error}, outcome as store.settle_gmail_draft
+  // has it, or "" to try again later. A change counts only once Gmail's list shows it.
+  function syncGmailDraft(want) {
+    function failed(why) { return { outcome: "failed", error: why }; }
+    function write(op, parent) {
+      return gm("draft", { op: op, draft: want.gmail_id, thread: hexToDecimal(want.gmail_thread_id), parent: parent,
+        from: want.account, name: want.from_name, to: addressesIn(want.to), cc: addressesIn(want.cc),
+        subject: want.subject, html: bentoDraftHtml(want.body), length: want.body.length, ts: want.stamp_ms
+      }).then(function (resp) {
+        if (resp.status !== 200) return failed("Gmail answered " + resp.status + (resp.error ? ": " + resp.error : ""));
+        return readDraftCopy(want.gmail_id).then(function (after) {
+          if (!after.ok) return { outcome: "", error: "couldn't read the drafts back" };
+          var took = op === "discard" ? after.whole && !after.copy : !!after.copy && after.copy.ts === want.stamp_ms;
+          if (!took) return failed(op + ": Gmail's drafts don't show it");
+          return { outcome: op === "discard" ? "discarded" : "saved", error: "" };
+        });
+      });
+    }
+    return readDraftCopy(want.gmail_id).then(function (now) {
+      if (!now.ok) return { outcome: "", error: "couldn't read the drafts" };
+      var step = bentoDraftStep(want, now.copy, now.whole, Date.now());
+      if (step === "wait") return { outcome: "", error: "" };
+      if (step === "left") return { outcome: "left", error: "" };
+      if (step === "gone") return { outcome: "discarded", error: "" };
+      if (step === "discard") return write(step, "");
+      return readThread(want.gmail_thread_id, []).then(function (read) {
+        var mail = (read.messages || []).filter(function (m) { return !bentoIsReminder(m.labels); });
+        if (!read.ok) return { outcome: "", error: read.error };
+        if (!mail.length) return failed("the conversation isn't in Gmail");
+        return write(step, hexToDecimal(mail.reduce(function (x, m) { return m.ts > x.ts ? m : x; }).hex));
+      });
+    });
+  }
+
+  // The bare addresses in a To or Cc line ('Ann <ann@x.com>, bob@x.com').
+  function addressesIn(line) { return String(line || "").match(/[^\s<>,;"]+@[^\s<>,;"]+/g) || []; }
 
   // --- Sending a Gmail draft through Gmail's own compose, in this already-open tab -------------
   //
@@ -1742,7 +1826,14 @@ var BENTO_ACTION_LABELS = {
     if (!/^[0-9a-f]+$/i.test(hex)) return Promise.resolve({ why: "no Gmail thread for this draft" });
     return openConversation(hex, draft.subject || "").then(function (res) {
       if (!res.ok) return { why: res.why || "the conversation did not open in the Gmail tab" };
-      return waitFor(function () { return findControl(draft); }, 4000).then(function (found) {
+      return waitFor(function () { return q(document, COMPOSE_BODY) || findControl(draft); }, 4000).then(function (found) {
+        // Gmail opens a conversation with its unsent draft already in the reply box. Bento's own copy of this
+        // draft is sent as it stands; any other words there are not Bento's to send or to add to.
+        if (found && !found.el) {
+          return draft.gmail_copy && bentoSameText(draft.body, found.innerText || found.textContent)
+            ? { body: found, ready: true }
+            : { why: "Gmail has a different draft open in this conversation; finish or discard it there first" };
+        }
         if (!found) return { why: "no " + draft.kind + " control found (controls: " + replyControlsSeen() + ")" };
         press(found.el);
         return waitFor(function () { return q(document, COMPOSE_BODY); }, 7000).then(function (body) {
@@ -1833,7 +1924,7 @@ var BENTO_ACTION_LABELS = {
       var inner = composeOf(bodyEl);
       if (!inner) return { ok: false, error: "Gmail compose opened but Bento couldn't find its Send button" };
       var compose = composeWindow(bodyEl, inner);
-      return fillCompose(draft, compose, bodyEl).then(function (problem) {
+      return (opened.ready ? Promise.resolve("") : fillCompose(draft, compose, bodyEl)).then(function (problem) {
         if (problem) {
           // Close a new-message overlay (Gmail keeps it as a draft) so it can't block the next send.
           var close = q(compose, '[aria-label^="Save & close" i]');
@@ -1936,6 +2027,14 @@ var BENTO_ACTION_LABELS = {
       sendGmailDraft(message.draft || {}).then(function (r) { sendResponse(r); });
       return true; // async response
     }
+    if (message.type === "BENTO_SYNC_GMAIL_DRAFT") {
+      syncGmailDraft(message.draft).then(function (r) {
+        // Only a reload shows the change in this tab, and a tab Scott is looking at is not reloaded for it.
+        if (document.hidden && (r.outcome === "saved" || r.outcome === "discarded")) gm("refresh");
+        return r;
+      }).then(sendResponse, function (err) { sendResponse({ outcome: "failed", error: String(err) }); });
+      return true; // async response
+    }
     if (message.type === "BENTO_BACKFILL_BODIES") {
       var bodies = Array.isArray(message.bodies) ? message.bodies : [];
       backfillBodies(bodies).then(function (r) {
@@ -1963,6 +2062,9 @@ if (typeof module !== "undefined" && module.exports) {
     gmailWindowQuery: bentoGmailWindowQuery,
     gmailFolders: bentoGmailFolders,
     isReminder: bentoIsReminder,
+    draftStep: bentoDraftStep,
+    draftHtml: bentoDraftHtml,
+    sameText: bentoSameText,
     confirmMutate: bentoConfirmMutate,
     actionLabels: BENTO_ACTION_LABELS
   };

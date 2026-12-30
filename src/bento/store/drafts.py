@@ -172,6 +172,7 @@ class DraftsMixin(_Base):
         """Delete the draft; True if a row was removed, False if ``draft_id`` was already gone."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
+            self._drop_gmail_copy_locked(draft_id)
             self._conn.commit()
         return cur.rowcount > 0
 
@@ -225,8 +226,9 @@ class DraftsMixin(_Base):
                 "UPDATE drafts SET state = 'sending', updated_at = ? WHERE id = ?",
                 [(now, i) for i in ids],
             )
+            copied = {int(r[0]) for r in self._conn.execute("SELECT draft_id FROM gmail_drafts WHERE state = 'saved'")}
             self._conn.commit()
-        return [self._draft_dict(r) for r in rows]
+        return [{**self._draft_dict(r), "gmail_copy": int(r["id"]) in copied} for r in rows]
 
     def complete_send(self, draft_id: int, ok: bool, error: str = "") -> dict[str, Any] | None:
         """Record a send outcome: 'sent' on success, or back to 'draft' with the error on failure
@@ -241,6 +243,7 @@ class DraftsMixin(_Base):
                     "UPDATE drafts SET state = 'sent', result = '', updated_at = ? WHERE id = ?",
                     (now, draft_id),
                 )
+                self._drop_gmail_copy_locked(draft_id)
             else:
                 self._conn.execute(
                     "UPDATE drafts SET state = 'draft', result = ?, updated_at = ? WHERE id = ?",

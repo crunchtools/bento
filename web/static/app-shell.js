@@ -302,6 +302,7 @@
     // Closing the detail must go through the router (so the #thread/<id> hash clears and
     // browser-back stays consistent); other overlays (picker/settings) close directly.
     if (top === detailView) { exitThread(); return; }
+    if (top === editorView) { closeEditor(); return; } // saves the last words typed
     closeOverlay(top);
   }
 

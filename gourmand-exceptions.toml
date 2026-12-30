@@ -1523,3 +1523,25 @@ path = "extension/chrome/gmail-sync.js"
 pattern = "scanLabelCatalog"
 justification = "Pure parser of Gmail's label catalog rows, kept outside the browser-only closure so tests/js/gmail-sync.test.js can run it under node. Bento labels real mail with the ids it returns, so what does and does not count as a catalog row is asserted in isolation."
 classification = "by_design"
+
+# ---- a2821 Gmail draft copies ----
+[[exceptions]]
+check = "EV004-redundant_error_handling"
+path = "extension/chrome/background.js"
+pattern = "drainGmailDrafts"
+justification = "drainGmailDrafts is the top-level guard of the fire-and-forget draft-copy round, as drainActions is for actions; a failure is logged at warning with context and must not crash the service worker. The server still holds the copies as queued, so the next round is the recovery."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoDraftHtml"
+justification = "A security boundary with its own test: turns plain reply text into the HTML of a Gmail draft and escapes it, so nothing typed or generated in Bento can become markup in Gmail. Exported and tested on its own for that reason."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/gmail_drafts.py"
+pattern = "_drop_gmail_copy_locked"
+justification = "_drop_gmail_copy_locked (queue one Gmail draft copy for discarding, unless Gmail's version won) and MessagesMixin._delete_message_rows_locked (delete a message with its labels and index row) both run a few SQL statements on one id and share nothing else: different tables, different statements, one an UPDATE that must keep the row."
+classification = "by_design"

@@ -11,7 +11,8 @@
 // script gets only results (status codes and thread/message ids, senders, subjects, snippets, labels).
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
-// {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "mutate", "snooze", "list", "refresh".
+// {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "labels", "mutate", "snooze",
+// "draft", "list", "refresh".
 // Matches a Gmail user-label id: a caret, x, underscore, then digits. System folders and categories
 // are not user labels and carry no learnable id, so they are excluded. Top-level and exported so the
 // parse runs under node:test; the browser wiring below is skipped when there is no window.
@@ -48,6 +49,47 @@ function listIsWhole(root) {
   return Array.isArray(root) && root[3] === 0;
 }
 
+// The labels Gmail's own client puts on a draft it saves. The request below names no others.
+var DRAFT_LABELS = ["^all", "^r", "^r_bt", "^io_im", "^io_imc3"];
+
+// The request Gmail's own reply box sends to save or discard a draft (recorded from it, a2821), as one
+// change to one conversation. ``req``: {op, draft, thread, parent, from, name, to, cc, subject, html, length,
+// ts}, with thread and parent as Gmail's own ids. A new draft goes in slot 1 of the change, an edit of one
+// in slot 13, and slot 9 takes one out. Those three are all this can build. Sending is a different request,
+// with a token only Gmail's page can make, and none of that is here. null for anything that isn't exactly
+// one of the three on a draft id of the kind Bento makes. Pure and exported for tests.
+function draftRequest(req, now) {
+  var nulls = function (n) { return new Array(n).fill(null); };
+  if (!/^msg-a:r\d+$/.test(req.draft || "") || !/^thread-[af]:/.test(req.thread || "")) return null;
+  var change;
+  if (req.op === "discard") {
+    change = nulls(9).concat([[req.draft]]);
+  } else if ((req.op === "create" || req.op === "update") && /^msg-[af]:/.test(req.parent || "")) {
+    var people = function (list) { return list.length ? list.map(function (a) { return [1, a]; }) : null; };
+    var number = BigInt(req.draft.slice(7)).toString(36);
+    var message = nulls(78);
+    message[0] = req.draft;
+    message[1] = [1, req.from, req.name || ""].concat(nulls(6), [req.from]);
+    message[2] = people(req.to);
+    message[3] = people(req.cc);
+    message[6] = req.ts;
+    message[7] = req.subject;
+    message[8] = [null, [[0, req.html]], null, null, null, null, 1];
+    message[10] = DRAFT_LABELS;
+    message[15] = "<CA" + number + "-" + number + "@mail.gmail.com>";
+    message[17] = req.ts;
+    message[35] = nulls(5).concat([0]);
+    message[36] = nulls(3).concat([0]);
+    message[41] = 0;
+    message[42] = [0, 0, req.length, null, 0];
+    message[77] = [];
+    change = nulls(req.op === "create" ? 1 : 13).concat([[message, req.parent, 1, null, [now]]]);
+  } else {
+    return null;
+  }
+  return [null, [[[2, [req.thread, change]]]], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
+}
+
 (function () {
   "use strict";
   // Where a thread row and a message row carry the legacy hex id (see decimalId).
@@ -55,8 +97,8 @@ function listIsWhole(root) {
   var MESSAGE_HEX_SLOT = 55;
   // The parsers are pure: node:test loads this file for them, and stops before the browser wiring.
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, parseThreads: parseThreads,
-      parseDrafts: parseDrafts };
+    module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
+      parseThreads: parseThreads, parseDrafts: parseDrafts };
   }
   if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
@@ -406,6 +448,14 @@ function listIsWhole(root) {
       return post("s", payload).then(function (resp) {
         return { status: resp.status, error: resp.error || "" };
       });
+    },
+
+    // Save or discard one of Bento's own drafts (see draftRequest); thread and parent come as decimal ids.
+    draft: function (req) {
+      var payload = draftRequest(Object.assign({}, req, { thread: nativeId("thread", req.thread),
+        parent: req.parent ? nativeId("msg", req.parent) : "" }), Date.now());
+      if (!payload) return Promise.resolve({ status: 0, error: "not a draft request" });
+      return post("s", payload).then(function (resp) { return { status: resp.status, error: resp.error || "" }; });
     },
 
     // A Gmail search in one request: the list request Gmail sends for a search (view type 123),

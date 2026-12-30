@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, listIsWhole, parseThreads, parseDrafts } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -103,4 +103,43 @@ test("listIsWhole: only Gmail's own \"no more\" counts, and anything unreadable 
   assert.equal(listIsWhole([0, null, null, 0]), true);
   assert.equal(listIsWhole([0, null, null, 1]), false);
   for (const odd of [[0, null, null], [0, null, null, null], [0, null, null, "0"], {}, null]) assert.equal(listIsWhole(odd), false);
+});
+
+const DRAFT = { draft: "msg-a:r42", thread: "thread-f:77", parent: "msg-f:78", from: "me@x.com", name: "Me", to: ["a@x.com"],
+  cc: ["b@x.com"], subject: "Re: Hi", html: "<div>Sure ^f ^i</div>", length: 4, ts: 5 };
+// Every Gmail label token in a request, leaving out the words Scott wrote.
+const labelTokens = (request) => JSON.stringify(request).replace(DRAFT.html, "").match(/\^[a-z_0-9]+/g) || [];
+
+test("draftRequest: writes, edits and discards one draft, in the slots Gmail's own reply box uses", () => {
+  const change = (op) => {
+    const request = draftRequest({ ...DRAFT, op }, 9);
+    assert.equal(request[1].length, 1); // one operation...
+    assert.equal(request[1][0].length, 1); // ...with one change...
+    const [, [thread, slots]] = request[1][0][0];
+    assert.equal(thread, "thread-f:77"); // ...to one conversation...
+    const used = slots.map((v, i) => (v === null ? -1 : i)).filter((i) => i >= 0);
+    assert.equal(used.length, 1); // ...of one kind
+    return [used[0], slots[used[0]]];
+  };
+  const [create, made] = change("create");
+  assert.deepEqual([create, made[0][0], made[1]], [1, "msg-a:r42", "msg-f:78"]);
+  assert.deepEqual([made[0][2], made[0][3], made[0][6], made[0][7]], [[[1, "a@x.com"]], [[1, "b@x.com"]], 5, "Re: Hi"]);
+  assert.equal(change("update")[0], 13);
+  assert.deepEqual(change("discard"), [9, ["msg-a:r42"]]);
+});
+
+test("draftRequest: can never carry anything that sends", () => {
+  // Every label it can name is one Gmail puts on an unsent draft: none is Sent, Inbox or Outbox.
+  for (const op of ["create", "update"]) {
+    const request = draftRequest({ ...DRAFT, op, labels: ["^f"], send: true, token: "t" }, 9);
+    assert.deepEqual([...new Set(labelTokens(request))].sort(), ["^all", "^io_im", "^io_imc3", "^r", "^r_bt"]);
+    assert.ok(!JSON.stringify(request).includes('"t"')); // an extra field handed in goes nowhere
+  }
+  assert.deepEqual(labelTokens(draftRequest({ ...DRAFT, op: "discard" }, 9)), []);
+  // Any other operation, and any id that isn't a draft Bento could have made, builds nothing at all.
+  for (const op of ["send", "", undefined, "mutate", "constructor"]) assert.equal(draftRequest({ ...DRAFT, op }, 9), null);
+  for (const id of ["msg-f:42", "msg-a:s:42", "msg-a:r-42", "thread-f:1", "", undefined]) {
+    for (const op of ["create", "update", "discard"]) assert.equal(draftRequest({ ...DRAFT, draft: id, op }, 9), null);
+  }
+  assert.equal(draftRequest({ ...DRAFT, op: "create", parent: "" }, 9), null);
 });

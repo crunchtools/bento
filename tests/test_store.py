@@ -1991,6 +1991,7 @@ def _table_counts(store: Store, address: str) -> dict[str, int]:
         ),
         "actions": ("SELECT COUNT(*) FROM actions WHERE account = ?", (address,)),
         "drafts": ("SELECT COUNT(*) FROM drafts WHERE account = ?", (address,)),
+        "gmail_drafts": ("SELECT COUNT(*) FROM gmail_drafts WHERE account = ?", (address,)),
         "label_mirror_log": ("SELECT COUNT(*) FROM label_mirror_log WHERE account = ?", (address,)),
         "label_sources": ("SELECT COUNT(*) FROM label_sources WHERE account = ?", (address,)),
         "accounts": ("SELECT COUNT(*) FROM accounts WHERE address = ?", (address,)),
@@ -2008,7 +2009,8 @@ def _fill_account(store: Store, address: str, thread: str, label_id: int) -> Non
     ]
     store.set_message_labels(message_id, [label_id], [])
     store.snooze_thread(thread_id, (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"))
-    store.create_draft(address, "gmail", "reply", thread_id=thread_id, subject="Re: Hello")
+    reply = store.create_draft(address, "gmail", "reply", thread_id, thread, subject="Re: Hello", body="Hi")
+    store.copy_draft_to_gmail(reply["id"])
     now = datetime.now(UTC).isoformat()
     store._conn.execute("INSERT INTO enum_attempts (thread_id, tried_at) VALUES (?, ?)", (thread_id, now))
     # The snooze above queued this account's one action row (a Gmail snooze).

@@ -421,7 +421,7 @@ test("pickControl: the last text match wins (footer controls sit after per-messa
   assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
 });
 
-const { confirmMutate, gmailWindowQuery, gmailFolders } = require("../../extension/chrome/content.js");
+const { confirmMutate, gmailWindowQuery, gmailFolders, draftHtml, sameText } = require("../../extension/chrome/content.js");
 
 // --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
 // Gmail applies a label change only to the message ids named, so an archive must name EVERY message
@@ -467,4 +467,15 @@ test("gmailFolders: a message's folders come from its own labels, and none is an
   assert.deepEqual(gmailFolders([
     { hex: "a", labels: ["^all", "^s"] }, { hex: "b", labels: ["^k", "^f"] }, { hex: "c", labels: ["^i", "^x_3"] },
   ]), { a: ["Spam"], b: ["Trash", "Sent"], c: [] });
+});
+
+test("draftHtml: text stays text, so nothing in a reply can become markup in Gmail", () => {
+  assert.equal(draftHtml('a & <img src=x onerror="y">\r\n\r\nb'),
+    '<div dir="ltr"><div>a &amp; &lt;img src=x onerror="y"&gt;</div><div><br></div><div>b</div></div>');
+  assert.equal(draftHtml(""), '<div dir="ltr"><div><br></div></div>');
+});
+
+test("sameText: line breaks and spacing don't matter, words do", () => {
+  assert.ok(sameText("One\n\ntwo ", "One two"));
+  assert.ok(!sameText("One two", "One two three")); // his added words are never taken for Bento's
 });

@@ -153,6 +153,8 @@ class SyncMixin(_Base):
         raw_messages = payload.get("messages", [])
         if not isinstance(raw_messages, list):
             return _json(400, {"error": "messages must be a list"}, origin)
+        copies = self._store.gmail_copies(account)  # Bento lists the originals already
+        raw_messages = [m for m in raw_messages if not (isinstance(m, dict) and str(m.get("gmail_draft_id")) in copies)]
         try:
             messages = [IngestMessage.from_json(item, default_source) for item in raw_messages]
         except (TypeError, ValueError) as exc:

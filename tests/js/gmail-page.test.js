@@ -14,8 +14,10 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 
 // ``mail`` is [{thread, hex, labels, email, ts}] (hex ids). ``find(query, message)`` says what a search
 // matches; Gmail returns every message of a matching thread. ``more`` is the flag it puts on the list.
-function gmailPage({ mail, find, more = 0 }) {
-  const page = { listeners: [], lists: [], changes: [], posts: [] };
+// ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
+// do nothing, and ``status`` is how it answers one.
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200 }) {
+  const page = { listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
     Object.assign(row, { 0: "msg-f:" + dec(m.hex), 1: [1, m.email || "a@example.com", ""], 6: m.ts || 1, 9: "", 10: m.labels.slice(), 55: m.hex });
@@ -27,6 +29,20 @@ function gmailPage({ mail, find, more = 0 }) {
       const node = new Array(20).fill(null);
       return Object.assign(node, { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(t), 4: mail.filter((m) => m.thread === t).map(messageRow), 19: t });
     });
+  };
+  const draftNodes = () => drafts.map((d) => {
+    const row = Object.assign(new Array(56).fill(null), { 0: d.id, 1: [1, "me@x.com", ""], 6: d.ts, 9: "", 10: ["^r"], 55: d.hex });
+    return Object.assign(new Array(20).fill(null), { 0: "s", 1: "", 2: 1, 3: "thread-f:" + dec(T), 4: [row], 19: T });
+  });
+  // A draft request: slot 1 makes one, 13 edits it, 9 takes it out.
+  const applyDraft = (slots) => {
+    if (slots[9]) drafts.splice(0, drafts.length, ...drafts.filter((d) => !slots[9].includes(d.id)));
+    const written = slots[1] || slots[13];
+    if (!written) return;
+    const [message, parent] = written;
+    const at = drafts.findIndex((d) => d.id === message[0]);
+    const draft = { id: message[0], hex: "1a2c5466" + String(page.posts.length).padStart(8, "0"), ts: message[6], message, parent };
+    if (at >= 0) drafts[at] = draft; else drafts.push(draft);
   };
   // A label change: [add, remove, [message ids]], wherever it sits in the request.
   const applyChange = (node) => {
@@ -52,17 +68,22 @@ function gmailPage({ mail, find, more = 0 }) {
       if (/\/i\/bv/.test(this.url)) {
         const [, count, , query] = payload[0];
         page.lists.push({ query, count });
-        this.responseText = JSON.stringify([0, null, null, more, listOf(query)]);
+        this.responseText = JSON.stringify([0, null, null, more, query === "in:draft" ? draftNodes() : listOf(query)]);
       } else {
         page.posts.push(payload);
-        applyChange(payload);
+        this.status = status;
+        const slots = payload[1] && payload[1][0] && payload[1][0][0][1][1];
+        if (deaf || status !== 200) { /* nothing happens */ } else if (slots && (slots[1] || slots[13] || slots[9])) applyDraft(slots);
+        else applyChange(payload);
         this.responseText = "[]";
       }
       if (this.onload) setImmediate(() => this.onload());
     },
   });
   const heard = [];
-  const document = { hidden: true, addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], title: "" };
+  // Nothing Bento does here may look for a control on the page, least of all Send; ``touched`` counts it.
+  const look = (none) => (selector) => { if (/Send|button|Message Body|editable/.test(selector)) page.touched += 1; return none; };
+  const document = { hidden: true, addEventListener() {}, querySelector: look(null), querySelectorAll: look([]), title: "" };
   const context = vm.createContext({
     console, URL, document, XMLHttpRequest: XHR, setTimeout, clearTimeout, BigInt, crypto,
     location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", hash: "#inbox" },
@@ -79,6 +100,7 @@ function gmailPage({ mail, find, more = 0 }) {
   own.open("POST", "https://mail.google.com/sync/u/0/i/s?c=1");
   own.setRequestHeader("X-Framework-Xsrf-Token", "t");
   own.send("[]");
+  page.posts.length = 0; // from here on, only what Bento sends
   page.ask = (message) => new Promise((resolve) => { page.listeners.forEach((fn) => fn(message, null, (r) => resolve(plain(r)))); });
   page.act = async (action) => (await page.ask({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, ...action }] })).results[0];
   return page;
@@ -139,4 +161,63 @@ test("a new snooze is set on the last real message, not on an old reminder", asy
   const [, [, [, schedule]]] = page.posts.find((p) => p[1] && p[1][0]).at(1)[0]; // the second of its two parts
   assert.ok(JSON.stringify(schedule).includes(dec(M1)));
   assert.ok(!JSON.stringify(schedule).includes(dec(REMINDER)));
+});
+
+const BENTOS = "msg-a:r42";
+const HOUR_AGO = Date.now() - 3600000;
+const order = (extra) => ({ id: 1, turn: 0, discard: false, account: "me@x.com", from_name: "Me", gmail_thread_id: T, gmail_id: BENTOS,
+  saved_ms: 0, known_ms: [0], stamp_ms: 777, to: "Ann <ann@x.com>", cc: "bob@x.com, cy@x.com", subject: "Re: Hi", body: "One\n\n<b> & two", ...extra });
+const withDrafts = (drafts, extra) => gmailPage({ mail: conversation("^i"), find: () => true, drafts, ...extra });
+const sync = (page, extra) => page.ask({ type: "BENTO_SYNC_GMAIL_DRAFT", draft: order(extra) });
+const held = (ts) => ({ id: BENTOS, hex: "1a2c546600000000", ts });
+
+test("a draft copy is written as a reply to the last real message, and proved by reading it back", async () => {
+  const page = withDrafts([]);
+  assert.deepEqual(await sync(page), { outcome: "saved", error: "" });
+  const [draft] = page.drafts;
+  assert.deepEqual([draft.id, draft.ts, draft.parent], [BENTOS, 777, "msg-f:" + dec(M1)]); // never the reminder
+  assert.deepEqual([draft.message[2], draft.message[3]], [[[1, "ann@x.com"]], [[1, "bob@x.com"], [1, "cy@x.com"]]]);
+  assert.equal(draft.message[8][1][0][1], '<div dir="ltr"><div>One</div><div><br></div><div>&lt;b&gt; &amp; two</div></div>');
+});
+
+test("a draft copy is edited or discarded only while it is exactly as Bento left it", async () => {
+  const his = { id: "msg-a:r9", hex: "1a2c546600000009", ts: 5 };
+  let page = withDrafts([held(HOUR_AGO), his]);
+  assert.equal((await sync(page, { saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] })).outcome, "saved");
+  assert.deepEqual(page.drafts.map((d) => [d.id, d.ts]), [[BENTOS, 777], ["msg-a:r9", 5]]);
+  page = withDrafts([held(HOUR_AGO), his]);
+  assert.equal((await sync(page, { discard: true, saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] })).outcome, "discarded");
+  assert.deepEqual(page.drafts, [his]); // the one Scott wrote in Gmail is untouched
+  for (const discard of [false, true]) {
+    page = withDrafts([held(HOUR_AGO + 1)]); // edited in Gmail since
+    assert.equal((await sync(page, { discard, saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] })).outcome, "left");
+    assert.deepEqual([page.drafts.length, page.posts.length], [1, 0]); // Gmail wins, and nothing was sent to it
+  }
+});
+
+test("a copy that is gone from Gmail is never written back, unless the list may be behind or cut off", async () => {
+  const was = { saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] };
+  assert.equal((await sync(withDrafts([]), was)).outcome, "left");
+  assert.equal((await sync(withDrafts([]), { ...was, discard: true })).outcome, "discarded");
+  assert.equal((await sync(withDrafts([]), { saved_ms: Date.now(), known_ms: [Date.now()] })).outcome, "");
+  assert.equal((await sync(withDrafts([], { more: 1 }), was)).outcome, "");
+  assert.equal((await sync(withDrafts([], { more: 1 }))).outcome, ""); // nor made, when it might be there already
+});
+
+test("an answer Gmail shouldn't give stops the copy instead of being taken as done", async () => {
+  for (const odd of [{ deaf: true }, { status: 500 }, { status: 204 }]) {
+    assert.equal((await sync(withDrafts([], odd))).outcome, "failed");
+    const was = { discard: true, saved_ms: HOUR_AGO, known_ms: [HOUR_AGO] };
+    assert.equal((await sync(withDrafts([held(HOUR_AGO)], odd), was)).outcome, "failed");
+  }
+});
+
+test("copying a draft presses nothing on the page and posts only draft requests", async () => {
+  const page = withDrafts([]);
+  await sync(page);
+  await sync(page, { saved_ms: 777, known_ms: [777], stamp_ms: 888 });
+  await sync(page, { saved_ms: 888, known_ms: [888], discard: true });
+  assert.deepEqual([page.touched, page.drafts.length], [0, 0]);
+  const slots = page.posts.map((p) => p[1][0][0][1][1].map((v, i) => (v ? i : -1)).filter((i) => i >= 0));
+  assert.deepEqual(slots, [[1], [13], [9]]);
 });

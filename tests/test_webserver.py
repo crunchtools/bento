@@ -1386,6 +1386,36 @@ def test_stored_snooze_reminders_go_only_once_gmail_confirms_them(app: BentoApp)
     assert store.remove_gmail_reminders("other@example.com", ["e2"]) == 0
 
 
+def test_closing_a_gmail_reply_queues_its_copy_and_the_drafts_read_never_doubles_it(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def call(method: str, path: str, **payload: object) -> dict:
+        r = app.handle(method, path, None, json.dumps(payload).encode() if payload else b"")
+        assert r.status == 200, r.body
+        return json.loads(r.body)
+
+    row = {"source_message_id": "a1", "source_thread_id": "a1", "subject": "x", "from_address": "x@example.com"}
+    call("POST", "/api/ingest", account=me, source="gmail", messages=[row])
+    draft = call("POST", "/api/drafts", kind="reply", thread_id="gmail:a1", body="Sure")
+    assert call("POST", f"/api/drafts/{draft['id']}/close") == {"queued": True}
+    assert call("GET", "/api/gmail-drafts/pending-accounts") == {"accounts": [me]}
+    (order,) = call("GET", f"/api/gmail-drafts/pending?account={me}")["drafts"]
+    report = {"id": order["id"], "turn": order["turn"], "stamp_ms": order["stamp_ms"], "outcome": "saved"}
+    assert call("POST", "/api/gmail-drafts/report", **report) == {"recorded": True}
+    # Gmail's drafts now hold the copy and one Scott wrote in Gmail. Only his comes in.
+    listed = [
+        {**row, "source_message_id": h, "source_thread_id": h, "from_address": me, "gmail_draft_id": native}
+        for h, native in (("c1", order["gmail_id"]), ("d1", "msg-a:r9"))
+    ]
+    call("POST", "/api/ingest", account=me, source="gmail", messages=listed, drafts=True)
+    stored = {str(r[0]) for r in store._conn.execute("SELECT message_id FROM messages")}
+    assert "gmail:d1" in stored and "gmail:c1" not in stored
+    bad = app.handle("POST", "/api/gmail-drafts/report", None, b'{"id": 1, "outcome": "saved"}')
+    assert bad.status == 400
+    assert call("DELETE", f"/api/drafts/{draft['id']}")["deleted"]
+    assert call("GET", f"/api/gmail-drafts/pending?account={me}")["drafts"][0]["discard"] is True
+
+
 def test_gmail_folders_wait_for_bentos_own_change_to_land(app: BentoApp) -> None:
     store, me = app._store, "you@example.com"
     row = {"source_message_id": "a1", "source_thread_id": "a1", "subject": "x", "from_address": "x@example.com"}

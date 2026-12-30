@@ -86,6 +86,11 @@ const ACTIONS_APPLY_PER_ACTION_MS = 5000;
 // Outbound sends: Bento queues a draft only after Scott's token-gated Send.
 const SENDS_PENDING_ACCOUNTS_PATH = "/api/sends/pending-accounts";
 const SENDS_PENDING_PATH = "/api/sends/pending";
+// Copies of Bento's unsent replies in Gmail's Drafts: their own queue, which never sends anything.
+const GMAIL_DRAFTS_ACCOUNTS_PATH = "/api/gmail-drafts/pending-accounts";
+const GMAIL_DRAFTS_PENDING_PATH = "/api/gmail-drafts/pending";
+const GMAIL_DRAFTS_REPORT_PATH = "/api/gmail-drafts/report";
+const GMAIL_DRAFT_TIMEOUT_MS = 60000;
 // One Gmail send: open the thread or compose, fill it, send, and wait for Gmail to confirm.
 const GMAIL_SEND_TIMEOUT_MS = 60000;
 const SENDS_REPORT_PATH = "/api/sends/report";
@@ -784,6 +789,7 @@ async function drainBodies() {
 // the compose and reply tabs that used to send them are gone.
 
 let sendingDrafts = false;
+let savingGmailDrafts = false;
 
 // Trigger the Slack web-API backfill in an open Slack tab (best-effort, fire-and-forget). The
 // backfill itself runs read-only in slack-api.js: it enumerates the window's DMs/mentions via
@@ -948,6 +954,46 @@ async function drainSends() {
   if (sweepAfterGmailSend) syncInboxes(true);
 }
 
+// Write or discard the queued Gmail copies of Bento's drafts, each in its account's open tab, reporting each
+// one as it finishes. The first answer from Gmail that isn't understood ends the round.
+async function drainGmailDrafts() {
+  if (savingGmailDrafts) return;
+  savingGmailDrafts = true;
+  try {
+    const list = async (path, key) => {
+      const res = await bentoFetch(path);
+      return res.ok ? (await res.json())[key] || [] : [];
+    };
+    const accounts = await list(GMAIL_DRAFTS_ACCOUNTS_PATH, "accounts");
+    const tabs = accounts.length ? await openGmailTabs() : new Map();
+    const drafts = [];
+    for (const account of accounts.filter((a) => tabs.has(a))) {
+      drafts.push(...await list(GMAIL_DRAFTS_PENDING_PATH + "?account=" + encodeURIComponent(account), "drafts"));
+    }
+    for (const draft of drafts) {
+      const r = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({}), GMAIL_DRAFT_TIMEOUT_MS);
+        chrome.tabs.sendMessage(tabs.get(draft.account), { type: "BENTO_SYNC_GMAIL_DRAFT", draft: draft }, (resp) => {
+          clearTimeout(timer);
+          resolve(!chrome.runtime.lastError && resp ? resp : {});
+        });
+      });
+      if (!r.outcome) continue; // no answer, or not yet: it stays queued
+      await bentoFetch(GMAIL_DRAFTS_REPORT_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: draft.id, turn: draft.turn, outcome: r.outcome, stamp_ms: draft.stamp_ms,
+          error: r.error || "" })
+      });
+      if (r.outcome === "failed") break;
+    }
+  } catch (err) {
+    console.warn("Bento: Gmail draft copies failed", err);
+  } finally {
+    savingGmailDrafts = false;
+  }
+}
+
 function notify(title, message) {
   chrome.notifications.create({
     type: "basic",
@@ -1045,6 +1091,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       // opportunistically (no-op when nothing is queued), so a web-side archive/star/send acts promptly.
       drainActions();
       drainSends();
+      drainGmailDrafts();
       // New mail in an open Gmail tab -> a quick add-only inbox read so it shows in Bento's inbox at
       // once (membership is never taken from the tab's view itself). Gate on NEW messages, not stored:
       // a tab re-sends rows whose snippet or relative date changed, and those need no read.
@@ -1173,6 +1220,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   // scrape's own drain runs only when the tab had new rows to send.
   drainActions();
   drainSends();
+  drainGmailDrafts();
   requestQuickSweep();
   sendResponse({ ok: true });
   return false;
@@ -1259,6 +1307,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     maybeSlackBackfillOnAlarm(); // 30-min Slack backfill, independent of the Gmail sweep guard
     drainActions();
     drainSends();
+    drainGmailDrafts();
     drainBodies();              // fill real source for messages we only hold a shell for
   }
 });
@@ -1268,6 +1317,7 @@ chrome.action.onClicked.addListener(function () {
   requestScrape(true);
   drainActions();
   drainSends();
+  drainGmailDrafts();
   drainBodies();
   syncInboxes(true);
 });

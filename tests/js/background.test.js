@@ -452,3 +452,23 @@ test("postFolders: one map from every read that worked, then the doubtful ones l
   assert.deepEqual([...asked.reminders], ["e1", "e2"]);
   assert.deepEqual(reminders, [["e0"], ["e1"]]); // seen by a read, then only the one Gmail confirmed
 });
+
+test("drainGmailDrafts: writes only where the account's tab is open, and stops at an answer it can't read", async () => {
+  const worker = loadWorker([], {});
+  const [asked, reports, fetched] = [[], [], []];
+  const outcomes = [{ outcome: "" }, { outcome: "saved" }, { outcome: "failed", error: "odd" }, { outcome: "saved" }];
+  worker.openGmailTabs = async () => new Map([["a@x.com", 7]]);
+  worker.drainSends = () => assert.fail("a draft copy went near sending");
+  worker.bentoFetch = async (url, options) => {
+    fetched.push(url);
+    if (options) { reports.push(JSON.parse(options.body)); return { ok: true }; }
+    const body = url.includes("pending-accounts") ? { accounts: ["a@x.com", "closed@x.com"] }
+      : { drafts: [1, 2, 3, 4].map((id) => ({ id, turn: 0, account: "a@x.com", stamp_ms: 100 + id })) };
+    return { ok: true, json: async () => body };
+  };
+  worker.chrome.tabs.sendMessage = (tabId, message, callback) => { asked.push([tabId, message.type, message.draft.id]); callback(outcomes[message.draft.id - 1]); };
+  await worker.drainGmailDrafts();
+  assert.deepEqual(plain(asked), [1, 2, 3].map((id) => [7, "BENTO_SYNC_GMAIL_DRAFT", id]));
+  assert.deepEqual(reports.map((r) => [r.id, r.outcome, r.stamp_ms]), [[2, "saved", 102], [3, "failed", 103]]);
+  assert.ok(fetched.every((url) => url.startsWith("/api/gmail-drafts/") && !url.includes("closed")));
+});

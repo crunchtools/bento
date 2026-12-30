@@ -569,7 +569,17 @@ class ThreadsMixin(_Base):
     def _draft_delete(self, raw_id: str, origin: str | None) -> Response:
         draft_id = self._as_int(raw_id)
         ok = self._store.delete_draft(draft_id) if draft_id is not None else False
+        if ok:
+            self._sync.poke()  # a copy of it in Gmail goes too
         return _json(200, {"deleted": ok}, origin) if ok else _json(404, {"error": "no such draft"}, origin)
+
+    def _draft_close(self, raw_id: str, origin: str | None) -> Response:
+        """Scott closed the editor on this draft: queue a Gmail reply's text for Gmail's Drafts too."""
+        draft_id = self._as_int(raw_id)
+        queued = self._store.copy_draft_to_gmail(draft_id) if draft_id is not None else False
+        if queued:
+            self._sync.poke()
+        return _json(200, {"queued": queued}, origin)
 
     def _draft_ai(self, raw_id: str, origin: str | None) -> Response:
         """Fill the draft body from its thread, via the model. Writes ONLY into the draft; it can

@@ -200,6 +200,12 @@ class AppBase(_Base):
             "/api/messages-mirror/recent": lambda: self._messages_mirror_recent(query),
             "/api/sends/pending": lambda: self._sends_pending(query),
             "/api/sends/pending-accounts": self._sends_pending_accounts,
+            "/api/gmail-drafts/pending": lambda: _json(
+                200, {"drafts": self._store.pending_gmail_drafts(_str_param(query, "account", ""))}
+            ),
+            "/api/gmail-drafts/pending-accounts": lambda: _json(
+                200, {"accounts": self._store.accounts_with_pending_gmail_drafts()}
+            ),
             "/api/sends/failures": lambda: self._sends_failures(query),
             "/api/gmail-labels/to-learn": lambda: self._gmail_labels_to_learn(query),
             "/api/bodies/pending": lambda: self._bodies_pending(query),
@@ -251,6 +257,7 @@ class AppBase(_Base):
             "/api/brief": self._brief_generate,
             "/api/drafts": self._draft_create,
             "/api/sends/report": self._sends_report,
+            "/api/gmail-drafts/report": self._gmail_drafts_report,
             "/api/gmail-labels/ids": self._gmail_label_ids,
             "/api/diag": self._diag,
             "/api/settings": self._settings_update,
@@ -281,7 +288,7 @@ class AppBase(_Base):
         return _json(404, {"error": "not found"})
 
     def _draft_action(self, rest: str, origin: str | None, body: bytes) -> Response:
-        """POST /api/drafts/<id>/ai, /arm, /send or /unqueue."""
+        """POST /api/drafts/<id>/ai, /arm, /send, /unqueue or /close."""
         draft_id, _, action = rest.partition("/")
         if action == "ai":
             return self._draft_ai(draft_id, origin)
@@ -293,6 +300,8 @@ class AppBase(_Base):
             draft_id_int = self._as_int(draft_id)
             draft = self._store.unqueue_draft(draft_id_int) if draft_id_int is not None else None
             return _json(200, draft, origin) if draft else _json(404, {"error": "no such draft"}, origin)
+        if action == "close":
+            return self._draft_close(draft_id, origin)
         return _json(404, {"error": "not found"}, origin)
 
     def _mutate(self, method: str, path: str, origin: str | None, body: bytes) -> Response:
