@@ -457,9 +457,9 @@ test("confirmMutate: Scott's own sent copy may lack an added label, but not ever
   assert.equal(confirmMutate(["m2"], change, [{ hex: "m2", labels: ["^f"] }]).ok, false);
 });
 
-test("gmailWindowQuery: the minute around the time a Gmail id carries, anywhere", () => {
+test("gmailWindowQuery: the minute around the time a Gmail id carries, trash and spam named", () => {
   const sec = Math.floor(Number(BigInt("0x1a2c43cf139689bc") >> 20n) / 1000);
-  assert.equal(gmailWindowQuery("1a2c43cf139689bc"), `in:anywhere after:${sec - 60} before:${sec + 60}`);
+  assert.equal(gmailWindowQuery("1a2c43cf139689bc"), `(in:anywhere OR in:trash OR in:spam) after:${sec - 60} before:${sec + 60}`);
   assert.equal(new Date(sec * 1000).getUTCFullYear(), 2026);
   assert.equal(gmailWindowQuery("not-an-id"), "");
   assert.equal(gmailWindowQuery(""), "");
