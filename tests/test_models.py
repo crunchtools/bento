@@ -249,3 +249,10 @@ def test_probe_model_no_access_when_client_build_fails(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(anthropic, "AnthropicVertex", boom)
     assert models.probe_model("proj", "us-east5", "claude-haiku-5-5") == "no_access"
+
+
+@pytest.mark.parametrize("account", ["linkedin", " LinkedIn "])
+def test_linkedin_chats_are_personal_and_never_reach_the_work_provider(account: str) -> None:
+    assert models.is_personal(account, {}) is True
+    assert models.provider_for(account, {}) == models.provider_for("messenger", {})
+    assert models.provider_for(account, {}) != models.provider_for(REDHAT, {})

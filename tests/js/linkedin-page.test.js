@@ -972,6 +972,19 @@ test("two identical messages in one second are both kept, whichever is heard of 
   assert.equal((await ids([twins[0], message("2-ann==", "t1-again", "ann", "Ha", at)])).length, 1, "one message under two names");
 });
 
+test("a send is still confirmed after many others in the same tab", async () => {
+  const page = await openPage();
+  for (let i = 0; i < 30; i++) page.emit("created", { value: message("2-bob==", "many" + i, ME, "Again", page.now + i) });
+  assert.equal((await page.run(send("2-ann==", "Once more"))).ok, true);
+  const unproven = await openPage({ silent: true });
+  for (let i = 0; i < 30; i++) unproven.emit("created", { value: message("2-ann==", "old" + i, ME, "Once more", unproven.now + i) });
+  const job = unproven.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Once more") });
+  while (!unproven.posted) await unproven.pass(100);
+  unproven.threads["2-ann=="].pop(); // not shown as sent, and LinkedIn never says it was
+  await unproven.pass(60000);
+  assert.equal(job().ok, false, "earlier ones are no proof of this one");
+});
+
 test("the marks of earlier builds are cleared away", async () => {
   const page = await longPage(20);
   Object.assign(page.store, { bentoLinkedinWalked: { "2-bob==": 9e9 }, bentoLinkedinCollected: { "2-bob==": 9e9 },

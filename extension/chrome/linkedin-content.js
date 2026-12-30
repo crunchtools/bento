@@ -857,7 +857,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var messages = new Map(); // message urn -> record, in the order last heard of
   var names = Object.create(null); // member id -> display name
   var latest = Object.create(null); // conversation id -> its newest message record
-  var created = []; // {cid, letters} for each message LinkedIn confirmed creating in this tab
+  var created = []; // {n, cid, letters} for the last messages LinkedIn confirmed creating in this tab
+  var createdCount = 0; // how many it ever did, each one's ``n``
+  var CREATED_KEPT = 20;
   var rowsSeen = Object.create(null); // for bentoLiFollowRows
   var selfId = "";
   var selfProven = false; // from the page itself, not the best guess
@@ -884,7 +886,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
         record.senderId = record.senderId || selfId;
         // With another chat window on the page it could be from there: then it waits for data that says where.
         record.cid = record.cid || (composers().length > 1 ? "" : openConvId());
-        created.push({ cid: record.cid, letters: bentoLiLetters(record.body) });
+        created.push({ n: ++createdCount, cid: record.cid, letters: bentoLiLetters(record.body) });
+        if (created.length > CREATED_KEPT) created.shift();
       }
       if (!record.cid) return;
       var key = record.urn || record.cid + record.ts + record.body;
@@ -1090,6 +1093,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     composers: composers,
     bubbles: bubbles,
     created: created,
+    createdCount: function () { return createdCount; },
     timeOf: function (urn) { return messages.has(urn) ? messages.get(urn).ts : Infinity; },
     conversationOf: function (urn) { return messages.has(urn) ? messages.get(urn).cid : ""; },
     messagesIn: function (cid) { return Array.from(messages.values()).filter(function (m) { return m.cid === cid; }); }

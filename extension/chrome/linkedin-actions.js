@@ -263,13 +263,13 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
       buttons[0].click();
       return Promise.resolve(true);
     }
-    var before = page.created.length;
+    var before = page.createdCount();
     var enter = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
     var ignored = box.dispatchEvent(new KeyboardEvent("keydown", enter)); // false when the page took it
     if (ignored) box.dispatchEvent(new KeyboardEvent("keypress", enter));
     box.dispatchEvent(new KeyboardEvent("keyup", enter));
     return wait(3 * STEP_MS).then(function () {
-      if (box.isConnected && bentoLiLetters(Bento.text(box)) === letters && page.created.length === before) form.requestSubmit();
+      if (box.isConnected && bentoLiLetters(Bento.text(box)) === letters && page.createdCount() === before) form.requestSubmit();
       return true;
     });
   }
@@ -344,7 +344,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
             return fail("LinkedIn didn't take the text; not sent");
           }
           var known = bubblesOf(cid).map(function (b) { return b.urn; });
-          var before = page.created.length;
+          var before = page.createdCount();
           pressed = true;
           return pressSend(box, letters).then(function (went) {
             if (!went) {
@@ -377,7 +377,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   // LinkedIn's own answer that it created this message, or his bubble with these words and a real message id
   // (one still on its way carries a made-up id).
   function sentProof(cid, letters, before, known) {
-    return page.created.slice(before).some(function (m) { return m.letters === letters && m.cid === cid; })
+    return page.created.some(function (m) { return m.n > before && m.letters === letters && m.cid === cid; })
       || bubblesOf(cid).some(function (b) {
         return b.own && known.indexOf(b.urn) < 0 && /msg_message:\(.+,2-/.test(b.urn)
           && bentoLiLetters(Bento.text(Bento.q(b.item, ".msg-s-event-listitem__body"))) === letters;
