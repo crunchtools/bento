@@ -771,10 +771,11 @@ function bentoMsgWalkHistory(env, convs, marks) {
   var proven = null;
   var looks = { pane: null, left: 0 }; // how many more times an unproven pane is looked at again
 
-  // Runs on every page change, so it re-reads all the ids only when the address or the pane's ends moved.
+  // Runs on every page change, so it stays cheap: a live collection the browser keeps up to date, and the
+  // ids re-read only when the address or the pane's ends moved.
+  var wraps = document.getElementsByTagName("mws-message-wrapper");
   var paneKey = "";
   function notePane() {
-    var wraps = document.querySelectorAll("mws-message-wrapper[msg-id]");
     var last = wraps.length - 1;
     var key = [openConvId(), last, attr(wraps[0], "msg-id"), attr(wraps[last], "msg-id")].join(" ");
     if (pane && key === paneKey) return;
@@ -1442,7 +1443,6 @@ function bentoMsgWalkHistory(env, convs, marks) {
   Bento.start("messages", scrapeMessages, enrichPhotos);
 
   // --- The history walk's page side (see bentoMsgWalkHistory) ---
-  var WALK_EVERY_MS = 60 * 1000;
   var WALK_OPEN_MS = 10 * 1000;        // give up on a conversation that hasn't opened by now
   var WALK_IDLE_MS = 60 * 1000;        // how long after Scott's last touch the tab counts as free
   var WALK_SERVER_URL = "http://127.0.0.1:8765/api/version";
@@ -1461,6 +1461,12 @@ function bentoMsgWalkHistory(env, convs, marks) {
     // isTrusted: only Scott's own input counts, never a click this script makes.
     document.addEventListener(type, function (e) { if (e.isTrusted) lastTouch = Date.now(); }, true);
   });
+
+  function walkError(code) {
+    var err = new Error(code);
+    err.code = code;
+    return err;
+  }
 
   function wait(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
@@ -1510,7 +1516,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
 
   function openConv(cid) {
     var row = rowFor(cid);
-    if (!row) return Promise.reject(new Error("conversation row not drawn"));
+    if (!row) return Promise.reject(walkError("RowNotDrawn"));
     var deadline = Date.now() + WALK_OPEN_MS;
     row.click(); // the app's own router switches in place: no page load, no new tab
     return (function poll() {
@@ -1524,7 +1530,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
   }
 
   function runWalk() {
-    if (!Bento.alive()) { clearInterval(walkTimer); paneWatch.disconnect(); return; }
+    if (!Bento.alive()) return;
     var gate = walking ? "Running" : busyWith();
     if (!gate) {
       var here = proveOpen();
@@ -1537,7 +1543,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
     walking = true;
     // Only while Bento is there to store what is read, or a conversation would be marked for nothing.
     fetch(WALK_SERVER_URL).then(function (res) {
-      if (!res.ok) throw new Error("Bento is not answering");
+      if (!res.ok) throw walkError("BentoDown");
       return chrome.storage.local.get(WALK_MARKS_KEY);
     }).then(function (saved) {
       return bentoMsgWalkHistory({
@@ -1557,14 +1563,21 @@ function bentoMsgWalkHistory(env, convs, marks) {
       }, drawnConvs().sort(function (a, b) { return (walkMisses[a.cid] || 0) - (walkMisses[b.cid] || 0); }), saved[WALK_MARKS_KEY] || {});
     }).then(
       function (r) { return { opened: r.opened, leftUnread: r.leftUnread, unproven: r.unproven, unsaved: r.unsaved, failed: 0 }; },
-      function () { return { failed: 1 }; } // counted, never the error's text
+      function (err) { // a code of ours or the error's class, never its text
+        var counts = { failed: 1 };
+        counts["failed" + (err.code || err.name)] = true;
+        return counts;
+      }
     ).then(function (counts) {
       walking = false;
       counts.done = 1;
       walkDiag(counts);
     });
   }
-  var walkTimer = setInterval(runWalk, WALK_EVERY_MS);
+  // No timer of its own: it rides the worker's periodic scrape poke.
+  chrome.runtime.onMessage.addListener(function (message) {
+    if (message && message.type === "BENTO_SCRAPE_NOW") runWalk();
+  });
 })();
 
 if (typeof module !== "undefined" && module.exports) {

@@ -23,6 +23,8 @@ async function openPage(convs, { focused = false, serverUp = true, stores = () =
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
   page.observers = [];
+  page.listeners = [];
+  page.walk = () => page.listeners.forEach((fn) => fn({ type: "BENTO_SCRAPE_NOW" }, null, () => undefined));
   page.open = (cid, redrawMs = 180) => {
     page.at = cid;
     changed();
@@ -52,6 +54,7 @@ async function openPage(convs, { focused = false, serverUp = true, stores = () =
       return sel.startsWith("mws-message-wrapper") ? bubbles() : [];
     },
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
+    getElementsByTagName: () => new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
   });
   class FakeDate extends Date {
     constructor(...args) { super(...(args.length ? args : [page.now])); }
@@ -61,11 +64,10 @@ async function openPage(convs, { focused = false, serverUp = true, stores = () =
     console, URL, document, Date: FakeDate,
     location: { hostname: "messages.google.com", host: "messages.google.com", get pathname() { return "/web/conversations/" + page.at; } },
     setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined,
-    setInterval: (fn) => { page.walk = fn; }, clearInterval: () => undefined,
     fetch: (url) => (url.endsWith("/api/version") ? Promise.resolve({ ok: serverUp }) : new Promise(() => undefined)),
     MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
     chrome: {
-      runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: () => undefined },
+      runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
         sendMessage: (m, reply) => {
           if (m.diag) page.diags.push(m.diag);
           if (m.type !== "BENTO_BATCH") return;
@@ -137,6 +139,7 @@ test("the walk stays put while Scott is in the tab or Bento is down", async () =
     page.walk();
     await page.run(20000);
     assert.deepEqual(page.clicked, []);
+    assert.equal(page.diags.some((d) => d.failedBentoDown), state.serverUp === false);
   }
 });
 

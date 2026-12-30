@@ -63,12 +63,12 @@ test("a reload from chrome://extensions injects it too; a first install does not
 function openPage(leftover) {
   const page = { polls: [], timers: [], observers: [], listeners: 0 };
   const noop = () => undefined;
-  const none = { addEventListener: noop, hasFocus: () => true, querySelector: () => null, querySelectorAll: () => [], documentElement: {}, body: {} };
+  const none = { addEventListener: noop, hasFocus: () => true, querySelector: () => null, querySelectorAll: () => [], getElementsByTagName: () => [], documentElement: {}, body: {} };
   const context = vm.createContext({
     console, URL, document: none,
     location: { hostname: "messages.google.com", host: "messages.google.com", pathname: "/web/conversations",
       reload: () => assert.fail("the Messages tab was reloaded") },
-    setTimeout: (fn) => page.timers.push(fn), clearTimeout: noop, setInterval: noop, clearInterval: noop,
+    setTimeout: (fn) => page.timers.push(fn), clearTimeout: noop,
     fetch: (url) => { page.polls.push(url.split("v=")[1]); return new Promise((resolve) => { page.answer = resolve; }); },
     MutationObserver: function (fn) {
       this.fire = fn;
