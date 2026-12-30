@@ -685,8 +685,9 @@ test.describe("held archive", () => {
     release();
     await page.evaluate(() => window.slowLoad);
     expect(await listed(page, id)).toBe(false);
-    // Asked again once it is settled, the server's answer stands (here it recorded nothing).
-    await page.clock.fastForward(1_000);
+    // Asked again once it is settled, the server's answer stands (here it recorded nothing). Wait past the 3s a
+    // background delta still counts as older than the action.
+    await page.clock.fastForward(5_000);
     await page.evaluate(() => loadThreads());
     expect(await listed(page, id)).toBe(true);
   });
