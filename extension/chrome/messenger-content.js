@@ -923,17 +923,17 @@ function bentoMsgrBackfill(env, maxConvs) {
   });
 }
 
-// The Messenger row-menu control for a write action: the regex the menu item's label must match (so a verb
-// never actuates the wrong control), an optional exclude, a numeric diag ``code`` (0 archive, 1 unread, 2
-// mute, 3 unmute, 4 delete, 5 spam, 6 unarchive -- diag strings redact to lengths), and the follow-up dialog buttons a
-// real (non-dry) action must click: ``confirm`` for a single one, ``steps`` for a sequence. null when
-// Messenger offers no control for the verb; "read" has none (read follows opening). "Delete chat"'s
-// ``confirm`` is Messenger's "can't be undone" dialog button, itself labelled "Delete chat" (live DOM); "spam"'s ``steps`` are the "Report spam"
-// flow's Other -> Spam -> Submit buttons. dry-run reaches NEITHER -- it stops at the menu item -- so a
-// destructive or outbound click only ever fires for real. Pure: the regexes ARE the safety.
+// The Messenger row-menu control for a write action: ``label`` the menu item must match (so a verb never actuates
+// the wrong control), an optional ``exclude``, a numeric diag ``code``, and the follow-up dialog buttons a real
+// (non-dry) action must click: ``confirm`` for one ("Delete chat", live DOM), ``steps`` for a sequence. ``already``
+// is the item shown in its place when the chat is in the wanted state, so there is nothing to do. null when Messenger
+// has no control for the verb. dry-run stops at the menu item, so a destructive or outbound click only ever
+// fires for real. Pure: the regexes ARE the safety.
 function bentoMsgrActionControl(action) {
   if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
-  if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1 };
+  // One item that toggles: "Mark as read" on an unread chat, "Mark as unread" on a read one (live DOM).
+  if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1, already: /^\s*mark as read\s*$/i };
+  if (action === "read") return { label: /^\s*mark as read\s*$/i, exclude: null, code: 7, already: /^\s*mark as unread\s*$/i };
   // Unarchive ("Move to Inbox", code 6): an archived chat has NO Chats-list row, so it's driven by
   // driveUnarchive from the /archived/ list's row menu, not driveRowAction. The live item is exactly
   // "Unarchive chat"; exclude guards the regex off the menu's only other item, "Delete chat".
@@ -2549,8 +2549,8 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // Open the menu of the row holding ``anchor`` and find ``control``'s item in it: {code: 0, item}, or {code} for
-  // the step that failed (see ACTION_ERRORS). ``press`` is the click the row's button answers to. The list
+  // Open the menu of the row holding ``anchor`` and find ``control``'s item in it: {code: 0, item}, with no item
+  // when the menu shows the chat is already in the wanted state, or {code} for the step that failed (see ACTION_ERRORS). ``press`` is the click the row's button answers to. The list
   // recycles its row elements, so the row must still be this conversation's before and after the menu opens.
   function openRowMenu(anchor, cid, control, press) {
     var row = anchor.closest('[role="row"]');
@@ -2566,10 +2566,12 @@ function bentoMsgrReactionItem(menu, emoji) {
       return pollFor(function () {
         // Another row's menu left open is not this one: the row's own button says whether its menu is.
         menu = attr(more, "aria-expanded") === "false" ? null : q(document, '[role="menu"]');
-        return menu && controlMatching(menu, control.label, control.exclude);
+        return menu && (controlMatching(menu, control.label, control.exclude)
+          || (control.already && controlMatching(menu, control.already) && "already"));
       }, MENU_POLL_TRIES).then(function (item) {
-        if (item && ours()) return { code: 0, item: item };
+        if (item && item !== "already" && ours()) return { code: 0, item: item };
         closeMenu();
+        if (item && ours()) return { code: 0 };
         return { code: item ? 3 : menu ? 2 : 7 };
       });
     });
@@ -2638,7 +2640,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     return scrollRowIntoView(cid).then(function (a) {
       if (!a || !a.closest('[role="row"]')) return missingRow(cid, act.id);
       return openRowMenu(a, cid, control, clickControl).then(function (menu) {
-        if (menu.code) return menu.code;
+        if (menu.code || !menu.item) return menu.code;
         if (act.dry_run) { closeMenu(); return 1; } // found + label-checked, but DON'T click
         if (control.confirm && q(document, '[role="dialog"]')) { closeMenu(); return 10; } // not ours to confirm in
         if (!clickControl(menu.item)) { closeMenu(); return 8; }

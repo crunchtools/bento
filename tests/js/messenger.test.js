@@ -1167,6 +1167,9 @@ test("actionControl: mark-unread and mute map to their row-menu labels", () => {
   assert.ok(actionControl("unread").label.test("Mark as unread"));
   assert.ok(!actionControl("unread").label.test("Mark as read"));
   assert.equal(actionControl("unread").code, 1);
+  assert.ok(actionControl("read").label.test("Mark as read"));
+  assert.ok(!actionControl("read").label.test("Mark as unread"));
+  assert.equal(actionControl("read").code, 7);
   assert.ok(actionControl("mute").label.test("Mute notifications"));
   assert.ok(!actionControl("mute").label.test("Unmute notifications")); // mute never matches Unmute
   assert.ok(actionControl("mute").exclude.test("Unmute notifications"));
@@ -1213,8 +1216,8 @@ test("actionControl: spam matches 'Report' and carries the Other -> Spam -> Subm
   assert.ok(c.steps[2].test("Submit") && c.steps[2].test("Report")); // the final button reads either
 });
 
-test("actionControl: a verb Messenger has no control for (read, star, trash) is null", () => {
-  for (const verb of ["read", "star", "trash", "unstar", "nonsense"]) {
+test("actionControl: a verb Messenger has no control for (star, trash) is null", () => {
+  for (const verb of ["star", "trash", "unstar", "nonsense"]) {
     assert.equal(actionControl(verb), null);
   }
 });

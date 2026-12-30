@@ -199,14 +199,44 @@ def test_unarchive_is_refused_off_the_chat_sources(store: Store) -> None:
     assert store.perform_action("unarchive", next(iter(threads))) is None
 
 
-def test_mark_unread_queues_but_read_has_no_messenger_control(store: Store) -> None:
+def _unread(store: Store) -> int:
+    row = store._conn.execute("SELECT MAX(unread) FROM messages WHERE thread_id = ?", (f"messenger:{_CID}",)).fetchone()
+    return int(row[0])
+
+
+def test_read_and_unread_both_reach_messenger_and_only_the_latest_goes_out(store: Store) -> None:
     _enable(store)
-    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
-    # Messenger has "Mark as unread" but no "Mark as read": read follows opening the chat.
-    assert store.perform_action("unread", f"messenger:{_CID}")["state"] == "queued"
-    assert store.perform_action("read", f"messenger:{_CID}")["state"] == "local"
-    pending = store.pending_actions(MESSENGER_ACCOUNT)
-    assert [e["action"] for e in pending] == ["unread"]
+    tid = f"messenger:{_CID}"
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])
+    assert store.perform_action("unread", tid)["state"] == "local"  # it already was: nothing to send
+    assert store.perform_action("read", tid)["state"] == "queued"
+    assert store.perform_action("unread", tid)["state"] == "queued"
+    assert store.perform_action("read", tid)["state"] == "queued"
+    assert [e["action"] for e in store.pending_actions(MESSENGER_ACCOUNT)] == ["read"]
+
+
+def test_bento_set_read_is_sticky_until_messenger_has_it(store: Store) -> None:
+    # A list read before Messenger applied the mark still shows the chat unread: that must not light it again.
+    _enable(store)
+    tid = f"messenger:{_CID}"
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])
+    queued = store.perform_action("read", tid)
+    assert queued is not None
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])
+    assert _unread(store) == 0
+    store.complete_action(queued["id"], ok=True)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])  # unread again in Messenger since
+    assert _unread(store) == 1
+
+
+def test_a_read_messenger_refuses_comes_back_unread(store: Store) -> None:
+    _enable(store)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])
+    queued = store.perform_action("read", f"messenger:{_CID}")
+    assert queued is not None
+    for _ in range(3):
+        store.complete_action(queued["id"], ok=False, error="the menu has no such item: read")
+    assert _unread(store) == 1
 
 
 def test_star_stays_local_and_trash_is_refused_on_messenger(store: Store) -> None:

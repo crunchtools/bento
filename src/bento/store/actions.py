@@ -60,14 +60,15 @@ class ActionsMixin(_Base):
     _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread", "trash")
 
     #: The Messenger actions Bento can mirror into the Messenger web client via the conversation's own row
-    #: menu ("Archive chat", "Mark as unread", "Delete chat"). No "read" -- Messenger has no mark-as-read
-    #: control (read follows opening the chat); no trash/star -- Messenger has neither. "delete" is the
+    #: menu ("Archive chat", "Mark as read" or "Mark as unread", "Delete chat"). No trash/star -- Messenger
+    #: has neither. "delete" is the
     #: irreversible "Delete chat" and rides dry-run until Scott confirms it live, behind a Bento confirm.
     #: "spam" rides here too: on Messenger a spam report is driven via the row menu (and only on an e2ee
     #: chat -- perform_action refuses a non-e2ee Messenger one), likewise dry-run until confirmed live.
     _MESSENGER_MIRROR_ACTIONS: tuple[str, ...] = (
         "archive",
         "unarchive",
+        "read",
         "unread",
         "mute",
         "unmute",
@@ -205,15 +206,26 @@ class ActionsMixin(_Base):
             ):
                 state = "queued"
             # Messenger mirror: same shape, driving the conversation's own row menu in the open Messenger
-            # tab. OFF by default; a Messenger archive/mark-unread then stays Bento-local like Slack.
+            # tab. OFF by default; a Messenger archive or read mark then stays Bento-local like Slack. A read
+            # mark that changed nothing here has nothing to change there either.
+            changed = action not in ("read", "unread") or any(was != target for was in undo["unread"].values())
             if (
                 state == "local"
                 and messenger_mirror
                 and source == "messenger"
+                and changed
                 and action in self._MESSENGER_MIRROR_ACTIONS
                 and self._messenger_thread_id(thread_id) is not None
             ):
                 state = "queued"
+            # Only the latest read mark goes out, so marking unread then read again doesn't visit the chat twice,
+            # and a retried older mark can't land after a newer one.
+            if state == "queued" and source in ("slack", "messenger") and action in ("read", "unread"):
+                self._conn.execute(
+                    "UPDATE actions SET state = 'local', updated_at = ? WHERE thread_id = ?"
+                    " AND action IN ('read', 'unread') AND state = 'queued'",
+                    (now, thread_id),
+                )
             # Arm this one irreversible Messenger mirror (Delete chat / Report spam) to go live despite the
             # global dry_run, when the web toolbar's confirm was cleared. Rides in undo (read back in
             # pending_actions); never flips the global flag (a2795 M24/M25, Prime live-QE).

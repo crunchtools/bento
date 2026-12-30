@@ -511,16 +511,15 @@ class MessagesMixin(_Base):
                         ts_utc=excluded.ts_utc, in_inbox=excluded.in_inbox,
                         inbox_reason=excluded.inbox_reason,
                         inbox_changed_at=excluded.inbox_changed_at,
-                        -- Unread normally follows the scrape (excluded.unread). But a Messenger unread that
-                        -- Scott set in Bento stays sticky until its mirror action is CONFIRMED done: while an
-                        -- 'unread' action for this thread is still queued/sent, a scrape that reads the chat
-                        -- as read (Messenger hasn't applied the mirror yet) must not revert it; once the
-                        -- action completes the scrape governs again (a2795 live-QE #6).
+                        -- Unread normally follows the scrape (excluded.unread). But a Messenger read or unread
+                        -- that Scott set in Bento stays sticky until its mirror action is CONFIRMED done: while
+                        -- that action for this thread is still queued/sent, a scrape that shows the old state
+                        -- (Messenger hasn't applied the mirror yet) must not revert it; once the action
+                        -- completes the scrape governs again (a2795 live-QE #6).
                         unread=CASE
-                            WHEN excluded.unread = 1 THEN 1
                             WHEN excluded.source = 'messenger' AND EXISTS (
                                 SELECT 1 FROM actions a WHERE a.thread_id = excluded.thread_id
-                                AND a.action = 'unread' AND a.state IN ('queued', 'sent')
+                                AND a.action IN ('read', 'unread') AND a.state IN ('queued', 'sent')
                             ) THEN unread
                             ELSE excluded.unread
                         END,

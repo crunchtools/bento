@@ -62,7 +62,7 @@ class Node {
 }
 
 function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false } = {}) {
-  const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [] };
+  const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [] };
   const later = (ms, fn) => page.timers.push({ at: page.now + (ms || 0), fn });
   const button = (label, press, attrs = {}) => new Node("div", { role: "button", ...attrs }, [label], press);
   const body = new Node("body");
@@ -90,7 +90,10 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
       later(menuMs, () => {
         const close = () => { more.attrs["aria-expanded"] = "false"; if (menu.parentElement) menu.remove(); };
         const item = (label, press) => new Node("div", { role: "menuitem" }, [label], () => { close(); press(); });
-        const menu = new Node("div", { role: "menu" }, [item("Archive chat", () => page.drop(cid)),
+        const mark = page.unread.has(cid)
+          ? item("Mark as read", () => { page.marked.push("read " + cid); page.unread.delete(cid); })
+          : item("Mark as unread", () => { page.marked.push("unread " + cid); page.unread.add(cid); });
+        const menu = new Node("div", { role: "menu" }, [mark, item("Archive chat", () => page.drop(cid)),
           item("Delete chat", () => { if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); })]);
         body.add(menu);
         page.closeMenu = close;
@@ -227,4 +230,20 @@ test("archive: the late menu is waited for too", async () => {
   const page = openPage();
   assert.equal((await page.apply({ action: "archive" })).ok, true);
   assert.deepEqual(page.listed(), ["41", "43"]);
+});
+
+test("read and unread: press Messenger's own item, and leave a chat already in that state alone", async () => {
+  const page = openPage();
+  page.unread.add("42").add("43");
+  for (const [id, action, unread, marked] of [
+    [1, "read", ["43"], ["read 42"]],
+    [2, "read", ["43"], ["read 42"]], // already read there: done, and nothing pressed
+    [3, "unread", ["43", "42"], ["read 42", "unread 42"]],
+    [4, "unread", ["43", "42"], ["read 42", "unread 42"]],
+  ]) {
+    assert.deepEqual(await page.apply({ id, action }, 3000), { id, ok: true, retry: false, error: "" });
+    assert.deepEqual([...page.unread], unread);
+    assert.deepEqual(page.marked, marked);
+    assert.equal(page.body.querySelector('[role="menu"]'), null, "the menu is closed again");
+  }
 });
