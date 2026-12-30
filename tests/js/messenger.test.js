@@ -25,7 +25,8 @@ const {
   isChatListAnchor,
   logName,
   isUnreadLabel,
-  composerLanded,
+  words,
+  sameMessage,
   isPlaceholderName,
   sanitizeNameList,
   parseDay,
@@ -1307,17 +1308,17 @@ test("scrapeDiag: no bubble counts when no conversation is open", () => {
   assert.equal("bubblesSeen" in diag, false);
 });
 
-test("composerLanded: tolerant of the Lexical editor reshaping the inserted text (a2795 #1)", () => {
-  // Exact match lands.
-  assert.equal(composerLanded("", "Hello there team", "Hello there team"), true);
-  // Lexical sprinkled zero-width marks and re-spaced it: still lands (normalisation + prefix match).
-  assert.equal(composerLanded("", "Hello​  there\nteam", "Hello there team"), true);
-  // Composer shorter than the body (Lexical trimmed/truncated the view) but it grew from empty -> landed.
-  assert.equal(composerLanded("", "Hi", "Hi everyone, running late"), true);
-  // Empty composer after the insert attempt -> did NOT land.
-  assert.equal(composerLanded("", "", "Hello there"), false);
-  // The composer already had unrelated leftover text and nothing matching the body went in -> not landed.
-  assert.equal(composerLanded("draft leftover", "draft leftover", "Totally different message"), false);
+test("words: the same words read the same however Messenger's editor spaces and marks them, and no others do (a2830)", () => {
+  assert.equal(words("Hello\u200b  there\nteam \u2764\ufe0f"), words("Hello there team \u2764"));
+  assert.notEqual(words("Hello there team!"), words("Hello there team"));
+  assert.equal(words(" \u200b\n"), "");
+});
+
+test("sameMessage: a bubble is matched as Messenger draws it, and never by an empty match (a2830)", () => {
+  assert.equal(sameMessage("this is bold \u{1F642}", "this is *bold* :)"), true);
+  assert.equal(sameMessage("this is bold too", "this is *bold*"), false);
+  assert.equal(sameMessage("\u{1F44D}", "\u{1F44D}"), true);
+  assert.equal(sameMessage("\u{1F606}", "\u{1F44D}"), false);
 });
 
 test("parseReactions: harvests the known quick reactions from a badge, ignores body emoji noise (a2795 #18)", () => {

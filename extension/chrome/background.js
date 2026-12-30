@@ -1169,9 +1169,10 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   sendResponse({ ok: true });
 });
 
-// Send one draft through a Messenger tab, which verifies the conversation and that the composer cleared. A tab
+// Send one draft through a Messenger tab, which verifies the conversation and that the message shows in it. A tab
 // that is loading loses the request or its answer. If the words were never typed it is asked once more, with the
-// scripts injected, and then the draft waits; once they may have gone, it is never sent again on its own.
+// scripts injected, and then the draft waits; once they may have gone, it is never sent again on its own, and
+// ``maybe_sent`` says so.
 async function sendMessengerDraft(tabId, draft) {
   typedDrafts.delete(draft.id);
   const ask = () => new Promise((resolve) => {
@@ -1184,9 +1185,12 @@ async function sendMessengerDraft(tabId, draft) {
     await injectMessenger(tabId); // still loading: the question below finds nobody, and the draft waits
     reply = await ask();
   }
-  if (reply) return { ok: !!reply.ok, retry: !!reply.retry, error: reply.error || "" };
+  if (reply) {
+    const said = { ok: !!reply.ok, retry: !!reply.retry, error: reply.error || "" };
+    return reply.maybe_sent ? Object.assign(said, { maybe_sent: true }) : said;
+  }
   return typedDrafts.has(draft.id)
-    ? { ok: false, error: "no answer from Messenger; check it before sending again" }
+    ? { ok: false, maybe_sent: true, error: "no answer from Messenger; check it before sending again" }
     : { ok: false, retry: true, error: "waiting for the Messenger tab to load" };
 }
 
