@@ -7,7 +7,7 @@ Cases marked **write** send something or change something in the account.
 ## Before you start
 
 - Post only in your self-DM, the Slack DM with yourself. Every write case runs there.
-- Never post to a channel or to another person. This is a real workplace Slack.
+- Never post to a channel or to another person. This is a real workplace Slack. That means replying in a channel's thread isn't checked by hand here.
 - SL-12 (mentions) needs real activity from someone else. Note the kind of conversation you used, never its name or text.
 
 ## Core (weight 5): every day, data at stake
@@ -26,7 +26,7 @@ Cases marked **write** send something or change something in the account.
 
 **Pass when:** It posts once in your Slack self-DM, and Bento's Sending bubble turns into the real message.
 
-### SL-03: Reply in a thread (**write**)
+### SL-03: Reply in a thread in your self-DM (**write**)
 
 1. In your self-DM, start a thread on one of your messages from Slack.
 2. In Bento, reply in that thread.
