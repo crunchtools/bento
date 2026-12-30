@@ -91,7 +91,7 @@ async function openPage(quirks = {}) {
     "2-cat==": conversation("2-cat==", ["cat"], threads["2-cat=="][0], { unreadCount: 1, read: false })
   };
   if (quirks.unknown) delete convs[quirks.unknown].conversationParticipants;
-  const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], store: {}, listeners: [], heard: [], opened: [],
+  const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], places: [], store: {}, listeners: [], heard: [], opened: [],
     archived: {}, muted: {}, deleted: [], drafts: 0, focused: false, reactions: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
   const location = { pathname: "/messaging/thread/2-ann==/", host: "www.linkedin.com", hostname: "www.linkedin.com", origin: "https://www.linkedin.com" };
   const at_ = () => location.pathname.split("/")[3] || "";
@@ -288,7 +288,7 @@ async function openPage(quirks = {}) {
         if (m.type === "BENTO_LOOKBACK") { cb(page.lookback); return; }
         if (m.type === "BENTO_LI_TYPING") { page.typing = (page.typing || []).concat({ id: m.id, box: page.box.own }); if (quirks.ownerTypes) page.box.own = "owner words"; if (quirks.workerGone) { cb(); return; } }
         if (m.type === "BENTO_DIAG") page.diags.push(m.diag);
-        if (m.type === "BENTO_INBOX_TRUTH") page.truths.push(m.ids);
+        if (m.type === "BENTO_INBOX_TRUTH") { page.truths.push(m.ids); page.places.push(m.places); }
         if (cb) cb({ ok: true });
       } },
     storage: { local: { get: async (k) => ({ [k]: page.store[k] }), set: async (o) => { Object.assign(page.store, JSON.parse(JSON.stringify(o))); }, remove: async (keys) => { keys.forEach((k) => delete page.store[k]); } } }
@@ -426,6 +426,30 @@ test("ads stay out of the inbox; InMail and Other are labelled; an archived one 
   assert.deepEqual(["2-adv==", "2-rec==", "2-oth==", "2-ann=="].map((c) => page.last(c, "L").chip), ["Sponsored", "InMail", "Other", "DM"]);
   const inbox = page.truths.pop().join(" ");
   assert.deepEqual(["2-adv==", "2-arc==", "2-rec==", "2-oth=="].map((c) => inbox.includes(c)), [false, false, true, true]);
+});
+
+test("one archived or moved back on LinkedIn, here or on his phone, is told to Bento, once", async () => {
+  const page = await openPage();
+  const told = () => Object.assign({}, ...page.places.splice(0));
+  assert.deepEqual(told(), { "2-ann==": "inbox", "2-bob==": "inbox", "2-cat==": "inbox" });
+  const move = async (...categories) => {
+    page.realtime.progress("data: " + JSON.stringify({ result: { entityUrn: convUrn("2-bob=="), categories } }) + "\n");
+    await page.pass(1000);
+    return told();
+  };
+  assert.deepEqual(await move("ARCHIVE"), { "2-bob==": "away" });
+  assert.deepEqual(await move("ARCHIVE"), {});
+  assert.deepEqual(await move("INBOX", "PRIMARY_INBOX"), { "2-bob==": "inbox" });
+});
+
+test("one that is only missing from a list LinkedIn sends stays in the inbox", async () => {
+  const page = await openPage();
+  page.places.length = page.truths.length = 0;
+  page.emit("conversations", { data: { elements: [conversation("2-ann==", ["ann"], message("2-ann==", "a9", "ann", "Only me", page.now))] } });
+  await page.pass(1000);
+  assert.ok(page.truths.length);
+  assert.deepEqual(Object.assign({}, ...page.places), {}, "nothing is said to have moved");
+  assert.ok(page.truths.pop().some((id) => id.includes("2-bob==")), "and it is still listed");
 });
 
 test("files, posts, links, replies and system lines show as what they are", async () => {

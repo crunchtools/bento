@@ -28,6 +28,7 @@ const {
   parseConversations,
   parseMessages,
   conversationRow,
+  placeNews,
   inboxIds,
   messageRow,
   scrapeDiag,
@@ -483,4 +484,14 @@ test("keyPaths: finds viewer/profile-urn locations by key name and value, conten
 
 test("LINKEDIN_ACCOUNT is the single fixed 'linkedin' account", () => {
   assert.equal(LINKEDIN_ACCOUNT, "linkedin");
+});
+
+test("a conversation's place is told once, and again only when LinkedIn moves it", () => {
+  const told = {};
+  const at = (...categories) => [{ id: "2-a==", categories }];
+  assert.deepEqual(placeNews(at("INBOX", "PRIMARY_INBOX"), told), { "2-a==": "inbox" });
+  assert.deepEqual(placeNews(at("INBOX", "PRIMARY_INBOX"), told), {}, "an old list is not repeated");
+  assert.deepEqual(placeNews(at("ARCHIVE"), told), { "2-a==": "away" });
+  assert.deepEqual(placeNews(at(), told), {}, "no categories says nothing");
+  assert.deepEqual(placeNews(at("INBOX"), told), { "2-a==": "inbox" });
 });

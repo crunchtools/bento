@@ -529,6 +529,51 @@ class InboxMixin(_Base):
             self._conn.execute("DELETE FROM _inbox_truth")
         return (added, removed)
 
+    def set_linkedin_places(self, account: str, places: dict[str, str]) -> tuple[int, int]:
+        """Follow where LinkedIn keeps each conversation: ``places`` is {thread_id: "inbox" or "away"} for those
+        LinkedIn itself just named. One archived there leaves the inbox, stamped like an archive in Bento so
+        that only a newer message or LinkedIn's own word brings it back; one moved back there returns. A change
+        Scott made in Bento wins while it is on its way and for ten minutes after, since what the tab
+        heard may predate it. An ad never enters the inbox. Returns (threads put back, threads put away)."""
+        moved = {"inbox": 0, "away": 0}
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.because("inbox read")
+            for thread_id, place in places.items():
+                here = self._conn.execute(
+                    "SELECT MAX(in_inbox) AS inside, MAX(archived_at) AS archived, MAX(chip = 'Sponsored') AS ad"
+                    " FROM messages WHERE thread_id = ? AND account = ? AND source = 'linkedin'",
+                    (thread_id, account),
+                ).fetchone()
+                settled = (
+                    not here["inside"] if place == "away" else here["inside"] or not here["archived"] or here["ad"]
+                )
+                if here["inside"] is None or settled:
+                    continue
+                his_own = self._conn.execute(
+                    "SELECT 1 FROM actions WHERE thread_id = ? AND action IN ('archive', 'unarchive', 'delete')"
+                    " AND (state IN ('queued', 'sent')"
+                    " OR (state = 'done' AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))",
+                    (thread_id,),
+                ).fetchone()
+                if his_own is not None:
+                    continue
+                self._conn.execute(
+                    "UPDATE messages SET in_inbox = ?, archived_at = ?, inbox_reason = ?, inbox_changed_at = ?"
+                    " WHERE thread_id = ? AND account = ? AND source = 'linkedin'",
+                    (
+                        int(place == "inbox"),
+                        "" if place == "inbox" else now,
+                        f"linkedin:{place}",
+                        now,
+                        thread_id,
+                        account,
+                    ),
+                )
+                moved[place] += 1
+            self._conn.commit()
+        return moved["inbox"], moved["away"]
+
     def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
         """Slack read-state from its own sidebar (the only source that knows it; the read-only web API
         does not expose unread on Enterprise Grid). ``rows`` is each sidebar conversation the scrape saw

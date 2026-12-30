@@ -669,6 +669,27 @@ function bentoLiInInbox(conv) {
   return bentoLiChip(conv) !== "Sponsored" && categories.indexOf("ARCHIVE") < 0 && categories.indexOf("SPAM") < 0;
 }
 
+/**
+ * Where LinkedIn now keeps the conversations whose place this tab hasn't told Bento yet, or that moved since it did.
+ * Only a change is news: a tab left open holds an old list, and repeating it would undo what was done elsewhere since.
+ *
+ * @param {Object[]} convs  conversation records (bentoLiParseConversations)
+ * @param {Object<string, string>} told  conversation id -> the place last told; brought up to date in place
+ * @returns {Object<string, string>} conversation id -> "inbox", or "away" when archived or in spam
+ */
+function bentoLiPlaceNews(convs, told) {
+  var news = {};
+  convs.forEach(function (conv) {
+    var categories = conv.categories || [];
+    var away = categories.indexOf("ARCHIVE") >= 0 || categories.indexOf("SPAM") >= 0;
+    var place = away ? "away" : categories.indexOf("INBOX") >= 0 ? "inbox" : "";
+    if (!place || told[conv.id] === place) return;
+    told[conv.id] = place;
+    news[conv.id] = place;
+  });
+  return news;
+}
+
 // The inbox-truth id list for a set of parsed conversation records: each conversation's "L" ROW
 // source_message_id -- NOT the bare conversation id. set_inbox_truth matches a posted id against the
 // stored message_id ("linkedin:" + source_message_id), so the bare conversation id ("2-…") never
@@ -866,6 +887,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var changeCount = 0; // how many it ever did, each one's ``n``
   var CHANGES_KEPT = 20;
   var rowsSeen = Object.create(null); // for bentoLiFollowRows
+  var placesTold = Object.create(null); // for bentoLiPlaceNews
   var selfId = "";
   var selfProven = false; // from the page itself, not the best guess
   var observed = { conversations: 0, messages: 0, mailboxCounts: 0, realtime: 0, created: 0, marked: 0 };
@@ -930,7 +952,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       var conv = convNodes[bentoLiThreadIdFromUrn(each)];
       if (!conv) return;
       var others = (conv.categories || []).filter(function (c) { return c !== body.category; });
-      conv.categories = verb === "addCategory" ? others.concat(body.category) : others;
+      if (verb === "addCategory") others.push(body.category);
+      else if (body.category === "ARCHIVE" && others.indexOf("INBOX") < 0) others.push("INBOX"); // where moving it back puts it
+      conv.categories = others;
     });
   }
 
@@ -1067,10 +1091,11 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   }
 
   // Add-only inbox-truth: post the conversation ids seen so each appears in Bento's inbox. NEVER a removal
-  // pass: the list comes a page at a time, so an id absent from it may simply not have been asked for.
-  function postInboxTruth(ids) {
+  // pass: the list comes a page at a time, so an id absent from it may simply not have been asked for. One leaves the
+  // inbox only by ``places``, when LinkedIn itself says it is archived.
+  function postInboxTruth(ids, places) {
     chrome.runtime.sendMessage(
-      { type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin", ids: ids, complete: false, removals: false },
+      { type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin", ids: ids, places: places, complete: false, removals: false },
       function () { void chrome.runtime.lastError; }
     );
   }
@@ -1107,7 +1132,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       sawSelfId: !!selfId, selfProven: selfProven, parseFailures: parseFailures, unreadable: bentoLiWalk.failures
     }));
     var inboxIds = bentoLiInboxIds(convs, openConvId());
-    if (inboxIds.length) postInboxTruth(inboxIds);
+    var places = bentoLiPlaceNews(convs, placesTold);
+    if (inboxIds.length || Object.keys(places).length) postInboxTruth(inboxIds, places);
     return { account: LINKEDIN_ACCOUNT, account_name: LINKEDIN_ACCOUNT_NAME, messages: rows };
   }
 
@@ -1163,6 +1189,7 @@ if (typeof module !== "undefined" && module.exports) {
     conversationRow: bentoLiConversationRow,
     inInbox: bentoLiInInbox,
     inboxIds: bentoLiInboxIds,
+    placeNews: bentoLiPlaceNews,
     messageRow: bentoLiMessageRow,
     row: bentoLiRow,
     scrapeDiag: bentoLiScrapeDiag,

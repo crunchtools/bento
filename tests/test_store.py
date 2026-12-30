@@ -4404,3 +4404,75 @@ def test_older_linkedin_messages_collected_later_arrive_read_and_stay_out_of_the
     assert (thread.message_count, thread.unread) == (21, False)
     inbox = store._conn.execute("SELECT COUNT(*) FROM messages WHERE in_inbox = 1").fetchone()[0]
     assert inbox == 0
+
+
+def _linkedin_in_inbox(store: Store, chip: str = "DM") -> None:
+    line = IngestMessage(
+        source="linkedin", source_message_id="Lc1_h", source_thread_id="c1", from_name="Milo Sandberg", to="me",
+        chip=chip, subject="hi", snippet="hi", body_text="hi", ts=1_700_000_000.0,
+    )  # fmt: skip
+    store.upsert_messages("linkedin", [line])
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+
+
+def _linkedin_is_in_inbox(store: Store) -> bool:
+    return bool(store._conn.execute("SELECT MAX(in_inbox) FROM messages").fetchone()[0])
+
+
+def test_linkedin_conversation_archived_on_linkedin_leaves_the_inbox_and_comes_back(store: Store) -> None:
+    _linkedin_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "away"}) == (0, 1)
+    assert not _linkedin_is_in_inbox(store)
+    # Another tab still holds the old list: repeating it must not bring the conversation back.
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox", "linkedin:unknown": "away"}) == (0, 0)
+
+
+def test_linkedin_place_never_undoes_a_fresh_change_made_in_bento(store: Store) -> None:
+    _linkedin_in_inbox(store)
+    action = store.perform_action("archive", "linkedin:c1")
+    assert action is not None
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # still on its way
+    store._conn.execute("UPDATE actions SET state = 'done'")
+    store._conn.commit()
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # only just done
+    store._conn.execute("UPDATE actions SET updated_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+
+
+def test_linkedin_place_never_puts_an_ad_in_the_inbox(store: Store) -> None:
+    _linkedin_in_inbox(store, chip="Sponsored")
+    store._conn.execute("UPDATE messages SET in_inbox = 0, archived_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)
+    assert not _linkedin_is_in_inbox(store)
+
+
+def test_linkedin_conversation_missing_from_a_partial_list_stays_in_the_inbox(store: Store) -> None:
+    _linkedin_in_inbox(store)
+    store.set_inbox_truth("linkedin", "linkedin", {"Lother_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert store.set_linkedin_places("linkedin", {"linkedin:other": "inbox"}) == (0, 0)
+    assert _linkedin_is_in_inbox(store)
+
+
+def test_linkedin_conversation_from_years_ago_that_linkedin_never_archived_comes_back(store: Store) -> None:
+    # Bento called the archive done when the page only moved on. LinkedIn kept it in Other, and its last line is years
+    # old, so the archive stamp outranked every list it was in.
+    line = IngestMessage(
+        source="linkedin", source_message_id="Lc1_h", source_thread_id="c1", from_name="Milo Sandberg", to="me",
+        chip="Other", subject="hi", snippet="hi", body_text="hi", ts=1_458_000_000.0,
+    )  # fmt: skip
+    store.upsert_messages("linkedin", [line])
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
+    assert [t.thread_id for t in store.list_threads(inbox_only=True)] == ["linkedin:c1"]
