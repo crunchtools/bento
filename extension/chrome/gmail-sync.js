@@ -37,13 +37,16 @@ function scanLabelCatalog(root) {
   return catalog;
 }
 
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = { scanLabelCatalog: scanLabelCatalog };
-}
-
 (function () {
   "use strict";
-  if (typeof window === "undefined") return; // node:test loads this file for the pure helpers above
+  // Where a thread row and a message row carry the legacy hex id (see decimalId).
+  var THREAD_HEX_SLOT = 19;
+  var MESSAGE_HEX_SLOT = 55;
+  // The parsers are pure: node:test loads this file for them, and stops before the browser wiring.
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { scanLabelCatalog: scanLabelCatalog, parseThreads: parseThreads, parseDrafts: parseDrafts };
+  }
+  if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
   window.__bentoGmailSync = true;
 
@@ -156,48 +159,74 @@ if (typeof module !== "undefined" && module.exports) {
     }); });
   }
 
-  function idOf(value, prefix) {
-    return typeof value === "string" && value.indexOf(prefix) === 0 ? value.slice(prefix.length) : "";
+  // Gmail names the same mail two ways. Mail that arrived is "thread-f:<decimal>" / "msg-f:<decimal>".
+  // Mail composed in Gmail -- a conversation Scott started, or his reply in someone else's -- is
+  // "thread-a:r<n>" / "msg-a:r<n>", whose number is NOT the id Bento, the page and Gmail's links use.
+  // Both rows carry that id too, as hex, in a fixed slot (see the slots above). Reading only the "f" form hid 43 of the last
+  // 100 sent conversations and three in four sent messages from Bento (seen live, a2821).
+  // The decimal id Bento uses for a native Gmail id, or "" when it can't be told.
+  function decimalId(native, hex) {
+    var parts = /^(?:thread|msg)-([af]):(.+)$/.exec(typeof native === "string" ? native : "");
+    if (!parts) return "";
+    if (parts[1] === "f") return /^\d+$/.test(parts[2]) ? parts[2] : "";
+    return typeof hex === "string" && /^[0-9a-f]{10,16}$/.test(hex) ? BigInt("0x" + hex).toString() : "";
   }
+
+  // Native ids of the "a" kind seen in any list this page read, by decimal id. A change must name mail
+  // by its native id, or Gmail has no such message to change.
+  var natives = {}; // "thread" or "msg" plus the decimal id -> the native id
+  function rememberNativeIds(threads) {
+    threads.forEach(function (t) {
+      if (/^thread-a:/.test(t.native)) natives["thread" + t.thread] = t.native;
+      t.messages.forEach(function (m) { if (/^msg-a:/.test(m.native)) natives["msg" + m.id] = m.native; });
+    });
+    return threads;
+  }
+  function nativeId(kind, decimal) { return natives[kind + decimal] || kind + "-f:" + decimal; }
 
   // Build one parsed thread row from an itemlist node. A thread entry is [subject, snippet, ts,
   // "thread-f:<id>", [message, ...], ...]; a message is ["msg-f:<id>", [1, email, name], ..., ts at 6,
-  // ..., snippet at 9, labels at 10]. ``msgId`` pulls each message's decimal id -- normal mail strips
-  // "msg-f:", drafts accept "msg-a:" too -- so parseThreads and parseDrafts share this one builder and
-  // differ only in how they walk and gate the tree. A message whose id does not parse is dropped.
-  function threadRow(node, thread, msgId) {
+  // ..., snippet at 9, labels at 10]. ``draft`` says which of its messages to keep: drafts (Gmail's ^r
+  // label) or real mail. A thread holds both once a reply to it is started, and an unsent draft must
+  // not read as a message of the conversation. A message whose id does not parse is dropped.
+  function threadRow(node, draft) {
     return {
-      thread: thread,
+      thread: decimalId(node[3], node[THREAD_HEX_SLOT]),
+      native: typeof node[3] === "string" ? node[3] : "",
       subject: typeof node[0] === "string" ? node[0] : "",
       snippet: typeof node[1] === "string" ? node[1] : "",
       ts: typeof node[2] === "number" ? node[2] : 0,
-      messages: node[4].map(function (m) {
+      messages: node[4].filter(Array.isArray).map(function (m) {
         var from = Array.isArray(m[1]) ? m[1] : [];
         return {
-          id: msgId(m[0]),
+          id: decimalId(m[0], m[MESSAGE_HEX_SLOT]),
+          native: m[0],
           email: typeof from[1] === "string" ? from[1] : "",
           name: typeof from[2] === "string" ? from[2] : "",
           ts: typeof m[6] === "number" ? m[6] : 0,
           snippet: typeof m[9] === "string" ? m[9] : "",
           labels: Array.isArray(m[10]) ? m[10].filter(function (l) { return typeof l === "string"; }) : []
         };
-      }).filter(function (m) { return m.id; })
+      }).filter(function (m) { return m.id && (m.labels.indexOf("^r") >= 0) === draft; })
     };
   }
 
-  function msgFId(value) { return idOf(value, "msg-f:"); }
+  // A thread entry has its messages at 4, each led by a native message id.
+  function isThreadNode(node) {
+    return Array.isArray(node[4]) && Array.isArray(node[4][0]) && /^msg-[af]:/.test(node[4][0][0]);
+  }
 
-  // Normal mail: a node with a "thread-f:" thread id and a "msg-f:" first message is a thread.
+  // Normal mail: every conversation in the response with the real messages it holds.
   function parseThreads(root) {
     var out = [];
     var seen = {};
     (function walk(node) {
       if (!Array.isArray(node)) return;
-      var thread = idOf(node[3], "thread-f:");
-      if (thread && Array.isArray(node[4]) && Array.isArray(node[4][0]) && msgFId(node[4][0][0])) {
-        if (!seen[thread]) {
-          seen[thread] = true;
-          out.push(threadRow(node, thread, msgFId));
+      if (isThreadNode(node) && /^thread-[af]:/.test(node[3])) {
+        var row = threadRow(node, false);
+        if (row.thread && row.messages.length && !seen[row.thread]) {
+          seen[row.thread] = true;
+          out.push(row);
         }
         return;
       }
@@ -217,7 +246,7 @@ if (typeof module !== "undefined" && module.exports) {
     if (!text) return undefined;
     var threads;
     try {
-      threads = parseThreads(JSON.parse(text));
+      threads = rememberNativeIds(parseThreads(JSON.parse(text)));
     } catch (err) {
       // A body that is not the itemlist JSON we expect: surface WHY (so a changed response shape is
       // visible in the console), then leave confirmation to the HTTP status rather than guess.
@@ -237,13 +266,6 @@ if (typeof module !== "undefined" && module.exports) {
     return Object.keys(map).length ? map : undefined;
   }
 
-  // Strip "msg-f:" or "msg-a:" off a draft message id and keep the decimal remainder. Draft message
-  // ids do not all use "msg-f:" the way normal mail does (a draft may be "msg-a:<id>"), so accept
-  // either; "" for anything that matches neither (that message is then dropped).
-  function draftMsgId(value) {
-    return idOf(value, "msg-f:") || idOf(value, "msg-a:");
-  }
-
   // Classify an id slot into a short, CONTENT-FREE prefix token for the shapes tally: the part up to
   // and including the first ":" of a "prefix:..." string, "(bare)" for a non-empty string with no
   // ":", "(none)" for anything absent or non-string. Carries a prefix only, never any id body.
@@ -253,14 +275,12 @@ if (typeof module !== "undefined" && module.exports) {
     return colon >= 0 ? value.slice(0, colon + 1) : "(bare)";
   }
 
-  // Draft-aware parse, kept separate from parseThreads so the normal path is untouched. Walks the
-  // same itemlist tree but tolerates Gmail's draft id shapes, which differ from normal mail and are
-  // not fully known: a message id may be "msg-a:" rather than "msg-f:", and a brand-new compose draft
-  // may carry NO "thread-f:" thread id. Returns {threads, shapes}: threads has parseThreads' row
-  // shape (thread "" when the node has no thread-f: id, so the content script falls it back to the
-  // message id); shapes is a content-free tally of the id prefixes seen in node[3] and node[4][*][0]
-  // of each candidate node, so the server can log what draft id shapes Gmail really uses without any
-  // subject, snippet, address, name or raw id leaking out.
+  // Draft-aware parse, kept separate from parseThreads because a brand-new compose draft may carry no
+  // thread id at all. Returns {threads, shapes}: threads has parseThreads' row shape, holding only the
+  // drafts (thread "" when the node has none, so the content script falls it back to the message id);
+  // shapes is a content-free tally of the id prefixes seen in node[3] and node[4][*][0] of each
+  // candidate node, so the server can log what draft id shapes Gmail really uses without any subject,
+  // snippet, address, name or raw id leaking out.
   function parseDrafts(root) {
     var out = [];
     var shapes = {};
@@ -268,15 +288,15 @@ if (typeof module !== "undefined" && module.exports) {
     function tally(token) { shapes[token] = (shapes[token] || 0) + 1; }
     (function walk(node) {
       if (!Array.isArray(node)) return;
-      if (Array.isArray(node[4]) && Array.isArray(node[4][0]) && draftMsgId(node[4][0][0])) {
+      if (isThreadNode(node)) {
         // Content-free id-shape tally over this candidate node's thread and message id slots.
         tally(shapeToken(node[3]));
         node[4].forEach(function (m) { tally(shapeToken(Array.isArray(m) ? m[0] : null)); });
-        var thread = idOf(node[3], "thread-f:");
-        var key = thread || draftMsgId(node[4][0][0]);
-        if (!seen[key]) {
+        var row = threadRow(node, true);
+        var key = row.messages.length ? row.thread || row.messages[0].id : "";
+        if (key && !seen[key]) {
           seen[key] = true;
-          out.push(threadRow(node, thread, draftMsgId));
+          out.push(row);
         }
         return;
       }
@@ -323,8 +343,8 @@ if (typeof module !== "undefined" && module.exports) {
     mutate: function (req) {
       var changes = Array.isArray(req.changes) ? req.changes : [];
       var ops = changes.map(function (change, i) {
-        var messages = change.messages.map(function (m) { return "msg-f:" + m; });
-        return [i + 2, ["thread-f:" + change.thread,
+        var messages = change.messages.map(function (m) { return nativeId("msg", m); });
+        return [i + 2, [nativeId("thread", change.thread),
           [null, null, null, null, null, null, [change.add, change.remove, messages]]]];
       });
       var now = Date.now();
@@ -339,9 +359,10 @@ if (typeof module !== "undefined" && module.exports) {
     // sets the wake time on the thread's latest message, with the date in the browser's local time.
     // req: {thread, messages, latest, wakeMs}, ids decimal. Unsnooze is a plain mutate.
     snooze: function (req) {
-      var thread = "thread-f:" + req.thread;
-      var latest = "msg-f:" + req.latest;
-      var messages = (Array.isArray(req.messages) ? req.messages : []).map(function (m) { return "msg-f:" + m; });
+      var thread = nativeId("thread", req.thread);
+      var latest = nativeId("msg", req.latest);
+      var messages = (Array.isArray(req.messages) ? req.messages : [])
+        .map(function (m) { return nativeId("msg", m); });
       var wakeMs = Number(req.wakeMs);
       var wake = new Date(wakeMs);
       var now = Date.now();
@@ -383,9 +404,9 @@ if (typeof module !== "undefined" && module.exports) {
         // content-free id-shape tally; every other caller keeps the normal threads parse unchanged.
         if (req.parse === "drafts") {
           var drafts = parseDrafts(JSON.parse(resp.text));
-          return { status: 200, threads: drafts.threads, shapes: drafts.shapes };
+          return { status: 200, threads: rememberNativeIds(drafts.threads), shapes: drafts.shapes };
         }
-        return { status: 200, threads: parseThreads(JSON.parse(resp.text)) };
+        return { status: 200, threads: rememberNativeIds(parseThreads(JSON.parse(resp.text))) };
       });
     },
 

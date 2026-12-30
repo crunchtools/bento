@@ -177,41 +177,38 @@ function bentoBodyLanded(body, got) {
   return (got || "").indexOf(want.slice(0, 24)) >= 0;
 }
 
-// Every message hex a fresh Gmail read holds for one thread. ``messages`` is readGmailList's
-// per-message list ([{thread, hex, labels}]); returns the hexes whose thread matches. Pure, so an
-// action can mutate the WHOLE conversation Gmail currently has, not just the ids Bento stored (a2821).
-function bentoThreadMessageHexes(messages, threadHex) {
-  var out = [];
-  (Array.isArray(messages) ? messages : []).forEach(function (m) {
-    if (m && m.thread === threadHex && m.hex) out.push(m.hex);
-  });
-  return out;
-}
-
-// Confirm a label change landed on the WHOLE thread, from a fresh read's messages (a2821). Every
-// removed label must be gone from every message of the thread -- an absent thread (archive/trash left
-// the inbox, so no messages remain in an inbox read) proves the removal. An added label is confirmed
-// only when the thread is still in the read (an add that moved it out, e.g. trash's own label, can't
-// be seen by an inbox read, so it is trusted): present on at least one message. Pure, node-tested.
-function bentoConfirmMutate(threadHex, change, messages) {
+// Confirm a label change from a fresh read of the thread (a2821). ``named`` is the message hexes the
+// change named, so mail that arrived meanwhile can't fail it. Every one of them must have lost each
+// removed label. Each added label must be on every one that was received; Scott's own sent copies (^f)
+// may not take one, but at least one message must have it. A read that doesn't hold the thread proves
+// nothing, so it is never a pass. Pure, node-tested.
+function bentoConfirmMutate(named, change, messages) {
   var remove = change && Array.isArray(change.remove) ? change.remove : [];
   var add = change && Array.isArray(change.add) ? change.add : [];
-  var mine = (Array.isArray(messages) ? messages : []).filter(function (m) { return m && m.thread === threadHex; });
+  var mine = (Array.isArray(messages) ? messages : []).filter(function (m) { return named.indexOf(m.hex) >= 0; });
+  if (!mine.length) return { ok: false, error: "Gmail no longer shows the thread, so the change is unconfirmed" };
+  function has(m, label) { return (m.labels || []).indexOf(label) >= 0; }
   for (var i = 0; i < remove.length; i++) {
-    var r = remove[i];
-    if (mine.some(function (m) { return (m.labels || []).indexOf(r) >= 0; })) {
-      return { ok: false, error: "Gmail still shows " + r + " on the thread" };
+    if (mine.some(function (m) { return has(m, remove[i]); })) {
+      return { ok: false, error: "Gmail still shows " + remove[i] + " on the thread" };
     }
   }
-  if (mine.length) {
-    for (var j = 0; j < add.length; j++) {
-      var d = add[j];
-      if (!mine.some(function (m) { return (m.labels || []).indexOf(d) >= 0; })) {
-        return { ok: false, error: "Gmail did not add " + d + " to the thread" };
-      }
+  for (var j = 0; j < add.length; j++) {
+    var on = mine.filter(function (m) { return has(m, add[j]); });
+    if (!on.length || mine.some(function (m) { return !has(m, add[j]) && !has(m, "^f"); })) {
+      return { ok: false, error: "Gmail did not add " + add[j] + " to the whole thread" };
     }
   }
   return { ok: true, error: "" };
+}
+
+// The Gmail search that finds one message anywhere (archive, trash and spam included) from its legacy
+// hex id alone: the id's high bits are the millisecond Gmail filed it, so ask for the minute around
+// it. "" when the id is not one. Pure and exported for node:test.
+function bentoGmailWindowQuery(hex) {
+  if (!/^[0-9a-f]{14,16}$/.test(hex || "")) return "";
+  var sec = Math.floor(Number(BigInt("0x" + hex) >> 20n) / 1000);
+  return "in:anywhere after:" + (sec - 60) + " before:" + (sec + 60);
 }
 
 // Pick the inline Reply / Reply all / Forward control for a draft kind from the controls on the page.
@@ -1338,14 +1335,15 @@ var BENTO_ACTION_LABELS = {
   // names the thread's latest message as well as all of them.
   function snoozeThread(a) {
     var hex = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : [])[0];
-    var messages = ((a.gmail_messages || {})[hex] || [hex]).map(hexToDecimal).filter(Boolean);
-    var latest = hexToDecimal(a.gmail_latest_message || hex);
-    if (!hex || !latest || !messages.length || !a.wake_ms) {
+    if (!hexToDecimal(hex) || !a.wake_ms) {
       return Promise.resolve({ id: a.id, ok: false, error: "no Gmail thread or wake time to snooze" });
     }
-    var request = { thread: hexToDecimal(hex), messages: messages, latest: latest, wakeMs: a.wake_ms };
-    return sendToGmail(a, "snooze", request, 1).then(function (r) {
-      return { id: a.id, ok: r.ok, error: r.error };
+    return changeThread(a, hex, { add: ["^t_z"], remove: ["^i"] }, function (messages) {
+      var latest = messages.reduce(function (x, m) { return m.ts > x.ts ? m : x; });
+      return sendToGmail(a, "snooze", { thread: hexToDecimal(hex), wakeMs: a.wake_ms,
+        messages: messages.map(function (m) { return hexToDecimal(m.hex); }), latest: hexToDecimal(latest.hex) }, 1);
+    }).then(function (r) {
+      return Object.assign({ id: a.id, ok: r.ok, error: r.error }, r.retry ? { retry: true } : {});
     });
   }
 
@@ -1370,50 +1368,65 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
-  // Apply a label change to the WHOLE Gmail conversation, then prove it (a2821). Bento only stores
-  // some of a thread's messages, and Gmail applies a label change to the message ids NAMED and ignores
-  // the rest -- so an archive over just Bento's stored ids left ^i on the messages it never ingested
-  // (self-sent replies) and the thread stayed in the inbox while Bento reported it archived. So: read
-  // the inbox fresh to get every message id Gmail has for these threads, mutate them all, then re-read
-  // and confirm the change landed on every message. A read failure holds the action (retry) rather
-  // than risk a partial; a confirm miss fails it, so the server never reports done on a partial.
-  function mutateThreads(a, change) {
-    var byThread = a.gmail_messages || {};
-    var hexes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : [])
-      .filter(function (hex) { return hexToDecimal(hex); });
-    if (!hexes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
-    return readGmailList("in:inbox", 0).then(function (before) {
+  // Every message Gmail holds for one thread, wherever the thread is: {ok, error, messages}. Looks in
+  // the minute the thread began, then the minutes of its oldest and newest stored messages (a thread's
+  // first message can be gone), then the inbox. ``messages`` is empty when Gmail shows it nowhere.
+  function readThread(hex, stored) {
+    var ids = dedupe([hex].concat(stored.slice(0, 1), stored.slice(-1)));
+    var queries = ids.map(bentoGmailWindowQuery).filter(Boolean).concat("in:inbox");
+    return queries.reduce(function (chain, query) {
+      return chain.then(function (found) {
+        if (!found.ok || found.messages.length) return found;
+        return readGmailList(query, 0).then(function (read) {
+          return { ok: read.ok, error: read.error,
+            messages: (read.messages || []).filter(function (m) { return m.thread === hex; }) };
+        });
+      });
+    }, Promise.resolve({ ok: true, error: "", messages: [] }));
+  }
+
+  // Change one WHOLE Gmail conversation, then prove it (a2821). Gmail applies a change to the message
+  // ids NAMED and ignores the rest, and answers 200 either way, while Bento stores only some of a
+  // thread's messages. So: read the thread fresh, let ``send(messages)`` change every message it has,
+  // read it again and confirm. A read failure holds the action (retry) rather than risk a partial; a
+  // confirm miss fails it, so the server never reports done on a change Gmail didn't make.
+  function changeThread(a, hex, change, send) {
+    var stored = ((a.gmail_messages || {})[hex] || []).filter(hexToDecimal);
+    return readThread(hex, stored).then(function (before) {
       if (!before.ok) {
-        return { ok: false, retry: true, error: "couldn't read the inbox to target the whole thread: " + before.error };
+        return { ok: false, retry: true, error: "couldn't read the thread to change it: " + before.error };
       }
-      var changes = hexes.map(function (hex) {
-        var full = bentoThreadMessageHexes(before.messages, hex);
-        var stored = Array.isArray(byThread[hex]) && byThread[hex].length ? byThread[hex] : [hex];
-        // Prefer Gmail's current full set; fall back to Bento's stored ids for a thread the inbox read
-        // doesn't carry (already out of the inbox, e.g. an unsnooze or a search-result action).
-        var messages = full.length ? full : stored;
-        return {
-          thread: hexToDecimal(hex),
-          messages: messages.map(hexToDecimal).filter(Boolean),
-          add: change.add,
-          remove: change.remove
-        };
-      }).filter(function (c) { return c.thread && c.messages.length; });
-      if (!changes.length) return { ok: false, error: "no Gmail thread to change" };
-      return sendToGmail(a, "mutate", { changes: changes }, changes.length).then(function (r) {
-        if (!r.ok) return r;
-        return readGmailList("in:inbox", 0).then(function (after) {
+      if (!before.messages.length) return { ok: false, error: "Gmail doesn't show this thread" };
+      return send(before.messages).then(function (sent) {
+        if (!sent.ok) return sent;
+        return readThread(hex, stored).then(function (after) {
           if (!after.ok) {
             return { ok: false, retry: true, error: "couldn't re-read to confirm the change: " + after.error };
           }
-          for (var i = 0; i < hexes.length; i++) {
-            var v = bentoConfirmMutate(hexes[i], change, after.messages);
-            if (!v.ok) return { ok: false, error: v.error };
-          }
-          return { ok: true, error: "" };
+          var named = before.messages.map(function (m) { return m.hex; });
+          var verdict = bentoConfirmMutate(named, change, after.messages);
+          actionDiag({ step: "confirm", action: a.action, named: named.length, found: after.messages.length,
+            confirmed: verdict.ok });
+          return verdict;
         });
       });
     });
+  }
+
+  // Apply a label change to each Gmail thread the action covers, stopping at the first that fails.
+  function mutateThreads(a, change) {
+    var hexes = (Array.isArray(a.gmail_thread_ids) ? a.gmail_thread_ids : []).filter(hexToDecimal);
+    if (!hexes.length) return Promise.resolve({ ok: false, error: "no Gmail thread to change" });
+    return hexes.reduce(function (chain, hex) {
+      return chain.then(function (done) {
+        if (!done.ok) return done;
+        return changeThread(a, hex, change, function (messages) {
+          return sendToGmail(a, "mutate", { changes: [{ thread: hexToDecimal(hex),
+            messages: messages.map(function (m) { return hexToDecimal(m.hex); }),
+            add: change.add, remove: change.remove }] }, 1);
+        });
+      });
+    }, Promise.resolve({ ok: true, error: "" }));
   }
 
   // One /api/ingest row from a parsed sync message, shared by the inbox/sent read and the drafts read
@@ -1464,7 +1477,7 @@ var BENTO_ACTION_LABELS = {
           if (!hex || !threadHex) return;
           ids.push(hex);
           cells.push({ hex: hex, labels: m.labels });
-          messages.push({ thread: threadHex, hex: hex, labels: Array.isArray(m.labels) ? m.labels : [] });
+          messages.push({ thread: threadHex, hex: hex, ts: m.ts, labels: Array.isArray(m.labels) ? m.labels : [] });
           rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
         });
       });
@@ -1877,7 +1890,7 @@ if (typeof module !== "undefined" && module.exports) {
     bodyLanded: bentoBodyLanded,
     gmailSearchHash: bentoGmailSearchHash,
     pickControl: bentoPickControl,
-    threadMessageHexes: bentoThreadMessageHexes,
+    gmailWindowQuery: bentoGmailWindowQuery,
     confirmMutate: bentoConfirmMutate,
     actionLabels: BENTO_ACTION_LABELS
   };

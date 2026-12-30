@@ -417,47 +417,44 @@ test("pickControl: the last text match wins (footer controls sit after per-messa
   assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
 });
 
-const { threadMessageHexes, confirmMutate } = require("../../extension/chrome/content.js");
+const { confirmMutate, gmailWindowQuery } = require("../../extension/chrome/content.js");
 
-// --- threadMessageHexes / confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
+// --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
 // Gmail applies a label change only to the message ids named, so an archive must name EVERY message
-// of the thread (fetched fresh), and the confirm must prove the label is gone from every one.
-const READ = [
-  { thread: "aaa", hex: "m1", labels: ["^i", "^u"] },
-  { thread: "aaa", hex: "m2", labels: ["^i"] },           // a message Bento never stored
-  { thread: "bbb", hex: "m9", labels: ["^i"] },
-];
+// of the thread (fetched fresh), and the confirm must prove the change on every one.
 
-test("threadMessageHexes: every message Gmail holds for the thread, not just the stored ones", () => {
-  assert.deepEqual(threadMessageHexes(READ, "aaa"), ["m1", "m2"]);
-  assert.deepEqual(threadMessageHexes(READ, "zzz"), []);
-  assert.deepEqual(threadMessageHexes(undefined, "aaa"), []);
-});
-
-test("confirmMutate archive: not-done while ANY message still carries ^i", () => {
+test("confirmMutate archive: not done while ANY named message still carries ^i", () => {
   const change = { add: [], remove: ["^i"] };
-  // Only m1 was mutated; m2 still has ^i -> the thread is still in the inbox -> not done.
-  const after = [{ thread: "aaa", hex: "m1", labels: [] }, { thread: "aaa", hex: "m2", labels: ["^i"] }];
-  assert.equal(confirmMutate("aaa", change, after).ok, false);
-  // Whole conversation cleared (archive/trash leave the inbox, so the thread is absent) -> done.
-  assert.equal(confirmMutate("aaa", change, []).ok, true);
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: [] }, { hex: "m2", labels: ["^i"] }]).ok, false);
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: [] }, { hex: "m2", labels: [] }]).ok, true);
 });
 
-test("confirmMutate read: ^u must be gone from every message of the thread", () => {
-  const change = { add: [], remove: ["^u"] };
-  assert.equal(confirmMutate("aaa", change, [{ thread: "aaa", hex: "m1", labels: ["^i"] }]).ok, true);
-  assert.equal(confirmMutate("aaa", change, [{ thread: "aaa", hex: "m1", labels: ["^i", "^u"] }]).ok, false);
+test("confirmMutate: a read that doesn't hold the thread is never a pass", () => {
+  assert.equal(confirmMutate(["m1"], { add: [], remove: ["^i"] }, []).ok, false);
+  assert.equal(confirmMutate(["m1"], { add: ["^t"], remove: [] }, [{ hex: "other", labels: ["^t"] }]).ok, false);
 });
 
-test("confirmMutate star: an added label is confirmed when the thread is still present", () => {
+test("confirmMutate: mail that arrived after the change was sent can't fail it", () => {
+  const after = [{ hex: "m1", labels: [] }, { hex: "new", labels: ["^i", "^u"] }];
+  assert.equal(confirmMutate(["m1"], { add: [], remove: ["^i"] }, after).ok, true);
+});
+
+test("confirmMutate: an added label must be on every received message", () => {
   const change = { add: ["^t"], remove: [] };
-  assert.equal(confirmMutate("aaa", change, [{ thread: "aaa", hex: "m1", labels: ["^i", "^t"] }]).ok, true);
-  assert.equal(confirmMutate("aaa", change, [{ thread: "aaa", hex: "m1", labels: ["^i"] }]).ok, false);
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: ["^t"] }, { hex: "m2", labels: ["^t"] }]).ok, true);
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: ["^t"] }, { hex: "m2", labels: [] }]).ok, false);
 });
 
-test("confirmMutate: an add is trusted when the thread left the inbox read (trash's own label)", () => {
-  // trash removes ^i (thread leaves the inbox read) and adds ^k, which an inbox read can't see;
-  // the removal is proven by absence, and the unseeable add is trusted rather than failed.
-  const change = { add: ["^k"], remove: ["^i", "^t_z"] };
-  assert.equal(confirmMutate("aaa", change, []).ok, true);
+test("confirmMutate: Scott's own sent copy may lack an added label, but not every message", () => {
+  const change = { add: ["^u"], remove: [] };
+  assert.equal(confirmMutate(["m1", "m2"], change, [{ hex: "m1", labels: ["^u"] }, { hex: "m2", labels: ["^f"] }]).ok, true);
+  assert.equal(confirmMutate(["m2"], change, [{ hex: "m2", labels: ["^f"] }]).ok, false);
+});
+
+test("gmailWindowQuery: the minute around the time a Gmail id carries, anywhere", () => {
+  const sec = Math.floor(Number(BigInt("0x1a2c43cf139689bc") >> 20n) / 1000);
+  assert.equal(gmailWindowQuery("1a2c43cf139689bc"), `in:anywhere after:${sec - 60} before:${sec + 60}`);
+  assert.equal(new Date(sec * 1000).getUTCFullYear(), 2026);
+  assert.equal(gmailWindowQuery("not-an-id"), "");
+  assert.equal(gmailWindowQuery(""), "");
 });
