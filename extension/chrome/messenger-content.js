@@ -858,13 +858,20 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
 // All DOM/timing behind ``env`` for unit testing. Counts-only {opened, skippedUnread, restored}.
 function bentoMsgrBackfill(env, maxConvs) {
   var max = maxConvs || 25;
+  // Optional counts-only phase beacon so a backfill that wedges live can be localised to a phase without
+  // reading any conversation (a2795 M22 live hang): 1 enumerate, 2 enumerated, 3 opening, 4 walking, 5 finish.
+  // The last phase the server sees before the tab goes quiet is where it stuck. No-op when env omits it.
+  function phase(code, n) { if (env.phase) env.phase(code, n || 0); }
   return Promise.resolve().then(function () {
     if (env.focused()) return { opened: 0, skippedUnread: 0, restored: false };
     var startCid = env.currentCid(); // where Scott was, to return him there
+    phase(1, 0);
     return Promise.resolve(env.enumerate()).then(function (convs) {
       convs = convs || [];
+      phase(2, convs.length);
       var opened = 0, skippedUnread = 0, i = 0;
       function finish() {
+        phase(5, opened);
         return Promise.resolve(env.restore(startCid)).then(function (restored) {
           return { opened: opened, skippedUnread: skippedUnread, restored: !!restored };
         });
@@ -875,10 +882,12 @@ function bentoMsgrBackfill(env, maxConvs) {
         if (!c || !c.cid) return step();
         if (c.unread) { skippedUnread++; return step(); } // opening marks read -> never touch unread
         if (env.done(c.cid)) return step();
+        phase(3, i);
         return Promise.resolve(env.openConv(c.cid)).then(function (ok) {
           if (!ok) return step(); // the row wouldn't open: skip it, try the next
           opened++;
           env.markDone(c.cid);
+          phase(4, i);
           return Promise.resolve(env.walkBack()).then(function () { return step(); });
         });
       }
@@ -2168,6 +2177,15 @@ function bentoMsgrReactionItem(menu, emoji) {
             if (listEl) listEl.scrollTop = listTop; // restore the list scroll the open-hunt moved
             return r;
           });
+        },
+        // Counts-only phase beacon so a backfill that wedges (a2795 M22 live hang) localises to a phase: the
+        // last phase logged before the tab goes quiet is where it stuck. Codes: 1 enumerate, 2 enumerated,
+        // 3 opening, 4 walking, 5 finish; ``n`` is the conv count / index (a number, never redacted).
+        phase: function (code, n) {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: { type: "messenger-backfill-phase", phase: code, n: n || 0, host: location.host } },
+            function () { void chrome.runtime.lastError; }
+          );
         }
       };
       return bentoMsgrBackfill(env, BACKFILL_MAX_CONVS).then(function (r) {
