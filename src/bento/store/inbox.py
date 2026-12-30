@@ -336,6 +336,26 @@ class InboxMixin(_Base):
             # uses, and with no dynamic SQL.
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_unread (tid TEXT PRIMARY KEY, want INTEGER)")
             self._conn.executemany("INSERT OR REPLACE INTO _slack_unread (tid, want) VALUES (?, ?)", want_by_tid)
+            # Resolve the Bento mark-unread guard ONCE per thread, not per row: a thread whose latest
+            # 'user:unread' stamp is at or after its newest message ts is protected from the clear (its
+            # mark still wins; Slack has shown no activity since). Two grouped aggregates joined, scoped to
+            # the conversations this scrape reports read, so the work is O(rows in those threads), never the
+            # per-row correlated O(k^2) a DM's single thread would otherwise cost.
+            self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_protect (tid TEXT PRIMARY KEY)")
+            self._conn.execute("DELETE FROM _slack_protect")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO _slack_protect (tid)"
+                " SELECT pin.thread_id FROM"
+                " (SELECT thread_id, MAX(unread_changed_at) AS pin_at FROM messages"
+                " WHERE source = 'slack' AND unread_reason = 'user:unread'"
+                " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
+                " GROUP BY thread_id) pin"
+                " JOIN (SELECT thread_id, MAX(COALESCE(NULLIF(ts_utc, ''), received_at)) AS newest"
+                " FROM messages WHERE source = 'slack'"
+                " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
+                " GROUP BY thread_id) latest ON latest.thread_id = pin.thread_id"
+                " WHERE pin.pin_at >= latest.newest"
+            )
             lit = self._conn.execute(
                 "UPDATE messages SET unread = 1 WHERE source = 'slack' AND unread <> 1"
                 " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 1)"
@@ -343,17 +363,10 @@ class InboxMixin(_Base):
             cleared = self._conn.execute(
                 "UPDATE messages SET unread = 0 WHERE source = 'slack' AND unread <> 0"
                 " AND thread_id IN (SELECT tid FROM _slack_unread WHERE want = 0)"
-                # Keep a Bento mark-unread lit until Slack shows NEW activity past the mark: protect the
-                # thread while a 'user:unread' row's stamp is at or after the thread's newest message ts.
-                " AND NOT EXISTS ("
-                " SELECT 1 FROM messages p WHERE p.thread_id = messages.thread_id"
-                " AND p.source = 'slack' AND p.unread_reason = 'user:unread'"
-                " AND p.unread_changed_at >= ("
-                " SELECT MAX(COALESCE(NULLIF(n.ts_utc, ''), n.received_at))"
-                " FROM messages n WHERE n.thread_id = messages.thread_id AND n.source = 'slack')"
-                ")"
+                " AND thread_id NOT IN (SELECT tid FROM _slack_protect)"
             ).rowcount
             self._conn.execute("DELETE FROM _slack_unread")
+            self._conn.execute("DELETE FROM _slack_protect")
             self._conn.commit()
         return (lit, cleared)
 
