@@ -15,9 +15,10 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``mail`` is [{thread, hex, labels, email, ts}] (hex ids). ``find(query, message)`` says what a search
 // matches; Gmail returns every message of a matching thread. ``more`` is the flag it puts on the list.
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
-// do nothing, and ``status`` is how it answers one. Gmail refuses every list request after ``readsUntil``. ``catalog`` is its answer to a request for the label list.
+// do nothing, and ``status`` is how it answers one (0: it can't be reached). Gmail refuses every list request after
+// ``readsUntil``. ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
 function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity }) {
-  const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0 };
+  const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [] };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
     Object.assign(row, { 0: "msg-f:" + dec(m.hex), 1: [1, m.email || "a@example.com", ""], 6: m.ts || 1, 9: "", 10: m.labels.slice(), 55: m.hex });
@@ -78,7 +79,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
         else applyChange(payload);
         this.responseText = catalog;
       }
-      if (this.onload) setImmediate(() => this.onload());
+      if (this.onload) setImmediate(() => (this.status ? this.onload() : this.onerror()));
     },
   });
   const heard = [];
@@ -90,7 +91,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
     location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", hash: "#inbox" },
     addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
     removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
-    chrome: { runtime: { lastError: null, sendMessage() {}, onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
+    chrome: { runtime: { lastError: null, sendMessage: (message) => page.told.push(plain(message)), onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
   });
   context.window = context;
   context.postMessage = (data) => setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
@@ -238,6 +239,46 @@ test("a conversation Gmail doesn't show, or can't be asked about, is not changed
   const silent = gmailPage({ mail: [filed(T, "^i")], find: () => { throw new Error("no answer"); } });
   const unread = await silent.act(star);
   assert.deepEqual([unread.ok, unread.retry, silent.changes], [false, true, []]); // tried again later
+});
+
+test("no answer from Gmail to a change holds it; a refusal still fails it (a2832)", async () => {
+  const actions = [{ action: "archive" }, { action: "snooze", wake_ms: 4102444800000 }];
+  for (const action of actions) {
+    for (const [status, retry] of [[0, true], [400, undefined]]) {
+      const page = gmailPage({ mail: conversation("^i"), find: () => true, status });
+      const done = await page.act({ ...action, gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } });
+      assert.deepEqual([done.ok, done.retry], [false, retry], action.action + " " + status);
+      assert.deepEqual(done.gmail_labels.before[M1], ["^i"]); // what Gmail showed first is kept either way
+    }
+  }
+});
+
+test("a label Gmail couldn't be asked about holds its change; one Gmail doesn't have fails it (a2832)", async () => {
+  const label = { action: "relabel", gmail_thread_ids: [T], add_labels: ["Plans"], remove_labels: [] };
+  const silent = gmailPage({ mail: conversation("^i"), find: () => { throw new Error("no answer"); } });
+  const unknown = gmailPage({ mail: conversation("^i"), find: () => false });
+  assert.deepEqual([(await silent.act(label)).retry, (await unknown.act(label)).retry], [true, undefined]);
+});
+
+test("each conversation of a batch is reported as it lands, with the action it was for (a2832)", async () => {
+  const mail = [{ thread: T, hex: M1, labels: ["^i"] }, { thread: REPLY, hex: REPLY, labels: ["^i"] }];
+  const page = gmailPage({ mail, find: () => true });
+  const actions = [{ id: 1, action: "archive", gmail_thread_ids: [T], turn: 4 }, { id: 2, action: "star", gmail_thread_ids: [REPLY] },
+    { id: 3, action: "read", gmail_thread_ids: [T] }];
+  const { results } = await page.ask({ type: "BENTO_APPLY_ACTIONS", batch: "b1", actions });
+  const told = page.told.filter((m) => m.type === "BENTO_ACTIONS_DONE");
+  assert.deepEqual(told.map((m) => [m.batch, m.done.map((d) => d.action)]), [["b1", [actions[0], actions[2]]], ["b1", [actions[1]]]]);
+  assert.deepEqual(told.flatMap((m) => m.done.map((d) => d.result)), results);
+  assert.deepEqual(told[0].done[0].result.gmail_labels, { before: { [M1]: ["^i"] }, after: { [M1]: [] } });
+  assert.ok(results.every((r) => r.ok));
+});
+
+test("one conversation that goes wrong unexpectedly is held, and the rest of the batch still lands (a2832)", async () => {
+  const page = gmailPage({ mail: [{ thread: REPLY, hex: REPLY, labels: ["^i"] }], find: () => true });
+  const broken = { id: 1, action: "archive", gmail_thread_ids: [T], gmail_messages: { [T]: 5 } };
+  const { results } = await page.ask({ type: "BENTO_APPLY_ACTIONS", batch: "b1", actions: [broken, { id: 2, action: "star", gmail_thread_ids: [REPLY] }] });
+  assert.deepEqual(results.map((r) => [r.id, r.ok, !!r.retry]), [[1, false, true], [2, true, false]]);
+  assert.deepEqual(page.told.filter((m) => m.diag && m.diag.step === "group-failed").map((m) => [m.diag.action, m.diag.count]), [["archive", 1]]);
 });
 
 test("a message missing from a list that was cut off is left undecided, not put in no folder", async () => {

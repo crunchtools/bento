@@ -665,11 +665,27 @@ function requestQuickSweep() {
 
 // --- Action mirroring ------------------------------------------------------------------
 
-let draining = false;
+// Work that never runs twice at once -> whether it was asked for again while running.
+const underWay = new Map();
 
-// Apply one chunk of actions in the tab and POST the per-action outcome to the server. A report network
-// error is swallowed: the actions stay 'sent' and the next drain re-reports after the server's reclaim
-// window, so a dropped report is never a lost action.
+// Run ``work``, or if it is running already, once more when it ends: what was queued in the meantime may have
+// come too late for this run, and would otherwise wait for the next alarm. It is marked as running before
+// anything is awaited, since every open tab relays the same Refresh within a moment.
+async function oneAtATime(work) {
+  if (underWay.has(work)) {
+    underWay.set(work, true);
+    return;
+  }
+  try {
+    do {
+      underWay.set(work, false);
+      await work();
+    } while (underWay.get(work));
+  } finally {
+    underWay.delete(work);
+  }
+}
+
 // POST per-action outcomes to the server. Best-effort: a dropped report leaves the actions 'sent' and the
 // next drain re-reports them after the server's reclaim window, so there is nothing to recover here. Shared
 // by the row-menu apply path, the Messenger react path and the sends (their own ``path``; one never reported
@@ -686,17 +702,18 @@ async function reportActionResults(results, path) {
   }
 }
 
-async function applyAndReport(tabId, chunk, holdOnNoResponse) {
-  await reportActionResults(await sendApply(tabId, chunk, holdOnNoResponse));
+// Gmail's reports go one after another, so a hold can never overtake the word that the change worked.
+let gmailReports = Promise.resolve();
+function reportGmailResults(results) {
+  if (results.length) gmailReports = gmailReports.then(() => reportActionResults(results));
+  return gmailReports;
 }
 
 // Apply the queued actions for one account inside its open tab, then report the per-action outcome to the
-// server (a failure there is rolled back in Bento). The Messages mirror (``holdOnNoResponse``) applies and
-// reports ONE action at a time: each probe can take a few seconds (scrolling to an off-screen conversation,
-// opening a menu), so a whole-batch send would blow a single timeout across all of them and strand the lot
-// in 'sent'. One-at-a-time means a slow action only times out itself, and each result streams back as it
-// lands. Gmail keeps its single whole-batch send.
-async function applyForAccount(tabId, address, holdOnNoResponse = false) {
+// server. The Messages mirror (``oneByOne``) applies and reports ONE action at a time: each probe can take a few
+// seconds (scrolling to an off-screen conversation, opening a menu), so a slow action only times out itself.
+// Gmail gets the whole batch, to change a conversation's label and place together, and reports as it goes.
+async function applyForAccount(tabId, address, oneByOne = false) {
   let actions = [];
   try {
     const res = await bentoFetch(
@@ -716,14 +733,11 @@ async function applyForAccount(tabId, address, holdOnNoResponse = false) {
   const rest = actions.filter((a) => a.action !== "react");
   for (const react of reacts) await reportActionResults(await sendReact(tabId, react));
   if (!rest.length) return;
-  if (holdOnNoResponse) {
-    // The Messages mirror applies and reports ONE action at a time (each probe can take seconds; a whole-
-    // batch timeout would strand the lot in 'sent'). A transport miss comes back retry:true, held not failed.
-    for (const action of rest) await applyAndReport(tabId, [action], true);
+  if (!oneByOne) {
+    await applyInGmail(tabId, rest);
     return;
   }
-  // Gmail, and the Messenger row-menu actions: one whole-batch apply-and-report.
-  await applyAndReport(tabId, rest, false);
+  for (const action of rest) await reportActionResults(await sendApply(tabId, [action]));
 }
 
 // The conversation id out of a Messenger thread_id ("messenger:<cid>" -> "<cid>").
@@ -841,11 +855,11 @@ async function drainMessengerActions(address) {
     } else {
       // Hold on a transport miss (like the Messages mirror): a dry-run or a reload race must not fail-and-
       // roll-back a Messenger write on a dropped reply.
-      let results = await sendApply(tabId, [action], true);
+      let results = await sendApply(tabId, [action]);
       if (action.action === "unarchive" && results[0].error === NO_TAB_ANSWER) {
         // Going to the Archived list reloaded the page and lost the request: ask the page that loaded.
         await injectMessenger(tabId);
-        results = await sendApply(tabId, [action], true);
+        results = await sendApply(tabId, [action]);
       }
       await reportActionResults(results);
     }
@@ -896,20 +910,13 @@ function sendReact(tabId, action) {
 }
 
 // Ask the tab's content script to apply the actions; resolve its per-action results. A transport miss
-// -- no content script answered (``chrome.runtime.lastError``), a malformed reply, or a timeout --
-// means NOTHING was applied. With ``holdOnNoResponse`` (the Messages mirror) those actions come back
-// retry:true, so the server HOLDS them with a backoff instead of spending a terminal try: a stale tab,
-// a reload-timing race, or a dry-run never burns an action toward failed-and-rolled-back on a transport
-// error. Gmail keeps its existing behaviour (holdOnNoResponse false): a miss fails the action so Bento
-// rolls back rather than drifting ahead of Gmail.
-function sendApply(tabId, actions, holdOnNoResponse = false) {
+// -- no content script answered (``chrome.runtime.lastError``), a malformed reply, or a timeout -- comes back
+// retry:true, so the server HOLDS those actions with a backoff instead of spending a terminal try: a stale tab,
+// a reload-timing race, or a dry-run never burns an action toward failed-and-rolled-back on a transport error.
+function sendApply(tabId, actions) {
   return new Promise((resolve) => {
     let done = false;
-    function missAll(reason) {
-      return actions.map((a) => holdOnNoResponse
-        ? { id: a.id, ok: false, retry: true, error: reason }
-        : { id: a.id, ok: false, error: reason });
-    }
+    const missAll = (reason) => heldResults(actions, reason);
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
@@ -938,13 +945,72 @@ function sendApply(tabId, actions, holdOnNoResponse = false) {
   });
 }
 
-// Mirror every account's queued actions into Gmail, in that account's open Gmail tab. Cheap when
-// idle: the pending-accounts probe touches no tab unless something is queued.
-async function drainActions() {
-  if (draining) {
-    workerDiag("action-drain", { step: "busy" });
-    return;
+function heldResults(actions, reason) {
+  return actions.map((a) => ({ id: a.id, ok: false, retry: true, error: reason }));
+}
+
+// The Gmail batches still being applied: batch -> {waiting: the actions not heard about, by id; heard}.
+const gmailBatches = new Map();
+let gmailBatchCount = 0;
+
+// Have a Gmail tab apply a batch. It says how each conversation went as soon as it knows (BENTO_ACTIONS_DONE,
+// below), so a page that is reloaded or slow halfway through loses only what it hadn't got to. That is held, not
+// failed: Gmail may well have made the change, and the next try finds out. Resolves once all of it is reported.
+async function applyInGmail(tabId, actions) {
+  gmailBatchCount += 1;
+  const batch = WORKER_STARTED + "-" + gmailBatchCount; // never the same as one from before a worker restart
+  const waiting = new Map(actions.map((a) => [a.id, a]));
+  await new Promise((resolve) => {
+    let timer;
+    const close = (results) => {
+      clearTimeout(timer);
+      gmailBatches.delete(batch);
+      resolve(reportGmailResults(results));
+    };
+    const miss = (reason) => close(heldResults([...waiting.values()], reason));
+    const heard = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => miss("waiting: Gmail hasn't answered yet"),
+        ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS * waiting.size);
+    };
+    gmailBatches.set(batch, { waiting: waiting, heard: heard });
+    heard();
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "BENTO_APPLY_ACTIONS", batch: batch, actions: actions }, (resp) => {
+        const results = !chrome.runtime.lastError && resp && Array.isArray(resp.results) ? resp.results : [];
+        const last = results.filter((r) => waiting.has(r.id));
+        last.forEach((r) => waiting.delete(r.id)); // an action the answer leaves out is held like one not answered
+        close(last.concat(heldResults([...waiting.values()], "waiting: the Gmail tab didn't answer")));
+      });
+    } catch (err) {
+      miss("waiting: the Gmail tab didn't answer");
+    }
+  });
+}
+
+// How one Gmail conversation went: ``done`` pairs each action as it was handed out with its result. Once the
+// worker has given up on the batch, or been restarted, the action is held and may be under way again, so all that
+// still counts is that it worked.
+chrome.runtime.onMessage.addListener(function (message) {
+  if (!message || message.type !== "BENTO_ACTIONS_DONE") return undefined;
+  const open = gmailBatches.get(message.batch);
+  const counted = message.done.filter(({ result }) => open || result.ok);
+  if (open) {
+    counted.forEach(({ action }) => open.waiting.delete(action.id));
+    open.heard();
   }
+  reportGmailResults(counted.map(({ result }) => result));
+  return undefined;
+});
+
+// Mirror every account's queued actions into the tabs that can carry them out.
+async function drainActions() {
+  if (underWay.has(drainActionsOnce)) workerDiag("action-drain", { step: "busy" });
+  return oneAtATime(drainActionsOnce);
+}
+
+// Cheap when idle: the pending-accounts probe touches no tab unless something is queued.
+async function drainActionsOnce() {
   let accounts = [];
   try {
     const res = await bentoFetch(ACTIONS_PENDING_ACCOUNTS_PATH);
@@ -956,7 +1022,6 @@ async function drainActions() {
   }
   workerDiag("action-drain", { step: "accounts", count: accounts.length });
   if (!accounts.length) return;
-  draining = true;
   try {
     // Gmail accounts drain in their own signed-in Gmail tabs; the Messages and Messenger accounts drain in
     // the tab Scott already has open (their own apply path). A skipped account's actions stay queued (held), never fetched, so a
@@ -973,8 +1038,7 @@ async function drainActions() {
     if (accounts.includes(MESSAGES_ACCOUNT)) {
       // Route to a Messages tab that answers a ping, so a stale pre-reload tab never swallows the batch.
       // None answering (no tab open, or only a stale one) -> skip: the actions stay queued and held,
-      // never fetched, never failed (the hold contract). holdOnNoResponse keeps a late transport miss a
-      // hold too, so the mirror -- and a dry-run above all -- is never failed by a dropped reply.
+      // never fetched, never failed (the hold contract).
       const msgTab = (await findMessagesTab()).id;
       if (msgTab !== undefined) await applyForAccount(msgTab, MESSAGES_ACCOUNT, true);
     }
@@ -991,8 +1055,6 @@ async function drainActions() {
     }
   } catch (err) {
     console.warn("Bento: action drain failed", err);
-  } finally {
-    draining = false;
   }
 }
 
@@ -1004,8 +1066,6 @@ async function drainActions() {
 // probe opens a tab only when there's work, then we pull one small batch, fetch each via the om
 // endpoint IN that account's tab, and post the source back. The server drops a row off the
 // worklist the instant its body lands, so this is naturally resumable and newest-first.
-
-let backfillingBodies = false;
 
 // Ask the tab's content script to fetch source for one batch; resolve {bodies, attempted,
 // rateLimited}. A missing tab or timeout resolves empty with rateLimited false (so a mere dropped
@@ -1098,8 +1158,12 @@ async function backfillForAccount(tabId, address) {
 // One pass of the backfill: find accounts with bodyless mail, open each account's tab once, fill a
 // batch. Cheap when idle -- the probe opens no tab unless something needs a body. Honours a
 // back-off window set after a 429 / empty run so we never hammer Gmail under pushback.
+// Asked for again during a pass, it does not run twice: one batch an alarm is as fast as Gmail should be read.
 async function drainBodies() {
-  if (backfillingBodies) return;
+  if (!underWay.has(drainBodiesOnce)) await oneAtATime(drainBodiesOnce);
+}
+
+async function drainBodiesOnce() {
   const { bentoBodyBackoffUntil = 0 } = await chrome.storage.session.get("bentoBodyBackoffUntil");
   if (Date.now() < bentoBodyBackoffUntil) return;
   let accounts = [];
@@ -1112,7 +1176,6 @@ async function drainBodies() {
     return;
   }
   if (!accounts.length) return;
-  backfillingBodies = true;
   try {
     const tabs = await openGmailTabs();
     for (const address of accounts) {
@@ -1126,8 +1189,6 @@ async function drainBodies() {
     }
   } catch (err) {
     console.warn("Bento: body backfill failed", err);
-  } finally {
-    backfillingBodies = false;
   }
 }
 
@@ -1137,7 +1198,6 @@ async function drainBodies() {
 // never handed out) until they go through Gmail's own send request like every other Gmail change;
 // the compose and reply tabs that used to send them are gone.
 
-let sendingDrafts = false;
 let savingGmailDrafts = false;
 
 // Trigger the Slack web-API backfill in an open Slack tab (best-effort, fire-and-forget). The
@@ -1169,6 +1229,12 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   sendResponse({ ok: true });
 });
 
+// Whether an answer says Send may have been pressed with nothing to confirm it: true, or left out of the report. The
+// server then asks Scott to look first and never sends it again by itself.
+function maybeSent(answer) {
+  return answer.maybe_sent === true || undefined;
+}
+
 // Send one draft through a Messenger tab, which verifies the conversation and that the composer cleared. A tab
 // that is loading loses the request or its answer. If the words were never typed it is asked once more, with the
 // scripts injected, and then the draft waits; once they may have gone, it is never sent again on its own.
@@ -1184,7 +1250,7 @@ async function sendMessengerDraft(tabId, draft) {
     await injectMessenger(tabId); // still loading: the question below finds nobody, and the draft waits
     reply = await ask();
   }
-  if (reply) return { ok: !!reply.ok, retry: !!reply.retry, error: reply.error || "" };
+  if (reply) return { ok: !!reply.ok, retry: !!reply.retry, error: reply.error || "", maybe_sent: maybeSent(reply) };
   return typedDrafts.has(draft.id)
     ? { ok: false, error: "no answer from Messenger; check it before sending again" }
     : { ok: false, retry: true, error: "waiting for the Messenger tab to load" };
@@ -1312,7 +1378,7 @@ async function slackSendViaTab(tabId, draft, deadline) {
   if (answer.absent) return { ok: false, error: "Slack tab unreachable; nothing was sent" };
   const resp = answer.resp;
   if (!resp) return { ok: false, error: "no answer from the Slack tab; check Slack before retrying" };
-  return { ok: !!resp.ok, error: resp.error || "", diag: resp.diag };
+  return { ok: !!resp.ok, error: resp.error || "", diag: resp.diag, maybe_sent: maybeSent(resp) };
 }
 
 // Send one Slack draft (best-effort, verifies, fails safe). Bento opens the draft's conversation in the
@@ -1355,7 +1421,7 @@ async function sendOnSlackTab(draft, visit) {
   };
   const finish = (r) => {
     workerDiag("slack-send", Object.assign(diag, r.diag));
-    return { ok: r.ok, error: r.error || "", retry: false };
+    return { ok: r.ok, error: r.error || "", retry: false, maybe_sent: maybeSent(r) };
   };
   const deadline = Date.now() + SLACK_SEND_TIMEOUT_MS; // finding the tab counts too
   const conv = draft.slack_conv_id || "";
@@ -1534,22 +1600,40 @@ function tabUrl(tabId) {
   });
 }
 
+// The Gmail sends under way: attempt -> whether its tab has said it is about to press Send.
+const gmailSends = new Map();
+let gmailSendCount = 0;
+
+// A Gmail tab asks before it presses Send. The answer is no once the worker has given up on that attempt, or has
+// been restarted since: the message is then back in the queue, and pressing would send it twice.
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_GMAIL_PRESSING") return undefined;
+  const going = gmailSends.has(message.attempt);
+  if (going) gmailSends.set(message.attempt, true);
+  sendResponse({ ok: going });
+  return undefined;
+});
+
 // Send one Gmail draft through that account's already-open Gmail tab (never a new tab), driving
-// Gmail's own compose. Resolves {ok, retry, error}; retry means the tab was busy and nothing was sent.
-function sendGmailInTab(tabId, draft) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      resolve({ ok: false, error: "no answer from the Gmail tab; check Sent before retrying" });
-    }, GMAIL_SEND_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_GMAIL", draft: draft }, (resp) => {
-      clearTimeout(timer);
-      if (chrome.runtime.lastError || !resp) {
-        resolve({ ok: false, error: "no response from the Gmail tab; check Sent before retrying" });
-        return;
-      }
-      resolve({ ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "", copy_gone: !!resp.copy_gone });
+// Gmail's own compose. Resolves {ok, retry, error, maybe_sent}; retry means nothing was sent and it can wait for a
+// better moment, maybe_sent that Send may have been pressed and Scott has to look.
+async function sendGmailInTab(tabId, draft) {
+  gmailSendCount += 1;
+  const attempt = WORKER_STARTED + "-" + gmailSendCount;
+  gmailSends.set(attempt, false);
+  const resp = await within(GMAIL_SEND_TIMEOUT_MS, null, (done) => {
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_GMAIL", attempt: attempt, draft: draft }, (answer) => {
+      done(chrome.runtime.lastError ? null : answer);
     });
   });
+  const pressing = gmailSends.get(attempt);
+  gmailSends.delete(attempt);
+  if (resp) {
+    return { ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "", copy_gone: !!resp.copy_gone, maybe_sent: maybeSent(resp) };
+  }
+  return pressing
+    ? { ok: false, maybe_sent: true, error: "no answer from the Gmail tab; check Sent before retrying" }
+    : { ok: false, retry: true, error: "waiting for the Gmail tab to load" };
 }
 
 // Whether an account is switched on in Bento's Settings: "On", "Off", or "BentoDown" when it can't be asked.
@@ -1622,23 +1706,19 @@ function bringForward(tabId) {
 
 // Have the open Google Messages tab put a text in the right conversation's box, then bring that tab forward for
 // Scott to press Send: the page takes that press only from a person, so Bento never makes it (a2819). No tab is
-// opened for it (#46). Returns null when there is nothing more to report here (it waits for him, and the tab reports
-// the outcome later, below; or the tab never answered, reported at once), or why it couldn't be prepared. Longer than the tab's own worst case, so a timeout means the tab died on the way.
+// opened for it (#46). Returns null while it waits for him (the tab reports the outcome later, below), or why it
+// couldn't be prepared. Longer than the tab's own worst case, so a timeout means the tab died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
-  const unsure = { ok: false, error: "no answer from Google Messages; check it before trying again" };
+  // The words may be in the box by then, with him free to press Send.
+  const unsure = { ok: false, maybe_sent: true, error: "no answer from Google Messages; check it before trying again" };
   const reply = await within(MESSAGES_PREPARE_TIMEOUT_MS, unsure, (done) => {
     chrome.tabs.sendMessage(tabId, { type: "BENTO_PREPARE_MESSAGES", draft: draft }, (answer) => {
       done(chrome.runtime.lastError || !answer ? unsure : answer);
     });
   });
-  if (reply === unsure) {
-    // The words may be in the box, with him free to press Send: say so, so nothing sends them a second time.
-    await reportActionResults([{ id: draft.id, ok: false, retry: false, maybe_sent: true, error: unsure.error }], SENDS_REPORT_PATH);
-    return null;
-  }
   if (!reply.ok) return reply;
   bringForward(tabId);
   return null;
@@ -1647,9 +1727,8 @@ async function prepareMessagesDraft(draft) {
 // What became of a text once it was waiting for his press.
 chrome.runtime.onMessage.addListener(function (message, sender) {
   if (!message || message.type !== "BENTO_TEXT_OUTCOME" || !sender.tab) return undefined;
-  const outcome = { id: message.id, ok: message.ok === true, retry: false, error: message.error };
-  if (message.maybe_sent === true) outcome.maybe_sent = true; // he may have pressed Send: Bento must not send it again
-  reportActionResults([outcome], SENDS_REPORT_PATH);
+  reportActionResults([{ id: message.id, ok: message.ok === true, retry: false, error: message.error,
+    maybe_sent: maybeSent(message) }], SENDS_REPORT_PATH);
   return undefined;
 });
 
@@ -1673,7 +1752,10 @@ chrome.runtime.onMessage.addListener(function (message) {
 // Drain queued sends: Slack through the open Slack tab's composer, Gmail through the account's
 // open Gmail tab. A Gmail account with no open tab is not asked for its sends, so they stay queued.
 async function drainSends() {
-  if (sendingDrafts) return;
+  return oneAtATime(drainSendsOnce);
+}
+
+async function drainSendsOnce() {
   let accounts = [];
   try {
     const res = await bentoFetch(SENDS_PENDING_ACCOUNTS_PATH);
@@ -1684,7 +1766,6 @@ async function drainSends() {
     return;
   }
   if (!accounts.length) return;
-  sendingDrafts = true;
   // A Gmail send that lands means the thread has a new (sent) message Bento hasn't ingested; until it
   // does, the thread sorts by its older messages and an action on it can miss the sent message (a2821).
   // Pull the inbox once after the drain so the sent message is ingested -- fixing ordering and
@@ -1738,15 +1819,14 @@ async function drainSends() {
           // Fail it explicitly instead -- a terminal failure (no retry), matching the greyed-out UI.
           r = { ok: false, retry: false, error: "sending isn't supported for this account yet" };
         }
-        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error, copy_gone: !!r.copy_gone });
+        results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error, copy_gone: !!r.copy_gone,
+          maybe_sent: maybeSent(r) });
       }
       if (gmailTabs.has(address) && results.some((r) => r.ok && !r.retry)) sweepAfterGmailSend = true;
       if (results.length) await reportActionResults(results, SENDS_REPORT_PATH);
     }
   } catch (err) {
     console.warn("Bento: send drain failed", err);
-  } finally {
-    sendingDrafts = false;
   }
   // syncInboxes queues behind any read in progress (pendingFullSweep), so this is safe after the drain.
   if (sweepAfterGmailSend) syncInboxes(true);
@@ -1816,7 +1896,7 @@ function requestScrape(manual) {
       const url = tab.url || "";
       let files;
       if (/app\.slack\.com/.test(url)) {
-        files = ["common.js", "slack-content.js"];
+        files = ["common.js", "slack-content.js", "slack-api.js"];
       } else if (/messages\.google\.com/.test(url)) {
         files = ["common.js", "messages-content.js"];
       } else if (/messenger\.com/.test(url)) {
@@ -1853,9 +1933,8 @@ function requestScrape(manual) {
 // A content script has scraped a batch: POST it to Bento.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_BATCH") return;
-  // A Messages tab hears back only once Bento has answered, so it can re-send a batch that was lost and
-  // its history walk marks a conversation collected only when it is stored. Other sources don't wait.
-  const waits = message.source === "messages";
+  // The tab hears back only once Bento has answered, so it can re-send a batch that was lost, and the Messages
+  // history walk marks a conversation collected only when it is stored.
   const payload = {
     account: message.account || "",
     account_name: message.account_name || "",
@@ -1882,7 +1961,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       const newRows =
         result && typeof result.new === "number" ? result.new : 0;
       // Quiet feedback for automatic syncs: flash the count on the badge.
-      if (waits) sendResponse({ ok: true, stored: stored });
+      sendResponse({ ok: true, stored: stored });
       showBadge(String(stored), BADGE_OK_COLOR);
       setTimeout(function () {
         chrome.action.setBadgeText({ text: "" });
@@ -1905,7 +1984,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     .catch(function (err) {
       // Surface the outage: a persistent badge mark, plus a notification only
       // when the user asked for this sync. Not a silent swallow.
-      if (waits) sendResponse({ ok: false });
+      sendResponse({ ok: false });
       showBadge("!", BADGE_ERR_COLOR);
       if (message.manual) {
         notify(
@@ -1914,8 +1993,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         );
       }
     });
-  if (!waits) sendResponse({ ok: true });
-  return waits; // true keeps the channel open for the late answer
+  return true; // keeps the channel open for the late answer
 });
 
 // ik recovery: the content script runs in the ISOLATED world and cannot read the

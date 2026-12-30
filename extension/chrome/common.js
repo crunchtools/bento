@@ -58,15 +58,16 @@ function planAfterPoll(pollResult, hostname) {
 // chained setTimeout (chain depth >= 5) in a background tab hidden over 5 minutes to about once a MINUTE, which
 // stretched the chat backfill's poll loops to tens of minutes and wedged it (a2795 M22). The worker is not
 // tab-throttled, so it replies after its OWN setTimeout(ms) and the wait runs at real wall-clock time even while
-// this tab is throttled. Any content script's background poll loop (Messenger today; Messages, Slack, LinkedIn as
-// they adopt it) should pace with this instead of setTimeout. Falls back to a page timer only when the worker
-// channel is unavailable, so a wait never hangs. Module-scope (not in the IIFE) so node:test can cover it.
+// this tab is throttled. Any content script's background poll loop should pace with this instead of setTimeout.
+// Falls back to a page timer when the worker can't be reached or goes away before it answers: the wait still takes
+// its time, or whatever it was giving the page to do would be judged at once and called undone. Module-scope (not
+// in the IIFE) so node:test can cover it.
 function bgTick(ms) {
   return new Promise(function (resolve) {
     try {
       chrome.runtime.sendMessage({ type: "BENTO_BG_TICK", ms: ms }, function () {
-        void chrome.runtime.lastError; // the worker replied (or the channel closed); either way the wait is over
-        resolve();
+        if (chrome.runtime.lastError) setTimeout(resolve, ms);
+        else resolve();
       });
     } catch (e) {
       void e;
@@ -264,6 +265,8 @@ if (typeof module !== "undefined" && module.exports) {
   var orphaned = false;
 
   var MAX_ROWS = 200;
+  var FETCHED_MAX_CHARS = 32 * 1024 * 1024;
+  var FETCHED_MAX_ROWS = 5 * MAX_ROWS;
   var OBSERVER_DEBOUNCE_MS = 600;
 
   // Phone-refresh long-poll held by the content script (see file header). The extension's
@@ -319,6 +322,22 @@ if (typeof module !== "undefined" && module.exports) {
   // new/changed messages only. It mutates the rows in place and must resolve.
   function start(source, scrapeAll, enrich) {
     var seen = Object.create(null);
+    // The full source already asked of Gmail for rows Bento then didn't store, by signature ("" when it gave none), so
+    // that sending them again doesn't ask again: Gmail locks an account that asks too much. Dropped at the next batch
+    // Bento stores. While Bento stays down, sources past FETCHED_MAX_CHARS are let go: those rows go without, and
+    // Bento asks for their source itself later. Past FETCHED_MAX_ROWS the oldest row goes altogether.
+    var fetched = new Map();
+    var fetchedChars = 0;
+    function keepFetched(sig, eml) {
+      if (fetched.has(sig)) return;
+      var kept = fetchedChars + eml.length <= FETCHED_MAX_CHARS ? eml : "";
+      fetched.set(sig, kept);
+      fetchedChars += kept.length;
+      if (fetched.size <= FETCHED_MAX_ROWS) return;
+      var oldest = fetched.keys().next().value;
+      fetchedChars -= fetched.get(oldest).length;
+      fetched.delete(oldest);
+    }
     var debounceTimer = null;
     var observer = null;
     var stopped = false;
@@ -375,12 +394,17 @@ if (typeof module !== "undefined" && module.exports) {
       // empty inbox.
       var scraped = scrapeAll();
       var fresh = [];
+      var bare = []; // the fresh rows nothing has been fetched for yet
       var drawn = Object.create(null); // key -> the states it is drawn in on this pass; two at once is no change
       for (var i = 0; i < scraped.messages.length; i++) {
         var sig = rowSignature(source, scraped.messages[i]);
         var key = seenKey(source, scraped.messages[i]);
         var states = drawn[key] || (drawn[key] = Object.create(null));
-        if (forceAll || !(states[sig] || (seen[key] && seen[key][sig]))) fresh.push(scraped.messages[i]);
+        if (forceAll || !(states[sig] || (seen[key] && seen[key][sig]))) {
+          fresh.push(scraped.messages[i]);
+          if (fetched.has(sig)) scraped.messages[i].eml = fetched.get(sig);
+          else bare.push(scraped.messages[i]);
+        }
         states[sig] = true;
       }
       Object.assign(seen, drawn);
@@ -410,10 +434,16 @@ if (typeof module !== "undefined" && module.exports) {
           function (reply) {
             // Reading lastError clears the "no response" warning.
             void chrome.runtime.lastError;
-            // The batch was lost (Bento down or refusing): forget it was sent, so the next pass re-sends it.
-            // A Messages batch is answered only once stored, so there no answer means lost too (a2819).
-            if ((reply && reply.ok === false) || (!reply && (source === "messages" || source === "linkedin"))) {
-              fresh.forEach(function (row) { delete seen[seenKey(source, row)]; });
+            // The worker answers only once Bento has stored the batch. Anything else, no answer included, means it was
+            // lost (Bento down or refusing): forget it was sent, so the next pass re-sends it.
+            if (reply && reply.ok === true) {
+              fetched.clear();
+              fetchedChars = 0;
+            } else {
+              fresh.forEach(function (row) {
+                delete seen[seenKey(source, row)];
+                if (source === "gmail" && !forceAll) keepFetched(rowSignature(source, row), row.eml);
+              });
             }
             if (onStored) onStored(!!reply && reply.ok === true && reply.stored === fresh.length);
           }
@@ -423,8 +453,8 @@ if (typeof module !== "undefined" && module.exports) {
       // Enrich the fresh rows (if the source asked for it) before sending; send
       // regardless of enrich success so a failed enrichment never drops a batch.
       // A forceAll (sweep) send skips enrichment -- see syncNow's note.
-      if (enrich && fresh.length && (!forceAll || withExtras)) {
-        enrich(fresh).then(send, send);
+      if (enrich && bare.length && (!forceAll || withExtras)) {
+        enrich(bare).then(send, send);
       } else {
         send();
       }
