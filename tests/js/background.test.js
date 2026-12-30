@@ -360,7 +360,7 @@ test("pickMessengerTab: a row action prefers the row, else any grid tab (it scro
 
 // A worker whose send endpoints answer from `accounts` and `sendsByAccount`, records the results
 // POSTed to /api/sends/report, and routes a Slack send to a fake Slack tab. Guards the drainSends
-// routing: a non-Slack, non-Gmail account must fail explicitly, never fall through to the Slack
+// routing: an account with no sender must fail explicitly, never fall through to the Slack
 // composer (whose workspace guard rejects it with a misleading error) -- the a2807 Compose bug.
 function loadSendsWorker(accounts, sendsByAccount, opts) {
   opts = opts || {};
@@ -505,4 +505,27 @@ test("an unarchive goes to the tab already on the Archived list, and is asked ag
   await worker.drainMessengerActions("messenger");
   assert.deepEqual([asked, injected], [[2, 2], [2]]);
   assert.deepEqual(plain(reports), [[{ id: 5, ok: true, retry: false, error: "" }]]);
+});
+
+test("a reaction goes to the tab showing the chat, waits without one, and is never sent twice when the tab goes quiet", async () => {
+  const react = { id: 6, action: "react", thread_id: "messenger:42", source_message_id: "M42_a", emoji: "\u{1F44D}", dry_run: false, remove: false };
+  const outcome = async (probe, answer) => {
+    const { worker, reports } = loadApplyWorker([react]);
+    const asked = [];
+    worker.chrome.tabs.query = (filter, cb) => cb(String(filter.url).includes("messenger") ? [{ id: 1 }, { id: 2 }] : []);
+    worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+      if (message.type === "BENTO_MSGR_PROBE") { cb(probe && { ok: true, openCid: tabId === 2 ? "42" : "", ...probe }); return; }
+      if (message.type === "BENTO_REACT_MESSENGER") asked.push([tabId, plain(message.react)]);
+      cb(answer);
+    };
+    await worker.drainMessengerActions("messenger");
+    return [asked, plain(reports)[0][0]];
+  };
+  const { id, action, ...sent } = react;
+  assert.equal(action, "react");
+  assert.deepEqual(await outcome({ rowCids: ["42"], hasGrid: true }, { ok: true, error: "" }), [[[2, sent]], { id, ok: true, error: "" }]);
+  const quiet = await outcome({ rowCids: ["42"], hasGrid: true }, undefined);
+  assert.deepEqual([quiet[0].length, quiet[1].ok, !!quiet[1].retry], [1, false, false]);
+  const none = await outcome(undefined, undefined);
+  assert.deepEqual([none[0], none[1].ok, none[1].retry], [[], false, true]);
 });

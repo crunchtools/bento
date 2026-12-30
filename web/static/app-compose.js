@@ -38,7 +38,7 @@
       const opt = document.createElement("option");
       opt.value = a.address;
       const base = a.display_name ? a.display_name + " <" + a.address + ">" : a.address;
-      // Messages/Messenger are read-only: you can't send from them. Offer them greyed-out with a
+      // Messages is read-only: you can't send from it. Offer it greyed-out with a
       // reason rather than as a selectable From that would only fail on Send (a2807, Scott's rule:
       // unsupported is greyed out, never broken).
       if (a.kind && !bentoSourceCanSend(a.kind)) {
@@ -215,11 +215,10 @@
   // THE send action: save, arm a one-time token, then post it to the single send path.
   async function sendEditor() {
     if (!currentDraft) return;
-    // Messages and Messenger are read-only mirrors: Bento never sends into them. Nothing opens the
-    // editor for such a thread, so this only ever guards a stray draft, but refuse it outright.
+    // Messages is a read-only mirror: Bento never sends into it. Nothing opens the editor for such a thread, so
+    // this only ever guards a stray draft, but refuse it outright.
     if (!bentoSourceCanSend(currentDraft.source)) {
-      const label = currentDraft.source === "messenger" ? "Messenger" : "Messages";
-      showToast(label + " is read-only — you can't send from Bento.", "danger");
+      showToast("Messages is read-only — you can't send from Bento.", "danger");
       return;
     }
     if (!editorTo.value.trim() && editorFrom.value && currentDraft.source !== "slack") {
