@@ -73,11 +73,11 @@ class ActionsMixin(_Base):
                     "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
                     [(f"user:{action}", now, mid) for mid in message_ids],
                 )
-                # Slack, Messages and Messenger have no server-side archive Bento mirrors (Messenger is
-                # read-only by design), so archive is Bento-local: stamp archived_at now, and their
-                # inbox-truth keeps the conversation out until a message newer than this arrives (see
-                # set_inbox_truth). Snapshot for rollback.
-                if source in ("slack", "messages", "messenger"):
+                # Slack, Messages, Messenger and LinkedIn have no server-side archive Bento mirrors
+                # (Messenger and LinkedIn are read-only by design), so archive is Bento-local: stamp
+                # archived_at now, and their inbox-truth keeps the conversation out until a message
+                # newer than this arrives (see set_inbox_truth). Snapshot for rollback.
+                if source in ("slack", "messages", "messenger", "linkedin"):
                     undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
                     self._conn.executemany(
                         "UPDATE messages SET archived_at = ? WHERE message_id = ?",

@@ -717,7 +717,7 @@
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
     // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens its web permalink; a read-only
-    // chat source (Messages/Messenger) has no web link, so it is greyed with that reason.
+    // chat source (Messages/Messenger/LinkedIn) has no web link, so it is greyed with that reason.
     const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";
     right.appendChild(
       slackPermalink

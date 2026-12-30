@@ -237,11 +237,11 @@ class InboxMixin(_Base):
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _inbox_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _inbox_truth")
             self._conn.executemany("INSERT OR IGNORE INTO _inbox_truth (mid) VALUES (?)", [(m,) for m in seen])
-            # Archive guard. Slack / Messages / Messenger: Bento-local archive -- re-add only rows never
-            # archived or newer than their conversation's archive stamp, so a new message resurrects the
-            # conversation. Gmail: don't resurrect a row the user archived/trashed in Bento (inbox_reason
-            # 'user:…') WHILE Bento is still trying to make that archive stick in Gmail.
-            if source in ("slack", "messages", "messenger"):
+            # Archive guard. Slack / Messages / Messenger / LinkedIn: Bento-local archive -- re-add only
+            # rows never archived or newer than their conversation's archive stamp, so a new message
+            # resurrects the conversation. Gmail: don't resurrect a row the user archived/trashed in Bento
+            # (inbox_reason 'user:…') WHILE Bento is still trying to make that archive stick in Gmail.
+            if source in ("slack", "messages", "messenger", "linkedin"):
                 archive_guard = " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at)"
             else:
                 # Gmail: a 'user:%' row is normally kept out so a truth pass never undoes Scott's own
@@ -263,12 +263,12 @@ class InboxMixin(_Base):
                     " WHERE action IN ('archive', 'trash') AND state IN ('queued', 'sent', 'done')"
                     " AND created_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
                 )
-            # A DOM-scraped chat (Messages/Messenger) posts its WHOLE drawn conversation list as the seen
-            # set, so a conversation Google still lists is in the inbox however old it is -- the age floor
-            # must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL below,
-            # so a virtualised old row is never swept. Gmail/Slack page a windowed search, so their ADD
-            # stays floored.
-            add_floored = source not in ("messages", "messenger")
+            # A DOM-scraped chat (Messages/Messenger/LinkedIn) posts its WHOLE drawn conversation list as
+            # the seen set, so a conversation still listed is in the inbox however old it is -- the age
+            # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL
+            # below, so a virtualised old row is never swept. Gmail/Slack page a windowed search, so their
+            # ADD stays floored.
+            add_floored = source not in ("messages", "messenger", "linkedin")
             added = self._conn.execute(
                 "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
                 " inbox_reason = 'inbox-truth', inbox_changed_at = ?"
@@ -685,7 +685,7 @@ class InboxMixin(_Base):
             )
             params.append(parsed["fts_match"])
         scope = parsed["account_scope"]
-        if scope in ("slack", "messages", "messenger"):
+        if scope in ("slack", "messages", "messenger", "linkedin"):
             # A single-source scope (one chat connector): filter to that source. The scope token is the
             # source name, validated against the allowlist in _search.py, and bound as a parameter.
             clauses += " AND m.source = ?"
@@ -801,9 +801,9 @@ class InboxMixin(_Base):
         # Title, matching the list row (_THREAD_ROW_SELECT): Gmail and Slack CHANNELS use the root
         # (earliest, rows[0]); Slack DM / Group DM (chip not '#…') use the other party's latest line.
         latest = rows[-1]
-        # Messages (SMS/RCS) and Messenger render exactly like a Slack DM/Group DM: no subject, the
-        # other party's latest line as the title, DM-style header. A chat conversation's chip is never '#…'.
-        is_dm_style = str(latest["source"]) in ("slack", "messages", "messenger") and not str(
+        # Messages (SMS/RCS), Messenger and LinkedIn render exactly like a Slack DM/Group DM: no subject,
+        # the other party's latest line as the title, DM-style header. A chat conversation's chip is never '#…'.
+        is_dm_style = str(latest["source"]) in ("slack", "messages", "messenger", "linkedin") and not str(
             latest["chip"]
         ).startswith("#")
         if is_dm_style:
@@ -815,7 +815,7 @@ class InboxMixin(_Base):
             # Gmail: the thread's subject -- the root's, or the first message that carries one.
             title = next((str(r["subject"]) for r in rows if str(r["subject"]).strip()), str(rows[0]["subject"]))
         participants: tuple[str, ...] = ()
-        if str(latest["source"]) in ("slack", "messages", "messenger"):
+        if str(latest["source"]) in ("slack", "messages", "messenger", "linkedin"):
             # Slack: the conversation (channel, or who the DM is with) then its line, so the header
             # says where this is, plus everyone who posted.
             participants = tuple(

@@ -91,7 +91,7 @@ ACCOUNT_COLORS: tuple[str, ...] = (
 #: The settings object served when nothing is stored yet, and the shape every stored
 #: object is merged onto so an old row still gains any later-added default key.
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "sources": {"gmail": True, "slack": True, "messages": True, "messenger": True},
+    "sources": {"gmail": True, "slack": True, "messages": True, "messenger": True, "linkedin": True},
     # Defaults that work out of the box against a mounted Vertex ADC. The project is never baked into
     # this public repo: an empty project here falls back in summarize's Vertex client to
     # $ANTHROPIC_VERTEX_PROJECT_ID (the standard ADC project var), or the operator pins it in settings.
@@ -176,7 +176,8 @@ _VISIBLE_THREAD = f"(CASE WHEN {_IN_INBOX} AND {_NOT_SNOOZED} THEN 1 ELSE 0 END)
 #: so a per-source inbox-truth sweep must NEVER drop it even when its id was absent from the swept set
 #: (a self-DM is not matched by Slack's "to:me" union, and need not ride a DOM list). See is_self_addressed.
 _CHAT_SELF_ROW = (
-    "(source IN ('slack', 'messages', 'messenger') AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
+    "(source IN ('slack', 'messages', 'messenger', 'linkedin') "
+    "AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
 )
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
@@ -197,12 +198,12 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        -- Scott (from_address='self'); if every message is his, fall back to the latest.
        (SELECT c.subject FROM messages c WHERE c.thread_id = m.thread_id
            ORDER BY
-             CASE WHEN m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%'
+             CASE WHEN m.source IN ('slack', 'messages', 'messenger', 'linkedin') AND m.chip NOT LIKE '#%'
                        AND c.from_address = 'self'
                   THEN 1 ELSE 0 END ASC,
-             CASE WHEN m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%'
+             CASE WHEN m.source IN ('slack', 'messages', 'messenger', 'linkedin') AND m.chip NOT LIKE '#%'
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
-             CASE WHEN NOT (m.source IN ('slack', 'messages', 'messenger') AND m.chip NOT LIKE '#%')
+             CASE WHEN NOT (m.source IN ('slack', 'messages', 'messenger', 'linkedin') AND m.chip NOT LIKE '#%')
                   THEN COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END ASC,
              c.rowid ASC LIMIT 1) AS title,
        (SELECT COUNT(*) FROM messages c WHERE c.thread_id = m.thread_id) AS message_count,
@@ -323,14 +324,15 @@ SEND_REPORT_TIMEOUT = timedelta(minutes=10)
 GMAIL_LABEL_LEARN_MAX = 5
 
 
-# A DOM-scraped chat conversation (Messages/Messenger) stores a per-conversation LIST-PREVIEW row
+# A DOM-scraped chat conversation (Messages/Messenger/LinkedIn) stores a per-conversation LIST-PREVIEW row
 # (id '<source>:L…') and, once opened, its real bubbles (id '<source>:M…'). The preview copies the latest
 # line, so in a thread that already holds bubbles it must not render as its own card. This correlated guard
 # hides the preview wherever the SAME thread has a bubble (adds no bind parameter); inert for gmail/slack.
 _CHAT_PREVIEW_HIDDEN = (
-    " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%')"
+    " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%' OR message_id LIKE 'linkedin:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
-    " AND (mb.message_id LIKE 'messages:M%' OR mb.message_id LIKE 'messenger:M%'))) "
+    " AND (mb.message_id LIKE 'messages:M%' OR mb.message_id LIKE 'messenger:M%'"
+    " OR mb.message_id LIKE 'linkedin:M%'))) "
 )
 
 # The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL

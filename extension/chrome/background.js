@@ -59,6 +59,11 @@ const MESSAGES_MATCH = "https://messages.google.com/*";
 // web client -- no archive, no mark-read, no send -- so it is deliberately absent from drainActions.
 // Unlike Messages there is no pairing to evict (#46), so reloading its tab is safe, like Slack's.
 const MESSENGER_MATCH = "https://www.messenger.com/*";
+// LinkedIn is a DOM source exactly like Messenger: strictly READ-ONLY, poked to scrape and reloaded
+// on an extension update, yet Bento NEVER drives its web client -- no archive, no mark-read, no send
+// -- so it is deliberately absent from drainActions. Like Messenger there is no pairing to evict, so
+// reloading its tab is safe.
+const LINKEDIN_MATCH = "https://www.linkedin.com/messaging/*";
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
@@ -215,6 +220,9 @@ const MESSAGES_ACCOUNT = "messages";
 // The one Messenger account (matches messenger-content.js MESSENGER_ACCOUNT and the server's account
 // id). Read-only: it is never drained to a tab, so it only ever names the account for the filter below.
 const MESSENGER_ACCOUNT = "messenger";
+// The one LinkedIn account (matches linkedin-content.js LINKEDIN_ACCOUNT and the server's account id).
+// Read-only: it is never drained to a tab, so it only ever names the account for the filter below.
+const LINKEDIN_ACCOUNT = "linkedin";
 
 // The open Google Messages tab that actually answers a liveness ping (so it holds a CURRENT Bento
 // content script), or undefined when none do. Never opens one (#46): a text mirror only runs when Scott
@@ -588,10 +596,12 @@ async function drainActions() {
     // Gmail accounts drain in their own signed-in Gmail tabs; the Messages account (step 3) drains in
     // the open Messages tab. An account whose tab isn't open is simply skipped -- its actions stay
     // queued (held), never fetched, so a closed tab never fails them (the hold contract).
-    // Messenger is read-only: the server never queues a messenger action (its mirror is Messages-only),
-    // so it should never reach pending-accounts -- filter it out defensively so a stray one is never
-    // routed to a tab as though it were a Gmail account.
-    const gmailAccounts = accounts.filter((a) => a !== MESSAGES_ACCOUNT && a !== MESSENGER_ACCOUNT);
+    // Messenger and LinkedIn are read-only: the server never queues their actions (the mirror is
+    // Messages-only), so neither should reach pending-accounts -- filter them out defensively so a
+    // stray one is never routed to a tab as though it were a Gmail account.
+    const gmailAccounts = accounts.filter(
+      (a) => a !== MESSAGES_ACCOUNT && a !== MESSENGER_ACCOUNT && a !== LINKEDIN_ACCOUNT
+    );
     if (gmailAccounts.length) {
       const tabs = await openGmailTabs();
       workerDiag("action-drain", { step: "tabs", count: tabs.size });
@@ -901,7 +911,7 @@ function showBadge(badgeText, color) {
 // toolbar action and the periodic alarm. (The phone-refresh wake no longer goes
 // through here: each content script holds its own long-poll and scrapes itself.)
 function requestScrape(manual) {
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH] }, function (tabs) {
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
     for (let i = 0; i < tabs.length; i++) {
       const tab = tabs[i];
       const url = tab.url || "";
@@ -912,6 +922,8 @@ function requestScrape(manual) {
         files = ["common.js", "messages-content.js"];
       } else if (/messenger\.com/.test(url)) {
         files = ["common.js", "messenger-content.js"];
+      } else if (/linkedin\.com\/messaging/.test(url)) {
+        files = ["common.js", "linkedin-content.js"];
       } else {
         files = ["common.js", "content.js"];
       }
@@ -1166,7 +1178,7 @@ let mailTabsReloaded = false;
 function reloadMailTabs() {
   if (mailTabsReloaded) return;
   mailTabsReloaded = true;
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH] }, function (tabs) {
+  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
     (tabs || []).forEach(function (tab) {
       if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab
       chrome.tabs.reload(tab.id, function () { void chrome.runtime.lastError; });

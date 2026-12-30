@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Bento",
-  "version": "0.6.5",
-  "description": "Pulls your open Gmail, Slack, Messages and Messenger into your local Bento inbox.",
+  "version": "0.7.0",
+  "description": "Pulls your open Gmail, Slack, Messages, Messenger and LinkedIn into your local Bento inbox.",
   "permissions": [
     "activeTab",
     "scripting",
@@ -15,13 +15,14 @@
     "https://app.slack.com/*",
     "https://messages.google.com/*",
     "https://www.messenger.com/*",
+    "https://www.linkedin.com/messaging/*",
     "http://127.0.0.1:8765/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Sync open Gmail, Slack, Messages and Messenger to Bento"
+    "default_title": "Sync open Gmail, Slack, Messages, Messenger and LinkedIn to Bento"
   },
   "content_scripts": [
     {
@@ -72,6 +73,16 @@
       "js": [
         "common.js",
         "messenger-content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.linkedin.com/messaging/*"
+      ],
+      "js": [
+        "common.js",
+        "linkedin-content.js"
       ],
       "run_at": "document_idle"
     }

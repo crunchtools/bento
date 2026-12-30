@@ -1487,3 +1487,138 @@ path = "extension/chrome/messages-content.js"
 pattern = "postInboxTruth"
 justification = "postInboxTruth posts the inbox-truth membership (and floor) to the worker in each scraper; parallel post helper carrying each source's account/source, by design (#57)."
 classification = "by_design"
+
+# linkedin-content.js is the LinkedIn parallel of messenger-content.js / messages-content.js: a per-source
+# scraper in its own isolated world, loaded by the manifest for its own host (linkedin.com/messaging). The
+# brief (a2820) is explicitly "model it on the Messenger source" on the bento#10 capability contract, so the
+# parallel is by design -- the shared SHAPE (time parsing, the removal-floor math, the counts-only diag, the
+# row contract, the list/open scrape loop) is the Messenger model reused, while this file's DOM map is
+# LinkedIn-specific (href /messaging/thread/, msg-s-* message classes, a machine-readable <time datetime>).
+# LinkedIn is strictly read-only like Messenger (no archive/read/send mirror). Anchored on the
+# linkedin-content.js side the detector reported.
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiParseWhen"
+justification = "Parses the same handful of absolute time-label shapes the web clients render (plus a LinkedIn-specific ISO <time datetime> first branch); reuses the Messenger/Messages time model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiRemovalFloor"
+justification = "The recency-ordered inbox-truth removal-floor math (DST-safe round-up to the next boundary) is identical across the DOM-scraped chat sources; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiRemovalPass"
+justification = "The removal-pass trust gate (truncated / top-not-drawn / empty / pinned / no-time) is the shared safety contract for all full-list DOM scrapers; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiScrapeDiag"
+justification = "The counts-only, privacy-safe diagnostic payload (scalars + key names, coarse floor age in days, never a name/text/epoch) is the shared diag contract; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiRow"
+justification = "The stored row contract (source, colon-free source_message_id, thread grouping, DM/Group DM chip, parsed ts) is identical across chat sources; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiListRow"
+justification = "Builds a conversation's list-preview row with the shared self/to-line and stable-id-seed rules; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiMessageRow"
+justification = "Builds one open-conversation message row with the shared self/to-line rules; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiCollect"
+justification = "The per-row collect-with-recovery loop that counts a throwing row instead of sinking the scrape is the shared robustness contract; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "sendDiag"
+justification = "Fires the counts-only BENTO_DIAG message best-effort; parallel diag sender across scrapers, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "postInboxTruth"
+justification = "Posts the inbox-truth membership (and floor) to the worker; parallel post helper carrying each source's account/source, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "scrapeLinkedin"
+justification = "The top-level scrape orchestration (list then open, decide the removal pass, send diag, post add-only then gated removal) is the shared scraper flow; reused from the Messenger model by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "scrapeList"
+justification = "Walks the drawn conversation list into rows and records each row's time/pinned meta for the floor; parallel list walk, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "listLinks"
+justification = "Collects and de-dupes the conversation-list links by conversation id (anchored on the href, the one stable signal); parallel list-link reader, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "listTopDrawn"
+justification = "Decides whether the list is scrolled to its newest-first top so the removal floor can be trusted; shared scroll-position gate, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "rowGroup"
+justification = "Detects a group conversation by 2+ stacked avatar images in the row; parallel group heuristic, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "extension/chrome/linkedin-content.js"
+pattern = "rowPinned"
+justification = "Detects a pinned conversation (best-effort aria-label/title/class) so the recency floor can stand down; parallel pin heuristic, by design (a2820)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiIsSelfName"
+justification = "Pure test seam and exported helper: the self-identity match that decides whether an open-conversation message is Scott's own (identity proven from the page, never a session). Exported for tests/js/linkedin.test.js, which verifies the case/whitespace-insensitive equality and the empty-name guards without a browser -- a load-bearing rule (a wrong self match mislabels a sender)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "messageSenderName"
+justification = "One named DOM step of the open-conversation scrape: walks up to the enclosing message group and reads its sender-name element. A named sub-computation that keeps messageOutgoing readable (which also checks the aria-label), paired with the other named DOM readers (rowName/rowSnippet/signedInName); inlining its tree walk would conflate the two outgoing signals."
+classification = "by_design"

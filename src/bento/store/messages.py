@@ -298,11 +298,11 @@ class MessagesMixin(_Base):
                     unread = int(existing["unread"]) if existing is not None else 1
                 else:
                     unread = 1 if message.unread else 0
-                # Messages and Messenger have no machine ts, so the archive guard falls back to
+                # Messages, Messenger and LinkedIn have no machine ts, so the archive guard falls back to
                 # received_at; keep an existing chat row's received_at STABLE so a no-op re-scrape can't
                 # churn it past an archive stamp and resurrect an archived conversation (a2760).
                 row_received_at = received_at
-                if existing is not None and message.source in ("messages", "messenger"):
+                if existing is not None and message.source in ("messages", "messenger", "linkedin"):
                     row_received_at = str(existing["received_at"]) or received_at
                 # Photos (Messages step 3): write each image's bytes to the media table and keep
                 # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
@@ -386,7 +386,9 @@ class MessagesMixin(_Base):
                 # stale L row with an empty ts_utc then drags the whole thread to the ingest time. On
                 # ingesting a list-preview row, drop any OTHER list-preview row for the same thread so the
                 # newest supersedes it, whatever formula minted the old id. Bubbles (M) keep their own ids.
-                if message.source in ("messages", "messenger") and (message.source_message_id or "").startswith("L"):
+                if message.source in ("messages", "messenger", "linkedin") and (
+                    message.source_message_id or ""
+                ).startswith("L"):
                     stale_ids = [
                         str(r["message_id"])
                         for r in self._conn.execute(
@@ -767,9 +769,9 @@ class MessagesMixin(_Base):
         return {"sourced_rows": sourced, "updated_rows": updated}
 
     def backfill_chat_to_lines(self) -> int:
-        """One-off: fill the recipient ('to') line on chat rows (Slack, Messages, Messenger) stored
-        before the collectors recorded one -- Slack channel posts (shown by their #chip), a group DM
-        whose members the API could not resolve, and older Messages/Messenger rows -- so the thread
+        """One-off: fill the recipient ('to') line on chat rows (Slack, Messages, Messenger, LinkedIn)
+        stored before the collectors recorded one -- Slack channel posts (shown by their #chip), a group DM
+        whose members the API could not resolve, and older Messages/Messenger/LinkedIn rows -- so the thread
         header names who the message went to instead of a bare 'to …'. Derives each line the way ingest
         now does, naming an OWN message's recipient from the whole thread's other participants (which a
         single row cannot see). Updates the row and its FTS index. Idempotent and self-limiting: a

@@ -29,7 +29,7 @@ from ._constants import _EMAIL_RE, ACTION_RETRY_BACKOFF_CAP
 
 #: The non-Gmail (chat) sources: a conversation of short messages rather than mail. They share the
 #: recipient-line rules below -- a Slack channel is named by its #chip, a received message reads "me".
-_CHAT_SOURCES = ("slack", "messages", "messenger")
+_CHAT_SOURCES = ("slack", "messages", "messenger", "linkedin")
 
 
 @dataclass(frozen=True)
@@ -216,7 +216,7 @@ def _first_name(from_name: str, from_address: str) -> str:
 
 
 def _is_chat(row: Any) -> bool:
-    """Whether a message row is a Slack, Messages or Messenger (chat) line, not Gmail."""
+    """Whether a message row is a Slack, Messages, Messenger or LinkedIn (chat) line, not Gmail."""
     return str(row["source"]) in _CHAT_SOURCES
 
 
@@ -272,7 +272,7 @@ def is_self_addressed(source: str, from_address: str, account: str, to_line: str
     new one re-surfaces that thread unread like a received message (a2813). A message to anyone else,
     even one Scott sent, is NOT self-addressed and keeps today's sent-only behaviour.
 
-    Chat (Slack / Messages / Messenger): Scott's own line is marked ``from_address='self'`` and a
+    Chat (Slack / Messages / Messenger / LinkedIn): Scott's own line is marked ``from_address='self'`` and a
     self-conversation names him ("me") as its only recipient -- the collectors emit that for a DM / chat
     whose single party is Scott, which is what tells a note-to-self apart from a send to a contact whose
     name is not resolved yet. Gmail: from his own mailbox address, to that same address and no one else."""
@@ -292,7 +292,7 @@ def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str
     """Fill a chat row's recipient ("to") line when the collector left it empty, so the reader names
     who the message went to instead of rendering a bare "to …". A Slack channel post is named by its
     "#channel" chip -- a channel is shown by its name, never a member list -- and an INCOMING text
-    (Messages / Messenger, a message NOT sent by Scott) is addressed to him, so it reads "me" exactly
+    (Messages / Messenger / LinkedIn, a message NOT sent by Scott) is addressed to him, so it reads "me" exactly
     as Gmail shows received mail. A Slack DM / group DM is left to the API backfill (and the one-off
     migration), which resolve the real members; an outgoing row already carries its recipient. A
     non-chat source, or a line already filled, is returned unchanged."""
@@ -301,7 +301,7 @@ def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str
     chip = chip.strip()
     if chip.startswith("#"):
         return chip
-    if source in ("messages", "messenger") and from_address != "self":
+    if source in ("messages", "messenger", "linkedin") and from_address != "self":
         return "me"
     return to_line
 

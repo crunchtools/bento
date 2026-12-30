@@ -245,7 +245,7 @@ class SyncMixin(_Base):
         # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
         # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
         raw_source = parsed.get("source")
-        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger") else "gmail"
+        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger", "linkedin") else "gmail"
         raw_ids = parsed.get("ids")
         ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
         complete = parsed.get("complete") is True
@@ -268,7 +268,7 @@ class SyncMixin(_Base):
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}
-        # A DOM-scraped chat source (Messages or Messenger) has no server-side in:inbox search: the
+        # A DOM-scraped chat source (Messages, Messenger or LinkedIn) has no server-side in:inbox search: the
         # extension proves membership only for the recency-ordered, fully-drawn TOP of the conversation
         # list and sends a removal floor, so only conversations newer than it are swept and older,
         # possibly virtualised ones are left alone.

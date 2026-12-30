@@ -482,7 +482,13 @@ def test_update_settings_merges_and_persists(store: Store) -> None:
     store.update_settings({"model": {"project": "p1"}, "sync_interval_seconds": 60})
     settings = store.get_settings()
     # siblings untouched
-    assert settings["sources"] == {"gmail": False, "slack": True, "messages": True, "messenger": True}
+    assert settings["sources"] == {
+        "gmail": False,
+        "slack": True,
+        "messages": True,
+        "messenger": True,
+        "linkedin": True,
+    }
     assert settings["model"]["project"] == "p1"
     assert settings["model"]["backend"] == "vertex"  # default kept
     assert settings["sync_interval_seconds"] == 60
