@@ -34,7 +34,7 @@ const {
   applyResult,
   paneNote,
   provenConv: p,
-  walkHistory,
+  walkHistory, mediaLabel,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -853,6 +853,7 @@ function walkEnv(over) {
     provenCid: () => env.at,
     open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
     harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(true); },
+    older: () => Promise.resolve(false),
     saveMarks: () => Promise.resolve(),
     isUnread: () => false,
     settle: () => { log.push("settle"); return Promise.resolve(); },
@@ -876,7 +877,7 @@ test("walk: opens nothing when Scott is there, or when his place can't be proven
 test("walk: opens each read conversation one at a time and never an unread one, then returns", async () => {
   const env = walkEnv();
   const marks = {};
-  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, leftUnread: 1, unproven: 0, unsaved: 0 });
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, olderPages: 0, leftUnread: 1, unproven: 0, unsaved: 0 });
   assert.deepEqual(env.log, ["a", "c"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("open home"));
   assert.deepEqual(marks, { a: "1", c: "3" });
 });
@@ -946,7 +947,7 @@ test("walk: a conversation that won't open is not harvested or marked, and the e
 
 test("walk: a text arriving mid-pass keeps its conversation, and the starting one, unopened", async () => {
   const env = walkEnv({ isUnread: (cid) => cid === "c" || cid === "home" });
-  assert.deepEqual(await walkHistory(env, CONVS, {}), { opened: 1, leftUnread: 2, unproven: 0, unsaved: 0 });
+  assert.deepEqual(await walkHistory(env, CONVS, {}), { opened: 1, olderPages: 0, leftUnread: 2, unproven: 0, unsaved: 0 });
   assert.deepEqual(env.log, ["open a", "harvest a", "settle"]);
 });
 
@@ -962,10 +963,42 @@ test("messageRow: a bubble the page gave no id is marked weak, one with an id is
 test("walk: a conversation Bento didn't store is not marked, and nothing more is opened", async () => {
   const env = walkEnv({ harvest: (cid) => Promise.resolve(cid !== "a") });
   const marks = {};
-  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 1, leftUnread: 1, unproven: 0, unsaved: 1 });
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 1, olderPages: 0, leftUnread: 1, unproven: 0, unsaved: 1 });
   assert.deepEqual(marks, {});
 });
 
 test("messageRow: a collected bubble carries no unread flag, so history can't arrive unread", () => {
   assert.equal("unread" in messageRow({ cid: "c", body: "hi", rawId: "x" }, NOW), false);
+});
+
+test("walk: pages back through older history, storing each page, and marks only a finished conversation", async () => {
+  let pages = 0;
+  const env = walkEnv({ older: () => { env.log.push("older"); return Promise.resolve(pages-- > 0); } });
+  const one = [CONVS[0]];
+  pages = 2;
+  let marks = {};
+  assert.equal((await walkHistory(env, one, marks)).olderPages, 2);
+  assert.deepEqual(env.log, ["open a", "harvest a", "older", "harvest a", "older", "harvest a", "older", "settle", "open home"]);
+  assert.deepEqual(marks, { a: "1" });
+  pages = 1000; // endless history: stops at the cap
+  assert.equal((await walkHistory(env, one, marks = {})).olderPages, 10);
+  // Scott comes back part-way: no more scrolling, and it is not marked finished.
+  let here = false;
+  const cut = walkEnv({ busy: () => here, older: () => { here = true; return Promise.resolve(true); } });
+  await walkHistory(cut, one, marks = {});
+  assert.deepEqual(marks, {});
+});
+
+test("walk: the conversation he is already in is collected where it is, and nothing is opened", async () => {
+  const env = walkEnv();
+  const marks = {};
+  await walkHistory(env, [{ cid: "home", latest: "9", unread: false }], marks);
+  assert.deepEqual(env.log, ["harvest home", "settle"]);
+  assert.deepEqual(marks, { home: "9" });
+});
+
+test("mediaLabel: a bubble with no words says what it holds; a wordless or text-only one holds nothing", () => {
+  assert.equal(mediaLabel(["DIV", "MWS-IMAGE-MESSAGE-PART", "IMG"]), "Photo");
+  assert.match(mediaLabel(["MWS-HOLOGRAM-MESSAGE-PART"]), /^Attachment/);
+  assert.equal(mediaLabel(["DIV", "MWS-TEXT-MESSAGE-PART", "MWS-MESSAGE-PART-ROUTER"]), "");
 });

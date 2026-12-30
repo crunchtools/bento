@@ -41,9 +41,11 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   });
   const sent = []; // {cid, id, words} for each text the page sent
   const bubbles = () => convs.find((c) => c.cid === page.drawn).ids.map((id) => {
+    if (id.startsWith("photo")) return Object.assign(node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-IMAGE-MESSAGE-PART" }] }));
+    const badge = node({}, { "[data-e2e-reaction-emoji]": [node({}, null, "👍")] }, "👍 2");
     const words = node({ "aria-label": "Someone said: hi " + id + ". Received on December 29, 2026 at 2:34 PM." }, null, "hi " + id);
     return node({ "msg-id": id, "is-outgoing": "false" },
-      { "mws-text-message-part": [words], img: [node({ src: "https://example.com/face.png" })] });
+      { "mws-text-message-part": [words], "[data-e2e-reaction]": id.endsWith("+") ? [badge] : [], img: [node({ src: "https://example.com/face.png" })] });
   });
   const outgoing = () => sent.filter((m) => m.cid === page.drawn).map((m) =>
     node({ "msg-id": m.id, "is-outgoing": "true" }, { "mws-text-message-part": [node({}, null, m.words)] }));
@@ -63,6 +65,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     },
     body: {}, documentElement: {}, addEventListener: () => undefined, hasFocus: () => focused,
     querySelectorAll: (sel) => {
+      if (sel === "mws-bottom-anchored.container") return [scroller];
       if (sel === "mws-conversation-list-item") return rows().map((r) => r.item);
       if (sel === "a[data-e2e-conversation]") return rows().map((r) => r.link);
       if (sel.startsWith("a[data-e2e-conversation].selected")) return rows().filter((r) => r.c.cid === page.selected).map((r) => r.link);
@@ -74,12 +77,18 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
     getElementsByTagName: () => new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
   });
+  // Scrolling to the top draws the page of history above, a moment later.
+  const scroller = { scrollHeight: 999, dispatchEvent: () => undefined, set scrollTop(top) {
+    const conv = convs.find((c) => c.cid === page.drawn);
+    if (top === 0 && conv.above && conv.above.length) later(900, () => { conv.ids = conv.above.pop().concat(conv.ids); changed(); });
+    page.top = top;
+  } };
   class FakeDate extends Date {
     constructor(...args) { super(...(args.length ? args : [page.now])); }
     static now() { return page.now; }
   }
   const context = vm.createContext({
-    console, URL, document, Date: FakeDate,
+    console, URL, document, Date: FakeDate, Event: class {},
     location: { hostname: "messages.google.com", host: "messages.google.com", get pathname() { return "/web/conversations/" + page.at; } },
     // A hidden tab: Chrome wakes its own timers once a minute.
     setTimeout: (fn, ms) => later(background ? Math.max(ms, 60000) : ms, fn), clearTimeout: () => undefined,
@@ -149,7 +158,7 @@ test("the walk collects read conversations, never opens the unread one, and goes
   assert.deepEqual(page.clicked, ["b", "a"]);
   assert.ok(page.filed().includes("b:hi b1"));
   assert.deepEqual(misfiled(page), []);
-  assert.deepEqual(Object.keys(page.marks), ["b"]);
+  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
   assert.ok(!JSON.stringify(page.marks).includes("hi"), "the saved marks hold no text");
   page.walk();
   await page.run(20000);
@@ -187,7 +196,7 @@ test("texts Bento failed to store are sent again, and their conversation is not 
   assert.deepEqual(page.filed(), ["a:hi a1", "a:hi a2"]);
   page.walk();
   await page.run(20000);
-  assert.deepEqual(Object.keys(page.marks), ["b"]);
+  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
 });
 
 const walks = (page) => page.diags.filter((d) => d.type === "messages-walk");
@@ -197,17 +206,17 @@ test("in a background tab, where the selected row never catches up, the walk sti
   page.walk();
   await page.run(60000);
   assert.deepEqual(page.clicked, ["b", "a"]);
-  assert.deepEqual(Object.keys(page.marks), ["b"]);
+  assert.deepEqual(Object.keys(page.marks).sort(), ["a", "b"]);
   assert.ok(page.filed().includes("b:hi b1"));
   assert.deepEqual(misfiled(page), []);
-  assert.deepEqual(walks(page).map((d) => [d.ran, d.done, d.opened]), [[1, undefined, undefined], [undefined, 1, 1]]);
+  assert.deepEqual(walks(page).map((d) => [d.ran, d.done, d.opened]), [[1, undefined, undefined], [undefined, 1, 2]]);
 });
 
 test("a background tab whose compose box names nobody collects nothing rather than guess", async () => {
   const page = await openPage(CONVS(), { background: true, composer: false });
   page.walk();
   await page.run(60000);
-  assert.deepEqual(page.marks, {});
+  assert.deepEqual(Object.keys(page.marks), ["a"]); // the one its own row proves
   assert.deepEqual(page.filed().filter((row) => row.startsWith("b:")), []);
 });
 
@@ -272,4 +281,36 @@ test("send: waits, touching nothing, while Scott is using the tab or has a text 
   page.box.textContent = "his own draft";
   assert.equal((await page.send({ thread_id: "messages:b", body: "hi" })).retry, true);
   assert.deepEqual([page.sent, page.clicked, page.box.textContent], [[], [], "his own draft"]);
+});
+
+test("older history is loaded page by page, all of it stored, and the page is left at the newest text", async () => {
+  const many = (tag, n) => Array.from({ length: n }, (_, i) => tag + i);
+  const newest = many("n", 50);
+  const convs = [{ cid: "a", name: "Alex", last: "hi", ids: newest.slice(), above: [many("x", 50), many("y", 50), many("z", 50), many("w", 50)] }];
+  const page = await openPage(convs);
+  page.walk();
+  await page.run(60000);
+  const filed = new Set(page.filed());
+  for (const id of [...many("x", 50), ...many("w", 50), ...newest]) assert.ok(filed.has("a:hi " + id), id);
+  assert.equal(page.diags.find((d) => d.done).olderPages, 4);
+  assert.equal(page.top, 999);
+  assert.deepEqual(page.clicked, []);
+});
+
+test("with more bubbles drawn than one batch holds, the newest are the ones kept", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: Array.from({ length: 300 }, (_, i) => "m" + i) }]);
+  page.sync();
+  await page.run(1000);
+  assert.ok(page.filed().includes("a:hi m299"));
+  assert.ok(!page.filed().includes("a:hi m0"));
+});
+
+test("a photo with no words is stored as Photo at the time of the text above it, and reactions come along", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["photo0", "m1+", "photo2"] }]);
+  page.sync();
+  await page.run(1000);
+  const [text, photo, ...rest] = page.batches.filter((m) => m.source_message_id[0] === "M");
+  assert.deepEqual(rest, [], "a photo with nothing above to date it waits for a later look");
+  assert.deepEqual([photo.body_text, photo.ts], ["Photo", text.ts]);
+  assert.deepEqual(JSON.parse(JSON.stringify(text.reactions)), [{ emoji: "👍", count: 2 }]);
 });

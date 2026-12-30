@@ -494,6 +494,17 @@ function bentoMsgMessageRow(f, nowDate) {
   }, nowDate);
 }
 
+// What a bubble with no words holds, from the tags drawn inside it ("MWS-IMAGE-MESSAGE-PART" -> "Photo"), or
+// "" when it holds no such part. A kind not seen before is named plainly rather than dropped. Pure.
+function bentoMsgMediaLabel(tags) {
+  var names = { IMAGE: "Photo", VIDEO: "Video", AUDIO: "Voice message", FILE: "File", LOCATION: "Location" };
+  for (var i = 0; i < tags.length; i++) {
+    var kind = String(tags[i]).toUpperCase().match(/^MWS-(.+)-MESSAGE-PART$/);
+    if (kind && kind[1] !== "TEXT") return names[kind[1]] || "Attachment (open Google Messages to see it)";
+  }
+  return "";
+}
+
 // Run extract(i) for each index and hand each truthy result to onRow; a row whose extract THROWS is
 // counted, not fatal (one malformed DOM row must never sink the whole scrape). Returns the failure
 // count, which the counts-only diagnostic reports so a selector drift is observable. Pure and
@@ -675,35 +686,53 @@ function bentoMsgProvenConv(f) {
  *
  * @param {Object} env  the page, all DOM and timing: busy() and isUnread(cid) return booleans; provenCid()
  *   the proven open conversation or ""; open(cid), harvest(cid) (resolves whether Bento stored it all),
- *   settle() and saveMarks(marks) return promises
+ *   older() (loads one more page above, resolves whether any came), settle() and saveMarks(marks) return promises
  * @param {Array<{cid: string, latest: string, unread: boolean}>} convs  the listed conversations, in order
  * @param {Object<string, string>} marks  the last ``latest`` collected per conversation; updated in place
- * @returns {Promise<{opened: number, leftUnread: number, unproven: number, unsaved: number}>} counts only;
+ * @returns {Promise<{opened: number, olderPages: number, leftUnread: number, unproven: number, unsaved: number}>} counts only;
  *   rejects with the first error from open, harvest or saveMarks, after going back
  */
 var MESSAGES_WALK_MAX = 5;
+var MESSAGES_WALK_PAGES = 10; // pages of older history per conversation, 50 bubbles each
 function bentoMsgWalkHistory(env, convs, marks) {
-  var out = { opened: 0, leftUnread: 0, unproven: 0, unsaved: 0 };
+  var out = { opened: 0, olderPages: 0, leftUnread: 0, unproven: 0, unsaved: 0 };
   if (env.busy()) return Promise.resolve(out);
   var start = env.provenCid();
   if (!start) return Promise.resolve(out); // can't prove where he is -> couldn't put him back
   var todo = convs.filter(function (c) {
-    if (!c || !c.cid || c.cid === start || marks[c.cid] === c.latest) return false;
+    if (!c || !c.cid || marks[c.cid] === c.latest) return false;
     if (c.unread) out.leftUnread++;
     return !c.unread;
   }).slice(0, MESSAGES_WALK_MAX);
   if (!todo.length) return Promise.resolve(out);
-  function goBack() { return env.busy() || env.isUnread(start) ? Promise.resolve() : env.open(start); }
+  var moved = false; // whether the page was asked to leave where he was, even if it hasn't yet
+  function goBack() { return !moved || env.busy() || env.isUnread(start) ? Promise.resolve() : env.open(start); }
+  // Harvest what is drawn, then page after page above it. Resolves whether he left it to finish.
+  function collect(cid, pages) {
+    return env.harvest(cid).then(function (stored) {
+      if (!stored) { out.unsaved++; return false; }
+      if (env.busy()) return false;
+      if (!pages) return true;
+      return env.older().then(function (more) {
+        if (!more) return true;
+        if (env.provenCid() !== cid) { out.unproven++; return false; }
+        out.olderPages++;
+        return collect(cid, pages - 1);
+      });
+    });
+  }
   return todo.reduce(function (chain, c) {
     return chain.then(function () {
       if (env.busy() || out.unproven || out.unsaved) return undefined;
       if (env.isUnread(c.cid)) { out.leftUnread++; return undefined; }
-      return env.open(c.cid).then(function () {
+      var stay = !moved && c.cid === start; // where he already is needs no opening
+      moved = !stay;
+      return (stay ? Promise.resolve() : env.open(c.cid)).then(function () {
         // Go no further: another click now could land while this conversation is still on its way in.
         if (env.provenCid() !== c.cid) { out.unproven++; return undefined; }
-        return env.harvest(c.cid).then(function (stored) {
+        return collect(c.cid, MESSAGES_WALK_PAGES).then(function (done) {
           out.opened++;
-          if (!stored) { out.unsaved++; return undefined; }
+          if (!done) return undefined;
           marks[c.cid] = c.latest;
           return env.saveMarks(marks);
         }).then(env.settle);
@@ -740,10 +769,14 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // Images drawn in a message that aren't its photos (a contact's face, an emoji, a link preview): they load
   // from the web, not from the page's own decrypted data, so they are counted and never attempted.
   var photosSkipped = 0;
+  var readingOlder = false; // the walk is loading a conversation's older history
+
+  var WAIT_STEP_MS = 5 * 1000; // the longest single delay asked of the worker
 
   // A delay timed by the worker: once a tab has been hidden five minutes, Chrome wakes its own chained timers
   // only once a minute. Without the worker it falls back to the page's timer: slower, never stuck.
   function wait(ms) {
+    if (ms > WAIT_STEP_MS) return wait(WAIT_STEP_MS).then(function () { return wait(ms - WAIT_STEP_MS); });
     return new Promise(function (resolve) {
       if (!Bento.alive()) { setTimeout(resolve, ms); return; }
       chrome.runtime.sendMessage({ type: "BENTO_BG_TICK", ms: ms }, function () {
@@ -913,16 +946,32 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // aria-label ("<Name> said: … Received on Mon D, YYYY at H:MM AM/PM. …") the sender and the exact
   // instant. A wrapper with no mws-text-message-part is a non-text message (image etc.): no body is read
   // and none is invented. Fills ``counts`` (content-free) for the coarse diag. Returns the throw count.
+  function tagsIn(el) {
+    return Array.prototype.map.call(el.querySelectorAll("*"), function (child) { return child.tagName; });
+  }
+
+  // The reactions drawn on a bubble: [{emoji, count}], [] when none.
+  function scrapeReactions(wrap) {
+    return Array.prototype.map.call(wrap.querySelectorAll("[data-e2e-reaction]"), function (badge) {
+      var emoji = text(q(badge, "[data-e2e-reaction-emoji]"));
+      return { emoji: emoji, count: parseInt(text(badge).replace(emoji, ""), 10) || 1 };
+    }).filter(function (reaction) { return reaction.emoji; });
+  }
+
   function scrapeOpen(messages, counts, open) {
     var cid = open.cid;
     if (!cid) return 0;
     var convName = open.name;
     var group = open.group;
     var wraps = document.querySelectorAll("mws-message-wrapper");
+    // More bubbles than one batch holds: the newest ones, or the oldest while older history is being loaded.
+    var skip = readingOlder ? 0 : Math.max(0, wraps.length - (Bento.MAX_ROWS - messages.length));
+    var lastWhen = ""; // the time of the bubble above, for one that shows none
     return bentoMsgCollect(
-      wraps.length,
-      function (i) {
+      wraps.length - skip,
+      function (n) {
         if (messages.length >= Bento.MAX_ROWS) return null;
+        var i = skip + n;
         var w = wraps[i];
         if (counts) counts.seen++;
         if (w.closest && w.closest("mws-tombstone-message-wrapper")) { // system line
@@ -959,6 +1008,8 @@ function bentoMsgWalkHistory(env, convs, marks) {
           }
         }
         var body = text(q(w, ".text-msg-content") || part);
+        // A photo, video or file with no words still belongs in the conversation, so it says what it is.
+        if (!body && rawId) body = bentoMsgMediaLabel(tagsIn(w));
         if (!body) {
           if (counts) counts.skippedNoText++;
           return null;
@@ -968,6 +1019,11 @@ function bentoMsgWalkHistory(env, convs, marks) {
           return null;
         }
         var ariaWhen = bentoMsgAriaWhen(ariaLabel); // "Mon D, YYYY at H:MM AM/PM" or ""
+        if (ariaWhen) lastWhen = ariaWhen;
+        else if (!part && !lastWhen) { // media with no time to place it by: a later look, with more above it
+          if (counts) counts.skippedNoText++;
+          return null;
+        }
         if (!outgoing && bentoMsgAriaOutgoing(ariaLabel)) outgoing = true; // aria cross-check for direction
         var sender = outgoing ? "" : bentoMsgAriaSender(ariaLabel); // the real sender (names a group member)
         if (counts) {
@@ -984,11 +1040,12 @@ function bentoMsgWalkHistory(env, convs, marks) {
           sender: sender,
           rawId: rawId,
           index: i,
-          whenText: ariaWhen // the exact absolute time; "" when the label had none (never the scrape clock)
+          // the exact absolute time; "" when the label had none (never the scrape clock)
+          whenText: ariaWhen || (part ? "" : lastWhen)
         });
+        if (row) row.reactions = scrapeReactions(w);
         // Stash the wrapper's rendered images (the app already decrypted and drew them) against this
-        // row, for enrichPhotos to read the bytes from. A message with only an image and no text is
-        // null above (the no-body rule), so an image-only text carries no photos -- a known gap.
+        // row, for enrichPhotos to read the bytes from.
         if (row) {
           var imgs = w.querySelectorAll ? w.querySelectorAll("img") : [];
           var own = Array.prototype.filter.call(imgs, photoSrc);
@@ -1473,6 +1530,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
 
   // --- The history walk's page side (see bentoMsgWalkHistory) ---
   var WALK_OPEN_MS = 10 * 1000;        // give up on a conversation that hasn't opened by now
+  var WALK_OLDER_MS = 4 * 1000;        // no page of older history by now means there is none
   var WALK_IDLE_MS = 60 * 1000;        // how long after Scott's last touch the tab counts as free
   var WALK_STUCK_MS = 10 * 60 * 1000;  // longer than any honest pass: past this it is retired
   var WALK_MARKS_KEY = "bentoMessagesWalked";
@@ -1556,6 +1614,28 @@ function bentoMsgWalkHistory(env, convs, marks) {
     })();
   }
 
+  function olderScroller() {
+    return q(document, "mws-bottom-anchored.container");
+  }
+
+  // Scroll to the top of the open conversation, which loads the page above; resolves whether one came.
+  function loadOlder() {
+    var scroller = olderScroller();
+    if (!scroller) return Promise.resolve(false);
+    var before = document.querySelectorAll("mws-message-wrapper").length;
+    var deadline = Date.now() + WALK_OLDER_MS;
+    readingOlder = true;
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event("scroll")); // a hidden tab is sent none of its own
+    return (function poll() {
+      return wait(MESSAGES_SETTLE_MS).then(function () {
+        var came = document.querySelectorAll("mws-message-wrapper").length > before;
+        if (came && proveOpen().reason !== "settling") return true;
+        return Date.now() < deadline ? poll() : came;
+      });
+    })();
+  }
+
   function runWalk() {
     if (!Bento.alive()) return;
     var gate = walkSince ? "Running" : busyWith();
@@ -1587,20 +1667,29 @@ function bentoMsgWalkHistory(env, convs, marks) {
         isUnread: function (cid) { var row = rowFor(cid); return !!row && attr(row, "data-e2e-is-unread") === "true"; },
         open: openConv,
         // forceAll: an earlier pass may have sent these rows already without Bento storing them.
+        // The first look at a conversation only; the pages above it are new to this tab.
         harvest: function (cid) {
           return Promise.race([
-            new Promise(function (resolve) { Bento.syncNow({ forceAll: true, onStored: resolve }); }),
+            new Promise(function (resolve) {
+              Bento.syncNow({ forceAll: !readingOlder, enrich: true, onStored: resolve });
+            }),
             wait(WALK_OPEN_MS).then(function () { return false; })
           ]).then(function (stored) {
             if (!stored) walkMisses[cid] = (walkMisses[cid] || 0) + 1;
             return stored;
           });
         },
-        settle: function () { return wait(MESSAGES_SETTLE_MS); },
+        older: loadOlder,
+        settle: function () {
+          var scroller = readingOlder && olderScroller();
+          readingOlder = false;
+          if (scroller) scroller.scrollTop = scroller.scrollHeight; // back to the newest, where he left it
+          return wait(MESSAGES_SETTLE_MS);
+        },
         saveMarks: function (marks) { var o = {}; o[WALK_MARKS_KEY] = marks; return chrome.storage.local.set(o); }
       }, drawnConvs().sort(function (a, b) { return (walkMisses[a.cid] || 0) - (walkMisses[b.cid] || 0); }), saved[WALK_MARKS_KEY] || {});
     }).then(
-      function (r) { return { opened: r.opened, leftUnread: r.leftUnread, unproven: r.unproven, unsaved: r.unsaved, failed: 0 }; },
+      function (r) { return { opened: r.opened, olderPages: r.olderPages, leftUnread: r.leftUnread, unproven: r.unproven, unsaved: r.unsaved, failed: 0 }; },
       function (err) { // a code of ours or the error's class, never its text
         var gate = err.code === "Off" || err.code === "BentoDown";
         var counts = { failed: gate ? 0 : 1 };
@@ -1608,7 +1697,10 @@ function bentoMsgWalkHistory(env, convs, marks) {
         return counts;
       }
     ).then(function (counts) {
-      if (mine === walkGen) walkSince = 0;
+      if (mine === walkGen) {
+        walkSince = 0;
+        readingOlder = false;
+      }
       counts.done = 1;
       walkDiag(counts);
     });
@@ -1720,6 +1812,7 @@ if (typeof module !== "undefined" && module.exports) {
     messageRow: bentoMsgMessageRow,
     collect: bentoMsgCollect,
     mediaId: bentoMsgMediaId,
+    mediaLabel: bentoMsgMediaLabel,
     notReadyResults: bentoMsgNotReadyResults,
     actionKind: bentoMsgActionKind,
     driveDecision: bentoMsgDriveDecision,

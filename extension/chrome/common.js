@@ -180,10 +180,11 @@ if (typeof module !== "undefined" && module.exports) {
     // its (non-inbox) membership -- the content fingerprint does not include the view, so
     // de-dup would otherwise drop it. Re-fetching its full source is pointless (the server
     // keeps the stored eml), so enrichment is skipped to keep the sweep fast and light.
-    // `onStored`, optional, is told whether Bento stored every row this pass sent.
-    function syncNow(manual, forceAll, reconcile, onStored) {
+    // `onStored`, optional, is told whether Bento stored every row this pass sent; `withExtras` enriches
+    // the rows even on a forceAll pass.
+    function syncNow(manual, forceAll, reconcile, onStored, withExtras) {
       try {
-        scrapeAndSend(manual, forceAll, reconcile, onStored);
+        scrapeAndSend(manual, forceAll, reconcile, onStored, withExtras);
       } catch (err) {
         if (!isContextInvalidated(err)) throw err;
         orphaned = true;
@@ -191,7 +192,7 @@ if (typeof module !== "undefined" && module.exports) {
       }
     }
 
-    function scrapeAndSend(manual, forceAll, reconcile, onStored) {
+    function scrapeAndSend(manual, forceAll, reconcile, onStored, withExtras) {
       // An orphaned script (extension updated out from under this tab) must not scrape or send.
       if (stopped || isContextGone()) { shutdown(); return; }
       // Default reconcile to true for ordinary scrapes; the sweep passes false on inbox pages.
@@ -209,7 +210,10 @@ if (typeof module !== "undefined" && module.exports) {
       }
       // A manual "sync now" still reports back (so the worker can confirm it);
       // automatic ticks with nothing new stay silent.
-      if (!fresh.length && !manual && !forceAll) return;
+      if (!fresh.length && !manual && !forceAll) {
+        if (onStored) onStored(true); // all of it was sent before
+        return;
+      }
 
       function send() {
         chrome.runtime.sendMessage(
@@ -241,7 +245,7 @@ if (typeof module !== "undefined" && module.exports) {
       // Enrich the fresh rows (if the source asked for it) before sending; send
       // regardless of enrich success so a failed enrichment never drops a batch.
       // A forceAll (sweep) send skips enrichment -- see syncNow's note.
-      if (enrich && fresh.length && !forceAll) {
+      if (enrich && fresh.length && (!forceAll || withExtras)) {
         enrich(fresh).then(send, send);
       } else {
         send();
@@ -254,7 +258,7 @@ if (typeof module !== "undefined" && module.exports) {
     // a paged inbox page so the server does not reconcile off it.
     window.Bento.syncNow = function (opts) {
       opts = opts || {};
-      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false, opts.onStored);
+      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false, opts.onStored, !!opts.enrich);
     };
 
     function schedule() {
