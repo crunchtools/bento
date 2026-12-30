@@ -196,6 +196,11 @@ test("thread card (Gmail): a file Bento couldn't hold is named, and says where i
   const shown = [];
   (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") shown.push(c); walk(c); }); })(card);
   assert.deepEqual(shown.map((n) => [n.textContent, n.href]), [["film.mov (too big for Bento; open in Gmail)", ""]]);
+  // The files are the whole message: Bento has it all, so it doesn't send him to Gmail for the text.
+  const said = [];
+  (function walk(n) { said.push(n.textContent || ""); (n.childNodes || n.children || []).forEach(walk); })(card);
+  assert.match(said.join(" "), /\(no message text\)/);
+  assert.doesNotMatch(said.join(" "), /Only the preview was captured/);
 });
 
 test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Add to tasks is greyed with a specific reason", () => {

@@ -112,6 +112,13 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE messages ADD COLUMN body_misses INTEGER NOT NULL DEFAULT 0")
         if "photos" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN photos TEXT NOT NULL DEFAULT ''")
+        if "files_only" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN files_only INTEGER NOT NULL DEFAULT 0")
+            # Mail with files but no text used to be thrown away as unreadable: ask for all of those once more.
+            self._conn.execute(
+                "UPDATE messages SET body_misses = 0 WHERE source = 'gmail' AND body_misses > 0"
+                " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
+            )
         action_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
         if "attempts" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")

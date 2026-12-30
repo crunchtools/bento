@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- worklist instead of being re-requested every cycle forever (the empty-body retry loop). Added
     -- by migration.
     , body_misses INTEGER NOT NULL DEFAULT 0
+    -- 1 when this Gmail message's real source is stored and it holds files but no text, so its empty body is
+    -- the whole truth and the body backfill must not ask for it again. Added by migration.
+    , files_only INTEGER NOT NULL DEFAULT 0
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a

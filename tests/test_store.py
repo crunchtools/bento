@@ -6,11 +6,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
 
-from bento.eml import IngestMessage
+from bento.eml import IngestMessage, list_attachments
 from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, derive_message_id
 
 
@@ -1780,6 +1781,68 @@ def test_empty_body_fetch_backs_off_the_worklist(store: Store) -> None:
 
     # Past the miss cap the row is dropped from the worklist, so it stops being re-requested forever.
     assert "gmail:nobody" not in {b["message_id"] for b in store.messages_needing_body("worker@example.com", limit=50)}
+
+
+def _files_only_eml(*names: str, message_id: str = "<photos@example.com>") -> str:
+    mail = EmailMessage()
+    mail["From"], mail["To"], mail["Subject"] = "Ann <ann@example.com>", "worker@example.com", "Photos"
+    mail["Message-ID"] = message_id
+    mail.make_mixed()
+    for name in names:
+        # How a phone sends them: each photo has a Content-ID, though no text refers to it.
+        mail.add_attachment(
+            b"jpeg", maintype="image", subtype="jpeg", filename=name, disposition="inline", cid=f"<{name}>"
+        )
+    return mail.as_string()
+
+
+def test_mail_with_files_but_no_text_is_kept_with_its_files(store: Store) -> None:
+    store.upsert_messages(
+        "worker@example.com",
+        [IngestMessage(source="gmail", source_message_id="pics", source_thread_id=_THREAD_HEX, subject="Photos")],
+    )
+    eml = _files_only_eml("one.jpg", "two.jpg")
+    assert store.set_message_body("gmail:pics", eml)
+    [message] = store.get_thread(f"gmail:{_THREAD_HEX}").messages
+    assert [f.name for f in list_attachments(message.eml)] == ["one.jpg", "two.jpg"]
+    assert (message.from_address, message.to, message.body_text) == ("ann@example.com", "worker@example.com", "")
+    # Its empty text is the whole truth: it isn't asked for again, and isn't counted as missing.
+    assert store.messages_needing_body("worker@example.com") == []
+    assert store.accounts_needing_body() == []
+    assert {k: store.body_backfill_stats()[k] for k in ("needing", "stuck")} == {"needing": 0, "stuck": 0}
+    # When the source turns out to be another message's, this one is asked for again like any other.
+    store.upsert_messages(
+        "worker@example.com", [IngestMessage(source="gmail", source_message_id="own", source_thread_id=_THREAD_HEX)]
+    )
+    assert store.set_message_body("gmail:own", eml)
+    assert [b["message_id"] for b in store.messages_needing_body("worker@example.com")] == ["gmail:pics"]
+
+
+def test_a_read_without_text_never_blanks_the_text_bento_has(store: Store) -> None:
+    row = IngestMessage(source="gmail", source_message_id="m1", source_thread_id=_THREAD_HEX, body_text="The words")
+    store.upsert_messages("worker@example.com", [row])
+    assert store.set_message_body("gmail:m1", _files_only_eml("one.jpg"))
+    assert store.get_thread(f"gmail:{_THREAD_HEX}").messages[0].body_text == "The words"
+
+
+def test_mail_given_up_on_is_asked_for_once_more_after_the_upgrade(tmp_path: Path) -> None:
+    from bento.store import _BODY_MISS_LIMIT
+
+    path = tmp_path / "old.db"
+    old = Store(path)
+    old.upsert_messages(
+        "worker@example.com", [IngestMessage(source="gmail", source_message_id="pics", source_thread_id=_THREAD_HEX)]
+    )
+    old._conn.execute("ALTER TABLE messages DROP COLUMN files_only")  # as an earlier version left it
+    old._conn.execute("UPDATE messages SET body_misses = ?", (_BODY_MISS_LIMIT,))
+    old._conn.commit()
+    old.close()
+    for expected in (1, 0):  # given up on again, it stays so on the next start
+        store = Store(path)
+        assert len(store.messages_needing_body("worker@example.com")) == expected
+        for _ in range(_BODY_MISS_LIMIT):
+            store.note_body_miss("gmail:pics")
+        store.close()
 
 
 def test_note_body_miss_backs_off_an_unfetchable_row(store: Store) -> None:

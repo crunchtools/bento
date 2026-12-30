@@ -234,7 +234,8 @@
       return;
     }
     const body = el("div", "bento-message__body");
-    if (!text) text = "Only the preview was captured; open Gmail to fetch the full message.";
+    if (!text) text = m.files && m.files.length ? "(no message text)"
+      : "Only the preview was captured; open Gmail to fetch the full message.";
     appendLinkified(text, body);
     host.appendChild(body);
   }

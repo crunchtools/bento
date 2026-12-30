@@ -522,15 +522,23 @@ class Attachment:
 
 def _attachment_parts(raw: str) -> list[EmailMessage]:
     """The parts of a ``.eml`` a mail reader lists as files. An image the body itself places (an inline
-    part with a Content-ID, like a signature logo) is part of the text, so it is left out."""
+    part with a Content-ID, like a signature logo) is part of the text, so it is left out. In a
+    message with no text nothing places it, so it is a file like any other: a phone sends photos that way."""
     if not raw.strip():
         return []
     found: list[EmailMessage] = []
     try:
-        for part in message_from_string(raw, _class=EmailMessage, policy=policy.default).walk():
+        parts = list(message_from_string(raw, _class=EmailMessage, policy=policy.default).walk())
+        has_text = any(
+            p.get_content_type() in ("text/plain", "text/html")
+            and not p.get_filename()
+            and str(p.get_payload()).strip()
+            for p in parts
+        )
+        for part in parts:
             if part.is_multipart() or part.get_content_type() == _REACTION_CONTENT_TYPE:
                 continue
-            named_file = bool(part.get_filename()) and not part.get("Content-ID")
+            named_file = bool(part.get_filename()) and not (has_text and part.get("Content-ID"))
             if part.get_content_disposition() == "attachment" or named_file:
                 found.append(part)
     except (ValueError, TypeError, LookupError, UnicodeError) as exc:

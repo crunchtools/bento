@@ -9,7 +9,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from bento.eml import IngestMessage, html_to_text, parse_date_utc, parse_eml
+from bento.eml import IngestMessage, html_to_text, list_attachments, parse_date_utc, parse_eml
 from bento.emoji import demojize_to_unicode, normalize_reactions
 
 from ._constants import (
@@ -433,9 +433,11 @@ class MessagesMixin(_Base):
         messages were re-requested every cycle and starved the fetchable ones below them.
 
         "No body" means no text AND no html: an HTML-only message that yielded no extractable text
-        still has its real source stored, so it is done and must not churn in the worklist forever."""
+        still has its real source stored, so it is done and must not churn in the worklist forever. So
+        is one that holds only files (``files_only``)."""
         where = [
             "source = 'gmail'",
+            "files_only = 0",
             "TRIM(COALESCE(body_text, '')) = ''",
             "TRIM(COALESCE(body_html, '')) = ''",
             # A row that has collided with a sibling's Message-ID this many times is a confirmed
@@ -521,7 +523,8 @@ class MessagesMixin(_Base):
             )
             return collisions, True
         self._conn.execute(
-            "UPDATE messages SET body_text = '', body_html = '', eml = '', backfill_tried_at = '' WHERE message_id = ?",
+            "UPDATE messages SET body_text = '', body_html = '', eml = '', files_only = 0,"
+            " backfill_tried_at = '' WHERE message_id = ?",
             (collider,),
         )
         if self._fts:
@@ -560,7 +563,7 @@ class MessagesMixin(_Base):
         ``message_id`` (no id re-derivation). Parses ``eml`` to body_text/body_html, AND re-derives
         the header projection (sender, recipients, timestamp) from THIS message's own source,
         updates the row and re-indexes FTS. Returns False when the row is gone, the source carries
-        no usable body, or the source's Message-ID is already held by another message of the same
+        neither a usable body nor a file, or the source's Message-ID is already held by another message of the same
         thread (a fetch that resolved to the wrong message -- e.g. the thread's first instead of this
         row's own), so a failed or mis-targeted fetch never buries a good snippet or stamps a
         sibling's body onto this row.
@@ -572,26 +575,24 @@ class MessagesMixin(_Base):
         where the scrape left it empty, except recipients -- the scrape never has them, so the parsed
         To line is always taken."""
         parsed = parse_eml(eml)
-        if parsed is None:
-            # Real source that will not parse is a miss, not a transient skip: count it so a row whose
-            # fetch is forever unparseable backs off the worklist instead of churning (the empty-body loop).
-            self.note_body_miss(message_id)
-            return False
-        body_text = demojize_to_unicode(parsed.body_text.strip())
-        body_html = parsed.body_html.strip()
-        if not body_text and not body_html:
-            # Parsed, but no extractable text or html (attachment- or calendar-only mail): a miss. Count
-            # it so the row stops being handed out once it has missed _BODY_MISS_LIMIT times.
+        body_text = demojize_to_unicode(parsed.body_text.strip()) if parsed else ""
+        body_html = parsed.body_html.strip() if parsed else ""
+        files_only = not body_text and not body_html
+        if parsed is None or (files_only and not list_attachments(eml)):
+            # Source that won't parse, or has no text, html or file to show (calendar-only mail), is a miss.
+            # Count it so the row stops being handed out once it has missed _BODY_MISS_LIMIT times.
             self.note_body_miss(message_id)
             return False
         with self._lock:
             existing = self._conn.execute(
                 "SELECT thread_id, subject, from_name, from_address, to_line, snippet, ts_utc,"
-                " expected_count, body_collisions FROM messages WHERE message_id = ?",
+                " expected_count, body_collisions, body_text, body_html FROM messages WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
             if existing is None:
                 return False
+            if files_only:  # never blank a text that came another way
+                body_text, body_html = str(existing["body_text"]), str(existing["body_html"])
             # Identity guard: a message's RFC Message-ID is unique within its thread, so if this
             # source's Message-ID already belongs to a SIBLING row, one of the two is the duplicated-body
             # bug's residue. The fetch was keyed on THIS row's own id, so its source is authoritative for
@@ -623,7 +624,7 @@ class MessagesMixin(_Base):
             expected_count = max(_expected_count(parsed), int(existing["expected_count"]))
             self._conn.execute(
                 "UPDATE messages SET body_text = ?, body_html = ?, eml = ?, from_name = ?,"
-                " from_address = ?, to_line = ?, ts_utc = ?, expected_count = ?, body_collisions = ?"
+                " from_address = ?, to_line = ?, ts_utc = ?, expected_count = ?, body_collisions = ?, files_only = ?"
                 " WHERE message_id = ?",
                 (
                     body_text,
@@ -635,6 +636,7 @@ class MessagesMixin(_Base):
                     ts_utc,
                     expected_count,
                     collisions,
+                    int(files_only),
                     message_id,
                 ),
             )
@@ -697,7 +699,7 @@ class MessagesMixin(_Base):
             ]
             for mid in victims:
                 self._conn.execute(
-                    "UPDATE messages SET body_text = '', body_html = '', eml = '',"
+                    "UPDATE messages SET body_text = '', body_html = '', eml = '', files_only = 0,"
                     " backfill_tried_at = '' WHERE message_id = ?",
                     (mid,),
                 )
@@ -949,7 +951,7 @@ class MessagesMixin(_Base):
         only when there is work. Empty once the backfill has caught up."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT account FROM messages WHERE source = 'gmail'"
+                "SELECT DISTINCT account FROM messages WHERE source = 'gmail' AND files_only = 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND account <> ''"
             ).fetchall()
         return [str(row["account"]) for row in rows]
@@ -967,13 +969,13 @@ class MessagesMixin(_Base):
             # A row "needs" a body while it has neither text nor html and has not backed off; once it hits
             # either cap it is "stuck" (a confirmed duplicate, or past the empty-body miss limit).
             needing = self._conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE source = 'gmail'"
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail' AND files_only = 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
                 " AND COALESCE(body_collisions, 0) < ? AND COALESCE(body_misses, 0) < ?",
                 (_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT),
             ).fetchone()[0]
             stuck = self._conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE source = 'gmail'"
+                "SELECT COUNT(*) FROM messages WHERE source = 'gmail' AND files_only = 0"
                 " AND TRIM(COALESCE(body_text, '')) = '' AND TRIM(COALESCE(body_html, '')) = ''"
                 " AND (COALESCE(body_collisions, 0) >= ? OR COALESCE(body_misses, 0) >= ?)",
                 (_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT),
