@@ -92,7 +92,7 @@ async function openPage(quirks = {}) {
   };
   if (quirks.unknown) delete convs[quirks.unknown].conversationParticipants;
   const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], store: {}, listeners: [], heard: [], opened: [],
-    archived: {}, deleted: [], drafts: 0, focused: false, reactions: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
+    archived: {}, muted: {}, deleted: [], drafts: 0, focused: false, reactions: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
   const location = { pathname: "/messaging/thread/2-ann==/", host: "www.linkedin.com", hostname: "www.linkedin.com", origin: "https://www.linkedin.com" };
   const at_ = () => location.pathname.split("/")[3] || "";
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
@@ -173,7 +173,7 @@ async function openPage(quirks = {}) {
         if (quirks.undone) later(3000, () => { page.archived[cid] = !page.archived[cid]; });
         if (quirks.leaves) location.pathname = "/messaging/thread/2-bob==/";
       },
-      "Mark as unread": () => { page.markedUnread = cid; }, Mute: () => { page.muted = cid; }, "Report / Block": () => assert.fail("pressed Report"),
+      "Mark as unread": () => { page.markedUnread = cid; }, [page.muted[cid] ? "Unmute" : "Mute"]: () => { if (!quirks.stuck) page.muted[cid] = !page.muted[cid]; }, "Report / Block": () => assert.fail("pressed Report"),
       "Delete conversation": () => { page.asking = true; } };
     if (page.markedUnread === cid) { items["Mark as read"] = null; delete items["Mark as unread"]; }
     return Object.entries(items).map(([words, press]) => el("div.msg-thread-actions__dropdown-option", { role: "button" }, [" " + words + "\n"],
@@ -983,6 +983,20 @@ test("a send is still confirmed after many others in the same tab", async () => 
   unproven.threads["2-ann=="].pop(); // not shown as sent, and LinkedIn never says it was
   await unproven.pass(60000);
   assert.equal(job().ok, false, "earlier ones are no proof of this one");
+});
+
+test("mute and unmute press exactly that, count only once the menu shows it, and aren't pressed when already so", async () => {
+  const page = await openPage();
+  for (const [action, words, muted] of [["mute", "Mute", true], ["unmute", "Unmute", false]]) {
+    assert.equal((await page.run(act(action))).ok, true, action);
+    assert.deepEqual([page.pressed, !!page.muted["2-ann=="]], [words, muted]);
+    page.pressed = "";
+    assert.equal((await page.run(act(action))).ok, true, action + " again");
+    assert.equal(page.pressed, "");
+  }
+  const stuck = await openPage({ stuck: true });
+  assert.equal((await stuck.run(act("mute"))).ok, false);
+  assert.equal(stuck.pressed, "Mute");
 });
 
 test("the marks of earlier builds are cleared away", async () => {
