@@ -52,6 +52,10 @@ async function bentoFetchNoted(path, opts) {
 
 const ALARM_NAME = "bento-periodic-sync";
 const ALARM_PERIOD_MINUTES = 5;
+// Between those, Google Messages alone is looked at every minute, so a new text its page didn't announce still shows
+// in Bento in about that time (a2819).
+const LOOK_ALARM_NAME = "bento-messages-look";
+const LOOK_PERIOD_MINUTES = 1;
 const BADGE_CLEAR_MS = 4000;
 
 const HTTP_OK = 200;
@@ -2498,13 +2502,24 @@ chrome.runtime.onInstalled.addListener(function (details) {
 // made good by the next one.
 findMessagesTab();
 
-// Trigger 2: periodic sweep. Every worker wake checks the alarm is still there, and makes it only if not: creating
-// it again starts its five minutes over, so a worker woken more often than that would never see it fire (a2819).
-chrome.alarms.get(ALARM_NAME, function (alarm) {
-  if (alarm && alarm.periodInMinutes === ALARM_PERIOD_MINUTES) return;
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
+// Trigger 2: periodic sweep. Every worker wake checks each alarm is still there, and makes it only if not: creating
+// it again starts its wait over, so a worker woken more often than that would never see it fire (a2819).
+[[ALARM_NAME, ALARM_PERIOD_MINUTES], [LOOK_ALARM_NAME, LOOK_PERIOD_MINUTES]].forEach(function ([name, minutes]) {
+  chrome.alarms.get(name, function (alarm) {
+    if (alarm && alarm.periodInMinutes === minutes) return;
+    chrome.alarms.create(name, { periodInMinutes: minutes });
+  });
 });
 chrome.alarms.onAlarm.addListener(function (alarm) {
+  // The open Google Messages tab sends what is new in its list. It only reads what is drawn: the tab is never brought
+  // forward, and no conversation is opened. A tab that doesn't answer is left to the five-minute sweep.
+  if (alarm && alarm.name === LOOK_ALARM_NAME) {
+    chrome.tabs.query({ url: MESSAGES_MATCH }, function (tabs) {
+      (tabs || []).forEach(function (tab) {
+        chrome.tabs.sendMessage(tab.id, { type: "BENTO_LOOK_MESSAGES" }, function () { void chrome.runtime.lastError; });
+      });
+    });
+  }
   if (alarm && alarm.name === ALARM_NAME) {
     checkServedVersion();
     Object.keys(BENTO_TABS).forEach((platform) => tendTabs(platform, true)); // one awake tab per platform

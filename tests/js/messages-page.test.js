@@ -28,6 +28,14 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
   page.observers = [];
+  page.lists = [{}]; // the conversation list's element; a page that draws its list anew has another one here
+  page.watched = null; // {list, options, fn} for the watch on it
+  // Something changed inside the list, in place unless said otherwise. ``where``: what element holds it.
+  page.listChanges = (type, where = "mws-conversation-snippet") => {
+    const el = { closest: (sel) => (sel === where ? el : null) };
+    const { list, options, fn } = page.watched || {};
+    if (list === page.lists[0] && options[type]) fn([{ type, target: type === "characterData" ? { parentElement: el } : el }]);
+  };
   page.listeners = [];
   page.walk = () => page.listeners.forEach((fn) => fn({ type: "BENTO_SCRAPE_NOW" }, null, () => undefined));
   page.open = (cid, redrawMs = 180) => {
@@ -140,7 +148,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     execCommand: (what, _ui, words) => {
       const at = document.activeElement;
       if (at && what === "insertText") at.textContent = page.typed ? page.typed(words) : words;
-      if (at && what === "delete") at.textContent = "";
+      if (at && what === "delete" && !page.stuckWords) at.textContent = "";
     },
     body: { dispatchEvent: (e) => { if (e.key === "Escape") { page.escapes = (page.escapes || 0) + 1; closePicker(); } } }, documentElement: {}, addEventListener: (type, fn) => { if (type === "keydown") page.touch = () => fn({ isTrusted: true }); }, hasFocus: () => focused,
     activeElement: null,
@@ -167,7 +175,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       return sel.startsWith("mws-message-wrapper") ? (page.earlier || []).map(drawSent).concat(bubbles(), outgoing()) : [];
     },
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
-    getElementsByTagName: () => new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
+    getElementsByTagName: (tag) => tag === "mws-conversations-list" ? page.lists : new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
   });
   // Scrolling to the top draws the page of history above, a moment later.
   // Not while the window is covered: Chrome draws no frames then, and the page waits for one (seen live).
@@ -194,7 +202,13 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     fetch: () => new Promise(() => undefined),
     // The tab's own storage, which outlasts an extension reload.
     sessionStorage: { getItem: (k) => page.session[k] ?? null, setItem: (k, v) => { page.session[k] = v; }, removeItem: (k) => { delete page.session[k]; } },
-    MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
+    MutationObserver: function (fn) {
+      this.observe = (target, options) => {
+        if (target === document.documentElement) page.observers.push(fn);
+        else page.watched = { list: target, options, fn };
+      };
+      this.disconnect = () => undefined;
+    },
     chrome: {
       runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: (fn) => page.listeners.push(fn) },
         sendMessage: (m, reply) => {
@@ -368,6 +382,72 @@ test("a conversation read, unread, then read again is sent each time it changes,
     for (let i = 0; i < 2; i++) { page.sync(); await page.run(100); }
   }
   assert.deepEqual(sent().slice(before), [true, false, true]);
+});
+
+// The list rows sent since the last look, as "conversation:text", with "*" when unread.
+function listed(page) {
+  return page.batches.splice(0).filter((m) => m.source_message_id[0] === "L").map((m) => m.source_thread_id + ":" + m.body_text + (m.unread ? "*" : ""));
+}
+
+test("a new text that only changes its list row in place reaches Bento in about a second, opening nothing", async () => {
+  for (const background of [false, true]) {
+    const convs = CONVS();
+    const page = await openPage(convs, { background });
+    page.sync();
+    await page.run(1000);
+    listed(page);
+    Object.assign(convs[1], { last: "new words", unread: true });
+    page.listChanges("characterData");
+    await page.run(1100);
+    assert.deepEqual(listed(page), ["b:new words*"]);
+    convs[1].unread = false; // read on the phone: only the mark changes
+    page.listChanges("attributes");
+    await page.run(1100);
+    assert.deepEqual([listed(page), page.clicked], [["b:new words"], []]);
+  }
+});
+
+test("a list that never stops changing is still read, and a row's clock moving on is no change", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  page.sync();
+  await page.run(1000);
+  listed(page);
+  convs[1].last = "new words";
+  page.listChanges("characterData", "mws-relative-timestamp");
+  await page.run(5000);
+  assert.deepEqual(listed(page), []);
+  page.diags.length = 0;
+  for (let i = 0; i < 12; i++) { page.listChanges("childList"); await page.run(100); }
+  assert.deepEqual([listed(page), page.diags.filter((d) => d.type === "messages-scrape").length], [["b:new words"], 1]);
+});
+
+test("only the list is watched, never the message box, and a list the page draws anew takes the old one's place", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  assert.equal(page.watched.list, page.lists[0]);
+  page.lists[0] = {};
+  page.open("b"); // any change on the page
+  await page.run(10000);
+  listed(page);
+  convs[0].last = "new words";
+  page.listChanges("characterData");
+  await page.run(1100);
+  assert.deepEqual(listed(page), ["a:new words"]);
+});
+
+test("the worker's look sends what is new on the list, once, and never starts a walk", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  page.sync();
+  await page.run(1000);
+  listed(page);
+  Object.assign(convs[1], { last: "new words", unread: true });
+  const look = () => page.tell({ type: "BENTO_LOOK_MESSAGES" });
+  look();
+  look();
+  await page.run(60000);
+  assert.deepEqual([listed(page), page.clicked, walks(page)], [["b:new words*"], [], []]);
 });
 
 test("a text that went as plain SMS says so, and one sent over RCS doesn't", async () => {
@@ -965,6 +1045,25 @@ test("switching conversations as the words go in never puts them in the other on
     assert.match(reply.error, /; not sent$/);
     assert.deepEqual([page.at, page.box.textContent], ["a", "a line to Alex"]);
   }
+});
+
+test("what he types right behind Bento's words, before Bento has looked, is never erased", async () => {
+  for (const noPaste of [false, true]) {
+    const page = Object.assign(await openPage(CONVS()), { noPaste });
+    page.typed = (words) => { page.touch(); return words + ", see you"; };
+    const reply = await page.prepare({ thread_id: "messages:b", body: "on my way" });
+    assert.match(reply.error, /; not sent$/);
+    assert.equal(page.box.textContent, "on my way, see you");
+  }
+});
+
+test("words that won't come back out of the box are not called unsent", async () => {
+  const page = Object.assign(await openPage(CONVS()), { stuckWords: true });
+  assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
+  await page.run(9 * 60000);
+  assert.deepEqual([page.outcomes.length, page.outcomes[0][1], page.outcomes[0][3]], [1, false, "maybe sent"]);
+  assert.match(page.outcomes[0][2], UNCONFIRMED);
+  assert.equal(page.box.textContent, "on my way");
 });
 
 test("words of his own waiting in the very conversation he texts from Bento stay as they are", async () => {

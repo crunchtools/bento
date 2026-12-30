@@ -1684,19 +1684,55 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // Focus can't say he is using the tab: a window left in front keeps it for good. A copy that starts in a
   // focused tab can't know when he last touched it, so it takes that as just now.
   var lastTouch = document.hasFocus() ? Date.now() : 0;
+  var handsOn = 0; // how many times he has pressed a key or the mouse
 
   // Watch the pane between scrapes too: a switch must be seen while the old bubbles are still drawn.
   var paneWatch = new MutationObserver(function () {
-    if (Bento.alive()) notePane();
-    else paneWatch.disconnect(); // orphaned by an extension reload
+    if (!Bento.alive()) { paneWatch.disconnect(); return; } // orphaned by an extension reload
+    notePane();
+    watchList();
   });
   paneWatch.observe(document.documentElement, { childList: true, subtree: true });
   notePane(); // the settling clock starts now, not at the first poke
+
+  // A new text can change a list row in place, its words or its unread mark, which common.js's watch for added and
+  // removed elements never sees. Only the list is watched, so nothing typed in the message box counts. The read
+  // comes a moment after the FIRST change, on the worker's clock: a list that keeps changing can't put it off.
+  var LIST_LOOK_MS = 1000;
+  var lists = document.getElementsByTagName("mws-conversations-list");
+  var watchedList; // the one watched now, if the page has drawn any
+  var lookDue = false;
+  var listWatch = new MutationObserver(function (records) {
+    if (!Bento.alive()) { listWatch.disconnect(); return; }
+    if (lookDue || !records.some(saysSomething)) return;
+    lookDue = true;
+    wait(LIST_LOOK_MS).then(function () {
+      lookDue = false;
+      Bento.syncNow();
+    });
+  });
+  // Not a row's clock moving on ("2 min" -> "3 min").
+  function saysSomething(record) {
+    var el = record.target.closest ? record.target : record.target.parentElement;
+    return !(el && el.closest("mws-relative-timestamp"));
+  }
+  // The page can draw its list anew; then it is that one that is watched.
+  function watchList() {
+    if (lists[0] === watchedList) return;
+    listWatch.disconnect();
+    watchedList = lists[0];
+    if (watchedList) {
+      listWatch.observe(watchedList, { childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: ["data-e2e-is-unread"] });
+    }
+  }
+  watchList();
   ["pointerdown", "keydown", "wheel", "input", "compositionstart"].forEach(function (type) {
     // isTrusted: only Scott's own input counts, never a click this script makes.
     document.addEventListener(type, function (e) {
       if (!e.isTrusted) return;
       lastTouch = Date.now();
+      if (type !== "wheel" && type !== "input") handsOn++; // Bento's own edit of the box counts as trusted input too
       markOpened(""); // whatever is open now is where he wants to be
     }, true);
   });
@@ -1955,9 +1991,11 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
   closeLeftOpen();
-  // No timer of its own: it rides the worker's periodic scrape poke.
+  // No timer of its own: it rides the worker's periodic scrape poke. The worker's once-a-minute look only reads what
+  // is drawn: it never opens a conversation.
   chrome.runtime.onMessage.addListener(function (message) {
     if (message && message.type === "BENTO_SCRAPE_NOW") runWalk();
+    if (message && message.type === "BENTO_LOOK_MESSAGES") Bento.syncNow();
   });
 
   // --- Put a text Scott wrote in Bento into the message box, for him to press Send on ---
@@ -2154,15 +2192,17 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         return proveOpen().cid === cid && composerEl() === box && attr(box, "aria-label") === label;
       }
       if (!sameBox() || text(box)) return Promise.resolve(false);
+      var before = handsOn;
       return chrome.runtime.sendMessage({ type: "BENTO_TYPE_MESSAGES", words: body, conversation: cid, label: label }).catch(function (err) {
         void err; // the worker went away: look at the box instead
         return false;
       }).then(function (pasted) {
         return waitFor(function () { return text(box); }, SEND_TAKEN_MS).then(function (there) {
           var typed = !there && sameBox() && takeFocus(box) && document.execCommand("insertText", false, body) !== false;
-          // Words that aren't exactly the ones asked for are Bento's only when it has just put them there.
+          // Words that aren't exactly the ones asked for are Bento's only when it has just put them there and he hasn't
+          // touched a key since: some may be his, and what is Bento's gets erased when this goes wrong.
           var now = text(composerEl());
-          if (letters(now) === letters(body) || ((pasted || typed) && sameBox())) placed = now;
+          if (letters(now) === letters(body) || ((pasted || typed) && handsOn === before && sameBox())) placed = now;
           else if (pasted && openConvId() !== cid) leftWords[cid] = text(box) || body;
           return waitFor(ready, SEND_TAKEN_MS);
         });

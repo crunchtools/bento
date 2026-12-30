@@ -1324,7 +1324,7 @@ const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.
 // ``stays`` keeps a reloaded tab as it was; ``clicked`` wakes a tab between the look and the reload, and
 // ``turnedTo`` puts it in front of Scott then. ``silent``: a frozen tab doesn't answer.
 function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
-  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], asked: [], timers: [], created: 0 };
+  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], asked: [], told: [], timers: [], created: 0 };
   const noop = () => undefined;
   const listener = { addListener: noop };
   const session = {};
@@ -1362,6 +1362,7 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
       sendMessage: (id, message, cb) => { if (message.type === "BENTO_SLACK_LIGHT") log.slack.push([id, message.type]);
         if (message.type === "BENTO_KEEP_RUNNING") log.running.push(id);
         else if (message.type !== "BENTO_PING") log.asked.push(id); // but for the worker's own start-up check
+        log.told.push([id, message.type]); // every message, whatever it was
         if (cb && !(silent && (tabs.find((t) => t.id === id) || {}).frozen)) cb({ ok: true }); },
       create: () => { log.created += 1; },
     },
@@ -1379,9 +1380,21 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
-  return { worker: context, log, alarm: () => alarm({ name: "bento-periodic-sync" }), update: () => installed({ reason: "update" }),
+  return { worker: context, log, alarm: (name = "bento-periodic-sync") => alarm({ name }), update: () => installed({ reason: "update" }),
     ready: (tab) => heard.forEach((fn) => fn({ type: "BENTO_PAGE_READY" }, { tab: { url: TAB_URLS[tab.on], ...tab } }, noop)) };
 }
+
+test("once a minute the Google Messages tab alone is asked to look, and is never woken, moved or poked to walk", async () => {
+  const tabs = Object.keys(TAB_URLS).map((on, i) => ({ id: i + 1, on, active: false, discarded: false, status: "complete" }));
+  const { log, alarm } = tabWorker(tabs);
+  await new Promise(setImmediate);
+  log.told.length = 0; // what a starting worker asks
+  alarm("bento-messages-look");
+  await new Promise(setImmediate);
+  assert.deepEqual(log.told, [[tabs.find((t) => t.on === "messages").id, "BENTO_LOOK_MESSAGES"]]);
+  assert.deepEqual([log.updates, log.reloads, log.created], [[], [], 0]);
+});
+
 const tendAll = (worker) => Promise.all(Object.keys(TAB_URLS).map((platform) => worker.tendTabs(platform, true)));
 const RELOADABLE = ["gmail", "slack", "messenger", "linkedin"];
 

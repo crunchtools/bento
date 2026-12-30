@@ -158,7 +158,7 @@ test("scripts put back into a Gmail, Slack, Messenger or LinkedIn tab answer aga
   }
 });
 
-test("a worker that restarts leaves the running five-minute alarm alone, and makes it when it's gone", async () => {
+test("a worker that restarts leaves its running alarms alone, and makes them when they're gone", async () => {
   const set = {};
   const made = [];
   const alarms = { onAlarm: { addListener: () => undefined }, get: (name, cb) => cb(set[name]),
@@ -167,10 +167,10 @@ test("a worker that restarts leaves the running five-minute alarm alone, and mak
   start();
   start();
   start();
-  assert.deepEqual(made, [5], "creating it again would start its five minutes over");
+  assert.deepEqual(made, [5, 1], "creating one again would start its wait over");
   Object.keys(set).forEach((name) => { set[name].periodInMinutes = 30; }); // left by a build with another period
   start();
   Object.keys(set).forEach((name) => { delete set[name]; });
   start();
-  assert.deepEqual(made, [5, 5, 5]);
+  assert.deepEqual(made, [5, 1, 5, 1, 5, 1]);
 });
