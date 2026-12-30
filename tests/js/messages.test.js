@@ -32,6 +32,9 @@ const {
   driveDecision,
   probeDiag,
   applyResult,
+  paneNote,
+  provenConv: p,
+  walkHistory, places, mediaLabel,
   MESSAGES_ACCOUNT,
 } = require("../../extension/chrome/messages-content.js");
 
@@ -791,4 +794,266 @@ test("parseWhen: exact weekday names (full/abbrev, optional clock) still parse t
   // A weekday followed by a clock lands on that day at that time.
   const wt = parseWhen("Thu 2:34 PM", NOW);
   assert.equal(typeof wt, "number");
+});
+
+// --- which conversation is really open (a2819) ---
+const A = { cid: "a", name: "Alex", group: false };
+const B = { cid: "b", name: "Sam", group: false };
+// The pane after each [cid, ids] step, one second apart.
+const paneAfter = (...steps) => steps.reduce((pane, [cid, ids], i) => paneNote(pane, cid, ids, i * 1000), null);
+const prove = (over) => p(Object.assign({ row: B, selected: ["b"], pane: paneAfter(["b", ["m9"]]), proven: null, composer: "", now: 99000 }, over));
+const TO_SAM = "Type an RCS message to Sam";
+
+test("proven: the address's conversation is selected and its pane has settled", () => {
+  assert.deepEqual(prove({}), { cid: "b", name: "Sam", group: false, reason: "" });
+  assert.equal(prove({ composer: TO_SAM }).cid, "b");
+  const number = { cid: "b", name: "\u202a+1 555\u202c", group: false };
+  assert.equal(prove({ row: number, composer: "Type an SMS message to +1\u00a0555" }).cid, "b");
+});
+
+test("proven in a background tab: the old row stays selected, but the compose box names this person", () => {
+  assert.equal(prove({ selected: ["a"], composer: TO_SAM }).cid, "b");
+  assert.equal(prove({ selected: ["a"] }).reason, "unconfirmed");
+  // Two people called Sam: the name alone can't say which.
+  const row = Object.assign({ shared: true }, B);
+  assert.equal(prove({ row, selected: ["a"], composer: TO_SAM }).reason, "unconfirmed");
+  assert.equal(prove({ row, composer: TO_SAM }).cid, "b");
+});
+
+test("mid-switch states harvest nothing", () => {
+  assert.equal(prove({ selected: ["a", "b"] }).reason, "unconfirmed");
+  assert.equal(prove({ selected: [] }).reason, "unconfirmed");
+  assert.equal(prove({ row: null }).reason, "not-listed");
+  assert.equal(prove({ pane: paneAfter(["", []]) }).reason, "nothing-open");
+  assert.equal(prove({ now: 400 }).reason, "settling");
+  assert.equal(prove({ composer: "Type an RCS message to Alex" }).reason, "composer-mismatch");
+  // The address moved on but the previous person's bubbles are still drawn, however long that lasts.
+  assert.equal(prove({ pane: paneAfter(["a", ["m1", "m2"]], ["b", ["m1", "m2"]]), composer: TO_SAM }).reason, "previous-bubbles");
+});
+
+test("proven: a quick there-and-back whose bubbles never changed is still that conversation's", () => {
+  const pane = paneAfter(["a", ["m1"]], ["b", ["m1"]], ["a", ["m1"]]);
+  assert.equal(prove({ row: A, selected: ["a"], pane }).reason, "previous-bubbles");
+  assert.equal(prove({ row: A, selected: ["a"], pane, proven: { cid: "a", ids: ["m1"] } }).cid, "a");
+});
+
+test("a group's compose box may name it differently, so it never vetoes, and never proves by a wrong name", () => {
+  const row = { cid: "b", name: "Sam, Alex", group: true };
+  const composer = "Type an RCS message to group";
+  assert.equal(prove({ row, composer }).group, true);
+  assert.equal(prove({ row, composer, selected: ["a"] }).reason, "unconfirmed");
+});
+
+test("places: a text's place counts from the start of its minute, and is unknown while the minute may be cut off", () => {
+  const run = (whole, minutes) => minutes.map(places(whole));
+  assert.deepEqual(run(false, ["1", "1", "2", "2", "3"]), [0, 0, 1, 2, 1]);
+  assert.deepEqual(run(true, ["1", "1", "2"]), [1, 2, 1]);
+  assert.deepEqual(run(false, ["", "1", "2", "1", "2"]), [0, 0, 1, 0, 2], "one that came late, back in its minute");
+  assert.equal(run(true, Array(1200).fill("1")).pop(), 999, "never into the next second");
+});
+
+// --- the history walk (a2819) ---
+function walkEnv(over) {
+  const log = [];
+  const env = Object.assign({
+    at: "home", log,
+    busy: () => false,
+    provenCid: () => env.at,
+    open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
+    harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(true); },
+    drawing: () => Promise.resolve(true),
+    older: () => Promise.resolve("end"),
+    saveMarks: () => Promise.resolve(),
+    isUnread: () => false,
+    settle: () => { log.push("settle"); return Promise.resolve(); },
+    noneOpen: () => env.at === "",
+    leave: () => { log.push("leave"); env.at = ""; return Promise.resolve(); },
+  }, over);
+  return env;
+}
+const CONVS = [
+  { cid: "a", latest: "1", unread: false },
+  { cid: "b", latest: "2", unread: true },
+  { cid: "c", latest: "3", unread: false },
+];
+
+test("walk: opens nothing when Scott is there, or when his place can't be proven", async () => {
+  for (const over of [{ busy: () => true }, { provenCid: () => "" }, { at: "", noneOpen: () => false }]) {
+    const env = walkEnv(over);
+    await walkHistory(env, CONVS, {}, {});
+    assert.deepEqual(env.log, []);
+  }
+});
+
+test("walk: opens each read conversation one at a time and never an unread one, then returns", async () => {
+  const env = walkEnv();
+  const marks = {};
+  assert.deepEqual(await walkHistory(env, CONVS, marks, {}), { opened: 2, olderPages: 0, leftUnread: 1, unproven: 0, unsaved: 0, waiting: 0 });
+  assert.deepEqual(env.log, ["a", "c"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("open home"));
+  assert.deepEqual(marks, { a: "1", c: "3" });
+});
+
+test("walk: with no conversation open it still collects, and ends with none open, even after a failure", async () => {
+  const env = walkEnv({ at: "" });
+  assert.equal((await walkHistory(env, CONVS, {}, {})).opened, 2);
+  assert.deepEqual(env.log, ["a", "c"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("leave"));
+  assert.equal(env.at, "");
+  await walkHistory(env, [CONVS[1]], {}, {}); // only an unread one: nothing was opened, so there is nothing to leave
+  assert.equal(env.log.filter((step) => step === "leave").length, 1);
+  const broken = walkEnv({ at: "", harvest: () => Promise.reject(new Error("harvest broke")) });
+  await assert.rejects(walkHistory(broken, CONVS, {}, {}), /harvest broke/);
+  assert.deepEqual(broken.log, ["open a", "leave"]);
+});
+
+test("walk: an unread conversation is collected on the next pass after Scott reads it", async () => {
+  const env = walkEnv();
+  const marks = { a: "1", c: "3" };
+  const finished = { ...marks };
+  await walkHistory(env, CONVS, marks, finished);
+  assert.deepEqual(env.log, []);
+  await walkHistory(env, CONVS.map((c) => Object.assign({}, c, { unread: false })), marks, finished);
+  assert.deepEqual(env.log, ["open b", "harvest b", "settle", "open home"]);
+});
+
+test("walk: a conversation the page can't prove is never harvested or marked", async () => {
+  const env = walkEnv({ open: (cid) => { env.log.push("open " + cid); return Promise.resolve(); } });
+  const marks = {};
+  assert.equal((await walkHistory(env, CONVS, marks, {})).unproven, 1);
+  assert.deepEqual(env.log.filter((step) => step.startsWith("open")), ["open a", "open home"]); // and goes no further
+  assert.deepEqual(marks, {});
+  assert.ok(!env.log.includes("harvest a"));
+});
+
+test("walk: stops without moving the page once Scott comes back", async () => {
+  let here = false;
+  const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.resolve(true); } });
+  await walkHistory(env, CONVS, {}, {});
+  assert.deepEqual(env.log, ["open a", "settle"]);
+});
+
+test("walk: a failure returns to where Scott was and reports the original error", async () => {
+  const boom = () => Promise.reject(new Error("harvest broke"));
+  const env = walkEnv({ harvest: boom });
+  const marks = {};
+  await assert.rejects(walkHistory(env, CONVS, marks, {}), /harvest broke/);
+  assert.deepEqual(env.log, ["open a", "open home"]);
+  assert.deepEqual(marks, {});
+  // Going back fails too: the first error still wins.
+  const lost = walkEnv({ harvest: boom });
+  const { open } = lost;
+  lost.open = (cid) => (cid === "home" ? Promise.reject(new Error("no way back")) : open(cid));
+  await assert.rejects(walkHistory(lost, CONVS, {}, {}), /harvest broke/);
+});
+
+test("walk: a failure while Scott is using the tab never moves his page", async () => {
+  let here = false;
+  const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.reject(new Error("harvest broke")); } });
+  await assert.rejects(walkHistory(env, CONVS, {}, {}), /harvest broke/);
+  assert.deepEqual(env.log, ["open a"]);
+});
+
+test("walk: opens at most five conversations a pass, then goes back", async () => {
+  const env = walkEnv();
+  const many = Array.from({ length: 8 }, (_, i) => ({ cid: "c" + i, latest: "x", unread: false }));
+  assert.equal((await walkHistory(env, many, {}, {})).opened, 5);
+  assert.deepEqual(env.log.filter((step) => step.startsWith("open")), ["open c0", "open c1", "open c2", "open c3", "open c4", "open home"]);
+});
+
+test("walk: a conversation that won't open is not harvested or marked, and the error is reported", async () => {
+  const env = walkEnv();
+  const { open } = env;
+  env.open = (cid) => (cid === "a" ? Promise.reject(new Error("no such row")) : open(cid));
+  const marks = {};
+  await assert.rejects(walkHistory(env, CONVS, marks, {}), /no such row/);
+  assert.deepEqual(env.log, ["open home"]);
+  assert.deepEqual(marks, {});
+});
+
+test("walk: a text arriving mid-pass keeps its conversation, and the starting one, unopened", async () => {
+  const env = walkEnv({ isUnread: (cid) => cid === "c" || cid === "home" });
+  assert.deepEqual(await walkHistory(env, CONVS, {}, {}), { opened: 1, olderPages: 0, leftUnread: 2, unproven: 0, unsaved: 0, waiting: 0 });
+  assert.deepEqual(env.log, ["open a", "harvest a", "settle", "leave"]); // nor is the last one left open
+});
+
+test("scrapeDiag: an unproven open conversation says why, as a key", () => {
+  assert.equal(scrapeDiag({ unproven: "previous-bubbles" }).openSkipPreviousBubbles, true);
+});
+
+test("messageRow: a bubble the page gave no id is marked weak, one with an id is not", () => {
+  assert.match(messageRow({ cid: "c", body: "ok", index: 0 }, NOW).source_message_id, /^Mc_~/);
+  assert.doesNotMatch(messageRow({ cid: "c", body: "ok", rawId: "x=y" }, NOW).source_message_id, /~/);
+});
+
+test("walk: a conversation Bento didn't store is not marked, and nothing more is opened", async () => {
+  const env = walkEnv({ harvest: (cid) => Promise.resolve(cid !== "a") });
+  const marks = {};
+  assert.deepEqual(await walkHistory(env, CONVS, marks, {}), { opened: 1, olderPages: 0, leftUnread: 1, unproven: 0, unsaved: 1, waiting: 0 });
+  assert.deepEqual(marks, {});
+});
+
+test("messageRow: a collected bubble carries no unread flag, so history can't arrive unread", () => {
+  assert.equal("unread" in messageRow({ cid: "c", body: "hi", rawId: "x" }, NOW), false);
+});
+
+test("walk: pages back through older history, storing each page, and marks only a finished conversation", async () => {
+  let pages = 0;
+  const env = walkEnv({ older: () => { env.log.push("older"); return Promise.resolve(pages-- > 0 ? "page" : "end"); } });
+  const one = [CONVS[0]];
+  pages = 2;
+  let marks = {};
+  assert.equal((await walkHistory(env, one, marks, {})).olderPages, 2);
+  assert.deepEqual(env.log, ["open a", "harvest a", "older", "harvest a", "older", "harvest a", "older", "settle", "open home"]);
+  assert.deepEqual(marks, { a: "1" });
+  pages = 1000; // endless history: stops at the cap
+  assert.equal((await walkHistory(env, one, marks = {}, {})).olderPages, 10);
+  // Scott comes back part-way: no more scrolling, and it is not marked finished.
+  let here = false;
+  const cut = walkEnv({ busy: () => here, older: () => { here = true; return Promise.resolve("page"); } });
+  const finished = {};
+  await walkHistory(cut, one, marks = {}, finished);
+  assert.deepEqual([marks, finished], [{ a: "1" }, {}]);
+});
+
+test("walk: older pages wait for a drawn window; new texts don't, and come first", async () => {
+  let drawn = false;
+  const env = walkEnv({ drawing: () => Promise.resolve(drawn), older: (cid) => { env.log.push("older " + cid); return Promise.resolve("end"); } });
+  const opens = () => env.log.splice(0).filter((step) => /^(open|older) (?!home)/.test(step));
+  const convs = ["a", "b", "c"].map((cid) => ({ cid, latest: "1", unread: false }));
+  const marks = { a: "1", b: "1" };
+  const finished = {};
+  assert.equal((await walkHistory(env, convs, marks, finished)).waiting, 3);
+  assert.deepEqual(opens(), ["open c"]); // only the one with something new
+  await walkHistory(env, convs, marks, finished);
+  assert.deepEqual(opens(), [], "covered, with nothing new, opens nothing");
+  drawn = true;
+  convs[2].latest = "2"; // a new text while it was covered
+  await walkHistory(env, convs, marks, finished);
+  assert.deepEqual(opens(), ["open c", "older c", "open a", "older a", "open b", "older b"]);
+  assert.deepEqual(finished, { a: "1", b: "1", c: "2" });
+  await walkHistory(env, convs, marks, finished);
+  assert.deepEqual(opens(), []);
+});
+
+test("walk: covered part-way, a conversation stays unfinished and only new texts are still collected", async () => {
+  const env = walkEnv({ older: () => Promise.resolve("covered") });
+  const convs = [{ cid: "a", latest: "1" }, { cid: "b", latest: "1" }, { cid: "c", latest: "1" }];
+  const marks = { b: "1", c: "1" };
+  const finished = {};
+  assert.equal((await walkHistory(env, convs, marks, finished)).waiting, 3);
+  assert.deepEqual(env.log.filter((step) => step.startsWith("open")), ["open a", "open home"]);
+  assert.deepEqual([marks.a, finished], ["1", {}]);
+});
+
+test("walk: the conversation he is already in is collected where it is, and nothing is opened", async () => {
+  const env = walkEnv();
+  const marks = {};
+  await walkHistory(env, [{ cid: "home", latest: "9", unread: false }], marks, {});
+  assert.deepEqual(env.log, ["harvest home", "settle"]);
+  assert.deepEqual(marks, { home: "9" });
+});
+
+test("mediaLabel: a bubble with no words says what it holds; a wordless or text-only one holds nothing", () => {
+  assert.equal(mediaLabel(["DIV", "MWS-IMAGE-MESSAGE-PART", "IMG"]), "Photo");
+  assert.match(mediaLabel(["MWS-HOLOGRAM-MESSAGE-PART"]), /^Attachment/);
+  assert.equal(mediaLabel(["DIV", "MWS-TEXT-MESSAGE-PART", "MWS-MESSAGE-PART-ROUTER"]), "");
 });

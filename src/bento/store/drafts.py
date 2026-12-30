@@ -318,16 +318,17 @@ class DraftsMixin(_Base):
     def accounts_with_pending_sends(self) -> list[str]:
         """Accounts with a queued send, so the extension opens a tab only where there's a send. First,
         a send handed out longer than SEND_REPORT_TIMEOUT ago with no report fails back to a draft,
-        telling Scott to check whether it was actually sent before retrying (source-agnostic: Gmail's
-        Sent, or the Slack conversation)."""
+        telling Scott where to check before retrying."""
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
         with self._lock:
             self._conn.execute(
-                "UPDATE drafts SET state = 'draft', result = ?, updated_at = ?"
+                "UPDATE drafts SET state = 'draft', updated_at = ?,"
+                " result = CASE source WHEN 'messages' THEN ? ELSE ? END"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
-                    "no report from the extension; check whether it was sent before retrying",
                     datetime.now(UTC).isoformat(),
+                    "no report from the extension; check Google Messages before retrying",
+                    "no report from the extension; check whether it was sent before retrying",
                     cutoff,
                 ),
             )

@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 1 when this was a Gmail draft and no longer is: sent, edited (Gmail gives each edit a new id) or
     -- discarded. Never filed as Sent, and removed once Gmail confirms it is gone. Added by migration.
     , former_draft INTEGER NOT NULL DEFAULT 0
+    -- 1 when a Google Messages bubble went as plain SMS/MMS, which can't be quoted in a reply; 0 for RCS, for
+    -- the list's preview row and for every other source. Added by migration.
+    , sms INTEGER NOT NULL DEFAULT 0
 );
 -- Bento-served avatar byte cache: the server fetches a known Slack-CDN avatar URL once and serves the
 -- bytes, so the UI never hits Slack's CDN directly and photos work offline. ``missing`` marks a
@@ -126,6 +129,9 @@ CREATE TABLE IF NOT EXISTS media (
     data         BLOB NOT NULL,
     created_at   TEXT NOT NULL DEFAULT ''
 );
+-- The Google Messages "one bubble, one conversation" check looks a bubble's id suffix up on every ingest.
+CREATE INDEX IF NOT EXISTS idx_messages_bubble_suffix
+    ON messages(substr(message_id, length(thread_id) + 3)) WHERE source = 'messages';
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
 -- Serves the latest-message-per-thread lookup in list_threads: an index seek per

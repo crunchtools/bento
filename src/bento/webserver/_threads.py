@@ -277,6 +277,7 @@ class ThreadsMixin(_Base):
                     # The quoted message this one replies to (Messenger), for the small quote above the reply.
                     "reply_to": m.reply_to,
                     "media": list(m.media),
+                    "sms": m.sms,
                     "permalink": m.permalink,
                     "avatar_url": m.avatar_url,
                     # Per-message summary for the Summary tab (summary of THIS message, "" until the
@@ -625,6 +626,7 @@ class ThreadsMixin(_Base):
             cc_addr=pick("cc"),
             subject=pick("subject"),
             body=pick("body"),
+            reply_to_message_id=pick("reply_to_message_id"),
         )
         # Reply all on a message Bento has only the summary of: the editor says the list may be short.
         return _json(200, {**draft, "recipients_unread": "recipients_unread" in pre}, origin)

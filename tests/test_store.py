@@ -2728,6 +2728,22 @@ def test_rederiving_the_hint_leaves_a_genuine_send_error_untouched(store: Store)
     assert draft["result"] == "text did not land in the Slack composer"
 
 
+def test_an_unreported_text_says_to_check_google_messages(store: Store) -> None:
+    from bento.store import SEND_REPORT_TIMEOUT
+
+    draft_id = store.create_draft(account="messages", source="messages", kind="reply", body="hi")["id"]
+    token = store.arm_draft(draft_id)
+    assert token is not None
+    store.send_draft(draft_id, token)
+    assert [d["source"] for d in store.pending_sends("messages")] == ["messages"]
+    handed_out = (datetime.now(UTC) - SEND_REPORT_TIMEOUT - timedelta(minutes=1)).isoformat()
+    store._conn.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (handed_out, draft_id))
+    store.accounts_with_pending_sends()
+    draft = store.get_draft(draft_id)
+    assert draft is not None
+    assert "check Google Messages" in draft["result"]
+
+
 # ---- Gmail labels flowing back into Bento -------------------------------------------------
 
 

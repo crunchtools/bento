@@ -45,6 +45,10 @@ from ._rows import (
 log = logging.getLogger("bento.store")
 
 
+#: A Google Messages list time precise to the minute or hour ("10:17 PM", "5 min", "Now"), not just a day.
+_CLOCK_OR_AGE_RE = re.compile(r":|\b(now|mins?|minutes?|hrs?|hours?)\b", re.IGNORECASE)
+
+
 def _ts_seconds(value: str) -> float | None:
     """A timestamp string as epoch seconds, or None when empty/unparseable. Accepts an ISO-8601 string
     (received_at, and ISO ts_utc) or a bare epoch-float string, so twin timestamps compare either way."""
@@ -188,6 +192,17 @@ class MessagesMixin(_Base):
         # ``from_name_sourced`` -- that is authoritative and always wins; a DOM scrape (which reads
         # whatever Slack rendered, a handle or a real name) only FILLS an empty name. So the two passes
         # can never flip a sender between "Lee Sample" and "lsample" on successive runs.
+        # A Google Messages list row ("L…") is ONE row per conversation, rewritten as its latest line
+        # changes, so its sender must follow that line: keeping the first sender ever seen credited
+        # Scott's own reply to the contact, and an incoming line to Scott (a2819).
+        if message.source == "messages" and (message.source_message_id or "").startswith("L") and projected.from_name:
+            return (
+                projected.from_name,
+                projected.from_address,
+                projected.to,
+                _keep(projected.date, existing, "date_raw"),
+                self._finest_time(message, projected.date, existing),
+            )
         if message.from_name_sourced and projected.from_name:
             from_name = projected.from_name
         elif message.source != "gmail" and existing is not None and str(existing["from_name"]):
@@ -199,8 +214,84 @@ class MessagesMixin(_Base):
             _keep(projected.from_address, existing, "from_address"),
             _keep(projected.to, existing, "to_line"),
             _keep(projected.date, existing, "date_raw"),
-            _keep(_ts_utc(message, self._display_tz), existing, "ts_utc"),
+            self._finest_time(message, projected.date, existing),
         )
+
+    def _finest_time(self, message: IngestMessage, date_raw: str, existing: sqlite3.Row | None) -> str:
+        """The time to store: this scrape's, unless it is only a coarser reading of the one Google Messages gave before.
+
+        Overnight the list's "10:17 PM" becomes "Tuesday", which reads as that day's midnight: the exact time already
+        stored for that day stays, or yesterday's conversations lose their order. A text's own time comes to the
+        minute, plus its place in that minute in milliseconds once the page shows the minute whole; a look that shows
+        only part of it sends the bare minute, and the place stays (a2819)."""
+        ts_utc = _keep(_ts_utc(message, self._display_tz), existing, "ts_utc")
+        if message.source != "messages" or existing is None:
+            return ts_utc
+        new, stored = _ts_seconds(ts_utc), _ts_seconds(str(existing["ts_utc"]))
+        if new is None or stored is None:
+            return ts_utc
+        if (message.source_message_id or "").startswith("L"):
+            coarser = not _CLOCK_OR_AGE_RE.search(date_raw) and new <= stored < new + 86400
+        else:
+            coarser = new % 60 == 0 and new < stored < new + 1
+        return str(existing["ts_utc"]) if coarser else ts_utc
+
+    def _own_text_threads_locked(self, messages: list[IngestMessage], self_name: str) -> set[str]:
+        """The Google Messages threads in this batch that are Scott texting himself (a2819). The page names that
+        conversation "You", or after his own contact card. A name alone proves nothing, a contact can share it,
+        so a thread where anyone else has said a line, here or in the store, is never his. The list row ("L…")
+        is a preview, not someone speaking."""
+        named = {
+            f"messages:{m.source_thread_id}"
+            for m in messages
+            if m.source == "messages" and m.from_address == "self" and m.to.strip().casefold() == self_name.casefold()
+        }
+        for m in messages:
+            if m.source == "messages" and m.from_address != "self" and not (m.source_message_id or "").startswith("L"):
+                named.discard(f"messages:{m.source_thread_id}")
+        others = (
+            "SELECT 1 FROM messages WHERE thread_id = ? AND from_address != 'self' AND message_id LIKE 'messages:M%'"
+        )
+        return {tid for tid in named if self._conn.execute(others + " LIMIT 1", (tid,)).fetchone() is None}
+
+    def _misfiled_messages_threads_locked(self, account: str, messages: list[IngestMessage]) -> set[str]:
+        """The Google Messages threads in this batch whose bubbles already belong to a DIFFERENT stored
+        conversation (a2819). A bubble id is ``messages:M<conversation>_<suffix>`` and the suffix hashes
+        the page's own message id, so one suffix belongs to one conversation forever; seeing it under a
+        second one means the scrape read one chat's bubbles as another's. The caller refuses such a
+        thread whole, because good and misfiled rows arrive together. Whole ids are never compared: they
+        embed the conversation, so they cannot collide. A ``~`` suffix marks a bubble the page gave no
+        id, whose hash is not unique across conversations, so it proves nothing. Logs a count only."""
+        bubbles: list[tuple[str, str]] = []
+        for message in messages:
+            if message.source != "messages" or not message.source_thread_id:
+                continue
+            prefix = f"messages:M{message.source_thread_id}_"
+            message_id = derive_message_id(account, message)
+            suffix = message_id.removeprefix(prefix)
+            if suffix != message_id and suffix and not suffix.startswith("~"):
+                bubbles.append((f"messages:{message.source_thread_id}", suffix))
+        if not bubbles:
+            return set()
+        self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _messages_bubbles (tid TEXT, suffix)")
+        self._conn.execute("DELETE FROM _messages_bubbles")
+        self._conn.executemany("INSERT INTO _messages_bubbles (tid, suffix) VALUES (?, ?)", bubbles)
+        # CROSS JOIN makes SQLite look up each bubble in the index, not scan every stored text,
+        # and ``suffix`` is untyped because an expression index can't serve a TEXT-typed comparison.
+        # "messages:M<cid>_" is two characters longer than the thread id "messages:<cid>", so the stored
+        # suffix starts at length + 3, the expression idx_messages_bubble_suffix indexes. Splitting on "_"
+        # would be wrong: a conversation id may contain one.
+        rows = self._conn.execute(
+            "SELECT i.tid AS tid, COUNT(*) AS n FROM _messages_bubbles i CROSS JOIN messages m"
+            " ON substr(m.message_id, length(m.thread_id) + 3) = i.suffix"
+            " WHERE m.source = 'messages' AND m.account = ? AND m.message_id LIKE 'messages:M%'"
+            " AND m.thread_id != i.tid GROUP BY i.tid",
+            (account,),
+        ).fetchall()
+        self._conn.execute("DELETE FROM _messages_bubbles")
+        for row in rows:
+            log.warning("messages ingest refused for one thread: %d bubble(s) belong to another", int(row["n"]))
+        return {str(row["tid"]) for row in rows}
 
     def upsert_messages(  # noqa: C901, PLR0912, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
         self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
@@ -230,6 +321,12 @@ class MessagesMixin(_Base):
                 batch_nonself.add(
                     f"messenger:{m.source_thread_id}" if m.source_thread_id else derive_message_id(account, m)
                 )
+        # Read before the lock, which self_identity() takes itself.
+        text_self_name = (
+            self.self_identity()["name"]
+            if any(m.source == "messages" and m.from_address == "self" for m in messages)
+            else ""
+        )
         with self._lock:
             # Cross-thread contamination backstop (a2795 Sev1): a fast chat-switch harvest can stamp one chat's
             # bubbles with another thread's id. A bubble id is messenger:M<thread>_<suffix>; the suffix (a hash of
@@ -315,11 +412,15 @@ class MessagesMixin(_Base):
             pictures_full = any(m.photos and m.source == "messenger" for m in messages) and self._media_full_locked()
             if pictures_full:
                 log.warning("messenger pictures not kept: the picture store is full")
+            misfiled = self._misfiled_messages_threads_locked(account, messages)
+            own_texts = self._own_text_threads_locked(messages, text_self_name) if text_self_name else set()
+            stored = 0
             for message in messages:
                 message_id = derive_message_id(account, message)
                 thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
-                if thread_id in refused_threads:
+                if thread_id in refused_threads or thread_id in misfiled:
                     continue  # this thread's batch collides with another thread's bubbles -> drop it whole
+                stored += 1
                 threads.add(thread_id)
                 projected = _project(message)
                 # A re-scrape can arrive thinner than what we already hold (e.g. the
@@ -389,7 +490,7 @@ class MessagesMixin(_Base):
                     and thread_id not in batch_nonself
                     and thread_id not in stored_nonself_threads
                 )
-                if self_addressed:
+                if self_addressed or (from_address == "self" and thread_id in own_texts):
                     to_line = "me"
                 # Source permalink ('Open in Slack'): preserve-on-empty, so a reply re-scrape that
                 # carries none never blanks a permalink an earlier search match supplied.
@@ -527,8 +628,8 @@ class MessagesMixin(_Base):
                         to_line, subject, date_raw, snippet, body_text, body_html,
                         eml, received_at, ts_utc, in_inbox, inbox_reason, inbox_changed_at, unread,
                         reactions, chip, permalink, avatar_url, expected_count, photos, request, e2ee, reply_to,
-                        media
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        media, sms
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET
                         thread_id=excluded.thread_id, source=excluded.source,
                         account=excluded.account,
@@ -561,7 +662,8 @@ class MessagesMixin(_Base):
                         request=excluded.request,
                         e2ee=excluded.e2ee,
                         reply_to=excluded.reply_to,
-                        media=excluded.media
+                        media=excluded.media,
+                        sms=excluded.sms
                     """,
                     (
                         message_id,
@@ -593,6 +695,7 @@ class MessagesMixin(_Base):
                         e2ee,
                         reply_to,
                         media,
+                        int(message.sms),
                     ),
                 )
                 if self._fts:
@@ -655,7 +758,7 @@ class MessagesMixin(_Base):
             self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
             self._wake_snoozes_locked(threads)
             self._conn.commit()
-        return len(messages), threads, new_count
+        return stored, threads, new_count
 
     def _clear_messenger_thread_read_locked(self, thread_id: str, spoke: bool) -> None:
         """Clear a Messenger thread's unread when Messenger shows the conversation read (a2795 rules 1 & 2).

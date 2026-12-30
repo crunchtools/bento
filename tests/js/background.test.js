@@ -20,13 +20,13 @@ function loadWorker(tabs, replies) {
   const listener = { addListener: noop };
   const chrome = {
     runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
-    alarms: { create: noop, onAlarm: listener },
+    alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener },
     storage: { local: { get: noop, set: () => Promise.resolve() } },
     tabs: {
       query: (filter, callback) => {
-        // The worker's startup query (Gmail and Slack together) gets nothing.
-        callback(Array.isArray(filter.url) ? [] : tabs);
+        // The worker's startup queries (Gmail and Slack together, then Google Messages) get nothing.
+        callback(Array.isArray(filter.url) || filter.url.includes("messages.google") ? [] : tabs);
       },
       sendMessage: (tabId, message, callback) => {
         if (message.type === "BENTO_WHOAMI") callback(replies[tabId]);
@@ -80,7 +80,7 @@ function loadWorkerRecording(calls) {
   const listener = { addListener: noop };
   const chrome = {
     runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
-    alarms: { create: noop, onAlarm: listener },
+    alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
     storage: { local: { get: noop, set: () => Promise.resolve() },
       session: { get: noop, set: () => Promise.resolve() } },
@@ -164,10 +164,22 @@ test("postInbox: an empty full read never posts category truth (a failed scrape 
 function loadMessagesWorker(tabs, answers) {
   const noop = () => undefined;
   const listener = { addListener: noop };
+  const heard = [];
+  const shown = [];
   const chrome = {
-    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
-    alarms: { create: noop, onAlarm: listener },
+    runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop,
+      getManifest: () => ({ content_scripts: [{ matches: ["https://messages.google.com/*"], js: ["messages-content.js"] }] }) },
+    // Putting the script back into a tab: only one listed in ``answers.revives`` comes alive.
+    scripting: { executeScript: ({ target }, callback) => {
+      if (answers.refuses) chrome.runtime.lastError = { message: "Cannot access contents of the page." };
+      if (answers.revives && answers.revives[target.tabId]) answers[target.tabId] = answers.revives[target.tabId];
+      callback();
+      chrome.runtime.lastError = undefined;
+    } },
+    alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener },
+    notifications: { create: (what) => shown.push(what.message) },
+    windows: { update: (id) => shown.push("window " + id) },
     storage: { local: { get: noop, set: () => Promise.resolve() } },
     tabs: {
       query: (filter, callback) => {
@@ -175,6 +187,7 @@ function loadMessagesWorker(tabs, answers) {
       },
       sendMessage: (tabId, message, callback) => {
         const a = answers[tabId];
+        if (a === "silent") return; // stuck: neither an answer nor an error
         if (a === undefined || a === "no-listener") {
           chrome.runtime.lastError = { message: "Could not establish connection." };
           callback(undefined);
@@ -183,34 +196,58 @@ function loadMessagesWorker(tabs, answers) {
         }
         callback(a(message));
       },
+      update: (id, _what, callback) => { shown.push("tab " + id); callback({ windowId: 9 }); },
       reload: noop,
     },
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch: noop });
+  const hurried = (fn, ms) => setTimeout(fn, ms / 100);
+  const context = vm.createContext({ chrome, console, setTimeout: hurried, clearTimeout, URL, fetch: () => new Promise(noop) });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  context.hear = (message, sender, reply) => heard.forEach((fn) => fn(message, sender || null, reply || noop));
+  context.shown = shown;
   return context;
 }
 
 const PING = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { results: [] });
 
-test("findAnsweringMessagesTab: skips a stale tab that never answers and picks the live one", async () => {
+test("findMessagesTab: skips a stale tab that never answers and picks the live one", async () => {
   const worker = loadMessagesWorker([{ id: 1 }, { id: 2 }], { 1: "no-listener", 2: PING });
-  assert.equal(await worker.findAnsweringMessagesTab(), 2);
+  assert.equal((await worker.findMessagesTab()).id, 2);
 });
 
-test("findAnsweringMessagesTab: undefined when no Messages tab answers (all stale or closed)", async () => {
+test("findMessagesTab: undefined when no Messages tab answers (all stale or closed)", async () => {
   const worker = loadMessagesWorker([{ id: 1 }], { 1: "no-listener" });
-  assert.equal(await worker.findAnsweringMessagesTab(), undefined);
+  assert.equal((await worker.findMessagesTab()).id, undefined);
 });
 
-test("findAnsweringMessagesTab: a discarded tab is never pinged or used", async () => {
+test("findMessagesTab: a discarded tab is never pinged or used", async () => {
   const worker = loadMessagesWorker([{ id: 1, discarded: true }], {
     1: () => { throw new Error("a discarded tab must not be messaged"); },
   });
-  assert.equal(await worker.findAnsweringMessagesTab(), undefined);
+  assert.equal((await worker.findMessagesTab()).id, undefined);
+});
+
+test("findMessagesTab: a tab orphaned by an extension reload gets its script back and is used", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { 1: "no-listener", revives: { 1: PING } });
+  assert.equal((await worker.findMessagesTab()).id, 1);
+});
+
+test("prepareMessagesDraft: says whether the tab is missing, asleep, or open and not answering", async () => {
+  for (const [tabs, why] of [[[], /isn't open/], [[{ id: 1, discarded: true }], /asleep/], [[{ id: 1 }], /couldn't start in its tab/]]) {
+    const reply = await loadMessagesWorker(tabs, {}).prepareMessagesDraft({ id: 1, body: "hi" });
+    assert.match(reply.error, why);
+    assert.match(reply.error, /not sent$/);
+  }
+});
+
+test("prepareMessagesDraft: a tab that never responds, or that Chrome keeps Bento out of, gets its own reason and never hangs", async () => {
+  const silent = loadMessagesWorker([{ id: 1 }], { 1: "silent" });
+  assert.match((await silent.prepareMessagesDraft({ id: 1, body: "hi" })).error, /isn't responding.*not sent$/);
+  const refused = loadMessagesWorker([{ id: 1 }], { refuses: true });
+  assert.match((await refused.prepareMessagesDraft({ id: 1, body: "hi" })).error, /won't let Bento into.*not sent$/);
 });
 
 // Results objects are built in the vm realm, so bring them across before a strict structural compare.
@@ -242,7 +279,7 @@ function loadApplyWorker(pending, throwForId) {
   const reports = [];
   const chrome = {
     runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
-    alarms: { create: noop, onAlarm: listener },
+    alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener },
     storage: { local: { get: noop, set: () => Promise.resolve() } },
     tabs: {
@@ -541,7 +578,7 @@ function loadSendsWorker(accounts, sendsByAccount, opts) {
   const slackSends = [];
   const chrome = {
     runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
-    alarms: { create: noop, onAlarm: listener },
+    alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
     notifications: { create: noop },
     storage: { local: { get: noop, set: () => Promise.resolve() },
@@ -577,15 +614,6 @@ function loadSendsWorker(accounts, sendsByAccount, opts) {
   context.__slackSends = slackSends;
   return context;
 }
-
-test("drainSends: a Messages draft fails explicitly and is never sent through Slack", async () => {
-  const worker = loadSendsWorker(["messages"], { messages: [{ id: 16, source: "messages", account: "messages" }] });
-  await worker.drainSends();
-  assert.deepEqual(worker.__reported, [
-    { id: 16, ok: false, retry: false, error: "sending isn't supported for this account yet", copy_gone: false },
-  ]);
-  assert.deepEqual(worker.__slackSends, []); // the Slack composer was never touched
-});
 
 test("drainSends: a Messenger draft goes only to a tab that can reach the chat, and is held without one", async () => {
   const outcome = async (probes, draft = {}) => {
@@ -640,7 +668,7 @@ function messengerSend(answers) {
   const listener = { addListener: noop };
   const chrome = {
     runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop },
-    alarms: { create: noop, onAlarm: listener },
+    alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener },
     storage: { local: { get: noop, set: () => Promise.resolve() } },
     scripting: { executeScript: (what, done) => { seen.injected++; done(); } },
@@ -709,6 +737,7 @@ test("a reaction goes to the tab showing the chat, waits without one, and is nev
     const asked = [];
     worker.chrome.tabs.query = (filter, cb) => cb(String(filter.url).includes("messenger") ? [{ id: 1 }, { id: 2 }] : []);
     worker.chrome.tabs.sendMessage = (tabId, message, cb) => {
+      if (message.type === "BENTO_PING") { cb({ ok: true }); return; } // the worker's own start-up check
       if (message.type === "BENTO_MSGR_PROBE") { cb(probe && { ok: true, openCid: tabId === 2 ? "42" : "", ...probe }); return; }
       if (message.type === "BENTO_REACT_MESSENGER") asked.push([tabId, plain(message.react)]);
       cb(answer);
@@ -718,7 +747,7 @@ test("a reaction goes to the tab showing the chat, waits without one, and is nev
   };
   const { id, action, ...sent } = react;
   assert.equal(action, "react");
-  assert.deepEqual(await outcome({ rowCids: ["42"], hasGrid: true }, { ok: true, error: "" }), [[[2, sent]], { id, ok: true, error: "" }]);
+  assert.deepEqual(await outcome({ rowCids: ["42"], hasGrid: true }, { ok: true, error: "" }), [[[2, sent]], { id, ok: true, retry: false, error: "" }]);
   const quiet = await outcome({ rowCids: ["42"], hasGrid: true }, undefined);
   assert.deepEqual([quiet[0].length, quiet[1].ok, !!quiet[1].retry], [1, false, false]);
   const none = await outcome(undefined, undefined);
@@ -1000,4 +1029,77 @@ test("sendSlackDraft: a tab Scott has since moved himself is left where he put i
   await worker.sendSlackDraft(SLACK_DM);
   await settle();
   assert.equal(log.navs.length, 1);
+});
+
+test("drainSends: a text with no Google Messages tab open fails plainly and never reaches Slack", async () => {
+  const worker = loadWorker([], {});
+  const reports = [];
+  worker.sendChatDraft = () => assert.fail("a text was handed to the Slack sender");
+  worker.bentoFetch = async (url, options) => {
+    if (options) reports.push(...JSON.parse(options.body).results);
+    const body = url.includes("pending-accounts") ? { accounts: ["messages"] } : { sends: [{ id: 5, source: "messages" }] };
+    return { ok: true, json: async () => body };
+  };
+  await worker.drainSends();
+  assert.deepEqual(reports.map((r) => [r.id, r.ok, r.retry]), [[5, false, false]]);
+  assert.match(reports[0].error, /not sent$/);
+});
+
+test("a text is prepared in the open tab, which comes forward for his press; its outcome is reported later, once (a2819)", async () => {
+  const attempt = async (answer) => {
+    const worker = loadMessagesWorker([{ id: 4, windowId: 9 }], { 4: (message) => (message.type === "BENTO_PING" ? { ok: true } : answer) });
+    const forward = [];
+    const reports = [];
+    worker.chrome.tabs.update = (id, what, done) => { forward.push([id, what.active]); done({ windowId: 9 }); };
+    worker.chrome.windows = { update: (id, what) => forward.push(["window " + id, what.focused]) };
+    worker.bentoFetch = async (url, options) => {
+      if (options) reports.push(...JSON.parse(options.body).results);
+      const body = url.includes("pending-accounts") ? { accounts: ["messages"] } : { sends: [{ id: 5, source: "messages" }] };
+      return { ok: true, json: async () => body };
+    };
+    await worker.drainSends();
+    return { worker, forward, reports };
+  };
+  const { worker, forward, reports } = await attempt({ ok: true, error: "" });
+  assert.deepEqual([forward, reports], [[[4, true], ["window 9", true]], []], "waiting for him: nothing to report yet");
+  worker.hear({ type: "BENTO_TEXT_OUTCOME", id: 5, ok: true, error: "" }, { tab: { id: 4 } }, () => undefined);
+  await new Promise(setImmediate);
+  assert.deepEqual(reports.map((r) => [r.id, r.ok, r.retry]), [[5, true, false]]);
+  const failed = await attempt({ ok: false, error: "couldn't; not sent" });
+  assert.deepEqual([failed.forward, failed.reports.map((r) => [r.ok, r.error])], [[], [[false, "couldn't; not sent"]]]);
+});
+
+test("a queued reaction to a text goes to the Messages tab as one, and a miss is held for another try (a2819)", async () => {
+  const react = { id: 4, action: "react", source: "messages", thread_id: "messages:c1", source_message_id: "Mc1_x", emoji: "👍", remove: false };
+  const worker = loadMessagesWorker([{ id: 1 }], {
+    1: (message) => (message.type === "BENTO_REACT_MESSAGES" && message.react.emoji === "👍" ? { ok: false, retry: true, error: "busy" } : undefined),
+  });
+  assert.deepEqual(plain(await worker.sendReact(1, react)), [{ id: 4, ok: false, retry: true, error: "busy" }]);
+  const gone = loadMessagesWorker([{ id: 1 }], {});
+  assert.equal((await gone.sendReact(1, react))[0].retry, true);
+  assert.equal((await gone.sendReact(1, { ...react, source: "messenger" }))[0].retry, false);
+});
+
+test("Open in Google Messages: brings his own tab forward, or tells him why it can't, and never opens one (a2819)", async () => {
+  const press = async (tabs, answers) => {
+    const worker = loadMessagesWorker(tabs, answers);
+    worker.hear({ type: "BENTO_OPEN_MESSAGES", conversation: "c1" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return worker.shown;
+  };
+  const tab = (listed) => (message) => (message.type === "BENTO_SHOW_MESSAGES" ? listed : PING(message));
+  assert.deepEqual(await press([{ id: 1 }], { 1: tab(true) }), ["tab 1", "window 9"]);
+  assert.match((await press([{ id: 1 }], { 1: tab(false) })).at(-1), /isn't in Google Messages' list/);
+  assert.deepEqual(await press([], {}), ["Google Messages isn't open in Chrome"]);
+});
+
+test("the message box is filled in the page's own world, only in the tab that asked (a2819)", async () => {
+  const worker = loadMessagesWorker([], {});
+  const asked = [];
+  worker.chrome.scripting.executeScript = (what, callback) => { asked.push(what); callback([{ result: true }]); };
+  const answer = await new Promise((resolve) => {
+    worker.hear({ type: "BENTO_TYPE_MESSAGES", words: "hi" }, { tab: { id: 6 } }, resolve);
+  });
+  assert.equal(answer, true);
+  assert.deepEqual([asked[0].target.tabId, asked[0].world, plain(asked[0].args)], [6, "MAIN", ["hi"]]);
 });

@@ -369,16 +369,16 @@
   // Queue a Messenger reaction add/removal for message ``m``: show the change on the pill at once, then POST,
   // rolling back if the queue refuses. Shared by the react picker and a click on a reaction pill, so both toggle
   // (a2795 C02). ``remove`` true removes the emoji, false adds Scott's.
-  function sendMessengerReaction(m, emoji, remove) {
-    if (!currentThread || !m || m.source !== "messenger" || !emoji) return;
-    const smid = String(m.message_id || "").replace(/^messenger:/, "");
+  function sendReaction(m, emoji, remove) {
+    if (!currentThread || !m || !BENTO_REACTIONS[m.source] || !emoji) return;
+    const smid = bareMessageId(m);
     if (!smid) return;
     const prev = m.reactions;
     m.reactions = remove ? bentoRemoveReaction(m.reactions, emoji) : bentoAddReaction(m.reactions, emoji);
     renderDetailBody();
     postJSON("/api/messenger/react", { thread_id: currentThread.thread_id, source_message_id: smid, emoji: emoji, remove: remove })
       .catch(function (err) {
-        console.warn("Bento: messenger react failed", err);
+        console.warn("Bento: react failed", err);
         m.reactions = prev;
         renderDetailBody();
         showToast(remove ? "Couldn't remove that reaction." : "Couldn't add that reaction.", "danger");
@@ -388,20 +388,21 @@
   function renderReactions(m, host) {
     const reactions = (m && m.reactions) || [];
     if (!reactions.length) return;
-    const isMessenger = m && m.source === "messenger";
+    const offered = bentoControlReason(m.source, "react", m.message_id) ? [] : BENTO_REACTIONS[m.source] || [];
     const row = el("div", "bento-msg__reactions");
     for (let i = 0; i < reactions.length; i++) {
       const r = reactions[i] || {};
       if (!r.emoji) continue;
-      // On Messenger a pill is clickable: clicking YOUR OWN reaction removes it, clicking anyone else's adds
-      // yours (a2795 C02). Elsewhere it is an inert span.
-      const pill = el(isMessenger ? "button" : "span", "bento-reaction" + (r.mine ? " is-mine" : ""));
-      if (isMessenger) {
+      // Where Bento can react a pill is clickable: clicking YOUR OWN reaction removes it, clicking anyone
+      // else's adds yours (a2795 C02). Elsewhere, or for an emoji outside the offered six, it is an inert span.
+      const clickable = offered.includes(String(r.emoji).replace(/\ufe0f/g, ""));
+      const pill = el(clickable ? "button" : "span", "bento-reaction" + (r.mine ? " is-mine" : ""));
+      if (clickable) {
         pill.type = "button";
         pill.setAttribute("aria-label", (r.mine ? "Remove reaction " : "React ") + String(r.emoji));
         const emoji = String(r.emoji);
         const mine = !!r.mine;
-        pill.addEventListener("click", function (e) { e.stopPropagation(); sendMessengerReaction(m, emoji, mine); });
+        pill.addEventListener("click", function (e) { e.stopPropagation(); sendReaction(m, emoji, mine); });
       }
       pill.appendChild(el("span", "bento-reaction__emoji", String(r.emoji)));
       const count = parseInt(r.count, 10);
@@ -504,30 +505,31 @@
     return btn;
   }
 
-  // A control that can't work here: greyed, with the reason on hover and for screen readers.
-  function greyedIcon(icon, label, reason) {
-    const btn = cardIcon(svgIcon(icon), label + " — " + reason, null);
-    btn.disabled = true;
-    return btn;
+  // The six quick reactions per source, matching the server's *_REACTIONS and the extension's menu (the heart
+  // is the bare U+2764, no VS16). Kept in step with both so a picked emoji matches a live menu item.
+  const BENTO_REACTIONS = {
+    messenger: ["❤", "😆", "😮", "😢", "😡", "👍"],
+    messages: ["👍", "❤", "😂", "😮", "😢", "😡"],
+  };
+
+  // A message's id as its own service knows it, without Bento's "<source>:" in front.
+  function bareMessageId(m) {
+    return String(m.message_id || "").replace(m.source + ":", "");
   }
 
-  // The six quick reactions, matching the server's MESSENGER_REACTIONS and the extension's menu (the heart
-  // is the bare U+2764, no VS16). Kept in step with both so a picked emoji matches a live menu item.
-  const BENTO_REACTIONS = ["❤", "😆", "😮", "😢", "😡", "👍"];
-
-  // The per-message react control. For a Messenger message the icon opens a small menu of the six quick
-  // reactions; picking one POSTs it, and the extension mirrors it into Messenger (dry-run until confirmed).
+  // The per-message react control. For a Messenger message or a text the icon opens a small menu of the six quick
+  // reactions; picking one POSTs it, and the extension mirrors it (into Messenger, dry-run until confirmed).
   // Every other source keeps the inert "coming soon" icon. Mirrors overflowMenu's open/outside-click close.
   function reactionPicker(m) {
-    if (m.source !== "messenger") return cardIcon(svgIcon("react"), "React (coming soon)"); // inert elsewhere
+    if (!BENTO_REACTIONS[m.source]) return cardIcon(svgIcon("react"), "React (coming soon)"); // inert elsewhere
     const wrap = el("div", "bento-overflow bento-msg__react");
     const btn = cardIcon(svgIcon("react"), "React", null);
     const menu = el("div", "bento-overflow__menu");
     menu.hidden = true;
     function onDocClick() { close(); }
     function close() { menu.hidden = true; document.removeEventListener("click", onDocClick); }
-    const smid = String(m.message_id || "").replace(/^messenger:/, "");
-    BENTO_REACTIONS.forEach(function (emoji) {
+    const smid = bareMessageId(m);
+    BENTO_REACTIONS[m.source].forEach(function (emoji) {
       const mi = el("button", "bento-overflow__item bento-react__emoji");
       mi.type = "button";
       mi.setAttribute("aria-label", "React " + emoji);
@@ -538,9 +540,9 @@
         if (!currentThread || !smid) return;
         // Clicking an emoji Scott himself reacted with toggles it OFF (matches Messenger); any other adds it.
         // Ownership is the store's "mine" flag, NOT mere presence, so a scraped aggregate pill adds his rather
-        // than removing a shared one (bentoReactionIsMine, gatehouse r5089059478). sendMessengerReaction does
+        // than removing a shared one (bentoReactionIsMine, gatehouse r5089059478). sendReaction does
         // the optimistic update, POST and rollback; the pill click shares it.
-        sendMessengerReaction(m, emoji, bentoReactionIsMine(m.reactions, emoji));
+        sendReaction(m, emoji, bentoReactionIsMine(m.reactions, emoji));
       });
       menu.appendChild(mi);
     });
@@ -552,6 +554,13 @@
     wrap.appendChild(btn);
     wrap.appendChild(menu);
     return wrap;
+  }
+
+  // A control that can't work here: greyed, with the reason on hover and for screen readers.
+  function greyedIcon(icon, label, reason) {
+    const btn = cardIcon(svgIcon(icon), label + " — " + reason, null);
+    btn.disabled = true;
+    return btn;
   }
 
   // One message card. Earlier messages in a multi-message thread start collapsed (a single line:
@@ -625,20 +634,23 @@
         if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
       }));
     // React only for chat sources; email has no reactions, so the button is hidden for Gmail (#10). A
-    // Messenger message gets a real picker (reactionPicker); a source Bento can't react in is greyed with the
-    // reason (bentoControlReason).
+    // Messenger message or a text gets a real picker; another chat source keeps the inert "coming soon" (reactionPicker).
     if (bentoIsChatSource(m.source)) {
-      const noReact = bentoControlReason(m.source, "react");
-      right.appendChild(noReact ? greyedIcon("react", "React", noReact) : reactionPicker(m));
+      const noReact = bentoControlReason(m.source, "react", m.message_id);
+      right.appendChild(noReact
+        ? greyedIcon("react", "React", noReact)
+        : reactionPicker(m));
     }
-    // Reply only where the source can send (Gmail, Slack, Messenger). Messenger replies to THIS bubble inline
+    // Reply where the source can send; greyed with the reason where it can't. Messenger and Messages reply to THIS bubble inline
     // (a2795 M04): target the bubble and focus the composer's quote bar; Gmail/Slack open the email editor.
-    if (bentoSourceCanSend(m.source)) {
+    const noReply = bentoControlReason(m.source, "reply", m.message_id, m.sms);
+    if (noReply) right.appendChild(greyedIcon("reply", "Reply", noReply));
+    else if (bentoSourceCanSend(m.source) || m.source === "messages") {
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (!currentThread) return;
-        if (m.source === "messenger") {
+        if (m.source === "messenger" || m.source === "messages") {
           replyTarget = { tid: currentThread.thread_id,
-            smid: String(m.message_id || "").replace(/^messenger:/, ""),
+            smid: bareMessageId(m),
             snippet: (m.snippet || (m.body_text || "").slice(0, 80) || "").trim() };
           renderDetailBody();
           focusChatComposer();
@@ -982,8 +994,8 @@
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
     // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens its web permalink, Messenger opens
-    // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise); Messages
-    // has no web link, so it alone is greyed with that reason.
+    // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise); Google Messages
+    // has no link to give (a second tab can break its pairing), so the extension brings the open one forward.
     const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";
     const messengerUrl = bentoMessengerThreadUrl(currentThread);
     right.appendChild(
@@ -996,7 +1008,9 @@
           : messengerUrl
             ? act("openNew", "Open in Messenger",
               function () { window.open(messengerUrl, "_blank", "noopener"); }, "bento-mtoolbar__secondary")
-            : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary", "this source has no web link")
+            : threadSource === "messages"
+              ? act("openNew", "Open in Google Messages", function () { showInGoogleMessages(tid); }, "bento-mtoolbar__secondary")
+              : act("openNew", "Open in new window", null, "bento-mtoolbar__secondary", "this source has no web link")
     );
     toolbar.appendChild(right);
     return toolbar;
@@ -1118,6 +1132,9 @@
   }
 
   function renderDetailBody() {
+    // The box is drawn anew below: he keeps typing where he was, whatever made the thread redraw.
+    const typing = textArea && document.activeElement === textArea.input
+      ? { tid: textArea.tid, from: textArea.input.selectionStart, to: textArea.input.selectionEnd } : null;
     detailContent.textContent = "";
     detailFrames = [];
     if (!currentThread) return;
@@ -1143,8 +1160,8 @@
 
     // Footer. Messenger gets an INLINE chat composer at the bottom of the thread, plus any optimistic pending
     // bubbles not yet reconciled with a harvested one (a2795 live-QE #14/#1). Gmail and Slack keep the
-    // email-shaped Reply/Forward pills (Slack still posts via its own tab through the overlay). A read-only
-    // source (Messages) gets neither.
+    // email-shaped Reply/Forward pills (Slack still posts via its own tab through the overlay). Google
+    // Messages has its own message box (app-texts.js).
     const source = (messages[0] && messages[0].source) || currentThread.source;
     if (source === "messenger") {
       restoreFailedSends(currentThread.thread_id);
@@ -1152,6 +1169,12 @@
       pendingByThread[currentThread.thread_id] = stillPending; // reconcile: drop ones now harvested
       stillPending.forEach(function (p) { detailContent.appendChild(pendingBubble(p, source)); });
       detailContent.appendChild(chatComposer());
+    } else if (source === "messages") {
+      detailContent.appendChild(textComposer(currentThread.thread_id, messages));
+      if (typing && typing.tid === currentThread.thread_id) {
+        textArea.input.focus();
+        textArea.input.setSelectionRange(typing.from, typing.to);
+      }
     } else if (bentoSourceCanSend(source)) {
       detailContent.appendChild(bottomReplyPills(source));
     }
@@ -1253,15 +1276,13 @@
   // draft send; a failure marks that bubble "Not sent". (a2795 live-QE #14.)
   // Focus the inline composer's textarea (after a message's Reply set a target, a2795 M04).
   function focusChatComposer() {
-    const ta = detailContent && detailContent.querySelector(".bento-chatcompose__input");
+    const ta = detailContent && detailContent.querySelector(".bento-chatcompose__input, .bento-textbox__input");
     if (ta && typeof ta.focus === "function") ta.focus();
   }
 
-  function chatComposer() {
-    const wrap = el("div", "bento-chatcompose");
-    const tid = currentThread && currentThread.thread_id;
-    // The "Replying to <snippet>" bar when a bubble is targeted (a2795 M04): shows the quoted bubble and an ×
-    // to cancel back to a plain thread reply. Only shown for the thread the target belongs to.
+  // Put the "Replying to <snippet>" bar in a composer when a bubble is targeted (a2795 M04): shows the quoted
+  // bubble and an × to cancel back to a plain thread reply. Only shown for the thread the target belongs to.
+  function addReplyBar(wrap, tid) {
     if (replyTarget && replyTarget.tid === tid) {
       const replyBar = el("div", "bento-chatcompose__replybar");
       replyBar.appendChild(el("span", "bento-chatcompose__replylabel", "Replying to"));
@@ -1274,6 +1295,19 @@
       replyBar.appendChild(cancel);
       wrap.appendChild(replyBar);
     }
+  }
+
+  // The bubble this send replies to, if one is targeted in this thread. Taking it clears the bar.
+  function takeReplyTarget(tid) {
+    const target = (replyTarget && replyTarget.tid === tid) ? replyTarget : null;
+    if (target) replyTarget = null;
+    return target;
+  }
+
+  function chatComposer() {
+    const wrap = el("div", "bento-chatcompose");
+    const tid = currentThread && currentThread.thread_id;
+    addReplyBar(wrap, tid);
     const inputRow = el("div", "bento-chatcompose__row");
     const ta = el("textarea", "bento-chatcompose__input");
     ta.rows = 1;
@@ -1285,9 +1319,7 @@
       const text = ta.value.trim();
       if (!text || !tid) return;
       ta.value = "";
-      // capture the bubble this send replies to (only if it belongs to this thread), then clear the bar
-      const target = (replyTarget && replyTarget.tid === tid) ? replyTarget : null;
-      replyTarget = null;
+      const target = takeReplyTarget(tid);
       const entry = { id: "pending:" + Date.now(), body: text, ts: Date.now() / 1000 };
       (pendingByThread[tid] = pendingByThread[tid] || []).push(entry);
       renderDetailBody();
@@ -1442,14 +1474,14 @@
     });
   }
 
-  // Opening a Gmail conversation marks it read, like Gmail itself. Fire the existing read action
-  // (it mirrors to Gmail through the extension and flips Bento's unread at once, so the badge stays
+  // Opening a Gmail or Google Messages conversation marks it read, like the app itself. Fire the existing read action
+  // (it mirrors through the extension and flips Bento's unread at once, so the badge stays
   // dropped after the next nav refresh) and drop the unread indicators immediately -- no undo toast,
-  // because opening isn't a destructive action. Chat (Slack, Messages) has no read state Bento can
-  // mirror, so it's left untouched.
-  function markGmailThreadReadOnOpen(threadId) {
+  // because opening isn't a destructive action. The other chat sources have no read state Bento can
+  // mirror this way, so they're left untouched.
+  function markThreadReadOnOpen(threadId) {
     const t = allThreads.find(function (x) { return x.thread_id === threadId; });
-    if (!t || bentoIsChatSource(t.source) || !t.unread) return;
+    if (!t || !t.unread || (bentoIsChatSource(t.source) && t.source !== "messages")) return;
     t.unread = false;
     const acct = (nav.accounts || []).find(function (a) { return a.address === t.account; });
     if (acct && Number(acct.unread) > 0) acct.unread = Number(acct.unread) - 1;
@@ -1459,7 +1491,7 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "read", thread_ids: [threadId] }),
-    }).catch(function (err) { console.warn("Bento: summarize-on-open failed", err); /* a later sweep reconciles; opening never toasts */ });
+    }).catch(function (err) { console.warn("Bento: marking read on open failed", err); /* a later sweep reconciles; opening never toasts */ });
   }
 
 // The deep link that opens a Gmail thread in Gmail itself. authuser=<address> selects the right

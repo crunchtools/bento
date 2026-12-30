@@ -82,6 +82,7 @@ class AppBase(_Base):
         # the web UI's "Resync now" / Connectors -- and a curl from a dev seat -- trigger a sweep
         # on demand, instead of waiting for the alarm or a toolbar click.
         self._sweep_requested = None
+        self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
         # {version: last_seen_iso} for every extension build that has called in, so Settings can
         # show stale copies still polling and the gate can refuse them.
         self._ext_versions_seen = {}
@@ -258,6 +259,7 @@ class AppBase(_Base):
     def _post(self, path: str, origin: str | None, body: bytes) -> Response:  # noqa: PLR0911 -- _post routes each POST path to its handler (one return per route)
         with_body: dict[str, Callable[[str | None, bytes], Response]] = {
             "/api/sweep": self._sweep,
+            "/api/messages/open": self._messages_open,
             "/api/ingest": self._ingest,
             "/api/reconcile": self._reconcile,
             "/api/inbox-truth": self._inbox_truth,
@@ -267,7 +269,7 @@ class AppBase(_Base):
             "/api/drafts-truth": self._drafts_truth,
             "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
-            "/api/messenger/react": self._messenger_react,
+            "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,

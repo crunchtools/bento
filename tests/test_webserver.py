@@ -16,6 +16,7 @@ import pytest
 
 from bento import webserver
 from bento.store import DEFAULT_SETTINGS, SourceLabel, Store
+from bento.sync import SyncResult
 from bento.webserver import BentoApp
 
 
@@ -2816,3 +2817,21 @@ def test_settings_rejects_a_malformed_messages_mirror(app: BentoApp) -> None:
 
 def test_messages_mirror_recent_requires_an_account(app: BentoApp) -> None:
     assert app.handle("GET", "/api/messages-mirror/recent", None, b"").status == 400
+
+
+def test_open_in_google_messages_is_handed_out_once_and_never_kept_for_later(app: BentoApp) -> None:
+    def post(thread_id: str) -> webserver.Response:
+        return app.handle("POST", "/api/messages/open", None, json.dumps({"thread_id": thread_id}).encode())
+
+    assert post("gmail:1").status == 400
+    assert json.loads(post("messages:c1").body) == {"opening": False}  # no extension is listening
+    app._sync.status = lambda: SyncResult(connected=True, synced=False, last_sync=None)
+    app._sync.wait_for_request = lambda: True
+    app._drain_on_connect = False
+
+    def wait() -> str:
+        return str(json.loads(app.handle("GET", "/api/sync/wait", None, b"").body)["open_messages"])
+
+    assert wait() == ""
+    assert json.loads(post("messages:c1").body) == {"opening": True}
+    assert (wait(), wait()) == ("c1", "")

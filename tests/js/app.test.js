@@ -287,6 +287,7 @@ global.allThreads = [];
 global.searchResults = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
+const { textSendsToShow, textTrouble } = require("../../web/static/app-texts.js");
 const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
@@ -679,6 +680,26 @@ test("isMediaPlaceholder: a real caption, or a non-image attachment, is NOT a pl
   }
 });
 
+test("thread card (text): Reply and React work on a real text and are greyed with the reason on a preview (a2819)", () => {
+  const preview = { source: "messages", from_name: "Pat", message_id: "messages:Lc1_x" };
+  const greyed = renderMessageCard(preview, true, false);
+  for (const name of ["Reply — " + controlReason("messages", "reply", preview.message_id), "React — " + controlReason("messages", "react", preview.message_id)]) {
+    const button = buttonNamed(greyed, name);
+    assert.ok(button && button.disabled, name);
+  }
+  const card = renderMessageCard({ ...preview, message_id: "messages:Mc1_x", reactions: [{ emoji: "❤", count: 1 }, { emoji: "🎉", count: 1 }] }, true, false);
+  assert.ok(buttonNamed(card, "Reply") && !buttonNamed(card, "Reply").disabled);
+  assert.ok(buttonNamed(card, "React 😂"), "Google Messages' own six");
+  assert.equal(buttonNamed(card, "React 😆"), undefined, "not Messenger's");
+  assert.equal(allButtons(card).filter((b) => b.getAttribute("aria-label") === "React ❤").length, 2, "the pill and the picker");
+  assert.equal(buttonNamed(card, "React 🎉"), undefined, "an emoji outside the six can be seen, not pressed");
+  const sms = renderMessageCard({ ...preview, message_id: "messages:Mc1_y", sms: true }, true, false);
+  const noQuote = buttonNamed(sms, "Reply — A plain SMS text can't be quoted; use the box below");
+  assert.ok(noQuote && noQuote.disabled);
+  assert.ok(buttonNamed(sms, "React 😂"), "Google Messages offers reactions on SMS");
+  assert.equal(controlReason("slack", "reply"), "");
+});
+
 const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
 
 test("label picker: an account's own labels and Bento-only ones, never another Gmail account's (a2821)", () => {
@@ -697,4 +718,36 @@ test("label picker: an account's own labels and Bento-only ones, never another G
   assert.deepEqual(offered("slack"), ["Bento"]);
   assert.deepEqual(offered(""), ["Bento"], "mixed or unknown accounts get only what works anywhere");
   Object.assign(global, saved);
+});
+
+test("thread toolbar (texts): Open in Google Messages asks the extension, never a new window (a2819)", () => {
+  const asked = [];
+  global.showInGoogleMessages = (tid) => asked.push(tid);
+  global.currentThread = { thread_id: "messages:c1", source: "messages", account: "messages", messages: [{ source: "messages" }] };
+  const button = buttonNamed(messageToolbar(), "Open in Google Messages");
+  assert.ok(button && !button.disabled);
+  button.click();
+  assert.deepEqual(asked, ["messages:c1"]);
+});
+
+test("a text that may have gone is never called Not sent (a2819)", () => {
+  for (const why of ["couldn't confirm it was sent; check Google Messages before trying again",
+    "no answer from Google Messages; check it before trying again",
+    "no report from the extension; check Google Messages before retrying"]) {
+    assert.equal(textTrouble(why), "Not confirmed: " + why);
+  }
+  assert.equal(textTrouble("Google Messages isn't open in Chrome; not sent"), "Not sent: Google Messages isn't open in Chrome");
+  assert.equal(textTrouble(""), "Not sent");
+});
+
+test("a text waiting in Bento gives way only to a new line of its own in the conversation (a2819)", () => {
+  const line = (id, body, from = "self") => ({ message_id: id, body_text: body, from_address: from });
+  const before = [line("1", "ok")];
+  const first = { body: "ok", before };
+  const second = { body: "ok", before };
+  const there = [line("1", "ok"), line("2", "ok", "+1")];
+  assert.deepEqual(textSendsToShow([first], there), [first], "an old ok, or theirs, is not this one");
+  assert.deepEqual(textSendsToShow([first, second], [...there, line("3", "ok\n")]), [second], "one line stands for one text");
+  const reloaded = { body: "ok", state: "failed" };
+  assert.deepEqual(textSendsToShow([reloaded], [...there, line("3", "ok")]), [reloaded], "a failed one stays until he deals with it");
 });

@@ -81,7 +81,8 @@
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
     // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Messenger replies use the
     // inline chat composer; Slack still uses this overlay. A NEW Messenger message DOES need a recipient, so
-    // for that one case To stays visible as a contact picker (a2795 M03) while Cc/Subject stay hidden.
+    // for that one case To stays visible as a contact picker (a2795 M03) while Cc/Subject stay hidden. A text goes
+    // out from its conversation.
     const source = editorFieldSource(d);
     const chat = bentoIsChatSource(source);
     const messengerCompose = source === "messenger" && d.kind === "compose";
@@ -90,7 +91,7 @@
       : source === "messenger"
         ? "Sent through your open Messenger tab."
         : source === "messages"
-          ? "Messages is read-only — you can't send texts from Bento."
+          ? "To send a text, open its conversation."
           : d.recipients_unread
             ? "Bento hasn't read who else got this message; check To and Cc."
             : "";
@@ -138,11 +139,14 @@
   }
 
   // Reopen an existing draft in the editor (used by the send-failure Retry).
-  function openDraftById(draftId) {
-    return openEditorWith(
-      function () { return getJSON("/api/drafts/" + encodeURIComponent(draftId)); },
-      "Couldn't reopen that draft."
-    );
+  async function openDraftById(draftId) {
+    try {
+      const d = await getJSON("/api/drafts/" + encodeURIComponent(draftId));
+      if (d.source === "messages" && d.thread_id) { openThread(d.thread_id); return; } // its box has Retry and Edit
+      await openEditorWith(function () { return d; }, "Couldn't reopen that draft.");
+    } catch (err) {
+      showError("Couldn't reopen that draft.");
+    }
   }
 
   // Changing the From account on a NEW message re-derives the mode (and source) from the chosen account, so
@@ -219,10 +223,10 @@
   // THE send action: save, arm a one-time token, then post it to the single send path.
   async function sendEditor() {
     if (!currentDraft) return;
-    // Messages is a read-only mirror: Bento never sends into it. Nothing opens the editor for such a thread, so
-    // this only ever guards a stray draft, but refuse it outright.
+    // A text goes out from its conversation's own box. Nothing opens the editor for one, so this only ever guards
+    // a stray draft, but refuse it outright.
     if (!bentoSourceCanSend(currentDraft.source)) {
-      showToast("Messages is read-only — you can't send from Bento.", "danger");
+      showToast("To send a text, open its conversation.", "danger");
       return;
     }
     if (!editorTo.value.trim() && editorFrom.value && currentDraft.source !== "slack") {

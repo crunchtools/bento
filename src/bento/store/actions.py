@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from bento.emoji import apply_own_reaction
-from bento.models import MESSENGER_REACTIONS
+from bento.models import MESSAGES_REACTIONS, MESSENGER_REACTIONS
 
 from ._constants import (
     _GMAIL_USER_LABEL_ID,
@@ -57,7 +57,7 @@ class ActionsMixin(_Base):
     #: read/unread, and trash -- a Bento TRASH mirrors as an ARCHIVE in Messages (Prime's decision), never
     #: a delete (a text is never deleted from Messages) and never star (none). The extension maps a queued
     #: 'trash' to the web client's Archive control (bentoMsgActionKind).
-    _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "read", "unread", "trash")
+    _MESSAGES_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "unarchive", "read", "unread", "trash")
 
     #: The Messenger actions Bento can mirror into the Messenger web client via the conversation's own row
     #: menu ("Archive chat", "Mark as read" or "Mark as unread", "Delete chat"). No trash/star -- Messenger
@@ -75,6 +75,59 @@ class ActionsMixin(_Base):
         "delete",
         "spam",
     )
+
+    #: Actions that undo each other at the source, where only the newest on a chat may go out: a retried older one
+    #: would land after it and leave the chat the wrong way round (a2819). Slack's read marks and Messenger's
+    #: follow the same idea in perform_action.
+    _OPPOSITES: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("messages:", ("archive", "trash", "unarchive")),
+        ("messages:", ("read", "unread")),
+        ("messenger:", ("archive", "unarchive")),
+    )
+
+    def _same_matter_locked(self, action: str, thread_id: str, after: int = 0) -> list[sqlite3.Row]:
+        """The actions on the chat that settle the same thing as ``action`` and still count (waiting, on their way or
+        done), oldest first; only those later than the id ``after``. The caller holds the lock."""
+        verbs = next(
+            (verbs for prefix, verbs in self._OPPOSITES if thread_id.startswith(prefix) and action in verbs), ()
+        )
+        rows = self._conn.execute(
+            "SELECT id, action, undo, state FROM actions WHERE thread_id = ? AND id > ?"
+            " AND state IN ('queued', 'sent', 'done') AND result != 'superseded' ORDER BY id ASC",
+            (thread_id, after),
+        ).fetchall()
+        return [row for row in rows if str(row["action"]) in verbs]
+
+    def _supersede_locked(self, action_id: int, now: str) -> None:
+        """Drop an action a newer one replaced. It ends as done, so Scott is never shown a failure."""
+        self._conn.execute(
+            "UPDATE actions SET state = 'done', result = 'superseded', retry_after = '', updated_at = ? WHERE id = ?",
+            (now, action_id),
+        )
+
+    def _drop_opposites_locked(self, action: str, thread_id: str, undo: dict[str, Any], now: str) -> None:
+        """Drop the opposite actions on the chat that are still waiting to go out, now that ``action`` is to go
+        instead. ``undo`` takes over the oldest one's snapshot: the site never saw any of them, so should the new
+        action fail, that is the state to go back to. The caller holds the lock."""
+        for row in reversed(self._same_matter_locked(action, thread_id)):
+            if str(row["state"]) == "queued" and str(row["action"]) != action:
+                undo.update(json.loads(row["undo"] or "{}"))
+                self._supersede_locked(int(row["id"]), now)
+
+    def _gave_way_locked(self, action_id: int, row: sqlite3.Row, now: str) -> dict[str, Any] | None:
+        """Drop an action that came back without landing when a newer one on its chat has replaced it, rather than try
+        it again or roll Bento back over the newer one. Its summary, or None when nothing newer counts. The caller
+        holds the lock."""
+        action, thread_id = str(row["action"]), str(row["thread_id"])
+        newer = self._same_matter_locked(action, thread_id, after=action_id)
+        if not newer:
+            return None
+        if str(newer[0]["state"]) != "done":
+            undo = {**json.loads(newer[0]["undo"] or "{}"), **json.loads(row["undo"] or "{}")}
+            self._conn.execute("UPDATE actions SET undo = ? WHERE id = ?", (json.dumps(undo), int(newer[0]["id"])))
+        self._supersede_locked(action_id, now)
+        self._conn.commit()
+        return {"id": action_id, "state": "done", "action": action, "thread_id": thread_id}
 
     def perform_action(  # noqa: C901, PLR0912, PLR0915, PLR0911 -- perform_action dispatches over the action verbs (archive/unarchive/trash/read/star/...) plus per-source refusal and dup-collapse guards
         self, action: str, thread_id: str, actor: str = "web", confirm_live: bool = False
@@ -241,6 +294,8 @@ class ActionsMixin(_Base):
                     " AND action IN ('read', 'unread') AND state = 'queued'",
                     (now, thread_id),
                 )
+            if state == "queued":
+                self._drop_opposites_locked(action, thread_id, undo, now)
             # Arm this one irreversible Messenger mirror (Delete chat / Report spam) to go live despite the
             # global dry_run, when the web toolbar's confirm was cleared. Rides in undo (read back in
             # pending_actions); never flips the global flag (a2795 M24/M25, Prime live-QE).
@@ -257,7 +312,7 @@ class ActionsMixin(_Base):
                     " ORDER BY id DESC LIMIT 1",
                     (thread_id, action),
                 ).fetchone()
-                if dup is not None:
+                if dup is not None and not self._same_matter_locked(action, thread_id, after=int(dup["id"])):
                     # A fresh confirm upgrades the in-flight delete/spam to live, so re-confirming an already
                     # queued one still arms it rather than being silently swallowed by the collapse.
                     if armed_live:
@@ -307,34 +362,36 @@ class ActionsMixin(_Base):
     def queue_messenger_react(
         self, thread_id: str, source_message_id: str, emoji: str, actor: str = "web", remove: bool = False
     ) -> dict[str, Any] | None:
-        """Queue an emoji reaction to one Messenger message for the extension (a2795). A reaction lives
+        """Queue an emoji reaction to one Messenger message or Google Messages text for the extension
+        (a2795, a2819). A text's reaction is always queued and never a dry run, like sending a text: it is one
+        click on one message, and a pill that never left Bento would be a lie. For Messenger, a reaction lives
         ONLY on Messenger -- there is no Bento-local state to change -- so this just records the action and,
         when the mirror is on, queues it (rides dry_run until confirmed, exactly like the other Messenger
         writes). ``remove`` queues an un-react (toggle Scott's own reaction off) rather than an add; the emoji
         still names which reaction to clear (batch 10). Returns None for an unknown emoji, a thread with no
-        messages, or a non-Messenger thread. The payload (which message, which emoji, add-or-remove) rides in
+        messages, or a thread of another source. The payload (which message, which emoji, add-or-remove) rides in
         ``undo`` for the extension to read back."""
-        if emoji not in MESSENGER_REACTIONS or not source_message_id:
-            return None
         messenger_mirror = bool((self.get_settings().get("messenger_mirror") or {}).get("enabled", False))
         now = datetime.now(UTC).isoformat()
-        full_mid = f"messenger:{source_message_id}"
         with self._lock:
             rows = self._conn.execute(
                 "SELECT source, account FROM messages WHERE thread_id = ?", (thread_id,)
             ).fetchall()
-            if not rows or str(rows[0]["source"]) != "messenger":
+            source = str(rows[0]["source"]) if rows else ""
+            offered = {"messenger": MESSENGER_REACTIONS, "messages": MESSAGES_REACTIONS}.get(source, ())
+            if emoji not in offered or not source_message_id:
                 return None
+            full_mid = f"{source}:{source_message_id}"
             account = str(rows[0]["account"])
-            queued = messenger_mirror and self._messenger_thread_id(thread_id) is not None
+            queued = source == "messages" or (messenger_mirror and self._messenger_thread_id(thread_id) is not None)
             state = "queued" if queued else "local"
             # Local-first (Scott's rule): change the stored pill now, and stash the prior value so a mirror
             # failure restores it via _rollback_locked. The harvested bubble reconciles it on the next read. The
-            # target message must belong to THIS Messenger thread -- both queries match thread_id as well, so a
+            # target message must belong to THIS thread -- both queries match thread_id as well, so a
             # request can't alter a message's reactions in another thread (gatehouse r5089327077).
             msg = self._conn.execute(
-                "SELECT reactions FROM messages WHERE message_id = ? AND thread_id = ? AND source = 'messenger'",
-                (full_mid, thread_id),
+                "SELECT reactions FROM messages WHERE message_id = ? AND thread_id = ? AND source = ?",
+                (full_mid, thread_id, source),
             ).fetchone()
             if msg is None:
                 return None  # no such message in this thread -> nothing to react to
@@ -617,6 +674,22 @@ class ActionsMixin(_Base):
                 entry["messages_mirror_dry_run"] = messages_mirror_dry_run
                 if entry["action"] in ("read", "unread"):
                     entry["read"] = entry["action"] == "read"
+                # Google Messages' archived rows carry no id: the name and latest line its list last showed
+                # are what the extension finds the conversation by. "me" is Bento's word: his own conversation is
+                # listed there under his name.
+                if entry["action"] == "unarchive":
+                    with self._lock:
+                        preview = self._conn.execute(
+                            "SELECT from_address, from_name, to_line, snippet FROM messages WHERE thread_id = ?"
+                            " AND message_id LIKE 'messages:L%' ORDER BY ts_utc DESC LIMIT 1",
+                            (entry["thread_id"],),
+                        ).fetchone()
+                    if preview is not None:
+                        name = str(preview["to_line" if str(preview["from_address"]) == "self" else "from_name"])
+                        entry.update(
+                            conversation_name=self.self_identity().get("name", "") if name == "me" else name,
+                            conversation_snippet=str(preview["snippet"]),
+                        )
             # Messenger mirror: the extension drives the conversation's own row menu ("Archive chat",
             # "Mark as unread") in the open Messenger tab, locating it by messenger_thread_id. dry_run on
             # means find and label-check the control but do not click (selector verification, no side effect).
@@ -627,14 +700,14 @@ class ActionsMixin(_Base):
                 # An armed Delete chat / Report spam (undo.armed_live, set by an explicit web confirm) rides
                 # LIVE even while the global mirror is still in dry-run; everything else obeys the flag.
                 entry["dry_run"] = messenger_dry_run and not bool(undo.get("armed_live"))
-                # A react names the target message and emoji (stashed in undo at queue time) so the
-                # extension can find the bubble and pick the reaction.
-                if entry["action"] == "react":
-                    react = undo.get("react") or {}
-                    entry["source_message_id"] = str(react.get("source_message_id") or "")
-                    entry["emoji"] = str(react.get("emoji") or "")
-                    # remove=True un-reacts (clicks Scott's own checked emoji off); default add.
-                    entry["remove"] = bool(react.get("remove"))
+            # A react names the target message and emoji (stashed in undo at queue time) so the
+            # extension can find the bubble and pick the reaction.
+            if entry["action"] == "react":
+                react = undo.get("react") or {}
+                entry["source_message_id"] = str(react.get("source_message_id") or "")
+                entry["emoji"] = str(react.get("emoji") or "")
+                # remove=True un-reacts (clicks Scott's own checked emoji off); default add.
+                entry["remove"] = bool(react.get("remove"))
             # The Gmail ids already known for every label path the action adds or removes.
             entry["label_ids"] = {
                 p: known_ids[p] for p in (*entry.get("add_labels", []), *entry["remove_labels"]) if p in known_ids
@@ -1054,6 +1127,9 @@ class ActionsMixin(_Base):
             ).fetchone()
             if row is None:
                 return None
+            gave_way = None if ok else self._gave_way_locked(action_id, row, now)
+            if gave_way is not None:
+                return gave_way
             attempts = int(row["attempts"]) + 1
             if ok:
                 state, result = "done", ""
@@ -1070,7 +1146,7 @@ class ActionsMixin(_Base):
             self._conn.commit()
         return {"id": action_id, "state": state, "action": str(row["action"]), "thread_id": str(row["thread_id"])}
 
-    def hold_action_not_ready(self, action_id: int) -> dict[str, Any] | None:
+    def hold_action_not_ready(self, action_id: int, why: str = "") -> dict[str, Any] | None:
         """Record that the account's tab was not ready, so the action's batch was never even
         attempted. Hold it pending with a backoff that grows each time, instead of spending one of
         its (terminal) refusal tries -- so a tab that is briefly not ready never bounces the mail
@@ -1079,7 +1155,8 @@ class ActionsMixin(_Base):
         an action can sit queued for hours behind a Messages-mirror transport hold (the mirror on
         dry_run, or no Messages tab open) without ever being attempted, and must not age-fail the
         moment it finally waits on a tab for the first time. Then roll Bento back and fail it with a
-        reason the UI can show. Returns a small summary, or None for an unknown id."""
+        reason the UI can show. ``why`` is what the page said it is waiting for, kept in place of the
+        general reason when given. Returns a small summary, or None for an unknown id."""
         with self._lock:
             now_dt = datetime.now(UTC)  # under the lock, as in complete_action
             now = now_dt.isoformat()
@@ -1089,6 +1166,9 @@ class ActionsMixin(_Base):
             ).fetchone()
             if row is None:
                 return None
+            gave_way = self._gave_way_locked(action_id, row, now)
+            if gave_way is not None:
+                return gave_way
             retries = int(row["retries"]) + 1
             # The window ages from the first hold. On the first hold held_since is '', so waiting
             # began now -- aged_out is False and an old action survives it.
@@ -1108,12 +1188,12 @@ class ActionsMixin(_Base):
                     break
             if retries >= ACTION_MAX_RETRIES or aged_out:
                 state = "failed"
-                result = f"{tab} tab wasn't ready after {retries} tries"
+                result = f"gave up {why}" if why else f"{tab} tab wasn't ready after {retries} tries"
                 retry_after = ""
                 self._rollback_locked(json.loads(row["undo"] or "{}"))
             else:
                 state = "queued"
-                result = f"waiting for the {tab} tab to be ready"
+                result = why or f"waiting for the {tab} tab to be ready"
                 retry_after = (now_dt + _action_retry_backoff(retries)).isoformat()
             self._conn.execute(
                 "UPDATE actions SET state = ?, result = ?, retries = ?, retry_after = ?,"

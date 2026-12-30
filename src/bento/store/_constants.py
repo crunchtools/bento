@@ -370,10 +370,22 @@ GMAIL_REMINDER_SENDER = "(unknown sender)"
 # (id '<source>:L…') and, once opened, its real bubbles (id '<source>:M…'). The preview copies the latest
 # line, so in a thread that already holds bubbles it must not render as its own card. This correlated guard
 # hides the preview wherever the SAME thread has a bubble (adds no bind parameter); inert for gmail/slack.
+# For Messages the NEWEST bubble must be that line: a new unread text exists only as the preview until Scott
+# opens the conversation, so hiding it behind history (or an older "ok") would lose it (a2819). The list
+# rounds times to the hour, so a repeat within the hour counts as the same line until it is collected. In a group
+# the list puts the sender's name first ("Alex: hi"), which may cut a long line short: 40 characters settle it.
 _CHAT_PREVIEW_HIDDEN = (
     " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
-    " AND (mb.message_id LIKE 'messages:M%' OR mb.message_id LIKE 'messenger:M%'))) "
+    " AND ((mb.message_id LIKE 'messages:M%' AND (mb.snippet = messages.snippet"
+    " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"
+    " AND instr(mb.from_name, substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) = 1"
+    " AND substr(messages.snippet, instr(messages.snippet, ': ') + 2)"
+    " = substr(mb.snippet, 1, MAX(40, length(messages.snippet) - instr(messages.snippet, ': ') - 1))))"
+    " AND COALESCE(julianday(messages.ts_utc) - julianday(mb.ts_utc), 0) <= 1.0 / 24"
+    " AND NOT EXISTS (SELECT 1 FROM messages nb WHERE nb.thread_id = mb.thread_id"
+    " AND nb.message_id LIKE 'messages:M%' AND nb.ts_utc > mb.ts_utc))"
+    " OR mb.message_id LIKE 'messenger:M%'))) "
 )
 
 # The thread-detail queries, as plain literal SQL -- no interpolation, so there is no string-SQL
@@ -404,7 +416,7 @@ _THREAD_PAGE_ALL_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     + _SENDER_FACE_SQL
-    + ", chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) ASC, rowid ASC"
@@ -413,7 +425,7 @@ _THREAD_PAGE_NEWEST_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     + _SENDER_FACE_SQL
-    + ", chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? "
     + _CHAT_PREVIEW_HIDDEN
     + "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
@@ -422,7 +434,7 @@ _THREAD_PAGE_BEFORE_SQL = (
     "SELECT message_id, source, account, from_name, from_address, to_line, "
     "subject, date_raw, body_text, body_html, eml, summary, reactions, permalink, "
     + _SENDER_FACE_SQL
-    + ", chip, photos, reply_to, media, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
+    + ", chip, photos, reply_to, media, sms, rowid, COALESCE(NULLIF(ts_utc, ''), received_at) AS timestamp "
     "FROM messages WHERE thread_id = ? " + _CHAT_PREVIEW_HIDDEN + "AND (COALESCE(NULLIF(ts_utc, ''), received_at) < ? "
     "OR (COALESCE(NULLIF(ts_utc, ''), received_at) = ? AND rowid < ?)) "
     "ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
