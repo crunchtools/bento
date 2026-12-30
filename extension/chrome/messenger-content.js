@@ -1632,6 +1632,9 @@ function bentoMsgrReactionItem(menu, emoji) {
   var BACKFILL_OPEN_TICKS = 15;   // ~3s cap waiting for a conversation's articles to render
   var BACKFILL_SCROLL_HOPS = 25;  // scroll the list up to this many pages hunting a row that isn't rendered
   var ARCHIVED_READY_TICKS = 40;  // wait up to ~8s (x BACKFILL_SETTLE_MS) for /archived/ to route and render
+  var REQUESTS_READY_TICKS = 40;  // ~8s for /requests/ to route and render (M22)
+  var REQUESTS_TAB_TICKS = 25;    // ~5s for a Requests tab switch to flip aria-selected and clear its progressbar
+  var REQUESTS_WALK_EVERY = 5;    // run the /requests/ walk every Nth backfill sweep (it navigates; keep it rare)
   var BACKFILL_WATCHDOG_MS = 60 * 1000; // a sweep still "busy" past this is presumed hung; reset it
   var walkingBack = false;
   var actionBusy = false;         // an apply/react is running in this tab; the backfill pauses so it can't navigate away (#17)
@@ -1640,6 +1643,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var backfillDone = Object.create(null); // cids opened this session, so a sweep doesn't redo them
   var backfillCatalog = null;     // the last enumerated conversation list, reused across ticks
   var backfillSweeps = 0;         // tick counter, so the catalog is re-scrolled only periodically
+  var backfillRuns = 0;           // successful backfill runs, so the /requests/ walk fires only every Nth (M22)
   var INBOX_SWEEP_MIN = 10;       // never run the authoritative sweep off a walk smaller than this (server owns
                                   // the cross-tab high-water shrink guard; a2795 A01)
 
@@ -1976,6 +1980,112 @@ function bentoMsgrReactionItem(menu, emoji) {
     return settleOpen(cid);
   }
 
+  // --- /requests/ both-tab walk (a2795 M22) ---------------------------------------------------------------
+  // Messenger keeps message requests on /requests/ under a [role=tablist] whose two [role=tab]s, "You may know"
+  // and "Spam", re-render the one [role=grid][aria-label="Requests"] in place. Reading only whichever tab Scott
+  // last left open misses the other and never learns a request was accepted or declined, so a flag stuck
+  // forever. This walk visits BOTH tabs, collects each row's conversation id and class, and posts the complete
+  // set to the reconcile, which sets each class and clears any flag no longer present (Prime live-QE map).
+  function requestsGrid() { return q(document, '[role="grid"][aria-label="Requests"]'); }
+  function requestsBusy() { return !!q(document, '[role="progressbar"]'); } // Messenger shows one while a tab loads
+  function requestsTab(name) {
+    var tabs = document.querySelectorAll('[role="tab"]');
+    for (var i = 0; i < tabs.length; i++) {
+      if ((text(tabs[i]) || "").trim().toLowerCase() === name) return tabs[i];
+    }
+    return null;
+  }
+  // Collect every conversation id currently rendered in the Requests grid under class ``cls`` into ``map``,
+  // skipping a "<name> left the group" system row (group activity, never a request). The empty-state row links
+  // to settings, not /requests/t/, so it is naturally ignored.
+  function collectRequestRows(cls, map) {
+    var grid = requestsGrid();
+    var anchors = grid ? grid.querySelectorAll('a[href*="/requests/t/"]') : [];
+    for (var i = 0; i < anchors.length; i++) {
+      var link = anchors[i];
+      var cid = bentoMsgrConvIdFromHref(attr(link, "href"));
+      if (!cid || map[cid]) continue;
+      var row = rowOf(link);
+      if (bentoMsgrIsLeftGroupRow(row && (row.innerText || row.textContent))) continue;
+      map[cid] = cls;
+    }
+  }
+  // Select one Requests tab (synthetic .click switches it -- Prime live-QE), wait for aria-selected to flip and
+  // the progressbar to clear, then scroll ITS grid to the bottom collecting rows. Resolves true once settled and
+  // read, false if the tab never settled. A grid with no scroller (few rows) is "all rendered".
+  function walkRequestTab(name, cls, map) {
+    var tab = requestsTab(name);
+    if (!tab) return Promise.resolve(false);
+    if (attr(tab, "aria-selected") !== "true") { try { tab.click(); } catch (e) { void e; } }
+    return new Promise(function (resolve) {
+      var ticks = 0;
+      var hops = 0;
+      (function step() {
+        var cur = requestsTab(name);
+        var selected = cur && attr(cur, "aria-selected") === "true";
+        if (!selected || requestsBusy()) {
+          if (++ticks >= REQUESTS_TAB_TICKS) { resolve(false); return; }
+          setTimeout(step, BACKFILL_SETTLE_MS);
+          return;
+        }
+        collectRequestRows(cls, map);
+        var el = nearestScroller(requestsGrid());
+        if (!el || hops >= BACKFILL_SCROLL_HOPS || el.scrollTop + el.clientHeight >= el.scrollHeight) {
+          resolve(true); return;
+        }
+        hops++;
+        el.scrollTop = el.scrollTop + (el.clientHeight || 400);
+        setTimeout(step, BACKFILL_SETTLE_MS);
+      })();
+    });
+  }
+  function postMessengerRequestsReconcile(classMap, complete) {
+    chrome.runtime.sendMessage(
+      {
+        type: "BENTO_INBOX_TRUTH",
+        account: MESSENGER_ACCOUNT,
+        source: "messenger",
+        request_classes: classMap,
+        complete: complete,
+      },
+      function () { void chrome.runtime.lastError; }
+    );
+  }
+  // Navigate to /requests/ (only while Scott is away -- it moves his view), walk both tabs, post the authoritative
+  // {cid: class} map (complete only when BOTH tabs settled, so a partial walk never clears), and restore the tab.
+  function bentoMsgrRequestsWalk() {
+    if (userViewing()) return Promise.resolve({ posted: false });
+    var startPath = location.pathname + location.search;
+    function restore() {
+      if (location.pathname.indexOf("/requests") === 0) {
+        navTo(startPath && startPath.indexOf("/requests") !== 0 ? startPath : "/");
+      }
+    }
+    if (location.pathname.indexOf("/requests") !== 0) navTo("/requests/");
+    return new Promise(function (resolve) {
+      var ready = 0;
+      (function reach() {
+        if (userViewing()) { restore(); resolve({ posted: false }); return; } // Scott came back -- bail and restore
+        var rendered = location.pathname.indexOf("/requests") === 0
+          && !!(requestsGrid() || q(document, '[role="tablist"]')) && !requestsBusy();
+        if (!rendered) {
+          if (++ready >= REQUESTS_READY_TICKS) { restore(); resolve({ posted: false }); return; }
+          setTimeout(reach, BACKFILL_SETTLE_MS);
+          return;
+        }
+        var map = Object.create(null);
+        walkRequestTab("you may know", "request", map).then(function (ok1) {
+          return walkRequestTab("spam", "spam", map).then(function (ok2) {
+            var complete = !!(ok1 && ok2);
+            postMessengerRequestsReconcile(map, complete);
+            restore();
+            resolve({ posted: true, complete: complete, count: Object.keys(map).length });
+          });
+        });
+      })();
+    });
+  }
+
   // Counts-only gate diag: WHY a backfill tick did or didn't run, so a sweep that never fires is
   // diagnosable without reading any conversation. ``reason`` is a NUMBER (diag string values are redacted
   // to their length, so a code stays readable): 0 run, 1 busy, 2 walking, 3 viewing, 4 no-list, 5 no-lease.
@@ -2043,6 +2153,15 @@ function bentoMsgrReactionItem(menu, emoji) {
           { type: "BENTO_DIAG", diag: { type: "messenger-backfill", opened: r.opened, skippedUnread: r.skippedUnread, restored: r.restored ? 1 : 0, catalog: backfillCatalog ? backfillCatalog.length : 0, host: location.host } },
           function () { void chrome.runtime.lastError; }
         );
+        // Every Nth sweep, while Scott is still away and this tab holds the lease, reconcile message requests:
+        // the walk navigates to /requests/ and back, so keep it rare and gated like the backfill (a2795 M22).
+        if (++backfillRuns % REQUESTS_WALK_EVERY !== 0 || userViewing()) return undefined;
+        return bentoMsgrRequestsWalk().then(function (rw) {
+          chrome.runtime.sendMessage(
+            { type: "BENTO_DIAG", diag: { type: "messenger-requests-walk", posted: rw.posted ? 1 : 0, complete: rw.complete ? 1 : 0, count: rw.count || 0, host: location.host } },
+            function () { void chrome.runtime.lastError; }
+          );
+        });
       });
     }).then(function () { backfilling = false; }, function (err) {
       backfilling = false;

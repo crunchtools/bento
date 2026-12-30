@@ -161,7 +161,11 @@ chrome.runtime.onMessage.addListener(function (message) {
       floor: typeof message.floor === "number" ? message.floor : null,
       // A complete Messenger list walk's authoritative conversation-id set (a2795 A01): the server drops any
       // Messenger inbox thread absent from it. Forwarded only when present; the server guards the sweep itself.
-      authoritative_threads: Array.isArray(message.authoritative_threads) ? message.authoritative_threads : undefined
+      authoritative_threads: Array.isArray(message.authoritative_threads) ? message.authoritative_threads : undefined,
+      // A Messenger /requests/ walk's {cid: 'request'|'spam'} map (a2795 M22): the server sets each class and,
+      // on a complete both-tab walk, clears the flag on any thread no longer in Requests. Forwarded when present.
+      request_classes:
+        message.request_classes && typeof message.request_classes === "object" ? message.request_classes : undefined
     })
   }).catch(function (err) {
     console.warn("Bento: inbox-truth relay failed", err);
