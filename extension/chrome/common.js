@@ -106,8 +106,9 @@ if (typeof module !== "undefined" && module.exports) {
 
   // Re-injection guard: the service worker may inject these files into a tab
   // that already loaded them from the manifest. One LIVE copy per world: a copy
-  // that has shut down, or whose extension was reloaded, does not block its replacement.
-  if (window.Bento && window.Bento.alive()) return;
+  // that has shut down, or whose extension was reloaded, does not block its replacement,
+  // and neither does one from a build too old to have alive().
+  if (window.Bento && window.Bento.alive && window.Bento.alive()) return;
   var orphaned = false;
 
   var MAX_ROWS = 200;

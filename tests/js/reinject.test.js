@@ -60,7 +60,7 @@ test("a reload from chrome://extensions injects it too; a first install does not
 });
 
 // A Messages page whose timers run only when told to, with `version` as the extension it belongs to.
-function openPage() {
+function openPage(leftover) {
   const page = { polls: [], timers: [], observers: [], listeners: 0 };
   const noop = () => undefined;
   const none = { querySelector: () => null, querySelectorAll: () => [], documentElement: {}, body: {} };
@@ -76,6 +76,7 @@ function openPage() {
     },
   });
   context.window = context;
+  Object.assign(context, leftover);
   page.runTimers = () => page.timers.splice(0).forEach((fn) => fn());
   page.inject = (version, sendMessage) => {
     page.chrome = { runtime: { id: "bento", getManifest: () => ({ version }), sendMessage: sendMessage || noop,
@@ -113,4 +114,10 @@ test("a send that throws 'Extension context invalidated' stops the copy and lets
   assert.equal(page.observers.length, 0);
   page.inject("2.0");
   assert.deepEqual(page.polls, ["1.0", "2.0"]);
+});
+
+test("a copy left by a build that predates the liveness check does not block the new one", () => {
+  const page = openPage({ Bento: { start: () => assert.fail("the old copy was used") }, __bentoMessagesStarted: true });
+  page.inject("2.0");
+  assert.deepEqual(page.polls, ["2.0"]);
 });

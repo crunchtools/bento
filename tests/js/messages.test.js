@@ -881,3 +881,10 @@ test("walk: a failure while Scott is using the tab never moves his page", async 
   await assert.rejects(walkHistory(env, CONVS, {}), /harvest broke/);
   assert.deepEqual(env.log, ["open a"]);
 });
+
+test("walk: opens at most five conversations a pass, then goes back", async () => {
+  const env = walkEnv();
+  const many = Array.from({ length: 8 }, (_, i) => ({ cid: "c" + i, latest: "x", unread: false }));
+  assert.equal((await walkHistory(env, many, {})).opened, 5);
+  assert.deepEqual(env.log.filter((step) => step.startsWith("open")), ["open c0", "open c1", "open c2", "open c3", "open c4", "open home"]);
+});
