@@ -20,23 +20,30 @@
     );
   }
 
+  function isArchivedView() {
+    return selection.kind === "folder" && selection.folder === "archived";
+  }
+
   // Mirror an applied action in the loaded threads so the list reacts before the server replies.
   function applyActionLocally(verb, ids) {
     const set = new Set(ids);
-    if (verb === "archive" || verb === "trash") {
-      // Archive drops it from the inbox views; trash drops it from every view but Trash.
+    if (verb === "archive" || verb === "unarchive" || verb === "trash") {
+      // Archive drops it from the inbox views, Move to Inbox from Archived; trash from every view but Trash.
       const inTrashView = selection.kind === "folder" && selection.folder === "trash";
-      const removeFromView = verb === "trash" ? !inTrashView : isInboxView();
+      const removeFromView = verb === "trash" ? !inTrashView : verb === "archive" ? isInboxView() : isArchivedView();
       if (removeFromView) {
         allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
+        // searchResults is a separate array; a search row must change at once too (a2821: a starred
+        // search row stayed an outline, so a second click re-sent star instead of unstar).
+        searchResults = searchResults.filter(function (t) { return !set.has(t.thread_id); });
       }
     } else if (verb === "read" || verb === "unread") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.unread = verb === "unread";
+      [allThreads, searchResults].forEach(function (list) {
+        list.forEach(function (t) { if (set.has(t.thread_id)) t.unread = verb === "unread"; });
       });
     } else if (verb === "star" || verb === "unstar") {
-      allThreads.forEach(function (t) {
-        if (set.has(t.thread_id)) t.starred = verb === "star";
+      [allThreads, searchResults].forEach(function (list) {
+        list.forEach(function (t) { if (set.has(t.thread_id)) t.starred = verb === "star"; });
       });
     }
   }
@@ -44,7 +51,7 @@
   function actionToast(verb, n) {
     const noun = n === 1 ? "conversation" : "conversations";
     const label = {
-      archive: "Archived", trash: "Moved to Trash", read: "Marked read",
+      archive: "Archived", unarchive: "Moved to Inbox", trash: "Moved to Trash", read: "Marked read",
       unread: "Marked unread", star: "Starred", unstar: "Unstarred",
     }[verb] || "Done";
     return label + " " + n + " " + noun;

@@ -509,6 +509,62 @@ def attachment_note(raw: str) -> str:
     return ", ".join(parts)
 
 
+@dataclass(frozen=True)
+class Attachment:
+    """One file attached to a message: its name, declared type and position in the source."""
+
+    index: int
+    name: str
+    content_type: str
+    #: False when the message was too big for one request and the extension left this file's contents out.
+    kept: bool = True
+
+
+def _attachment_parts(raw: str) -> list[tuple[Attachment, EmailMessage]]:
+    """The parts of a ``.eml`` a mail reader lists as files, each with what is shown of it. An image the
+    body itself places (an inline part with a Content-ID, like a signature logo) is part of the text, so
+    it is left out. In a message with no text nothing places it, so it is a file like any other: a phone
+    sends photos that way."""
+    if not raw.strip():
+        return []
+    found: list[tuple[Attachment, EmailMessage]] = []
+    try:
+        parts = list(message_from_string(raw, _class=EmailMessage, policy=policy.default).walk())
+        has_text = any(
+            p.get_content_type() in ("text/plain", "text/html")
+            and not p.get_filename()
+            and str(p.get_payload()).strip()
+            for p in parts
+        )
+        for part in parts:
+            if part.is_multipart() or part.get_content_type() == _REACTION_CONTENT_TYPE:
+                continue
+            named_file = bool(part.get_filename()) and not (has_text and part.get("Content-ID"))
+            if part.get_content_disposition() == "attachment" or named_file:
+                kept = bool(str(part.get_payload()).strip())
+                name = part.get_filename() or f"attachment {len(found) + 1}"
+                found.append((Attachment(len(found), name, part.get_content_type(), kept=kept), part))
+    except (ValueError, TypeError, LookupError, UnicodeError) as exc:
+        log.warning("could not read attachments from .eml: %s", exc)
+        return []
+    return found
+
+
+def list_attachments(raw: str) -> list[Attachment]:
+    """Every file attached to a message, in source order, for the reader's list of names."""
+    return [shown for shown, _ in _attachment_parts(raw)]
+
+
+def attachment_bytes(raw: str, index: int) -> tuple[Attachment, bytes] | None:
+    """The ``index``-th attached file and its decoded bytes, or None when there is no such file."""
+    parts = _attachment_parts(raw)
+    if not 0 <= index < len(parts):
+        return None
+    shown, part = parts[index]
+    file_bytes = part.get_payload(decode=True)
+    return (shown, file_bytes) if isinstance(file_bytes, bytes) else None
+
+
 def parse_eml(raw: str) -> ParsedEml | None:
     """Read the bodies and header projection back out of a full ``.eml`` source.
 

@@ -92,7 +92,7 @@ function loadWorkerRecording(calls) {
       body: opts && opts.body ? JSON.parse(opts.body) : null });
     return Promise.resolve({ status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -274,7 +274,7 @@ function loadApplyWorker(pending, throwForId) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) => {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
@@ -360,7 +360,7 @@ function loadSendsWorker(accounts, sendsByAccount, opts) {
     }
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
   };
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, fetch });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, URL, TextEncoder, fetch });
   context.importScripts = (name) =>
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
@@ -373,7 +373,7 @@ test("drainSends: a Messages draft fails explicitly and is never sent through Sl
   const worker = loadSendsWorker(["messages"], { messages: [{ id: 16, source: "messages", account: "messages" }] });
   await worker.drainSends();
   assert.deepEqual(worker.__reported, [
-    { id: 16, ok: false, retry: false, error: "sending isn't supported for this account yet" },
+    { id: 16, ok: false, retry: false, error: "sending isn't supported for this account yet", copy_gone: false },
   ]);
   assert.deepEqual(worker.__slackSends, []); // the Slack composer was never touched
 });
@@ -396,4 +396,140 @@ test("drainSends: a Slack draft still routes to the open Slack tab", async () =>
   assert.equal(worker.__reported[0].id, 5);
   assert.equal(worker.__reported[0].ok, true);
   assert.equal(worker.__slackSends.length, 1); // the Slack composer was driven
+});
+
+// Drive learnLabelIds with a fake server and a fake Gmail tab; returns what was asked and posted.
+async function learnLabels(toLearn, tabAnswer) {
+  const worker = loadWorkerRecording([]);
+  const seen = { posts: [], asked: null, diag: {} };
+  worker.bentoFetch = (url, opts) => {
+    if (url.startsWith("/api/gmail-labels/ids")) seen.posts.push(JSON.parse(opts.body));
+    if (url === "/api/diag") { const { type, ...fields } = JSON.parse(opts.body); seen.diag[type] = fields; }
+    const body = url.startsWith("/api/gmail-labels/to-learn") ? toLearn : { recorded: 1 };
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+  };
+  worker.chrome.tabs.sendMessage = (tabId, message, callback) => { seen.asked = message; callback(tabAnswer); };
+  await worker.learnLabelIds("you@example.com", 1);
+  return seen;
+}
+
+test("learnLabelIds: every id the tab saw is posted, not only the few the server asked about", async () => {
+  const seen = await learnLabels({ paths: ["Empty"], known: { Known: "^x_1" } },
+    { ids: { Empty: "^x_2", "Customers/Acme": "^x_3", Known: "^x_1" } });
+  assert.deepEqual([...seen.asked.paths], ["Empty"]);
+  // An id Bento already holds is not sent again.
+  assert.deepEqual(seen.posts, [{ account: "you@example.com",
+    label_ids: { Empty: "^x_2", "Customers/Acme": "^x_3" } }]);
+});
+
+test("learnLabelIds: an id Bento learned wrongly is corrected even with nothing left to learn", async () => {
+  const seen = await learnLabels({ paths: [], known: { Travel: "^x_1" } }, { ids: { Travel: "^x_8" } });
+  assert.deepEqual(seen.posts.map((p) => p.label_ids), [{ Travel: "^x_8" }]);
+});
+
+test("learnLabelIds: the tab's counts reach the worker's diagnostic, and no answer reads as zeros", async () => {
+  const answer = { ids: { Empty: "^x_2", Known: "^x_1" }, observer: { responses: 3, bytes: 120, xIds: 4, pairs: 2 } };
+  const { diag } = await learnLabels({ paths: ["Empty"], known: { Known: "^x_1" } }, answer);
+  assert.deepEqual(diag["gmail-labels-observer"],
+    { account: "you@example.com", responses: 3, bytes: 120, xIds: 4, extracted: 2, posted: 1, accepted: 1 });
+  const silent = await learnLabels({ paths: ["Empty"], known: {} }, undefined);
+  assert.deepEqual(silent.diag["gmail-labels-observer"],
+    { account: "you@example.com", responses: 0, bytes: 0, xIds: 0, extracted: 0, posted: 0, accepted: 0 });
+});
+
+test("learnLabelIds: a tab that knows nothing new posts nothing", async () => {
+  assert.deepEqual((await learnLabels({ paths: ["Empty"], known: { A: "^x_1" } }, { ids: { A: "^x_1" } })).posts, []);
+  assert.deepEqual((await learnLabels({ paths: ["Empty"], known: {} }, undefined)).posts, []);
+});
+
+test("postFolders: one map from every read that worked, then the doubtful ones looked up", async () => {
+  const worker = loadWorkerRecording([]);
+  const posts = [];
+  const reminders = [];
+  const settled = [];
+  const asks = {};
+  worker.bentoFetch = (url, opts) => {
+    if (url !== "/api/gmail-folders") return Promise.resolve({ ok: true });
+    posts.push(JSON.parse(opts.body).folders);
+    reminders.push(JSON.parse(opts.body).reminders);
+    settled.push([JSON.parse(opts.body).gone, JSON.parse(opts.body).here]);
+    const reply = posts.length === 1 ? { changed: 2, check: ["b1"], reminders: ["e1", "e2"], ghosts: [{ id: "g1", thread: "t1", draft: true }] }
+      : { changed: 1, check: [] };
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(reply) });
+  };
+  worker.chrome.tabs.sendMessage = (tabId, message, callback) => {
+    asks[message.type] = message;
+    callback(message.type === "BENTO_FIND_GONE" ? { ok: true, gone: ["g1"], here: ["g2"] } : { ok: true, folders: { b1: [] }, reminders: ["e1"] });
+  };
+  await worker.postFolders("you@example.com", 1, [
+    { ok: true, folders: { a1: [] }, reminders: ["e0"] }, { ok: false, folders: { zz: ["Spam"] } }, { ok: true, folders: { s1: ["Spam"] } }]);
+  assert.deepEqual(posts, [{ a1: [], s1: ["Spam"] }, { b1: [] }]);
+  const asked = asks.BENTO_READ_MESSAGES;
+  assert.deepEqual([...asked.ids], ["b1"]);
+  assert.deepEqual([...asked.reminders], ["e1", "e2"]);
+  assert.deepEqual(reminders, [["e0"], ["e1"]]); // seen by a read, then only the one Gmail confirmed
+  assert.deepEqual(plain(asks.BENTO_FIND_GONE.suspects), [{ id: "g1", thread: "t1", draft: true }]);
+  assert.deepEqual(settled, [[undefined, undefined], [["g1"], ["g2"]]]);
+});
+
+test("drainGmailDrafts: writes only where the account's tab is open, and stops at an answer it can't read", async () => {
+  const worker = loadWorker([], {});
+  const [asked, reports, fetched] = [[], [], []];
+  const outcomes = [{ outcome: "" }, { outcome: "saved" }, { outcome: "failed", error: "odd" }, { outcome: "saved" }];
+  worker.openGmailTabs = async () => new Map([["a@example.com", 7]]);
+  worker.drainSends = () => assert.fail("a draft copy went near sending");
+  worker.bentoFetch = async (url, options) => {
+    fetched.push(url);
+    if (options) { reports.push(JSON.parse(options.body)); return { ok: true }; }
+    const body = url.includes("pending-accounts") ? { accounts: ["a@example.com", "closed@example.com"] }
+      : { drafts: [1, 2, 3, 4].map((id) => ({ id, turn: 0, account: "a@example.com", stamp_ms: 100 + id })) };
+    return { ok: true, json: async () => body };
+  };
+  worker.chrome.tabs.sendMessage = (tabId, message, callback) => { asked.push([tabId, message.type, message.draft.id]); callback(outcomes[message.draft.id - 1]); };
+  await worker.drainGmailDrafts();
+  assert.deepEqual(plain(asked), [1, 2, 3].map((id) => [7, "BENTO_SYNC_GMAIL_DRAFT", id]));
+  assert.deepEqual(reports.map((r) => [r.id, r.outcome, r.stamp_ms]), [[2, "saved", 102], [3, "failed", 103]]);
+  assert.ok(fetched.every((url) => url.startsWith("/api/gmail-drafts/") && !url.includes("closed")));
+});
+
+test("a request Bento refuses is logged by path and status, and folders stop there", async () => {
+  const worker = loadWorkerRecording([]);
+  const [asked, warned] = [[], []];
+  worker.console = { warn: (text) => warned.push(text) };
+  worker.bentoFetch = async (url) => { asked.push(url); return { ok: false, status: 500, json: () => assert.fail("read a refusal") }; };
+  worker.chrome.tabs.sendMessage = () => assert.fail("asked Gmail after a refusal");
+  await worker.postFolders("you@example.com", 1, [{ ok: true, folders: { a1: [] } }]);
+  assert.deepEqual(asked, ["/api/gmail-folders"]);
+  // Two lists refused; then one that comes, whose report is refused.
+  worker.openGmailTabs = async () => new Map([["a@example.com", 7]]);
+  await worker.drainGmailDrafts();
+  worker.bentoFetch = async (url, options) => (options ? { ok: false, status: 503 } : { ok: true,
+    json: async () => (url.includes("accounts") ? { accounts: ["a@example.com"] } : { drafts: [{ id: 1, account: "a@example.com" }] }) });
+  worker.chrome.tabs.sendMessage = (_tab, _message, callback) => callback({ outcome: "saved" });
+  await worker.drainGmailDrafts();
+  assert.deepEqual(warned, ["Bento: /api/gmail-folders answered 500", "Bento: /api/gmail-drafts/pending-accounts answered 500",
+    "Bento: /api/gmail-drafts/report answered 503"]);
+});
+
+test("reportBodies: message sources go in requests the server takes, and none is left out", async () => {
+  const limits = fs.readFileSync(path.join(EXT, "../../src/bento/webserver/_constants.py"), "utf8");
+  const serverMax = Number(/MAX_BODY_BYTES = (\d+) \* 1024 \* 1024/.exec(limits)[1]) * 1024 * 1024;
+  const calls = [];
+  const worker = loadWorkerRecording(calls);
+  const item = (id, mb) => ({ message_id: id, sent_id: "s", eml: "x".repeat(mb * 1024 * 1024) });
+  await worker.reportBodies("me@example.com", [item("a", 10), item("b", 10), item("c", 10), item("d", 23), item("e", 1)], ["m1"]);
+  const sent = calls.filter((c) => c.path.endsWith("/api/bodies/report")).map((c) => c.body);
+  assert.deepEqual(sent.map((b) => b.bodies.map((m) => m.message_id)), [["a", "b"], ["c"], ["d"], ["e"]]);
+  assert.deepEqual(sent.map((b) => b.misses), [["m1"], [], [], []]); // counted once
+  for (const body of sent) assert.ok(Buffer.byteLength(JSON.stringify(body)) < serverMax);
+  calls.length = 0;
+  await worker.reportBodies("me@example.com", [], ["m2"]);
+  assert.deepEqual(calls.map((c) => [c.body.bodies, c.body.misses]), [[[], ["m2"]]]);
+});
+
+test("sendGmailInTab: what the Gmail tab says about its own copy reaches the server's report", async () => {
+  const worker = loadWorkerRecording([]);
+  const answer = (resp) => { worker.chrome.tabs.sendMessage = (_tab, _message, cb) => cb(resp); return worker.sendGmailInTab(1, {}); };
+  assert.equal((await answer({ ok: false, error: "Not sent", copy_gone: true })).copy_gone, true);
+  assert.equal((await answer({ ok: true })).copy_gone, false);
 });

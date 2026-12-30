@@ -314,6 +314,7 @@ class AccountsMixin(_Base):
                 ("messages", "DELETE FROM messages WHERE account = ?", (address,)),
                 ("actions", "DELETE FROM actions WHERE account = ?", (address,)),
                 ("drafts", "DELETE FROM drafts WHERE account = ?", (address,)),
+                ("gmail_drafts", "DELETE FROM gmail_drafts WHERE account = ?", (address,)),
                 ("label_mirror_log", "DELETE FROM label_mirror_log WHERE account = ?", (address,)),
                 ("label_sources", "DELETE FROM label_sources WHERE account = ?", (address,)),
                 ("newsletter_digests", "DELETE FROM newsletter_digests WHERE account = ?", (address,)),

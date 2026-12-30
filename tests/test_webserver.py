@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import re
 import ssl
+from datetime import UTC, datetime
+from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
@@ -138,6 +141,44 @@ def test_thread_page_size_setting_is_clamped(app: BentoApp) -> None:
     assert len(detail["messages"]) == webserver._THREAD_PAGE_MIN
 
 
+def test_search_finds_matching_mail_and_excludes_the_rest(app: BentoApp) -> None:
+    # /api/threads?q= searches ALL stored mail (not just the loaded view) and flags the response
+    # search:true -- the contract the web app's search view and its result-row actions depend on.
+    if not app._store._fts:
+        pytest.skip("text search needs SQLite FTS5, absent in this build")
+    _ingest(
+        app,
+        [
+            {
+                "from_name": "Alice",
+                "from_address": "a@example.com",
+                "subject": "Quarterly budget review",
+                "body_text": "the numbers are inside",
+                "source_thread_id": "TB",
+            },
+            {
+                "from_name": "Bob",
+                "from_address": "b@example.com",
+                "subject": "Lunch plans",
+                "body_text": "tacos on friday",
+                "source_thread_id": "TL",
+            },
+        ],
+    )
+    data = json.loads(app.handle("GET", "/api/threads?q=budget", None, b"").body)
+    assert data["search"] is True
+    subjects = [t["subject"] for t in data["threads"]]
+    assert "Quarterly budget review" in subjects
+    assert "Lunch plans" not in subjects
+
+
+def test_blank_query_is_not_a_search(app: BentoApp) -> None:
+    # A whitespace-only q falls through to the normal folder view, never the search branch, so the
+    # view doesn't flip to an empty search result on a stray space.
+    data = json.loads(app.handle("GET", "/api/threads?q=%20%20", None, b"").body)
+    assert "search" not in data
+
+
 def test_timestamp_field_on_threads_and_detail(app: BentoApp) -> None:
     # The UI builder codes against a `timestamp` field (ISO-8601 UTC) on each thread row
     # and each message in the detail. A Slack ts flows through to both.
@@ -200,6 +241,49 @@ def test_messages_photo_ingests_renders_a_url_and_serves_the_bytes(app: BentoApp
     assert served.body.startswith(b"\x89PNG")
     # An unknown id is a 404 (the reader simply shows nothing).
     assert app.handle("GET", "/api/media?id=nope", None, b"").status == 404
+
+
+def test_gmail_attachments_are_listed_by_name_and_open(app: BentoApp) -> None:
+    mail = EmailMessage()
+    mail["Subject"] = "Files"
+    mail["From"] = "a@example.com"
+    mail.set_content("see attached")
+    mail.add_attachment(b"%PDF-1.7 x", maintype="application", subtype="octet-stream", filename="Q3 report é.pdf")
+    mail.add_attachment(b"\x89PNG\r\n", maintype="image", subtype="png", filename="chart.png")
+    mail.add_attachment(b"<script>1</script>", maintype="text", subtype="html", filename="page.html")
+    mail.add_attachment(
+        b"\x89PNG", maintype="image", subtype="png", filename="logo.png", disposition="inline", cid="<logo@x>"
+    )
+    row = {"source_message_id": "m1", "source_thread_id": "t1", "subject": "Files", "eml": mail.as_string()}
+    body = json.dumps({"account": "you@example.com", "source": "gmail", "messages": [row]}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:t1", None, b"").body)
+    files = detail["messages"][0]["files"]
+    # The logo the body places itself is not a file to list.
+    assert [f["name"] for f in files] == ["Q3 report é.pdf", "chart.png", "page.html"]
+
+    pdf, png, page = (app.handle("GET", f["url"], None, b"") for f in files)
+    assert (pdf.status, pdf.content_type, pdf.body) == (200, "application/pdf", b"%PDF-1.7 x")
+    assert pdf.extra_headers["Content-Disposition"] == "inline; filename*=UTF-8''Q3%20report%20%C3%A9.pdf"
+    assert (png.content_type, png.body) == ("image/png", b"\x89PNG\r\n")
+    # A sender's HTML must never run on Bento's origin: it can only be downloaded.
+    assert page.content_type == "application/octet-stream"
+    assert page.extra_headers["Content-Disposition"].startswith("attachment;")
+    assert page.extra_headers["X-Content-Type-Options"] == "nosniff"
+
+    # Too big for one request: the extension leaves the file's contents out and keeps its name.
+    emptied = mail.as_string().replace(base64.b64encode(b"%PDF-1.7 x").decode(), "")
+    app._store.set_message_body("gmail:m1", emptied)
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:t1", None, b"").body)
+    assert [(f["name"], bool(f["url"])) for f in detail["messages"][0]["files"]] == [
+        ("Q3 report é.pdf", False),
+        ("chart.png", True),
+        ("page.html", True),
+    ]
+
+    for bad in ("id=gmail:m1&n=9", "id=gmail:m1&n=-1", "id=gmail:m1&n=x", "id=gmail:nope&n=0", ""):
+        assert app.handle("GET", "/api/attachment?" + bad, None, b"").status == 404
 
 
 def test_diag_logs_and_returns_ok(app: BentoApp, caplog: pytest.LogCaptureFixture) -> None:
@@ -656,6 +740,8 @@ def test_label_create_list_patch_delete(app: BentoApp) -> None:
         "parent_id": None,
         "color": "#f00",
         "count": 0,
+        "local_only": False,
+        "mirror_pending": False,
     }
     child = _create_label(app, "Acme", parent_id=parent["id"])
     assert child["path"] == "Customers/Acme"
@@ -1139,6 +1225,21 @@ def test_compose_draft_takes_its_source_from_the_accounts_kind(app: BentoApp) ->
     assert slack["source"] == "slack"
 
 
+def test_a_refused_send_reports_the_gmail_copy_it_took_out(app: BentoApp) -> None:
+    store = app._store
+    draft = store.create_draft(
+        "you@example.com", "gmail", "reply", gmail_thread_id="1a2c43cf139689bc", to_addr="a@example.com", body="Hi"
+    )
+    store.copy_draft_to_gmail(draft["id"])
+    [order] = store.pending_gmail_drafts("you@example.com")
+    store.settle_gmail_draft(order["id"], order["turn"], "saved", order["stamp_ms"])
+    store.send_draft(draft["id"], store.arm_draft(draft["id"]))
+    store.pending_sends("you@example.com")
+    _report_send(app, {"id": draft["id"], "ok": False, "error": "Not sent", "copy_gone": True})
+    assert store.get_draft(draft["id"])["result"] == "Not sent"
+    assert store.copy_draft_to_gmail(draft["id"])  # nothing changed, but Gmail has no copy any more
+
+
 def test_drafts_list_shows_what_needs_scott_and_a_waiting_send_can_be_stopped(app: BentoApp) -> None:
     empty = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
     draft_id = _sending_draft(app)
@@ -1221,7 +1322,13 @@ def test_full_read_gmail_labels_reach_bento_and_learned_ids_are_stored(app: Bent
         "paths"
     ] == ["Orders"]
     body = json.dumps({"account": "you@example.com", "label_ids": {"Orders": "^x_15"}}).encode()
-    assert app.handle("POST", "/api/gmail-labels/ids", None, body).status == 200
+    r = app.handle("POST", "/api/gmail-labels/ids", None, body)
+    assert r.status == 200
+    # recorded counts rows actually cached; a name with no matching Gmail label row for the account
+    # records none (the observer feeds in guesses that the server must be able to drop silently).
+    assert json.loads(r.body) == {"recorded": 1, "offered": 1}
+    nomatch = json.dumps({"account": "you@example.com", "label_ids": {"Nope/NotAReal": "^x_99"}}).encode()
+    assert json.loads(app.handle("POST", "/api/gmail-labels/ids", None, nomatch).body) == {"recorded": 0, "offered": 1}
 
     row = {"source": "gmail", "source_message_id": "m1", "source_thread_id": "t1", "subject": "x"}
 
@@ -1241,6 +1348,138 @@ def test_full_read_gmail_labels_reach_bento_and_learned_ids_are_stored(app: Bent
     assert [lbl.id for lbl in store.labels_for_message(message_id)] == [label.id]
     ingest(True, [])
     assert store.labels_for_message(message_id) == []
+
+
+def test_gmail_folders_follow_gmails_labels_not_the_page_a_row_was_listed_on(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def post(path: str, **payload: object) -> dict:
+        r = app.handle("POST", path, None, json.dumps({"account": me, "source": "gmail", **payload}).encode())
+        assert r.status == 200
+        return json.loads(r.body)
+
+    def paths(hex_id: str) -> set[str]:
+        return {label.path for label in store.labels_for_message(f"gmail:{hex_id}")}
+
+    def row(hex_id: str, sender: str) -> dict:
+        return {"source_message_id": hex_id, "source_thread_id": hex_id, "subject": hex_id, "from_address": sender}
+
+    rows = [row("d1", me), row("5a", "x@example.com"), row("b1", "x@example.com"), row("c1", me)]
+    post("/api/ingest", messages=rows)
+    # A folder name on a listed row, even one mapped for the account, never files it.
+    listed = [{**row("b1", "x@example.com"), "source_labels": ["Spam"]}]
+    post("/api/ingest", messages=listed, view="sent", labels=[{"id": "Spam", "name": "Spam", "path": "Spam"}])
+    assert "Spam" not in paths("b1")
+
+    # What the early extension left behind: each folder holding the previous one's mail.
+    for hex_id, wrong in (("d1", "Spam"), ("5a", "Trash"), ("b1", "Sent"), ("c1", "Trash")):
+        store._conn.execute(
+            "INSERT OR IGNORE INTO message_labels SELECT ?, id FROM labels WHERE path = ?", (f"gmail:{hex_id}", wrong)
+        )
+    reply = post("/api/gmail-folders", folders={"d1": [], "5a": ["Spam"]})
+    assert paths("d1") == {"Sent"}  # from his own address; the drafts pass owns taking a draft out of Sent
+    assert paths("5a") == {"Spam"}
+    # Gmail showed neither of these, so neither moves; only the doubtful Sent one is worth a lookup.
+    assert paths("c1") == {"Sent", "Trash"} and paths("b1") == {"Sent"}
+    assert reply["check"] == ["b1"]
+    assert post("/api/gmail-folders", folders={"b1": []}) == {
+        "changed": 1,
+        "check": [],
+        "reminders": [],
+        "ghosts": [],
+    }
+    assert paths("b1") == set()
+
+
+def test_a_stored_draft_goes_only_once_gmail_no_longer_has_it(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def post(**payload: object) -> dict:
+        r = app.handle("POST", "/api/gmail-folders", None, json.dumps({"account": me, **payload}).encode())
+        assert r.status == 200
+        return json.loads(r.body)
+
+    ts = datetime.now(UTC).timestamp() - 3600
+    row = {"source_thread_id": "a1", "from_address": me, "ts": ts}
+    rows = [{**row, "source_message_id": h, "subject": h} for h in ("a1", "bad", "a2")]
+    batch = json.dumps({"account": me, "source": "gmail", "messages": rows}).encode()
+    assert app.handle("POST", "/api/ingest", None, batch).status == 200
+
+    first = post(folders={"a1": ["Sent"]})
+    assert sorted(g["id"] for g in first["ghosts"]) == ["a2", "bad"]
+    assert {g["thread"] for g in first["ghosts"]} == {"a1"}
+    assert post(folders={}, gone=["bad", 7], here=["a2"])["ghosts"] == []
+    assert [m.subject for m in store.get_thread("gmail:a1").messages] == ["a1", "a2"]
+    assert post(folders={}, gone=["a1", "a2"])["ghosts"] == []  # both seen: nothing to remove
+    assert len(store.get_thread("gmail:a1").messages) == 2
+
+
+def test_stored_snooze_reminders_go_only_once_gmail_confirms_them(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def post(path: str, **payload: object) -> dict:
+        r = app.handle("POST", path, None, json.dumps({"account": me, "source": "gmail", **payload}).encode())
+        assert r.status == 200
+        return json.loads(r.body)
+
+    def row(hex_id: str, sender: str) -> dict:
+        return {"source_message_id": hex_id, "source_thread_id": "a1", "subject": hex_id, "from_address": sender}
+
+    def stored() -> set[str]:
+        return {str(r[0]) for r in store._conn.execute("SELECT message_id FROM messages")}
+
+    nobody = "(unknown sender)"  # what Gmail itself puts on a reminder
+    post("/api/ingest", messages=[row("a1", "x@example.com"), row("e1", nobody), row("e2", nobody)])
+    cursor = store.sync_cursor([me])
+    reply = post("/api/gmail-folders", folders={})
+    assert sorted(reply["reminders"]) == ["e1", "e2"]  # they look like it, which is not enough
+    assert stored() == {"gmail:a1", "gmail:e1", "gmail:e2"}
+    # Gmail's label names one of them, and a real message, which is never taken out on any word.
+    assert post("/api/gmail-folders", folders={}, reminders=["e1", "a1"])["reminders"] == ["e2"]
+    assert stored() == {"gmail:a1", "gmail:e2"}
+    assert [t.thread_id for t in store.sync_delta(cursor, [me])[0]] or store.sync_delta(cursor, [me])[1]
+    assert store.remove_gmail_reminders("other@example.com", ["e2"]) == 0
+
+
+def test_closing_a_gmail_reply_queues_its_copy_and_the_drafts_read_never_doubles_it(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def call(method: str, path: str, **payload: object) -> dict:
+        r = app.handle(method, path, None, json.dumps(payload).encode() if payload else b"")
+        assert r.status == 200, r.body
+        return json.loads(r.body)
+
+    row = {"source_message_id": "a1", "source_thread_id": "a1", "subject": "x", "from_address": "x@example.com"}
+    call("POST", "/api/ingest", account=me, source="gmail", messages=[row])
+    draft = call("POST", "/api/drafts", kind="reply", thread_id="gmail:a1", body="Sure")
+    assert call("POST", f"/api/drafts/{draft['id']}/close") == {"queued": True}
+    assert call("GET", "/api/gmail-drafts/pending-accounts") == {"accounts": [me]}
+    (order,) = call("GET", f"/api/gmail-drafts/pending?account={me}")["drafts"]
+    report = {"id": order["id"], "turn": order["turn"], "stamp_ms": order["stamp_ms"], "outcome": "saved"}
+    assert call("POST", "/api/gmail-drafts/report", **report) == {"recorded": True}
+    # Gmail's drafts now hold the copy and one Scott wrote in Gmail. Only his comes in.
+    listed = [
+        {**row, "source_message_id": h, "source_thread_id": h, "from_address": me, "gmail_draft_id": native}
+        for h, native in (("c1", order["gmail_id"]), ("d1", "msg-a:r9"))
+    ]
+    call("POST", "/api/ingest", account=me, source="gmail", messages=listed, drafts=True)
+    stored = {str(r[0]) for r in store._conn.execute("SELECT message_id FROM messages")}
+    assert "gmail:d1" in stored and "gmail:c1" not in stored
+    bad = app.handle("POST", "/api/gmail-drafts/report", None, b'{"id": 1, "outcome": "saved"}')
+    assert bad.status == 400
+    assert call("DELETE", f"/api/drafts/{draft['id']}")["deleted"]
+    assert call("GET", f"/api/gmail-drafts/pending?account={me}")["drafts"][0]["discard"] is True
+
+
+def test_gmail_folders_wait_for_bentos_own_change_to_land(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+    row = {"source_message_id": "a1", "source_thread_id": "a1", "subject": "x", "from_address": "x@example.com"}
+    body = json.dumps({"account": me, "source": "gmail", "messages": [row]}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    trash = json.dumps({"action": "trash", "thread_ids": ["gmail:a1"]}).encode()
+    assert app.handle("POST", "/api/actions", None, trash).status == 200
+    assert store.set_gmail_folders(me, {"a1": []}) == (0, [])  # Gmail's read predates the trash
+    assert "Trash" in {label.path for label in store.labels_for_message("gmail:a1")}
 
 
 # ---- newsletter nuggets ---------------------------------------------------------------------
@@ -1369,6 +1608,58 @@ def test_gmail_messages_carry_to_and_cc_from_their_headers(app: BentoApp) -> Non
         {"name": "Jo Example", "address": "jo@example.com"},
     ]
     assert recipients["cc"] == [{"name": "Lee, Kim", "address": "kim@example.com"}]
+
+
+_GROUP = 'To: You@example.com, "Lee, Kim" <kim@example.com>\r\nCc: Jo <jo@example.com>, ann@example.com\r\n'
+
+
+@pytest.mark.parametrize(
+    ("headers", "kind", "to", "cc"),
+    [
+        (f"From: Ann <ann@example.com>\r\n{_GROUP}", "reply", "ann@example.com", ""),
+        (f"From: ann@example.com\r\n{_GROUP}", "reply_all", "ann@example.com", "kim@example.com, jo@example.com"),
+        (
+            f"From: ann@example.com\r\nReply-To: Desk <desk@example.com>\r\n{_GROUP}",
+            "reply_all",
+            "desk@example.com",
+            "kim@example.com, jo@example.com, ann@example.com",
+        ),
+        # His own mail: on to the people it went to, not back to himself.
+        ("From: you@example.com\r\nTo: kim@example.com\r\nCc: jo@example.com\r\n", "reply", "kim@example.com", ""),
+        (
+            "From: you@example.com\r\nTo: kim@example.com\r\nCc: jo@example.com\r\n",
+            "reply_all",
+            "kim@example.com",
+            "jo@example.com",
+        ),
+        ("From: you@example.com\r\nTo: you@example.com\r\n", "reply", "you@example.com", ""),
+    ],
+)
+def test_a_gmail_reply_starts_with_the_people_gmail_would_pick(
+    app: BentoApp, headers: str, kind: str, to: str, cc: str
+) -> None:
+    app._store.upsert_messages(
+        "you@example.com",
+        [
+            webserver.IngestMessage(
+                subject="Plans", source_message_id="m1", source_thread_id="t1", eml=f"{headers}Subject: Plans\r\n\r\nhi"
+            )
+        ],
+    )
+    body = json.dumps({"kind": kind, "thread_id": "gmail:t1"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["to"], draft["cc"], draft["recipients_unread"]) == (to, cc, False)
+
+
+def test_reply_all_says_when_bento_has_not_read_who_else_got_the_mail(app: BentoApp) -> None:
+    message = webserver.IngestMessage(
+        from_address="ann@example.com", subject="Plans", source_message_id="m1", source_thread_id="t1"
+    )
+    app._store.upsert_messages("you@example.com", [message])
+    for kind, unread in (("reply", False), ("reply_all", True)):
+        body = json.dumps({"kind": kind, "thread_id": "gmail:t1"}).encode()
+        draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+        assert (draft["to"], draft["recipients_unread"]) == ("ann@example.com", unread)
 
 
 def test_slack_thread_title_names_the_conversation_and_lists_participants(app: BentoApp) -> None:

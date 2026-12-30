@@ -6,11 +6,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
 
-from bento.eml import IngestMessage
+from bento.eml import IngestMessage, list_attachments
 from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, derive_message_id
 
 
@@ -1629,6 +1630,67 @@ def test_drafts_truth_fills_the_drafts_folder_and_keeps_them_out_of_sent(store: 
     assert _labelled(store, "Drafts") == ["Draft one"]
 
 
+def _own_mail(store: Store, *hex_ids: str, minutes_ago: int = 60, thread: str = "a1") -> None:
+    ts = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).timestamp()
+    store.upsert_messages(
+        "you@example.com",
+        [
+            IngestMessage(
+                source="gmail",
+                from_address="You@example.com",
+                subject=h,
+                source_message_id=h,
+                source_thread_id=thread,
+                ts=ts,
+            )
+            for h in hex_ids
+        ],
+    )
+    store.label_own_mail_sent("you@example.com")
+
+
+def _ghosts(store: Store, floor: str | None = None) -> list[tuple[str, bool]]:
+    return [(g["id"], g["draft"]) for g in store.gmail_ghost_candidates("you@example.com", floor)]
+
+
+def test_a_draft_that_left_gmail_is_never_sent_and_goes_once_gmail_confirms(store: Store) -> None:
+    me = "you@example.com"
+    _own_mail(store, "d1", "d2")
+    store.set_drafts_truth(me, "gmail", {"d1", "d2"}, floor=_DRAFTS_FLOOR)
+    store.set_drafts_truth(me, "gmail", set(), floor=_DRAFTS_FLOOR)  # one discarded, one sent under its own id
+    assert store.label_own_mail_sent(me) == 0
+    assert _labelled(store, "Sent") == []
+    assert sorted(_ghosts(store)) == [("d1", True), ("d2", True)]
+    store.note_gmail_shown(["d2"])
+    assert store.label_own_mail_sent(me) == 1
+    assert _labelled(store, "Sent") == ["d2"]
+    assert store.remove_gmail_ghosts(me, ["d1", "d2"]) == 1  # d2 is mail, whatever the request says
+    assert [m.subject for m in store.get_thread("gmail:a1").messages] == ["d2"]
+
+
+def test_a_draft_that_comes_back_is_a_draft_again(store: Store) -> None:
+    _own_mail(store, "d1")
+    for seen in ({"d1"}, set(), {"d1"}):
+        store.set_drafts_truth("you@example.com", "gmail", seen, floor=_DRAFTS_FLOOR)
+    assert _ghosts(store) == [] and _labelled(store, "Drafts") == ["d1"]
+
+
+def test_only_his_own_recent_unseen_mail_is_ever_in_question(store: Store) -> None:
+    me, day = "you@example.com", 24 * 60
+    _own_mail(store, "ab")  # what the row reader left behind: labelled Sent, no other mark
+    _own_mail(store, "c1", minutes_ago=5)  # Gmail's search may not list it yet
+    _own_mail(store, "c2", minutes_ago=29 * day + 60)  # Gmail may have emptied it from Trash by itself
+    _own_mail(store, "c3")
+    store.note_gmail_shown(["c3"])
+    other = IngestMessage(source="gmail", from_address="ann@example.com", source_message_id="c4", source_thread_id="a1")
+    unread = IngestMessage(source="gmail", from_address=me, subject="no Gmail id")
+    store.upsert_messages(me, [other, unread])
+    assert _ghosts(store) == [("ab", False)]
+    assert _ghosts(store, floor=datetime.now(UTC).isoformat()) == []  # outside what the reads cover
+    assert store.remove_gmail_ghosts(me, ["ab", "c1", "c2", "c3", "c4"]) == 1
+    assert store.remove_gmail_ghosts("ann@example.com", ["c3"]) == 0
+
+
 def test_set_drafts_truth_pulls_a_draft_back_out_of_sent(store: Store) -> None:
     from bento.eml import IngestMessage
 
@@ -1780,6 +1842,68 @@ def test_empty_body_fetch_backs_off_the_worklist(store: Store) -> None:
 
     # Past the miss cap the row is dropped from the worklist, so it stops being re-requested forever.
     assert "gmail:nobody" not in {b["message_id"] for b in store.messages_needing_body("worker@example.com", limit=50)}
+
+
+def _files_only_eml(*names: str, message_id: str = "<photos@example.com>") -> str:
+    mail = EmailMessage()
+    mail["From"], mail["To"], mail["Subject"] = "Ann <ann@example.com>", "worker@example.com", "Photos"
+    mail["Message-ID"] = message_id
+    mail.make_mixed()
+    for name in names:
+        # How a phone sends them: each photo has a Content-ID, though no text refers to it.
+        mail.add_attachment(
+            b"jpeg", maintype="image", subtype="jpeg", filename=name, disposition="inline", cid=f"<{name}>"
+        )
+    return mail.as_string()
+
+
+def test_mail_with_files_but_no_text_is_kept_with_its_files(store: Store) -> None:
+    store.upsert_messages(
+        "worker@example.com",
+        [IngestMessage(source="gmail", source_message_id="pics", source_thread_id=_THREAD_HEX, subject="Photos")],
+    )
+    eml = _files_only_eml("one.jpg", "two.jpg")
+    assert store.set_message_body("gmail:pics", eml)
+    [message] = store.get_thread(f"gmail:{_THREAD_HEX}").messages
+    assert [f.name for f in list_attachments(message.eml)] == ["one.jpg", "two.jpg"]
+    assert (message.from_address, message.to, message.body_text) == ("ann@example.com", "worker@example.com", "")
+    # Its empty text is the whole truth: it isn't asked for again, and isn't counted as missing.
+    assert store.messages_needing_body("worker@example.com") == []
+    assert store.accounts_needing_body() == []
+    assert {k: store.body_backfill_stats()[k] for k in ("needing", "stuck")} == {"needing": 0, "stuck": 0}
+    # When the source turns out to be another message's, this one is asked for again like any other.
+    store.upsert_messages(
+        "worker@example.com", [IngestMessage(source="gmail", source_message_id="own", source_thread_id=_THREAD_HEX)]
+    )
+    assert store.set_message_body("gmail:own", eml)
+    assert [b["message_id"] for b in store.messages_needing_body("worker@example.com")] == ["gmail:pics"]
+
+
+def test_a_read_without_text_never_blanks_the_text_bento_has(store: Store) -> None:
+    row = IngestMessage(source="gmail", source_message_id="m1", source_thread_id=_THREAD_HEX, body_text="The words")
+    store.upsert_messages("worker@example.com", [row])
+    assert store.set_message_body("gmail:m1", _files_only_eml("one.jpg"))
+    assert store.get_thread(f"gmail:{_THREAD_HEX}").messages[0].body_text == "The words"
+
+
+def test_mail_given_up_on_is_asked_for_once_more_after_the_upgrade(tmp_path: Path) -> None:
+    from bento.store import _BODY_MISS_LIMIT
+
+    path = tmp_path / "old.db"
+    old = Store(path)
+    old.upsert_messages(
+        "worker@example.com", [IngestMessage(source="gmail", source_message_id="pics", source_thread_id=_THREAD_HEX)]
+    )
+    old._conn.execute("ALTER TABLE messages DROP COLUMN files_only")  # as an earlier version left it
+    old._conn.execute("UPDATE messages SET body_misses = ?", (_BODY_MISS_LIMIT,))
+    old._conn.commit()
+    old.close()
+    for expected in (1, 0):  # given up on again, it stays so on the next start
+        store = Store(path)
+        assert len(store.messages_needing_body("worker@example.com")) == expected
+        for _ in range(_BODY_MISS_LIMIT):
+            store.note_body_miss("gmail:pics")
+        store.close()
 
 
 def test_note_body_miss_backs_off_an_unfetchable_row(store: Store) -> None:
@@ -1991,6 +2115,7 @@ def _table_counts(store: Store, address: str) -> dict[str, int]:
         ),
         "actions": ("SELECT COUNT(*) FROM actions WHERE account = ?", (address,)),
         "drafts": ("SELECT COUNT(*) FROM drafts WHERE account = ?", (address,)),
+        "gmail_drafts": ("SELECT COUNT(*) FROM gmail_drafts WHERE account = ?", (address,)),
         "label_mirror_log": ("SELECT COUNT(*) FROM label_mirror_log WHERE account = ?", (address,)),
         "label_sources": ("SELECT COUNT(*) FROM label_sources WHERE account = ?", (address,)),
         "accounts": ("SELECT COUNT(*) FROM accounts WHERE address = ?", (address,)),
@@ -2008,7 +2133,8 @@ def _fill_account(store: Store, address: str, thread: str, label_id: int) -> Non
     ]
     store.set_message_labels(message_id, [label_id], [])
     store.snooze_thread(thread_id, (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"))
-    store.create_draft(address, "gmail", "reply", thread_id=thread_id, subject="Re: Hello")
+    reply = store.create_draft(address, "gmail", "reply", thread_id, thread, subject="Re: Hello", body="Hi")
+    store.copy_draft_to_gmail(reply["id"])
     now = datetime.now(UTC).isoformat()
     store._conn.execute("INSERT INTO enum_attempts (thread_id, tried_at) VALUES (?, ?)", (thread_id, now))
     # The snooze above queued this account's one action row (a Gmail snooze).
@@ -2114,6 +2240,34 @@ def test_relabel_skips_bento_only_and_other_account_labels(store: Store) -> None
     assert store.pending_actions(_RH) == []
 
 
+def test_labels_for_account_flags_bento_only_labels(store: Store) -> None:
+    ids = _relabel_setup(store)
+    # Apply the Bento-only label to a message in this account so it joins the account's label tree.
+    store.set_message_labels("gmail:m1", [ids["Bento only"]], [])
+    flags = {label.path: label.local_only for label in store.labels_for_account(_RH)}
+    # A Gmail-sourced label mirrors to Gmail (not local-only); the Bento-created one never will.
+    assert flags["Customers/Acme"] is False
+    assert flags["Projects/RHEL"] is False
+    assert flags["Bento only"] is True
+
+
+def test_tried_and_unresolved_label_is_mirror_pending_and_not_queued(store: Store) -> None:
+    ids = _relabel_setup(store)
+    store.set_message_labels("gmail:m1", [ids["Projects/RHEL"], ids["Bento only"]], [])
+    # Hand the label to the extension to resolve; it stamps gmail_id_tried_at but, with no mail
+    # carrying an empty Gmail label, the search finds no id -- tried and couldn't.
+    store.gmail_labels_to_learn(_RH)
+    pending = {label.path: label.mirror_pending for label in store.labels_for_account(_RH)}
+    assert pending["Projects/RHEL"] is True
+    assert pending["Customers/Acme"] is True
+    assert pending["Bento only"] is False
+
+    # Applying a tried-and-unresolved label does not queue a mirror that would fail three times.
+    before = len(_relabels(store))
+    store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])
+    assert len(_relabels(store)) == before
+
+
 def test_relabel_pending_payload_and_label_id_cache(store: Store) -> None:
     ids = _relabel_setup(store)
     store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])
@@ -2164,6 +2318,49 @@ def _snooze_actions(store: Store) -> list[tuple[str, str]]:
         "SELECT action, state FROM actions WHERE action IN ('snooze', 'unsnooze') ORDER BY id"
     ).fetchall()
     return [(str(r["action"]), str(r["state"])) for r in rows]
+
+
+def test_move_to_inbox_is_queued_to_gmail_and_no_sweep_undoes_it_meanwhile(store: Store) -> None:
+    me, floor = "you@example.com", "1970-01-01T00:00:00+00:00"
+    tid, other = _inbox(store, "a1"), _inbox(store, "a2")
+    kept = {str(r[0]) for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (other,))}
+
+    def inbox() -> set[str]:
+        return {t.thread_id for t in store.list_threads(inbox_only=True)}
+
+    store.perform_action("archive", tid)
+    store._conn.execute("UPDATE actions SET state = 'done', created_at = '2020-01-01', updated_at = '2020-01-01'")
+    moved = store.perform_action("unarchive", tid)
+    assert moved is not None and moved["state"] == "queued" and moved["gmail_thread_ids"] == ["a1"]
+    assert tid in inbox()
+    # A complete read that predates the change doesn't list the thread. It stays while the change is on its way.
+    store.set_inbox_truth(me, "gmail", kept, floor=floor)
+    assert inbox() == {tid, other}
+    # Once it is long done, Gmail's inbox is the truth again.
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2020-01-01' WHERE action = 'unarchive'")
+    store.set_inbox_truth(me, "gmail", kept, floor=floor)
+    assert inbox() == {other}
+
+
+def test_unarchive_is_refused_where_nothing_could_put_the_thread_back(store: Store) -> None:
+    # Off Gmail nothing undoes an archive, and a Gmail thread with no Gmail id can't be moved there, so the next
+    # inbox sweep would only take it out again.
+    chat = IngestMessage(source="messages", source_message_id="l1", from_address="a", source_thread_id="L1")
+    unnamed = IngestMessage(source="gmail", from_address="a@example.com", subject="hi", body_text="x")
+    for message in (chat, unnamed):
+        _, threads, _ = store.upsert_messages("you@example.com", [message])
+        assert store.perform_action("unarchive", next(iter(threads))) is None
+
+
+def test_a_move_to_inbox_gmail_refuses_goes_back_to_archived(store: Store) -> None:
+    tid = _inbox(store, "a1")
+    store.perform_action("archive", tid)
+    moved = store.perform_action("unarchive", tid)
+    assert moved is not None
+    undo = json.loads(store._conn.execute("SELECT undo FROM actions WHERE id = ?", (moved["id"],)).fetchone()[0])
+    with store._lock:
+        store._rollback_locked(undo)
+    assert store.list_threads(inbox_only=True) == []
 
 
 def test_snooze_queued_with_wake_time_and_latest_message(store: Store) -> None:
@@ -2249,6 +2446,57 @@ def test_failed_first_snooze_unsnoozes(store: Store) -> None:
         [action] = store.pending_actions(_RH)
         store.complete_action(action["id"], ok=False, error="Gmail answered 400")
     assert store.snoozed_until(tid) == ""
+
+
+# ---- create_draft: reuse an unsent draft for the same (thread, kind) (a2821) ------------
+
+
+def test_create_draft_reuses_an_unsent_draft_for_the_same_thread_and_kind(store: Store) -> None:
+    tid = f"gmail:{_THREAD_HEX}"
+    first = store.create_draft(_RH, "gmail", "reply", thread_id=tid, body="Thanks")
+    again = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    assert again["id"] == first["id"], "reopening Reply resumes the same draft, not a duplicate"
+    assert again["body"] == "Thanks", "the reused draft keeps what was typed; the new prefill is ignored"
+    assert len([d for d in store.list_drafts() if d["kind"] == "reply"]) == 1
+
+
+def test_create_draft_does_not_cross_kinds_or_threads(store: Store) -> None:
+    tid = f"gmail:{_THREAD_HEX}"
+    reply = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    reply_all = store.create_draft(_RH, "gmail", "reply_all", thread_id=tid)
+    forward = store.create_draft(_RH, "gmail", "forward", thread_id=tid)
+    other = store.create_draft(_RH, "gmail", "reply", thread_id="gmail:deadbeef")
+    assert len({reply["id"], reply_all["id"], forward["id"], other["id"]}) == 4
+
+
+def test_create_draft_does_not_resume_a_failed_send(store: Store) -> None:
+    # A failed send is also state='draft' (back from 'sending' with the error in result). Opening a new
+    # reply must NOT take over that row, or the failed words are lost and Retry sends the new ones.
+    tid = f"gmail:{_THREAD_HEX}"
+    failed = store.create_draft(_RH, "gmail", "reply", thread_id=tid, body="my careful words")
+    token = store.arm_draft(failed["id"])
+    assert token is not None
+    store.send_draft(failed["id"], token)
+    store.pending_sends(_RH)  # queued -> sending
+    reverted = store.complete_send(failed["id"], ok=False, error="Gmail refused the send")
+    assert reverted is not None and (reverted["state"], reverted["result"]) == ("draft", "Gmail refused the send")
+    reopened = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    assert reopened["id"] != failed["id"], "a failed send keeps its own row"
+    kept = store.get_draft(failed["id"])
+    assert kept is not None and kept["body"] == "my careful words", "the failed words are intact"
+
+
+def test_create_draft_never_reuses_a_compose_or_a_queued_draft(store: Store) -> None:
+    one = store.create_draft(_RH, "gmail", "compose")
+    two = store.create_draft(_RH, "gmail", "compose")
+    assert one["id"] != two["id"], "each new message is its own draft"
+    tid = f"gmail:{_THREAD_HEX}"
+    queued = store.create_draft(_RH, "gmail", "reply", thread_id=tid, body="sent one")
+    token = store.arm_draft(queued["id"])
+    assert token is not None
+    store.send_draft(queued["id"], token)
+    fresh = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    assert fresh["id"] != queued["id"], "a queued/sending draft is not resumed as an editable one"
 
 
 # ---- sends: retry when the Gmail tab is busy, fail a send nobody reported --------------
@@ -2542,6 +2790,39 @@ def test_sync_delta_tombstones_archived_and_trashed_threads(store: Store) -> Non
     up, tomb, _ = store.sync_delta(cursor, accounts)
     assert up == []  # both left the inbox
     assert set(tomb) == {archived, trashed}
+
+
+def test_sync_delta_reports_a_thread_whose_snooze_ran_out_once(store: Store) -> None:
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    cursor = store.sync_cursor(accounts)
+    assert store.sync_delta(cursor, accounts) == ([], [], cursor)  # still asleep
+    # Its time comes. Nothing else about the thread changes, and an open page must still hear of it.
+    due = (datetime.now(UTC) - timedelta(seconds=2)).replace(microsecond=0).isoformat()
+    store._conn.execute("UPDATE snoozes SET until = ?", (due,))
+    since = (datetime.now(UTC) - timedelta(seconds=30)).isoformat()
+    store._conn.execute("UPDATE messages SET inbox_changed_at = ?, ts_utc = ?", (since, since))
+    up, tomb, after = store.sync_delta(since, accounts)
+    assert [t.thread_id for t in up] == [tid] and tomb == []
+    assert after == due == store.sync_cursor(accounts)
+    assert store.sync_delta(after, accounts) == ([], [], after)  # reported once
+    assert store.sync_cursor(["other@example.com"]) == ""  # another account's cursor is untouched
+
+
+def test_sync_delta_reports_a_thread_that_lost_its_only_message_until_it_is_back(store: Store) -> None:
+    me = ["you@example.com"]
+    reminder = IngestMessage(
+        source="gmail", source_message_id="e1", source_thread_id="T1", from_address="(unknown sender)"
+    )
+    _, threads, _ = store.upsert_messages(me[0], [reminder])
+    cursor = store.sync_cursor(me)
+    assert store.remove_gmail_reminders(me[0], ["e1"]) == 1
+    up, tomb, after = store.sync_delta(cursor, me)
+    assert (up, tomb) == ([], list(threads)) and after == store.sync_cursor(me) > cursor
+    assert store.sync_delta(after, me) == ([], [], after)  # reported once
+    store.upsert_messages(me[0], [reminder])
+    assert store._conn.execute("SELECT 1 FROM thread_tombstones").fetchone() is None  # stored again: not gone
 
 
 def test_sync_delta_is_scoped_to_the_given_accounts(store: Store) -> None:

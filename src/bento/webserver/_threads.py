@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
+from bento.eml import list_attachments
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -48,6 +49,7 @@ from ._helpers import (
     _label_json,
     _label_update_fields,
     _recipients_json,
+    _reply_recipients,
     _str_param,
 )
 
@@ -242,6 +244,14 @@ class ThreadsMixin(_Base):
                     # worker fills it), and a one-line note of this message's attachments.
                     "summary": m.summary,
                     "attachments": m.attachments,
+                    # Each attached file by name, with the Bento url that opens it.
+                    "files": [
+                        {
+                            "name": f.name,
+                            "url": f"/api/attachment?id={quote(m.message_id, safe='')}&n={f.index}" if f.kept else "",
+                        }
+                        for f in (list_attachments(m.eml) if m.source == "gmail" else [])
+                    ],
                     # Photos (Messages step 3): each stored media ref as a Bento-served url the reader
                     # renders inline. The bytes come from Bento's own /api/media, never a Google CDN.
                     "photos": [
@@ -496,6 +506,10 @@ class ThreadsMixin(_Base):
                 # Everyone on the last message's To, minus our own account.
                 others = [a.strip() for a in (last.to or "").split(",") if a.strip()]
                 fields["cc"] = ", ".join(a for a in others if account.lower() not in a.lower())
+            if detail.source == "gmail" and last is not None:
+                fields |= _reply_recipients(last, account, everyone=kind == "reply_all")
+                if kind == "reply_all" and not any(_recipients_json(last.eml, last.to).values()):
+                    fields["recipients_unread"] = "yes"
         elif kind == "forward":
             fields["subject"] = base_subject if base_subject.lower().startswith("fwd:") else f"Fwd: {base_subject}"
         return fields
@@ -534,7 +548,8 @@ class ThreadsMixin(_Base):
             subject=pick("subject"),
             body=pick("body"),
         )
-        return _json(200, draft, origin)
+        # Reply all on a message Bento has only the summary of: the editor says the list may be short.
+        return _json(200, {**draft, "recipients_unread": "recipients_unread" in pre}, origin)
 
     def _draft_get(self, raw_id: str) -> Response:
         draft_id = self._as_int(raw_id)
@@ -563,7 +578,17 @@ class ThreadsMixin(_Base):
     def _draft_delete(self, raw_id: str, origin: str | None) -> Response:
         draft_id = self._as_int(raw_id)
         ok = self._store.delete_draft(draft_id) if draft_id is not None else False
+        if ok:
+            self._sync.poke()  # a copy of it in Gmail goes too
         return _json(200, {"deleted": ok}, origin) if ok else _json(404, {"error": "no such draft"}, origin)
+
+    def _draft_close(self, raw_id: str, origin: str | None) -> Response:
+        """Scott closed the editor on this draft: queue a Gmail reply's text for Gmail's Drafts too."""
+        draft_id = self._as_int(raw_id)
+        queued = self._store.copy_draft_to_gmail(draft_id) if draft_id is not None else False
+        if queued:
+            self._sync.poke()
+        return _json(200, {"queued": queued}, origin)
 
     def _draft_ai(self, raw_id: str, origin: str | None) -> Response:
         """Fill the draft body from its thread, via the model. Writes ONLY into the draft; it can
