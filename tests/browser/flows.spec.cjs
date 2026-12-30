@@ -98,6 +98,26 @@ test("flow 1: opening a thread shows the detail view", async ({ page }) => {
   await expect(page.locator('.bento-mtoolbar .bento-back-btn')).toBeVisible();
 });
 
+test.describe("held sidebar", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 1c: a reloaded conversation opens without waiting for the sidebar", async ({ page }) => {
+    await openList(page);
+    await page.locator("li.bento-thread").first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    const title = await page.locator("#detail-title").innerText();
+    // The folder counts are held back until the end: the thread in the address must not need them.
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/folders", async (route) => { await held; await route.continue(); });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    await expect(page.locator("#detail-title")).toHaveText(title);
+    const sidebar = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/folders");
+    release();
+    await sidebar;
+  });
+});
+
 test("flow 1b: dark mode recolors the email body in the sandboxed frame, light mode does not", async ({ page }) => {
   await openList(page);
   // Start in light mode: the parent must NOT carry the PatternFly dark class.
@@ -654,6 +674,62 @@ test("flow 9: a delete the server does not record warns and restores the convers
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
 });
 
+// Regression (a2795): Scott archived a chat and it kept coming back. The archive is held for the undo window,
+// and any list loaded meanwhile is the server's copy, which still has the row.
+test.describe("held archive", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  const archiveFirst = async (page) => {
+    const id = await page.evaluate(() => allThreads[0].thread_id);
+    await page.evaluate((x) => doThreadAction("archive", [x]), id);
+    return id;
+  };
+  const listed = (page, id) => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+
+  test("flow 9b: an archived row stays gone through a refresh, and Undo still brings it back", async ({ page }) => {
+    await page.clock.install();
+    await openList(page);
+    const t0 = await total(page);
+    const id = await archiveFirst(page);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(false);
+    await expect.poll(() => total(page)).toBe(t0 - 1);
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect.poll(() => total(page)).toBe(t0);
+    expect(await listed(page, id)).toBe(true);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(true);
+  });
+
+  test("flow 9c: a list asked for before the archive was recorded can't bring the row back", async ({ page }) => {
+    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
+      : route.continue()));
+    await page.clock.install();
+    await openList(page);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route("**/api/threads?**", async (route) => {
+      const resp = await route.fetch();
+      await held;
+      await route.fulfill({ response: resp });
+    });
+    const id = await archiveFirst(page);
+    await page.evaluate(() => { window.slowLoad = loadThreads(); });
+    const posted = page.waitForResponse((r) => r.url().endsWith("/api/actions"));
+    await page.clock.fastForward(9_000);
+    await posted;
+    await expect.poll(() => page.evaluate(() => unsettledActions[0].settledAt)).toBeGreaterThan(0);
+    release();
+    await page.evaluate(() => window.slowLoad);
+    expect(await listed(page, id)).toBe(false);
+    // Asked again once it is settled, the server's answer stands (here it recorded nothing). Wait past the 3s a
+    // background delta still counts as older than the action.
+    await page.clock.fastForward(5_000);
+    await page.evaluate(() => loadThreads());
+    expect(await listed(page, id)).toBe(true);
+  });
+});
+
 // Regression (a2766): the other way a commit can fail -- the server refuses the POST with a 5xx.
 // fetch does not reject on an HTTP error status, so without the resp.ok check the refusal is
 // swallowed exactly like the applied:0 case. Guard that a refused POST also warns and restores.
@@ -680,6 +756,37 @@ test("flow 10: a delete the server refuses (5xx) warns and restores the conversa
   const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
   await expect(toast).toContainText(/couldn't apply/i, { timeout: 15_000 });
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+});
+
+// Regression (a2795 M24): the server accepts the delete, then the extension fails it a while later. The app must
+// hear of it on a later poll, say so, and put the conversation back.
+test.describe("late failure", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 10b: a delete that fails later warns and puts the conversation back", async ({ page }) => {
+    await page.route("**/api/actions", (route) => (route.request().method() === "POST"
+      ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ applied: 1 }) })
+      : route.continue()));
+    let failed = false;
+    await page.route("**/api/actions/failures**", (route) => {
+      const since = new URL(route.request().url()).searchParams.get("since");
+      const failures = failed && since === "early" ? [{ id: 484, action: "delete", thread_id: "messenger:42", result: "x" }] : [];
+      return route.fulfill({ status: 200, contentType: "application/json",
+        body: JSON.stringify({ failures, cursor: failures.length ? "late" : "early" }) });
+    });
+    await page.clock.install();
+    await openList(page);
+    const t0 = await total(page);
+    await page.locator("li.bento-thread").first().click();
+    await page.locator('#detail-actionrow button[aria-label="Delete"]').click();
+    await expect.poll(() => total(page), { timeout: 5_000 }).toBe(t0 - 1);
+    await page.clock.fastForward(30_000); // past the undo window, and past a poll that has nothing to say
+    await expect(page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger")).toHaveCount(0);
+    failed = true;
+    await page.clock.fastForward(25_000);
+    const toast = page.locator("#bento-toast.pf-m-danger, #bento-toast .pf-m-danger");
+    await expect(toast).toContainText(/couldn't delete that chat.*back in your inbox/i, { timeout: 15_000 });
+    await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0);
+  });
 });
 
 // Regression: on desktop (>= 48rem) an open thread must scroll. #detail-view is a grid item
@@ -965,6 +1072,32 @@ test("flow offline: a new deploy is picked up on the next load, dropping the sta
     .toBe(true);
   // And the freshly cached shell still runs: the inbox paints after the swap.
   await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
+});
+
+// Opening a Messenger chat leaves it unread, so the toolbar has to offer the way to mark it read (a2795).
+test("flow 23: an unread Messenger chat stays unread when opened, and its toolbar marks it read", async ({ page }) => {
+  await page.clock.install(); // the action is held behind the undo window, as in flow 8
+  const markRead = page.locator('.bento-mtoolbar button[aria-label="Mark read"]');
+  const markUnread = page.locator('.bento-mtoolbar button[aria-label="Mark unread"]');
+  const unread = () => page.evaluate(() => fetch("/api/threads/messenger%3A7001").then((r) => r.json()).then((t) => t.unread));
+  const openChat = async () => {
+    await openList(page);
+    await page.fill("#search-input", "Unreadchat");
+    await page.press("#search-input", "Enter");
+    await page.locator("li.bento-thread").filter({ hasText: "Unreadchat" }).first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  };
+  await openChat();
+  await expect(markRead).toHaveCount(1);
+  await expect(markUnread).toHaveCount(0);
+  expect(await unread()).toBe(true);
+  await markRead.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
+  await page.clock.fastForward(9_000);
+  await expect.poll(unread).toBe(false);
+  await openChat();
+  await expect(markUnread).toHaveCount(1);
+  await expect(markRead).toHaveCount(0);
 });
 
 test("flow 24: closing a Gmail reply hands its last words to Gmail's Drafts, and discarding takes them out", async ({ page }) => {

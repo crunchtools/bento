@@ -175,12 +175,22 @@
     if (!_db || !threadId) return null;
     try {
       const row = await _db.get("details", String(threadId));
-      return row ? row.detail : null;
+      if (!row || !row.detail) return null;
+      // Identity guard: never hand back a detail stored under the wrong key (its own thread_id disagrees with
+      // the key it's filed under). A mismatched entry is treated as a miss so the network copy governs (a2795).
+      if (row.detail.thread_id != null && String(row.detail.thread_id) !== String(threadId)) return null;
+      return row.detail;
     } catch (e) { if (typeof console !== "undefined") console.warn("Bento: cache getDetail failed", e); return null; }
   }
 
   async function putDetail(threadId, detail) {
     if (!_db || !threadId || !detail) return;
+    // Never file a detail under a key that isn't its own thread_id -- that is exactly how one thread's detail
+    // ends up served for another (a2795). A mismatch is dropped rather than cached wrong.
+    if (detail.thread_id != null && String(detail.thread_id) !== String(threadId)) {
+      if (typeof console !== "undefined") console.warn("Bento: refusing to cache a detail under a mismatched key");
+      return;
+    }
     try {
       await _db.put("details", { thread_id: String(threadId), detail: detail, ts: Date.now() });
     } catch (e) { if (typeof console !== "undefined") console.warn("Bento: cache putDetail failed", e); }

@@ -125,6 +125,7 @@
 
   // Reconcile the whole view to the URL: restore the list selection + page (reloading the list when
   // the selection changed), then open/close the thread the hash names. Drives reload and browser-back.
+  // Resolves once that thread is drawn.
   function applyRoute() {
     const st = hashState();
     if (st.view) {
@@ -139,10 +140,11 @@
       }
     }
     if (st.threadId) {
-      if (!currentThread || currentThread.thread_id !== st.threadId) renderThread(st.threadId);
+      if (!currentThread || currentThread.thread_id !== st.threadId) return renderThread(st.threadId);
     } else {
       closeThreadPane();
     }
+    return Promise.resolve();
   }
 
   async function renderThread(threadId) {
@@ -155,23 +157,30 @@
     // a second (network) paint updates content without re-pushing it on the stack.
     function show(threadDetail) {
       if (seq !== threadLoadSeq) return;
-      currentThread = threadDetail;
+      // Guard against a stale/contaminated detail painting another thread's messages under this thread's header
+      // (a2795 phone 3-way bug): render only the messages whose own ids belong to this thread_id, so the title,
+      // the subtitle (newest message) and the cards can never come from three different threads again.
+      const own = bentoDetailOwnMessages(threadDetail);
+      currentThread = own.length === (threadDetail.messages || []).length
+        ? threadDetail
+        : Object.assign({}, threadDetail, { messages: own });
 
       const title = threadDetail.title || threadDetail.subject || "(no subject)";
       detailTitle.textContent = bentoIsChatSource(threadDetail.source) ? slackUnescape(title) : title;
 
-      // Subtitle: From / date, drawn from the first message when available.
-      const first = (threadDetail.messages && threadDetail.messages[0]) || {};
-      const who = (first.from_name || first.from_address || "").trim();
-      const when = formatDetailDate(first.timestamp, first.date);
+      // Subtitle: who last spoke and when, drawn from the NEWEST message (messages are oldest-first, so
+      // the last one) to match the list row -- the header had used messages[0], the oldest, and so showed
+      // a months-old date on an active thread (a2795 UI).
+      const msgs = currentThread.messages || [];
+      const latest = msgs[msgs.length - 1] || {};
+      const who = (latest.from_name || latest.from_address || "").trim();
+      const when = formatDetailDate(latest.timestamp, latest.date);
       const parts = [];
       if (who) parts.push(who);
       if (when) parts.push(when);
       detailSubtitle.textContent = parts.join("  ·  ");
 
-      // The action toolbar (back + actions + N of M) is the top row, above the subject.
-      detailActionRow.textContent = "";
-      detailActionRow.appendChild(messageToolbar());
+      paintToolbar();
       renderDetailLabelsBar();
       // Open on the account's preferred tab (Gmail→Summary, Slack→Original by default). setViewMode
       // kicks off summary generation itself when Summary is the shown tab, so no extra call here.
@@ -181,11 +190,28 @@
       toggleSummary.disabled = !aiOn;
       toggleSummary.title = aiOn ? "" : "Add an OpenRouter key to enable summaries.";
       currentThread._summaryRequested = false;
-      setViewMode(aiOn ? accountDefaultTab(threadDetail.account) : "original");
+      // Keep the reader's chosen tab across a LIVE re-render of the already-open thread -- onCacheDelta
+      // repaints via renderThread, which runs show() again, and resetting to the account default there
+      // snapped Original back to Summary mid-read (a2795 flow 1b). renderedThreadId still names the
+      // previously-rendered thread here (setViewMode updates it), so it equals this thread_id only on a
+      // repaint of the same open thread; a genuinely fresh open (or a reopen after close, which clears it)
+      // takes the account's default tab.
+      const sameOpen = !!renderedThreadId && renderedThreadId === threadDetail.thread_id;
+      setViewMode(bentoViewTabForPaint(sameOpen, aiOn, viewMode, accountDefaultTab(threadDetail.account)));
       if (detailView.hidden) {
         openOverlay(detailView, detailPanel);
         if (pageEl) pageEl.classList.add("is-detail-open");
       }
+    }
+
+    // The action toolbar (back + actions + N of M) is the top row, above the subject.
+    function paintToolbar() {
+      detailActionRow.textContent = "";
+      detailActionRow.appendChild(messageToolbar());
+    }
+    // Everything the full paint shows. Unread shows only in the toolbar, and opening most threads changes it.
+    function paintSignature(threadDetail) {
+      return JSON.stringify(Object.assign({}, threadDetail, { unread: undefined }));
     }
 
     // Instant paint from the local cache when we have this thread (the <100 ms open).
@@ -194,7 +220,10 @@
       // Instant detail paint from cache. getDetail swallows and logs its own
       // failures (returning null), so a cache fault just falls through to fetch.
       const cached = await bentoCache.getDetail(threadId);
-      if (seq === threadLoadSeq && cached) { paintedSig = JSON.stringify(cached); show(cached); }
+      // Don't paint a cached detail that is wholly another thread's messages (fully stale/contaminated): it has
+      // nothing of this thread to show, so wait for the network copy rather than flash a foreign thread (a2795).
+      const usable = cached && !((cached.messages || []).length && bentoDetailOwnMessages(cached).length === 0);
+      if (seq === threadLoadSeq && usable) { paintedSig = paintSignature(cached); show(cached); }
     }
     try {
       const threadDetail = await getJSON("/api/threads/" + encodeURIComponent(threadId));
@@ -203,7 +232,8 @@
       if (bentoCache) bentoCache.putDetail(threadId, threadDetail);
       // Repaint only when we hadn't painted from cache or the server copy actually
       // differs — avoids a redundant re-render and a second summary request.
-      if (paintedSig === null || JSON.stringify(threadDetail) !== paintedSig) show(threadDetail);
+      if (paintedSig === null || paintSignature(threadDetail) !== paintedSig) show(threadDetail);
+      else if (currentThread) { currentThread.unread = threadDetail.unread; paintToolbar(); }
     } catch (err) {
       // Don't show a stale error over a thread the user has since switched to.
       if (seq !== threadLoadSeq) return;
@@ -298,12 +328,20 @@
     if (e.key !== "Escape") return;
     if (overlayStack.length === 0) return;
     e.preventDefault();
-    const top = overlayStack[overlayStack.length - 1].overlay;
+    // Close the top-most overlay -- but a modal dialog (settings, account detail, editor, drafts, label
+    // picker) owns Escape until it is dismissed, so never skip past one to exit the thread and strand the
+    // dialog open behind the inbox (a2795 UI). Prefer the top-most NON-detail overlay when one is open.
+    let target = overlayStack[overlayStack.length - 1].overlay;
+    if (target === detailView) {
+      for (let i = overlayStack.length - 1; i >= 0; i--) {
+        if (overlayStack[i].overlay !== detailView) { target = overlayStack[i].overlay; break; }
+      }
+    }
     // Closing the detail must go through the router (so the #thread/<id> hash clears and
     // browser-back stays consistent); other overlays (picker/settings) close directly.
-    if (top === detailView) { exitThread(); return; }
-    if (top === editorView) { closeEditor(); return; } // saves the last words typed
-    closeOverlay(top);
+    if (target === detailView) { exitThread(); return; }
+    if (target === editorView) { closeEditor(); return; } // saves the last words typed
+    closeOverlay(target);
   }
 
   // --- Sync status (freshness) --------------------------------------------
@@ -493,7 +531,9 @@
   [editorTo, editorCc, editorSubject, editorBody].forEach(function (elm) {
     elm.addEventListener("input", scheduleEditorSave);
   });
-  editorFrom.addEventListener("change", scheduleEditorSave);
+  // On a NEW message, changing From re-derives the mode (Messenger compose gets a contact picker, M03);
+  // onEditorFromChange schedules the save itself, so it replaces the plain save for the From control.
+  editorFrom.addEventListener("change", onEditorFromChange);
 
   pickerCreateForm.addEventListener("submit", function (e) {
     e.preventDefault();
@@ -554,6 +594,10 @@
   // worker only ever caches the static shell — never /api responses — so the
   // freshness line stays honest.
   if ("serviceWorker" in navigator) {
+    // The ?v=<build id> on every script/stylesheet already guarantees a post-deploy load fetches a consistent
+    // all-new set (a new index.html requests new-versioned URLs that match no old cache entry), so NO
+    // controllerchange auto-reload is needed -- one would only double-reload after a deploy and, by navigating
+    // mid-update, race the page it is on (a2795).
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js").catch(function (err) {
         console.warn("Bento: service worker registration failed:", err);
@@ -571,7 +615,11 @@
     // changed ones in place. New threads surface on the next full load.
     if (!searchMode) {
       const res = bentoCache.patchThreadList(allThreads, delta);
-      if (res.changed) { allThreads = res.list; applyCurrentView(); }
+      if (res.changed) {
+        // The delta was asked for a moment ago; an action settled since isn't in it.
+        allThreads = withUnsettledActions(res.list, Date.now() - 3000);
+        applyCurrentView();
+      }
     }
     // The open thread (only when the detail pane is actually on screen): close it if
     // it's gone, else repaint from the now-updated cache when the server sent a fresh
@@ -606,11 +654,11 @@
     try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadLabels();
     await loadThreads(route.view ? route.page : 0);
-    // The sidebar (slow) and then the thread the hash names, after the list is loaded so the
-    // stepper's "N of M" and prev/next have allThreads to work with.
-    await loadFolders();
-    if (route.view) renderSidebar();
-    applyRoute();
+    // The thread the hash names, after the list so the stepper's "N of M" and prev/next have allThreads to work
+    // with, and after the account preferences that pick its reading tab. The sidebar comes last: its counts can
+    // take many seconds on a busy server, and a reloaded conversation must not wait for them (a2795).
+    await loadAccountPrefs();
+    await applyRoute();
     // Seed the failure toasts (not inbox-critical, so after the inbox is live).
     await seedActionFailures();
     await seedSendFailures();
@@ -619,6 +667,8 @@
     // Watch for actions Gmail refused (rollback) and sends that failed, as toasts.
     setInterval(pollActionFailures, 20000);
     setInterval(pollSendFailures, 20000);
+    await loadFolders();
+    if (route.view) renderSidebar();
   })();
 
   // Browser back/forward (and the back arrow's history.back()) drive the detail open/close.

@@ -618,3 +618,10 @@ class LabelsMixin(_Base):
         thread. The extension locates the conversation by this id in the open Messages tab to mirror
         an archive/read back (Messages step 3). A derived id (never minted for Messages) is excluded."""
         return cls._source_id_behind(thread_id, "messages")
+
+    @classmethod
+    def _messenger_thread_id(cls, thread_id: str) -> str | None:
+        """The Facebook Messenger conversation id behind a Bento thread id, or None for a non-Messenger
+        thread. The extension locates the conversation by this id (its /t/<id> or /e2ee/t/<id> row) in the
+        open Messenger tab to mirror an archive/mark-unread back. A derived id is excluded."""
+        return cls._source_id_behind(thread_id, "messenger")

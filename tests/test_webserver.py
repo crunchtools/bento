@@ -8,7 +8,7 @@ import copy
 import json
 import re
 import ssl
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -351,11 +351,29 @@ def test_long_poll_answers_are_readable_from_the_mail_pages(app: BentoApp) -> No
     assert gmail.extra_headers["Access-Control-Allow-Origin"] == "https://mail.google.com"
     handled = app.handle("POST", "/api/sync/handled", "https://app.slack.com", b"")
     assert handled.extra_headers["Access-Control-Allow-Origin"] == "https://app.slack.com"
+    # Messenger runs the same long-poll from www.messenger.com; without this grant its /api/sync/wait
+    # was CORS-blocked ("Failed to fetch" every 29s) and the server's pokes never reached the extension.
+    app._drain_on_connect = True
+    messenger = app.handle("GET", "/api/sync/wait", "https://www.messenger.com", b"")
+    assert messenger.extra_headers["Access-Control-Allow-Origin"] == "https://www.messenger.com"
     ingest = _ingest(app, [], "https://mail.google.com")
     assert "Access-Control-Allow-Origin" not in ingest.extra_headers
     app._drain_on_connect = True
     evil = app.handle("GET", "/api/sync/wait", "https://evil.example.com", b"")
     assert "Access-Control-Allow-Origin" not in evil.extra_headers
+
+
+def test_long_poll_returns_a_stable_boot_id(app: BentoApp) -> None:
+    # The long-poll carries a per-process boot id so a content script can tell when the server restarted
+    # (a wipe/restore always restarts it) and resync. It is non-empty and stable across polls of one
+    # process; a fresh app (a "restart") gets a different one.
+    app._drain_on_connect = True
+    first = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert first["boot_id"]
+    app._drain_on_connect = True
+    again = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert again["boot_id"] == first["boot_id"]  # same process -> same id
+    assert isinstance(first["boot_id"], str) and len(first["boot_id"]) >= 8
 
 
 def test_ingest_rejects_bad_json(app: BentoApp) -> None:
@@ -475,6 +493,86 @@ def test_cache_version_changes_when_shell_changes(tmp_path: Path) -> None:
     assert v1 == v1_again  # an identical shell is stable (no needless churn)
 
 
+_INDEX_SRC = (
+    "<html><head>"
+    '<link rel="stylesheet" href="/static/app.css?v=__BENTO_BUILD__">'
+    "</head><body>Bento"
+    '<script src="/static/app.js?v=__BENTO_BUILD__" defer></script>'
+    '<script src="/static/app-shell.js?v=__BENTO_BUILD__" defer></script>'
+    "</body></html>"
+)
+
+
+def _versioned_urls(body: bytes) -> list[str]:
+    """Every /static/*?v=<id> asset URL in a served page, in order."""
+    return re.findall(r"/static/[^\"?]+\?v=[0-9a-f]{12}", body.decode("utf-8"))
+
+
+def test_index_stamps_the_build_id_onto_every_versioned_asset_url(app: BentoApp) -> None:
+    # Each ?v=__BENTO_BUILD__ asset URL in index.html is stamped with the per-build id (the SAME id as the
+    # worker's cache name), and no raw placeholder survives, so a deploy changes every script/stylesheet URL.
+    (app._web_dir / "index.html").write_text(_INDEX_SRC, encoding="utf-8")
+    (app._web_dir / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+    r = app.handle("GET", "/", None, b"")
+    assert r.status == 200
+    body = r.body.decode("utf-8")
+    assert "__BENTO_BUILD__" not in body
+    urls = _versioned_urls(r.body)
+    assert len(urls) == 3  # app.css, app.js, app-shell.js
+    build = _sw_cache_version(app.handle("GET", "/sw.js", None, b"").body).rsplit("-", 1)[1]
+    assert all(u.endswith("?v=" + build) for u in urls)
+
+
+def test_a_new_build_id_invalidates_every_cached_script(tmp_path: Path) -> None:
+    """Prime's regression: a page must never run a MIX of old and new scripts after a deploy. A changed shell
+    yields a new build id, so EVERY versioned asset URL changes -- an old cache keyed by the old URLs can match
+    none of the new requests, so no stale script is ever served against a fresh index.html."""
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+
+    def urls_for(name: str, app_js: str) -> list[str]:
+        web = tmp_path / name
+        web.mkdir()
+        (web / "index.html").write_text(_INDEX_SRC, encoding="utf-8")
+        (web / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+        (web / "app.js").write_text(app_js, encoding="utf-8")
+        built = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="9.9.9")
+        return _versioned_urls(built.handle("GET", "/", None, b"").body)
+
+    v1 = urls_for("w1", "// build one")
+    v2 = urls_for("w2", "// build two -- changed")
+    assert v1 and len(v1) == len(v2)
+    # Every URL differs across the two builds: the old cache's keys are wholly invalidated, never a partial mix.
+    assert all(a != b for a, b in zip(v1, v2, strict=True))
+    assert set(v1).isdisjoint(v2)
+
+
+def test_static_index_html_is_build_stamped_like_root(app: BentoApp) -> None:
+    # a2795 offline regression: /static/index.html (what the SW precaches and the app navigates to) must be
+    # served through the SAME build-id substitution as "/", or its scripts carry the literal placeholder and
+    # miss the build-id-keyed precache offline -- a no-network reload then paints the shell but no inbox.
+    (app._web_dir / "index.html").write_text(_INDEX_SRC, encoding="utf-8")
+    (app._web_dir / "sw.js").write_text(_SW_SRC, encoding="utf-8")
+    static = app.handle("GET", "/static/index.html", None, b"")
+    root = app.handle("GET", "/", None, b"")
+    assert static.status == 200
+    assert "__BENTO_BUILD__" not in static.body.decode("utf-8")  # the build id was substituted in
+    assert _versioned_urls(static.body) == _versioned_urls(root.body)  # identical versioned URLs to "/"
+
+
+def test_static_asset_version_is_not_counted_as_an_extension_copy(app: BentoApp) -> None:
+    # a2795 regression: the SW cache-buster ?v=<build id> on /static/ assets must NOT be recorded as an
+    # extension version -- otherwise Settings shows a phantom second "extension copy" that changes every build.
+    app.handle("GET", "/static/app.js?v=deadbeefcafe", None, b"")
+    info = json.loads(app.handle("GET", "/api/extension-info", None, b"").body)
+    assert "deadbeefcafe" not in info["versions_seen"]
+    # A genuine extension check-in (any non-/static endpoint tagged ?v=) is still recorded.
+    app.handle("GET", "/api/status?v=0.7.0", None, b"")
+    info2 = json.loads(app.handle("GET", "/api/extension-info", None, b"").body)
+    assert "0.7.0" in info2["versions_seen"]
+
+
 def test_extension_zip(app: BentoApp) -> None:
     r = app.handle("GET", "/extension/bento-chrome.zip", None, b"")
     assert r.status == 200
@@ -546,6 +644,7 @@ def test_status_endpoint(app: BentoApp) -> None:
     assert data["connected"] is False
     assert data["items"] == 0
     assert data["last_sync"] is None
+    assert data["msgr_contamination"] == 0  # a2795 Sev1: the cross-thread contamination counter for Nagios
 
 
 def test_sync_reports_no_browser_connected(app: BentoApp) -> None:
@@ -1150,6 +1249,232 @@ def test_actions_report_stores_relabel_label_ids(app: BentoApp) -> None:
     assert cached.fetchone()["gmail_label_id"] == "^x_7"
 
 
+def test_messenger_requests_folder_lists_flagged_threads_and_the_inbox_hides_them(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M9_a", source_thread_id="9", from_name="Tom"
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="hi",
+                source_message_id="M8_b",
+                source_thread_id="8",
+                from_name="Stranger",
+                request="request",
+            ),
+        ],
+    )
+    store.set_inbox_truth("messenger", "messenger", {"M9_a", "M8_b"}, floor="2020-01-01T00:00:00")
+
+    def folder(name: str) -> list[dict[str, object]]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return json.loads(body)["threads"]
+
+    assert [t["thread_id"] for t in folder("inbox")] == ["messenger:9"]  # the request thread is hidden
+    requests = folder("requests")
+    assert [t["thread_id"] for t in requests] == ["messenger:8"]
+    assert requests[0]["request"] == "request"
+
+
+def test_messenger_spam_request_shows_in_the_spam_folder_not_requests(app: BentoApp) -> None:
+    # M22 placement: a spam message-request (request='spam') goes to the Spam folder, not Requests, and is
+    # hidden from the inbox like any request (Prime's decision).
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M7_a", source_thread_id="7", from_name="Ann"
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="hi",
+                source_message_id="M6_b",
+                source_thread_id="6",
+                from_name="You-may-know",
+                request="request",
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="buy now",
+                source_message_id="M5_c",
+                source_thread_id="5",
+                from_name="Spammer",
+                request="spam",
+            ),
+        ],
+    )
+    store.set_inbox_truth("messenger", "messenger", {"M7_a", "M6_b", "M5_c"}, floor="2020-01-01T00:00:00")
+
+    def folder(name: str) -> list[str]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return [t["thread_id"] for t in json.loads(body)["threads"]]
+
+    assert folder("inbox") == ["messenger:7"]  # both requests hidden
+    assert folder("requests") == ["messenger:6"]  # only "You may know", not spam
+    assert folder("spam") == ["messenger:5"]  # the spam-request surfaces here
+
+
+def test_messenger_requests_reconcile_sets_classes_and_clears_stale_flags(app: BentoApp) -> None:
+    # M22: a complete /requests/ walk posts each seen conversation's class; the server sets those and clears the
+    # flag on any thread no longer in Messenger's Requests, so a stale flag can't strand a conversation.
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger",
+                subject="a",
+                source_message_id="Ma",
+                source_thread_id="a",
+                from_name="A",
+                request="request",
+            ),
+            webserver.IngestMessage(
+                source="messenger",
+                subject="b",
+                source_message_id="Mb",
+                source_thread_id="b",
+                from_name="B",
+                request="request",
+            ),
+            webserver.IngestMessage(
+                source="messenger", subject="c", source_message_id="Mc", source_thread_id="c", from_name="C"
+            ),
+        ],
+    )
+    # Walk saw A (now on the Spam tab) and C (a new You-may-know request); it did NOT see B -> B left Requests.
+    payload = json.dumps(
+        {
+            "account": "messenger",
+            "source": "messenger",
+            "complete": True,
+            "request_classes": {"a": "spam", "c": "request"},
+        }
+    )
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, payload.encode()).body)
+    assert resp["applied"] is True
+    assert resp["cleared"] == 1  # B
+
+    def folder(name: str) -> list[str]:
+        body = app.handle("GET", f"/api/threads?account=messenger&folder={name}", None, b"").body
+        return [t["thread_id"] for t in json.loads(body)["threads"]]
+
+    assert folder("requests") == ["messenger:c"]  # C set to a You-may-know request
+    assert folder("spam") == ["messenger:a"]  # A moved to the Spam tab
+    # B's stale flag is cleared, so it is no longer stranded in either request view.
+    assert "messenger:b" not in folder("requests")
+    assert "messenger:b" not in folder("spam")
+
+
+def test_messenger_requests_reconcile_partial_walk_sets_but_never_clears(app: BentoApp) -> None:
+    # A partial walk (complete=false) must only set classes, never clear -- a half-rendered walk can't strand or
+    # un-strand anything.
+    store = app._store
+    store.upsert_account("messenger", "messenger")
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger",
+                subject="d",
+                source_message_id="Md",
+                source_thread_id="d",
+                from_name="D",
+                request="request",
+            ),
+        ],
+    )
+    payload = json.dumps(
+        {
+            "account": "messenger",
+            "source": "messenger",
+            "complete": False,
+            "request_classes": {},
+        }
+    )
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, payload.encode()).body)
+    assert resp["applied"] is True
+    assert resp["cleared"] == 0  # nothing cleared on a partial walk
+    body = app.handle("GET", "/api/threads?account=messenger&folder=requests", None, b"").body
+    assert [t["thread_id"] for t in json.loads(body)["threads"]] == ["messenger:d"]  # D still flagged
+
+
+def test_messenger_react_endpoint_queues_the_reaction(app: BentoApp) -> None:
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="hi", source_message_id="M55_m1", source_thread_id="55", from_name="Tom"
+            )
+        ],
+    )
+    # An emoji Messenger does not offer is a 400, never queued.
+    bad = json.dumps({"thread_id": "messenger:55", "source_message_id": "M55_m1", "emoji": "🤯"})
+    assert app.handle("POST", "/api/messenger/react", None, bad.encode()).status == 400
+    good = json.dumps({"thread_id": "messenger:55", "source_message_id": "M55_m1", "emoji": "👍"})
+    assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
+    [pending] = store.pending_actions("messenger")
+    assert pending["action"] == "react"
+    assert pending["emoji"] == "👍"
+    assert pending["source_message_id"] == "M55_m1"
+
+
+def test_spam_report_action_is_accepted_only_for_an_e2ee_messenger_chat(app: BentoApp) -> None:
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="e", source_message_id="M71_a", source_thread_id="71", e2ee=True
+            ),
+            webserver.IngestMessage(source="messenger", subject="p", source_message_id="M72_b", source_thread_id="72"),
+        ],
+    )
+    # The non-e2ee thread is refused (applied 0); the e2ee one queues a dry-run spam report.
+    plain = json.dumps({"action": "spam", "thread_ids": ["messenger:72"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, plain.encode()).body)["applied"] == 0
+    enc = json.dumps({"action": "spam", "thread_ids": ["messenger:71"]})
+    assert json.loads(app.handle("POST", "/api/actions", None, enc.encode()).body)["applied"] == 1
+    [pending] = store.pending_actions("messenger")
+    assert pending["action"] == "spam"
+    assert pending["dry_run"] is True
+
+
+def test_confirm_live_arms_one_chosen_chat_but_never_a_bulk_action(app: BentoApp) -> None:
+    # The explicit per-chat confirm lifts dry-run for a single chosen Delete/Report-spam; a confirm_live on a
+    # multi-thread submit is ignored (a bulk action never carries one), so those stay in dry-run (a2795 M24/M25).
+    store = app._store
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
+    store.upsert_messages(
+        "messenger",
+        [
+            webserver.IngestMessage(
+                source="messenger", subject="a", source_message_id="M81_a", source_thread_id="81", e2ee=True
+            ),
+            webserver.IngestMessage(
+                source="messenger", subject="b", source_message_id="M82_b", source_thread_id="82", e2ee=True
+            ),
+        ],
+    )
+    bulk = json.dumps({"action": "spam", "thread_ids": ["messenger:81", "messenger:82"], "confirm_live": True})
+    assert json.loads(app.handle("POST", "/api/actions", None, bulk.encode()).body)["applied"] == 2
+    assert all(p["dry_run"] is True for p in store.pending_actions("messenger"))  # bulk confirm ignored
+    one = json.dumps({"action": "delete", "thread_ids": ["messenger:81"], "confirm_live": True})
+    assert json.loads(app.handle("POST", "/api/actions", None, one.encode()).body)["applied"] == 1
+    armed = {p["action"]: p for p in store.pending_actions("messenger")}
+    assert armed["delete"]["dry_run"] is False  # the single chosen chat is armed live
+
+
 def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
     # The extension reports retry=true when the account's Gmail tab is not ready: the batch was never
     # attempted, so the action is held pending (not failed/rolled back) and applies once the tab is up.
@@ -1167,7 +1492,7 @@ def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
     assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
     [(state,)] = store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
     assert state == "queued"
-    assert store.failed_actions_since(0) == []
+    assert store.failed_actions_since("2000-01-01") == []
 
 
 def test_snooze_endpoint_queues_gmail_snooze(app: BentoApp) -> None:
@@ -1251,6 +1576,92 @@ def test_drafts_list_shows_what_needs_scott_and_a_waiting_send_can_be_stopped(ap
     stopped = json.loads(app.handle("POST", f"/api/drafts/{draft_id}/unqueue", None, b"").body)
     assert (stopped["state"], stopped["result"]) == ("draft", "")
     assert app.handle("POST", "/api/drafts/999/unqueue", None, b"").status == 404
+
+
+def test_inbox_truth_authoritative_threads_sweeps_absent_messenger_threads(app: BentoApp) -> None:
+    # A complete Chats-list walk posts its conversation-id set; the server drops any in-inbox Messenger
+    # thread it did not see (a2795 A01). Rows are aged so no recency guard fires.
+    store = app._store
+    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    for cid in ("keep", "gone"):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+            " VALUES (?,?,'messenger','me','{}',?,?,1)",
+            (f"messenger:M{cid}_x", f"messenger:{cid}", old, old),
+        )
+    store._conn.commit()
+    body = json.dumps({"account": "me", "source": "messenger", "authoritative_threads": ["keep"]}).encode()
+    first = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert first["applied"] is False  # first walk is only a candidate (A01 first-walk gap)
+    # Age the candidate past the confirm gap so a second agreeing walk sweeps.
+    store._conn.execute(
+        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
+    )
+    store._conn.commit()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
+    # M03 compose picker: the recipients endpoint lists known Messenger conversations by their OWN name --
+    # the other party's from_name, NOT a message preview (subject here is message text, and must not show
+    # up as a recipient) -- so the picker never has to leak a search to Messenger just to populate itself.
+    store = app._store
+    for cid, name in (("a1", "Alice Smith"), ("b2", "Bob Jones")):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, from_address, from_name, subject,"
+            " eml, received_at, ts_utc, in_inbox) VALUES (?,?,'messenger','me','friend',?,'last message text',"
+            "'{}','2026-12-20','2026-12-20T00:00:00+00:00',1)",
+            (f"messenger:M{cid}", f"messenger:{cid}", name),
+        )
+    store._conn.commit()
+    data = json.loads(app.handle("GET", "/api/messenger/recipients", None, b"").body)
+    by_name = {r["name"]: r for r in data["recipients"]}
+    assert "Alice Smith" in by_name
+    assert by_name["Alice Smith"]["thread_id"] == "messenger:a1"
+    assert "last message text" not in by_name  # the message preview is never offered as a recipient
+
+
+def test_messenger_compose_can_target_an_existing_thread(app: BentoApp) -> None:
+    # M03: a Messenger compose's source and chosen conversation are PATCHable, so it sends INTO that thread.
+    draft = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
+    patch = json.dumps(
+        {"account": "messenger", "source": "messenger", "thread_id": "messenger:999", "to": "Alice", "body": "hi"}
+    ).encode()
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, patch)
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    [pending] = app._store.pending_sends("messenger")
+    assert pending["source"] == "messenger"
+    assert pending["thread_id"] == "messenger:999"
+    assert pending["to"] == "Alice"
+
+
+def test_reply_draft_to_a_messenger_thread_is_not_stored_as_gmail(app: BentoApp) -> None:
+    # A reply to a Messenger thread that has no stored detail yet (only a list-summary row, so prefill finds
+    # nothing) must still carry source 'messenger' from its thread-id prefix, so it routes out the Messenger
+    # send path rather than Gmail (a2795 C01).
+    body = json.dumps({"kind": "reply", "thread_id": "messenger:12345"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert draft["source"] == "messenger"
+
+
+def test_messenger_reply_draft_carries_the_target_bubble_to_the_extension(app: BentoApp) -> None:
+    # M04 direct reply: a reply draft keeps reply_to_message_id through create -> PATCH -> pending_sends, so the
+    # extension can drive Messenger's own Reply on that exact bubble.
+    body = json.dumps({"kind": "reply", "thread_id": "messenger:555"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert draft["reply_to_message_id"] == ""
+    patch = json.dumps({"account": "messenger", "body": "on it", "reply_to_message_id": "M555_ab12"}).encode()
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, patch)
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    [pending] = app._store.pending_sends("messenger")
+    assert pending["reply_to_message_id"] == "M555_ab12"
+    assert pending["source"] == "messenger"
 
 
 def test_sends_report_failure_returns_to_draft(app: BentoApp) -> None:
@@ -2210,7 +2621,7 @@ def test_actions_report_messages_dry_run_probe_keeps_queued_and_logs(app: BentoA
     assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
     [(state,)] = app._store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
     assert state == "queued"  # not completed, not rolled back
-    assert app._store.failed_actions_since(0) == []
+    assert app._store.failed_actions_since("2000-01-01") == []
     recent = json.loads(app.handle("GET", "/api/messages-mirror/recent?account=messages", None, b"").body)
     assert recent["recent"][0]["probe"]["verb"] == "archive"
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -64,6 +65,12 @@ class AppBase(_Base):
         # stale extension and show when it last checked in. Set on each long-poll.
         self._ext_version = ""
         self._ext_checkin = None
+        # A per-process id, new on every server start. The long-poll returns it so a content script can
+        # tell when the server it is talking to has restarted -- which a DB wipe or a restore-from-backup
+        # always entails -- and resync its whole view. Without this the client's in-memory "already sent"
+        # de-dup cache would keep suppressing re-posts of rows the server lost, so a wiped source never
+        # repopulated until the tab was reloaded by hand.
+        self._boot_id = secrets.token_hex(8)
         # One-shot: a Settings "Reload extension" click sets this; the next long-poll returns
         # reload:true and consumes it, so the extension reloads itself.
         self._ext_reload_requested = False
@@ -106,8 +113,11 @@ class AppBase(_Base):
                 return Response(204, b"", "text/plain", _cors_headers(origin))
             # Record the extension version behind each request (the extension tags every call with
             # ?v=), so Settings can show which builds are live and the gate can refuse stale ones.
+            # EXCLUDE /static/ asset requests: those carry ?v=<shell build id> as the SW cache-buster
+            # (a2795 SW versioning), requested by the web page/worker and NEVER by the extension, so
+            # counting them would show the build id in Settings as a phantom extra extension copy.
             version = _str_param(query, "v", "")
-            if version:
+            if version and not path.startswith("/static/"):
                 self._ext_versions_seen[version] = datetime.now(UTC).isoformat()
                 # A current-version request is the heartbeat connection status reads from. Stamp it
                 # here (before the gate), so it reflects the live copy regardless of which endpoint
@@ -177,6 +187,11 @@ class AppBase(_Base):
     def _get(self, path: str, query: dict[str, list[str]]) -> Response:
         exact: dict[str, Callable[[], Response]] = {
             "/": self._index,
+            # index.html must be served through _index from BOTH paths so its ?v=<build id> asset URLs are
+            # stamped the same way (the SW precaches /static/index.html and the browser navigates to it): a raw
+            # /static/index.html would carry the literal ?v=__BENTO_BUILD__ and its scripts would miss the
+            # build-id-keyed precache offline, so a no-network reload painted the shell but no inbox (a2795).
+            "/static/index.html": self._index,
             # The service worker must be reachable at the root so its scope is the whole app; the
             # client registers "/sw.js". /static/sw.js resolves to the same handler so neither path
             # serves the raw, un-versioned file.
@@ -222,6 +237,7 @@ class AppBase(_Base):
             "/api/models": lambda: self._api_models(query),
             "/api/folders": self._api_folders,
             "/api/drafts": lambda: _json(200, {"drafts": self._store.list_drafts()}),
+            "/api/messenger/recipients": self._messenger_recipients,
             "/api/accounts": self._api_accounts,
             "/api/labels": self._api_labels,
             "/api/settings": self._api_settings,
@@ -250,6 +266,7 @@ class AppBase(_Base):
             "/api/drafts-truth": self._drafts_truth,
             "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
+            "/api/messenger/react": self._messenger_react,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,

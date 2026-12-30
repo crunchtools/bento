@@ -19,6 +19,7 @@ from bento.eml import (
     ParsedEml,
     attachment_note,
     compose_eml,
+    media_from_json,
     parse_date_utc,
     parse_display_date_utc,
     parse_eml,
@@ -66,6 +67,12 @@ class ThreadRow:
     reactions: tuple[dict[str, object], ...] = ()
     #: The representative (latest) message sender's avatar URL; '' falls back to a coloured initial.
     avatar_url: str = ""
+    #: Messenger message-request class: '' ordinary, 'request' ("You may know"), 'spam' (Spam tab). A
+    #: non-'' thread is kept out of the main inbox and the unread counts and shows only under Requests.
+    request: str = ""
+    #: Whether this is an end-to-end-encrypted Messenger conversation. Messenger takes a spam REPORT
+    #: only on an e2ee chat, so the web greys "Report spam" off a non-e2ee thread. False for non-Messenger.
+    e2ee: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,11 @@ class StoredMessage:
     #: Photos on this message as ``({"id","mime"}, ...)`` refs into the media table (Messages step 3);
     #: ``()`` when none. The API turns each into a ``/api/media?id=`` url the reader renders.
     photos: tuple[dict[str, str], ...] = ()
+    #: The text of the message this one replies to (Messenger quoted bubble), so the reader shows a small
+    #: quote above it; "" when not a reply.
+    reply_to: str = ""
+    #: The video, voice clip, file or shared link this message carries, as ``({"kind","url","title"}, ...)``.
+    media: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,6 +136,17 @@ class ThreadDetail:
     #: "Load older" cursor: pass it back as ``before=`` to fetch the page just older than the oldest
     #: message carried here. "" when this detail already reaches the start of the thread.
     older_cursor: str = ""
+    #: True when this is an end-to-end-encrypted Messenger chat (any of its messages carries the sticky
+    #: e2ee flag). The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload
+    #: must carry this the way the list row does. False for every non-Messenger thread.
+    e2ee: bool = False
+    #: True when this is Scott's Messenger self-chat (his note-to-self conversation: no other sender, and
+    #: the conversation name is his own). Messenger's self-chat row menu offers no Report, so the toolbar
+    #: greys Report spam off it with a reason rather than queuing an action that can't be mirrored (a2795 M23b).
+    self_chat: bool = False
+    #: Whether any message in the thread is unread, as on the list row, so the toolbar can offer Mark read
+    #: on a thread opened from outside the loaded list (search, a direct link).
+    unread: bool = False
 
 
 @dataclass(frozen=True)
@@ -547,7 +570,17 @@ def _row_to_stored_message(row: sqlite3.Row) -> StoredMessage:
         summary=str(row["summary"]) if "summary" in row.keys() and row["summary"] else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
         attachments=attachment_note(eml),
         photos=_photos_refs(str(row["photos"])) if "photos" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        reply_to=str(row["reply_to"]) if "reply_to" in row.keys() else "",  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
+        media=_media_items(str(row["media"])) if "media" in row.keys() else (),  # noqa: SIM118 — sqlite3.Row `in` tests values, not keys
     )
+
+
+def _media_items(raw: str) -> tuple[dict[str, str], ...]:
+    """The stored ``media`` JSON column, defensively: a bad or empty value is no media, never a raise."""
+    try:
+        return media_from_json(json.loads(raw)) if raw else ()
+    except ValueError:
+        return ()
 
 
 def _photos_refs(raw: str) -> tuple[dict[str, str], ...]:

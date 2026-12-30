@@ -36,6 +36,11 @@ DEFAULT_SOURCE = "gmail"
 #: endpoint serves it, so it is deliberately excluded here, at ingest and at serve.
 SAFE_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
+#: The attachments a Messenger bubble can name that are not plain pictures.
+MEDIA_KINDS = ("video", "audio", "file", "link", "call")
+MEDIA_MAX_PER_MESSAGE = 10
+MEDIA_MAX_URL = 2000
+
 
 @dataclass(frozen=True)
 class IngestMessage:
@@ -93,6 +98,31 @@ class IngestMessage:
     #: an origin and no credential is used. ``store`` writes the bytes to the media table and keeps
     #: ``{id, mime}`` refs on the row; ``data`` is NEVER logged. ``()`` when none.
     photos: tuple[dict[str, str], ...] = ()
+    #: The profile photo Messenger draws beside this row, in the same shape and with the same rule: the sender's
+    #: on a message, the chat's own on its list row. At most one; ``()`` when none was drawn.
+    avatar: tuple[dict[str, str], ...] = ()
+    #: Messenger message-request class: '' (ordinary), 'request' (the "You may know" folder) or 'spam'
+    #: (the Spam tab). A non-'' value keeps the thread out of the main inbox and the unread counts; it
+    #: shows only under the Messenger Requests filter. Any other value is coerced to '' on ingest.
+    request: str = ""
+    #: Whether this is an end-to-end-encrypted Messenger conversation (its links are ``/e2ee/t/<id>``).
+    #: Messenger only takes a spam REPORT on an e2ee chat, so the UI greys "Report spam" off a non-e2ee
+    #: thread and the server refuses the action on one. False for every other source. Best-effort scrape.
+    e2ee: bool = False
+    #: The text of the message this one replies to (Messenger "You replied to …" / a quoted bubble), so the
+    #: reader can show a small quote above the reply. "" when not a reply. Best-effort scrape.
+    reply_to: str = ""
+    #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
+    #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
+    media: tuple[dict[str, str], ...] = ()
+    #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
+    #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
+    supersedes: str = ""
+    #: Whether this row came from a full bubble harvest that actually inspected the reaction area (Messenger
+    #: open-thread read). When True, an empty ``reactions`` is authoritative -- Scott took the reaction off --
+    #: and clears a stale stored value; when False (a list-summary row, or any thinner scrape) an empty value
+    #: preserves the stored reactions instead of blanking them (batch 11). Not stored; a transient ingest hint.
+    reactions_read: bool = False
 
     @classmethod
     def from_json(cls, raw: object, default_source: str = DEFAULT_SOURCE) -> IngestMessage:
@@ -152,6 +182,13 @@ class IngestMessage:
             permalink=text("permalink"),
             avatar_url=text("avatar_url"),
             photos=_photos_from_json(raw.get("photos")),
+            avatar=_photos_from_json([{"id": "face", **face}] if isinstance(face := raw.get("avatar"), dict) else None),
+            request=text("request") if text("request") in ("request", "spam") else "",
+            e2ee=bool(raw.get("e2ee")),
+            reply_to=text("reply_to"),
+            media=media_from_json(raw.get("media")),
+            supersedes=text("supersedes"),
+            reactions_read=bool(raw.get("reactions_read")),
         )
 
     def display_body(self) -> str:
@@ -180,6 +217,20 @@ def _photos_from_json(value: object) -> tuple[dict[str, str], ...]:
         if not (isinstance(b64, str) and b64):
             continue
         out.append({"id": mid, "mime": mime, "data": b64})
+    return tuple(out)
+
+
+def media_from_json(value: object) -> tuple[dict[str, str], ...]:
+    """A ``media`` list from an ingest batch or the stored column, coerced to clean ``{kind, url, title}``
+    entries. Drops an unknown kind, blanks any url that is not http(s), and never raises."""
+    out: list[dict[str, str]] = []
+    for item in value[:MEDIA_MAX_PER_MESSAGE] if isinstance(value, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in MEDIA_KINDS:
+            continue
+        url, title = item.get("url"), item.get("title")
+        safe = isinstance(url, str) and len(url) <= MEDIA_MAX_URL and url.lower().startswith(("http://", "https://"))
+        words = title[:300] if isinstance(title, str) else ""
+        out.append({"kind": item["kind"], "url": str(url) if safe else "", "title": words})
     return tuple(out)
 
 

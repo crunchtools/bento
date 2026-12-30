@@ -260,3 +260,41 @@ test("nextCursor: null delta with falsy current yields ''", () => {
   assert.equal(cache.nextCursor(null, undefined), "");
   assert.equal(cache.nextCursor({}, null), "");
 });
+
+// Browser cache API (getDetail/putDetail identity guards, a2795): a detail must never be served for, or filed
+// under, a thread that isn't its own -- that is one way one thread's detail surfaced under another's header.
+// A tiny in-memory fake stands in for idb.js so these run under node:test like the pure logic above.
+function fakeIdb() {
+  const stores = { meta: new Map(), lists: new Map(), details: new Map() };
+  const db = {
+    get: async function (store, key) { return stores[store].get(String(key)) || null; },
+    put: async function (store, val) {
+      const key = store === "details" ? val.thread_id : store === "lists" ? val.key : val.k;
+      stores[store].set(String(key), val);
+    },
+    getAll: async function (store) { return Array.from(stores[store].values()); },
+    putMany: async function (store, vals) { for (const v of vals) await db.put(store, v); },
+    delMany: async function (store, keys) { for (const k of keys) stores[store].delete(String(k)); },
+    clearAll: async function () { Object.values(stores).forEach(function (s) { s.clear(); }); },
+  };
+  return { stores: stores, open: async function () { return db; }, estimate: async function () { return null; } };
+}
+
+test("putDetail: refuses to file a detail under a key that isn't its own thread_id", async () => {
+  const idb = fakeIdb();
+  await cache.init({ idb: idb, fetch: null });
+  await cache.putDetail("messenger:B", { thread_id: "messenger:A", messages: [] }); // mismatched -> dropped
+  assert.equal(idb.stores.details.has("messenger:B"), false);
+  await cache.putDetail("messenger:A", { thread_id: "messenger:A", messages: [] }); // matched -> stored
+  assert.equal(idb.stores.details.has("messenger:A"), true);
+});
+
+test("getDetail: treats a detail stored under the wrong key as a miss", async () => {
+  const idb = fakeIdb();
+  await cache.init({ idb: idb, fetch: null });
+  // Seed a corrupt row directly (its detail belongs to A but it's filed under B).
+  idb.stores.details.set("messenger:B", { thread_id: "messenger:B", detail: { thread_id: "messenger:A" } });
+  assert.equal(await cache.getDetail("messenger:B"), null); // identity guard -> miss, network will govern
+  idb.stores.details.set("messenger:A", { thread_id: "messenger:A", detail: { thread_id: "messenger:A" } });
+  assert.ok(await cache.getDetail("messenger:A")); // correct key -> served
+});
