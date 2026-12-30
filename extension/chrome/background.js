@@ -1676,10 +1676,14 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 });
 
 // Runs in the Google Messages page's own world: paste the words into its message box, which its own paste handler
-// takes in whether or not the window is in front. Returns whether there was a box.
-function pasteIntoMessagesBox(words) {
+// takes in whether or not the window is in front. Scott can switch conversations while this is on its way, so it checks
+// in the same step that the address and the box are still that conversation's, and that the box is still empty. Returns
+// whether it pasted.
+function pasteIntoMessagesBox(words, conversation, label) {
   const box = document.querySelector("[data-e2e-message-input-box]");
-  if (!box) return false;
+  const open = (location.pathname.match(/conversations\/([^/?#]+)/) || [])[1];
+  if (!box || !conversation || open !== conversation) return false;
+  if ((box.getAttribute("aria-label") || "") !== label || box.textContent.trim()) return false;
   box.focus();
   window.getSelection().selectAllChildren(box);
   window.getSelection().collapseToEnd();
@@ -1694,7 +1698,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_TYPE_MESSAGES" || !sender.tab) return undefined;
   within(INJECT_TIMEOUT_MS, false, (done) => {
     chrome.scripting.executeScript({ target: { tabId: sender.tab.id }, world: "MAIN", injectImmediately: true,
-      func: pasteIntoMessagesBox, args: [message.words] },
+      func: pasteIntoMessagesBox, args: [message.words, message.conversation || "", message.label || ""] },
     (frames) => done(!chrome.runtime.lastError && !!frames && !!frames[0] && frames[0].result === true));
   }).then(sendResponse);
   return true;
@@ -1715,7 +1719,8 @@ const MESSAGES_PREPARE_TIMEOUT_MS = 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
-  const unsure = { ok: false, error: "no answer from Google Messages; check it before trying again" };
+  // The words may be in the box by then, with him free to press Send.
+  const unsure = { ok: false, maybe_sent: true, error: "no answer from Google Messages; check it before trying again" };
   const reply = await within(MESSAGES_PREPARE_TIMEOUT_MS, unsure, (done) => {
     chrome.tabs.sendMessage(tabId, { type: "BENTO_PREPARE_MESSAGES", draft: draft }, (answer) => {
       done(chrome.runtime.lastError || !answer ? unsure : answer);

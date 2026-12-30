@@ -814,7 +814,7 @@ classification = "by_design"
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messenger-content.js"
 pattern = "driveRowAction"
-justification = "The one named DOM driver for a Messenger write: hovers a conversation row, opens its 'More options' menu, label-checks the item and clicks it (or, on dry_run, verifies without clicking). Called from the BENTO_APPLY_ACTIONS listener's serialise loop; kept separate so the batch/transport logic stays readable and the nested-timeout DOM flow does not breach the complexity gate -- the same single-driver pattern as messages-content.js driveArchive/driveRead."
+justification = "The one named DOM driver for a Messenger write: hovers a conversation row, opens its 'More options' menu, label-checks the item and clicks it (or, on dry_run, verifies without clicking). Called from the BENTO_APPLY_ACTIONS listener's serialise loop; kept separate so the batch/transport logic stays readable and the nested-timeout DOM flow does not breach the complexity gate -- the same single-driver pattern as messages-content.js driveRow."
 classification = "by_design"
 
 [[exceptions]]
@@ -1374,22 +1374,15 @@ classification = "by_design"
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messages-content.js"
-pattern = "driveArchive"
-justification = "One named step of the apply flow: hovers the conversation's row and actuates the web client's own Archive control (direct button, else overflow menu). A substantive, named interaction; inlining its 17 lines into applyOne would obscure the dispatch over archive vs read."
-classification = "by_design"
-
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "extension/chrome/messages-content.js"
-pattern = "driveRead"
-justification = "One named step of the apply flow: actuates the web client's mark-as-(un)read control via the conversation's overflow menu. Kept separate from driveArchive by design (different control path); inlining would breach the complexity gate on applyOne."
+pattern = "bentoMsgDriveDecision"
+justification = "Pure test seam and exported helper: the allow-list that decides whether a located control may be clicked at all, so a drifted selector can never press Delete, Block or Unarchive. tests/js/messages.test.js asserts every refusal directly; resolveDrive, its one caller, sits in the browser IIFE and is unreachable from node:test."
 classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/messages-content.js"
 pattern = "applyOne"
-justification = "The per-action dispatcher of the apply flow: validates the action, finds the conversation, dispatches to driveArchive/driveRead, and maps the result to {id, ok, error}. A named dispatch target called once from applyActions -- the same single-call dispatch pattern EV010 exempts for _get/_post and the Gmail apply helpers."
+justification = "The per-action dispatcher of the apply flow: validates the action, finds the conversation, dispatches to driveRow or readByOpening, and maps the result to {id, ok, error}. A named dispatch target called once from applyActions -- the same single-call dispatch pattern EV010 exempts for _get/_post and the Gmail apply helpers."
 classification = "by_design"
 
 [[exceptions]]

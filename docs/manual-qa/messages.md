@@ -123,7 +123,7 @@ Cases marked **write** send something or change something in the account.
 
 1. Send to yourself while Google Messages can't take it (for example, with the phone offline or the tab closed long enough to time out).
 
-**Pass when:** Bento marks the message Not sent with Retry, Edit and Dismiss; nothing claims it sent.
+**Pass when:** Bento marks the message Not sent with Retry, Edit and Dismiss; nothing claims it sent. If you never pressed Send, Google Messages' box is empty again.
 
 ### GM-18: Survives an extension reload
 
