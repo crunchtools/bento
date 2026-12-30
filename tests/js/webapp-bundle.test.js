@@ -137,6 +137,7 @@ test("a chat reply that fails while its bubble is showing: the button says what 
     assert.ok(words(detailContent).includes("Sending…")); // on its way again, with nothing to press twice
     assert.deepEqual(all(detailContent).filter((n) => n.tag === "button"), []);
   }
+});
 
 test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's Delete chat, never Trash", () => {
   // The page's own action code, run with stand-ins for the list, the confirm and the held action.

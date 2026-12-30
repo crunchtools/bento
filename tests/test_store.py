@@ -2890,6 +2890,7 @@ def test_a_row_drawn_before_a_label_change_does_not_undo_it(store: Store) -> Non
     assert "Customers/Acme" in _paths_on(store, "gmail:m3")
     long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
     store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    store._conn.commit()
     store.sync_message_source_labels("gmail:m3", "gmail", [])
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
 
@@ -2908,6 +2909,7 @@ def test_a_row_drawn_before_a_gmail_read_mark_does_not_undo_it(store: Store) -> 
     assert unread() == 0
     long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
     store._conn.execute("UPDATE actions SET state = 'done', updated_at = ?", (long_ago,))
+    store._conn.commit()
     store.upsert_messages(_RH, [drawn])
     assert unread() == 1
 

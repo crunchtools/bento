@@ -69,6 +69,7 @@ def test_a_message_missing_from_the_index_is_put_back(store: Store) -> None:
     store.upsert_messages(_ACCOUNT, [_message(1, "apricot")])
     store._conn.execute("DELETE FROM messages_fts")
     store._conn.execute("DELETE FROM search_rows")
+    store._conn.commit()
     store.upsert_messages(_ACCOUNT, [_message(1, "apricot")])
     assert len(_found(store, "apricot")) == 1
     assert _in_step(store)
@@ -121,6 +122,7 @@ def test_a_wrong_row_number_never_takes_out_another_message(store: Store) -> Non
         " WHERE message_id = ?",
         (second, first),
     )
+    store._conn.commit()
     store.upsert_messages(_ACCOUNT, [_message(1, "cherry")])
     assert _found(store, "banana") == [second]
 
