@@ -1065,9 +1065,10 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // Pure-helper require under node (tests) skips all browser wiring.
   if (typeof window === "undefined") return;
-  // Needs common.js; guard against double-start on re-injection.
-  if (!window.Bento || window.__bentoMessengerStarted) return;
-  window.__bentoMessengerStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoMessengerStarted === window.Bento) return;
+  window.__bentoMessengerStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;

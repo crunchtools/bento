@@ -77,10 +77,11 @@ function bentoSlackRowUnread(row) {
 (function () {
   "use strict";
 
-  // Needs common.js; guard against double-start on re-injection. ``typeof window`` so node:test can
-  // require this file for the pure helpers above without the browser wiring running.
-  if (typeof window === "undefined" || !window.Bento || window.__bentoSlackStarted) return;
-  window.__bentoSlackStarted = true;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a
+  // live page does nothing, and one after an extension reload (a new Bento) starts fresh. ``typeof window`` so
+  // node:test can require this file for the pure helpers above without the browser wiring running.
+  if (typeof window === "undefined" || !window.Bento || window.__bentoSlackStarted === window.Bento) return;
+  window.__bentoSlackStarted = window.Bento;
 
   var Bento = window.Bento;
   var q = Bento.q;

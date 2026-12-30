@@ -1,7 +1,7 @@
 "use strict";
 
-// The worker's answer to a scraped batch (a2819): a Messages tab waits to hear whether Bento stored it, so
-// a lost batch is sent again; every other source is answered at once, as before.
+// The worker's answer to a scraped batch: every tab waits to hear whether Bento stored it, so a lost batch is sent
+// again (a2819, a2832).
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -37,27 +37,28 @@ const plain = (value) => JSON.parse(JSON.stringify(value)); // out of the worker
 
 const settle = () => new Promise(setImmediate);
 
-test("a Messages batch is answered only once Bento has, with what it stored", async () => {
-  let finish;
-  const { replies, kept } = submit("messages", () => new Promise((resolve) => { finish = resolve; }));
-  await settle();
-  assert.deepEqual([replies, kept], [[], true]);
-  finish({ status: 200, json: async () => ({ stored: 1, new: 0 }) });
-  await settle();
-  assert.deepEqual(plain(replies), [{ ok: true, stored: 1 }]);
-});
+const SOURCES = ["gmail", "slack", "messages", "messenger"];
 
-test("a Messages batch Bento refused, or never received, is reported lost", async () => {
-  for (const ingest of [async () => ({ status: 500 }), async () => { throw new Error("down"); }]) {
-    const { replies } = submit("messages", ingest);
+test("a batch is answered only once Bento has, with what it stored, whatever the source", async () => {
+  for (const source of SOURCES) {
+    let finish;
+    const { replies, kept } = submit(source, () => new Promise((resolve) => { finish = resolve; }));
     await settle();
-    assert.deepEqual(plain(replies), [{ ok: false }]);
+    assert.deepEqual([replies, kept], [[], true], source);
+    finish({ status: 200, json: async () => ({ stored: 1, new: 0 }) });
+    await settle();
+    assert.deepEqual(plain(replies), [{ ok: true, stored: 1 }], source);
   }
 });
 
-test("any other source is answered at once", () => {
-  const { replies, kept } = submit("slack", () => new Promise(() => undefined));
-  assert.deepEqual([plain(replies), kept], [[{ ok: true }], false]);
+test("a batch Bento refused, or never received, is reported lost, whatever the source", async () => {
+  for (const source of SOURCES) {
+    for (const ingest of [async () => ({ status: 500 }), async () => { throw new Error("down"); }]) {
+      const { replies } = submit(source, ingest);
+      await settle();
+      assert.deepEqual(plain(replies), [{ ok: false }], source);
+    }
+  }
 });
 
 test("the account switch the history walk obeys: only an approved, enabled account is On", async () => {
