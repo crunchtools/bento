@@ -1010,6 +1010,18 @@ test("another conversation coming on screen never marks this one's older texts a
   assert.ok(!("a" in (page.finished || {})));
 });
 
+test("a reaction holds while Scott is using the tab or has a line half written, and presses nothing", async () => {
+  const react = { thread_id: "messages:b", source_message_id: bubble("b", "b1"), emoji: "👍" };
+  for (const [upset, why] of [[(page) => page.touch(), /not using the Google Messages tab/], [(page) => page.typesHimself("half a thought"), /unsent text typed/]]) {
+    const page = await openPage(CONVS());
+    upset(page);
+    const held = await page.react(react);
+    assert.deepEqual([held.ok, held.retry], [false, true]);
+    assert.match(held.error, why);
+    assert.deepEqual([page.clicked, page.picks, page.his], [[], [], {}]);
+  }
+});
+
 test("a reaction goes to the text it is for, never through a picker another text left on the page", async () => {
   const page = Object.assign(await openPage(CONVS()), { covered: true });
   const react = (id, more) => page.react({ thread_id: "messages:a", source_message_id: bubble("a", id), emoji: "👍", ...more });

@@ -1493,14 +1493,14 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         resolve(result);
       }
       // His own touch, or words he left in the very conversation this would take away.
-      function his() {
+      function inUseOrDrafted() {
         return Date.now() - lastTouch < IDLE_MS || (openConvId() === convId && !!inHisHands(0));
       }
       wait(APPLY_ONE_TIMEOUT_MS).then(function () { finish("timeout", MESSAGES_NO_CONTROL); });
       // Find the conversation, scrolling the virtualised list for an off-screen one. A conversation absent
       // from the list drives nothing: it was archived out of view, so the mirror goal is already met.
       (function attempt(left) {
-        if (his()) { hold(waiting()); return; }
+        if (inUseOrDrafted()) { hold(waiting()); return; }
         locateConv(convId, function (item) {
           if (settled) return;
           if (!item) { finish("absent", MESSAGES_NO_CONTROL); return; }
@@ -1509,7 +1509,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
             return;
           }
           driveRow(item, kind === "archive" ? "archive" : "unread", dryRun, function () {
-            return settled ? "over" : convOf(item) !== convId ? "moved" : his() ? "his" : "";
+            return settled ? "over" : convOf(item) !== convId ? "moved" : inUseOrDrafted() ? "his" : "";
           }).then(function (r) {
             if (settled) return;
             if (!r.stopped) finish("driver", r);
