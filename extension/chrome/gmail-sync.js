@@ -12,8 +12,51 @@
 //
 // The content script asks over window.postMessage ({bento: "gm-req", id, kind, ...}) and gets
 // {bento: "gm-resp", id, ...} back. Kinds: "ready", "session", "mutate", "snooze", "list", "refresh".
+// Matches a Gmail user-label id: a caret, x, underscore, then digits. System folders and categories
+// are not user labels and carry no learnable id, so they are excluded. Top-level and exported so the
+// parse runs under node:test; the browser wiring below is skipped when there is no window.
+var USER_LABEL_TOKEN = /^\^x_\d+$/;
+
+// Walk a parsed sync response for the label catalog: every array that holds exactly one user-label id
+// and at least one plausible NAME pairs the id with the first such name, returning a {name: '^x_N'}
+// map (first name wins per id). A plausible name is a single-line string with a letter that is not a
+// token -- not a label id ('^...'), a message/thread/contact ref, or a '#rrggbb' colour; a nested
+// label reads as its path ("Customers/Acme"), which still has letters. An array of label tokens only
+// (a message's label list) has no name and yields no pair, so message rows never mislead it. The
+// pairing is deliberately generous because a wrong guess is harmless: the server only caches a name
+// that already maps a Gmail label for the account and ignores every other. Pure and exported for tests.
+function scanLabelCatalog(root) {
+  var pairs = {};
+  var seen = {};
+  (function walk(node) {
+    if (!Array.isArray(node)) return;
+    var ids = [];
+    var names = [];
+    node.forEach(function (v) {
+      if (typeof v !== "string" || !v) return;
+      if (USER_LABEL_TOKEN.test(v)) {
+        ids.push(v);
+      } else if (v.length < 256 && v.charAt(0) !== "^" && v.charAt(0) !== "#"
+          && !/^(msg|thread|group|contact)-/.test(v) && /[A-Za-z]/.test(v) && v.indexOf("\n") < 0) {
+        names.push(v);
+      }
+    });
+    if (ids.length === 1 && names.length && !seen[ids[0]]) {
+      seen[ids[0]] = true;
+      if (!(names[0] in pairs)) pairs[names[0]] = ids[0];
+    }
+    node.forEach(walk);
+  })(root);
+  return pairs;
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { scanLabelCatalog: scanLabelCatalog };
+}
+
 (function () {
   "use strict";
+  if (typeof window === "undefined") return; // node:test loads this file for the pure helpers above
   if (window.__bentoGmailSync) return;
   window.__bentoGmailSync = true;
 
@@ -44,10 +87,36 @@
     if (this.__bentoHeaders) this.__bentoHeaders[name] = value;
     return origSetHeader.apply(this, arguments);
   };
+  // The label name -> '^x_N' pairs seen so far this page, accumulated across every sync response. The
+  // content script PULLS this (gm "labels") and feeds it to the id-learning the server already drives,
+  // so an EMPTY label whose id a search can't find (a2821) still resolves. Pull, not push, so a fresh
+  // load that scans before the content script is listening still hands over what it found. The count
+  // the server learns per cycle already surfaces in its gmail-labels diagnostic, so nothing is logged
+  // here -- no label name or id reaches the console.
+  var discoveredLabels = {};
+
   XMLHttpRequest.prototype.send = function (body) {
     var match = SYNC_RE.exec(this.__bentoUrl || "");
     if (match && !this.__bentoOwn && this.__bentoHeaders["X-Framework-Xsrf-Token"]) {
       session = { url: this.__bentoUrl, headers: Object.assign({}, this.__bentoHeaders) };
+    }
+    // Watch Gmail's own sync responses at load for the label catalog (name -> id), which rides the
+    // first sync stream and nowhere else Bento can reach, and fold the pairs into discoveredLabels. A
+    // listener never clobbers Gmail's own onload; reading responseText is passive. Our own requests
+    // ("__bentoOwn") are skipped. responseText throws for a non-text responseType, so it is guarded.
+    if (match && !this.__bentoOwn) {
+      var xhr = this;
+      xhr.addEventListener("load", function () {
+        var text;
+        try {
+          if (xhr.responseType && xhr.responseType !== "text") return;
+          text = xhr.responseText || "";
+        } catch (err) { return; }
+        if (!text) return;
+        var pairs;
+        try { pairs = scanLabelCatalog(JSON.parse(text)); } catch (err) { return; }
+        Object.keys(pairs).forEach(function (name) { discoveredLabels[name] = pairs[name]; });
+      });
     }
     return origSend.apply(this, arguments);
   };
@@ -235,6 +304,13 @@
     // or waiting. Lets the worker pick, among several tabs on one account, a tab that can act now.
     session: function () {
       return Promise.resolve({ session: !!session });
+    },
+
+    // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far. The content
+    // script merges these into the ids it learns, so a label a search can't resolve (an empty one)
+    // still gets its id. A plain read of accumulated state; sends nothing to Gmail.
+    labels: function () {
+      return Promise.resolve({ pairs: Object.assign({}, discoveredLabels) });
     },
 
     // Label changes on threads, the request Gmail sends for archive, delete, read, star and label.

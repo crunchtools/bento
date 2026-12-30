@@ -1823,9 +1823,15 @@ var BENTO_ACTION_LABELS = {
       return true; // async response
     }
     if (message.type === "BENTO_RESOLVE_LABELS") {
-      // Learn Gmail ids for the few labels the server asked about (at most five per full read).
+      // Learn Gmail ids for the few labels the server asked about (at most five per full read). Seed
+      // from the ids the page script caught in Gmail's own sync stream (gm "labels") before searching:
+      // a label a search can't resolve -- an EMPTY label (a2821) -- still gets its id this way, and a
+      // label already named there costs no search request.
       var learnPaths = Array.isArray(message.paths) ? message.paths.slice(0, 5) : [];
-      resolveLabelIds(learnPaths, message.known || {}).then(function (r) { sendResponse({ ids: r.ids }); });
+      gm("labels").then(function (seen) {
+        var known = Object.assign({}, (seen && seen.pairs) || {}, message.known || {});
+        return resolveLabelIds(learnPaths, known);
+      }).then(function (r) { sendResponse({ ids: r.ids }); });
       return true; // async response
     }
     if (message.type === "BENTO_SEND_GMAIL") {
