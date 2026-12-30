@@ -1717,7 +1717,7 @@ let linkedinTurn = Promise.resolve();
 function onLinkedinTab(job) {
   const turn = linkedinTurn.then(() => driveLinkedinTab(job)).catch((err) => {
     console.warn("Bento: LinkedIn job failed", err);
-    return { ok: false, error: "the LinkedIn tab stopped responding; check LinkedIn before trying again" };
+    return { ok: false, retry: false, error: "the LinkedIn tab stopped responding; check LinkedIn before trying again" };
   });
   linkedinTurn = turn;
   return turn;
@@ -1732,7 +1732,7 @@ async function driveLinkedinTab(job) {
     found = await findLinkedinTab(cid);
   }
   if (!found) return { ok: false, retry: !job.draft, error: "LinkedIn messaging isn't open in Chrome" + (job.draft ? "; not sent" : "") };
-  if (!/^[\w=+-]+$/.test(cid)) return { ok: false, error: "there is no LinkedIn conversation to do that in" };
+  if (!/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
   if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
   const tabId = found.tab.id;
   const moved = found.look.open !== cid;
@@ -1748,10 +1748,10 @@ async function driveLinkedinTab(job) {
   // merely slow could still send, and one that typed may have sent.
   const again = !job.draft || (lost && !typedDrafts.has(job.draft.id));
   const answer = resp || (again ? { ok: false, retry: true, error: "waiting for the LinkedIn tab to load" }
-    : { ok: false, error: "no answer from the LinkedIn tab; check LinkedIn before trying again" });
+    : { ok: false, retry: false, error: "no answer from the LinkedIn tab; check LinkedIn before trying again" });
   workerDiag("linkedin-job", { kind_send: job.draft ? 1 : 0, moved: moved ? 1 : 0, ok: answer.ok ? 1 : 0, retry: answer.retry ? 1 : 0 });
-  // Back to where it was, unless Scott has moved it on himself. (Archiving moves it on too.)
-  if (moved && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
+  // Back to where it was, unless Scott has used it meanwhile. (Archiving moves it on by itself.)
+  if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
   return answer;
 }
 

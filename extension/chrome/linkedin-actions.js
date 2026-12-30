@@ -531,7 +531,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   }
 
   // BENTO_LI_LOOK: which conversation is open, and whether the tab is free; ``wanted`` asks a history walk to stop.
-  // BENTO_LI_RUN: do one job in it.
+  // BENTO_LI_RUN: do one job in it. Answers {ok, retry, error}, and ``touched`` when he used the tab meanwhile.
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || !Bento.alive()) return undefined;
     if (message.type === "BENTO_LI_LOOK") {
@@ -548,6 +548,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
       return undefined;
     }
     working = "job";
+    var startedAt = Date.now();
     until(12 * 1000, function () { return showing(cid); })
       .then(function () { return run(job, cid); })
       .catch(function (err) {
@@ -557,7 +558,8 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
       .then(function (answer) {
         working = "";
         Bento.syncNow({}); // file what it changed
-        sendResponse(answer);
+        // He came to the tab meanwhile: it is his, and the worker leaves it where it is.
+        sendResponse(lastTouch > startedAt ? Object.assign({ touched: true }, answer) : answer);
       });
     return true;
   });

@@ -941,6 +941,18 @@ test("with the conversation gone from the page, another chat's words are never t
   assert.equal(job().ok, false);
 });
 
+test("a job's answer says whether he used the tab meanwhile", async () => {
+  const page = await openPage();
+  page.touch();
+  await page.pass(61000); // long enough ago: the tab is free
+  assert.equal((await page.run(send("2-ann==", "Untouched"))).touched, undefined);
+  const job = page.poke({ type: "BENTO_LI_RUN", job: send("2-ann==", "Touched") });
+  await page.pass(100);
+  page.touch();
+  await page.pass(60000);
+  assert.equal(job().touched, true);
+});
+
 test("the marks of earlier builds are cleared away", async () => {
   const page = await longPage(20);
   Object.assign(page.store, { bentoLinkedinWalked: { "2-bob==": 9e9 }, bentoLinkedinCollected: { "2-bob==": 9e9 },

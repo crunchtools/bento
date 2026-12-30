@@ -141,6 +141,14 @@ test("each action is done and reported by itself, and archiving still brings the
   assert.deepEqual(worker.log.visited.map((u) => u.slice(THREADS.length)), ["2-ann==/", "2-home==/", "2-bob==/", "2-home==/"]);
 });
 
+test("a tab he used while the job ran is left where he took it", async () => {
+  const action = { id: 1, action: "archive", thread_id: "linkedin:2-ann==" };
+  const worker = loadWorker({ actions: [action], run: (job, tab) => { tab.url = THREADS + "2-cat==/"; return { ok: true, touched: true }; } });
+  await worker.drainActions();
+  assert.deepEqual(worker.log.visited, [THREADS + "2-ann==/"]);
+  assert.equal(results(worker.log)[0].ok, true);
+});
+
 test("a thread id that isn't one never reaches the address bar, and the log holds no ids", async () => {
   const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:../../feed?x=1" }, draft] });
   await worker.drainSends();
