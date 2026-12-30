@@ -27,6 +27,7 @@ _RESEND_HINT: dict[str, str] = {
     "slack": "check Slack before retrying",
     "messages": "check Google Messages before retrying",
     "messenger": "check Messenger before retrying",
+    "linkedin": "check LinkedIn before retrying",
 }
 # Matches the trailing "check … before retrying" hint on any no-confirmation failure, so it can be
 # re-derived for the draft's actual source. Genuine send errors (a guard miss, "composer not cleared")
@@ -57,7 +58,7 @@ class DraftsMixin(_Base):
     #: drainSends picks the Gmail/Slack/Messages path from the draft's source); an unknown source
     #: falls back to gmail. Coercing every non-slack source to gmail stamped Messages drafts 'gmail'
     #: and sent them down the wrong path (a2807).
-    _DRAFT_SOURCES: tuple[str, ...] = ("gmail", "slack", "messages", "messenger")
+    _DRAFT_SOURCES: tuple[str, ...] = ("gmail", "slack", "messages", "messenger", "linkedin")
     _DRAFT_FIELDS: tuple[str, ...] = (
         "account",
         "source",
@@ -231,7 +232,9 @@ class DraftsMixin(_Base):
         draft doesn't exist, or {"refused": ...} when the token is missing/wrong. No other method
         sets state to 'queued'."""
         with self._lock:
-            row = self._conn.execute("SELECT state, send_token FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT state, send_token, source, thread_id FROM drafts WHERE id = ?", (draft_id,)
+            ).fetchone()
             if row is None:
                 return None
             if row["state"] != "draft":
@@ -239,6 +242,11 @@ class DraftsMixin(_Base):
             stored = str(row["send_token"])
             if not stored or not token or not secrets.compare_digest(stored, token):
                 return {"refused": "missing or invalid send token"}
+            # A LinkedIn send must name an existing conversation: a name is not an identity there (many people
+            # share one), so Bento never opens a NEW LinkedIn thread from a name, nor sends one into another
+            # service's thread. The web refuses this too; this is the single send path (a2820).
+            if str(row["source"]) == "linkedin" and self._linkedin_thread_id(str(row["thread_id"])) is None:
+                return {"refused": "a LinkedIn message must go into an existing conversation"}
             self._conn.execute(
                 "UPDATE drafts SET state = 'queued', send_token = '', result = '', updated_at = ? WHERE id = ?",
                 (datetime.now(UTC).isoformat(), draft_id),
@@ -323,11 +331,12 @@ class DraftsMixin(_Base):
         with self._lock:
             self._conn.execute(
                 "UPDATE drafts SET state = 'draft', updated_at = ?,"
-                " result = CASE source WHEN 'messages' THEN ? ELSE ? END"
+                " result = CASE source WHEN 'messages' THEN ? WHEN 'linkedin' THEN ? ELSE ? END"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
                     datetime.now(UTC).isoformat(),
                     "no report from the extension; check Google Messages before retrying",
+                    "no report from the extension; check LinkedIn before retrying",
                     "no report from the extension; check whether it was sent before retrying",
                     cutoff,
                 ),

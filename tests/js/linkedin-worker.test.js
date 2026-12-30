@@ -1,0 +1,301 @@
+"use strict";
+
+// The worker's half of a LinkedIn job: which tab, taking it to the conversation and back, waiting while it is in
+// use, and what Bento is told. The page's half is linkedin-page.test.js.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const EXT = path.join(__dirname, "../../extension/chrome");
+const THREADS = "https://www.linkedin.com/messaging/thread/";
+
+const GONE = "the page loaded again and ended the script";
+
+// A worker with one LinkedIn tab (or none, or ``tabs``), a queue on the server, and a clock that jumps over every wait.
+// A tab's own ``look`` answers BENTO_LI_LOOK, null when it is silent, and its ``walk`` answers BENTO_LI_WALK.
+function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [] }) {
+  const log = { walks: [], looks: [], visited: [], jobs: [], reports: [], fetched: [], diags: [] };
+  let now = 1e12;
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const updated = new Set();
+  const typing = [];
+  const answers = {
+    BENTO_LI_LOOK: (m, tab) => {
+      log.looks.push({ tab: tab.id, wanted: !!m.wanted });
+      const said = tab.look ? tab.look(now) : {};
+      return said && { open: (tab.url.match(/thread\/([^/]+)/) || [])[1] || "", busy: busy(now), walking: false, front: false, ...said };
+    },
+    BENTO_LI_WALK: (m, tab) => { log.walks.push({ tab: tab.id, late: now > m.before }); return tab.walk ? tab.walk(now) : { started: true }; },
+    BENTO_LI_RUN: (m, tab) => { log.jobs.push({ tab: tab.id, at: tab.url, job: m.job }); return run(m.job, tab, () => typing.forEach((fn) => fn({ type: "BENTO_LI_TYPING", id: m.job.draft.id }, {}, noop))); }
+  };
+  const chrome = {
+    runtime: { onMessage: { addListener: (fn) => typing.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { get: noop, create: noop, onAlarm: listener }, action: { onClicked: listener },
+    storage: { local: { get: noop, set: async () => undefined } },
+    tabs: {
+      query: (filter, callback) => {
+        const found = filter.url === "https://www.linkedin.com/messaging/*" ? tabs.map((t) => ({ ...t })) : [];
+        if (callback) callback(found);
+        return Promise.resolve(found);
+      },
+      get: (id, callback) => callback({ ...tabs.find((t) => t.id === id) }),
+      sendMessage: (id, m, callback) => { 
+        const reply = answers[m.type] && answers[m.type](m, tabs.find((t) => t.id === id));
+        if (reply === GONE) chrome.runtime.lastError = { message: "The message port closed before a response was received." };
+        if (reply !== null) callback(reply === GONE ? undefined : reply);
+        chrome.runtime.lastError = undefined;
+      },
+      update: (id, change, callback) => {
+        tabs.find((t) => t.id === id).url = change.url;
+        log.visited.push(change.url);
+        callback();
+        updated.forEach((fn) => fn(id, { status: "complete" }));
+      },
+      onUpdated: { addListener: (fn) => updated.add(fn), removeListener: (fn) => updated.delete(fn) }, reload: noop, remove: noop
+    }
+  };
+  const fetch = async (url, init) => {
+    const at = url.replace(/^.*\/api\//, "").replace(/[?&]v=[^&]*/, "");
+    log.fetched.push(at);
+    if (init && init.method === "POST") log[at === "diag" ? "diags" : "reports"].push(JSON.parse(init.body));
+    const body = /^sends\/pending-accounts/.test(at) ? { accounts: sends.length ? ["linkedin"] : [] } : /^sends\/pending/.test(at) ? { sends }
+      : /^actions\/pending-accounts/.test(at) ? { accounts: actions.length ? ["linkedin"] : [] } : /^actions\/pending/.test(at) ? { actions } : {};
+    return { ok: true, status: 200, json: async () => body };
+  };
+  class FakeDate extends Date { static now() { return now; } }
+  const context = vm.createContext({ chrome, fetch, URL, Date: FakeDate, console: { ...console, warn: noop }, clearTimeout,
+    setTimeout: (fn, ms) => setTimeout(() => { now += ms; fn(); }, ms >= 30000 ? 400 : 1) });
+  context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  return { log, drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), poke: () => context.requestScrape(false) };
+}
+
+const results = (log) => log.reports.flatMap((r) => r.results).map((r) => ({ ...r }));
+const draft = { id: 3, thread_id: "linkedin:2-ann==", to: "", body: "Hi" };
+
+test("a send opens its conversation in the tab he has, then puts the tab back", async () => {
+  const worker = loadWorker({ sends: [draft] });
+  await worker.drainSends();
+  assert.deepEqual(worker.log.jobs.map((j) => [j.at, j.job.draft.body]), [[THREADS + "2-ann==/", "Hi"]]);
+  assert.deepEqual(worker.log.visited, [THREADS + "2-ann==/", THREADS + "2-home==/"]);
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true]]);
+});
+
+test("the conversation already open isn't loaded again, and a message to nobody in particular is refused", async () => {
+  const worker = loadWorker({ tab: { id: 7, url: THREADS + "2-ann==/" }, sends: [draft, { ...draft, id: 4, thread_id: "", to: "Dee Dunn" }] });
+  await worker.drainSends();
+  assert.deepEqual([worker.log.jobs.length, worker.log.visited.length], [1, 0]);
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true], [4, false]]);
+});
+
+test("with no LinkedIn tab a send is held and says why, and an action isn't even taken off the queue", async () => {
+  const worker = loadWorker({ tab: null, sends: [draft], actions: [{ id: 5, action: "archive", thread_id: "linkedin:2-ann==" }] });
+  await worker.drainSends();
+  assert.deepEqual(results(worker.log).map((r) => [r.ok, r.retry, r.error]), [[false, true, "LinkedIn messaging isn't open in Chrome"]]);
+  await worker.drainActions();
+  assert.equal(worker.log.fetched.some((f) => f.startsWith("actions/pending?")), false);
+});
+
+test("a tab in use is waited for, then left alone and the job tried again later", async () => {
+  const start = 1e12;
+  const soon = loadWorker({ busy: (now) => (now < start + 5000 ? "in use" : ""), sends: [draft] });
+  await soon.drainSends();
+  assert.equal(results(soon.log)[0].ok, true);
+  const never = loadWorker({ busy: () => "in use", sends: [draft] });
+  await never.drainSends();
+  assert.deepEqual([never.log.jobs.length, never.log.visited.length, results(never.log)[0].retry], [0, 0, true]);
+});
+
+test("a tab that dies on the job is never asked twice", async () => {
+  const worker = loadWorker({ run: () => null, sends: [draft] });
+  await worker.drainSends();
+  assert.equal(worker.log.jobs.length, 1);
+  const [r] = results(worker.log);
+  assert.deepEqual([r.ok, r.retry, r.maybe_sent], [false, false, true]);
+  assert.match(r.error, /check LinkedIn before trying again$/);
+});
+
+test("a job that throws in the worker: a message may have gone and is never sent again, and the next still runs", async () => {
+  const run = (job) => { if (job.draft.id === 3) throw new Error("tab crashed"); return { ok: true }; };
+  const worker = loadWorker({ run, sends: [draft, { ...draft, id: 4 }] });
+  await worker.drainSends();
+  const [thrown, next] = results(worker.log);
+  assert.deepEqual([thrown.id, thrown.ok, thrown.retry, thrown.maybe_sent], [3, false, false, true]);
+  assert.match(thrown.error, /check LinkedIn before trying again$/);
+  assert.deepEqual([next.id, next.ok], [4, true]);
+  assert.deepEqual(worker.log.jobs.map((j) => j.job.draft.id), [3, 4]);
+});
+
+test("a page load mid-job: an action or an untyped message is tried again, one that may have gone is not", async () => {
+  const action = loadWorker({ run: () => GONE, actions: [{ id: 5, action: "archive", thread_id: "linkedin:2-ann==" }] });
+  await action.drainActions();
+  assert.deepEqual(results(action.log).map((r) => [r.id, r.ok, r.retry]), [[5, false, true]]);
+  const untyped = loadWorker({ run: () => GONE, sends: [draft] });
+  await untyped.drainSends();
+  assert.deepEqual(results(untyped.log).map((r) => [r.ok, r.retry, "maybe_sent" in r]), [[false, true, false]]);
+  const typed = loadWorker({ run: (job, tab, type) => { type(); return GONE; }, sends: [draft] });
+  await typed.drainSends();
+  assert.deepEqual(results(typed.log).map((r) => [r.ok, r.retry, r.maybe_sent]), [[false, false, true]]);
+  assert.match(results(typed.log)[0].error, /check LinkedIn before trying again/);
+  assert.deepEqual([action, untyped, typed].map((w) => w.log.jobs.length), [1, 1, 1]);
+});
+
+test("what the page says of a message that may have gone reaches Bento, and the page gets the whole draft", async () => {
+  const said = { ok: false, retry: false, maybe_sent: true, error: "couldn't confirm it was sent; check LinkedIn before trying again" };
+  const worker = loadWorker({ sends: [{ ...draft, turn: 4 }], run: () => said });
+  await worker.drainSends();
+  const [{ id, copy_gone, ...told }] = results(worker.log);
+  assert.deepEqual(told, said);
+  assert.equal(worker.log.jobs[0].job.draft.turn, 4);
+});
+
+test("each action is done and reported by itself, and archiving still brings the tab home", async () => {
+  const worker = loadWorker({ actions: [{ id: 5, action: "archive", thread_id: "linkedin:2-ann==" }, { id: 6, action: "react", thread_id: "linkedin:2-bob==" }],
+    run: (job, tab) => { if (job.action.action === "archive") tab.url = "https://www.linkedin.com/messaging/"; return job.action.action === "archive" ? { ok: true } : { ok: false, error: "no" }; } });
+  await worker.drainActions();
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok, r.error]), [[5, true, ""], [6, false, "no"]]);
+  assert.deepEqual(worker.log.visited.map((u) => u.slice(THREADS.length)), ["2-ann==/", "2-home==/", "2-bob==/", "2-home==/"]);
+});
+
+test("a tab he used while the job ran is left where he took it", async () => {
+  const action = { id: 1, action: "archive", thread_id: "linkedin:2-ann==" };
+  const worker = loadWorker({ actions: [action], run: (job, tab) => { tab.url = THREADS + "2-cat==/"; return { ok: true, touched: true }; } });
+  await worker.drainActions();
+  assert.deepEqual(worker.log.visited, [THREADS + "2-ann==/"]);
+  assert.equal(results(worker.log)[0].ok, true);
+});
+
+test("a thread id that isn't one never reaches the address bar, and the log holds no ids", async () => {
+  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:../../feed?x=1" }, draft] });
+  await worker.drainSends();
+  assert.deepEqual(worker.log.visited.length, 2);
+  assert.deepEqual(results(worker.log).map((r) => r.ok), [false, true]);
+  assert.doesNotMatch(JSON.stringify(worker.log.diags), /2-ann|2-home|Hi/);
+});
+
+// ---- One history walk between several tabs --------------------------------------------------------------------------
+const settled = () => new Promise((resolve) => setTimeout(resolve, 60));
+const li = (id, more) => ({ id, url: THREADS + "2-t" + id + "==/", active: false, ...more });
+const walkers = (worker) => worker.log.walks.map((w) => w.tab);
+
+test("with two LinkedIn tabs, a poke starts one walk, in the tab that isn't on his screen", async () => {
+  const worker = loadWorker({ tabs: [li(1, { active: true }), li(2)] });
+  worker.poke();
+  await settled();
+  assert.deepEqual(walkers(worker), [2]);
+});
+
+test("asking the tabs never tells a walk to give way", async () => {
+  const worker = loadWorker({ tabs: [li(1), li(2)] });
+  worker.poke();
+  await settled();
+  assert.ok(worker.log.looks.length >= 2 && worker.log.looks.every((l) => !l.wanted));
+});
+
+test("two pokes close together start one walk, even before any tab has answered", async () => {
+  const worker = loadWorker({ tabs: [li(1), li(2)] });
+  worker.poke();
+  worker.poke();
+  await settled();
+  assert.equal(worker.log.walks.length, 1);
+});
+
+test("while any tab is still walking, a poke starts nothing, and once it is closed another takes over", async () => {
+  const tabs = [li(1), li(2, { look: () => ({ walking: true, busy: "still running" }) })];
+  const worker = loadWorker({ tabs });
+  worker.poke();
+  await settled();
+  assert.deepEqual(walkers(worker), []);
+  tabs.pop();
+  worker.poke();
+  await settled();
+  assert.deepEqual(walkers(worker), [1]);
+});
+
+test("a tab that doesn't answer isn't picked, isn't waited on, and doesn't stop another from walking", async () => {
+  const worker = loadWorker({ tabs: [li(1, { look: () => null }), li(2)] });
+  worker.poke();
+  await settled();
+  assert.deepEqual(walkers(worker), [2]);
+  const alone = loadWorker({ tabs: [li(1, { look: () => null })] });
+  alone.poke();
+  await settled();
+  assert.deepEqual(walkers(alone), []);
+  alone.poke(); // and the pick before it isn't still going
+  await settled();
+  assert.equal(alone.log.looks.length, 2);
+});
+
+test("a tab he is in, one that is busy and one with no conversation open are passed over", async () => {
+  const worker = loadWorker({ tabs: [li(1, { look: () => ({ front: true }) }), li(2, { look: () => ({ busy: "unsent words" }) }), li(3, { look: () => ({ open: "" }) }), li(4)] });
+  worker.poke();
+  await settled();
+  assert.deepEqual(walkers(worker), [4]);
+});
+
+test("a tab told to walk that says it didn't is followed by the next; one that says nothing is not", async () => {
+  const refused = loadWorker({ tabs: [li(1, { walk: () => ({ started: false }) }), li(2)] });
+  refused.poke();
+  await settled();
+  assert.deepEqual(walkers(refused), [1, 2]);
+  const silent = loadWorker({ tabs: [li(1, { walk: () => null }), li(2)] });
+  silent.poke();
+  await settled();
+  assert.deepEqual(walkers(silent), [1]); // it may have started
+});
+
+// ---- Which tab does what he asked for -------------------------------------------------------------------------------
+const jobTabs = (worker) => worker.log.jobs.map((j) => j.tab);
+const walking = () => ({ walking: true, busy: "still running" });
+
+test("a job takes the free tab, not the one he is using, and doesn't wait", async () => {
+  const worker = loadWorker({ tabs: [li(1, { active: true, look: () => ({ front: true, busy: "in use" }) }), li(2)], sends: [draft] });
+  await worker.drainSends();
+  assert.deepEqual([jobTabs(worker), results(worker.log)[0].ok], [[2], true]);
+  assert.equal(worker.log.looks.filter((l) => l.tab === 1).length, 1); // asked once, not waited for
+});
+
+test("the order: a free tab already there, another free one off his screen, a free one on it, then a walking one", async () => {
+  const there = { url: THREADS + "2-ann==/" };
+  const order = [
+    [[li(1), li(2, { active: true, ...there })], 2],
+    [[li(1, { active: true }), li(2)], 2],
+    [[li(1, { look: walking, ...there }), li(2, { active: true })], 2],
+  ];
+  for (const [tabs, wanted] of order) {
+    const worker = loadWorker({ tabs, sends: [draft] });
+    await worker.drainSends();
+    assert.deepEqual(jobTabs(worker), [wanted]);
+    assert.equal(worker.log.looks.some((l) => l.wanted), false); // and no walk was disturbed
+  }
+});
+
+test("with no free tab, the walking one is asked to give way and then does the job", async () => {
+  let asked = 0;
+  const tabs = [li(1, { look: () => ({ front: true, busy: "in use" }) }), li(2)];
+  const worker = loadWorker({ tabs, sends: [draft] });
+  tabs[1].look = () => { asked = worker.log.looks.filter((l) => l.tab === 2 && l.wanted).length; return asked > 1 ? {} : walking(); };
+  await worker.drainSends();
+  assert.deepEqual([jobTabs(worker), results(worker.log)[0].ok], [[2], true]);
+  assert.equal(worker.log.looks.some((l) => l.tab === 1 && l.wanted), false);
+});
+
+test("a message goes to one tab only: if that one falls silent, no other is ever given it", async () => {
+  for (const run of [() => null, (job, tab, type) => { type(); return GONE; }]) {
+    const worker = loadWorker({ tabs: [li(1), li(2), li(3)], run, sends: [draft] });
+    await worker.drainSends();
+    assert.equal(worker.log.jobs.length, 1);
+    assert.deepEqual(results(worker.log).map((r) => [r.ok, r.retry]), [[false, false]]);
+    assert.match(results(worker.log)[0].error, /check LinkedIn before trying again/);
+  }
+});
+
+test("a silent tab doesn't keep a job from one that answers", async () => {
+  const worker = loadWorker({ tabs: [li(1, { look: () => null }), li(2)], sends: [draft] });
+  await worker.drainSends();
+  assert.deepEqual(jobTabs(worker), [2]);
+});

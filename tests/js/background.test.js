@@ -1200,7 +1200,7 @@ test("sendGmailInTab: what the Gmail tab says about its own copy reaches the ser
 // --- One awake tab per platform (a2805) ---
 
 const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.com/", messages: "https://messages.google.com/",
-  messenger: "https://www.messenger.com/" };
+  messenger: "https://www.messenger.com/", linkedin: "https://www.linkedin.com/messaging/" };
 
 // A worker over ``tabs`` ({id, on: platform, ...Chrome's own fields}). ``log`` has what was asked of Chrome;
 // ``stays`` keeps a reloaded tab asleep; ``clicked`` wakes a tab between the look and the reload.
@@ -1261,7 +1261,7 @@ function tabWorker(tabs, { stays, clicked } = {}) {
     ready: (tab) => heard.forEach((fn) => fn({ type: "BENTO_PAGE_READY" }, { tab: { url: TAB_URLS[tab.on], ...tab } }, noop)) };
 }
 const tendAll = (worker) => Promise.all(Object.keys(TAB_URLS).map((platform) => worker.tendTabs(platform, true)));
-const RELOADABLE = ["gmail", "slack", "messenger"];
+const RELOADABLE = ["gmail", "slack", "messenger", "linkedin"];
 
 test("an alarm keeps one awake tab per platform from being put to sleep, and asks only once", async () => {
   const tabs = Object.keys(TAB_URLS).flatMap((on, i) => [
@@ -1269,12 +1269,12 @@ test("an alarm keeps one awake tab per platform from being put to sleep, and ask
   const { log, alarm } = tabWorker(tabs);
   alarm();
   await settle();
-  assert.deepEqual(log.updates, [3, 13, 23, 33].map((id) => [id, { autoDiscardable: false }]));
+  assert.deepEqual(log.updates, [3, 13, 23, 33, 43].map((id) => [id, { autoDiscardable: false }]));
   alarm();
   await settle();
-  assert.equal(log.updates.length, 4);
+  assert.equal(log.updates.length, 5);
   assert.deepEqual([log.reloads, log.created], [[], 0]);
-  assert.deepEqual(log.running, [3, 13, 33, 3, 13, 33]); // told each time not to let itself be frozen; never Google Messages
+  assert.deepEqual(log.running, [3, 13, 33, 43, 3, 13, 33, 43]); // told each time not to let itself be frozen; never Google Messages
 });
 
 test("a live tab is never reloaded, even one that is frozen or beside a sleeping one", async () => {

@@ -202,8 +202,11 @@ class SyncMixin(_Base):
         if account:
             self._store.upsert_account(default_source, account, account_name)
             # A disabled, pending or dismissed account stores nothing: detect it (so it shows in
-            # Settings to be approved or re-enabled) but drop its batch. Existing mail stays.
+            # Settings to be approved or re-enabled) but drop its batch. Existing mail stays. Log the
+            # skip (source only, never the address) so a brand-new source whose account is still pending
+            # -- which otherwise drops every batch silently -- is diagnosable from the server log.
             if not self._store.is_account_enabled(account):
+                log.info("ingest skipped: %s account pending/disabled (approve it in Settings)", default_source)
                 return _json(200, {"stored": 0, "threads": 0, "skipped": "account disabled"}, origin)
         # DIAGNOSTIC: log sampled settings-table row HTML to learn where the full label path lives.
         label_diag = payload.get("label_diag")
@@ -338,7 +341,7 @@ class SyncMixin(_Base):
         # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
         # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
         raw_source = parsed.get("source")
-        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger") else "gmail"
+        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger", "linkedin") else "gmail"
         raw_ids = parsed.get("ids")
         ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
         complete = parsed.get("complete") is True
@@ -368,7 +371,7 @@ class SyncMixin(_Base):
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}
-        # A DOM-scraped chat source (Messages or Messenger) has no server-side in:inbox search: the
+        # A DOM-scraped chat source (Messages, Messenger or LinkedIn) has no server-side in:inbox search: the
         # extension proves membership only for the recency-ordered, fully-drawn TOP of the conversation
         # list and sends a removal floor, so only conversations newer than it are swept and older,
         # possibly virtualised ones are left alone.

@@ -1,0 +1,1141 @@
+// linkedin-content.js — Bento LinkedIn messaging source (https://www.linkedin.com/messaging/*).
+//
+// Loads after common.js in the same ISOLATED world and registers a "linkedin" source. It does NOT scrape
+// the DOM: LinkedIn's messaging DOM has no stable thread ids, no machine timestamps, and a virtualised,
+// sparse pane, so a DOM scrape cannot work. The page instead drives everything off its own voyager
+// GraphQL, so Bento OBSERVES those responses -- the same model as gmail-sync.js watching Gmail's sync
+// requests, and Slack's read-only web path feeding ingest. linkedin-graphql.js (a MAIN-world,
+// document_start script) hooks fetch/XHR, recognises the three messaging queries, and bridges each
+// response's text here over window.postMessage ({bento:"bento-li-gql", kind, body}); this file parses
+// that JSON into rows and ingests them.
+//
+// This file only READS, and adds ZERO requests. What Scott does in Bento (send, react, archive...) and the
+// history walk are in linkedin-actions.js. No token, cookie or session secret is ever read or sent; message
+// text and names never enter a log (the diag carries counts and boolean markers only). From the DOM it reads
+// which conversation is open, and three things only the drawn page shows: a list row's label ("Sponsored"), a
+// row that has moved on since the last data arrived, and whose reaction is whose.
+//
+// The parser is MARKER-BASED, never path-based: the exact voyager schema is unconfirmed and churns, so
+// hard-coding deep field paths would repeat the DOM mistake. It walks the parsed JSON recursively and
+// recognises nodes by STABLE urn/shape markers (an entityUrn containing "msg_conversation" or
+// "msg_message"; a body.text beside a deliveredAt/createdAt epoch). All the parse/row helpers below sit
+// at module scope (no DOM) so they are unit-testable under node exactly like the other sources.
+
+var LINKEDIN_SNIPPET_LEN = 200;
+
+// The one fixed LinkedIn account. The page does not reliably expose Scott's own name, and a LinkedIn
+// session is never an identity, so every conversation files under this single account. Kept in step
+// with src/bento/models.py LINKEDIN_ACCOUNT, which routes it to the personal summary provider,
+// fail-closed (a LinkedIn chat is private data, never a work/Vertex model).
+var LINKEDIN_ACCOUNT = "linkedin";
+var LINKEDIN_ACCOUNT_NAME = "LinkedIn";
+
+function bentoLiToSnippet(body) {
+  var one = (body || "").replace(/\s+/g, " ").trim();
+  return one.length > LINKEDIN_SNIPPET_LEN ? one.slice(0, LINKEDIN_SNIPPET_LEN) : one;
+}
+
+function bentoLiFirstLineOf(body) {
+  var lines = (body || "").split("\n");
+  for (var i = 0; i < lines.length; i++) {
+    var ln = lines[i].replace(/\s+/g, " ").trim();
+    if (ln) return ln.length > LINKEDIN_SNIPPET_LEN ? ln.slice(0, LINKEDIN_SNIPPET_LEN) : ln;
+  }
+  return "";
+}
+
+// A short, stable, COLON-FREE hash. source_message_id must carry no colon: the server's set_inbox_truth
+// splits an id at its first colon to match message_id, so a colon would misalign it.
+function bentoLiHash(s) {
+  var h = 5381;
+  var str = String(s || "");
+  for (var i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+// The conversation id out of a LinkedIn "/messaging/thread/<id>/" href (or path). "" when absent. Used
+// ONLY to tell which conversation the page currently has open (the one DOM signal this source reads).
+function bentoLiConvIdFromHref(href) {
+  var m = (href || "").match(/\/messaging\/thread\/([^/?#]+)/);
+  return m ? m[1].replace(/%3D/gi, "=") : "";
+}
+
+// The thread-id fragment out of a conversation URN. A conversation URN looks like
+//   "urn:li:msg_conversation:(urn:li:fsd_profile:ACoAA...,2-ZmZm...==)"
+// and the id the URL uses (and the server groups on) is the part after the LAST "," and before the
+// closing ")" -- e.g. "2-ZmZm...==". It is colon-free. Returns "" when there is no "(...)" tuple (junk).
+function bentoLiThreadIdFromUrn(urn) {
+  var s = String(urn || "");
+  var open = s.indexOf("(");
+  var close = s.lastIndexOf(")");
+  if (open < 0 || close <= open) return "";
+  var inner = s.slice(open + 1, close);
+  var comma = inner.lastIndexOf(",");
+  var frag = (comma >= 0 ? inner.slice(comma + 1) : inner).trim();
+  return frag;
+}
+
+// The bare member id out of a profile/member URN, e.g. "urn:li:fsd_profile:ACoAAjane" -> "ACoAAjane".
+// Stops at the first comma so it also pulls the FIRST tuple element of a conversation URN (the mailbox
+// owner). "" when the URN is not a recognised member form.
+function bentoLiMemberIdFromUrn(urn) {
+  var s = String(urn || "");
+  var m = s.match(/urn:li:(?:fsd_profile|fs_miniProfile|fsd_messagingMember|member):([A-Za-z0-9_-]+)/);
+  return m ? m[1] : "";
+}
+
+// A millisecond epoch -> integer seconds; null for a non-positive or unparseable value (the server then
+// orders that row by received_at).
+function bentoLiMsToSeconds(ms) {
+  var n = Number(ms);
+  if (!isFinite(n) || n <= 0) return null;
+  return Math.floor(n / 1000);
+}
+
+// An ISO display date from epoch seconds, "" when there is no usable ts. Display only; ordering uses ts.
+function bentoLiDateFromTs(ts) {
+  if (typeof ts !== "number" || !isFinite(ts)) return "";
+  try {
+    return new Date(ts * 1000).toISOString();
+  } catch (e) {
+    void e;
+    return "";
+  }
+}
+
+// --- Marker-based JSON walk ---------------------------------------------------------------------------
+// Walk the parsed GraphQL JSON recursively and hand every plain OBJECT node (not arrays) to onNode. A
+// WeakSet guards against the cyclic references voyager's normalised store can contain. onNode throwing on
+// one node never aborts the walk; bentoLiWalk.failures counts it by the kind of error, for the diagnostic. ``skip`` names a
+// key not to go into. DOM-free.
+bentoLiWalk.failures = {};
+function bentoLiWalk(json, onNode, skip) {
+  var seen = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+  (function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (seen) {
+      if (seen.has(node)) return;
+      seen.add(node);
+    }
+    if (!Array.isArray(node)) {
+      try {
+        onNode(node);
+      } catch (e) {
+        var kind = String((e && e.name) || "unknown").replace(/[^A-Za-z]/g, "");
+        bentoLiWalk.failures[kind] = (bentoLiWalk.failures[kind] || 0) + 1;
+      }
+    }
+    for (var k in node) {
+      if (k !== skip && Object.prototype.hasOwnProperty.call(node, k)) {
+        var v = node[k];
+        if (v && typeof v === "object") visit(v);
+      }
+    }
+  })(json);
+}
+
+// The node's OWN entity urn (entityUrn or *entityUrn), "" when it has none. A node is classified by its
+// OWN urn, never a nested backlink, so a message's "conversation" backlink never mis-types it.
+function bentoLiOwnUrn(node) {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return "";
+  if (typeof node.entityUrn === "string") return node.entityUrn;
+  if (typeof node["*entityUrn"] === "string") return node["*entityUrn"];
+  return "";
+}
+
+// A string, or the ".text" of a {text:"..."} wrapper, else "". voyager wraps display strings as
+// {text:"..."} (firstName/lastName/name/title), so this unwraps either shape.
+function bentoLiTextOf(v) {
+  if (typeof v === "string") return v;
+  if (v && typeof v === "object" && typeof v.text === "string") return v.text;
+  return "";
+}
+
+// What LinkedIn shows for someone it gives no name for.
+var BENTO_LI_NO_NAME = "LinkedIn Member";
+
+// The better of two names for one person: a real one, whichever order they came in, else the stand-in.
+function bentoLiBetterName(a, b) {
+  return a && a !== BENTO_LI_NO_NAME ? a : b || a || "";
+}
+
+// A display name for a member-like node: firstName + lastName (each a .text wrapper), else name.text,
+// else title.text. "" when the node carries no name fields (so a bare sender urn is skipped).
+// A conversation participant holds its urn itself but its name one level down, in participantType.member (or
+// organization/custom/agent); one LinkedIn gives no name for is "LinkedIn Member", as LinkedIn shows it.
+function bentoLiNameOfMember(node) {
+  if (!node || typeof node !== "object") return "";
+  var kinds = node.participantType;
+  if (kinds && typeof kinds === "object") {
+    for (var kind in kinds) {
+      var inner = bentoLiNameOfMember(kinds[kind]);
+      if (inner) return inner;
+    }
+    return BENTO_LI_NO_NAME;
+  }
+  var first = bentoLiTextOf(node.firstName);
+  var last = bentoLiTextOf(node.lastName);
+  var full = (first + " " + last).replace(/\s+/g, " ").trim();
+  if (full) return full;
+  var n = bentoLiTextOf(node.name) || bentoLiTextOf(node.title);
+  return n ? n.replace(/\s+/g, " ").trim() : "";
+}
+
+// The profile urn associated with a node (profileUrn / *profileUrn / hostIdentityUrn, else its own urn
+// when that is a bare fsd_profile urn). "" when none. Used to count participants and to drop self.
+function bentoLiProfileUrnOf(node) {
+  if (!node || typeof node !== "object") return "";
+  if (typeof node.profileUrn === "string") return node.profileUrn;
+  if (typeof node["*profileUrn"] === "string") return node["*profileUrn"];
+  if (typeof node.hostIdentityUrn === "string") return node.hostIdentityUrn;
+  var u = bentoLiOwnUrn(node);
+  if (u && u.indexOf("fsd_profile") >= 0 && u.indexOf("(") < 0) return u;
+  return "";
+}
+
+// Whether a node is a MESSAGE node: its own urn contains "msg_message", OR it has a body.text string
+// beside a deliveredAt/createdAt epoch number. Marker-based so a renamed wrapper still matches.
+function bentoLiIsMessageNode(node) {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+  var urn = bentoLiOwnUrn(node);
+  if (urn && urn.indexOf("msg_message") >= 0) return true;
+  var when = node.deliveredAt != null ? node.deliveredAt : node.createdAt;
+  return !!bentoLiTextOf(node.body) && typeof when === "number";
+}
+
+// The sender's member id for a message node: from a nested sender / *sender (hostIdentityUrn, else a
+// profile/entity urn), else "". A missed sender only mislabels direction; it never sends anything.
+function bentoLiSenderIdOf(node) {
+  var s = node.sender != null ? node.sender : node["*sender"];
+  if (typeof s === "string") return bentoLiMemberIdFromUrn(s);
+  if (s && typeof s === "object") {
+    var urn =
+      (typeof s.hostIdentityUrn === "string" && s.hostIdentityUrn) ||
+      (typeof s.entityUrn === "string" && s.entityUrn) ||
+      (typeof s.profileUrn === "string" && s.profileUrn) ||
+      (typeof s["*profileUrn"] === "string" && s["*profileUrn"]) ||
+      "";
+    return bentoLiMemberIdFromUrn(urn);
+  }
+  return "";
+}
+
+// The conversation id a message belongs to: a "conversation" backlink urn (its last-comma fragment),
+// else the "2-..." tuple element inside the message's OWN urn when that names a conversation before the message.
+// A urn of two parts, (person, message), names none: its "2-..." is the message itself. Else "".
+function bentoLiConvIdOfMessage(node) {
+  var c = node.conversation != null ? node.conversation : node["*conversation"];
+  var curn = "";
+  if (typeof c === "string") curn = c;
+  else if (c && typeof c === "object") {
+    curn =
+      (typeof c.entityUrn === "string" && c.entityUrn) ||
+      (typeof c["*entityUrn"] === "string" && c["*entityUrn"]) ||
+      "";
+  }
+  if (!curn && typeof node.conversationUrn === "string") curn = node.conversationUrn;
+  if (!curn && typeof node["*conversationUrn"] === "string") curn = node["*conversationUrn"];
+  if (curn) return bentoLiThreadIdFromUrn(curn);
+  var own = bentoLiOwnUrn(node);
+  if (own && own.indexOf("(") >= 0) {
+    var inner = own.slice(own.indexOf("(") + 1, own.lastIndexOf(")"));
+    var parts = inner.split(",");
+    for (var i = 0; i < parts.length && parts.length > 2; i++) {
+      var p = parts[i].trim();
+      if (p.indexOf("2-") === 0) return p;
+    }
+  }
+  return "";
+}
+
+// A {memberId: displayName} map over an entire payload. Walk every node; when a node carries BOTH a
+// display name (bentoLiNameOfMember) AND a profile/member urn (bentoLiProfileUrnOf -> member id), record
+// map[memberId] = name, first non-empty winning. This is what lets a bare sender urn (messages often
+// carry only the sender's urn, no name) resolve to a real display name carried on a participant node.
+function bentoLiMemberNameMap(json) {
+  var map = {};
+  bentoLiWalk(json, function (node) {
+    var name = bentoLiNameOfMember(node);
+    if (!name) return;
+    var id = bentoLiMemberIdFromUrn(bentoLiProfileUrnOf(node));
+    if (id) map[id] = bentoLiBetterName(map[id], name);
+  });
+  return map;
+}
+
+// Content-free key-path discovery, for pinning a live shape headlessly. Walks an observed payload and
+// returns an OBJECT whose KEYS are the dotted paths (array indices collapsed to "[]") where either the key
+// NAME contains one of keyTokens (case-insensitive) or -- when matchProfileUrn is set -- the leaf string
+// value is a member profile urn; every value is the boolean true. ONLY schema field NAMES ever appear: never
+// a value, a display name, message text, or the urn itself. The /api/diag logger logs key names verbatim and
+// reduces string VALUES to length, so carrying the paths as KEYS (not values) is what lets Prime's live run
+// reveal where LinkedIn keeps the viewer id, or a message's reactions, without leaking any content. Capped so
+// a large payload can't flood the log. JSON parsed from text has no cycles, so no cycle guard is needed.
+function bentoLiKeyPaths(json, keyTokens, matchProfileUrn, cap) {
+  var out = {};
+  var count = 0;
+  var limit = cap || 40;
+  var tokens = (keyTokens || []).map(function (t) { return String(t).toLowerCase(); });
+  function record(path) {
+    if (count >= limit || out[path]) return;
+    out[path] = true;
+    count++;
+  }
+  (function visit(node, path) {
+    if (count >= limit || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) visit(node[i], path + "[]");
+      return;
+    }
+    for (var k in node) {
+      if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+      var kl = k.toLowerCase();
+      var child = path ? path + "." + k : k;
+      for (var t = 0; t < tokens.length; t++) {
+        if (kl.indexOf(tokens[t]) >= 0) {
+          record(child);
+          break;
+        }
+      }
+      var v = node[k];
+      if (matchProfileUrn && typeof v === "string" && v.indexOf("urn:li:fsd_profile:") === 0) record(child);
+      if (v && typeof v === "object") visit(v, child);
+    }
+  })(json, "");
+  return out;
+}
+
+// Self (Scott) from the one participant LinkedIn itself marks as at distance SELF; "" when none is.
+function bentoLiSelfIdFromDistance(json) {
+  var found = "";
+  bentoLiWalk(json, function (node) {
+    var member = (node.participantType || {}).member || {};
+    if (!found && member.distance === "SELF") found = bentoLiMemberIdFromUrn(bentoLiProfileUrnOf(node));
+  });
+  return found;
+}
+
+// Self (Scott) from an EXPLICIT viewer/mailbox field. Walk for any of a known set of keys carrying a
+// member urn (as a bare string, or an object with a profile/entity/host urn) and return its member id.
+// This is the authoritative path when the payload names the viewer; "" when none is present.
+function bentoLiSelfIdFromField(json) {
+  var found = "";
+  var keys = [
+    "mailboxUrn", "*mailboxUrn",
+    "viewer", "*viewer",
+    "viewerUrn", "*viewerUrn",
+    "me", "*me",
+    "owner", "*owner",
+    "hostViewerUrn", "*hostViewerUrn"
+  ];
+  bentoLiWalk(json, function (node) {
+    if (found) return;
+    for (var i = 0; i < keys.length; i++) {
+      var v = node[keys[i]];
+      var urn = "";
+      if (typeof v === "string") urn = v;
+      else if (v && typeof v === "object") {
+        urn =
+          (typeof v.entityUrn === "string" && v.entityUrn) ||
+          (typeof v["*entityUrn"] === "string" && v["*entityUrn"]) ||
+          (typeof v.hostIdentityUrn === "string" && v.hostIdentityUrn) ||
+          (typeof v.profileUrn === "string" && v.profileUrn) ||
+          (typeof v["*profileUrn"] === "string" && v["*profileUrn"]) ||
+          "";
+      }
+      if (urn) {
+        var id = bentoLiMemberIdFromUrn(urn);
+        if (id) {
+          found = id;
+          return;
+        }
+      }
+    }
+  });
+  return found;
+}
+
+// Self (Scott) by the COMMON-PARTICIPANT heuristic: Scott sits in EVERY conversation, each counterpart in
+// only one/few, so tally how many DISTINCT conversations each participant member id appears in and take
+// the clear winner -- an id in >= 2 conversations that strictly beats every other. Otherwise "", because a
+// wrong self id flips every direction (an unclear signal must not guess). Data-driven, so it rides churn.
+function bentoLiSelfIdCommon(json) {
+  var counts = Object.create(null);
+  bentoLiWalk(json, function (convNode) {
+    var urn = bentoLiOwnUrn(convNode);
+    if (!urn || urn.indexOf("msg_conversation") < 0) return;
+    var here = Object.create(null);
+    bentoLiWalk(convNode, function (n) {
+      var pid = bentoLiMemberIdFromUrn(bentoLiProfileUrnOf(n));
+      if (pid) here[pid] = true;
+    });
+    for (var pid in here) {
+      if (Object.prototype.hasOwnProperty.call(here, pid)) {
+        counts[pid] = (counts[pid] || 0) + 1;
+      }
+    }
+  });
+  var bestId = "";
+  var bestN = 0;
+  var tie = false;
+  for (var id in counts) {
+    if (!Object.prototype.hasOwnProperty.call(counts, id)) continue;
+    var n = counts[id];
+    if (n > bestN) {
+      bestN = n;
+      bestId = id;
+      tie = false;
+    } else if (n === bestN) {
+      tie = true;
+    }
+  }
+  return bestN >= 2 && bestId && !tie ? bestId : "";
+}
+
+// Resolve self: the EXPLICIT viewer/mailbox field first (bentoLiSelfIdFromField), else the COMMON-
+// PARTICIPANT heuristic (bentoLiSelfIdCommon). The old "first tuple element of a conversation urn"
+// heuristic is deliberately dropped -- it is known-unreliable (the mailbox owner is not always the first
+// tuple element), and a wrong self id flips sender/direction, whereas "" merely treats every message as
+// incoming (safe: it only mislabels a sender, never sends). Prefer "" over a wrong guess.
+function bentoLiResolveSelfId(json) {
+  return bentoLiSelfIdFromField(json) || bentoLiSelfIdCommon(json) || "";
+}
+
+// Who a node is: a member id, else (a page or other non-member taking part) a participant's own urn.
+function bentoLiParticipantId(node) {
+  return bentoLiMemberIdFromUrn(bentoLiProfileUrnOf(node)) ||
+    (node.participantType ? bentoLiProfileUrnOf(node) || bentoLiOwnUrn(node) : "");
+}
+
+// Whether Scott is the only one in a conversation. False while its participants aren't known.
+function bentoLiIsAlone(convNode, selfId) {
+  var people = convNode.conversationParticipants;
+  return !!selfId && Array.isArray(people) && people.length > 0 &&
+    people.every(function (p) { return bentoLiParticipantId(p) === selfId; });
+}
+
+// The conversation's COUNTERPART display names: every participant member id within the node that is NOT
+// selfId, de-duped and in walk order. A participant that carries only a urn (no name fields) still
+// resolves via nameMap. This REPLACES "the full participant list" -- self is always excluded, so the row
+// to_line it feeds never contains Scott, and a 1:1 yields exactly the one other party.
+function bentoLiCounterparts(convNode, selfId, nameMap) {
+  var names = [];
+  var seen = Object.create(null);
+  var map = nameMap || {};
+  bentoLiWalk(convNode, function (node) {
+    var pid = bentoLiParticipantId(node);
+    if (!pid) return;
+    if (selfId && pid === selfId) return;
+    var name = bentoLiBetterName(bentoLiNameOfMember(node), map[pid]);
+    if (!name || seen[name]) return;
+    seen[name] = true;
+    names.push(name);
+  });
+  return names;
+}
+
+// What to show for the parts of a message that aren't text, from its renderContent list: each a short label in
+// brackets, with its name when it has one. A key this doesn't know still says something is there.
+var BENTO_LI_PARTS = {
+  file: "File", vectorImage: "Photo", image: "Photo", video: "Video", audio: "Voice message", externalMedia: "Link",
+  hostUrnData: "Shared post", videoMeeting: "Video meeting", forwardedMessageContent: "Forwarded message",
+  unavailableContent: "Unavailable content"
+};
+var BENTO_LI_NOT_PARTS = { repliedMessageContent: true, awayMessage: true, messageAdRenderContent: true };
+
+function bentoLiPartsText(renderContent) {
+  var out = [];
+  (Array.isArray(renderContent) ? renderContent : []).forEach(function (part) {
+    for (var key in part || {}) {
+      var v = part[key];
+      if (!v || typeof v !== "object" || BENTO_LI_NOT_PARTS[key]) continue;
+      var name = bentoLiTextOf(v.name) || bentoLiTextOf(v.title) || bentoLiTextOf(v.messageBody) || bentoLiTextOf(v.body);
+      out.push("[" + (BENTO_LI_PARTS[key] || "Attachment") + (name ? ": " + bentoLiToSnippet(name) : "") + "]");
+    }
+  });
+  return out.join("\n");
+}
+
+// The words of the message this one replies to, "" when it isn't a reply.
+function bentoLiQuotedText(renderContent) {
+  var quoted = "";
+  (Array.isArray(renderContent) ? renderContent : []).forEach(function (part) {
+    var v = part && part.repliedMessageContent;
+    if (!v || quoted) return;
+    var original = v.originalMessage || {};
+    quoted = bentoLiTextOf(v.messageBody) || bentoLiTextOf(original.body) || bentoLiPartsText(original.renderContent);
+  });
+  return bentoLiToSnippet(quoted);
+}
+
+// A message's reactions as Bento stores them, [{emoji, count, mine}] in JSON. undefined when the node says
+// nothing about reactions, so a thinner copy of a message never clears the ones already known.
+function bentoLiReactionsOf(node) {
+  if (!Array.isArray(node.reactionSummaries)) return undefined;
+  var out = [];
+  node.reactionSummaries.forEach(function (r) {
+    if (!r || !r.emoji || !(r.count > 0)) return;
+    out.push(r.viewerReacted === true ? { emoji: r.emoji, count: r.count, mine: true } : { emoji: r.emoji, count: r.count });
+  });
+  return out.length ? JSON.stringify(out) : "";
+}
+
+// One message node as a plain record, or null for a bare reference to a message (no time, or nothing in it).
+function bentoLiMessageRecord(node, selfId, nameMap) {
+  if (!bentoLiIsMessageNode(node)) return null;
+  var at = Number(node.deliveredAt != null ? node.deliveredAt : node.createdAt);
+  var ts = bentoLiMsToSeconds(at);
+  var format = String(node.messageBodyRenderFormat || "");
+  var words = [bentoLiTextOf(node.body), bentoLiPartsText(node.renderContent)].filter(Boolean).join("\n");
+  if (!words && format === "RECALLED") words = "[Message deleted]";
+  if (ts === null || !words) return null;
+  var senderId = bentoLiSenderIdOf(node);
+  return {
+    cid: bentoLiConvIdOfMessage(node),
+    urn: bentoLiOwnUrn(node),
+    body: words,
+    ts: ts,
+    ms: at,
+    senderId: senderId,
+    senderName: (nameMap || {})[senderId] || "",
+    outgoing: !!(selfId && senderId && senderId === selfId),
+    system: format === "SYSTEM",
+    subject: bentoLiTextOf(node.subject),
+    replyTo: bentoLiQuotedText(node.renderContent),
+    reactions: bentoLiReactionsOf(node)
+  };
+}
+
+// The latest preview message inside a conversation node, or null when the node nests no message. "Latest"
+// is the max ts.
+function bentoLiLatestMessageIn(convNode, selfId, nameMap) {
+  var best = null;
+  bentoLiWalk(convNode, function (node) {
+    var cur = bentoLiMessageRecord(node, selfId, nameMap);
+    if (cur && (!best || cur.ts >= best.ts)) best = cur;
+  }, "renderContent");
+  return best;
+}
+
+// The conversation's label in Bento's list. LinkedIn's own words for it (``type``) are "Sponsored" or
+// "InMail"; a conversation in its Other tab carries the SECONDARY_INBOX category.
+function bentoLiChip(conv) {
+  var type = String(conv.type || "");
+  if (/sponsored|linkedin offer/i.test(type)) return "Sponsored";
+  if (/inmail/i.test(type)) return "InMail";
+  if ((conv.categories || []).indexOf("SECONDARY_INBOX") >= 0) return "Other";
+  return conv.group ? "Group DM" : "DM";
+}
+
+// Put a newer copy of a conversation over the one held. The realtime stream sends only the fields that
+// changed, so the others stay; "read" clears a count left from before. Mutates and returns ``held``.
+function bentoLiMergeConversation(held, node) {
+  for (var k in node) {
+    if (node[k] === null || node[k] === undefined) continue;
+    if (k === "messages") {
+      var had = bentoLiLatestMessageIn(held.messages);
+      var got = bentoLiLatestMessageIn(node.messages);
+      if (had && (!got || got.ts < had.ts)) continue;
+    }
+    held[k] = node[k];
+  }
+  if (node.read === true && node.unreadCount === undefined) held.unreadCount = 0;
+  if (node.unreadCount === 0 && node.read === undefined) held.read = true;
+  return held;
+}
+
+// Parse a conversations payload into plain conversation records, one per node whose OWN urn contains
+// "msg_conversation". Each: {id, group, unread, ts, snippet, counterparts, alone, name, senderName, outgoing}.
+// counterparts are the participants EXCEPT self (never Scott); name is the group title else counterparts
+// joined; group is groupChat/title/>1 counterpart; ts/snippet/senderName/outgoing come from the latest
+// nested preview message (its sender resolved through nameMap).
+function bentoLiParseConversations(json, selfId, nameMap, latestOf) {
+  var out = [];
+  var seen = Object.create(null);
+  var map = nameMap || {};
+  bentoLiWalk(json, function (node) {
+    var urn = bentoLiOwnUrn(node);
+    if (!urn || urn.indexOf("msg_conversation") < 0) return;
+    var id = bentoLiThreadIdFromUrn(urn);
+    if (!id || seen[id]) return;
+    seen[id] = true;
+    var counterparts = bentoLiCounterparts(node, selfId, map);
+    var title = bentoLiTextOf(node.title) || bentoLiTextOf(node.name);
+    var group = node.groupChat === true || !!title || counterparts.length > 1;
+    var unread =
+      (typeof node.unreadCount === "number" && node.unreadCount > 0) || node.read === false;
+    var latest = bentoLiLatestMessageIn(node, selfId, map);
+    var held = latestOf && latestOf[id];
+    if (held && (!latest || held.ts > latest.ts)) latest = held;
+    out.push({
+      id: id,
+      group: group,
+      type: bentoLiTextOf(node.conversationTypeText),
+      categories: Array.isArray(node.categories) ? node.categories : [],
+      unread: unread && !(latest && latest.system), // "X joined" is nobody writing to him
+      ts: latest ? latest.ts : null,
+      snippet: latest ? latest.body : "",
+      counterparts: counterparts,
+      alone: bentoLiIsAlone(node, selfId),
+      name: title || counterparts.join(", "),
+      senderName: latest ? latest.senderName : "",
+      outgoing: latest ? latest.outgoing : false
+    });
+  });
+  return out;
+}
+
+// Parse any payload into plain message records (bentoLiMessageRecord), in walk order. A quoted or forwarded
+// original sits inside renderContent and is not a message of its own here, so that is not walked into. With
+// selfId unknown every message is treated as incoming.
+function bentoLiParseMessages(json, selfId, nameMap) {
+  var out = [];
+  bentoLiWalk(json, function (node) {
+    var record = bentoLiMessageRecord(node, selfId, nameMap);
+    if (record) out.push(record);
+  }, "renderContent");
+  return out;
+}
+
+// The one builder that knows the LinkedIn row contract. Its caller supplies a conversation id, an id
+// prefix + colon-free seed, the sender/to fields, the displayed text, a ts, and (list rows only) an
+// unread flag; this assembles the stored shape, groups on the conversation id and labels the chip.
+// Returns null without a conversation id (nothing to group on).
+function bentoLiRow(f) {
+  var cid = f.cid || "";
+  if (!cid) return null;
+  var row = {
+    source: "linkedin",
+    source_message_id: f.prefix + cid + "_" + bentoLiHash(f.idSeed),
+    source_thread_id: cid,
+    from_name: f.from_name,
+    from_address: f.from_address,
+    to: f.to || "",
+    subject: f.subject,
+    chip: f.chip || (f.group ? "Group DM" : "DM"),
+    date: f.date || "",
+    snippet: f.snippet,
+    body_text: f.body_text,
+    body_html: "",
+    eml: ""
+  };
+  if (typeof f.unread === "boolean") row.unread = f.unread;
+  if (typeof f.ts === "number" && isFinite(f.ts)) row.ts = f.ts;
+  if (f.reply_to) row.reply_to = f.reply_to;
+  // Read whole from the message, so an empty value means there are none now; absent means not looked at.
+  if (typeof f.reactions === "string") {
+    row.reactions = f.reactions;
+    row.reactions_read = true;
+  }
+  return row;
+}
+
+// A conversation's LIST row (prefix "L"), from a bentoLiParseConversations record. The id is seeded on
+// name+snippet+ts, so a new message resurfaces the conversation while a re-observation keeps the id (never
+// resurrecting one archived in Bento). The server (store/inbox.py get_thread) renders from the contract:
+// from_name is the ACTUAL latest sender -- "me" for Scott, else conv.senderName, NEVER the joined list
+// (the live bug: a 1:1's from_name named both of them); from_address "self" for Scott else "";
+// to_line the COUNTERPARTS joined (self excluded) or "me" when none, as the server reads the other party
+// from it, so it must never contain Scott.
+function bentoLiConversationRow(conv) {
+  if (!conv || !conv.id) return null;
+  var counterparts = Array.isArray(conv.counterparts) ? conv.counterparts : [];
+  var name = conv.name || "";
+  var snippet = bentoLiToSnippet(conv.snippet || "");
+  var own = !!conv.outgoing;
+  var idSeed =
+    name + "\x1f" + snippet + "\x1f" + (conv.ts === null || conv.ts === undefined ? "" : String(conv.ts));
+  return bentoLiRow({
+    cid: conv.id,
+    prefix: "L",
+    idSeed: idSeed,
+    from_name: own ? "me" : (conv.senderName || name || ""),
+    from_address: own ? "self" : "",
+    to: counterparts.length ? counterparts.join(", ") : "me",
+    subject: bentoLiFirstLineOf(snippet) || name,
+    group: !!conv.group,
+    chip: bentoLiChip(conv),
+    snippet: snippet,
+    body_text: snippet,
+    ts: conv.ts,
+    date: bentoLiDateFromTs(conv.ts),
+    unread: !!conv.unread
+  });
+}
+
+// Whether a conversation belongs in Bento's inbox: not an ad, and not one put away on LinkedIn.
+function bentoLiInInbox(conv) {
+  var categories = conv.categories || [];
+  return bentoLiChip(conv) !== "Sponsored" && categories.indexOf("ARCHIVE") < 0 && categories.indexOf("SPAM") < 0;
+}
+
+// The inbox-truth id list for a set of parsed conversation records: each conversation's "L" ROW
+// source_message_id -- NOT the bare conversation id. set_inbox_truth matches a posted id against the
+// stored message_id ("linkedin:" + source_message_id), so the bare conversation id ("2-…") never
+// matches a stored "linkedin:L2-…_<hash>" row and would set membership on nothing (the a2820 live bug:
+// +0 into inbox). De-duped, with the currently-open conversation led first so a freshly opened thread
+// surfaces at once. Only the "L" row carries a conversation's inbox membership (bubbles do not), exactly
+// like Messenger. Pure and node-testable.
+function bentoLiInboxIds(convRecords, openId) {
+  var ids = [];
+  var seen = Object.create(null);
+  var openMid = "";
+  var list = Array.isArray(convRecords) ? convRecords : [];
+  for (var i = 0; i < list.length; i++) {
+    if (!bentoLiInInbox(list[i])) continue;
+    var lrow = bentoLiConversationRow(list[i]);
+    if (!lrow) continue;
+    var mid = lrow.source_message_id;
+    if (seen[mid]) continue;
+    seen[mid] = true;
+    ids.push(mid);
+    if (openId && list[i].id === openId) openMid = mid;
+  }
+  if (openMid) {
+    ids = [openMid].concat(
+      ids.filter(function (x) {
+        return x !== openMid;
+      })
+    );
+  }
+  return ids;
+}
+
+// What a message's id is made from: its sender, second and words, which stay the same however it is heard of.
+function bentoLiIdSeed(msg) {
+  return (msg.senderId || "") + "\x1f" + (msg.ts === null || msg.ts === undefined ? "" : String(msg.ts)) + "\x1f" + (msg.body || "");
+}
+
+// Mark the messages whose id would be another's too: the same words from one person in one second. The
+// earliest keeps the plain id, whichever was heard of first, and the others' exact times go into theirs. Going by the
+// time, not the urn, one message heard of under two urns stays one.
+function bentoLiMarkTwins(records) {
+  var earliest = Object.create(null);
+  function key(m) { return m.cid + "\x1f" + bentoLiIdSeed(m); }
+  records.forEach(function (m) {
+    var k = key(m);
+    if (!(earliest[k] <= m.ms)) earliest[k] = m.ms;
+  });
+  records.forEach(function (m) { m.twin = earliest[key(m)] !== m.ms; });
+}
+
+// One message in an observed conversation (prefix "M"), from a bentoLiParseMessages record plus the
+// conversation's COUNTERPARTS (array, self excluded), group flag and chip. Null for an empty body. Its id is stable
+// across re-observations and distinct per message (bentoLiIdSeed, bentoLiMarkTwins). The row contract:
+//   from_name    : "LinkedIn" for a line LinkedIn itself wrote, "me" when Scott sent it, else the sender's real display name (msg.senderName, mapped
+//                  from the sender id) -- NOT the counterpart list.
+//   from_address : "self" for Scott's own message, else "".
+//   to (to_line) : the counterparts joined (self excluded), or "me" when there are none.
+function bentoLiMessageRow(msg, counterparts, group, chip) {
+  if (!msg || !msg.cid) return null;
+  var body = msg.body || "";
+  if (!body) return null;
+  var cps = Array.isArray(counterparts) ? counterparts : [];
+  return bentoLiRow({
+    cid: msg.cid,
+    prefix: "M",
+    idSeed: bentoLiIdSeed(msg) + (msg.twin ? "\x1f" + msg.ms : ""),
+    from_name: msg.system ? "LinkedIn" : msg.outgoing ? "me" : (msg.senderName || ""),
+    from_address: msg.outgoing && !msg.system ? "self" : "",
+    to: cps.length ? cps.join(", ") : "me",
+    subject: msg.subject || bentoLiFirstLineOf(body) || (cps.length ? cps[0] : "") || bentoLiToSnippet(body),
+    group: !!group,
+    chip: chip,
+    reply_to: msg.replyTo,
+    reactions: msg.reactions,
+    snippet: bentoLiToSnippet(body),
+    body_text: body,
+    ts: msg.ts,
+    date: bentoLiDateFromTs(msg.ts)
+  });
+}
+
+// The content-free "linkedin-scrape" diagnostic: counts and flags only, never a name, message text or URN.
+// ``observed`` counts the payloads of each kind heard so far; ``newerRows`` the conversations whose latest line
+// only the drawn list told, so a realtime stream that stops being heard shows.
+function bentoLiScrapeDiag(d) {
+  var diag = { type: "linkedin-scrape" };
+  ["conversations", "messages", "unread", "newerRows", "parseFailures"].forEach(function (k) { diag[k] = d[k] || 0; });
+  for (var kind in d.observed || {}) diag["heard_" + kind] = d.observed[kind];
+  for (var error in d.unreadable || {}) diag["unreadable_" + error] = d.unreadable[error];
+  diag.sawSelfId = !!d.sawSelfId;
+  diag.selfProven = !!d.selfProven;
+  return diag;
+}
+
+// Words compared without spaces: a line break in a box or a bubble can come back as no character at all.
+function bentoLiLetters(s) {
+  return String(s || "").replace(/\s+/g, "").toLowerCase();
+}
+
+// Whether a list row's clock time ("2:47 PM" or "14:47"), which LinkedIn shows for today only, could be ``ts``.
+function bentoLiLabelFits(label, ts, now) {
+  var words = String(label || "").replace(/\s+/g, " ").trim().toLowerCase();
+  var clock = function (options) {
+    return new Date(ts * 1000).toLocaleString("en-US", options).replace(/\s+/g, " ").toLowerCase();
+  };
+  return now - ts < 86400 && (words === clock({ hour: "numeric", minute: "2-digit" })
+    || words === clock({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" }));
+}
+
+/**
+ * Bring the conversations up to date from the drawn list, for whatever the page's own data didn't tell: a
+ * row's "Sponsored" label, a newer line than the one held, and a row that turned unread or read.
+ *
+ * A row carries no id, so it counts only when exactly one row and one conversation have that name. "Newer" is
+ * a clock time (today's) the held line can't have, or words that changed since this row was last looked at. The unread
+ * mark is trusted when it is there, and when it goes away again, never for being absent all along.
+ *
+ * @param {Object[]} convs  conversation records (bentoLiParseConversations); changed in place
+ * @param {Array<{name: string, snippet: string, time: string, pill: string, unread: boolean}>} rows
+ * @param {Object} seen  what each row last showed, by conversation id; kept between calls by the caller
+ * @param {number} now  epoch seconds
+ * @returns {number} how many conversations had a newer line in the list
+ */
+function bentoLiFollowRows(convs, rows, seen, now) {
+  function byName(list) {
+    var map = Object.create(null);
+    list.forEach(function (x) {
+      var key = bentoLiLetters(x.name);
+      map[key] = map[key] === undefined ? x : null; // two of a name: neither can be told apart
+    });
+    return map;
+  }
+  var named = byName(rows);
+  var ours = byName(convs);
+  var newer = 0;
+  convs.forEach(function (conv) {
+    var key = bentoLiLetters(conv.name);
+    var row = key && ours[key] && named[key];
+    if (!row) return;
+    if (row.pill && !conv.type) conv.type = row.pill;
+    var words = row.snippet;
+    var own = /^You:\s/.test(words);
+    var speaker = (words.match(/^([^:]{1,60}):\s/) || [])[1] || "";
+    var sayer = conv.counterparts.filter(function (n) { return n === speaker || n.split(" ")[0] === speaker; })[0];
+    if (own || sayer) words = words.replace(/^[^:]+:\s+/, "");
+    var was = seen[conv.id] || (seen[conv.id] = { row: row.snippet, unread: false });
+    var letters = bentoLiLetters(words);
+    var same = !letters || bentoLiLetters(conv.snippet).slice(0, 40) === letters.slice(0, 40);
+    if (same) {
+      delete was.line;
+    } else if (was.row !== row.snippet || (/^\d/.test(row.time) && !bentoLiLabelFits(row.time, conv.ts, now))) {
+      was.line = { snippet: words, outgoing: own, senderName: own ? "" : sayer || conv.counterparts[0] || conv.name, ts: now };
+    }
+    was.row = row.snippet;
+    if (was.line && !(conv.ts > was.line.ts)) {
+      newer++;
+      conv.snippet = was.line.snippet;
+      conv.outgoing = was.line.outgoing;
+      conv.senderName = was.line.senderName;
+      conv.ts = was.line.ts;
+    }
+    if (row.unread) conv.unread = true;
+    else if (was.unread) conv.unread = false;
+    was.unread = was.unread || row.unread;
+  });
+  return newer;
+}
+
+(function () {
+  "use strict";
+
+  // Pure-helper require under node (tests) skips all browser wiring.
+  if (typeof window === "undefined") return;
+  // Needs common.js. The flag names the Bento copy this script started under: a second injection into a live page
+  // does nothing, and one after an extension reload (a new Bento) starts fresh.
+  if (!window.Bento || window.__bentoLinkedinStarted === window.Bento) return;
+  window.__bentoLinkedinStarted = window.Bento;
+
+  var Bento = window.Bento;
+
+  // What the page's data has said so far this session. Bounded: the oldest go first, and each was handed to Bento
+  // when it arrived. A batch, conversations included, stays under common.js's MAX_ROWS.
+  var MAX_MESSAGES = 5000;
+  var BATCH_HEARD = 90; // the messages last heard of
+  var BATCH_OLDEST = 40; // the oldest drawn, so the history walk can have a page sent again that Bento lost
+  var MAX_CONVERSATIONS = 60;
+  var convNodes = Object.create(null); // conversation id -> its node, newest facts merged in
+  var messages = new Map(); // message urn -> record, in the order last heard of
+  var names = Object.create(null); // member id -> display name
+  var latest = Object.create(null); // conversation id -> its newest message record
+  var created = []; // {n, cid, letters} for the last messages LinkedIn confirmed creating in this tab
+  var createdCount = 0; // how many it ever did, each one's ``n``
+  var CREATED_KEPT = 20;
+  var rowsSeen = Object.create(null); // for bentoLiFollowRows
+  var selfId = "";
+  var selfProven = false; // from the page itself, not the best guess
+  var observed = { conversations: 0, messages: 0, mailboxCounts: 0, realtime: 0, created: 0, marked: 0 };
+  var parseFailures = 0;
+  var keyDiagSent = false;
+
+  function openConvId() {
+    return bentoLiConvIdFromHref(location.pathname || "");
+  }
+
+  // Every message box on the page, in the open conversation and in any other chat window.
+  function composers() {
+    return Array.prototype.filter.call(
+      document.querySelectorAll("form.msg-form .msg-form__contenteditable[contenteditable='true']"),
+      function (box) { return box.offsetParent !== null; }
+    );
+  }
+
+  function hearMessages(json, kind) {
+    bentoLiParseMessages(json, selfId, names).forEach(function (record) {
+      if (kind === "created") {
+        // The answer to his own send doesn't always repeat who sent it, or where.
+        record.senderId = record.senderId || selfId;
+        // With another chat window on the page it could be from there: then it waits for data that says where.
+        record.cid = record.cid || (composers().length > 1 ? "" : openConvId());
+        created.push({ n: ++createdCount, cid: record.cid, letters: bentoLiLetters(record.body) });
+        if (created.length > CREATED_KEPT) created.shift();
+      }
+      if (!record.cid) return;
+      var key = record.urn || record.cid + record.ts + record.body;
+      var had = messages.get(key);
+      if (had && record.reactions === undefined) record.reactions = had.reactions;
+      messages.delete(key);
+      messages.set(key, record);
+      var last = latest[record.cid];
+      if (last && last.ts > record.ts) return;
+      latest[record.cid] = record;
+      var conv = convNodes[record.cid];
+      if (kind === "realtime" && conv && !had && record.senderId && record.senderId !== selfId && openConvId() !== record.cid) {
+        conv.unreadCount = Math.max(1, conv.unreadCount || 0);
+      }
+    });
+    while (messages.size > MAX_MESSAGES) messages.delete(messages.keys().next().value);
+  }
+
+  // Only same-window messages carrying our tag are accepted; one that doesn't parse is counted, never thrown.
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (e.source !== window || !d || d.bento !== "bento-li-gql" || observed[d.kind] === undefined) return;
+    observed[d.kind]++;
+    if (d.kind === "mailboxCounts") return;
+    var json;
+    try {
+      json = JSON.parse(d.body);
+    } catch (err) {
+      void err;
+      parseFailures++;
+      return;
+    }
+    if (d.kind === "marked") {
+      // His own change to conversations: {entities: {<conversation urn>: {patch: {$set: {read}}}}}.
+      var entities = json.entities || {};
+      for (var urn in entities) {
+        var conv = convNodes[bentoLiThreadIdFromUrn(urn)];
+        var set = ((entities[urn] || {}).patch || {}).$set || {};
+        if (conv && typeof set.read === "boolean") bentoLiMergeConversation(conv, { read: set.read, unreadCount: set.read ? 0 : 1 });
+      }
+    } else {
+      if (!selfProven) {
+        var sure = bentoLiSelfIdFromDistance(json);
+        selfId = sure || selfId || bentoLiResolveSelfId(json);
+        selfProven = !!sure;
+      }
+      var more = bentoLiMemberNameMap(json);
+      for (var id in more) names[id] = bentoLiBetterName(names[id], more[id]);
+      bentoLiWalk(json, function (node) {
+        if (bentoLiOwnUrn(node).indexOf("msg_conversation") < 0) return;
+        var cid = bentoLiThreadIdFromUrn(bentoLiOwnUrn(node));
+        if (cid) convNodes[cid] = bentoLiMergeConversation(convNodes[cid] || {}, node);
+      }, "renderContent");
+      hearMessages(json, d.kind);
+      if (!keyDiagSent && d.kind === "messages") {
+        // Once a session: the names of the fields that hold reactions, labels and categories, never a value, so
+        // a change in LinkedIn's schema shows in the log. The server logs only a diag's top-level key names.
+        keyDiagSent = true;
+        var keys = { type: "linkedin-keys" };
+        var paths = bentoLiKeyPaths([json, Object.values(convNodes)], ["reaction", "typetext", "categor", "bodyrenderformat"], false, 40);
+        for (var p in paths) keys["at_" + p.replace(/[^A-Za-z0-9]+/g, "_")] = true;
+        sendDiag(keys);
+      }
+    }
+    Bento.syncNow({});
+  }, false);
+
+  function shown(root, selector) {
+    return Bento.text(Bento.q(root, selector)).replace(/\s+/g, " ");
+  }
+
+  // The conversation list as drawn. The unread mark's class is a best guess, which bentoLiFollowRows allows for.
+  function listRows() {
+    var items = Array.prototype.filter.call(document.querySelectorAll("li.msg-conversation-listitem"), function (li) { return !window.BentoLinkedin.floating(li); });
+    return items.map(function (li) {
+      return {
+        name: shown(li, '[class*="msg-conversation-card__participant-names"]'),
+        snippet: shown(li, '[class*="msg-conversation-card__message-snippet"]'),
+        time: shown(li, '[class*="msg-conversation-card__time-stamp"]'),
+        pill: shown(li, '[class*="msg-conversation-card__pill"]'),
+        unread: !!Bento.q(li, '[class*="--unread"], [class*="unread-count"]'),
+        link: Bento.q(li, ".msg-conversation-listitem__link")
+      };
+    });
+  }
+
+  // The bubbles drawn in ``root``, or anywhere on the page: {el, urn, own, reactions}. ``el`` holds the bubble and
+  // its reactions.
+  function bubbles(root) {
+    return Array.prototype.map.call((root || document).querySelectorAll(".msg-s-event-listitem[data-event-urn]"), function (item) {
+      var el = item.closest("li") || item;
+      return {
+        el: el,
+        item: item,
+        urn: Bento.attr(item, "data-event-urn"),
+        own: !item.classList.contains("msg-s-event-listitem--other"),
+        reactions: Array.prototype.map.call(
+          el.querySelectorAll('.msg-reactions-reaction-summary-presenter__container [class*="__pill-container"]'), readPill
+        ).filter(function (r) { return r.emoji; })
+      };
+    });
+  }
+
+  function readPill(li) {
+    var words = Bento.text(li);
+    var mine = '[class*="__pill--viewer-reacted"]';
+    return {
+      emoji: (words.match(/\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*/u) || [""])[0],
+      count: parseInt((words.match(/\d+/) || ["1"])[0], 10),
+      mine: li.matches(mine) || !!Bento.q(li, mine),
+      button: Bento.q(li, "button") || li
+    };
+  }
+
+  // What the drawn bubbles settle: which sender is Scott (LinkedIn marks everyone else's), and the reactions
+  // on each, which can change with no new data for the message itself.
+  function readBubbles() {
+    var his = Object.create(null);
+    var drawn = bubbles();
+    drawn.forEach(function (b) {
+      var record = messages.get(b.urn);
+      if (!record) return;
+      if (b.own && !record.system && record.senderId) his[record.senderId] = true;
+      if (!b.reactions.length && !record.reactions) return;
+      var before = record.reactions;
+      record.reactions = b.reactions.length ? JSON.stringify(b.reactions.map(function (r) {
+        return r.mine ? { emoji: r.emoji, count: r.count, mine: true } : { emoji: r.emoji, count: r.count };
+      })) : "";
+      if (record.reactions === before) return;
+      messages.delete(b.urn); // news of it: to the end, among those sent
+      messages.set(b.urn, record);
+    });
+    var ids = Object.keys(his);
+    if (!selfProven && ids.length === 1 && drawn.some(function (b) { return !b.own; })) {
+      selfId = ids[0];
+      selfProven = true;
+    }
+  }
+
+  // A conversation whose people aren't known yet waits: filed without them it would read as a note to himself.
+  function conversations() {
+    var list = bentoLiParseConversations(Object.keys(convNodes).map(function (id) { return convNodes[id]; }), selfId, names, latest)
+      .filter(function (c) { return c.ts !== null && (c.name || c.alone); });
+    list.sort(function (a, b) { return b.ts - a.ts; });
+    return list.slice(0, MAX_CONVERSATIONS);
+  }
+
+  // Add-only inbox-truth: post the conversation ids seen so each appears in Bento's inbox. NEVER a removal
+  // pass: the list comes a page at a time, so an id absent from it may simply not have been asked for.
+  function postInboxTruth(ids) {
+    chrome.runtime.sendMessage(
+      { type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin", ids: ids, complete: false, removals: false },
+      function () { void chrome.runtime.lastError; }
+    );
+  }
+
+  function sendDiag(diag) {
+    chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: diag }, function () { void chrome.runtime.lastError; });
+  }
+
+  // One batch: a row per conversation, and every message still held (common.js sends only what changed).
+  function scrapeLinkedin() {
+    readBubbles();
+    var convs = conversations();
+    var newerRows = bentoLiFollowRows(convs, listRows(), rowsSeen, Math.floor(Date.now() / 1000));
+    var convById = Object.create(null);
+    var rows = convs.map(function (c) {
+      convById[c.id] = c;
+      return bentoLiConversationRow(c);
+    });
+    var unread = convs.filter(function (c) { return c.unread; }).length;
+    var oldest = bubbles().map(function (b) { return messages.get(b.urn); }).filter(Boolean)
+      .sort(function (a, b) { return a.ts - b.ts; }).slice(0, BATCH_OLDEST);
+    bentoLiMarkTwins(Array.from(messages.values()));
+    new Set(oldest.concat(Array.from(messages.values()).slice(-BATCH_HEARD))).forEach(function (record) {
+      var conv = convById[record.cid];
+      if (!conv) return; // who it is with isn't known yet
+      record.senderName = names[record.senderId] || record.senderName;
+      record.outgoing = !!selfId && record.senderId === selfId;
+      var row = bentoLiMessageRow(record, conv.counterparts, conv.group, bentoLiChip(conv));
+      record.smid = row.source_message_id;
+      rows.push(row);
+    });
+    sendDiag(bentoLiScrapeDiag({
+      conversations: convs.length, messages: messages.size, unread: unread, newerRows: newerRows, observed: observed,
+      sawSelfId: !!selfId, selfProven: selfProven, parseFailures: parseFailures, unreadable: bentoLiWalk.failures
+    }));
+    var inboxIds = bentoLiInboxIds(convs, openConvId());
+    if (inboxIds.length) postInboxTruth(inboxIds);
+    return { account: LINKEDIN_ACCOUNT, account_name: LINKEDIN_ACCOUNT_NAME, messages: rows };
+  }
+
+  // For linkedin-actions.js, in this same isolated world.
+  window.BentoLinkedin = {
+    openConvId: openConvId,
+    conversations: conversations,
+    listRows: listRows,
+    // LinkedIn's Messaging window floats over the page with a list and chats of its own, under the same class names.
+    floating: function (el) {
+      var around = el.closest('[class*="msg-overlay"]');
+      return !!around && around.tagName !== "BODY" && around.tagName !== "HTML";
+    },
+    composers: composers,
+    bubbles: bubbles,
+    created: created,
+    createdCount: function () { return createdCount; },
+    timeOf: function (urn) { return messages.has(urn) ? messages.get(urn).ts : Infinity; },
+    conversationOf: function (urn) { return messages.has(urn) ? messages.get(urn).cid : ""; },
+    messagesIn: function (cid) { return Array.from(messages.values()).filter(function (m) { return m.cid === cid; }); }
+  };
+
+  Bento.start("linkedin", scrapeLinkedin);
+})();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    hash: bentoLiHash,
+    convIdFromHref: bentoLiConvIdFromHref,
+    threadIdFromUrn: bentoLiThreadIdFromUrn,
+    memberIdFromUrn: bentoLiMemberIdFromUrn,
+    msToSeconds: bentoLiMsToSeconds,
+    toSnippet: bentoLiToSnippet,
+    firstLineOf: bentoLiFirstLineOf,
+    walk: bentoLiWalk,
+    memberNameMap: bentoLiMemberNameMap,
+    keyPaths: bentoLiKeyPaths,
+    selfIdFromDistance: bentoLiSelfIdFromDistance,
+    selfIdFromField: bentoLiSelfIdFromField,
+    selfIdCommon: bentoLiSelfIdCommon,
+    resolveSelfId: bentoLiResolveSelfId,
+    counterparts: bentoLiCounterparts,
+    latestMessageIn: bentoLiLatestMessageIn,
+    mergeConversation: bentoLiMergeConversation,
+    parseConversations: bentoLiParseConversations,
+    parseMessages: bentoLiParseMessages,
+    partsText: bentoLiPartsText,
+    chip: bentoLiChip,
+    conversationRow: bentoLiConversationRow,
+    inInbox: bentoLiInInbox,
+    inboxIds: bentoLiInboxIds,
+    messageRow: bentoLiMessageRow,
+    row: bentoLiRow,
+    scrapeDiag: bentoLiScrapeDiag,
+    labelFits: bentoLiLabelFits,
+    followRows: bentoLiFollowRows,
+    letters: bentoLiLetters,
+    LINKEDIN_ACCOUNT: LINKEDIN_ACCOUNT
+  };
+}
