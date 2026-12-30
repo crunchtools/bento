@@ -514,7 +514,7 @@ class LabelsMixin(_Base):
         reserved_ph = ",".join("?" for _ in reserved)
         with self._tx():
             row = self._conn.execute("SELECT thread_id FROM messages WHERE message_id = ?", (message_id,)).fetchone()
-            if row is not None and str(row["thread_id"]) in self._mid_change_locked("relabel", "delabel"):
+            if row is not None and self._thread_mid_change_locked(str(row["thread_id"]), "relabel", "delabel"):
                 return
             have = {
                 int(row["label_id"])

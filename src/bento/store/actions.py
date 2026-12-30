@@ -15,6 +15,7 @@ from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACT
 from ._constants import (
     _ACTIONS_IN_FLIGHT,
     _GMAIL_USER_LABEL_ID,
+    _THREAD_ACTIONS_IN_FLIGHT,
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
     ACTION_MAX_RETRIES,
@@ -113,6 +114,12 @@ class ActionsMixin(_Base):
         lock."""
         rows = self._conn.execute(_ACTIONS_IN_FLIGHT, (json.dumps(actions),))
         return {str(row["thread_id"]) for row in rows if landed or str(row["state"]) != "done"}
+
+    def _thread_mid_change_locked(self, thread_id: str, *actions: str, landed: bool = True) -> bool:
+        """Whether ``_mid_change_locked`` would name this one thread, without going through all the others: for what
+        is asked row by row. The caller holds the lock."""
+        rows = self._conn.execute(_THREAD_ACTIONS_IN_FLIGHT, (json.dumps(actions), thread_id))
+        return any(landed or str(row["state"]) != "done" for row in rows)
 
     def _same_matter_locked(self, action: str, thread_id: str, after: int = 0) -> list[sqlite3.Row]:
         """The actions on the chat that settle the same thing as ``action`` and still count (waiting, on their way or

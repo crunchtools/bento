@@ -879,7 +879,7 @@ class MessagesMixin(_Base):
             "SELECT 1 FROM messages WHERE thread_id = ? AND source = 'messenger' AND unread = 1 LIMIT 1",
             (thread_id,),
         ).fetchone()
-        if lit is None or thread_id in self._mid_change_locked("unread", landed=False):
+        if lit is None or self._thread_mid_change_locked(thread_id, "unread", landed=False):
             return
         # A note-to-self (self line addressed to "me") stays unread per a2813 -- never reconciled read here.
         # An ordinary self reply to a contact carries that contact on its to-line, not "me", so it is spared.

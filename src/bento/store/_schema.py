@@ -283,6 +283,7 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS idx_actions_state ON actions(state);
 CREATE INDEX IF NOT EXISTS idx_actions_state_when ON actions(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_actions_thread ON actions(thread_id);
 -- Item 6 dry-run log: what the Gmail @-label mirror WOULD have stripped, as the extension reported
 -- it while dry_run is on. Lets Scott see from his phone what turning it On would do before he flips
 -- it. One row per observed thread; kept to the most recent handful per account (older rows pruned).

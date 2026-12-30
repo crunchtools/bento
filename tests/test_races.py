@@ -342,6 +342,34 @@ def test_a_read_from_before_a_label_change_does_not_undo_it(store: Store, read: 
     assert _labels(store) == 0
 
 
+@pytest.mark.parametrize("asks", ["the drawn row's labels", "a Messenger chat shown read"])
+def test_what_is_asked_row_by_row_costs_the_same_however_much_is_on_its_way(store: Store, asks: str) -> None:
+    store.upsert_messages(_RH, [_seen("gmail", unread=False)])
+    store.upsert_messages("messenger", [_seen("messenger", unread=True)])
+
+    def steps() -> int:
+        """How much work SQLite does for one row."""
+        _set(store, "UPDATE messages SET unread = 1 WHERE source = 'messenger'")
+        count = [0]
+        store._conn.set_progress_handler(lambda: count.__setitem__(0, count[0] + 1), 1)
+        if asks == "the drawn row's labels":
+            store.sync_message_source_labels("gmail:a1", "gmail", [])
+        else:
+            with store._tx():
+                store._clear_messenger_thread_read_locked("messenger:c1", False)
+        store._conn.set_progress_handler(None, 0)
+        return count[0]
+
+    before = steps()
+    store._conn.executemany(
+        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'queued', ?, ?)",
+        [(verb, f"gmail:other{n}", _RH, _LONG_AGO, _LONG_AGO) for n in range(300) for verb in ("relabel", "unread")],
+    )
+    store._conn.commit()
+    assert steps() <= before + 20
+
+
 def _seen(source: str, unread: bool, line: str = "hello", row: str = "L") -> IngestMessage:
     """One conversation's row (or, for ``row`` "M", a message in it) as the page showed it."""
     row_id = "a1" if source == "gmail" else f"{row}c1"

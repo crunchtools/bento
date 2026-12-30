@@ -166,6 +166,8 @@ _ACTIONS_IN_FLIGHT = (
     "SELECT thread_id, state, undo FROM actions WHERE (?1 = '[]' OR action IN (SELECT value FROM json_each(?1)))"  # noqa: S608 -- a fixed fragment, bound values
     f" AND {_ACTION_IN_FLIGHT} ORDER BY id"
 )
+#: The same for one thread, the second parameter: cheap enough to ask for every row of a batch.
+_THREAD_ACTIONS_IN_FLIGHT = _ACTIONS_IN_FLIGHT.replace("WHERE ", "WHERE thread_id = ?2 AND ", 1)
 
 #: SQLite's "now" in the same UTC ISO shape as ts_utc / snoozes.until, for string comparison.
 #: Threads snoozed and not yet due. Inbox views and counts leave these out.
