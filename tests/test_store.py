@@ -2225,6 +2225,40 @@ def test_failed_first_snooze_unsnoozes(store: Store) -> None:
     assert store.snoozed_until(tid) == ""
 
 
+# ---- create_draft: reuse an unsent draft for the same (thread, kind) (a2821) ------------
+
+
+def test_create_draft_reuses_an_unsent_draft_for_the_same_thread_and_kind(store: Store) -> None:
+    tid = f"gmail:{_THREAD_HEX}"
+    first = store.create_draft(_RH, "gmail", "reply", thread_id=tid, body="Thanks")
+    again = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    assert again["id"] == first["id"], "reopening Reply resumes the same draft, not a duplicate"
+    assert again["body"] == "Thanks", "the reused draft keeps what was typed; the new prefill is ignored"
+    assert len([d for d in store.list_drafts() if d["kind"] == "reply"]) == 1
+
+
+def test_create_draft_does_not_cross_kinds_or_threads(store: Store) -> None:
+    tid = f"gmail:{_THREAD_HEX}"
+    reply = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    reply_all = store.create_draft(_RH, "gmail", "reply_all", thread_id=tid)
+    forward = store.create_draft(_RH, "gmail", "forward", thread_id=tid)
+    other = store.create_draft(_RH, "gmail", "reply", thread_id="gmail:deadbeef")
+    assert len({reply["id"], reply_all["id"], forward["id"], other["id"]}) == 4
+
+
+def test_create_draft_never_reuses_a_compose_or_a_queued_draft(store: Store) -> None:
+    one = store.create_draft(_RH, "gmail", "compose")
+    two = store.create_draft(_RH, "gmail", "compose")
+    assert one["id"] != two["id"], "each new message is its own draft"
+    tid = f"gmail:{_THREAD_HEX}"
+    queued = store.create_draft(_RH, "gmail", "reply", thread_id=tid, body="sent one")
+    token = store.arm_draft(queued["id"])
+    assert token is not None
+    store.send_draft(queued["id"], token)
+    fresh = store.create_draft(_RH, "gmail", "reply", thread_id=tid)
+    assert fresh["id"] != queued["id"], "a queued/sending draft is not resumed as an editable one"
+
+
 # ---- sends: retry when the Gmail tab is busy, fail a send nobody reported --------------
 
 

@@ -50,9 +50,24 @@ class DraftsMixin(_Base):
         body: str = "",
     ) -> dict[str, Any]:
         """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to
-        gmail unless 'slack'."""
+        gmail unless 'slack'. Opening a reply/reply all/forward on a conversation that already has an
+        unsent draft of that same kind resumes that draft rather than minting a duplicate (a2821):
+        every reply control opens a draft the instant it is clicked, so without this a conversation
+        opened more than once would leave orphan drafts behind. A new message (no thread) is always
+        its own draft."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
         source = "slack" if source == "slack" else "gmail"
+        if thread_id and kind in ("reply", "reply_all", "forward"):
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT id FROM drafts WHERE thread_id = ? AND kind = ? AND state = 'draft'"
+                    " ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    (thread_id, kind),
+                ).fetchone()
+            if row is not None:
+                existing = self.get_draft(row["id"])
+                if existing is not None:
+                    return existing
         now = datetime.now(UTC).isoformat()
         with self._lock:
             cur = self._conn.execute(
