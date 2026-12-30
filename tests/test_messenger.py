@@ -168,7 +168,21 @@ def test_a_new_line_is_credited_before_its_message_is_collected(store: Store) ->
 @pytest.mark.parametrize("seen_before", [True, False])
 @pytest.mark.parametrize(
     ("words", "writer"),
-    [("You sent a photo.", "me"), ("You sent 3 photos.", "me"), ("You sent the wrong file", "Jordan Lake")],
+    [
+        ("You sent a photo.", "me"),
+        ("You sent 3 photos.", "me"),
+        ("You sent a video.", "me"),
+        ("You sent a GIF.", "me"),
+        ("You sent a sticker.", "me"),
+        ("You sent a voice message.", "me"),
+        ("You sent an audio message", "me"),
+        ("You sent 2 attachments.", "me"),
+        ("You sent a file.", "me"),
+        ("You sent a link.", "me"),
+        ("You sent a location.", "me"),
+        ("You sent the wrong file", "Jordan Lake"),
+        ("You sent a photo of the wrong house", "Jordan Lake"),
+    ],
 )
 def test_a_photo_scott_sent_is_his_though_the_list_has_no_you_prefix(
     store: Store, words: str, writer: str, seen_before: bool
@@ -212,6 +226,14 @@ def test_the_note_to_self_chat_stays_scotts_whatever_the_list_says(store: Store)
     # The web app shows the participants, or the sender when there are none.
     [row] = store.list_threads(source="messenger")
     assert (row.participants or (row.from_name,)) == ("me",)
+
+
+@pytest.mark.parametrize("to_me", ["me", "Me"])
+def test_a_line_addressed_to_me_keeps_the_note_to_self_chat_as_me(store: Store, to_me: str) -> None:
+    # One line was stored under his name, before Bento knew the name was his: it is still not a contact.
+    unstamped = _line("m2", "eggs", own=True, conv="Scott McCarty", ts=_PAST_TS + 60)
+    store.upsert_messages(MESSENGER_ACCOUNT, [_line("m1", "milk", own=True, conv=to_me), unstamped])
+    assert store.list_threads()[0].participants == ("me",)
 
 
 def test_the_compose_picker_still_offers_a_chat_whose_latest_line_is_scotts(store: Store) -> None:

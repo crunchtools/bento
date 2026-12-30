@@ -50,7 +50,7 @@ _CLOCK_OR_AGE_RE = re.compile(r":|\b(now|mins?|minutes?|hrs?|hours?)\b", re.IGNO
 #: Messenger's own wording for something Scott sent that has no text, which carries no "You: " for the collector to
 #: read. Matched whole, so a contact's "You sent the wrong file" stays the contact's.
 _MESSENGER_OWN_NOTICE_RE = re.compile(
-    r"You sent (?:an?|\d+) (?:photo|video|GIF|sticker|voice message|audio|attachment|file|link|location)s?\.?"
+    r"You sent (?:an?|\d+) (?:photo|video|GIF|sticker|(?:voice|audio) message|attachment|file|link|location)s?\.?"
 )
 
 
