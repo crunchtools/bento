@@ -861,9 +861,18 @@ async function drainSends() {
       if (!sends.length) continue;
       const results = [];
       for (const draft of sends) {
-        const r = gmailTabs.has(address)
-          ? await sendGmailInTab(gmailTabs.get(address), draft)
-          : await sendSlackDraft(draft);
+        let r;
+        if (gmailTabs.has(address)) {
+          r = await sendGmailInTab(gmailTabs.get(address), draft);
+        } else if (draft.source === "slack") {
+          r = await sendSlackDraft(draft);
+        } else {
+          // Route by the draft's own source, never by "not Gmail -> Slack": a Messages or Messenger
+          // draft (or any account with no sender yet) must NOT fall through to the Slack composer,
+          // whose workspace guard rejects it with a misleading "different Slack workspace" error.
+          // Fail it explicitly instead -- a terminal failure (no retry), matching the greyed-out UI.
+          r = { ok: false, retry: false, error: "sending isn't supported for this account yet" };
+        }
         results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
       }
       try {

@@ -316,10 +316,11 @@ async function openThreadMatching(page, re) {
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
 }
 
-// Google Messages is read-only, but it is still presented exactly like a Gmail thread: the same
-// email-shaped header with a "to …" recipients line (the contact), no participants row above the
-// first message, and the same toolbar (Archive/Delete/Move to). The ONE difference is send: a text
-// has no bottom reply pills and no per-message Reply. Settings must also name the account "Messages".
+// Google Messages is read-only, and presented like a Gmail thread -- email-shaped header, no
+// participants row above the first message, the same toolbar (Archive/Delete/Move to) -- with two
+// differences: send (a text has no bottom reply pills and no per-message Reply) and the recipients
+// line (a text drops the email-style "to …" line, which on a text just reads "to me"; a2807).
+// Settings must also name the account "Messages".
 test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped but read-only", async ({ page }) => {
   await openList(page);
 
@@ -337,11 +338,9 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   await openThreadMatching(page, /no worries, see you then|running late|Jordan/i);
   await expect(page.locator("#detail-view")).toContainText(/running late|no worries, see you then/i);
 
-  // Email-shaped, like Gmail: a "to …" header line naming the text's contact (not the fallback "to …"),
-  // and NO separate participants row. Asserted on the newest card, which opens expanded — earlier cards
-  // collapse and hide their "to" line (a2793).
-  await expect(page.locator("#detail-content .bento-msg__meta .bento-msg__to").last()).toBeVisible();
-  await expect(page.locator("#detail-content .bento-msg__to").last()).toHaveText("to Jordan");
+  // Email-shaped, like Gmail, but a text drops the "to …" recipients line (on a text it just reads
+  // "to me"; a2807) and, like every thread, has NO separate participants row.
+  await expect(page.locator("#detail-content .bento-msg__to")).toHaveCount(0);
   await expect(page.locator("#detail-view .bento-participants")).toHaveCount(0);
 
   // Read-only: no bottom reply pills and no per-message Reply control.
@@ -352,6 +351,18 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+});
+
+// a2807: Compose offers the Messages account in the From picker, but greyed out with a reason -- you
+// can't send a text from Bento, so it must be unselectable, never a From that only fails on Send
+// (Scott's rule: unsupported is greyed out, never broken).
+test("flow 9b: Compose greys out the read-only Messages account in the From picker", async ({ page }) => {
+  await openList(page);
+  await page.locator("#compose-btn").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
+  const readOnlyOpt = page.locator("#editor-from option", { hasText: /read-only, can't send/i });
+  await expect(readOnlyOpt).toHaveCount(1);  // the Messages account is listed...
+  await expect(readOnlyOpt).toBeDisabled();  // ...but greyed out, so a compose can't be sent from it
 });
 
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a
@@ -394,8 +405,9 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
 });
 
 // The point of a2769: the three sources read as one presentation. Open a Gmail, a Slack and a
-// Messages thread and confirm each draws the same header shape (avatar + sender + "to …" line) and
-// the same toolbar — only the reply box differs (present for Gmail and Slack, absent for Messages).
+// Messages thread and confirm each draws the same header shape (avatar + sender, same toolbar).
+// Gmail and Slack also carry the "to …" line; Messages drops it (a text's reads "to me"; a2807), so
+// that assertion is skipped there. Only the reply box otherwise differs (absent for Messages).
 test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", async ({ page }) => {
   const openers = [
     { name: "gmail", re: null, canSend: true },
@@ -410,11 +422,12 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
       await page.locator("li.bento-thread").first().click();
       await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
     }
-    // Shared header shape: avatar, sender name and a "to …" line on the newest message.
+    // Shared header shape: avatar, sender name, and -- on Gmail and Slack -- a "to …" line.
     const card = page.locator("#detail-content .bento-msg").last();
     await expect(card.locator(".bento-msg__avatar")).toBeVisible();
     await expect(card.locator(".bento-msg__name")).toBeVisible();
-    await expect(card.locator(".bento-msg__meta .bento-msg__to")).toContainText(/^to /);
+    if (o.name === "messages") await expect(card.locator(".bento-msg__to")).toHaveCount(0);
+    else await expect(card.locator(".bento-msg__meta .bento-msg__to")).toContainText(/^to /);
     // Shared toolbar chrome.
     await expect(page.locator(".bento-mtoolbar .bento-back-btn")).toBeVisible();
     await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();

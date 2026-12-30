@@ -1314,21 +1314,47 @@ def test_not_ready_action_eventually_fails_after_max_retries(store: Store) -> No
 
 
 def test_not_ready_action_aged_past_the_window_is_failed(store: Store) -> None:
-    # A tab that is never ready can't hold mail forever: once the action has waited ACTION_RETRY_WINDOW
-    # the next hold gives up, even though it is nowhere near ACTION_MAX_RETRIES holds.
+    # A tab that is never ready can't hold mail forever: once the action has been HOLDING for
+    # ACTION_RETRY_WINDOW -- measured from its first hold, not from when it was created -- the next
+    # hold gives up, even though it is nowhere near ACTION_MAX_RETRIES holds.
     from bento.store import ACTION_MAX_RETRIES, ACTION_RETRY_WINDOW
 
     store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
     store.perform_action("trash", f"gmail:{_THREAD_HEX}")
     [action] = store.pending_actions("worker@example.com")
+    # The first hold starts the clock; it survives. Then backdate the holding start past the window,
+    # as if the tab had stayed not-ready for over an hour of real holds.
+    assert store.hold_action_not_ready(action["id"])["state"] == "queued"
     aged = (datetime.now(UTC) - ACTION_RETRY_WINDOW - timedelta(minutes=1)).isoformat()
-    store._conn.execute("UPDATE actions SET created_at = ? WHERE id = ?", (aged, action["id"]))
+    store._conn.execute("UPDATE actions SET held_since = ? WHERE id = ?", (aged, action["id"]))
     store._conn.commit()
+    action = _rearm(store, action["id"])
     summary = store.hold_action_not_ready(action["id"])
     assert summary is not None and summary["state"] == "failed"
     [(retries,)] = store._conn.execute("SELECT retries FROM actions WHERE id = ?", (action["id"],)).fetchall()
     assert retries < ACTION_MAX_RETRIES  # it aged out, it did not run out of tries
     assert store.pending_actions("worker@example.com") == []
+
+
+def test_transport_hold_does_not_age_fail_an_action_that_only_waited_on_a_tab(store: Store) -> None:
+    # An action can sit queued for hours with the tab never even tried: the Messages mirror on dry_run,
+    # or no Messages tab open -- a "transport hold". Aging keys on the FIRST tab hold (held_since), not
+    # created_at, so such an old action survives its first hold rather than being failed the instant it
+    # finally waits on a tab. This is the behaviour the aged-from-created_at window used to break.
+    from bento.store import ACTION_RETRY_WINDOW
+
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
+    [action] = store.pending_actions("worker@example.com")
+    # Created well over the retry window ago, but never held yet (held_since stays '').
+    old = (datetime.now(UTC) - ACTION_RETRY_WINDOW - timedelta(hours=2)).isoformat()
+    store._conn.execute("UPDATE actions SET created_at = ? WHERE id = ?", (old, action["id"]))
+    store._conn.commit()
+    summary = store.hold_action_not_ready(action["id"])
+    assert summary is not None and summary["state"] == "queued"  # survived -- not age-failed
+    # The first hold stamps the clock, so the window now runs from here.
+    [(held_since,)] = store._conn.execute("SELECT held_since FROM actions WHERE id = ?", (action["id"],)).fetchall()
+    assert held_since
 
 
 def test_held_action_returns_to_the_queue_once_its_backoff_elapses(store: Store) -> None:
@@ -2671,6 +2697,21 @@ def test_snoozed_until_many_matches_per_thread(store: Store) -> None:
 
 
 # ---- draft arm -> send one-time token --------------------------------------
+
+
+def test_create_draft_keeps_the_accounts_own_source(store: Store) -> None:
+    # a2807: a Messages (or Messenger) compose must keep its own source, not be stamped 'gmail'.
+    # Coercing every non-slack source to gmail sent Messages drafts down the Gmail/Slack path and the
+    # extension refused them with a misleading "different Slack workspace" error.
+    def src(source: str) -> str:
+        return store.create_draft(account="a", source=source, kind="compose", body="hi")["source"]
+
+    assert src("messages") == "messages"
+    assert src("messenger") == "messenger"
+    assert src("slack") == "slack"
+    assert src("gmail") == "gmail"
+    # An unknown source still falls back to gmail rather than storing a source no sender can route.
+    assert src("bogus") == "gmail"
 
 
 def test_draft_arm_then_send_with_correct_token_queues(store: Store) -> None:
