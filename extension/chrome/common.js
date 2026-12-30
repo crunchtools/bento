@@ -180,9 +180,10 @@ if (typeof module !== "undefined" && module.exports) {
     // its (non-inbox) membership -- the content fingerprint does not include the view, so
     // de-dup would otherwise drop it. Re-fetching its full source is pointless (the server
     // keeps the stored eml), so enrichment is skipped to keep the sweep fast and light.
-    function syncNow(manual, forceAll, reconcile) {
+    // `onStored`, optional, is told whether Bento stored every row this pass sent.
+    function syncNow(manual, forceAll, reconcile, onStored) {
       try {
-        scrapeAndSend(manual, forceAll, reconcile);
+        scrapeAndSend(manual, forceAll, reconcile, onStored);
       } catch (err) {
         if (!isContextInvalidated(err)) throw err;
         orphaned = true;
@@ -190,7 +191,7 @@ if (typeof module !== "undefined" && module.exports) {
       }
     }
 
-    function scrapeAndSend(manual, forceAll, reconcile) {
+    function scrapeAndSend(manual, forceAll, reconcile, onStored) {
       // An orphaned script (extension updated out from under this tab) must not scrape or send.
       if (stopped || isContextGone()) { shutdown(); return; }
       // Default reconcile to true for ordinary scrapes; the sweep passes false on inbox pages.
@@ -225,10 +226,14 @@ if (typeof module !== "undefined" && module.exports) {
             reconcile: reconcile,
             manual: !!manual
           },
-          function () {
-            // Reading lastError clears the "no response" warning; the worker
-            // handles the result and needs no reply here.
+          function (reply) {
+            // Reading lastError clears the "no response" warning.
             void chrome.runtime.lastError;
+            // The batch was lost (Bento down or refusing): forget it was sent, so the next pass re-sends it.
+            if (reply && reply.ok === false) {
+              fresh.forEach(function (row) { delete seen[rowSignature(source, row)]; });
+            }
+            if (onStored) onStored(!!reply && reply.ok === true && reply.stored === fresh.length);
           }
         );
       }
@@ -249,7 +254,7 @@ if (typeof module !== "undefined" && module.exports) {
     // a paged inbox page so the server does not reconcile off it.
     window.Bento.syncNow = function (opts) {
       opts = opts || {};
-      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false);
+      syncNow(!!opts.manual, !!opts.forceAll, opts.reconcile !== false, opts.onStored);
     };
 
     function schedule() {

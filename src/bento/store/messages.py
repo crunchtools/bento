@@ -328,6 +328,13 @@ class MessagesMixin(_Base):
                 # out. A re-scrape keeps the stored membership, so a self thread Scott archived stays
                 # archived until a genuinely new self message (a new row) re-surfaces it (a2813).
                 self_msg = is_self_addressed(message.source, from_address, account, to_line)
+                row_kind = (message.source_message_id or "")[:1] if message.source == "messages" else ""
+                # In Google Messages only the list row ("L…") says a note-to-self is new: it is rewritten
+                # when a new line is said. A bubble ("M…") is that line's stored copy or collected history,
+                # so it never surfaces the thread, or old notes would flood the inbox (a2819).
+                surfaces = self_msg and (
+                    row_kind != "M" if existing is None else row_kind == "L" and snippet != str(existing["snippet"])
+                )
                 # Inbox membership is otherwise NEVER inferred from a scrape's view. Gmail updates the
                 # URL hash before the rendered list catches up, so a system-folder / All-Mail / label
                 # page scraped while the hash still read #inbox wrongly claimed the inbox (this put
@@ -336,12 +343,12 @@ class MessagesMixin(_Base):
                 # and defaults a BRAND-NEW non-self row OUT of the inbox (0). message.in_inbox is
                 # ignored. Membership (1s and 0s) is otherwise owned solely by the #search/in:inbox
                 # truth sweep via set_inbox_truth(), which pages the complete inbox and sets it at once.
-                in_inbox = int(existing["in_inbox"]) if existing is not None else (1 if self_msg else 0)
+                in_inbox = 1 if surfaces else int(existing["in_inbox"]) if existing is not None else 0
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
                 if prev_inbox is None or prev_inbox != in_inbox:
-                    inbox_reason = "self-note" if (existing is None and self_msg) else reason
+                    inbox_reason = "self-note" if surfaces else reason
                     inbox_changed_at = received_at
                 else:
                     inbox_reason = str(existing["inbox_reason"])
@@ -350,7 +357,7 @@ class MessagesMixin(_Base):
                 # unread (the source shows Scott's own send as read), and a re-scrape keeps the stored
                 # read state so reading it in Bento sticks rather than being reset to the source's.
                 if self_msg:
-                    unread = int(existing["unread"]) if existing is not None else 1
+                    unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
                 else:
                     unread = 1 if message.unread else 0
                 # Messages and Messenger have no machine ts, so the archive guard falls back to

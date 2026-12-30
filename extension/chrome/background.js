@@ -944,6 +944,9 @@ function requestScrape(manual) {
 // A content script has scraped a batch: POST it to Bento.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_BATCH") return;
+  // A Messages tab hears back only once Bento has answered, so it can re-send a batch that was lost and
+  // its history walk marks a conversation collected only when it is stored. Other sources don't wait.
+  const waits = message.source === "messages";
   const payload = {
     account: message.account || "",
     account_name: message.account_name || "",
@@ -969,6 +972,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       const newRows =
         result && typeof result.new === "number" ? result.new : 0;
       // Quiet feedback for automatic syncs: flash the count on the badge.
+      if (waits) sendResponse({ ok: true, stored: stored });
       showBadge(String(stored), BADGE_OK_COLOR);
       setTimeout(function () {
         chrome.action.setBadgeText({ text: "" });
@@ -990,6 +994,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     .catch(function (err) {
       // Surface the outage: a persistent badge mark, plus a notification only
       // when the user asked for this sync. Not a silent swallow.
+      if (waits) sendResponse({ ok: false });
       showBadge("!", BADGE_ERR_COLOR);
       if (message.manual) {
         notify(
@@ -998,8 +1003,8 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         );
       }
     });
-  sendResponse({ ok: true });
-  return false;
+  if (!waits) sendResponse({ ok: true });
+  return waits; // true keeps the channel open for the late answer
 });
 
 // ik recovery: the content script runs in the ISOLATED world and cannot read the

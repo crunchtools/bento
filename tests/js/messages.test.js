@@ -839,7 +839,7 @@ function walkEnv(over) {
     busy: () => false,
     provenCid: () => env.at,
     open: (cid) => { log.push("open " + cid); env.at = cid; return Promise.resolve(); },
-    harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(); },
+    harvest: (cid) => { log.push("harvest " + cid); return Promise.resolve(true); },
     saveMarks: () => Promise.resolve(),
     isUnread: () => false,
     settle: () => { log.push("settle"); return Promise.resolve(); },
@@ -863,7 +863,7 @@ test("walk: opens nothing when Scott is there, or when his place can't be proven
 test("walk: opens each read conversation one at a time and never an unread one, then returns", async () => {
   const env = walkEnv();
   const marks = {};
-  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, leftUnread: 1, unproven: 0 });
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, leftUnread: 1, unproven: 0, unsaved: 0 });
   assert.deepEqual(env.log, ["a", "c"].flatMap((c) => ["open " + c, "harvest " + c, "settle"]).concat("open home"));
   assert.deepEqual(marks, { a: "1", c: "3" });
 });
@@ -887,7 +887,7 @@ test("walk: a conversation the page can't prove is never harvested or marked", a
 
 test("walk: stops without moving the page once Scott comes back", async () => {
   let here = false;
-  const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.resolve(); } });
+  const env = walkEnv({ busy: () => here, harvest: () => { here = true; return Promise.resolve(true); } });
   await walkHistory(env, CONVS, {});
   assert.deepEqual(env.log, ["open a", "settle"]);
 });
@@ -932,7 +932,7 @@ test("walk: a conversation that won't open is not harvested or marked, and the e
 
 test("walk: a text arriving mid-pass keeps its conversation, and the starting one, unopened", async () => {
   const env = walkEnv({ isUnread: (cid) => cid === "c" || cid === "home" });
-  assert.deepEqual(await walkHistory(env, CONVS, {}), { opened: 1, leftUnread: 2, unproven: 0 });
+  assert.deepEqual(await walkHistory(env, CONVS, {}), { opened: 1, leftUnread: 2, unproven: 0, unsaved: 0 });
   assert.deepEqual(env.log, ["open a", "harvest a", "settle"]);
 });
 
@@ -943,4 +943,15 @@ test("scrapeDiag: an unproven open conversation says why, as a key", () => {
 test("messageRow: a bubble the page gave no id is marked weak, one with an id is not", () => {
   assert.match(messageRow({ cid: "c", body: "ok", index: 0 }, NOW).source_message_id, /^Mc_~/);
   assert.doesNotMatch(messageRow({ cid: "c", body: "ok", rawId: "x=y" }, NOW).source_message_id, /~/);
+});
+
+test("walk: a conversation Bento didn't store is not marked, and the rest still go ahead", async () => {
+  const env = walkEnv({ harvest: (cid) => Promise.resolve(cid !== "a") });
+  const marks = {};
+  assert.deepEqual(await walkHistory(env, CONVS, marks), { opened: 2, leftUnread: 1, unproven: 0, unsaved: 1 });
+  assert.deepEqual(marks, { c: "3" });
+});
+
+test("messageRow: a collected bubble carries no unread flag, so history can't arrive unread", () => {
+  assert.equal("unread" in messageRow({ cid: "c", body: "hi", rawId: "x" }, NOW), false);
 });

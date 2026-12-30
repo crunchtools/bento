@@ -660,11 +660,11 @@ function bentoMsgProvenConv(f) {
 // mark a text read on his phone that he hasn't seen. A later pass collects it once he has read it, so
 // unread is checked again right before every open. ``marks`` is the persisted high-water mark per
 // conversation ({cid: latest line seen}). Stops the moment he is using the tab, and harvests only what the
-// page PROVES is the conversation it asked for. A failed open is not marked. All DOM and timing sit behind
-// ``env``. Resolves counts only.
+// page PROVES is the conversation it asked for. A conversation that failed to open, or that Bento didn't
+// store, is not marked. All DOM and timing sit behind ``env``. Resolves counts only.
 var MESSAGES_WALK_MAX = 5;
 function bentoMsgWalkHistory(env, convs, marks) {
-  var out = { opened: 0, leftUnread: 0, unproven: 0 };
+  var out = { opened: 0, leftUnread: 0, unproven: 0, unsaved: 0 };
   if (env.busy()) return Promise.resolve(out);
   var start = env.provenCid();
   if (!start) return Promise.resolve(out); // can't prove where he is -> couldn't put him back
@@ -681,8 +681,9 @@ function bentoMsgWalkHistory(env, convs, marks) {
       if (env.isUnread(c.cid)) { out.leftUnread++; return undefined; }
       return env.open(c.cid).then(function () {
         if (env.provenCid() !== c.cid) { out.unproven++; return undefined; }
-        return env.harvest(c.cid).then(function () {
+        return env.harvest(c.cid).then(function (stored) {
           out.opened++;
+          if (!stored) { out.unsaved++; return undefined; }
           marks[c.cid] = c.latest;
           return env.saveMarks(marks);
         }).then(env.settle);
@@ -760,10 +761,15 @@ function bentoMsgWalkHistory(env, convs, marks) {
   var proven = null;
   var looks = { pane: null, left: 0 }; // how many more times an unproven pane is looked at again
 
+  // Runs on every page change, so it re-reads all the ids only when the address or the pane's ends moved.
+  var paneKey = "";
   function notePane() {
-    var ids = Array.prototype.map.call(document.querySelectorAll("mws-message-wrapper[msg-id]"), function (w) {
-      return attr(w, "msg-id");
-    });
+    var wraps = document.querySelectorAll("mws-message-wrapper[msg-id]");
+    var last = wraps.length - 1;
+    var key = [openConvId(), last, attr(wraps[0], "msg-id"), attr(wraps[last], "msg-id")].join(" ");
+    if (pane && key === paneKey) return;
+    paneKey = key;
+    var ids = Array.prototype.map.call(wraps, function (w) { return attr(w, "msg-id"); });
     pane = bentoMsgPaneNote(pane, openConvId(), ids, Date.now());
   }
 
@@ -781,11 +787,11 @@ function bentoMsgWalkHistory(env, convs, marks) {
         return { cid: attr(a, "data-e2e-conversation"), name: itemName(item), group: !!q(item, "mws-group-avatar") };
       }
     );
-    var is = bentoMsgProvenConv({
+    var proof = bentoMsgProvenConv({
       selected: selected, pane: pane, proven: proven, composer: attr(composerEl(), "aria-label"), now: Date.now()
     });
-    if (is.cid) proven = { cid: is.cid, ids: pane.ids };
-    return is;
+    if (proof.cid) proven = { cid: proof.cid, ids: pane.ids };
+    return proof;
   }
 
   function itemName(item) {
@@ -1501,12 +1507,18 @@ function bentoMsgWalkHistory(env, convs, marks) {
         provenCid: function () { return proveOpen().cid; },
         isUnread: function (cid) { var row = rowFor(cid); return !!row && attr(row, "data-e2e-is-unread") === "true"; },
         open: openConv,
-        harvest: function () { Bento.syncNow(); return Promise.resolve(); },
+        // forceAll: an earlier pass may have sent these rows already without Bento storing them.
+        harvest: function () {
+          return Promise.race([
+            new Promise(function (resolve) { Bento.syncNow({ forceAll: true, onStored: resolve }); }),
+            wait(WALK_OPEN_MS).then(function () { return false; })
+          ]);
+        },
         settle: function () { return wait(MESSAGES_SETTLE_MS); },
         saveMarks: function (marks) { var o = {}; o[WALK_MARKS_KEY] = marks; return chrome.storage.local.set(o); }
       }, drawnConvs(), saved[WALK_MARKS_KEY] || {});
     }).then(
-      function (r) { return { opened: r.opened, leftUnread: r.leftUnread, unproven: r.unproven, failed: 0 }; },
+      function (r) { return { opened: r.opened, leftUnread: r.leftUnread, unproven: r.unproven, unsaved: r.unsaved, failed: 0 }; },
       function () { return { failed: 1 }; } // counted, never the error's text
     ).then(function (counts) {
       walking = false;

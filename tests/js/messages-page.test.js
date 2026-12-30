@@ -18,7 +18,7 @@ function node(attrs, kids, words) {
     querySelector: (sel) => found(sel)[0] || null, querySelectorAll: found };
 }
 
-async function openPage(convs, { focused = false, serverUp = true } = {}) {
+async function openPage(convs, { focused = false, serverUp = true, stores = () => true } = {}) {
   const page = { at: convs[0].cid, drawn: convs[0].cid, selected: convs[0].cid, clicked: [], batches: [], diags: [], marks: {}, now: 1e12, timers: [] };
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
   const changed = () => page.observers.forEach((fn) => fn());
@@ -65,7 +65,13 @@ async function openPage(convs, { focused = false, serverUp = true } = {}) {
     MutationObserver: function (fn) { this.observe = () => page.observers.push(fn); this.disconnect = () => undefined; },
     chrome: {
       runtime: { id: "bento", getManifest: () => ({ version: "1" }), onMessage: { addListener: () => undefined },
-        sendMessage: (m) => { if (m.type === "BENTO_BATCH") page.batches.push(...m.messages); if (m.diag) page.diags.push(m.diag); } },
+        sendMessage: (m, reply) => {
+          if (m.diag) page.diags.push(m.diag);
+          if (m.type !== "BENTO_BATCH") return;
+          const ok = stores();
+          if (ok) page.batches.push(...m.messages);
+          reply(ok ? { ok, stored: m.messages.length } : { ok });
+        } },
       storage: { local: { get: async () => ({ bentoMessagesWalked: { ...page.marks } }), set: async (o) => { page.marks = o.bentoMessagesWalked; } } },
     },
   });
@@ -136,4 +142,19 @@ test("the walk stays put while Scott is in the tab or Bento is down", async () =
 test("images that aren't the message's own photo are counted, never attempted", async () => {
   const page = await openPage(CONVS());
   assert.equal(page.diags.filter((d) => d.type === "messages-photos").length, 0);
+});
+
+test("texts Bento failed to store are sent again, and their conversation is not marked collected", async () => {
+  let up = false;
+  const page = await openPage(CONVS(), { stores: () => up });
+  page.walk();
+  await page.run(20000);
+  assert.deepEqual([page.filed(), page.marks], [[], {}]);
+  up = true;
+  page.sync();
+  await page.run(100);
+  assert.deepEqual(page.filed(), ["a:hi a1", "a:hi a2"]);
+  page.walk();
+  await page.run(20000);
+  assert.deepEqual(Object.keys(page.marks), ["b"]);
 });
