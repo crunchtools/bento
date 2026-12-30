@@ -1534,20 +1534,21 @@ class MessagesMixin(_Base):
             return 0
         end = float(until) if isinstance(until, int | float) else float("inf")
         prefix = f"messages:M{thread_id.removeprefix('messages:')}_~get_"
-        gone = 0
+        kept = {prefix + i for i in ids if isinstance(i, str)}
         with self._lock:
-            rows = self._conn.execute(
+            stand_ins = self._conn.execute(
                 "SELECT message_id, ts_utc FROM messages WHERE thread_id = ? AND substr(message_id, 1, ?) = ?",
                 (thread_id, len(prefix), prefix),
             ).fetchall()
-            for row in rows:
-                at = _ts_seconds(str(row["ts_utc"]))
-                if at is None or not start <= at < end or str(row["message_id"]).removeprefix(prefix) in ids:
-                    continue
-                self._delete_message_rows_locked(str(row["message_id"]))
-                gone += 1
+            gone = [
+                str(row["message_id"])
+                for row in stand_ins
+                if row["message_id"] not in kept and start <= (_ts_seconds(str(row["ts_utc"])) or -1.0) < end
+            ]
+            for message_id in gone:
+                self._delete_message_rows_locked(message_id)
             self._conn.commit()
-        return gone
+        return len(gone)
 
     def _collapse_messenger_bubble_twins(self, thread_id: str, incoming: tuple[str, str, str, str, str, str]) -> None:
         """Remove a just-sent Messenger bubble's PENDING twin -- a BACKSTOP to the extension skipping a still-
