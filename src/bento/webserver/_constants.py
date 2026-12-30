@@ -33,6 +33,7 @@ _GATED_EXT_PATHS: frozenset[str] = frozenset(
         "/api/category-truth",
         "/api/label-truth",
         "/api/drafts-truth",
+        "/api/gmail-folders",
         "/api/diag",
         "/api/actions/pending",
         "/api/actions/pending-accounts",

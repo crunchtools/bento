@@ -1323,6 +1323,53 @@ def test_full_read_gmail_labels_reach_bento_and_learned_ids_are_stored(app: Bent
     assert store.labels_for_message(message_id) == []
 
 
+def test_gmail_folders_follow_gmails_labels_not_the_page_a_row_was_listed_on(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+
+    def post(path: str, **payload: object) -> dict:
+        r = app.handle("POST", path, None, json.dumps({"account": me, "source": "gmail", **payload}).encode())
+        assert r.status == 200
+        return json.loads(r.body)
+
+    def paths(hex_id: str) -> set[str]:
+        return {label.path for label in store.labels_for_message(f"gmail:{hex_id}")}
+
+    def row(hex_id: str, sender: str) -> dict:
+        return {"source_message_id": hex_id, "source_thread_id": hex_id, "subject": hex_id, "from_address": sender}
+
+    rows = [row("d1", me), row("5a", "x@example.com"), row("b1", "x@example.com"), row("c1", me)]
+    post("/api/ingest", messages=rows)
+    # A folder name on a listed row, even one mapped for the account, never files it.
+    listed = [{**row("b1", "x@example.com"), "source_labels": ["Spam"]}]
+    post("/api/ingest", messages=listed, view="sent", labels=[{"id": "Spam", "name": "Spam", "path": "Spam"}])
+    assert "Spam" not in paths("b1")
+
+    # What the early extension left behind: each folder holding the previous one's mail.
+    for hex_id, wrong in (("d1", "Spam"), ("5a", "Trash"), ("b1", "Sent"), ("c1", "Trash")):
+        store._conn.execute(
+            "INSERT OR IGNORE INTO message_labels SELECT ?, id FROM labels WHERE path = ?", (f"gmail:{hex_id}", wrong)
+        )
+    reply = post("/api/gmail-folders", folders={"d1": [], "5a": ["Spam"]})
+    assert paths("d1") == {"Sent"}  # from his own address; the drafts pass owns taking a draft out of Sent
+    assert paths("5a") == {"Spam"}
+    # Gmail showed neither of these, so neither moves; only the doubtful Sent one is worth a lookup.
+    assert paths("c1") == {"Sent", "Trash"} and paths("b1") == {"Sent"}
+    assert reply["check"] == ["b1"]
+    assert post("/api/gmail-folders", folders={"b1": []}) == {"changed": 1, "check": []}
+    assert paths("b1") == set()
+
+
+def test_gmail_folders_wait_for_bentos_own_change_to_land(app: BentoApp) -> None:
+    store, me = app._store, "you@example.com"
+    row = {"source_message_id": "a1", "source_thread_id": "a1", "subject": "x", "from_address": "x@example.com"}
+    body = json.dumps({"account": me, "source": "gmail", "messages": [row]}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    trash = json.dumps({"action": "trash", "thread_ids": ["gmail:a1"]}).encode()
+    assert app.handle("POST", "/api/actions", None, trash).status == 200
+    assert store.set_gmail_folders(me, {"a1": []}) == (0, [])  # Gmail's read predates the trash
+    assert "Trash" in {label.path for label in store.labels_for_message("gmail:a1")}
+
+
 # ---- newsletter nuggets ---------------------------------------------------------------------
 
 

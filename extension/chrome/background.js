@@ -70,6 +70,7 @@ const CATEGORY_TRUTH_PATH = "/api/category-truth";
 const INBOX_CATEGORIES = ["primary", "promotions", "social", "updates", "forums", "purchases"];
 // Drafts mirror read-only into Bento's Drafts folder; a full, complete read is the truth for it.
 const DRAFTS_TRUTH_PATH = "/api/drafts-truth";
+const GMAIL_FOLDERS_PATH = "/api/gmail-folders";
 // Label ids: the few labels to learn on a full read, and where the learned ids go.
 const GMAIL_LABELS_TO_LEARN_PATH = "/api/gmail-labels/to-learn";
 const GMAIL_LABEL_IDS_PATH = "/api/gmail-labels/ids";
@@ -247,11 +248,11 @@ async function findAnsweringMessagesTab() {
 
 // Read one account's inbox (BENTO_READ_INBOX) or sent mail (BENTO_READ_SENT) in its open tab:
 // {ok, error, rows, ids, complete}.
-function readListInTab(tabId, type, cutoffMs) {
+function readListInTab(tabId, type, cutoffMs, ids) {
   return new Promise((resolve) => {
     // A tab that reloads or hangs mid-read must not hold the read forever.
     setTimeout(() => resolve({ ok: false, error: "read timed out" }), INBOX_READ_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: type, cutoffMs: cutoffMs }, (resp) => {
+    chrome.tabs.sendMessage(tabId, { type: type, cutoffMs: cutoffMs, ids: ids }, (resp) => {
       if (chrome.runtime.lastError || !resp) {
         resolve({ ok: false, error: "no response from tab" });
         return;
@@ -309,6 +310,25 @@ async function postRows(account, rows, labelTruth, drafts) {
         drafts: drafts === true })
     });
   }
+}
+
+// Tell Bento which of Spam, Trash and Sent Gmail has each message in, off the labels every read of this
+// sweep carried, then look up the few it is unsure of and tell it those too.
+async function postFolders(account, tabId, reads) {
+  const post = async (folders) => {
+    const res = await bentoFetch(GMAIL_FOLDERS_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account: account, folders: folders })
+    });
+    return res.ok ? res.json() : {};
+  };
+  const first = await post(Object.assign({}, ...reads.map((r) => (r.ok && r.folders) || {})));
+  const check = Array.isArray(first.check) ? first.check : [];
+  const looked = check.length ? await readListInTab(tabId, "BENTO_READ_MESSAGES", 0, check) : {};
+  const second = looked.folders ? await post(looked.folders) : {};
+  workerDiag("gmail-folders", { account: account, changed: (first.changed || 0) + (second.changed || 0),
+    checked: Object.keys(looked.folders || {}).length });
 }
 
 function workerDiag(type, fields) {
@@ -375,6 +395,9 @@ async function syncInboxes(full) {
               complete: drafts.complete === true })
           });
         }
+        await postFolders(account, tabId, [read, sent, drafts,
+          await readListInTab(tabId, "BENTO_READ_SPAM", cutoffMs),
+          await readListInTab(tabId, "BENTO_READ_TRASH", cutoffMs)]);
       }
     }
   } catch (err) {

@@ -202,6 +202,19 @@ function bentoConfirmMutate(named, change, messages) {
   return { ok: true, error: "" };
 }
 
+// The Bento folders Gmail's own labels put each message of a read in: {hex: ["Spam"|"Trash"|"Sent"]},
+// with [] for a message in none of them. Read off the message, never off which list it was in. Pure
+// and exported for node:test.
+function bentoGmailFolders(messages) {
+  var folders = {};
+  messages.forEach(function (m) {
+    folders[m.hex] = [["^s", "Spam"], ["^k", "Trash"], ["^f", "Sent"]].filter(function (pair) {
+      return m.labels.indexOf(pair[0]) >= 0;
+    }).map(function (pair) { return pair[1]; });
+  });
+  return folders;
+}
+
 // The Gmail search that finds one message anywhere (archive, trash and spam included) from its legacy
 // hex id alone: the id's high bits are the millisecond Gmail filed it, so ask for the minute around
 // it. "" when the id is not one. Pure and exported for node:test.
@@ -1496,7 +1509,8 @@ var BENTO_ACTION_LABELS = {
         });
       });
       var cats = bentoInboxCategories(cells);
-      return { ok: true, error: "", rows: rows, ids: ids, messages: messages, categories: cats.categories,
+      return { ok: true, error: "", rows: rows, ids: ids, messages: messages, folders: bentoGmailFolders(messages),
+        categories: cats.categories,
         categoryShapes: cats.categoryShapes, complete: resp.threads.length < INBOX_LIST_MAX };
     });
   }
@@ -1527,9 +1541,27 @@ var BENTO_ACTION_LABELS = {
           rows.push(gmailRow(t.subject, hex, threadHex, m, false));
         });
       });
-      return { ok: true, error: "", rows: rows, ids: ids,
+      var folders = {};
+      ids.forEach(function (hex) { folders[hex] = []; }); // an unsent draft is in none of the others
+      return { ok: true, error: "", rows: rows, ids: ids, folders: folders,
         complete: resp.threads.length < INBOX_LIST_MAX, shapes: resp.shapes || {} };
     });
+  }
+
+  // Look up single messages by id, one search at a time: {ok, folders}. One Gmail doesn't show anywhere
+  // comes back in no folder. A failed read leaves the rest out, so the server asks about them again.
+  function readGmailMessages(hexes) {
+    return hexes.reduce(function (chain, hex) {
+      return chain.then(function (found) {
+        var query = bentoGmailWindowQuery(hex);
+        if (!found.ok || !query) return found;
+        return readGmailList(query, 0).then(function (read) {
+          found.ok = read.ok;
+          if (read.ok) found.folders[hex] = read.folders[hex] || [];
+          return found;
+        });
+      });
+    }, Promise.resolve({ ok: true, folders: {} }));
   }
 
   // --- Sending a Gmail draft through Gmail's own compose, in this already-open tab -------------
@@ -1842,8 +1874,15 @@ var BENTO_ACTION_LABELS = {
       });
       return true; // async response
     }
-    if (message.type === "BENTO_READ_INBOX" || message.type === "BENTO_READ_SENT") {
-      var folderQuery = message.type === "BENTO_READ_SENT" ? "in:sent" : "in:inbox";
+    if (message.type === "BENTO_READ_MESSAGES") {
+      readGmailMessages(Array.isArray(message.ids) ? message.ids.slice(0, 10) : []).then(sendResponse, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    var folderQuery = { BENTO_READ_INBOX: "in:inbox", BENTO_READ_SENT: "in:sent", BENTO_READ_SPAM: "in:spam",
+      BENTO_READ_TRASH: "in:trash" }[message.type];
+    if (folderQuery) {
       readGmailList(folderQuery, typeof message.cutoffMs === "number" ? message.cutoffMs : 0).then(function (r) {
         r.account = currentAccountAddress();
         sendResponse(r);
@@ -1904,6 +1943,7 @@ if (typeof module !== "undefined" && module.exports) {
     gmailSearchHash: bentoGmailSearchHash,
     pickControl: bentoPickControl,
     gmailWindowQuery: bentoGmailWindowQuery,
+    gmailFolders: bentoGmailFolders,
     confirmMutate: bentoConfirmMutate,
     actionLabels: BENTO_ACTION_LABELS
   };

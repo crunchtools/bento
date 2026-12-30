@@ -757,6 +757,27 @@ classification = "by_design"
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/content.js"
+pattern = "bentoGmailFolders"
+justification = "The rule that decides which Bento folders a Gmail message is in, from the message's own labels and never from the list it was read out of. Pure and exported so node:test pins that rule on its own; inlined in readGmailList it could only be tested through a DOM and a page-bridge stub."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "bentoGmailWindowQuery"
+justification = "Has two callers: readGmailMessages calls it, and readThread passes it to ids.map by name, which the check does not count as a call. It is also exported so node:test pins how a Gmail id's filing time becomes a search."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
+pattern = "readGmailMessages"
+justification = "The one-search-at-a-time lookup of single messages by id, a third read entry point beside readGmailList and readGmailDrafts. Called from the message listener, which only routes; its serial chain and stop-on-failure rule would bury that routing if inlined."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
 pattern = "parseDisplayMs"
 justification = "Parses Gmail's display-date string to epoch ms across several format branches; a named concept, and inlining its branches into oldestMs's loop would breach the complexity gate."
 classification = "by_design"

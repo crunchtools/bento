@@ -421,7 +421,7 @@ test("pickControl: the last text match wins (footer controls sit after per-messa
   assert.deepEqual(pickControl(dupes, "reply"), { index: 1, kind: "reply", fallback: false });
 });
 
-const { confirmMutate, gmailWindowQuery } = require("../../extension/chrome/content.js");
+const { confirmMutate, gmailWindowQuery, gmailFolders } = require("../../extension/chrome/content.js");
 
 // --- confirmMutate: whole-conversation Gmail actions (a2821 / GL-05) ---------
 // Gmail applies a label change only to the message ids named, so an archive must name EVERY message
@@ -461,4 +461,10 @@ test("gmailWindowQuery: the minute around the time a Gmail id carries, anywhere"
   assert.equal(new Date(sec * 1000).getUTCFullYear(), 2026);
   assert.equal(gmailWindowQuery("not-an-id"), "");
   assert.equal(gmailWindowQuery(""), "");
+});
+
+test("gmailFolders: a message's folders come from its own labels, and none is an answer", () => {
+  assert.deepEqual(gmailFolders([
+    { hex: "a", labels: ["^all", "^s"] }, { hex: "b", labels: ["^k", "^f"] }, { hex: "c", labels: ["^i", "^x_3"] },
+  ]), { a: ["Spam"], b: ["Trash", "Sent"], c: [] });
 });

@@ -409,6 +409,22 @@ class SyncMixin(_Base):
         log.info("drafts-truth %s: +%d, -%d, from a %d-id sweep", account, added, removed, len(ids))
         return _json(200, {"applied": True, "added": added, "removed": removed}, origin)
 
+    def _gmail_folders(self, origin: str | None, body: bytes) -> Response:
+        """Which of Spam, Trash and Sent Gmail has each message in, from a full read:
+        {account, folders: {message hex: [folder, ...]}}. Replies {changed, check}: check lists messages
+        whose folder is in doubt and wasn't covered, for the extension to look up and post back."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account = parsed.get("account")
+        raw_folders = parsed.get("folders")
+        if not isinstance(account, str) or not account or not isinstance(raw_folders, dict):
+            return _json(400, {"error": "account and folders are required"}, origin)
+        folders = {hex_id: names for hex_id, names in raw_folders.items() if isinstance(names, list)}
+        changed, check = self._store.set_gmail_folders(account, folders, floor=self._window_since_for(account))
+        log.info("gmail folders: %d change(s) from %d message(s), %d to check", changed, len(folders), len(check))
+        return _json(200, {"changed": changed, "check": check}, origin)
+
     def _diag(self, origin: str | None, body: bytes) -> Response:
         """Accept a small privacy-safe diagnostics report from the extension (no message
         content), log a one-line summary of whatever keys it carried, and acknowledge. Nothing

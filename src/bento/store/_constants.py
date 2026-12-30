@@ -321,6 +321,10 @@ _SLACK_TITLE_LINE_CHARS = 80
 SEND_REPORT_TIMEOUT = timedelta(minutes=10)
 #: Most label ids the extension is asked to learn by search per full inbox read (one search each).
 GMAIL_LABEL_LEARN_MAX = 5
+#: The system folders Bento files Gmail mail in from the labels Gmail has on each message.
+GMAIL_FOLDER_LABELS = ("Spam", "Trash", "Sent")
+#: How many messages one full read looks up singly to settle their folder; each costs one search.
+GMAIL_FOLDER_CHECK_MAX = 10
 
 
 # A DOM-scraped chat conversation (Messages/Messenger) stores a per-conversation LIST-PREVIEW row

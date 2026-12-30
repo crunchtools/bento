@@ -242,6 +242,7 @@ class AppBase(_Base):
             "/api/category-truth": self._category_truth,
             "/api/label-truth": self._label_truth,
             "/api/drafts-truth": self._drafts_truth,
+            "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,
