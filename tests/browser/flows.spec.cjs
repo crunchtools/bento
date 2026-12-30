@@ -780,14 +780,28 @@ test.describe("held archive", () => {
       body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), first);
   });
 
-  test("flow 9h: a change feed from before the Undo can't take the row away again", async ({ page }) => {
-    await openList(page);
-    const id = await archiveFirst(page);
-    await page.locator("#bento-toast").getByText("Undo").click();
-    await page.evaluate((x) => onCacheDelta({ threads: [], tombstones: { threads: [x] } }), id);
-    expect(await listed(page, id)).toBe(true);
-    await expect.poll(() => onServer(page, id)).toBe(true);
-  });
+  for (const back of [true, false]) {
+    test(`flow 9h: a change feed from before the Undo can't take the row away; the next one ${back ? "agrees" : "says it did leave"}`, async ({ page }) => {
+      await page.route("**/api/sync?**", (route) => route.abort()); // only the feeds below
+      await page.clock.install();
+      await openList(page);
+      const id = await archiveFirst(page);
+      await page.locator("#bento-toast").getByText("Undo").click();
+      const feed = (gone, threads) => page.evaluate(([g, t]) =>
+        onCacheDelta({ threads: allThreads.filter((x) => t.includes(x.thread_id)), tombstones: { threads: g } }), [gone, threads]);
+      await feed([id], []);
+      expect(await listed(page, id)).toBe(true);
+      await expect.poll(() => onServer(page, id)).toBe(true);
+      await feed([], []); // too soon to tell
+      expect(await listed(page, id)).toBe(true);
+      await page.clock.fastForward(6_000);
+      // An Undo the feed hadn't heard of is in the next one. Otherwise another device archived it after the Undo.
+      await feed([], back ? [id] : []);
+      expect(await listed(page, id)).toBe(back);
+      await feed([], []);
+      expect(await listed(page, id)).toBe(back);
+    });
+  }
 
   test("flow 9c: a list asked for before the archive was recorded can't bring the row back", async ({ page }) => {
     await page.route("**/api/actions", (route) => (route.request().method() === "POST"

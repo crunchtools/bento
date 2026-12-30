@@ -251,20 +251,25 @@
     }
   }
 
-  // Conversations Undo is bringing back, or just did: a change feed asked for before that still says they left.
+  // Conversations Undo is bringing back, or just did. A change feed that says one of them left was either asked for
+  // before the Undo, and then the next feed lists it as back, or another device has archived it since, and then the
+  // next feed doesn't. So the row waits for that one.
   const justUndone = new Map(); // thread id -> when
   const UNDONE_KEEP_MS = 5000;
+  let inDoubt = new Set(); // the thread ids that wait
   function noteUndone(threadIds) {
     threadIds.forEach(function (id) { justUndone.set(id, Date.now()); });
   }
-  function withoutUndone(delta) {
+  // A change feed with those that wait taken out of the ones that left, and those found to have left put in.
+  function settleUndone(delta) {
     const cutoff = Date.now() - UNDONE_KEEP_MS;
     justUndone.forEach(function (at, id) { if (at < cutoff) justUndone.delete(id); });
     const gone = (delta.tombstones && delta.tombstones.threads) || [];
-    if (!justUndone.size || !gone.length) return delta;
-    return Object.assign({}, delta, {
-      tombstones: { threads: gone.filter(function (id) { return !justUndone.has(id); }) },
-    });
+    const back = new Set((delta.threads || []).map(function (t) { return t.thread_id; }));
+    const doubted = new Set(gone.concat(Array.from(inDoubt)).filter(function (id) { return !back.has(id); }));
+    inDoubt = new Set(Array.from(doubted).filter(function (id) { return justUndone.has(id); }));
+    const left = Array.from(doubted).filter(function (id) { return !inDoubt.has(id); });
+    return Object.assign({}, delta, { tombstones: { threads: left } });
   }
 
   // ``opts`` lets a composite action (Move to = label + archive) override the toast text and add an

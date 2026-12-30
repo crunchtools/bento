@@ -611,7 +611,7 @@
   // round-trip (the cache stores were already updated by cache.js).
   function onCacheDelta(delta) {
     if (!delta || !bentoCache) return;
-    delta = withoutUndone(delta);
+    delta = settleUndone(delta);
     // The list in front of the reader: drop archived/deleted rows and refresh
     // changed ones in place. New threads surface on the next full load.
     if (!searchMode) {
