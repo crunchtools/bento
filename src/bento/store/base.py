@@ -84,6 +84,8 @@ class StoreBase(_Base):
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
         if "ts_utc" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN ts_utc TEXT NOT NULL DEFAULT ''")
+        # Finds a conversation's newest line by its own time (_CHAT_PREVIEW_HIDDEN) without reading them all.
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread_when ON messages(thread_id, ts_utc)")
         if "in_inbox" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN in_inbox INTEGER NOT NULL DEFAULT 1")
         if "unread" not in columns:

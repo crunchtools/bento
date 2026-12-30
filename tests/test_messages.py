@@ -576,3 +576,14 @@ def test_a_new_text_repeating_the_latest_one_shows_too(store: Store) -> None:
     assert shown() == 1
     store.upsert_messages(MESSAGES_ACCOUNT, [line(f"L{_CID}_x", _PAST_TS + 86400)])
     assert shown() == 2
+
+
+def test_finding_the_newest_line_does_not_read_the_whole_conversation(store: Store) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_1", ts=_PAST_TS)])
+    ran: list[str] = []
+    store._conn.set_trace_callback(ran.append)
+    store.get_thread(f"messages:{_CID}")
+    store._conn.set_trace_callback(None)
+    query = next(sql for sql in ran if "nb.ts_utc > mb.ts_utc" in sql)
+    details = [str(row["detail"]) for row in store._conn.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("idx_messages_thread_when (thread_id=? AND ts_utc>?)" in detail for detail in details)

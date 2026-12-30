@@ -331,7 +331,8 @@ class MessagesMixin(_Base):
                 row_kind = (message.source_message_id or "")[:1] if message.source == "messages" else ""
                 # In Google Messages only the list row ("L…") says a note-to-self is new: it is rewritten
                 # when a new line is said. A bubble ("M…") is that line's stored copy or collected history,
-                # so it never surfaces the thread, or old notes would flood the inbox (a2819).
+                # so it never surfaces the thread, or old notes would flood the inbox (a2819). The list's rough
+                # time can't tell a note repeated word for word from the same one, so that surfaces once.
                 surfaces = self_msg and (
                     row_kind != "M" if existing is None else row_kind == "L" and snippet != str(existing["snippet"])
                 )

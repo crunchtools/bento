@@ -7,6 +7,7 @@
   const textSends = {}; // thread id -> [{id, body, state, why, before}], oldest first
   const textUnsent = {}; // thread id -> what is typed in the box, kept when the thread is redrawn
   const TEXT_POLL_MS = 2000;
+  let textsLoaded = false; // whether the texts left from before this page have been asked for
   let textArea = null; // the box on screen: {tid, list, input}
 
   /**
@@ -132,21 +133,22 @@
     }, TEXT_POLL_MS);
   }
 
-  // Texts still waiting or not sent from before this page was loaded; asked once per conversation.
-  async function loadTextSends(tid) {
+  // Texts still waiting or not sent from before this page was loaded, for every conversation, asked once.
+  async function loadTextSends(openTid) {
+    textsLoaded = true;
     try {
       const drafts = (await getJSON("/api/drafts")).drafts;
       drafts.reverse().forEach(function (d) {
-        if (d.thread_id !== tid) return;
+        if (d.source !== "messages" || !d.thread_id) return;
         const send = { id: d.id, body: d.body };
         noteDraftState(send, d);
-        textSends[tid].push(send);
-        if (send.state !== "failed") followTextSend(tid, send);
+        (textSends[d.thread_id] = textSends[d.thread_id] || []).push(send);
+        if (send.state !== "failed") followTextSend(d.thread_id, send);
       });
-      drawTextSends(tid);
+      drawTextSends(openTid);
     } catch (err) {
       console.warn("Bento: loading unsent texts failed", err);
-      if (!textSends[tid].length) delete textSends[tid]; // asked again when the conversation is next opened
+      textsLoaded = false; // asked again when a conversation is next opened
     }
   }
 
@@ -182,10 +184,9 @@
     wrap.appendChild(list);
     wrap.appendChild(row);
     textArea = { tid: tid, list: list, input: input };
-    const firstLook = !textSends[tid];
     textSends[tid] = textSendsToShow(textSends[tid] || [], messages);
     drawTextSends(tid);
-    if (firstLook) loadTextSends(tid);
+    if (!textsLoaded) loadTextSends(tid);
     return wrap;
   }
 
