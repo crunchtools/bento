@@ -77,6 +77,10 @@ class AppBase(_Base):
         # One-shot: actions queued before a restart lost their poke with it, so the first long-poll
         # after startup returns sync:true at once and the extension drains them.
         self._drain_on_connect = bool(store.accounts_with_pending_actions())
+        # And one still held for Undo goes out when its hold ends, as if there had been no restart.
+        held_until = store.last_hold_ends()
+        if held_until:
+            self._wake_for([held_until])
         # One-shot sweep command: POST /api/sweep sets it ({"full": bool, "account": str}); the next
         # long-poll hands it to a content script, which relays it to the worker to run the sweep. Lets
         # the web UI's "Resync now" / Connectors -- and a curl from a dev seat -- trigger a sweep
@@ -269,6 +273,7 @@ class AppBase(_Base):
             "/api/drafts-truth": self._drafts_truth,
             "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
+            "/api/actions/undo": self._actions_undo,
             "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,

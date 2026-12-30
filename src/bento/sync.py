@@ -15,6 +15,7 @@ client can say "updated just now" versus "no browser connected".
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -48,6 +49,7 @@ class SyncCoordinator:
         self._cond = threading.Condition()
         self._waiters = 0  # extension long-polls parked right now
         self._request_gen = 0  # bumped on each Refresh, to wake parked long-polls
+        self._alarms: list[float] = []  # monotonic times to wake a long-poll at (see poke_in)
         self._ingest_count = 0  # bumped on each ingest, to release a waiting Refresh
         self._handled_count = 0  # bumped when the extension acks a sync (even with no new mail)
         self._last_sync: str | None = None
@@ -76,6 +78,23 @@ class SyncCoordinator:
             self._cond.notify_all()
             return connected
 
+    def poke_in(self, seconds: float) -> None:
+        """Wake a parked long-poll in ``seconds``, for an action that may only go out then. When none is parked at
+        that moment, the next one returns at once, so the wake is never lost between two polls."""
+        with self._cond:
+            now = time.monotonic()
+            missed = [at for at in self._alarms if at <= now][:1]  # one wake is enough, however many went by
+            self._alarms = [*missed, *(at for at in self._alarms if at > now), now + seconds]
+            self._cond.notify_all()  # a parked poll may have to wake sooner than it planned
+
+    def _ring_locked(self) -> None:
+        """Wake every parked long-poll if an alarm has come due. The caller holds the condition."""
+        now = time.monotonic()
+        if any(at <= now for at in self._alarms):
+            self._alarms = [at for at in self._alarms if at > now]
+            self._request_gen += 1
+            self._cond.notify_all()
+
     def wait_for_request(self, timeout: float = WAIT_FOR_REQUEST_TIMEOUT) -> bool:
         """The extension's long-poll: park until a Refresh is requested or ``timeout``
         elapses. Returns True if a sync was requested (the extension should scrape now)."""
@@ -83,8 +102,14 @@ class SyncCoordinator:
             self._waiters += 1
             self._cond.notify_all()  # 'connected' just became true
             start_gen = self._request_gen
+            give_up = time.monotonic() + timeout
             try:
-                return self._cond.wait_for(lambda: self._request_gen != start_gen, timeout=timeout)
+                while True:
+                    self._ring_locked()
+                    left = give_up - time.monotonic()
+                    if self._request_gen != start_gen or left <= 0:
+                        return self._request_gen != start_gen
+                    self._cond.wait(min([left, *(max(0.0, at - time.monotonic()) for at in self._alarms)]))
             finally:
                 self._waiters -= 1
                 self._cond.notify_all()  # 'connected' may have become false

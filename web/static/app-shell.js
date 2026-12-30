@@ -611,6 +611,7 @@
   // round-trip (the cache stores were already updated by cache.js).
   function onCacheDelta(delta) {
     if (!delta || !bentoCache) return;
+    delta = withoutUndone(delta);
     // The list in front of the reader: drop archived/deleted rows and refresh
     // changed ones in place. New threads surface on the next full load.
     if (!searchMode) {
@@ -673,14 +674,6 @@
 
   // Browser back/forward (and the back arrow's history.back()) drive the detail open/close.
   window.addEventListener("popstate", function () { applyRoute(); });
-
-  // Never silently drop a held (undo-window) action when the app is hidden or closed — commit it with
-  // a beacon/keepalive POST that survives the page going away. pagehide covers close/navigation;
-  // visibilitychange→hidden covers the phone being backgrounded.
-  window.addEventListener("pagehide", function () { commitPendingAction(true); });
-  document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "hidden") commitPendingAction(true);
-  });
 
   // Drive the header freshness from /api/status -- the SAME connected signal Settings uses (a current
   // version check-in within the server's connected window) -- and keep it current on an interval, so

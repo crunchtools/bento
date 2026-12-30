@@ -6,7 +6,7 @@
   // --- Thread actions (archive / delete / read / unread / star) -------------
   //
   // An action is applied to Bento at once (optimistic, mirrored locally for an instant
-  // reaction), then POSTed; the server queues it for the extension to mirror in Gmail and
+  // reaction) and POSTed; the server queues it for the extension to mirror in Gmail and
   // rolls Bento back if Gmail refuses. We learn of a rollback by polling /api/actions/failures.
 
   // The server's time at the last failure poll, so the next one only surfaces new ones. Seeded at init
@@ -57,12 +57,11 @@
     searchResults = listAfterAction(verb, ids, searchResults);
   }
 
-  // Actions the server's copy of a list may not show yet: held for undo, on their way, or recorded only after
+  // Actions the server's copy of a list may not show yet: still on their way to it, or recorded only after
   // that list was asked for. A list loaded meanwhile must not bring an archived row back (a2795).
   // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it.
   let unsettledActions = [];
   const SETTLED_KEEP_MS = 60000; // longer than any list request takes
-  const BEACON_SETTLE_MS = 5000; // a beacon reports nothing back, so allow it this long to land
 
   function actionTopic(verb) {
     if (verb === "read" || verb === "unread") return "unread";
@@ -104,15 +103,14 @@
     return label + " " + n + " " + noun + bentoTrashNote(verb, threadIds, bentoMirrorOn("messages", appSettings));
   }
 
-  // ---- Undoable, hold-then-commit actions (Gmail's undo toast) ----------------
+  // ---- Undoable actions (Gmail's undo toast) ----------------------------------
   //
-  // An action is applied to the list IMMEDIATELY (optimistic — the row leaves at once) but the server
-  // call is HELD for UNDO_WINDOW_MS behind an "… · Undo" toast. Undo within the window cancels it, so
-  // nothing ever reaches Bento or Gmail. Otherwise it commits. A held action is flushed (committed)
-  // when a second action starts and when the app is hidden/closed (pagehide / visibilitychange), via
-  // sendBeacon/keepalive, so closing the phone within the window never silently drops an archive.
+  // An action leaves the list at once and is POSTed at once, so closing Bento can't lose it. The server holds it
+  // back from Gmail (or the chat site) for its own undo window, and Undo asks the server to take it back.
+  // The toast's Undo lasts as long as that window, but counts from the press, so it is gone first.
   const UNDO_WINDOW_MS = 8000;
-  let pendingAction = null; // { verb, threadIds, snapshot, timer, unsettled }
+  const RESEND_AFTER_MS = 1000; // one more try for a POST that never got an answer
+  let undoable = null; // the action the toast's Undo is for: { threadIds, snapshot, timer, unsettled, saved, onUndoExtra }
 
   function hideToast() {
     const h = document.getElementById("bento-toast");
@@ -124,115 +122,186 @@
     return { all: allThreads, search: searchResults, seq: loadSeq };
   }
 
-  // Send the held action to the server. ``useBeacon`` (page hiding/closing) uses sendBeacon or a
-  // keepalive fetch so the POST survives the page going away. Clears the pending slot either way.
-  function commitPendingAction(useBeacon) {
-    if (!pendingAction) return;
-    const p = pendingAction;
-    pendingAction = null;
-    if (p.timer) clearTimeout(p.timer);
-    // confirm_live arms an irreversible Messenger mirror (Delete chat / Report spam) to run live for this one
-    // action despite the global dry-run; it rides only when the toolbar's confirm dialog was cleared (a2795).
-    const payload = { action: p.verb, thread_ids: p.threadIds };
-    if (p.confirmLive) payload.confirm_live = true;
-    const body = JSON.stringify(payload);
-    if (useBeacon) p.unsettled.settledAt = Date.now() + BEACON_SETTLE_MS;
-    if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
-      try {
-        // sendBeacon returns false when the agent refused to queue it (payload/queue limits);
-        // only return on a true queue, otherwise fall through to the keepalive fetch so the
-        // action is never silently dropped as the page goes away.
-        if (navigator.sendBeacon("/api/actions", new Blob([body], { type: "application/json" }))) {
-          return;
-        }
-      } catch (e) { console.warn("Bento: sendBeacon failed, using keepalive fetch", e); }
+  // Put the lists back as they stood before an action, but for the other actions pressed since. False when another
+  // list was loaded meanwhile: the snapshot is then of something no longer on screen.
+  function putListsBack(snapshot) {
+    if (snapshot.seq !== loadSeq) return false;
+    allThreads = withUnsettledActions(snapshot.all, 0);
+    if (searchMode) searchResults = withUnsettledActions(snapshot.search, 0);
+    applyCurrentView();
+    return true;
+  }
+
+  function reloadLists() {
+    return searchMode ? runSearch() : loadThreads(pageIndex);
+  }
+
+  // Writes about the same conversation go out one after the other: sent together, a quick second press (or the Undo)
+  // could reach the server first. ``send`` never rejects.
+  let actionWrites = []; // { threadIds, done }
+  function inTurn(threadIds, send) {
+    const ids = new Set(threadIds);
+    const before = actionWrites.filter(function (w) { return w.threadIds.some(function (id) { return ids.has(id); }); });
+    const write = { threadIds: threadIds };
+    const sent = before.length ? Promise.all(before.map(function (w) { return w.done; })).then(send) : send();
+    write.done = sent.finally(function () {
+      actionWrites = actionWrites.filter(function (w) { return w !== write; });
+    });
+    actionWrites.push(write);
+    return write.done;
+  }
+
+  // POST JSON so that it survives the page going away. An error says why in words for the toast; ``unanswered`` is
+  // set when the server may never have seen it.
+  async function postKept(url, payload) {
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      });
+    } catch (err) {
+      throw Object.assign(new Error("Bento's server can't be reached"), { unanswered: true, cause: err });
     }
-    const wanted = p.threadIds.length;
-    fetch("/api/actions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: body,
-      keepalive: !!useBeacon,
-    }).then(function (resp) {
-      // The page is going away on the beacon path; nothing can react to the result, so don't try.
-      if (useBeacon) return null;
-      // fetch only rejects on a network failure, not on a 4xx/5xx — check the status ourselves so a
-      // refused POST is never swallowed as success.
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      return resp.json();
-    }).then(function (data) {
-      if (!data) return;
-      // The server applies each thread it can locate and returns how many it actually recorded. A
-      // thread it could not (e.g. re-keyed by a sync between the optimistic removal and this commit)
-      // is silently absent from the count, so the delete never reached the server for it. Treat a
-      // short count as a failure: warn and reload so the mail comes back rather than staying gone.
-      const applied = typeof data.applied === "number" ? data.applied : 0;
-      if (applied < wanted) {
-        dropUnsettled(p.unsettled);
-        showToast("Couldn't apply that action — restored.", "danger");
-        loadThreads();
-      } else {
-        p.unsettled.settledAt = Date.now();
+    if (!resp.ok) {
+      const said = await resp.json().catch(function (err) {
+        console.warn("Bento: the server's error had no words", err);
+        return {};
+      });
+      throw new Error(said.error || "Bento's server answered with error " + resp.status);
+    }
+    return resp.json();
+  }
+
+  // A name for one press, so the server applies it once however often it is sent.
+  function pressKey() {
+    return Array.from(crypto.getRandomValues(new Uint32Array(4)), function (n) { return n.toString(36); }).join("-");
+  }
+
+  // Record an action on the server. Resolves to the recorded actions, which Undo needs; when it could not be
+  // recorded, it puts the conversations back, says why, and resolves to none.
+  async function saveAction(p, payload) {
+    try {
+      const saved = await postKept("/api/actions", payload).catch(function (err) {
+        if (!err.unanswered) throw err;
+        return new Promise(function (resolve) { setTimeout(resolve, RESEND_AFTER_MS); })
+          .then(function () { return postKept("/api/actions", payload); });
+      });
+      // A conversation the server could not act on (re-keyed by a sync, say) is missing from the count. Reload, so
+      // the mail comes back rather than staying gone.
+      if ((saved.applied || 0) < p.threadIds.length) {
+        failAction(p, "Bento couldn't find " + (p.threadIds.length === 1 ? "that conversation" : "some of them"), false);
       }
-    }).catch(function (err) {
+      p.unsettled.settledAt = Date.now();
+      return saved.actions || [];
+    } catch (err) {
       console.warn("Bento: applying action failed", err);
-      dropUnsettled(p.unsettled);
-      if (!useBeacon) { showToast("Couldn't apply that action.", "danger"); loadThreads(); }
+      failAction(p, err.message, true);
+      return [];
+    }
+  }
+
+  // ``none``: the server recorded none of it, so the lists on screen can go back without asking it.
+  function failAction(p, why, none) {
+    dropUnsettled(p.unsettled);
+    if (undoable === p) { clearTimeout(p.timer); undoable = null; }
+    if (!none || !putListsBack(p.snapshot)) reloadLists();
+    showToast("Couldn't apply that action — restored. " + why + ".", "danger");
+  }
+
+  // Take the action back: the list at once, then the server. When the server refuses, the list goes back to what
+  // the server has and the toast says why.
+  async function undoAction() {
+    if (!undoable) return;
+    const p = undoable;
+    undoable = null;
+    clearTimeout(p.timer);
+    dropUnsettled(p.unsettled);
+    noteUndone(p.threadIds);
+    const shown = putListsBack(p.snapshot);
+    hideToast();
+    const outcome = await inTurn(p.threadIds, function () { return p.saved.then(sendUndo); });
+    p.threadIds.forEach(function (id) { justUndone.delete(id); });
+    noteUndone(outcome.undone);
+    if (!shown || outcome.trouble) reloadLists();
+    if (outcome.trouble) showToast(outcome.trouble, "danger");
+    // Composite action (Move to): also take off the label that was applied before the archive.
+    if (p.onUndoExtra && outcome.undone.length) p.onUndoExtra(outcome.undone);
+  }
+
+  // Ask the server to take back what saveAction recorded. Resolves to the conversations it did that for and, when
+  // it left any alone, what to tell Scott.
+  async function sendUndo(actions) {
+    if (!actions.length) return { undone: [], trouble: "" }; // never recorded, which saveAction has said
+    try {
+      const answer = await postKept("/api/actions/undo", { ids: actions.map(function (a) { return a.id; }) });
+      const refused = answer.refused || [];
+      const kept = new Set(refused.map(function (r) { return r.id; }));
+      const undone = actions.filter(function (a) { return !kept.has(a.id); }).map(function (a) { return a.thread_id; });
+      if (!refused.length) return { undone: undone, trouble: "" };
+      const some = undone.length ? " for " + refused.length + " of " + actions.length + " conversations" : "";
+      return { undone: undone, trouble: refused.some(function (r) { return r.reason === "changed"; })
+        ? "Couldn't undo" + some + ": something newer has changed it since."
+        : "Too late to undo" + some + ": it has already gone out." };
+    } catch (err) {
+      console.warn("Bento: undo failed", err);
+      return { undone: [], trouble: "Couldn't undo: " + err.message + "." };
+    }
+  }
+
+  // Conversations Undo is bringing back, or just did: a change feed asked for before that still says they left.
+  const justUndone = new Map(); // thread id -> when
+  const UNDONE_KEEP_MS = 5000;
+  function noteUndone(threadIds) {
+    threadIds.forEach(function (id) { justUndone.set(id, Date.now()); });
+  }
+  function withoutUndone(delta) {
+    const cutoff = Date.now() - UNDONE_KEEP_MS;
+    justUndone.forEach(function (at, id) { if (at < cutoff) justUndone.delete(id); });
+    const gone = (delta.tombstones && delta.tombstones.threads) || [];
+    if (!justUndone.size || !gone.length) return delta;
+    return Object.assign({}, delta, {
+      tombstones: { threads: gone.filter(function (id) { return !justUndone.has(id); }) },
     });
   }
 
-  // Cancel the held action and put the list back exactly as it was. When another list was loaded since, the
-  // snapshot is of something no longer on screen, so load that one again instead.
-  function undoPendingAction() {
-    if (!pendingAction) return;
-    const p = pendingAction;
-    pendingAction = null;
-    if (p.timer) clearTimeout(p.timer);
-    dropUnsettled(p.unsettled);
-    if (p.snapshot.seq === loadSeq) {
-      allThreads = p.snapshot.all;
-      if (searchMode) searchResults = p.snapshot.search;
-      applyCurrentView();
-    } else if (searchMode) {
-      runSearch();
-    } else {
-      loadThreads(pageIndex);
-    }
-    hideToast();
-    // Composite action (Move to): also revert the label that was applied before the archive.
-    if (p.onUndoExtra) p.onUndoExtra();
-  }
-
   // ``opts`` lets a composite action (Move to = label + archive) override the toast text and add an
-  // extra undo step (reverting the label) that runs alongside the archive's own snapshot restore.
+  // extra undo step (reverting the label) that gets the conversations whose archive was undone.
   function doThreadAction(action, threadIds, value, opts) {
     if (!threadIds || !threadIds.length) return;
     opts = opts || {};
     // The star button passes the desired state; the server wants an explicit verb.
     const verb = action === "star" ? (value ? "star" : "unstar") : action;
-    // Flush any previously-held action before starting a new one — never drop it.
-    commitPendingAction(false);
+    if (undoable) clearTimeout(undoable.timer); // the toast is this action's now; the last one stands
 
     const ids = threadIds.slice();
-    const snapshot = captureActionSnapshot();
-    const unsettled = { verb: verb, threadIds: ids.slice(), settledAt: 0 };
-    trackUnsettled(unsettled);
+    const p = {
+      threadIds: ids,
+      snapshot: captureActionSnapshot(),
+      unsettled: { verb: verb, threadIds: ids.slice(), settledAt: 0 },
+      onUndoExtra: opts.onUndoExtra || null,
+    };
+    trackUnsettled(p.unsettled);
     applyActionLocally(verb, ids);
     selectedIds.clear();
     applyCurrentView();
 
-    const timer = setTimeout(function () {
-      commitPendingAction(false);
+    p.timer = setTimeout(function () {
+      if (undoable !== p) return;
+      undoable = null;
       hideToast();
     }, UNDO_WINDOW_MS);
-    pendingAction = {
-      verb: verb, threadIds: ids, snapshot: snapshot, timer: timer, unsettled: unsettled,
-      onUndoExtra: opts.onUndoExtra || null,
-      confirmLive: !!opts.confirmLive,
-    };
+    undoable = p;
     // "Archived N conversations · Undo" — the toast lingers through the undo window.
-    showToast(opts.toastText || actionToast(verb, ids), "success",
-      { label: "Undo", onClick: undoPendingAction });
+    showToast(opts.toastText || actionToast(verb, ids), "success", { label: "Undo", onClick: undoAction });
+
+    const payload = { action: verb, thread_ids: ids, hold: true, client_key: pressKey() };
+    // confirm_live arms an irreversible Messenger mirror (Delete chat / Report spam) to run live for this one
+    // action despite the global dry-run; it rides only when the toolbar's confirm dialog was cleared (a2795).
+    if (opts.confirmLive) payload.confirm_live = true;
+    p.saved = inTurn(ids, function () { return saveAction(p, payload); });
   }
 
   // ---- Keyboard shortcuts (Gmail's set; on by default) ------------------------

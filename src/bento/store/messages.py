@@ -815,7 +815,7 @@ class MessagesMixin(_Base):
         that one. The caller holds the lock."""
         latest = self._conn.execute(
             "SELECT thread_id, state, MAX(id) FROM actions WHERE action IN ('read', 'unread')"
-            " AND thread_id LIKE 'messages:%' GROUP BY thread_id"
+            " AND state != 'undone' AND thread_id LIKE 'messages:%' GROUP BY thread_id"
         )
         only_here = {str(row["thread_id"]) for row in latest if str(row["state"]) == "local"}
         gmail = {tid for tid in self._mid_change_locked("read", "unread") if tid.startswith("gmail:")}

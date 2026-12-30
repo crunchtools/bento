@@ -6,12 +6,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 # summarize_message is resolved off the package namespace (the monkeypatch seam).
 from bento import webserver
 from bento.eml import parse_eml
+from bento.store import ACTION_UNDO_WINDOW, Press
 from bento.store.history import clean_label_ids
 from bento.summarize import inbox_brief
 
@@ -291,7 +292,10 @@ class ActionsMixin(_Base):
     )
 
     def _actions_submit(self, origin: str | None, body: bytes) -> Response:
-        """Apply an action to one or more threads in Bento and queue it for the extension."""
+        """Apply an action to one or more threads in Bento and queue it for the extension: ``{action, thread_ids,
+        hold, client_key, confirm_live}`` -> ``{applied, actions: [{id, thread_id, ...}]}``. With ``hold`` true the
+        extension gets it only once the Undo window (ACTION_UNDO_WINDOW) has passed, and the ids are what
+        /api/actions/undo takes. ``client_key`` names the press: the same one again applies nothing twice."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -304,17 +308,48 @@ class ActionsMixin(_Base):
         # mirror to run live without flipping the global dry_run. Honoured only for a single chosen thread --
         # a bulk action never carries one -- and only ever for delete/spam on Messenger inside the store.
         confirm_live = bool(parsed.get("confirm_live")) and len(thread_ids) == 1
+        key = parsed.get("client_key")
+        press = Press(
+            hold=ACTION_UNDO_WINDOW if parsed.get("hold") is True else timedelta(0),
+            key=key if isinstance(key, str) else "",
+        )
         results = [
             summary
             for tid in thread_ids
-            if (summary := self._store.perform_action(action, tid, actor="web", confirm_live=confirm_live)) is not None
+            if (summary := self._store.perform_action(action, tid, "web", confirm_live, press)) is not None
         ]
-        # If anything was queued for Gmail, nudge the parked extension long-poll so a background
-        # tab drains it promptly instead of waiting for the next poll.
-        if any(r["state"] == "queued" for r in results):
-            self._sync.poke()
+        self._wake_for([r["due"] for r in results if r["state"] == "queued"])
         log.info("action %s applied to %d thread(s)", action, len(results))
         return _json(200, {"applied": len(results), "actions": results}, origin)
+
+    def _wake_for(self, dues: list[str]) -> None:
+        """Nudge the extension's parked long-poll for queued actions that may go out at these times ('' for at once),
+        so a background tab drains them promptly instead of at the next poll."""
+        now = datetime.now(UTC)
+        waits = [(datetime.fromisoformat(due) - now).total_seconds() if due else 0.0 for due in dues]
+        if any(wait <= 0 for wait in waits):
+            self._sync.poke()
+        if any(wait > 0 for wait in waits):
+            self._sync.poke_in(max(waits))
+
+    def _actions_undo(self, origin: str | None, body: bytes) -> Response:
+        """Scott pressed Undo: ``{ids}``, the action ids his press returned -> ``{undone: [id], refused: [{id,
+        reason}]}``. See store.undo_actions for the reasons."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        ids = parsed.get("ids")
+        if not isinstance(ids, list) or not all(type(i) is int for i in ids):
+            return _json(400, {"error": "ids must be a list of action ids"}, origin)
+        outcomes = self._store.undo_actions(ids)
+        undone = [o["id"] for o in outcomes if o["outcome"] == "undone"]
+        refused = [{"id": o["id"], "reason": o["outcome"]} for o in outcomes if o["outcome"] != "undone"]
+        # An older action the undone one had replaced waits again, and its own wake may have passed meanwhile.
+        ends = self._store.last_hold_ends()
+        if undone and ends is not None:
+            self._wake_for([ends])
+        log.info("undo: %d action(s) taken back, %d refused", len(undone), len(refused))
+        return _json(200, {"undone": undone, "refused": refused}, origin)
 
     def _react(self, origin: str | None, body: bytes) -> Response:
         """Queue an emoji reaction to one Messenger message or Google Messages text and nudge the
