@@ -883,10 +883,11 @@
       detailContent.appendChild(renderMessageCard(m, i === lastIndex, summaryMode));
     });
 
-    // Reply pills only where the thread's source can send (Gmail, Slack); a read-only text source
-    // shows none. bottomReplyPills itself drops Reply all / Forward for Slack (thread replies only).
+    // Reply pills only where the thread's source replies through the editor (Gmail, Slack); a text
+    // conversation has its own message box instead. bottomReplyPills itself drops Reply all / Forward for Slack (thread replies only).
     const source = (messages[0] && messages[0].source) || currentThread.source;
     if (bentoSourceCanSend(source)) detailContent.appendChild(bottomReplyPills(source));
+    if (source === "messages") detailContent.appendChild(textComposer(currentThread.thread_id, messages));
   }
 
   // The Summary tab's body for ONE message: a summary of this message plus a one-line note of its

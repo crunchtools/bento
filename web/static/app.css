@@ -1664,3 +1664,26 @@ body { margin: 0; }
 .bento-draft__state { font-size: 0.85rem; margin-top: 0.25rem; }
 .bento-draft__state--failed { color: var(--pf-t--global--color--status--danger--default, #c9190b); }
 .bento-draft__actions { display: flex; gap: 0.75rem; margin-top: 0.35rem; }
+
+/* The message box under a text conversation, and the texts on their way or not sent above it (a2819). */
+.bento-textbox { display: flex; flex-direction: column; gap: 0.75rem; margin-block-start: 1rem; }
+.bento-textbox__sends { display: flex; flex-direction: column; gap: 0.5rem; }
+.bento-textbox__sends:empty { display: none; }
+.bento-textbox__row { display: flex; gap: 0.5rem; align-items: flex-end; }
+.bento-textbox__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 2.5rem;
+  max-height: 10rem;
+  field-sizing: content;
+  padding: 0.5rem 0.75rem;
+  color: inherit;
+  background: var(--pf-t--global--background--color--primary--default, #fff);
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--medium, 0.375rem);
+  font: inherit;
+}
+.bento-textsend__body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bento-textsend__status { font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
+.bento-textsend--failed .bento-textsend__status { color: var(--pf-t--global--color--status--danger--default, #c9190b); }
+.bento-textsend__actions { display: flex; gap: 0.75rem; }

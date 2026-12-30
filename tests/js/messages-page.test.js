@@ -39,19 +39,37 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     link.click = () => { page.clicked.push(c.cid); page.open(c.cid); };
     return { c, item, link };
   });
+  const sent = []; // {cid, id, words} for each text the page sent
   const bubbles = () => convs.find((c) => c.cid === page.drawn).ids.map((id) => {
     const words = node({ "aria-label": "Someone said: hi " + id + ". Received on December 29, 2026 at 2:34 PM." }, null, "hi " + id);
     return node({ "msg-id": id, "is-outgoing": "false" },
       { "mws-text-message-part": [words], img: [node({ src: "https://example.com/face.png" })] });
   });
+  const outgoing = () => sent.filter((m) => m.cid === page.drawn).map((m) =>
+    node({ "msg-id": m.id, "is-outgoing": "true" }, { "mws-text-message-part": [node({}, null, m.words)] }));
+  page.sent = sent;
+  page.box = Object.assign(node({ get "aria-label"() { return "Type an RCS message to " + convs.find((c) => c.cid === page.drawn).name; } }, {}), { focus: () => undefined });
+  const button = { offsetParent: {}, get disabled() { return !page.box.textContent; },
+    click: () => {
+      if (page.deaf) return;
+      if (page.breaks) throw new Error("the page broke");
+      sent.push({ cid: page.at, id: "out" + sent.length, words: page.box.textContent });
+      page.box.textContent = "";
+    } };
   const document = Object.assign(node({}, {}), {
+    execCommand: (what, _ui, words) => {
+      if (what === "insertText") page.box.textContent = page.typed ? page.typed(words) : words;
+      if (what === "delete") page.box.textContent = "";
+    },
     body: {}, documentElement: {}, addEventListener: () => undefined, hasFocus: () => focused,
     querySelectorAll: (sel) => {
       if (sel === "mws-conversation-list-item") return rows().map((r) => r.item);
       if (sel === "a[data-e2e-conversation]") return rows().map((r) => r.link);
       if (sel.startsWith("a[data-e2e-conversation].selected")) return rows().filter((r) => r.c.cid === page.selected).map((r) => r.link);
-      if (sel.startsWith("[aria-label*=")) return composer ? [node({ "aria-label": "Type an RCS message to " + convs.find((c) => c.cid === page.drawn).name })] : [];
-      return sel.startsWith("mws-message-wrapper") ? bubbles() : [];
+      if (sel === "[data-e2e-message-input-box]") return composer ? [page.box] : [];
+      if (sel === "button[data-e2e-send-text-button]") return [button, { offsetParent: null, disabled: false, click: () => assert.fail("the hidden Send button") }];
+      if (sel.endsWith("[is-outgoing='true']")) return outgoing();
+      return sel.startsWith("mws-message-wrapper") ? bubbles().concat(outgoing()) : [];
     },
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
     getElementsByTagName: () => new Proxy([], { get: (_none, key) => { const now = bubbles(); return typeof now[key] === "function" ? now[key].bind(now) : now[key]; } }),
@@ -96,6 +114,12 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     page.now = end;
   };
   page.sync = () => context.Bento.syncNow();
+  page.send = async (draft) => {
+    let reply;
+    page.listeners.forEach((fn) => fn({ type: "BENTO_SEND_MESSAGES", draft }, null, (r) => { reply = r; }));
+    await page.run(30000);
+    return { ...reply };
+  };
   // Every stored bubble as "conversation:text".
   page.filed = () => page.batches.filter((m) => m.source_message_id[0] === "M").map((m) => m.source_thread_id + ":" + m.body_text);
   await page.run(3000);
@@ -203,4 +227,49 @@ test("a pass that hangs is retired, and never joined by a second one on the same
   for (let i = 0; i < 4; i++) { page.walk(); await page.run(5 * 60 * 1000 + 1000); }
   assert.deepEqual(gates(), ["ran", "gateRunning", "gateStuck", "ran"]);
   assert.deepEqual(page.clicked, []);
+});
+
+test("send: opens the right conversation, sends once, and reports it only when the text is there", async () => {
+  const page = await openPage(CONVS());
+  assert.deepEqual(await page.send({ thread_id: "messages:b", body: "on my way" }), { ok: true, retry: false, error: "" });
+  assert.deepEqual(page.sent.map((m) => [m.cid, m.words]), [["b", "on my way"]]);
+});
+
+test("send: anything short of the right person and the exact words sends nothing and clears the box", async () => {
+  const cases = [
+    (page) => { page.typed = () => "on my"; }, // the box took only part of it
+    (page) => { page.open = () => undefined; }, // the conversation never opens
+    (page) => { page.typed = (words) => { page.at = "a"; return words; }; }, // the page switches while typing
+  ];
+  for (const upset of cases) {
+    const page = await openPage(CONVS());
+    upset(page);
+    const reply = await page.send({ thread_id: "messages:b", body: "on my way" });
+    assert.equal(reply.ok || reply.retry, false);
+    assert.match(reply.error, /not sent$/);
+    assert.deepEqual([page.sent, page.box.textContent], [[], ""]);
+  }
+  const page = await openPage(CONVS());
+  assert.match((await page.send({ thread_id: "messages:gone", body: "hi" })).error, /not sent$/);
+});
+
+test("send: with no sign the text went out it says so, and never asks to be retried", async () => {
+  const page = await openPage(CONVS());
+  page.deaf = true;
+  const reply = await page.send({ thread_id: "messages:a", body: "hello" });
+  assert.deepEqual([reply.ok, reply.retry], [false, false]);
+  assert.match(reply.error, /couldn't confirm it was sent/);
+  page.deaf = false;
+  page.breaks = true; // pressed, then the page failed: it may have gone
+  page.box.textContent = "";
+  assert.match((await page.send({ thread_id: "messages:a", body: "hello" })).error, /couldn't confirm it was sent/);
+});
+
+test("send: waits, touching nothing, while Scott is using the tab or has a text half-written there", async () => {
+  const using = await openPage(CONVS(), { focused: true });
+  assert.equal((await using.send({ thread_id: "messages:b", body: "hi" })).retry, true);
+  const page = await openPage(CONVS());
+  page.box.textContent = "his own draft";
+  assert.equal((await page.send({ thread_id: "messages:b", body: "hi" })).retry, true);
+  assert.deepEqual([page.sent, page.clicked, page.box.textContent], [[], [], "his own draft"]);
 });

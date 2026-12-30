@@ -34,9 +34,9 @@ function bentoIsChatSource(sourceOrKind) {
 }
 
 // Whether Bento can send into a source. The only real capability split in the thread view: Gmail and
-// Slack take a reply/draft (Slack posts it into the thread via the Slack tab), while Google Messages
-// and Facebook Messenger are read-only mirrors Bento never texts into. Everything presentational is
-// identical regardless.
+// Slack take a reply/draft through the editor (Slack posts it into the thread via the Slack tab), Google
+// Messages has its own message box under the conversation (app-texts.js), and Facebook Messenger is a
+// read-only mirror. Everything presentational is identical regardless.
 function bentoSourceCanSend(sourceOrKind) {
   return sourceOrKind !== "messages" && sourceOrKind !== "messenger";
 }
@@ -46,7 +46,7 @@ function bentoSourceCanSend(sourceOrKind) {
 // says why instead of vanishing or swallowing the click.
 function bentoControlReason(source, control) {
   if (source !== "messages") return "";
-  if (control === "reply") return "Bento can't send Google Messages texts yet";
+  if (control === "reply") return "Bento can't reply to one particular text yet; use the box below";
   if (control === "react") return "Bento can't add Google Messages reactions yet";
   return "";
 }

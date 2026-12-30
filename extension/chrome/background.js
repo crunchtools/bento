@@ -851,6 +851,23 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   return true;
 });
 
+// Send one text through the open Google Messages tab. No tab is opened for it (#46), so a closed one fails
+// the send and says so. Longer than the tab's own worst case (opening, then confirming), so a timeout here
+// means the tab died mid-send: it is never retried, because the text may already have gone.
+const MESSAGES_SEND_TIMEOUT_MS = 40 * 1000;
+async function sendMessagesDraft(draft) {
+  const tabId = await findAnsweringMessagesTab();
+  if (tabId === undefined) return { ok: false, error: "Google Messages isn't open in Chrome; not sent" };
+  const unsure = { ok: false, error: "no answer from Google Messages; check it before trying again" };
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(unsure), MESSAGES_SEND_TIMEOUT_MS);
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_SEND_MESSAGES", draft: draft }, (reply) => {
+      clearTimeout(timer);
+      resolve(chrome.runtime.lastError || !reply ? unsure : reply);
+    });
+  });
+}
+
 // Drain queued sends: Slack through the open Slack tab's composer, Gmail through the account's
 // open Gmail tab. A Gmail account with no open tab is not asked for its sends, so they stay queued.
 async function drainSends() {
@@ -884,9 +901,10 @@ async function drainSends() {
       if (!sends.length) continue;
       const results = [];
       for (const draft of sends) {
-        const r = gmailTabs.has(address)
-          ? await sendGmailInTab(gmailTabs.get(address), draft)
-          : await sendSlackDraft(draft);
+        let r;
+        if (gmailTabs.has(address)) r = await sendGmailInTab(gmailTabs.get(address), draft);
+        else if (address === MESSAGES_ACCOUNT) r = await sendMessagesDraft(draft);
+        else r = await sendSlackDraft(draft);
         results.push({ id: draft.id, ok: r.ok, retry: !!r.retry, error: r.error });
       }
       try {

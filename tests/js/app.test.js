@@ -136,6 +136,7 @@ global.parseDate = () => null;
 global.allThreads = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
 
+const { textSendsToShow } = require("../../web/static/app-texts.js");
 const { renderMessageCard, messageToolbar, gmailThreadUrl } = require("../../web/static/app-thread.js");
 
 test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
@@ -196,4 +197,16 @@ test("thread card (text): Reply and React are greyed with the reason, never miss
     assert.ok(button && button.disabled, name);
   }
   assert.equal(controlReason("slack", "reply"), "");
+});
+
+test("a text waiting in Bento gives way only to a new line of its own in the conversation (a2819)", () => {
+  const line = (id, body, from = "self") => ({ message_id: id, body_text: body, from_address: from });
+  const before = [line("1", "ok")];
+  const first = { body: "ok", before };
+  const second = { body: "ok", before };
+  const there = [line("1", "ok"), line("2", "ok", "+1")];
+  assert.deepEqual(textSendsToShow([first], there), [first], "an old ok, or theirs, is not this one");
+  assert.deepEqual(textSendsToShow([first, second], [...there, line("3", "ok\n")]), [second], "one line stands for one text");
+  const reloaded = { body: "ok", state: "failed" };
+  assert.deepEqual(textSendsToShow([reloaded], [...there, line("3", "ok")]), [reloaded], "a failed one stays until he deals with it");
 });

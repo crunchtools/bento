@@ -319,3 +319,17 @@ test("Messages apply survives one action whose probe throws and keeps draining t
   assert.equal(byId[1].dry_run, true); // the others probed normally
   assert.equal(byId[3].dry_run, true);
 });
+
+test("drainSends: a text with no Google Messages tab open fails plainly and never reaches Slack", async () => {
+  const worker = loadWorker([], {});
+  const reports = [];
+  worker.sendSlackDraft = () => assert.fail("a text was handed to the Slack sender");
+  worker.bentoFetch = async (url, options) => {
+    if (options) reports.push(...JSON.parse(options.body).results);
+    const body = url.includes("pending-accounts") ? { accounts: ["messages"] } : { sends: [{ id: 5, source: "messages" }] };
+    return { ok: true, json: async () => body };
+  };
+  await worker.drainSends();
+  assert.deepEqual(reports.map((r) => [r.id, r.ok, r.retry]), [[5, false, false]]);
+  assert.match(reports[0].error, /not sent$/);
+});

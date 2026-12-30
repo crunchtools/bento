@@ -323,6 +323,10 @@
         if (intent.kind === "compose") { openEditor("compose", ""); break; }
         // Reply (r) goes where the source can send (Gmail, Slack); a read-only text takes none.
         // Reply all / Forward (a/f) are email-only, so they stay no-ops on any chat thread.
+        if (intent.kind === "reply" && currentThread && currentThread.source === "messages") {
+          if (textArea) textArea.input.focus();
+          break;
+        }
         if (!targetCanSend()) break;
         if (targetIsChat() && intent.kind !== "reply") break;
         const th = currentThread || cursorThread();

@@ -916,3 +916,39 @@ test("flow offline: a new deploy is picked up on the next load, dropping the sta
   // And the freshly cached shell still runs: the inbox paints after the swap.
   await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
 });
+
+// Texting from Bento (a2819): the test plays the extension, first failing the send, then delivering it.
+test("flow 22: a text that didn't go says why and survives a reload, and Retry sends it", async ({ page }) => {
+  await page.goto("/#thread/" + encodeURIComponent("messages:c-solo"));
+  const input = page.getByRole("textbox", { name: "Text message" });
+  await expect(input).toBeVisible();
+  await input.fill("on my way");
+  await input.press("Enter");
+  const bubble = page.locator(".bento-textsend");
+  await expect(bubble).toContainText("Sending…");
+  await expect(input).toHaveValue("");
+  // ?v=: these are the extension's endpoints, which stall a caller that isn't a current extension.
+  const api = (path, body) => page.evaluate(([to, data]) => fetch(to, data && {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  }).then((res) => res.json()), [path, body]);
+  const deliver = async (outcome) => {
+    let sends = [];
+    await expect.poll(async () => {
+      sends = (await api("/api/sends/pending?account=messages&v=9999")).sends;
+      return sends.map((draft) => [draft.source, draft.thread_id, draft.body]);
+    }).toEqual([["messages", "messages:c-solo", "on my way"]]);
+    await api("/api/sends/report?v=9999", { results: [{ id: sends[0].id, ...outcome }] });
+  };
+  await deliver({ ok: false, error: "Google Messages isn't open in Chrome; not sent" });
+  await expect(bubble).toContainText("Not sent: Google Messages isn't open");
+  await page.reload();
+  await expect(bubble).toContainText("Not sent: Google Messages isn't open");
+  await bubble.getByRole("button", { name: "Edit" }).click();
+  await expect(input).toHaveValue("on my way");
+  await expect(bubble).toHaveCount(0);
+  await input.press("Enter");
+  await deliver({ ok: false, error: "not sent" });
+  await bubble.getByRole("button", { name: "Retry" }).click();
+  await deliver({ ok: true });
+  await expect(bubble).toContainText("Sent");
+});

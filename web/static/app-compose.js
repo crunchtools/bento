@@ -38,13 +38,13 @@
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
     // Chat (Slack, Messages, Messenger) has no email recipient/subject fields. Bento never opens the
-    // editor for a read-only Messages/Messenger thread, but hide the fields for any chat draft defensively.
+    // editor for a Messages/Messenger thread, but hide the fields for any chat draft defensively.
     const chat = bentoIsChatSource(d.source);
-    // Slack posts into the open thread via the Slack tab; Messages and Messenger are read-only and never send.
+    // Slack posts into the open thread via the Slack tab; a text goes out from its conversation; Messenger never sends.
     editorStatus.textContent = d.source === "slack"
       ? "Open this Slack thread in your Slack tab, then Send."
       : d.source === "messages"
-        ? "Messages is read-only — you can't send texts from Bento."
+        ? "To send a text, open its conversation."
         : d.source === "messenger"
           ? "Messenger is read-only — you can't send messages from Bento."
           : "";
@@ -66,6 +66,7 @@
   async function openDraftById(draftId) {
     try {
       const d = await getJSON("/api/drafts/" + encodeURIComponent(draftId));
+      if (d.source === "messages" && d.thread_id) { openThread(d.thread_id); return; } // its box has Retry and Edit
       await showEditorFor(d);
     } catch (err) {
       showError("Couldn't reopen that draft.");
@@ -137,11 +138,11 @@
   // THE send action: save, arm a one-time token, then post it to the single send path.
   async function sendEditor() {
     if (!currentDraft) return;
-    // Messages and Messenger are read-only mirrors: Bento never sends into them. Nothing opens the
-    // editor for such a thread, so this only ever guards a stray draft, but refuse it outright.
+    // Messenger is a read-only mirror and a text goes out from its conversation's own box. Nothing opens
+    // the editor for either, so this only ever guards a stray draft, but refuse it outright.
     if (!bentoSourceCanSend(currentDraft.source)) {
-      const label = currentDraft.source === "messenger" ? "Messenger" : "Messages";
-      showToast(label + " is read-only — you can't send from Bento.", "danger");
+      showToast(currentDraft.source === "messenger" ? "Messenger is read-only — you can't send from Bento."
+        : "To send a text, open its conversation.", "danger");
       return;
     }
     if (!editorTo.value.trim() && editorFrom.value && currentDraft.source !== "slack") {

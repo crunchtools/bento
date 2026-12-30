@@ -39,6 +39,7 @@ const SHELL_ASSETS = [
   "/static/app-inbox.js",
   "/static/app-thread.js",
   "/static/app-compose.js",
+  "/static/app-texts.js",
   "/static/app-picker.js",
   "/static/app-settings.js",
   "/static/app-settings-detail.js",

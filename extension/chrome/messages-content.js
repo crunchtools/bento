@@ -807,7 +807,7 @@ function bentoMsgWalkHistory(env, convs, marks) {
   }
 
   function composerEl() {
-    return q(document, "[aria-label*='message to ' i]");
+    return q(document, "[data-e2e-message-input-box]");
   }
 
   // The conversation the page proves is open right now, or the reason it can't.
@@ -1616,6 +1616,84 @@ function bentoMsgWalkHistory(env, convs, marks) {
   // No timer of its own: it rides the worker's periodic scrape poke.
   chrome.runtime.onMessage.addListener(function (message) {
     if (message && message.type === "BENTO_SCRAPE_NOW") runWalk();
+  });
+
+  // --- Send one text Scott wrote in Bento (he pressed Send there; nothing here sends on its own) ---
+  var SEND_CONFIRM_MS = 15 * 1000;
+  var UNSURE_SENT = "couldn't confirm it was sent; check Google Messages before trying again";
+
+  // Compared without spaces: a line break in the box or a bubble can come back as no character at all.
+  function letters(s) {
+    return String(s || "").replace(/\s+/g, "");
+  }
+
+  function outgoingIds() {
+    return Array.prototype.map.call(
+      document.querySelectorAll("mws-message-wrapper[is-outgoing='true']"),
+      function (w) { return attr(w, "msg-id"); }
+    );
+  }
+
+  // Whether a bubble that was not there ``before`` now carries ``body``: the only proof a text went out.
+  function sentBubble(before, body) {
+    return Array.prototype.some.call(document.querySelectorAll("mws-message-wrapper[is-outgoing='true']"), function (w) {
+      return before.indexOf(attr(w, "msg-id")) < 0 && letters(text(q(w, ".text-msg-content") || q(w, "mws-text-message-part"))) === letters(body);
+    });
+  }
+
+  // Resolves {ok, retry, error}. ``retry`` means nothing was touched and Bento should try again later. Any
+  // failure BEFORE the click leaves the compose box empty and nothing sent. AFTER the click it never claims
+  // either way without proof, and never retries, because a second try could text someone twice.
+  function sendText(draft) {
+    var cid = /^messages:/.test(draft.thread_id || "") ? draft.thread_id.slice("messages:".length) : "";
+    var body = String(draft.body || "").trim();
+    function no(error) { return { ok: false, retry: false, error: error }; }
+    if (!cid || !body) return Promise.resolve(no("nothing to send, or no conversation to send it to"));
+    if (tabBusy()) {
+      return Promise.resolve({ ok: false, retry: true, error: "waiting until you're not using the Google Messages tab" });
+    }
+    applying++; // holds the history walk off this tab
+    var pressed = false;
+    return (proveOpen().cid === cid ? Promise.resolve() : openConv(cid)).then(function () {
+      var box = composerEl();
+      if (proveOpen().cid !== cid) return no("couldn't confirm the right conversation was open; not sent");
+      if (!box) return no("Google Messages has no message box for this conversation; not sent");
+      box.focus();
+      document.execCommand("insertText", false, body);
+      return wait(MESSAGES_SETTLE_MS).then(function () {
+        var send = Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-send-text-button]"), function (b) {
+          return !b.disabled && b.offsetParent !== null;
+        });
+        // Checked again at the last moment: the right person, exactly his words, one live Send button.
+        if (proveOpen().cid !== cid || letters(text(box)) !== letters(body) || send.length !== 1) {
+          box.focus();
+          document.execCommand("selectAll", false, null);
+          document.execCommand("delete", false, null);
+          return no("Google Messages didn't take the text; not sent");
+        }
+        var before = outgoingIds();
+        pressed = true;
+        send[0].click();
+        var deadline = Date.now() + SEND_CONFIRM_MS;
+        return (function poll() {
+          return wait(MESSAGES_SETTLE_MS).then(function () {
+            if (sentBubble(before, body)) return { ok: true, retry: false, error: "" };
+            if (Date.now() < deadline) return poll();
+            return no(UNSURE_SENT);
+          });
+        })();
+      });
+    }).catch(function (err) {
+      if (pressed) return no(UNSURE_SENT);
+      return no(err.code === "RowNotDrawn" ? "that conversation isn't near the top of the list in Google Messages; not sent"
+        : "Google Messages didn't respond as expected; not sent");
+    }).finally(function () { applying--; });
+  }
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_SEND_MESSAGES") return undefined;
+    sendText(message.draft || {}).then(sendResponse);
+    return true; // answers once the text is confirmed or refused
   });
 })();
 

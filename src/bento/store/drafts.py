@@ -49,10 +49,10 @@ class DraftsMixin(_Base):
         subject: str = "",
         body: str = "",
     ) -> dict[str, Any]:
-        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to
-        gmail unless 'slack'."""
+        """Create a draft and return it. ``kind`` is coerced to a known value; ``source`` to one of the
+        known sources, defaulting to gmail."""
         kind = kind if kind in self._DRAFT_KINDS else "compose"
-        source = "slack" if source == "slack" else "gmail"
+        source = source if source in ("gmail", "slack", "messages", "messenger") else "gmail"
         now = datetime.now(UTC).isoformat()
         with self._lock:
             cur = self._conn.execute(
@@ -239,15 +239,17 @@ class DraftsMixin(_Base):
     def accounts_with_pending_sends(self) -> list[str]:
         """Accounts with a queued send, so the extension opens a tab only where there's a send. First,
         a send handed out longer than SEND_REPORT_TIMEOUT ago with no report fails back to a draft,
-        telling Scott to check Gmail's Sent before retrying."""
+        telling Scott where to check before retrying."""
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
         with self._lock:
             self._conn.execute(
-                "UPDATE drafts SET state = 'draft', result = ?, updated_at = ?"
+                "UPDATE drafts SET state = 'draft', updated_at = ?,"
+                " result = CASE source WHEN 'messages' THEN ? ELSE ? END"
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
-                    "no report from the extension; check Gmail's Sent before retrying",
                     datetime.now(UTC).isoformat(),
+                    "no report from the extension; check Google Messages before retrying",
+                    "no report from the extension; check Gmail's Sent before retrying",
                     cutoff,
                 ),
             )
