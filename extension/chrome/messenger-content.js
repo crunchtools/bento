@@ -1634,7 +1634,11 @@ function bentoMsgrReactionItem(menu, emoji) {
   var ARCHIVED_READY_TICKS = 40;  // wait up to ~8s (x BACKFILL_SETTLE_MS) for /archived/ to route and render
   var REQUESTS_READY_TICKS = 40;  // ~8s for /requests/ to route and render (M22)
   var REQUESTS_TAB_TICKS = 25;    // ~5s for a Requests tab switch to flip aria-selected and clear its progressbar
-  var REQUESTS_WALK_EVERY = 5;    // run the /requests/ walk every Nth backfill sweep (it navigates; keep it rare)
+  // Run the /requests/ walk at most this often, tracked by a TIMESTAMP in localStorage -- an in-memory tick
+  // counter resets whenever the content script reinjects or the tab navigates (which a backfill does every
+  // time it opens a conversation), so it never accumulated and the walk never fired (a2795 M22, Prime live-QE).
+  var REQUESTS_WALK_INTERVAL_MS = 10 * 60 * 1000;
+  var REQUESTS_WALK_TS_KEY = "bentoMsgrRequestsWalkAt";
   var BACKFILL_WATCHDOG_MS = 60 * 1000; // a sweep still "busy" past this is presumed hung; reset it
   var walkingBack = false;
   var actionBusy = false;         // an apply/react is running in this tab; the backfill pauses so it can't navigate away (#17)
@@ -1643,7 +1647,6 @@ function bentoMsgrReactionItem(menu, emoji) {
   var backfillDone = Object.create(null); // cids opened this session, so a sweep doesn't redo them
   var backfillCatalog = null;     // the last enumerated conversation list, reused across ticks
   var backfillSweeps = 0;         // tick counter, so the catalog is re-scrolled only periodically
-  var backfillRuns = 0;           // successful backfill runs, so the /requests/ walk fires only every Nth (M22)
   var INBOX_SWEEP_MIN = 10;       // never run the authoritative sweep off a walk smaller than this (server owns
                                   // the cross-tab high-water shrink guard; a2795 A01)
 
@@ -2039,6 +2042,25 @@ function bentoMsgrReactionItem(menu, emoji) {
       })();
     });
   }
+  // The /requests/ walk's cadence rides a localStorage timestamp (per-origin, so it survives the content
+  // script reinjecting and the tab navigating -- the two things that reset an in-memory counter). Shared across
+  // tabs, but only the backfill-lease holder ever walks, so there is no cross-tab race (a2795 M22).
+  function requestsWalkDue() {
+    try {
+      var last = parseInt(window.localStorage.getItem(REQUESTS_WALK_TS_KEY) || "0", 10);
+      return !last || Date.now() - last >= REQUESTS_WALK_INTERVAL_MS;
+    } catch (e) { void e; return true; } // storage blocked -> don't let that permanently suppress the walk
+  }
+  function markRequestsWalked() {
+    try { window.localStorage.setItem(REQUESTS_WALK_TS_KEY, String(Date.now())); } catch (e) { void e; }
+  }
+  // Counts-only diag: whether the walk ran (posted/complete/count) or WHY it was skipped (a numeric reason, so
+  // a run that never fires is diagnosable): 3 Scott viewing, 7 not due yet.
+  function requestsWalkDiag(fields) {
+    fields.type = "messenger-requests-walk";
+    fields.host = location.host;
+    chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: fields }, function () { void chrome.runtime.lastError; });
+  }
   function postMessengerRequestsReconcile(classMap, complete) {
     chrome.runtime.sendMessage(
       {
@@ -2153,14 +2175,14 @@ function bentoMsgrReactionItem(menu, emoji) {
           { type: "BENTO_DIAG", diag: { type: "messenger-backfill", opened: r.opened, skippedUnread: r.skippedUnread, restored: r.restored ? 1 : 0, catalog: backfillCatalog ? backfillCatalog.length : 0, host: location.host } },
           function () { void chrome.runtime.lastError; }
         );
-        // Every Nth sweep, while Scott is still away and this tab holds the lease, reconcile message requests:
-        // the walk navigates to /requests/ and back, so keep it rare and gated like the backfill (a2795 M22).
-        if (++backfillRuns % REQUESTS_WALK_EVERY !== 0 || userViewing()) return undefined;
+        // After a backfill, while Scott is still away and this tab holds the lease, reconcile message requests
+        // if it has been at least REQUESTS_WALK_INTERVAL_MS since the last walk (timestamp survives navigation).
+        // The walk navigates to /requests/ and back, so it is rate-limited and always logs why it skipped.
+        if (userViewing()) { requestsWalkDiag({ skipped: 3 }); return undefined; }
+        if (!requestsWalkDue()) { requestsWalkDiag({ skipped: 7 }); return undefined; }
+        markRequestsWalked(); // claim the slot before walking so a next tick doesn't double-walk /requests/
         return bentoMsgrRequestsWalk().then(function (rw) {
-          chrome.runtime.sendMessage(
-            { type: "BENTO_DIAG", diag: { type: "messenger-requests-walk", posted: rw.posted ? 1 : 0, complete: rw.complete ? 1 : 0, count: rw.count || 0, host: location.host } },
-            function () { void chrome.runtime.lastError; }
-          );
+          requestsWalkDiag({ posted: rw.posted ? 1 : 0, complete: rw.complete ? 1 : 0, count: rw.count || 0 });
         });
       });
     }).then(function () { backfilling = false; }, function (err) {
