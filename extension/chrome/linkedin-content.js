@@ -682,7 +682,9 @@ function bentoLiPlaceNews(convs, told) {
   convs.forEach(function (conv) {
     var categories = conv.categories || [];
     var away = categories.indexOf("ARCHIVE") >= 0 || categories.indexOf("SPAM") >= 0;
-    var place = away ? "away" : categories.indexOf("INBOX") >= 0 ? "inbox" : "";
+    // Focused is INBOX, Other is SECONDARY_INBOX.
+    var listed = categories.indexOf("INBOX") >= 0 || categories.indexOf("SECONDARY_INBOX") >= 0;
+    var place = away ? "away" : listed ? "inbox" : "";
     if (!place || told[conv.id] === place) return;
     told[conv.id] = place;
     news[conv.id] = place;
