@@ -604,8 +604,11 @@ test("thread card (LinkedIn): his own pill is a clickable toggle that POSTs a re
   }
 });
 
-test("markThreadReadOnOpen: opening marks Slack read, but never LinkedIn or Messenger (a2820)", () => {
-  const saved = { all: global.allThreads, nav: global.nav, side: global.renderSidebar, view: global.applyCurrentView, fetch: global.fetch };
+test("markThreadReadOnOpen: opening marks Slack and Messenger read, but never LinkedIn (a2820, a2859)", () => {
+  // a2859: opening a Messenger chat now marks it read, like Slack and Gmail. The server keeps that read
+  // Bento-local (no "Seen") unless the Messenger read mirror is on, so the "no Seen on a mere open" protection
+  // holds for the mirror-off default. LinkedIn stays excluded: its read always goes live to the source.
+  const saved = { all: global.allThreads, sr: global.searchResults, nav: global.nav, side: global.renderSidebar, view: global.applyCurrentView, fetch: global.fetch };
   const posts = [];
   global.renderSidebar = () => null;
   global.applyCurrentView = () => null;
@@ -614,11 +617,18 @@ test("markThreadReadOnOpen: opening marks Slack read, but never LinkedIn or Mess
   try {
     global.allThreads = ["slack", "linkedin", "messenger"].map((source) =>
       ({ thread_id: source + ":1", source, unread: true, account: "" }));
+    // A Messenger chat opened from search also has a copy in searchResults; both copies must un-read, or the
+    // toolbar (which reads the search copy first) keeps offering Mark read on an already-read chat (a2859).
+    global.searchResults = [{ thread_id: "messenger:1", source: "messenger", unread: true, account: "" }];
     global.allThreads.forEach((t) => markThreadReadOnOpen(t.thread_id));
-    assert.deepEqual(global.allThreads.map((t) => t.unread), [false, true, true]);
-    assert.deepEqual(posts.map((p) => p.body), [{ action: "read", thread_ids: ["slack:1"] }]);
+    assert.deepEqual(global.allThreads.map((t) => t.unread), [false, true, false]);
+    assert.equal(global.searchResults[0].unread, false, "the search-results copy un-reads too");
+    assert.deepEqual(posts.map((p) => p.body), [
+      { action: "read", thread_ids: ["slack:1"] },
+      { action: "read", thread_ids: ["messenger:1"] },
+    ]);
   } finally {
-    global.allThreads = saved.all; global.nav = saved.nav; global.renderSidebar = saved.side;
+    global.allThreads = saved.all; global.searchResults = saved.sr; global.nav = saved.nav; global.renderSidebar = saved.side;
     global.applyCurrentView = saved.view; global.fetch = saved.fetch;
   }
 });

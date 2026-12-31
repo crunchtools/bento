@@ -808,6 +808,52 @@ def test_a_queued_unread_mirror_is_not_reverted_by_the_read_reconcile(store: Sto
     assert _thread_unread(store, cid) is True  # the queued mirror holds; reconcile stands down
 
 
+def test_a_local_read_is_not_reverted_by_the_next_list_scrape(store: Store) -> None:
+    # a2859: opening a Messenger chat in Bento marks it read. With the mirror off (the default) that read stays
+    # Bento-local -- Messenger is never told, so no "Seen" -- and its list row keeps scraping unread. A re-scrape
+    # of that still-unread row must NOT re-light the thread, or an opened chat flips back to bold the instant you
+    # navigate away. Symmetric to the queued-unread guard above.
+    cid = "559"
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Dana", subject="you about?", ts=_PAST_TS, unread=True),
+            _incoming(cid, "1", who="Dana", subject="you about?", ts=_PAST_TS, unread=True),
+        ],
+    )
+    assert _thread_unread(store, cid) is True  # an incoming message lit it
+    read = store.perform_action("read", f"messenger:{cid}")
+    assert read is not None and read["state"] == "local"  # mirror off: Bento-local, nothing driven to Messenger
+    assert _thread_unread(store, cid) is False
+    # Messenger still shows the row unread (it never heard of the read); the next list pass must leave it read.
+    store.upsert_messages(
+        "",
+        [
+            _list_row(cid, who="Dana", subject="you about?", ts=_PAST_TS, unread=True),
+            _incoming(cid, "1", who="Dana", subject="you about?", ts=_PAST_TS, unread=True),
+        ],
+    )
+    assert _thread_unread(store, cid) is False  # the local read holds; the stale list row no longer re-lights it
+
+
+def test_a_genuinely_new_line_still_lights_a_locally_read_chat(store: Store) -> None:
+    # The local-read guard must not deafen a chat to new mail: a brand-new incoming bubble after the read still
+    # lights it (only a bare re-scrape of the already-seen state is held). A new line carries a new list preview,
+    # so the list row's snippet differs from the one the read covered and the guard rightly stands aside.
+    cid = "560"
+    first_row = replace(_list_row(cid, who="Erin", subject="hi", ts=_PAST_TS, unread=True), snippet="hi")
+    store.upsert_messages("", [first_row, _incoming(cid, "1", who="Erin", subject="hi", ts=_PAST_TS, unread=True)])
+    store.perform_action("read", f"messenger:{cid}")
+    assert _thread_unread(store, cid) is False
+    next_row = replace(
+        _list_row(cid, who="Erin", subject="still there?", ts=_PAST_TS + 60, unread=True), snippet="still there?"
+    )
+    store.upsert_messages(
+        "", [next_row, _incoming(cid, "2", who="Erin", subject="still there?", ts=_PAST_TS + 60, unread=True)]
+    )
+    assert _thread_unread(store, cid) is True  # a new line after the read re-lights it
+
+
 def test_the_copy_stored_while_a_message_was_sending_is_dropped_once_it_settles(store: Store) -> None:
     """a2795 M19: Messenger renames an encrypted bubble as it settles, which stored one message twice."""
     store.upsert_messages("", [_msgr_bubble("42", "M42_bare", "on my way")])

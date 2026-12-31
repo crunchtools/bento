@@ -1550,16 +1550,21 @@
     });
   }
 
-  // Opening a Gmail, Google Messages or Slack conversation marks it read, like the app itself. Fire
-  // the existing read action (it mirrors through the extension and flips Bento's unread at once, so the badge
-  // stays dropped after the next nav refresh) and drop the unread indicators immediately -- no undo toast,
-  // because opening isn't a destructive action. Messenger and LinkedIn are left untouched: marking one read
-  // there can show the other person "Seen", so that waits for Mark as read (a2795, a2820).
+  // Opening a Gmail, Messages, Slack or Messenger conversation marks it read, like the app itself: fire the read
+  // action and drop the unread indicators at once (no undo toast -- opening isn't destructive). For Messenger the
+  // server keeps the read Bento-local, sending no "Seen", unless Scott turned its read mirror on; that keeps the
+  // a2795/a2820 "no Seen on a mere open" protection for the mirror-off default while making an opened chat read
+  // (a2859). LinkedIn (and any other chat source) stays untouched: its read always goes live, so opening one
+  // would always show "Seen" -- that waits for an explicit Mark as read.
   function markThreadReadOnOpen(threadId) {
-    const t = allThreads.find(function (x) { return x.thread_id === threadId; });
+    // Drop the flag on EVERY copy of the row -- a chat opened from search has a fresh row in searchResults as well
+    // as (maybe) one in allThreads, and the toolbar's read/unread verb reads the search copy first; updating only
+    // allThreads left a search-opened chat showing Mark read and a bold row after the read had already landed.
+    const rows = searchResults.concat(allThreads).filter(function (x) { return x.thread_id === threadId; });
+    const t = rows[0];
     if (!t || !t.unread
-      || (bentoIsChatSource(t.source) && t.source !== "messages" && t.source !== "slack")) return;
-    t.unread = false;
+      || (bentoIsChatSource(t.source) && t.source !== "messages" && t.source !== "slack" && t.source !== "messenger")) return;
+    rows.forEach(function (r) { r.unread = false; });
     const acct = (nav.accounts || []).find(function (a) { return a.address === t.account; });
     if (acct && Number(acct.unread) > 0) acct.unread = Number(acct.unread) - 1;
     renderSidebar();      // account unread badge drops now

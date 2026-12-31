@@ -796,11 +796,14 @@ class MessagesMixin(_Base):
 
     def _read_marks_to_keep_locked(self) -> set[str]:
         """The threads whose read mark in Bento outranks what a site shows: those just marked (see
-        ``_mid_change_locked``), and the texts whose last mark stayed in Bento, since Google Messages never hears of
-        that one. The caller holds the lock."""
+        ``_mid_change_locked``), and the texts and Messenger chats whose last mark stayed in Bento, since the site
+        never hears of that one. A Messenger read made on open (a2859) or with the mirror off settles as 'local' and
+        is never driven back to the site, so the site keeps showing the chat unread; without this the very next list
+        scrape would re-light it. The caller holds the lock."""
         latest = self._conn.execute(
             "SELECT thread_id, state, MAX(id) FROM actions WHERE action IN ('read', 'unread')"
-            " AND state != 'undone' AND thread_id LIKE 'messages:%' GROUP BY thread_id"
+            " AND state != 'undone' AND (thread_id LIKE 'messages:%' OR thread_id LIKE 'messenger:%')"
+            " GROUP BY thread_id"
         )
         only_here = {str(row["thread_id"]) for row in latest if str(row["state"]) == "local"}
         gmail = {tid for tid in self._mid_change_locked("read", "unread") if tid.startswith("gmail:")}

@@ -1285,9 +1285,10 @@ test("flow offline: a new deploy is picked up on the next load, dropping the sta
   await page.waitForSelector("li.bento-thread", { timeout: 20_000 });
 });
 
-// Opening a Messenger chat leaves it unread, so the toolbar has to offer the way to mark it read (a2795).
-test("flow 23: an unread Messenger chat stays unread when opened, and its toolbar marks it read", async ({ page }) => {
-  await page.clock.install(); // the action is held behind the undo window, as in flow 8
+// a2859: opening an unread Messenger chat now marks it read, like Gmail/Slack. The read stays Bento-local (no
+// "Seen") unless the Messenger mirror is on, and it survives navigating away and reopening -- it is no longer
+// re-lit -- so the toolbar then offers Mark unread. (Was a2795: opening left it unread.)
+test("flow 23: opening an unread Messenger chat marks it read, and it stays read after navigating away", async ({ page }) => {
   const markRead = page.locator('.bento-mtoolbar button[aria-label="Mark read"]');
   const markUnread = page.locator('.bento-mtoolbar button[aria-label="Mark unread"]');
   const unread = () => page.evaluate(() => fetch("/api/threads/messenger%3A7001").then((r) => r.json()).then((t) => t.unread));
@@ -1299,14 +1300,13 @@ test("flow 23: an unread Messenger chat stays unread when opened, and its toolba
     await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   };
   await openChat();
-  await expect(markRead).toHaveCount(1);
-  await expect(markUnread).toHaveCount(0);
-  expect(await unread()).toBe(true);
-  await markRead.click();
-  await expect.poll(() => hidden(page, "#detail-view")).toBe(true);
-  await page.clock.fastForward(9_000);
+  // Opening marked it read: the read lands server-side and the toolbar now offers Mark unread.
   await expect.poll(unread).toBe(false);
+  await expect(markUnread).toHaveCount(1);
+  await expect(markRead).toHaveCount(0);
+  // Navigate away and reopen: the read sticks (it is not re-lit), so it opens read again.
   await openChat();
+  expect(await unread()).toBe(false);
   await expect(markUnread).toHaveCount(1);
   await expect(markRead).toHaveCount(0);
 });

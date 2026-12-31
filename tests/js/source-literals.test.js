@@ -56,8 +56,9 @@ const ALLOWED = {
     // (C) reply-widget: which composer the footer shows, and which bubble a reply targets inline.
     'if (source === "messenger" || source === "linkedin")', '} else if (source === "messages") {',
     'm.source === "messenger" || m.source === "messages" || m.source === "linkedin"',
-    // (C) mechanics: opening marks Slack/Messages read, but never LinkedIn/Messenger (no read-on-open there).
-    'bentoIsChatSource(t.source) && t.source !== "messages" && t.source !== "slack"',
+    // (C) mechanics: opening marks Slack/Messages/Messenger read, but never LinkedIn (its read always goes live
+    // to the source, so no read-on-open there); the server keeps the Messenger read local unless its mirror is on.
+    'bentoIsChatSource(t.source) && t.source !== "messages" && t.source !== "slack" && t.source !== "messenger"',
   ],
   "app-compose.js": [
     // (C) widget: a Messages draft is edited in its own box; a Gmail draft also syncs to Gmail's Drafts folder.
