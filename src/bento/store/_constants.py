@@ -290,7 +290,10 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
            JOIN labels l2 ON l2.id = ml2.label_id
            JOIN messages c2 ON c2.message_id = ml2.message_id
            WHERE c2.thread_id = m.thread_id AND l2.path = 'Starred'
-       ) AS starred
+       ) AS starred,
+       -- Thread-level inbox membership (any in_inbox message), reusing the _IN_INBOX predicate so the row
+       -- shape the change feed hands the client agrees with the inbox views. 1/0; the caller reads it bool.
+       (CASE WHEN {in_inbox} THEN 1 ELSE 0 END) AS in_inbox
 FROM messages m
 WHERE m.rowid IN (SELECT (
     SELECT c.rowid FROM messages c WHERE c.thread_id = t.thread_id
@@ -316,7 +319,7 @@ WHERE m.rowid IN (SELECT (
 ) FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t){clauses}
 ORDER BY timestamp DESC, m.rowid DESC
 {tail}
-""".replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN)
+""".replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN).replace("{in_inbox}", _IN_INBOX)
 
 # Search-query tokeniser: each token is an optional `operator:` prefix on either a "quoted phrase"
 # or a bare run of non-space characters.

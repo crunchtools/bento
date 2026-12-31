@@ -2640,6 +2640,27 @@ def test_get_and_post_sync_coexist_on_one_path(app: BentoApp) -> None:
     assert set(json.loads(post.body)) >= {"connected", "synced", "last_sync"}
 
 
+def test_sync_delta_rows_carry_view_membership(app: BentoApp) -> None:
+    # The change feed's thread rows carry the fields the client needs to place a new conversation into
+    # exactly the views it belongs to (#121 step 5): inbox membership, account, and the user labels it
+    # carries. A plain received thread sits in no reserved folder, so folders is empty.
+    tid = _inbox_thread(app, "T1")
+    label = _create_label(app, "Work")
+    store = app._store
+    (mid,) = [
+        str(r["message_id"]) for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (tid,))
+    ]
+    store.set_message_labels(mid, [int(label["id"])], [])
+    (row,) = _sync(app)["threads"]
+    assert row["thread_id"] == tid
+    assert row["in_inbox"] is True
+    assert row["account"] == "you@example.com"
+    assert row["label_ids"] == [int(label["id"])]
+    assert row["label_paths"] == ["Work"]
+    assert row["folders"] == []
+    assert "snoozed_until" in row
+
+
 def _post(app: BentoApp, path: str, payload: dict) -> dict:
     r = app.handle("POST", path, None, json.dumps(payload).encode())
     assert r.status == 200, (path, r.status, r.body)

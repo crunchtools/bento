@@ -18,6 +18,13 @@
   // True once we pushState'd a thread entry this session, so exitThread knows a history.back() will
   // land on the list (vs a reload that opened straight onto a thread, with no list entry behind it).
   let threadPushed = false;
+  // Live new-conversation rows waiting behind the "N new" pill: when a delta brings a thread for the
+  // view in front but the reader is scrolled down or has a thread open, the rows wait here (and the
+  // pill shows their count) until the reader taps it. heldNewView is the listKey they were held for,
+  // so a view change drops them (the new view's own load carries them). newPillEl is the pill button.
+  let heldNewRows = [];
+  let heldNewView = "";
+  let newPillEl = null;
 
   // selection <-> compact hash token. Colons separate fields; emails/ids/paths carry no colon.
   function encodeView(sel) {
@@ -607,19 +614,73 @@
 
   // --- Initial load --------------------------------------------------------
 
+  // The list's scroll container (null before the first render).
+  function listSection() { return document.querySelector(".bento-list-section"); }
+
+  // Whether the reader could take a new row sliding in at the top without losing their place: the
+  // list is at the top AND no thread is open. Otherwise new rows wait behind the "N new" pill.
+  function newRowsCanSlideIn() {
+    const sec = listSection();
+    const atTop = !sec || sec.scrollTop <= 1;
+    return atTop && detailView.hidden && !currentThread;
+  }
+
+  // The "N new" pill, created on first use and parked at the top of the scroll container (a sibling of
+  // inboxRoot, so re-rendering the list leaves it in place). Hidden when nothing is held.
+  function renderNewPill() {
+    if (!newPillEl) {
+      const sec = listSection();
+      if (!sec) return;
+      newPillEl = el("button", "bento-new-pill");
+      newPillEl.type = "button";
+      newPillEl.style.cssText = "position:sticky;top:0;z-index:5;display:block;margin:0 auto;";
+      newPillEl.addEventListener("click", flushNewPill);
+      sec.insertBefore(newPillEl, sec.firstChild);
+    }
+    newPillEl.hidden = heldNewRows.length === 0;
+    if (heldNewRows.length) newPillEl.textContent = heldNewRows.length + " new";
+  }
+
+  // Tap the pill: fold the held rows into the list in order, clear the pill, repaint, scroll to top.
+  function flushNewPill() {
+    if (!heldNewRows.length) return;
+    const res = bentoCache.patchThreadList(allThreads, { threads: heldNewRows }, selection);
+    if (res.changed) allThreads = withUnsettledActions(res.list, Date.now() - 3000);
+    heldNewRows = [];
+    renderNewPill();
+    applyCurrentView();
+    const sec = listSection();
+    if (sec) sec.scrollTop = 0;
+  }
+
   // A delta landed from GET /api/sync: patch what's on screen without a network
   // round-trip (the cache stores were already updated by cache.js).
   function onCacheDelta(delta) {
     if (!delta || !bentoCache) return;
     delta = settleUndone(delta);
-    // The list in front of the reader: drop archived/deleted rows and refresh
-    // changed ones in place. New threads surface on the next full load.
+    // The list in front of the reader: drop archived/deleted rows, refresh changed ones in place, and
+    // place new conversations for this view -- at the top when the reader is there, else behind the pill.
     if (!searchMode) {
-      const res = bentoCache.patchThreadList(allThreads, delta);
+      const viewKey = bentoCache.listKey(selection);
+      if (heldNewRows.length && viewKey !== heldNewView) { heldNewRows = []; renderNewPill(); }
+      const res = bentoCache.patchThreadList(allThreads, delta, selection);
       if (res.changed) {
         // The delta was asked for a moment ago; an action settled since isn't in it.
-        allThreads = withUnsettledActions(res.list, Date.now() - 3000);
-        applyCurrentView();
+        if (!res.inserted.length || newRowsCanSlideIn()) {
+          allThreads = withUnsettledActions(res.list, Date.now() - 3000);
+          applyCurrentView();
+        } else {
+          // Hold the new rows behind the pill, but apply the delta's updates/tombstones at once so the
+          // rest of the view stays current. res.list has the new rows inserted, so take them back out.
+          const held = new Set(res.inserted.map(function (r) { return String(r.thread_id); }));
+          allThreads = withUnsettledActions(res.list.filter(function (r) {
+            return !held.has(String(r.thread_id));
+          }), Date.now() - 3000);
+          res.inserted.forEach(function (r) { heldNewRows.push(r); });
+          heldNewView = viewKey;
+          renderNewPill();
+          applyCurrentView();
+        }
       }
     }
     // The open thread (only when the detail pane is actually on screen): close it if

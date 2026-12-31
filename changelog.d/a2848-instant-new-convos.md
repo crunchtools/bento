@@ -1,0 +1,2 @@
+Added
+New conversations now appear in the inbox live, without a reload. The GET /api/sync change feed carries each thread's view membership — whether it is in the inbox, the account it belongs to, and the labels and folders it sits in — and the local cache inserts a new row into exactly the views it belongs to. When the list is scrolled to the top and no conversation is open, a new row slides in at the top; otherwise an "N new" pill waits above the list and reveals the held rows when tapped.

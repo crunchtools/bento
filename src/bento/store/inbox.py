@@ -1075,6 +1075,7 @@ class InboxMixin(_Base):
                 avatar_url=str(row["avatar_url"] or ""),
                 request=str(row["request"] or ""),
                 e2ee=bool(row["e2ee"]),
+                in_inbox=bool(row["in_inbox"]),
             )
             for row in rows
         ]

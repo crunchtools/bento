@@ -3248,6 +3248,21 @@ def test_sync_delta_reports_new_inbox_threads_as_upserts(store: Store) -> None:
     assert cursor2 == cursor
 
 
+def test_sync_delta_upserts_carry_inbox_membership(store: Store) -> None:
+    # The change feed's rows must say whether they're in the inbox, so the client can place a brand-new
+    # conversation into the inbox views live (#121 step 5). An archived thread that still rides a delta
+    # (as a read/star flip would) reports in_inbox False.
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    (upsert,) = store.sync_delta(_EPOCH, accounts)[0]
+    assert upsert.thread_id == tid
+    assert upsert.in_inbox is True
+    store.perform_action("archive", tid)
+    (row,) = store.list_threads(view="archived")
+    assert row.thread_id == tid
+    assert row.in_inbox is False
+
+
 def test_sync_delta_tombstones_archived_and_trashed_threads(store: Store) -> None:
     accounts = ["you@example.com"]
     archived = _inbox(store, "T1")

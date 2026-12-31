@@ -148,6 +148,11 @@ class ThreadsMixin(_Base):
         omitted they are fetched per-thread, so single-row callers are unchanged."""
         thread_labels = self._store.labels_for_thread(row.thread_id) if labels is None else labels
         snoozed = self._store.snoozed_until(row.thread_id) if snoozed_until is None else snoozed_until
+        # The user (non-reserved) labels the row carries, and the reserved folder tokens it maps to, so the
+        # change feed's client can place a new row into the folder/label views it belongs to (#121). The
+        # folder tokens come from the shared FOLDER_LABEL_PATHS map, never a second hardcoded list.
+        reserved = {label.path for label in thread_labels if label.path in RESERVED_LABEL_PATHS}
+        user_labels = [label for label in thread_labels if label.path not in RESERVED_LABEL_PATHS]
         return {
             "thread_id": row.thread_id,
             "source": row.source,
@@ -179,7 +184,14 @@ class ThreadsMixin(_Base):
             # Whether this is an e2ee Messenger chat: the web greys "Report spam" off a non-e2ee thread
             # (Messenger only takes a spam report on encrypted chats).
             "e2ee": row.e2ee,
-            "labels": [_chip_json(label) for label in thread_labels if label.path not in RESERVED_LABEL_PATHS],
+            # View membership for the live change feed (#121): whether the thread is in the inbox, the user
+            # label ids/paths it carries, and the reserved folder tokens it sits in. The client's
+            # threadBelongsToView mirrors the server list filters off exactly these fields.
+            "in_inbox": row.in_inbox,
+            "label_ids": [label.id for label in user_labels],
+            "label_paths": [label.path for label in user_labels],
+            "folders": [token for token, path in FOLDER_LABEL_PATHS.items() if path in reserved],
+            "labels": [_chip_json(label) for label in user_labels],
             "categories": [
                 CATEGORY_PATH_TOKENS[label.path] for label in thread_labels if label.path in CATEGORY_PATH_TOKENS
             ],

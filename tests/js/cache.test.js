@@ -235,6 +235,102 @@ test("patchThreadList: threads with no thread_id are left in place untouched", (
   assert.equal(res.list[0], noId);
 });
 
+// threadBelongsToView + selectionFromKey
+
+test("threadBelongsToView: 'all' view takes any in_inbox thread, rejects one that isn't", () => {
+  assert.equal(cache.threadBelongsToView({ in_inbox: true }, { kind: "allinboxes" }), true);
+  assert.equal(cache.threadBelongsToView({ in_inbox: false }, { kind: "allinboxes" }), false);
+  assert.equal(cache.threadBelongsToView({ in_inbox: true }, undefined), true); // unknown kind == all
+});
+
+test("threadBelongsToView: a folder view needs the account to match and the folder to fit", () => {
+  const row = { in_inbox: true, account: "you@example.com", folders: [] };
+  assert.equal(cache.threadBelongsToView(row, { kind: "folder", account: "you@example.com", folder: "inbox" }), true);
+  assert.equal(cache.threadBelongsToView(row, { kind: "folder", account: "other@example.com", folder: "inbox" }), false);
+  const starred = { in_inbox: true, account: "you@example.com", folders: ["starred"] };
+  assert.equal(cache.threadBelongsToView(starred, { kind: "folder", account: "you@example.com", folder: "starred" }), true);
+  assert.equal(cache.threadBelongsToView(row, { kind: "folder", account: "you@example.com", folder: "starred" }), false);
+});
+
+test("threadBelongsToView: a scoped label matches by id, a unified label by path", () => {
+  const row = { account: "you@example.com", label_ids: [7, 42], label_paths: ["Work", "Customers/Acme"] };
+  assert.equal(cache.threadBelongsToView(row, { kind: "label", account: "you@example.com", id: 42 }), true);
+  assert.equal(cache.threadBelongsToView(row, { kind: "label", account: "you@example.com", id: 99 }), false);
+  assert.equal(cache.threadBelongsToView(row, { kind: "label", account: "", path: "Customers/Acme" }), true);
+  assert.equal(cache.threadBelongsToView(row, { kind: "label", account: "", path: "Nope" }), false);
+});
+
+test("selectionFromKey: inverts listKey for every view shape", () => {
+  const cases = [
+    { kind: "allinboxes" },
+    { kind: "folder", account: "you@example.com", folder: "inbox" },
+    { kind: "folder", account: "", folder: "" },
+    { kind: "label", account: "you@example.com", id: 42 },
+    { kind: "label", account: "", path: "Customers/Acme" },
+  ];
+  cases.forEach(function (sel) {
+    assert.equal(cache.listKey(cache.selectionFromKey(cache.listKey(sel))), cache.listKey(sel));
+  });
+});
+
+// patchThreadList — live insertion of new conversations (issue #121 step 5)
+
+test("patchThreadList: inserts a new in_inbox thread into the 'all' view, newest-first", () => {
+  const list = [{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00", in_inbox: true }];
+  const fresh = { thread_id: "z", timestamp: "2026-02-01T00:00:00+00:00", in_inbox: true, account: "you@example.com" };
+  const res = cache.patchThreadList(list, { threads: [fresh] }, { kind: "allinboxes" });
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.inserted.map((r) => r.thread_id), ["z"]);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["z", "a"]); // the newer thread lands on top
+});
+
+test("patchThreadList: inserts a new thread into its folder view (account + inbox folder match)", () => {
+  const sel = { kind: "folder", account: "you@example.com", folder: "inbox" };
+  const fresh = { thread_id: "z", timestamp: "2026-02-01T00:00:00+00:00", in_inbox: true, account: "you@example.com" };
+  const res = cache.patchThreadList([], { threads: [fresh] }, sel);
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["z"]);
+  // The same thread does NOT enter another account's folder view.
+  const other = cache.patchThreadList([], { threads: [fresh] }, { kind: "folder", account: "other@example.com", folder: "inbox" });
+  assert.equal(other.changed, false);
+  assert.deepEqual(other.inserted, []);
+});
+
+test("patchThreadList: does NOT insert a new thread into a label view whose label it lacks", () => {
+  const sel = { kind: "label", account: "you@example.com", id: 42 };
+  const fresh = {
+    thread_id: "z", timestamp: "2026-02-01T00:00:00+00:00", in_inbox: true,
+    account: "you@example.com", label_ids: [7], label_paths: ["Work"],
+  };
+  const res = cache.patchThreadList([{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00" }], { threads: [fresh] }, sel);
+  assert.equal(res.changed, false);
+  assert.deepEqual(res.inserted, []);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["a"]); // the label view it lacks is untouched
+  // Carrying the label id, the very same thread IS inserted.
+  const carries = Object.assign({}, fresh, { label_ids: [42] });
+  const yes = cache.patchThreadList([], { threads: [carries] }, sel);
+  assert.equal(yes.changed, true);
+  assert.deepEqual(yes.list.map((r) => r.thread_id), ["z"]);
+});
+
+test("patchThreadList: with no selection, a new thread is still NOT inserted (view unknown)", () => {
+  const fresh = { thread_id: "z", timestamp: "2026-02-01T00:00:00+00:00", in_inbox: true };
+  const res = cache.patchThreadList([{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00" }], { threads: [fresh] });
+  assert.equal(res.changed, false);
+  assert.deepEqual(res.inserted, []);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["a"]);
+});
+
+test("patchThreadList: an update to an existing row stays in place even with a selection (no double-insert)", () => {
+  const list = [{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00", in_inbox: true }];
+  const fresh = { thread_id: "a", timestamp: "2026-03-01T00:00:00+00:00", in_inbox: true, snippet: "new" };
+  const res = cache.patchThreadList(list, { threads: [fresh] }, { kind: "allinboxes" });
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.inserted, []); // already present -> replaced in place, not inserted
+  assert.equal(res.list.length, 1);
+  assert.equal(res.list[0].snippet, "new");
+});
+
 // nextCursor
 
 test("nextCursor: delta.cursor present is returned", () => {
