@@ -1314,9 +1314,11 @@ test("flow 23: an unread Messenger chat stays unread when opened, and its toolba
 test("flow 24: closing a Gmail reply hands its last words to Gmail's Drafts, and discarding takes them out", async ({ page }) => {
   await openList(page);
   await page.locator("li.bento-thread", { hasText: "Subject number" }).first().click();
-  // ?v=: these are the extension's endpoints, which stall a caller that isn't a current extension.
-  const waiting = () => page.evaluate(() => fetch("/api/gmail-drafts/pending?account=test@example.com&v=9999")
-    .then((res) => res.json()).then((data) => data.drafts.map((d) => [d.body, d.discard])));
+  // ?v=: these are the extension's endpoints. The gate now admits only the server's own version (a2856),
+  // so present it like a current extension would, read from /api/version.
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const waiting = () => page.evaluate((ver) => fetch("/api/gmail-drafts/pending?account=test@example.com&v=" + ver)
+    .then((res) => res.json()).then((data) => data.drafts.map((d) => [d.body, d.discard])), v);
   const reply = () => page.locator('#detail-view [aria-label="Reply"]').last().click();
   await reply();
   await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
@@ -1369,18 +1371,20 @@ test("flow 22: a text that didn't go says why and survives a reload, and Retry s
   const bubble = page.locator(".bento-textsend");
   await expect(bubble).toContainText("Handing it to Google Messages…");
   await expect(input).toHaveValue("");
-  // ?v=: these are the extension's endpoints, which stall a caller that isn't a current extension.
+  // ?v=: these are the extension's endpoints. The gate now admits only the server's own version (a2856),
+  // so present it like a current extension would, read from /api/version.
+  const { version: v } = await (await page.request.get("/api/version")).json();
   const api = (path, body) => page.evaluate(([to, data]) => fetch(to, data && {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
   }).then((res) => res.json()), [path, body]);
   const deliver = async (outcome) => {
     let sends = [];
     await expect.poll(async () => {
-      sends = (await api("/api/sends/pending?account=messages&v=9999")).sends;
+      sends = (await api("/api/sends/pending?account=messages&v=" + v)).sends;
       return sends.map((draft) => [draft.source, draft.thread_id, draft.body, !!draft.reply_to_message_id]);
     }).toEqual([["messages", "messages:c-solo", "on my way", true]]);
     await expect(bubble).toContainText("Waiting for you to press Send in Google Messages");
-    await api("/api/sends/report?v=9999", { results: [{ id: sends[0].id, ...outcome }] });
+    await api("/api/sends/report?v=" + v, { results: [{ id: sends[0].id, ...outcome }] });
   };
   await deliver({ ok: false, error: "Google Messages isn't open in Chrome; not sent" });
   await expect(bubble).toContainText("Not sent: Google Messages isn't open");

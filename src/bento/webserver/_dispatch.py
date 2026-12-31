@@ -34,7 +34,6 @@ from ._helpers import (
     _cors_headers,
     _json,
     _str_param,
-    _version_lt,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +57,7 @@ class AppBase(_Base):
         ``version`` is the running build's version: it is handed to the MCP server and is the version
         the served manifest is compared against to gate or reload a stale extension."""
         self._store = store
+        self._version = version
         self._web_dir = web_dir.resolve()
         self._extension_dir = extension_dir
         self._mcp_server = McpServer(store, version=version)
@@ -132,7 +132,7 @@ class AppBase(_Base):
                 # here (before the gate), so it reflects the live copy regardless of which endpoint
                 # it hit and regardless of what any held/refused stale copy is doing.
                 served = self._served_ext_version()
-                if served and not _version_lt(version, served):
+                if served and version == served:
                     self._ext_current_version = version
                     self._ext_current_checkin = datetime.now(UTC).isoformat()
                     self._ext_current_checkin_mono = time.monotonic()
@@ -164,13 +164,18 @@ class AppBase(_Base):
             return _json(500, {"error": "internal error"})
 
     def _outdated_response(self, version: str, origin: str | None) -> Response | None:
-        """A 426 telling an outdated extension to update, or None when the caller is current (or
-        we can't tell). Missing version counts as outdated: current builds always send one."""
+        """A 426 telling an extension whose version is not this build's to update, or None when it
+        matches or reports no version. The gate compares the reported ?v= against Bento's own version
+        (``_served_ext_version``), which the shipped extension shares, by EQUALITY: any copy that is not
+        exactly this build's -- older OR newer -- is refused and self-reloads, so a deploy forces the
+        reload even when it LOWERS the number (0.7.3 installed, 0.4.x served) and no mismatched copy
+        acts (a2856). A call with no ?v= is not judged: the extension tags every call with its version,
+        so a bare call is a probe, never a stale copy."""
         served = self._served_ext_version()
-        if not served:
-            return None  # server can't read its own manifest -> don't block anyone
-        if version and not _version_lt(version, served):
-            return None  # current or newer
+        if not version or not served:
+            return None  # no version reported, or we can't tell -> don't block
+        if version == served:
+            return None  # exactly this build's version -> current
         return Response(
             _HTTP_UPGRADE_REQUIRED,
             json.dumps({"outdated": True, "current": served}).encode("utf-8"),
