@@ -1054,26 +1054,46 @@ function bentoMsgrReactionSig(reactionsJson) {
 }
 
 // The open Reactions dialog as { "<emoji>": ["Name", ...] } keyed by the six known quick reactions, each name
-// once and in first-seen order, or {} when it names nobody. Its default view lists one row per person: the row's
-// text is the name, and a small <img alt="<emoji>"> is the reaction (an avatar img has no known-emoji alt, so a
-// row without one is skipped; a bare count or an e2ee system stand-in is not a name). Reads only the passed
-// element -- pure given it, node-testable with a fake dialog.
+// once and in first-seen order, or {} when it names nobody. The live dialog (read 2026-12-31) has no list or row
+// roles: under its "All N" / per-emoji tabs, each person is a plain block holding an avatar (<svg><image>), a
+// 28px <img alt="<emoji>"> for their reaction, their name, and a hint -- "Click to view profile", or "Click to
+// remove" on Scott's own reaction, which reads "You". So each known-emoji img climbs to the nearest ancestor that
+// also holds an avatar (the tab headers' emoji imgs have none and are skipped), and that block's text leaves,
+// minus counts and "Click to ..." hints, are the name. Older role=listitem/row shapes still read the same way.
+// Reads only the passed element -- pure given it, node-testable with a fake dialog.
+function bentoMsgrReactorRowName(row) {
+  var leaves = row.querySelectorAll ? row.querySelectorAll("span, div") : [];
+  var own = false;
+  var name = "";
+  for (var i = 0; i < leaves.length; i++) {
+    if (leaves[i].children && leaves[i].children.length) continue;
+    var t = String(leaves[i].textContent || "").replace(/\s+/g, " ").trim();
+    if (!t) continue;
+    if (/^click to remove\b/i.test(t)) { own = true; continue; }
+    if (/^click to\b/i.test(t) || /^\d+$/.test(t)) continue;
+    if (!name) name = t;
+  }
+  if (!leaves.length) name = String(row.textContent || "").replace(/\s+/g, " ").trim();
+  if (own) return "You";
+  if (!name || /^\d+$/.test(name) || bentoMsgrIsPlaceholderName(name)) return "";
+  return name.slice(0, 80);
+}
+
 function bentoMsgrReadReactorDialog(dialog) {
   var out = {};
   if (!dialog || !dialog.querySelectorAll) return out;
-  var rows = dialog.querySelectorAll('[role="listitem"]');
-  if (!rows.length) rows = dialog.querySelectorAll('[role="row"]');
-  for (var i = 0; i < rows.length; i++) {
-    var emoji = "";
-    var imgs = rows[i].querySelectorAll("img[alt]");
-    for (var j = 0; j < imgs.length && !emoji; j++) {
-      var alt = (imgs[j].getAttribute && imgs[j].getAttribute("alt")) || "";
-      if (MESSENGER_REACTIONS.indexOf(alt) !== -1) emoji = alt; // the reaction image; an avatar has no such alt
+  var imgs = dialog.querySelectorAll("img[alt]");
+  for (var i = 0; i < imgs.length; i++) {
+    var emoji = ((imgs[i].getAttribute && imgs[i].getAttribute("alt")) || "").replace(/\uFE0F/g, ""); // "❤️" -> "❤"
+    if (MESSENGER_REACTIONS.indexOf(emoji) === -1) continue; // an avatar or other img
+    var row = imgs[i].parentElement;
+    for (var k = 0; row && row !== dialog && k < 8; k++) {
+      if (row.querySelector && row.querySelector("svg image, img:not([alt])")) break;
+      row = row.parentElement;
     }
-    if (!emoji) continue;
-    var name = String(rows[i].textContent || "").replace(/\s+/g, " ").trim();
-    if (!name || /^\d+$/.test(name) || bentoMsgrIsPlaceholderName(name)) continue;
-    name = name.slice(0, 80);
+    if (!row || row === dialog || !(row.querySelector && row.querySelector("svg image, img:not([alt])"))) continue;
+    var name = bentoMsgrReactorRowName(row);
+    if (!name) continue;
     if (!out[emoji]) out[emoji] = [];
     if (out[emoji].indexOf(name) === -1) out[emoji].push(name);
   }

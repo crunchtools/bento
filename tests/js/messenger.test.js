@@ -1380,19 +1380,34 @@ test("parseReactions: harvests the known quick reactions from a badge, ignores b
 
 // --- Who reacted: the Reactions dialog (a2898) -------------------------------------------------------
 
-// A fake Reactions-dialog row: its reaction is an <img alt="<emoji>"> (an avatar img carries no known-emoji
-// alt and is ignored), its text is the person's name. Mirrors the live "All" view's one-row-per-person shape.
-function fakeReactorRow(name, emoji, { avatar = true } = {}) {
-  const imgs = [];
-  if (avatar) imgs.push({ getAttribute: (a) => (a === "alt" ? "" : null) }); // avatar: no known-emoji alt
-  if (emoji) imgs.push({ getAttribute: (a) => (a === "alt" ? emoji : null) });
-  return {
-    textContent: name,
-    querySelectorAll: (sel) => (sel === "img[alt]" ? imgs : []),
+// A fake of the live Reactions dialog (read 2026-12-31): each person is a plain block (no list/row role) holding
+// an avatar <svg><image>, a known-emoji <img alt>, a name leaf and a "Click to ..." hint; the tab header carries an
+// emoji img but no avatar. Nodes expose just what the reader walks: parentElement, children, textContent,
+// getAttribute and the two selectors it uses.
+function fakeNode(text, kids = [], extra = {}) {
+  const n = Object.assign({ textContent: text, children: kids, parentElement: null }, extra);
+  kids.forEach((k) => { k.parentElement = n; });
+  const all = () => kids.flatMap((k) => [k, ...(k._all ? k._all() : [])]);
+  n._all = all;
+  n.querySelectorAll = (sel) => {
+    if (sel === "img[alt]") return all().filter((x) => x.tag === "img" && x.alt !== null);
+    if (sel === "span, div") return all().filter((x) => x.tag === "div");
+    return [];
   };
+  n.querySelector = (sel) => (sel === "svg image, img:not([alt])" ? all().find((x) => x.tag === "avatar") || null : null);
+  n.tag = n.tag || "div";
+  return n;
 }
-function fakeReactorDialog(rows, role = "listitem") {
-  return { querySelectorAll: (sel) => (sel === `[role="${role}"]` ? rows : []) };
+function fakeImg(alt) { return fakeNode("", [], { tag: "img", alt, getAttribute: (a) => (a === "alt" ? alt : null) }); }
+function fakeReactorRow(name, emoji, hint = "Click to view profile") {
+  const kids = [fakeNode("", [], { tag: "avatar" })];
+  if (emoji) kids.push(fakeNode("", [fakeImg(emoji)]));
+  kids.push(fakeNode(name), fakeNode(hint));
+  return fakeNode(name + hint, kids);
+}
+function fakeReactorDialog(rows, tabEmoji = "") {
+  const tab = fakeNode("All " + rows.length, tabEmoji ? [fakeImg(tabEmoji), fakeNode("All " + rows.length)] : []);
+  return fakeNode("", [tab, fakeNode("", rows)]);
 }
 
 test("reactionSig: a stable, order-free signature of a badge's emoji set", () => {
@@ -1407,15 +1422,17 @@ test("reactionSig: a stable, order-free signature of a badge's emoji set", () =>
 test("readReactorDialog: names each reactor under the emoji they used, trimmed, deduped and ordered", () => {
   const dialog = fakeReactorDialog([
     fakeReactorRow("  June  Parrish \n", "😆"), // whitespace collapsed and trimmed to the name
-    fakeReactorRow("Scott", "👍"),
+    fakeReactorRow("Pat Lee", "👍"),
     fakeReactorRow("June Parrish", "😆"), // the same person twice (two tabs) -> one name
     fakeReactorRow("Ana", "👍"),
-  ]);
-  assert.deepEqual(readReactorDialog(dialog), { "😆": ["June Parrish"], "👍": ["Scott", "Ana"] });
+  ], "😆"); // the "All" tab's emoji img has no avatar beside it and names nobody
+  assert.deepEqual(readReactorDialog(dialog), { "😆": ["June Parrish"], "👍": ["Pat Lee", "Ana"] });
 });
 
-test("readReactorDialog: falls back to role=row, drops non-names, ignores emoji-less rows, never throws", () => {
-  assert.deepEqual(readReactorDialog(fakeReactorDialog([fakeReactorRow("Ana", "❤")], "row")), { "❤": ["Ana"] });
+test("readReactorDialog: Scott's own row ('Click to remove') reads You; non-names and emoji-less rows drop; never throws", () => {
+  assert.deepEqual(readReactorDialog(fakeReactorDialog([
+    fakeReactorRow("Uzoma N", "😆"), fakeReactorRow("Scott M", "😆", "Click to remove"),
+  ])), { "😆": ["Uzoma N", "You"] });
   // A bare count, a system stand-in, no name, or no known reaction all contribute nothing.
   assert.deepEqual(readReactorDialog(fakeReactorDialog([
     fakeReactorRow("12", "👍"), fakeReactorRow("A participant", "👍"),
