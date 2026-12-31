@@ -49,6 +49,14 @@ function listIsWhole(root) {
   return Array.isArray(root) && root[3] === 0;
 }
 
+// Whether a Gmail URL hash is the inbox: '#inbox' (optionally paged, '#inbox/p2'), or the bare app root
+// (no hash), which opens the inbox too. Used to tell an Inbox-folder (fd) load from any other folder's,
+// so only the real inbox fd is taken for inbox truth. Pure and exported for tests.
+function isInboxHash(hash) {
+  var h = String(hash || "").replace(/^#/, "");
+  return h === "" || h === "inbox" || h.indexOf("inbox/") === 0;
+}
+
 // The labels Gmail's own client puts on a draft it saves. The request below names no others.
 var DRAFT_LABELS = ["^all", "^r", "^r_bt", "^io_im", "^io_imc3"];
 
@@ -98,7 +106,7 @@ function draftRequest(req, now) {
   // The parsers are pure: node:test loads this file for them, and stops before the browser wiring.
   if (typeof module !== "undefined" && module.exports) {
     module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
-      parseThreads: parseThreads, parseDrafts: parseDrafts };
+      parseThreads: parseThreads, parseDrafts: parseDrafts, isInboxHash: isInboxHash };
   }
   if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
@@ -110,6 +118,11 @@ function draftRequest(req, now) {
   var READY_WAIT_MS = 10000;
   var RELOAD_DELAY_MS = 2000;
   var staleView = false; // Bento changed mail since this page loaded; reload before Scott reads it
+  // Conversations from Gmail's own last Inbox-folder (fd) load: {threads, whole, at}. The fd request is
+  // the one the Inbox page itself makes, read off the LABEL index -- unlike the in:inbox SEARCH, which
+  // Gmail's search index can lag, hiding a thread the Inbox still shows (a2862). The worker reads this
+  // (gm "inboxFolder") to ADD such a thread back to the inbox truth. null until an inbox fd is seen.
+  var inboxFolder = null;
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -158,6 +171,7 @@ function draftRequest(req, now) {
     // ("__bentoOwn") are skipped. responseText throws for a non-text responseType, so it is guarded.
     if (match && !this.__bentoOwn) {
       var xhr = this;
+      var kind = match[1];
       xhr.addEventListener("load", function () {
         var text;
         try {
@@ -168,8 +182,20 @@ function draftRequest(req, now) {
         observerStats.responses += 1;
         observerStats.bytes += text.length;
         (text.match(/\^x_\d+/g) || []).forEach(function (t) { xIdsSeen[t] = true; });
-        try { Object.assign(labelCatalog, scanLabelCatalog(JSON.parse(text))); } catch (err) { return; }
-        observerStats.pairs = Object.keys(labelCatalog).length;
+        // Parse the response once and read from it: the label catalog, and -- when this is Gmail's own
+        // Inbox-folder (fd) load -- the inbox conversations. The fd request is the one the Inbox page makes,
+        // off the LABEL index, not the in:inbox search index that can lag it and hide a thread the Inbox
+        // still shows (a2862); gate on the inbox hash so another folder's fd is never taken for the inbox.
+        // A response Bento can't read bails the passive observer for this cycle, leaving the last good
+        // catalog and inbox capture in place -- the next sync stream refreshes them.
+        try {
+          var root = JSON.parse(text);
+          Object.assign(labelCatalog, scanLabelCatalog(root));
+          observerStats.pairs = Object.keys(labelCatalog).length;
+          if (kind === "fd" && isInboxHash(location.hash)) {
+            inboxFolder = { threads: rememberNativeIds(parseThreads(root)), whole: listIsWhole(root), at: Date.now() };
+          }
+        } catch (err) { return; }
       });
     }
     return origSend.apply(this, arguments);
@@ -375,6 +401,15 @@ function draftRequest(req, now) {
     // or waiting. Lets the worker pick, among several tabs on one account, a tab that can act now.
     session: function () {
       return Promise.resolve({ session: !!session });
+    },
+
+    // The conversations from Gmail's own last Inbox-folder (fd) load -- the Inbox label view, which the
+    // in:inbox search index can lag (a2862). The worker reads this to ADD to the inbox truth any thread
+    // the search omits. {status:0} until an inbox fd load has been seen. This replays nothing: it hands
+    // back what Gmail's own page already fetched, so it never makes a request of its own.
+    inboxFolder: function () {
+      if (!inboxFolder) return Promise.resolve({ status: 0, error: "no inbox folder load seen yet" });
+      return Promise.resolve({ status: 200, whole: inboxFolder.whole, threads: inboxFolder.threads, at: inboxFolder.at });
     },
 
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the

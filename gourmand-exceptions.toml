@@ -763,6 +763,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
+pattern = "isInboxHash"
+justification = "isInboxHash is a pure, exported gate (which Gmail URL hash is the inbox) kept as a named function so it can be unit-tested in isolation; its sole production caller is the browser-only fd capture in the XHR listener, which node's test harness cannot exercise. The named seam is where the test can reach, not an extraction to dodge a length warning (a2862)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
 path = "web/static/app-compose.js"
 pattern = "scheduleEditorSave"
 justification = "The autosave debounce scheduler: used as the input-event callback for the To/Cc/Subject/Body fields (registered in app-shell.js, a different file the per-file EV010 scan can't see) as well as called from onEditorFromChange. Genuinely multi-use; the single direct call is a false positive."

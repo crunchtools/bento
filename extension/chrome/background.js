@@ -535,6 +535,22 @@ async function postInbox(account, read, full) {
   }
 }
 
+// Hand Bento Gmail's OWN Inbox-folder listing (the fd request the Inbox page makes), read off the label
+// index. Gmail's search index can lag that view, so the in:inbox sweep above sometimes omits a thread the
+// Inbox still shows (a2862); this ADDS those back. Add-only: ``folder_view`` tells the server this is the
+// folder read, which it forces to add-only until a live QA pass proves the capture complete -- removals
+// stay on the confirmed search path. Rows first so every id exists; the folder read is not label truth.
+async function postInboxFolder(account, read) {
+  if (!read.ids.length) return;
+  await postRows(account, read.rows, false);
+  await bentoFetch(INBOX_TRUTH_PATH, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account: account, source: "gmail", ids: read.ids,
+      complete: read.complete === true, removals: false, folder_view: true })
+  });
+}
+
 // Hand Bento rows from a read, in chunks. ``labelTruth``: a full inbox read's rows carry Gmail's labels as
 // the truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a batch
 // as draft mail so the server files it in Drafts rather than Sent. ``source``/``view`` default to a Gmail
@@ -620,6 +636,15 @@ async function syncInboxes(full) {
       workerDiag("gmail-inbox", inboxDiag);
       if (read.ok && full) await learnLabelIds(account, tabId);
       if (read.ok) await postInbox(account, read, full);
+      // Also read Gmail's OWN Inbox-folder listing and ADD any thread the in:inbox search omitted (its
+      // index can lag the label view, a2862). Every sweep, add-only -- so it is safe without the full
+      // pass; it is a no-op when no inbox folder load has been captured in this tab yet.
+      if (read.ok) {
+        const folder = await readListInTab(tabId, "BENTO_READ_INBOX_FOLDER", cutoffMs);
+        workerDiag("gmail-inbox-folder", { account: account, ok: folder.ok === true, error: folder.error || "",
+          messages: Array.isArray(folder.ids) ? folder.ids.length : 0, complete: folder.complete === true });
+        if (folder.ok) await postInboxFolder(account, folder);
+      }
       if (read.ok && full) {
         // Sent mail outside inbox threads, so Bento's Sent folder has it (one more list request).
         const sent = await readListInTab(tabId, "BENTO_READ_SENT", cutoffMs);

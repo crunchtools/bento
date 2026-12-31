@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -103,6 +103,13 @@ test("listIsWhole: only Gmail's own \"no more\" counts, and anything unreadable 
   assert.equal(listIsWhole([0, null, null, 0]), true);
   assert.equal(listIsWhole([0, null, null, 1]), false);
   for (const odd of [[0, null, null], [0, null, null, null], [0, null, null, "0"], {}, null]) assert.equal(listIsWhole(odd), false);
+});
+
+test("isInboxHash: the inbox, paged or at the bare app root -- but no other folder", () => {
+  for (const h of ["#inbox", "inbox", "#inbox/p2", "", undefined, null]) assert.equal(isInboxHash(h), true);
+  for (const h of ["#sent", "#label/Orders", "#category/promotions", "#search/x", "#all", "#spam", "#inboxish"]) {
+    assert.equal(isInboxHash(h), false);
+  }
 });
 
 const DRAFT = { draft: "msg-a:r42", thread: "thread-f:77", parent: "msg-f:78", from: "me@example.com", name: "Me", to: ["a@example.com"],
