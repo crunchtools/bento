@@ -87,3 +87,22 @@ test("a refused snooze of the open conversation keeps it open", async () => {
   assert.equal(p.exits.length, 0); // still open, row restored
   assert.deepEqual(ids(p.sandbox.allThreads), ["gmail:a", "gmail:b", "gmail:c"]);
 });
+
+test("two overlapping snoozes: the first failing restores only its row, not the second's", async () => {
+  // Each snooze POST is controlled independently: the first (b) will reject, the second (c) succeeds.
+  let rejectFirst;
+  let call = 0;
+  const impls = [
+    () => new Promise(function (_resolve, reject) { rejectFirst = reject; }),
+    () => Promise.resolve(),
+  ];
+  const p = pickerPage(() => impls[call++]());
+  p.snooze(["gmail:b"]);
+  p.snooze(["gmail:c"]);
+  assert.deepEqual(ids(p.sandbox.allThreads), ["gmail:a"]); // both gone optimistically
+  rejectFirst(new Error("server said no"));
+  await settle();
+  await settle();
+  // b comes back in its place; c stays snoozed because its own request is still fine.
+  assert.deepEqual(ids(p.sandbox.allThreads), ["gmail:a", "gmail:b"]);
+});

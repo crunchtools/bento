@@ -380,11 +380,15 @@
     uiState.lastSnooze = when.toISOString();
     persistUiState();
     const set = new Set(ids);
-    // Local-first (#121 step 9): the row leaves the moment Scott picks a time -- before the POST -- and
-    // comes back exactly where it was if the server refuses. prevThreads keeps the original array (filter
-    // returns a new one), so a failure restores the order without re-sorting.
-    const prevThreads = allThreads;
-    allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
+    // Local-first (#121 step 9): the row leaves the moment Scott picks a time -- before the POST. Remember
+    // each removed row with its position, so a refusal puts back ONLY these conversations, each where it was,
+    // without swapping the whole list back in -- which would clobber another snooze that overlapped this one.
+    const removed = [];
+    allThreads = allThreads.filter(function (t, i) {
+      if (!set.has(t.thread_id)) return true;
+      removed.push({ row: t, index: i });
+      return false;
+    });
     applyCurrentView();
     showToast("Snoozed until " + snoozeWhenText(when), "success",
       { label: "Undo", onClick: function () { doUnsnooze(ids); } });
@@ -394,7 +398,9 @@
       loadFolders();
     }).catch(function (err) {
       console.warn("Bento: snooze failed", err);
-      allThreads = prevThreads;
+      removed.forEach(function (r) {
+        if (allThreads.indexOf(r.row) < 0) allThreads.splice(Math.min(r.index, allThreads.length), 0, r.row);
+      });
       applyCurrentView();
       loadFolders();
       showToast("Couldn't snooze that conversation.", "danger");
