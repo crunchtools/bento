@@ -112,6 +112,17 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
   return link + (link.indexOf("?") < 0 ? "?" : "&") + "thread_ts=" + paneRoot + "&cid=" + place.cid;
 }
 
+// A stable, COLON-FREE media id for the Nth attachment image of a Slack message (S14), keyed on the message
+// id + position (not the re-minted image URL), so a re-scrape yields the same id and the server keeps one
+// copy. The server splits a media/message id at its first colon, so the id must carry none: a djb2 hash of
+// the key, "P"-prefixed to share the one media table with messages/messenger. Pure and exported for node:test.
+function bentoSlackMediaId(sourceMessageId, index) {
+  var str = String(sourceMessageId || "") + "#" + String(index);
+  var h = 5381;
+  for (var i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return "P" + h.toString(36);
+}
+
 (function () {
   "use strict";
 
@@ -128,6 +139,18 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
 
   // Max chars for a one-line body preview and for a subject line.
   var SLACK_SNIPPET_LEN = 200;
+
+  // Attachment capture (S14). The CDN a Slack image is served from, so Bento.enrichPhotos may fetch it (a
+  // blob:/data: image is captured without this); GUESS (a2850): confirmed against a real image post in the
+  // manual-QA run. Per-message / per-batch / per-image caps mirror the other chat sources.
+  var SLACK_CDN = /^https:\/\/[a-z0-9.-]+\.slack(?:-edge)?\.com\//;
+  var SLACK_MAX_PHOTOS_PER_MSG = 6;
+  var SLACK_MAX_PHOTOS_PER_BATCH = 24;
+  var SLACK_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+  // Filled by scrapeSlack (reset each pass), read by enrichSlack: message id -> its attachment <img>s, and a
+  // count of images skipped (not on a capturable origin) for the counts-only diagnostic.
+  var slackPhotoRefs = {};
+  var slackPhotosSkipped = 0;
 
   // Collapse an exact doubled string: Slack renders the sender name and the
   // timestamp with an offscreen a11y copy alongside the visible one, so a naive
@@ -468,6 +491,8 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
   }
 
   function scrapeSlack() {
+    slackPhotoRefs = {}; // this pass's attachment refs, rebuilt from the open conversation (S14)
+    slackPhotosSkipped = 0;
     // Conversation name, tried from most to least specific.
     var channelName =
       text(q(document, '[data-qa="channel_name"]')) ||
@@ -580,6 +605,25 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
         // The emoji reactions drawn under this message, all of them: none here means there are none.
         msg.reactions = scrapeReactions(box);
         msg.reactions_read = true;
+
+        // Attachment capture (S14): the <img>s Slack drew inside this message's file blocks, keyed by the
+        // message id for Bento.enrichPhotos to fetch and serve from /api/media. Scoped to the file blocks so
+        // emoji and avatars (which live elsewhere) are never captured as attachments. GUESS (a2850): the
+        // file-block selectors are confirmed against a real image post in the manual-QA run.
+        if (msg.source_message_id && box && box.querySelectorAll) {
+          var fileImgs = [];
+          var blocks = box.querySelectorAll(
+            '[data-qa="message_file"], [data-qa="file_image_thumbnail"], .p-file_image_thumbnail, .c-message_kit__attachments'
+          );
+          Array.prototype.forEach.call(blocks, function (b) {
+            var imgs = b.tagName === "IMG" ? [b] : (b.querySelectorAll ? b.querySelectorAll("img") : []);
+            Array.prototype.forEach.call(imgs, function (img) {
+              if (Bento.photoSrc(img, SLACK_CDN)) fileImgs.push(img);
+              else slackPhotosSkipped++;
+            });
+          });
+          if (fileImgs.length) slackPhotoRefs[msg.source_message_id] = fileImgs;
+        }
 
         messages.push(msg);
       } catch (rowErr) {
@@ -1040,9 +1084,9 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
   // sweep force-sends, which Slack never uses).
   function enrichSlack(rows) {
     var api = window.BentoSlackApi;
-    if (!api || typeof api.resolveMentionsInText !== "function") return Promise.resolve();
+    var canMentions = !!(api && typeof api.resolveMentionsInText === "function");
     function fix(row, field) {
-      if (!row || !row[field] || row[field].indexOf("<@") < 0) return null;
+      if (!canMentions || !row || !row[field] || row[field].indexOf("<@") < 0) return null;
       return api.resolveMentionsInText(row[field]).then(function (resolved) {
         row[field] = resolved;
       }).catch(function (err) { console.warn("Bento: resolving mentions failed", err); /* leave as-is */ });
@@ -1056,7 +1100,19 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
       var sub = fix(rows[i], "subject");
       if (sub) jobs.push(sub);
     }
-    return Promise.all(jobs);
+    // After mentions resolve, capture this pass's attachment images (S14) and serve them from /api/media.
+    return Promise.all(jobs).then(function () {
+      return Bento.enrichPhotos(rows, {
+        refs: slackPhotoRefs,
+        mediaId: bentoSlackMediaId,
+        maxPerMsg: SLACK_MAX_PHOTOS_PER_MSG,
+        maxPerBatch: SLACK_MAX_PHOTOS_PER_BATCH,
+        maxBytes: SLACK_MAX_PHOTO_BYTES,
+        cdn: SLACK_CDN,
+        diagType: "slack-photos",
+        skipped: slackPhotosSkipped,
+      });
+    });
   }
 
   Bento.start("slack", scrapeSlack, enrichSlack);
@@ -1074,5 +1130,6 @@ if (typeof module !== "undefined" && module.exports) {
     stageError: bentoSlackStageError,
     permalink: bentoSlackPermalink,
     linkPlace: bentoSlackLinkPlace,
+    mediaId: bentoSlackMediaId,
   };
 }

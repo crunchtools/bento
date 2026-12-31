@@ -18,6 +18,7 @@ const {
   stageError,
   permalink,
   linkPlace,
+  mediaId,
 } = require("../../extension/chrome/slack-content.js");
 
 test("selfDmTo: a self-DM titled '<name> (you)' addresses the line to me", () => {
@@ -223,6 +224,10 @@ function slackPage(opts) {
   const windowListeners = {};
   let focused = null;
   let started = null;
+  let enriched = null;
+  // common.js's photoSrc gate, for the harness Bento (which doesn't load common.js): a blob:/data: image, or
+  // one on a passed cdn, is capturable; anything else is "" (skipped).
+  const photoSrcMock = (img, cdn) => { const s = (img && (img.currentSrc || img.src || (img.getAttribute && img.getAttribute("src")))) || ""; return /^(blob|data):/.test(s) || (cdn && cdn.test(s)) ? s : ""; };
   // As in a browser: a box no longer on the page can't take the focus, and typing goes to whatever has it.
   const focusable = (c) => { c.editor.focus = () => { if (c.editor.isConnected) focused = c; }; return c; };
   [main, pane].forEach(focusable);
@@ -246,8 +251,20 @@ function slackPage(opts) {
       q: (r, sel) => (r ? r.querySelector(sel) : null),
       attr: (el, name) => (el && el.getAttribute(name)) || "",
       text: (el) => (el ? el.textContent.trim() : ""),
-      start: (_source, scrape) => { started = scrape; },
+      start: (_source, scrape, enrich) => { started = scrape; enriched = enrich; },
       syncNow: () => { page.synced += 1; },
+      // Photo-capture stand-ins (S14): the real fetch/capture is covered by common.test.js and the Messenger
+      // page test; here enrichPhotos records the opts the content script passed and fills row.photos from the
+      // refs, so a test can assert WHICH images the scrape chose to capture.
+      photoSrc: photoSrcMock,
+      enrichPhotos: (rows, opts) => {
+        page.enrichOpts = opts;
+        rows.forEach((r) => {
+          const imgs = opts.refs[r.source_message_id];
+          if (imgs && imgs.length) r.photos = imgs.map((img, i) => ({ id: opts.mediaId(r.source_message_id, i), src: photoSrcMock(img, opts.cdn) }));
+        });
+        return Promise.resolve();
+      },
     },
     BentoSlackApi: o.api,
     addEventListener: (type, fn) => { windowListeners[type] = fn; },
@@ -275,6 +292,7 @@ function slackPage(opts) {
       return got;
     },
     scrape: () => started(),
+    enrich: (rows) => enriched(rows),
     // Scott goes to another conversation: Slack takes this one's message box off the page and draws the other's,
     // with ``words`` in it, his or the draft Slack kept. ``show`` puts a box already drawn once back on the page.
     moveTo: (conv, words, show) => {
@@ -621,6 +639,27 @@ test("scrape: a conversation Slack won't settle stays unfiled, and is asked abou
   assert.deepEqual([await scrapeAt(0), await scrapeAt(60000), await scrapeAt(300000)], [1, 1, 2]);
   assert.equal(page.synced, 0);
   assert.deepEqual(filed(slackPage({ sidebar: drawn(ROOT) })), []); // nor before slack-api.js is there to ask
+});
+
+test("scrape+enrich: a file-block image is captured as an attachment; emoji outside it are not (a2850 S14)", async () => {
+  const box = drawn(ROOT);
+  box.append(new Node({ "data-qa": "message_file" }, [new Node({ tag: "img", src: "https://files.slack.com/files-pri/T0/pic.png" })]));
+  box.append(new Node({ tag: "img", class: "c-emoji", src: "https://a.slack-edge.com/emoji/smile.png" })); // not in a file block
+  const page = slackPage({ api: fakeApi({ [CHAN]: CHANNEL_KIND }), sidebar: box });
+  const rows = plain(page.scrape().messages);
+  await page.enrich(rows);
+  const row = rows.find((m) => m.source_thread_id === ROOT);
+  const photos = plain(row.photos || []);
+  assert.deepEqual(photos.map((p) => p.src), ["https://files.slack.com/files-pri/T0/pic.png"]);
+  assert.equal(photos[0].id, mediaId(ROOT, 0)); // stable, colon-free media id
+  assert.equal(page.enrichOpts.diagType, "slack-photos");
+  assert.equal(page.enrichOpts.cdn.test("https://files.slack.com/x"), true); // the Slack CDN gate was passed in
+});
+
+test("mediaId: stable and colon-free for a Slack message's Nth attachment (a2850 S14)", () => {
+  assert.equal(mediaId("1735241234.001200", 0), mediaId("1735241234.001200", 0));
+  assert.notEqual(mediaId("1735241234.001200", 0), mediaId("1735241234.001200", 1));
+  assert.ok(mediaId("1735241234.001200", 0).indexOf(":") < 0);
 });
 
 test("scrape: a thread's reply records its channel and its root, so a reply from Bento has somewhere to go (a2842)", () => {
