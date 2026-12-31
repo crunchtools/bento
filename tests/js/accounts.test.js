@@ -41,6 +41,9 @@ global.el = function (tag, className, text) {
 };
 const app = require("../../web/static/app.js");
 global.bentoAccountKindLabel = app.accountKindLabel;
+// The folded-in per-account health reads these by their browser-resolvable bento* names (a2863).
+global.bentoSourceControlReason = app.sourceControlReason;
+global.bentoOpenStateLabel = app.openStateLabel;
 global.formatDetailDate = function (v) { return String(v); };
 
 const { populateAccounts } = require("../../web/static/app-settings.js");
@@ -62,7 +65,12 @@ function harness(listing, ext) {
   const persist = { count: 0 };
   global.persistUiState = function () { persist.count += 1; };
   global.fetch = function (url) { fetchCalls.push(url); return acct.promise; };
-  global.getJSON = function (url) { getJSONCalls.push(url); return extD.promise; };
+  // extension-info is the one under test here; /api/sources and /api/sources/health (the folded-in health,
+  // a2863) are best-effort and resolve to empty so populateAccounts can settle without a per-URL deferred.
+  global.getJSON = function (url) {
+    getJSONCalls.push(url);
+    return url === "/api/extension-info" ? extD.promise : Promise.resolve(null);
+  };
   return {
     fetchCalls: fetchCalls,
     getJSONCalls: getJSONCalls,
@@ -83,9 +91,10 @@ test("Settings → Accounts paints the cache at once and fetches both endpoints 
   // The cached list is on screen synchronously, before either request answers.
   assert.match(allText(container), /cached@example.com/);
   assert.ok(!allText(container).includes("fresh@example.com"), "fresh list not painted until it lands");
-  // Both endpoints were hit in parallel: extension-info fired without waiting for /api/accounts to resolve.
+  // All endpoints were hit in parallel: extension-info, source descriptors and source health all fired
+  // without waiting for /api/accounts to resolve (a2857 instant paint, a2863 folded-in health).
   assert.deepEqual(h.fetchCalls, ["/api/accounts"]);
-  assert.deepEqual(h.getJSONCalls, ["/api/extension-info"]);
+  assert.deepEqual(h.getJSONCalls, ["/api/extension-info", "/api/sources", "/api/sources/health"]);
 
   h.answerAccounts();
   h.answerExt();

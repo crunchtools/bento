@@ -37,16 +37,18 @@ global.el = function (tag, className, text) {
   if (text != null) node.textContent = text;
   return node;
 };
-// The pure helpers the panel reads, from the real app.js.
+// The pure helpers the panel reads, from the real app.js. The per-account health block (a2863) reads the
+// capability + open-state helpers by their bento* names — the ones that actually resolve in the browser's
+// shared script scope — so bind THOSE, not the bare aliases the old standalone panel used.
 const app = require("../../web/static/app.js");
-global.sourceControlReason = app.sourceControlReason;
-global.openStateLabel = app.openStateLabel;
+global.bentoSourceControlReason = app.sourceControlReason;
+global.bentoOpenStateLabel = app.openStateLabel;
 global.mirrorToggleSetting = app.mirrorToggleSetting;
 global.mirrorSelection = app.mirrorSelection;
 global.mirrorTristate = app.mirrorTristate;
 global.buildAlert = function () { return makeNode("div"); }; // app-settings.js's own showSettingsStatus uses it
 
-const { populateSourceHealth } = require("../../web/static/app-settings.js");
+const { accountHealthBlock } = require("../../web/static/app-settings.js");
 const { renderMirrorToggle } = require("../../web/static/app-settings-detail.js");
 
 const DESCRIPTORS = [
@@ -54,11 +56,6 @@ const DESCRIPTORS = [
   { id: "messages", label: "Messages", recovery: { wake_tries: 0, reattach_only: true, open_tab: false, open_cap: 0 }, mirror_setting: "messages_mirror", mirror_actions: ["archive", "read"] },
   { id: "messenger", label: "Messenger", recovery: { wake_tries: 3, reattach_only: false, open_tab: true, open_cap: 5 }, mirror_setting: "messenger_mirror", mirror_actions: ["archive", "read"] },
 ];
-const ACCOUNTS = [
-  { id: 11, address: "you@example.com" },
-  { id: 22, address: "msgs@example.com" },
-];
-
 function recordingFetch() {
   const calls = [];
   global.fetch = function (url, opts) {
@@ -68,50 +65,69 @@ function recordingFetch() {
   return calls;
 }
 
-test("source health card shows the acceptance fields in plain words", () => {
+// The per-account health block (a2863) folded the old Source-health card into each account's row and
+// dialog. It takes this account's health row + its /api/sources descriptor directly, and the account's own
+// id for the control POST (no address→id mapping: the row IS the account).
+const GMAIL_DESC = DESCRIPTORS.find((d) => d.id === "gmail");
+const MESSAGES_DESC = DESCRIPTORS.find((d) => d.id === "messages");
+
+test("account health block shows the acceptance fields in plain words", () => {
   recordingFetch();
-  const container = makeNode("div");
-  const health = [{
+  const account = { id: 11, address: "you@example.com", kind: "gmail" };
+  const health = {
     driver: "gmail", account: "you@example.com", url_key: "https://mail.google.com/mail/u/0/",
     tab_state: "asleep", signed_in: "yes", last_read_at: "", last_stored_at: "",
     open_state: "waiting", open_attempts: 2, last_error: "the tab stopped answering",
     quiet: true, queued: 3, held: 1, failed: 0,
-  }];
-  populateSourceHealth(container, makeNode("div"), { descriptors: DESCRIPTORS, health: health, accounts: ACCOUNTS });
-  const text = allText(container);
-  assert.match(text, /Gmail/);
+  };
+  const block = accountHealthBlock(account, health, GMAIL_DESC, { compact: false });
+  const text = allText(block);
   assert.match(text, /asleep/);          // tab state, never the raw code
   assert.match(text, /Signed in: yes/);
-  assert.match(text, /Last read never/); // empty time -> "never"
-  assert.match(text, /3 queued/);        // work waiting
+  assert.match(text, /Last synced never/); // empty time -> "never"
+  assert.match(text, /3 queued/);        // work waiting (the dialog's non-compact detail)
   assert.match(text, /No sync in a while/); // quiet marker
   assert.match(text, /waiting to open \(attempt 2 of 5\)/); // open state, attempt N of M from open_cap
   assert.match(text, /the tab stopped answering/); // last error shown when non-empty
 });
 
-test("source health card reads signed_in 'other' as 'another account' (a2848)", () => {
+test("account health block reads signed_in 'other' as 'another account' (a2848)", () => {
   recordingFetch();
-  const container = makeNode("div");
-  const health = [{
+  const account = { id: 11, address: "you@example.com", kind: "gmail" };
+  const health = {
     driver: "gmail", account: "you@example.com", url_key: "https://mail.google.com/mail/u/0/",
     tab_state: "awake", signed_in: "other", last_read_at: "", last_stored_at: "",
     open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0,
-  }];
-  populateSourceHealth(container, makeNode("div"), { descriptors: DESCRIPTORS, health: health, accounts: ACCOUNTS });
-  assert.match(allText(container), /Signed in: another account/); // the wrong-account tab is called out, not "unknown"
+  };
+  const block = accountHealthBlock(account, health, GMAIL_DESC, { compact: false });
+  assert.match(allText(block), /Signed in: another account/); // the wrong-account tab is called out, not "unknown"
+});
+
+test("the compact (row) health block drops the waiting detail but keeps status + warnings", () => {
+  recordingFetch();
+  const account = { id: 11, address: "you@example.com", kind: "gmail" };
+  const health = {
+    driver: "gmail", account: "you@example.com", url_key: "https://mail.google.com/mail/u/0/",
+    tab_state: "asleep", signed_in: "yes", last_read_at: "", last_stored_at: "",
+    open_state: "idle", open_attempts: 0, last_error: "", quiet: true, queued: 3, held: 1, failed: 0,
+  };
+  const text = allText(accountHealthBlock(account, health, GMAIL_DESC, { compact: true }));
+  assert.match(text, /Signed in: yes/);
+  assert.match(text, /No sync in a while/);
+  assert.ok(!text.includes("queued"), "the compact row omits the queued/held/failed counts");
 });
 
 test("Google Messages: open_tab/wake/close_duplicates greyed with a reason and NOT posted; read_now/reattach post", async () => {
   const calls = recordingFetch();
-  const container = makeNode("div");
-  const health = [{
+  const account = { id: 22, address: "msgs@example.com", kind: "messages" };
+  const health = {
     driver: "messages", account: "msgs@example.com", url_key: "https://messages.google.com/web/",
     tab_state: "awake", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
     open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0,
-  }];
-  populateSourceHealth(container, makeNode("div"), { descriptors: DESCRIPTORS, health: health, accounts: ACCOUNTS });
+  };
+  const block = accountHealthBlock(account, health, MESSAGES_DESC, { compact: false });
   const button = {};
-  flatten(container).filter(function (n) { return n.tagName === "button"; }).forEach(function (b) {
+  flatten(block).filter(function (n) { return n.tagName === "button"; }).forEach(function (b) {
     const span = (b.children || []).find(function (c) { return c.textContent; });
     button[span ? span.textContent : ""] = b;
   });
@@ -127,15 +143,15 @@ test("Google Messages: open_tab/wake/close_duplicates greyed with a reason and N
   button["Read now"].click();
   await Promise.resolve();
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "/api/sources/22/control"); // mapped address -> accounts.id
+  assert.equal(calls[0].url, "/api/sources/22/control"); // the account's own id, no address mapping needed
   assert.deepEqual(JSON.parse(calls[0].opts.body), { action: "read_now" });
 });
 
-test("empty health view shows the one-line hint", () => {
+test("an account with no health row yet shows a one-line hint and no controls", () => {
   recordingFetch();
-  const container = makeNode("div");
-  populateSourceHealth(container, makeNode("div"), { descriptors: DESCRIPTORS, health: [], accounts: ACCOUNTS });
-  assert.match(allText(container), /No sources reporting yet/);
+  const block = accountHealthBlock({ id: 33, address: "new@example.com", kind: "gmail" }, null, GMAIL_DESC, {});
+  assert.match(allText(block), /No status yet/);
+  assert.equal(flatten(block).filter((n) => n.tagName === "button").length, 0);
 });
 
 test("per-driver mirror toggle renders for a Messenger account and writes messenger_mirror", () => {

@@ -256,7 +256,8 @@
         "bento-field__hint",
         "Each account you've approved. Turn one off to hide it from All inboxes " +
           "and the nav and stop syncing it; its stored mail stays. A newly detected account " +
-          "stores nothing until you approve it."
+          "stores nothing until you approve it. Each one shows its live status — signed in, " +
+          "whether its tab is awake, when it last synced — with the buttons to nudge it."
       )
     );
     const accountsList = el("div", "bento-accounts");
@@ -309,37 +310,9 @@
     // --- Local cache (per device: size + clear) ---
     settingsForm.appendChild(localCacheFieldset());
 
-    // --- Connectors (read-only dashboard over accounts + the AI model connection) ---
-    const connSet = el("fieldset", "bento-fieldset");
-    connSet.appendChild(el("legend", null, "Connectors"));
-    connSet.appendChild(
-      el(
-        "p", "bento-field__hint",
-        "What Bento is connected to. Manage accounts and models in the sections below."
-      )
-    );
-    const connBody = el("div", "bento-connectors");
-    connBody.setAttribute("aria-live", "polite");
-    connBody.appendChild(el("p", "bento-field__hint", "Loading…"));
-    connSet.appendChild(connBody);
-    settingsForm.appendChild(connSet);
-    populateConnectors(connBody, s);
-
-    // --- Source health (per source: tab state, freshness, work waiting, and the recovery controls) ---
-    const healthSet = el("fieldset", "bento-fieldset");
-    healthSet.appendChild(el("legend", null, "Source health"));
-    healthSet.appendChild(el("p", "bento-field__hint",
-      "Each source Bento reads through your browser: whether its tab is awake, when it last synced, and "
-        + "the controls to nudge it. A control a source doesn't allow is greyed with the reason."));
-    const healthStatus = el("div", "bento-settings__status");
-    healthStatus.setAttribute("aria-live", "polite");
-    const healthBody = el("div", "bento-source-health");
-    healthBody.setAttribute("aria-live", "polite");
-    healthBody.appendChild(el("p", "bento-field__hint", "Loading source health…"));
-    healthSet.appendChild(healthBody);
-    healthSet.appendChild(healthStatus);
-    settingsForm.appendChild(healthSet);
-    populateSourceHealth(healthBody, healthStatus);
+    // Connectors and Source health are gone (a2863): each account's own box in the Accounts list above
+    // now carries its service, on/off, lookback AND its live health (signed in, tab state, last sync, a
+    // quiet/error warning) with the nudge controls — so there is one place per account, not three lists.
 
     // AI models are configured per account now (Accounts → <name> → AI models), with the provider
     // fixed by the account: Red Hat on Vertex, personal on OpenRouter. There is no global model picker.
@@ -517,7 +490,7 @@
   // One account row in Settings → Accounts: a clickable button (dot, name, kind, lookback,
   // best-effort last check-in) that opens the per-account detail, plus an enable switch as a
   // sibling so toggling on/off never also opens the detail.
-  function accountSettingRow(account, extInfo) {
+  function accountSettingRow(account, extInfo, healthRow, descriptor) {
     const row = el("div", "bento-account-row");
 
     const open = el("button", "bento-account-row__open");
@@ -540,7 +513,7 @@
     body.appendChild(meta);
     open.appendChild(body);
     open.appendChild(el("span", "bento-account-row__chevron", "›"));
-    open.addEventListener("click", function () { openAccountDetail(account); });
+    open.addEventListener("click", function () { openAccountDetail(account, healthRow, descriptor); });
     row.appendChild(open);
 
     const toggle = switchField(
@@ -557,6 +530,10 @@
     });
     row.appendChild(toggle.wrap);
 
+    // Live health, folded in from the old Source-health panel (a2863): signed-in, tab state, last sync, a
+    // quiet/error warning and the descriptor-greyed nudge controls. Full-width below the name+toggle line.
+    row.appendChild(accountHealthBlock(account, healthRow, descriptor, { compact: true }));
+
     return row;
   }
 
@@ -570,11 +547,29 @@
   // costs no round-trip.
   async function populateAccounts(container) {
     const cached = uiState.accounts;
-    if (cached) renderAccountsList(container, cached.accounts || [], cached.pending || [], null);
+    const cachedHealth = uiState.sourceHealth;
+    if (cached) {
+      renderAccountsList(
+        container, cached.accounts || [], cached.pending || [], null,
+        (cachedHealth && cachedHealth.health) || [], (cachedHealth && cachedHealth.descriptors) || []
+      );
+    }
     const accountsReq = fetch("/api/accounts", { headers: { Accept: "application/json" } })
       .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); });
     const extReq = getJSON("/api/extension-info").catch(function (err) {
       console.warn("Bento: loading extension info failed", err);
+      return null;
+    });
+    // Source capabilities (/api/sources) and live health (/api/sources/health) now paint INTO each account
+    // row, so the old standalone Source-health panel is gone (a2863). Both best-effort and in parallel: a
+    // row still shows its account fields if either is missing. Capabilities come from the descriptor, never
+    // a source name (spec 003). The health cache keeps the first paint instant, like the accounts one (a2857).
+    const srcReq = getJSON("/api/sources").catch(function (err) {
+      console.warn("Bento: loading source descriptors failed", err);
+      return null;
+    });
+    const healthReq = getJSON("/api/sources/health").catch(function (err) {
+      console.warn("Bento: loading source health failed", err);
       return null;
     });
     let listing;
@@ -589,17 +584,28 @@
       return;
     }
     const extInfo = await extReq;
+    const sources = await srcReq;
+    const healthView = await healthReq;
     const accounts = listing.accounts || [];
     const pending = listing.pending || [];
+    const descriptors = (sources && sources.sources) || [];
+    const health = (healthView && healthView.health) || [];
     uiState.accounts = { accounts: accounts, pending: pending };
+    uiState.sourceHealth = { health: health, descriptors: descriptors };
     persistUiState();
-    renderAccountsList(container, accounts, pending, extInfo);
+    renderAccountsList(container, accounts, pending, extInfo, health, descriptors);
   }
 
   // Paint the accounts list into `container` -- for the instant cached paint and again when the fetches
   // land (a2857). The approved rows show `extInfo`'s last check-in; the cached paint passes null for it.
-  function renderAccountsList(container, accounts, pending, extInfo) {
+  function renderAccountsList(container, accounts, pending, extInfo, health, descriptors) {
     container.textContent = "";
+    // Join health to accounts by address, and descriptors (capabilities) by driver, so each row carries
+    // its own live status and the greying policy for its nudge controls (a2863).
+    const healthByAddress = {};
+    (health || []).forEach(function (row) { if (row && row.account) healthByAddress[row.account] = row; });
+    const byDriver = {};
+    (descriptors || []).forEach(function (d) { if (d && d.id) byDriver[d.id] = d; });
     // A new account stores nothing until approved; a dismissed one never comes back here.
     if (pending.length) {
       const section = el("div", "bento-accounts__pending");
@@ -647,19 +653,24 @@
       );
       return;
     }
-    accounts.forEach(function (a) { container.appendChild(accountSettingRow(a, extInfo)); });
+    accounts.forEach(function (a) {
+      const row = healthByAddress[a.address] || null;
+      const descriptor = byDriver[(row && row.driver) || a.driver || a.kind] || null;
+      container.appendChild(accountSettingRow(a, extInfo, row, descriptor));
+    });
   }
 
-  // Open Settings → Accounts → <name> over the Settings overlay.
-  function openAccountDetail(account) {
+  // Open Settings → Accounts → <name> over the Settings overlay. The health row + descriptor are passed
+  // through so the dialog can show the SAME live status at the top as the account's row (a2863).
+  function openAccountDetail(account, healthRow, descriptor) {
     accountDetailTitle.textContent = account.display_name || account.address;
-    renderAccountDetail(account);
+    renderAccountDetail(account, healthRow, descriptor);
     openOverlay(accountDetailView, accountDetailPanel);
   }
 
-  // --- Source health panel -------------------------------------------------
+  // --- Per-account health (folded into the Accounts list, a2863) ------------
   // The recovery controls, in server action order. Each is greyed by the SAME descriptor-driven policy
-  // the server enforces (sourceControlReason mirrors _control_refusal), so a forbidden control is never
+  // the server enforces (bentoSourceControlReason mirrors _control_refusal), so a forbidden control is never
   // POSTed and shows its reason; the allowed ones POST to /api/sources/<id>/control (spec 003 S9a/D3).
   const SOURCE_CONTROLS = [
     ["read_now", "Read now"], ["wake", "Wake"], ["reattach", "Re-attach"],
@@ -708,85 +719,63 @@
     });
   }
 
-  // One health row as a card: plain-words state, then the controls (forbidden ones greyed with reason).
-  function sourceHealthCard(row, descriptor, accountId, statusEl) {
-    const card = el("div", "bento-source-health__card");
-    card.appendChild(el("h4", "bento-source-health__title", (descriptor && descriptor.label) || row.driver || "Source"));
-    card.appendChild(el("p", "bento-field__hint", "Tab: " + sourceTabStateLabel(row.tab_state)));
-    card.appendChild(el("p", "bento-field__hint", "Signed in: " + sourceSignInLabel(row.signed_in)));
-    card.appendChild(el("p", "bento-field__hint",
-      "Last read " + sourceHealthTime(row.last_read_at) + " · last stored " + sourceHealthTime(row.last_stored_at)));
-    card.appendChild(el("p", "bento-field__hint",
-      "Waiting: " + (row.queued || 0) + " queued · " + (row.held || 0) + " held · " + (row.failed || 0) + " failed"));
-    if (row.quiet) card.appendChild(el("p", "bento-source-health__quiet", "No sync in a while"));
-    const openLabel = openStateLabel(
-      row.open_state, row.open_attempts, descriptor && descriptor.recovery && descriptor.recovery.open_cap);
-    if (openLabel) card.appendChild(el("p", "bento-field__hint", openLabel));
-    if (row.last_error) card.appendChild(el("p", "bento-source-health__error", row.last_error));
+  // One account's live health, folded in from the old Source-health panel (a2863): the acceptance fields
+  // in plain words — signed in, tab state, last sync — then a quiet/error warning, then the recovery
+  // controls (forbidden ones greyed with their reason). `healthRow` is this account's /api/sources/health
+  // row, or null when nothing has reported yet; `descriptor` its /api/sources capabilities (never a source
+  // name). `compact` (the Accounts row) drops the extra waiting/last-stored detail the dialog keeps. The
+  // control greying and open-state wording read the descriptor via the bento* globals, which — unlike the
+  // bare names — actually resolve in the browser's shared script scope.
+  function accountHealthBlock(account, healthRow, descriptor, opts) {
+    const compact = !!(opts && opts.compact);
+    const wrap = el("div", "bento-account-health" + (compact ? " bento-account-health--compact" : ""));
+    const statusEl = el("div", "bento-settings__status");
+    statusEl.setAttribute("aria-live", "polite");
+    if (!healthRow) {
+      wrap.appendChild(el("p", "bento-field__hint", "No status yet — open its tab with the extension on."));
+      wrap.appendChild(statusEl);
+      return wrap;
+    }
 
-    const controls = el("div", "bento-source-health__controls");
+    wrap.appendChild(el("p", "bento-account-health__line",
+      "Signed in: " + sourceSignInLabel(healthRow.signed_in)
+        + " · Tab: " + sourceTabStateLabel(healthRow.tab_state)
+        + " · Last synced " + sourceHealthTime(healthRow.last_read_at)));
+    if (!compact) {
+      wrap.appendChild(el("p", "bento-field__hint",
+        "Last stored " + sourceHealthTime(healthRow.last_stored_at)
+          + " · Waiting: " + (healthRow.queued || 0) + " queued · " + (healthRow.held || 0)
+          + " held · " + (healthRow.failed || 0) + " failed"));
+    }
+    if (healthRow.quiet) wrap.appendChild(el("p", "bento-account-health__quiet", "No sync in a while"));
+    const openLabel = bentoOpenStateLabel(
+      healthRow.open_state, healthRow.open_attempts, descriptor && descriptor.recovery && descriptor.recovery.open_cap);
+    if (openLabel) wrap.appendChild(el("p", "bento-field__hint", openLabel));
+    if (healthRow.last_error) wrap.appendChild(el("p", "bento-account-health__error", healthRow.last_error));
+
+    const controls = el("div", "bento-account-health__controls");
     SOURCE_CONTROLS.forEach(function (pair) {
       const action = pair[0];
       const btn = el("button", "pf-v6-c-button pf-m-secondary pf-m-small");
       btn.type = "button";
       btn.appendChild(el("span", "pf-v6-c-button__text", pair[1]));
-      const reason = sourceControlReason(action, descriptor, row.url_key);
-      if (reason || accountId == null) {
+      const reason = bentoSourceControlReason(action, descriptor, healthRow.url_key);
+      if (reason || account.id == null) {
         btn.disabled = true;
         btn.title = reason || "No account known for this source yet";
       } else {
-        btn.addEventListener("click", function () { postSourceControl(accountId, action, statusEl); });
+        btn.addEventListener("click", function () { postSourceControl(account.id, action, statusEl); });
       }
       controls.appendChild(btn);
     });
-    card.appendChild(controls);
-    return card;
-  }
-
-  // Fetch the descriptors, health view and accounts, then render one card per health row: descriptors
-  // carry the policy + labels, accounts map a row's address → accounts.id for the control POST. A failure
-  // shows a one-line hint. `fixtures` lets a test supply the three lists directly, skipping the fetch.
-  async function populateSourceHealth(container, statusEl, fixtures) {
-    let descriptors;
-    let health;
-    let accounts;
-    if (fixtures) {
-      descriptors = fixtures.descriptors || [];
-      health = fixtures.health || [];
-      accounts = fixtures.accounts || [];
-    } else {
-      try {
-        const [sources, healthView, accts] = await Promise.all([
-          getJSON("/api/sources"), getJSON("/api/sources/health"), getJSON("/api/accounts"),
-        ]);
-        descriptors = (sources && sources.sources) || [];
-        health = (healthView && healthView.health) || [];
-        accounts = (accts && accts.accounts) || [];
-      } catch (err) {
-        console.warn("Bento: source health unavailable", err);
-        container.textContent = "";
-        container.appendChild(el("p", "bento-field__hint", "Couldn't load source health."));
-        return;
-      }
-    }
-    container.textContent = "";
-    if (!health.length) {
-      container.appendChild(el("p", "bento-field__hint", "No sources reporting yet."));
-      return;
-    }
-    const byDriver = {};
-    descriptors.forEach(function (d) { byDriver[d.id] = d; });
-    const idByAddress = {};
-    accounts.forEach(function (a) { idByAddress[a.address] = a.id; });
-    health.forEach(function (row) {
-      const id = row.account ? idByAddress[row.account] : null;
-      container.appendChild(sourceHealthCard(row, byDriver[row.driver] || null, id == null ? null : id, statusEl));
-    });
+    wrap.appendChild(controls);
+    wrap.appendChild(statusEl);
+    return wrap;
   }
 
 // Test-only surface (node), same guard as app-settings-detail.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { populateSourceHealth, populateAccounts };
+  module.exports = { populateAccounts, renderAccountsList, accountSettingRow, accountHealthBlock };
 }
 
   // Build the per-account detail form: editable display name, colour, enabled; a 3-mode Lookback

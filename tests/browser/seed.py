@@ -19,6 +19,7 @@ import sys
 from typing import Any
 
 from bento.store import Store
+from bento.store.health import SourceHealthReport
 
 # A 1x1 transparent PNG -- enough bytes for /api/media to serve a real image/png.
 _ONE_PX_PNG = base64.b64decode(
@@ -373,6 +374,25 @@ def seed(db_path: str) -> None:
         )
 
     c.commit()
+
+    # One health report for the Gmail account, so the Accounts list (a2863 folds health into each row)
+    # has a real live status to show: signed in, tab awake, and a recent sync. The account's url is set
+    # to the same url_key the report and the read stamp key on, so all three land on one source_health row.
+    gmail_url = "https://mail.google.com/mail/u/0/"
+    c.execute("UPDATE accounts SET url = ? WHERE id = 1", (gmail_url,))
+    c.commit()
+    st.record_source_health(
+        SourceHealthReport(
+            driver="gmail",
+            url_key=gmail_url,
+            account="test@example.com",
+            tab_state="awake",
+            answering=True,
+            signed_in="yes",
+        )
+    )
+    st.stamp_source_read("test@example.com", stored=True)
+
     print(
         f"seeded 52 gmail + 1 long gmail thread ({LONG_THREAD_MESSAGES} msgs) + 1 slack DM (2 msgs)"
         f" + 1 messages DM (2 msgs) + 1 messages photo + 1 solo slack DM + 1 solo messages DM"
