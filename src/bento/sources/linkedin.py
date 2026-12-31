@@ -77,4 +77,5 @@ LINKEDIN = SourceDescriptor(
     has_trash=False,  # LinkedIn has no Trash; "Delete chat" is its destructive verb
     reports_spam=False,  # LinkedIn's own Report / Block is the path, not a Bento spam report
     delete_requires_confirm=True,  # "Delete chat" is irreversible, so it needs the explicit confirm
+    requires_picker=True,  # composing picks an existing conversation (a name is not an identity)
 )

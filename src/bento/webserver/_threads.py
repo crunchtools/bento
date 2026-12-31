@@ -19,6 +19,7 @@ from bento.newsletter import (
     open_memory_client,
     resolve_article_url,
 )
+from bento.sources import KNOWN_SOURCES, SOURCES
 from bento.store import (
     CATEGORY_PATH_TOKENS,
     FOLDER_LABEL_PATHS,
@@ -522,6 +523,17 @@ class ThreadsMixin(_Base):
         source = source if source in ("messenger", "linkedin") else "messenger"
         return _json(200, {"recipients": self._store.messenger_recipients(source=source)})
 
+    def _recipients(self, query: dict[str, list[str]]) -> Response:
+        """Known conversations for a compose recipient picker, for any chat source (plan §3.4). The
+        one generic endpoint the picker reads: ``?source=&account=&q=``. A source the registry does
+        not know, or one without a picker, returns an empty list -- no source names here."""
+        source = _str_param(query, "source", "")
+        if source not in KNOWN_SOURCES:
+            return _json(200, {"recipients": []})
+        account = _str_param(query, "account", "")
+        q = _str_param(query, "q", "")
+        return _json(200, {"recipients": self._store.recipients(source=source, account=account, q=q)})
+
     def _draft_prefill(self, kind: str, thread_id: str) -> dict[str, str]:
         """Build To/Cc/Subject/account and the Gmail thread id for a reply/forward off a thread.
         Empty dict for a blank compose or an unknown thread."""
@@ -600,13 +612,20 @@ class ThreadsMixin(_Base):
         # thread still only carrying its list-summary row returns no detail), so a reply to a Messenger/Slack
         # thread is never stored as gmail and then routed out the wrong send path (a2795 C01).
         head = thread_id.split(":", 1)[0]
-        derived = head if head in ("gmail", "slack", "messages", "messenger", "linkedin") else ""
+        derived = head if head in KNOWN_SOURCES else ""
         account = pick("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
         # A reply/forward takes its source from the thread (pre). A compose has no thread, so derive the
         # source from the account's own kind -- a Messages/Messenger compose is stored with its own
         # source (and so routed and guarded as read-only), never defaulted to 'gmail' (a2807).
         acct = self._store.get_account(account)
         source = pick("source", "") or derived or (acct.kind if acct is not None else "gmail")
+        # A compose whose source picks its recipient from known conversations (requires_picker) must
+        # name the resolved conversation; without one it could never be a valid send, so refuse it when
+        # the source was chosen explicitly. Descriptor-driven -- no source names (spec §4.3).
+        explicit = parsed.get("source")
+        chosen = SOURCES.get(explicit) if isinstance(explicit, str) else None
+        if kind == "compose" and not thread_id and chosen is not None and chosen.requires_picker:
+            return _json(400, {"error": "pick a conversation Bento already knows", "requires_picker": True}, origin)
         draft = self._store.create_draft(
             account=account,
             source=source,

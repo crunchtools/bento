@@ -25,7 +25,7 @@ SLACK = SourceDescriptor(
         "archive": "bento",
         "unarchive": "bento",
         "label": "bento",
-        "new_message": "n/a",
+        "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",
         "react": "native",
         "open_attachments": "n/a",
@@ -37,7 +37,6 @@ SLACK = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "new_message": "start a Slack message by opening a conversation and replying",
         "open_attachments": "Slack attachments aren't shown yet",
         "spam": "Slack has no report-spam",
         "delete": "a Slack message can't be deleted at the source",
@@ -58,6 +57,7 @@ SLACK = SourceDescriptor(
     mirror_actions=(),  # read/unread queue inline when they changed something
     archive_is_local=True,
     opposites=(),
+    requires_picker=True,  # a new Slack message picks a known conversation (no typed identity)
     # A Slack send must name its conversation: with none, the extension has nothing to check the
     # open page against and would post into whatever Slack has open (today's guard, unchanged).
     send_refusal=lambda row: (

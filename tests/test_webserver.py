@@ -3192,3 +3192,114 @@ def test_patch_account_url_accepts_a_matching_url_and_an_empty_clear(app: BentoA
     r2 = app.handle("PATCH", f"/api/accounts/{acct_id}", None, json.dumps({"url": ""}).encode())
     assert r2.status == 200
     assert json.loads(r2.body)["url"] == ""
+
+
+# ---- S3b: the generic recipient picker endpoint and the compose guard (a2847) ----
+
+
+def _ingest_as_source(app: BentoApp, account: str, source: str, messages: list[dict]) -> None:
+    body = json.dumps({"account": account, "source": source, "messages": messages}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+
+def test_api_recipients_lists_known_slack_conversations(app: BentoApp) -> None:
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_as_source(
+        app,
+        "workspace",
+        "slack",
+        [
+            {
+                "source_message_id": "1700000001.1",
+                "source_thread_id": "D0ALEX",
+                "chip": "DM",
+                "to": "Alex Rivera",
+                "from_name": "Alex Rivera",
+                "subject": "hi",
+                "ts": 1_700_000_001,
+            },
+            {
+                "source_message_id": "1700000002.2",
+                "source_thread_id": "C0GENERAL",
+                "chip": "#general",
+                "subject": "hi",
+                "ts": 1_700_000_002,
+            },
+        ],
+    )
+    data = json.loads(app.handle("GET", "/api/recipients?source=slack&account=workspace", None, b"").body)
+    by_name = {r["name"]: r["thread_id"] for r in data["recipients"]}
+    assert by_name.get("Alex Rivera") == "slack:D0ALEX"
+    assert by_name.get("#general") == "slack:C0GENERAL"
+
+
+def test_api_recipients_lists_known_messages_conversations(app: BentoApp) -> None:
+    _approve_account(app, "messages", "messages")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_as_source(
+        app,
+        "messages",
+        "messages",
+        [
+            {
+                "source_message_id": "Lconv1_a",
+                "source_thread_id": "conv1",
+                "chip": "DM",
+                "from_name": "Jordan Lee",
+                "subject": "hey",
+                "ts": 1_700_000_003,
+            },
+        ],
+    )
+    data = json.loads(app.handle("GET", "/api/recipients?source=messages", None, b"").body)
+    by_name = {r["name"]: r["thread_id"] for r in data["recipients"]}
+    assert by_name.get("Jordan Lee") == "messages:conv1"
+
+
+def test_api_recipients_is_empty_for_an_unknown_or_non_picker_source(app: BentoApp) -> None:
+    assert json.loads(app.handle("GET", "/api/recipients?source=gmail", None, b"").body)["recipients"] == []
+    assert json.loads(app.handle("GET", "/api/recipients?source=nope", None, b"").body)["recipients"] == []
+
+
+def test_a_picker_compose_without_a_conversation_is_refused(app: BentoApp) -> None:
+    # Slack and Google Messages compose need a resolved conversation; the guard is descriptor-driven.
+    for source in ("slack", "messages", "messenger"):
+        r = app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose", "source": source}).encode())
+        assert r.status == 400, source
+        assert json.loads(r.body).get("requires_picker") is True
+
+
+def test_a_gmail_compose_without_a_thread_is_allowed(app: BentoApp) -> None:
+    r = app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose", "source": "gmail"}).encode())
+    assert r.status == 200
+
+
+def test_a_resolved_slack_compose_gets_its_channel_like_a_reply(app: BentoApp) -> None:
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_as_source(
+        app,
+        "workspace",
+        "slack",
+        [
+            {
+                "source_message_id": "1700000004.4",
+                "source_thread_id": "D0ALEX",
+                "chip": "DM",
+                "to": "Alex Rivera",
+                "from_name": "Alex Rivera",
+                "subject": "hi",
+                "ts": 1_700_000_004,
+            }
+        ],
+    )
+    r = app.handle(
+        "POST",
+        "/api/drafts",
+        None,
+        json.dumps({"kind": "compose", "source": "slack", "thread_id": "slack:D0ALEX"}).encode(),
+    )
+    assert r.status == 200
+    draft = json.loads(r.body)
+    assert draft["slack_channel"] == "D0ALEX"  # set from the resolved thread_id, exactly as a reply

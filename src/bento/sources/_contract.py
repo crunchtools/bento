@@ -112,6 +112,11 @@ class SourceDescriptor:
     spam_requires_e2ee: bool = False
     #: and whether a delete-at-source is irreversible, so it needs the toolbar's explicit confirm.
     delete_requires_confirm: bool = False
+    #: True when a new message's recipient is chosen from the conversations Bento already knows
+    #: (a picker), not typed free-text -- because a typed name is not an identity on the source.
+    #: The one compose path reads this instead of naming chat sources; a send then goes where a
+    #: reply would and a wrong recipient stays impossible (spec §4.3).
+    requires_picker: bool = False
 
     def __post_init__(self) -> None:
         missing = [a for a in CATALOGUE if a not in self.capabilities]
@@ -142,6 +147,7 @@ class SourceDescriptor:
             "reasons": dict(self.reasons),
             "recovery": asdict(self.recovery),
             "health_cadence_s": self.health_cadence_s,
+            "requires_picker": self.requires_picker,
         }
 
 
