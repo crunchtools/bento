@@ -1718,7 +1718,7 @@ const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.
 // A worker over ``tabs`` ({id, on: platform, ...Chrome's own fields}). ``log`` has what was asked of Chrome;
 // ``stays`` keeps a reloaded tab as it was; ``clicked`` wakes a tab between the look and the reload, and
 // ``turnedTo`` puts it in front of Scott then. ``silent``: a frozen tab doesn't answer.
-function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
+function tabWorker(tabs, { stays, clicked, silent, turnedTo, whoami } = {}) {
   const log = { reloads: [], updates: [], diags: [], health: [], slack: [], running: [], asked: [], told: [], timers: [], created: 0 };
   const noop = () => undefined;
   const listener = { addListener: noop };
@@ -1758,7 +1758,10 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
         if (message.type === "BENTO_KEEP_RUNNING") log.running.push(id);
         else if (message.type !== "BENTO_PING") log.asked.push(id); // but for the worker's own start-up check
         log.told.push([id, message.type]); // every message, whatever it was
-        if (cb && !(silent && (tabs.find((t) => t.id === id) || {}).frozen)) cb({ ok: true }); },
+        // A ping (BENTO_WHOAMI and the per-driver probes) can be answered per tab via ``whoami`` so a
+        // test can stand up a wrong-account sign-in; everything else just acknowledges.
+        const reply = whoami && whoami[id] ? whoami[id] : { ok: true };
+        if (cb && !(silent && (tabs.find((t) => t.id === id) || {}).frozen)) cb(reply); },
       create: () => { log.created += 1; },
     },
     windows: { get: async () => ({ focused: turnedTo === "focused" }) },
@@ -1862,6 +1865,25 @@ test("tendTabs reports a running tab as awake, with no duplicates (a2848 S7)", a
   await settle();
   const row = healthRow(log, "gmail");
   assert.deepEqual([row.tab_state, row.answering, row.duplicates], ["awake", true, 0]);
+});
+
+test("tendTabs reports signed_in 'other' for a URL a wrong-account tab is signed in at (a2848)", async () => {
+  // tabsByAccount sees the tab at account A's URL answering as someone else, flags the URL, and leaves it
+  // out of the drain; tendTabs' health row then reads that flag and reports "other" instead of yes/no.
+  const U = "https://mail.example.test/mail/u/0/";
+  const { worker, log } = tabWorker([{ id: 1, on: "gmail", url: U + "#inbox" }], {
+    whoami: { 1: { account: "intruder@example.com", url_key: U, session: true } },
+  });
+  const realFetch = worker.bentoFetch; // keep the real path so the health POST still reaches the logging fetch
+  worker.bentoFetch = async (p, opts) => (p.startsWith("/api/accounts")
+    ? { ok: true, json: async () => ({ accounts: [{ address: "a@example.com", driver: "gmail", url: U, enabled: true }] }) }
+    : realFetch(p, opts));
+  await worker.refreshAccountsCache();
+  await worker.tabsByAccount(BENTO_DRIVERS.gmail); // flags U: the live tab is signed in as another account
+  assert.equal(worker.signedInOther(U), true);
+  await worker.tendTabs("gmail", true);
+  await settle();
+  assert.equal(healthRow(log, "gmail").signed_in, "other");
 });
 
 test("tendTabs reports an all-discarded account as asleep (a2848 S7)", async () => {
