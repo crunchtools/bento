@@ -651,7 +651,9 @@ lane and its waits so no seat idles.*
 - **S20 — Forward and quote-reply on the chat platforms (B6).** *Quote-reply*
   (a message-targeted reply) already sends on all four chat drivers — Messages via
   `reply_to_message_id`, Messenger via `reply_to`, LinkedIn via `quote()`, Slack as
-  a thread reply — so S20 only pins each with a page-test assertion (lane D).
+  a thread reply — and each is already pinned by a page test (Slack's thread
+  composer, Messages' quote bubble, Messenger's Reply on the bubble, LinkedIn
+  quoting the answered message), so S20 adds no quote-reply code.
   *Forward* is a compose to a conversation the user picks through the S3b recipient
   picker, sent down the one send path, carrying the source message's text under a
   `Forwarded from <conversation label>` header line — no native forward dialog, so
