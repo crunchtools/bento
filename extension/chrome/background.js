@@ -3,10 +3,15 @@
 // Receives scraped batches from the Gmail and Slack content scripts and POSTs
 // them to the local Bento container (the worker's own fetch bypasses page CORS).
 // Drives the worker-side sync triggers: a periodic alarm and the manual toolbar
-// click. The phone-refresh long-poll to /api/sync/wait is NOT held here — Chrome
-// suspends the MV3 worker, so the container saw no connected browser. That hold
-// now lives in the content scripts (common.js), which run in persistent tabs; the
-// worker stays a lightweight ingest + periodic-sweep coordinator.
+// click. The phone-refresh long-poll to /api/sync/wait is DRIVEN by the content
+// scripts (common.js), which run in persistent tabs — a worker that both held and
+// re-opened the poll would be suspended between cycles, so the container saw no
+// connected browser. But the loopback FETCH itself now runs here: Chrome's Local
+// Network Access block stops a content script on a public site (linkedin.com) from
+// reaching 127.0.0.1, so each sync/wait and sync/handled request is proxied through
+// this worker (BENTO_LOOPBACK), which holds host_permissions for the loopback origin
+// and is exempt. The content script still drives the loop; the worker holds one wait
+// at a time. It stays a lightweight ingest, loopback-proxy and periodic-sweep coordinator.
 
 importScripts("tabpick.js");
 importScripts("drivers.js");
@@ -17,6 +22,12 @@ const BENTO_URL = "http://127.0.0.1:8765";
 const INGEST_PATH = "/api/ingest";
 const DIAG_PATH = "/api/diag";
 const SOURCES_HEALTH_PATH = "/api/sources/health";
+// The only two loopback paths a content script may ask the worker to fetch for it (common.js syncFetch):
+// the phone-refresh long-poll and its ack. This allow-list is the security boundary -- the relay must
+// never become an open proxy from page script to arbitrary local URLs.
+const SYNC_WAIT_PATH = "/api/sync/wait";
+const SYNC_HANDLED_PATH = "/api/sync/handled";
+const LOOPBACK_ALLOWED_PATHS = [SYNC_WAIT_PATH, SYNC_HANDLED_PATH];
 // A tab that never answers BENTO_WHOAMI is left out rather than holding up a drain or a read.
 const WHOAMI_TIMEOUT_MS = 5000;
 // A liveness ping must answer fast or not at all: a stale content script never replies, so the ping
@@ -2884,6 +2895,36 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   sendResponse({ ok: true });
   doSelfReload();
   return false;
+});
+
+// Loopback proxy for the content scripts' sync long-poll and its ack (common.js syncFetch). A content
+// script on a public site can no longer reach 127.0.0.1 (Chrome's Local Network Access block); the worker
+// can, so it fetches on the script's behalf and relays {status, body}. The path allow-list is the security
+// boundary -- only the two sync endpoints on the loopback origin, never an open proxy to arbitrary URLs.
+// The URL already carries the caller's ?v=; a 426 rides back as a status so the content script stops the
+// poll itself (so NOT bentoFetch, which would badge-and-throw on 426 here). Returning true keeps the
+// channel open -- and the in-flight fetch keeps the worker alive -- until sync/wait resolves.
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_LOOPBACK" || typeof message.url !== "string") return;
+  try {
+    const u = new URL(message.url);
+    if (u.origin !== BENTO_URL || LOOPBACK_ALLOWED_PATHS.indexOf(u.pathname) < 0) {
+      sendResponse({ error: "loopback path not allowed: " + u.pathname });
+      return false;
+    }
+  } catch (e) {
+    sendResponse({ error: "loopback url invalid" });
+    return false;
+  }
+  const method = message.method === "POST" ? "POST" : "GET";
+  fetch(message.url, { method: method })
+    .then(function (res) {
+      return res.text().then(function (body) { sendResponse({ status: res.status, body: body }); });
+    })
+    .catch(function (err) {
+      sendResponse({ error: err && err.message ? err.message : String(err) });
+    });
+  return true; // async reply; the pending fetch keeps the worker alive for the wait
 });
 
 // Worker-paced delay for a content script's background poll loop (see common.js bgTick). The worker is not

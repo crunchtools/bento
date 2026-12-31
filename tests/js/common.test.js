@@ -323,3 +323,114 @@ test("longPoll ignores a control entry with no action (a2881)", async () => {
   for (let i = 0; i < 6; i += 1) await new Promise(setImmediate);
   assert.deepEqual(sent.filter((m) => m.type === "BENTO_SOURCE_CONTROL"), []);
 });
+
+// --- syncFetch / workerFetch: the loopback proxy that dodges Chrome's Local Network Access block (a2894) ---
+// A content script on linkedin.com can no longer fetch 127.0.0.1 directly. syncFetch tries the page's own
+// fetch once and, the first time Chrome refuses it, falls back to the service worker and sticks with it.
+// The stickiness is module-scope, so every case resets it first.
+
+const common = require("../../extension/chrome/common.js");
+const { syncFetch, workerFetch, loopbackResponse } = common;
+
+// Swap global.chrome.runtime.sendMessage for one case, restoring it after. lastError defaults to undefined.
+function withChrome(sendMessage, lastError) {
+  const realChrome = global.chrome;
+  global.chrome = { runtime: { lastError: lastError, sendMessage: sendMessage } };
+  return () => { global.chrome = realChrome; };
+}
+// Swap global.fetch for one case, restoring it after.
+function withFetch(fn) {
+  const realFetch = global.fetch;
+  global.fetch = fn;
+  return () => { global.fetch = realFetch; };
+}
+
+const WAIT_URL = "http://127.0.0.1:8765/api/sync/wait?v=1";
+
+test("loopbackResponse: wraps the worker's {status, body} as a Response the long-poll can read", async () => {
+  const res = loopbackResponse(200, '{"sync":true}');
+  assert.equal(res.status, 200);
+  assert.equal(res.ok, true);
+  assert.deepEqual(await res.json(), { sync: true });
+  assert.equal(await res.text(), '{"sync":true}');
+  const gone = loopbackResponse(426, "");
+  assert.equal(gone.ok, false);
+  assert.equal(await gone.json(), null); // an empty body is null, not a JSON.parse throw
+});
+
+test("syncFetch: uses the page's own fetch while the page is allowed to reach 127.0.0.1", async () => {
+  common._resetLoopback();
+  const pageRes = loopbackResponse(200, '{"sync":false}');
+  const restoreFetch = withFetch(async () => pageRes);
+  const restoreChrome = withChrome(() => { throw new Error("worker must not be used on the happy path"); });
+  try {
+    const res = await syncFetch(WAIT_URL);
+    assert.equal(res, pageRes);
+    assert.equal(common._loopbackViaWorker(), false); // no refusal, so still page-first
+  } finally { restoreFetch(); restoreChrome(); }
+});
+
+test("syncFetch: falls back to the worker on the first refusal and sticks with it after (a2894)", async () => {
+  common._resetLoopback();
+  let pageCalls = 0;
+  const restoreFetch = withFetch(async () => { pageCalls += 1; throw new TypeError("Failed to fetch"); });
+  let workerCalls = 0;
+  const restoreChrome = withChrome((msg, cb) => {
+    workerCalls += 1;
+    assert.equal(msg.type, "BENTO_LOOPBACK");
+    assert.equal(msg.url, WAIT_URL);
+    cb({ status: 200, body: '{"sync":true}' });
+  });
+  try {
+    const first = await syncFetch(WAIT_URL);
+    assert.deepEqual(await first.json(), { sync: true });
+    assert.equal(common._loopbackViaWorker(), true);
+    const second = await syncFetch(WAIT_URL); // straight to the worker, no page retry
+    assert.equal(second.status, 200);
+    assert.equal(pageCalls, 1, "the page fetch is tried once, then abandoned");
+    assert.equal(workerCalls, 2, "both calls reached the worker");
+  } finally { restoreFetch(); restoreChrome(); }
+});
+
+test("syncFetch: an HTTP error (426) comes back as a Response and does NOT trip the worker fallback", async () => {
+  common._resetLoopback();
+  const res426 = loopbackResponse(426, "");
+  const restoreFetch = withFetch(async () => res426); // resolves with a status, does not reject
+  const restoreChrome = withChrome(() => { throw new Error("worker must not be used for an HTTP error"); });
+  try {
+    const res = await syncFetch(WAIT_URL);
+    assert.equal(res.status, 426);
+    assert.equal(common._loopbackViaWorker(), false); // a 426 is an answer, not a refusal
+  } finally { restoreFetch(); restoreChrome(); }
+});
+
+test("syncFetch: an orphaned context is re-thrown, not masked by a worker retry (a2894)", async () => {
+  common._resetLoopback();
+  const restoreFetch = withFetch(async () => { throw new Error("Extension context invalidated."); });
+  const restoreChrome = withChrome(() => { throw new Error("worker must not be used once orphaned"); });
+  try {
+    await assert.rejects(syncFetch(WAIT_URL), /context invalidated/i);
+    assert.equal(common._loopbackViaWorker(), false); // never switched; the caller shuts the poll down instead
+  } finally { restoreFetch(); restoreChrome(); }
+});
+
+test("workerFetch: a worker-side fetch failure relays as a rejection the poll can back off on", async () => {
+  const restoreChrome = withChrome((msg, cb) => cb({ error: "Bento down" }));
+  try {
+    await assert.rejects(workerFetch(WAIT_URL), /Bento down/);
+  } finally { restoreChrome(); }
+});
+
+test("workerFetch: a lost message channel rejects so the orphan path can fire", async () => {
+  const restoreChrome = withChrome((msg, cb) => cb(undefined), { message: "Extension context invalidated." });
+  try {
+    await assert.rejects(workerFetch(WAIT_URL), /context invalidated/i);
+  } finally { restoreChrome(); }
+});
+
+test("workerFetch: a thrown sendMessage (extension gone) rejects rather than hanging", async () => {
+  const restoreChrome = withChrome(() => { throw new Error("Extension context invalidated."); });
+  try {
+    await assert.rejects(workerFetch(WAIT_URL), /context invalidated/i);
+  } finally { restoreChrome(); }
+});

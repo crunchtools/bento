@@ -2585,3 +2585,81 @@ test("performSourceControl: an unknown driver or action does nothing (a2881)", a
   await worker.performSourceControl({ driver: "gmail", action: "fly" });
   assert.deepEqual([worker.__rec.created, worker.__rec.removed, worker.__rec.injected, worker.__rec.notes], [[], [], [], []]);
 });
+
+// --- BENTO_LOOPBACK: the worker proxies the content scripts' loopback sync fetches (a2894) ------------
+// A content script on a public site can't reach 127.0.0.1 (Chrome's Local Network Access block), so it asks
+// the worker. The worker may fetch ONLY the two sync paths on the loopback origin and relays {status, body};
+// anything else is refused without a fetch, so the relay never becomes an open proxy from page script.
+const WAIT = "http://127.0.0.1:8765/api/sync/wait?v=1";
+const HANDLED = "http://127.0.0.1:8765/api/sync/handled?v=1";
+
+test("BENTO_LOOPBACK: relays the sync/wait body and status from the worker's own fetch", async () => {
+  const worker = loadWorker([], {});
+  const calls = [];
+  worker.fetch = async (url, opts) => { calls.push({ url, method: opts.method }); return { status: 200, text: async () => '{"sync":true}' }; };
+  const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: WAIT, method: "GET" });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body, '{"sync":true}');
+  assert.deepEqual(calls, [{ url: WAIT, method: "GET" }]); // fetched the url as given, ?v= and all
+});
+
+test("BENTO_LOOPBACK: POSTs the sync/handled ack", async () => {
+  const worker = loadWorker([], {});
+  let seen;
+  worker.fetch = async (url, opts) => { seen = { url, method: opts.method }; return { status: 204, text: async () => "" }; };
+  const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: HANDLED, method: "POST" });
+  assert.equal(reply.status, 204);
+  assert.equal(reply.body, "");
+  assert.deepEqual(seen, { url: HANDLED, method: "POST" });
+});
+
+test("BENTO_LOOPBACK: a 426 rides back as a status, not a throw -- the content script stops the poll itself", async () => {
+  const worker = loadWorker([], {});
+  worker.fetch = async () => ({ status: 426, text: async () => "" });
+  const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: WAIT, method: "GET" });
+  assert.equal(reply.status, 426);
+  assert.equal(reply.body, "");
+});
+
+test("BENTO_LOOPBACK: a path off the allow-list is refused without any fetch", async () => {
+  const worker = loadWorker([], {});
+  let fetched = false;
+  worker.fetch = async () => { fetched = true; return { status: 200, text: async () => "" }; };
+  for (const bad of [
+    "http://127.0.0.1:8765/api/ingest?v=1", // a real Bento path, but not a sync one
+    "http://127.0.0.1:8765/api/accounts",
+    "http://127.0.0.1:8765/",
+  ]) {
+    const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: bad, method: "GET" });
+    assert.match(reply.error, /not allowed/, bad);
+  }
+  assert.equal(fetched, false, "a refused path never reaches fetch");
+});
+
+test("BENTO_LOOPBACK: a non-loopback origin is refused even on an allowed path (no open proxy)", async () => {
+  const worker = loadWorker([], {});
+  let fetched = false;
+  worker.fetch = async () => { fetched = true; return { status: 200, text: async () => "" }; };
+  for (const bad of [
+    "http://evil.example.com/api/sync/wait",  // off host
+    "http://127.0.0.1:9999/api/sync/wait",    // loopback, wrong port
+    "https://127.0.0.1:8765/api/sync/wait",   // loopback, wrong scheme
+  ]) {
+    const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: bad, method: "GET" });
+    assert.match(reply.error, /not allowed/, bad);
+  }
+  assert.equal(fetched, false);
+});
+
+test("BENTO_LOOPBACK: an unparseable url is refused", async () => {
+  const worker = loadWorker([], {});
+  const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: "not a url", method: "GET" });
+  assert.match(reply.error, /invalid/);
+});
+
+test("BENTO_LOOPBACK: a worker-side fetch failure relays as {error} so the poll backs off", async () => {
+  const worker = loadWorker([], {});
+  worker.fetch = async () => { throw new TypeError("Failed to fetch"); };
+  const reply = await sendToWorker(worker, { type: "BENTO_LOOPBACK", url: WAIT, method: "GET" });
+  assert.match(reply.error, /Failed to fetch/);
+});
