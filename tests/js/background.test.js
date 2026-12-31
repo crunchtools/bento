@@ -11,6 +11,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const EXT = path.join(__dirname, "../../extension/chrome");
+const { BENTO_DRIVERS } = require("../../extension/chrome/drivers.js");
 
 // A worker's timers, cleared once its test is over: some run for a minute, and node waits for every one.
 const pending = new Set();
@@ -1064,6 +1065,32 @@ test("a Slack tab without scripts is given all of them, the reader too, when it 
   worker.requestScrape(true); // by hand, so LinkedIn's history walk isn't started too
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
   assert.deepEqual(put, [manifest.content_scripts.find((c) => c.matches[0].includes("slack")).js]);
+});
+
+test("requestScrape maps each open tab to its driver and injects that driver's scripts (a2848)", () => {
+  // The worker-level dispatch: a scrape poke to a scriptless tab of any source re-injects exactly the
+  // scripts the driver table names for that source -- the integration the driver-table unit tests don't cover.
+  const tabs = [
+    { id: 1, on: "gmail", url: "https://mail.google.com/mail/u/0/#inbox" },
+    { id: 2, on: "slack", url: "https://app.slack.com/client/T1A2B3/C9Z8Y7" },
+    { id: 3, on: "messages", url: "https://messages.google.com/web/conversations/5" },
+    { id: 4, on: "messenger", url: "https://www.messenger.com/t/9988" },
+    { id: 5, on: "linkedin", url: "https://www.linkedin.com/messaging/thread/2-abc" },
+  ];
+  const { worker } = tabWorker(tabs);
+  const put = {};
+  worker.chrome.scripting.executeScript = (what) => { put[what.target.tabId] = plain(what.files); };
+  worker.chrome.tabs.sendMessage = (_id, _message, cb) => { // no content script yet: injection must follow
+    worker.chrome.runtime.lastError = { message: "Receiving end does not exist." };
+    if (cb) cb();
+    worker.chrome.runtime.lastError = undefined;
+  };
+  worker.requestScrape(true);
+  assert.deepEqual(put[1], BENTO_DRIVERS.gmail.scripts);
+  assert.deepEqual(put[2], BENTO_DRIVERS.slack.scripts);
+  assert.deepEqual(put[3], BENTO_DRIVERS.messages.scripts);
+  assert.deepEqual(put[4], BENTO_DRIVERS.messenger.scripts);
+  assert.deepEqual(put[5], BENTO_DRIVERS.linkedin.scripts);
 });
 
 test("Slack mark: a tab open since before an update gets its script back", async () => {
