@@ -51,6 +51,8 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 ### B7: React (add, change, remove) (**write**)
 
+_Gmail is add-only: the "change, remove" part of this shared step does not apply here — Bento offers no change or remove once a Gmail reaction is sent (see the limit below)._
+
 1. On a one-to-one message, pick any emoji in Bento and react. Then try to change or remove it.
 2. Open a group message (more than one recipient) and look at its react control.
 

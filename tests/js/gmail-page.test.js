@@ -17,7 +17,7 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
 // do nothing, and ``status`` is how it answers one (0: it can't be reached). Gmail refuses every list request after
 // ``readsUntil``. ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity }) {
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [] }) {
   const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [] };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
@@ -105,6 +105,14 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   });
   page.rows = [];
   document.querySelectorAll = (selector) => (selector === "tr.zA" ? page.rows.map(rowNode) : look([])(selector));
+  // A per-message Add-reaction affordance: only the message whose legacy hex is in ``reactable`` carries the
+  // button, so the dry-run's target-scoped lookup can be told apart from a whole-document one (gatehouse #135).
+  const reactableSet = new Set(reactable);
+  document.querySelector = (selector) => {
+    const m = /^\[data-legacy-message-id="([0-9a-f]+)"\]$/i.exec(selector);
+    if (m) return { querySelector: (sel) => (/Add reaction/.test(sel) && reactableSet.has(m[1]) ? {} : null) };
+    return look(null)(selector);
+  };
   context.Bento = {
     MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
     q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject } : null),
@@ -527,10 +535,22 @@ test("a Gmail reaction is sent as one reply-style message carrying the emoji (a2
 
 test("a Gmail react dry-run reports availability without sending, and a remove is refused (a2850 S21)", async () => {
   const page = gmailPage({ mail: conversation("^i"), find: () => true });
-  // No Add-reaction button in this headless DOM -> unavailable; a dry-run never POSTs.
+  // No Add-reaction button on the target message -> unavailable; a dry-run never POSTs.
   const dry = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
   assert.deepEqual([dry.ok, page.posts.length], [false, 0]);
   // Gmail is add-only: a remove is refused outright and never POSTs.
   const removed = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", remove: true } });
   assert.deepEqual([removed.ok, removed.error, page.posts.length], [false, "Gmail can't remove a sent reaction", 0]);
+});
+
+test("a Gmail react dry-run reads the TARGET message's affordance, not the whole conversation (a2850 S21)", async () => {
+  // Group mail greys the reaction control per message, so availability must be read from the target's own
+  // button -- a sibling message carrying one must not report the target as reactable (gatehouse #135).
+  const onTarget = gmailPage({ mail: conversation("^i"), find: () => true, reactable: [M1] });
+  const yes = await onTarget.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
+  assert.deepEqual([yes.ok, onTarget.posts.length], [true, 0]);
+  // Only a SIBLING (M2) carries the button; the target (M1) does not -> the target is unavailable.
+  const onSibling = gmailPage({ mail: conversation("^i"), find: () => true, reactable: [M2] });
+  const no = await onSibling.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
+  assert.deepEqual([no.ok, onSibling.posts.length], [false, 0]);
 });

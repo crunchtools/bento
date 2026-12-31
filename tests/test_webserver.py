@@ -1623,12 +1623,12 @@ def test_gmail_react_endpoint_takes_any_emoji_and_refuses_a_remove(app: BentoApp
     # S21: Gmail accepts any single emoji (no fixed offered set) and is add-only -- a remove comes back 409.
     store = app._store
     store.upsert_messages(
-        "scott@gmail.com",
+        "someone@example.com",
         [webserver.IngestMessage(source="gmail", subject="hi", source_message_id="gm1", source_thread_id="t1")],
     )
     good = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄"})
     assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
-    [pending] = store.pending_actions("scott@gmail.com")
+    [pending] = store.pending_actions("someone@example.com")
     assert pending["action"] == "react" and pending["emoji"] == "🦄"
     remove = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄", "remove": True})
     resp = app.handle("POST", "/api/messenger/react", None, remove.encode())

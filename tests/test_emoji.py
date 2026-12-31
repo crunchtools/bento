@@ -189,3 +189,7 @@ def test_is_single_emoji_accepts_one_grapheme_and_rejects_the_rest() -> None:
     assert not emoji.is_single_emoji("nope")
     assert not emoji.is_single_emoji("👍 ok")
     assert not emoji.is_single_emoji("")
+    # Straight off a JSON payload: a truthy non-string (a number, a list) fails closed, never raises.
+    assert not emoji.is_single_emoji(5)
+    assert not emoji.is_single_emoji(["😀"])
+    assert not emoji.is_single_emoji(None)

@@ -1168,7 +1168,7 @@ var BENTO_ACTION_LABELS = {
     var hay =
       attr(acctEl, "aria-label") + " " + text(acctEl) + " " + attr(acctEl, "title");
     // Match the address body only, so wrapping punctuation like the "(" in
-    // "Scott (scott@gmail.com)" never leaks into the stored account.
+    // "Scott (someone@example.com)" never leaks into the stored account.
     var addr = hay.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
     return addr ? addr[0] : "";
   }
@@ -2528,10 +2528,15 @@ var BENTO_ACTION_LABELS = {
         sendResponse({ ok: false, retry: false, error: "Gmail can't remove a sent reaction" });
         return; // sync reply
       }
-      // A dry-run never sends: it reports whether this message takes a reaction, read from the open
-      // conversation's Add-reaction affordance, so the webapp can grey B7 on group mail.
+      // A dry-run never sends: it reports whether THIS message takes a reaction, read from its own
+      // Add-reaction affordance, so the webapp can grey B7 on group mail. Scope to the target message, not
+      // the whole conversation: Gmail greys the control per message, so a sibling's button must not report
+      // the target as reactable (gatehouse #135). GUESS (a2850): the open message wrapper carries its bare
+      // legacy hex on data-legacy-message-id -- the B7 manual-QA run confirms it.
       if (want.dry_run) {
-        sendResponse({ ok: bentoGmailCanReact(document), retry: false, error: "" });
+        var dryId = /^[0-9a-f]+$/i.test(want.source_message_id || "") ? want.source_message_id : "";
+        var dryTarget = dryId ? document.querySelector('[data-legacy-message-id="' + dryId + '"]') : null;
+        sendResponse({ ok: bentoGmailCanReact(dryTarget), retry: false, error: "" });
         return; // sync reply
       }
       var reactThread = hexToDecimal(want.thread_id || "");
@@ -2545,6 +2550,10 @@ var BENTO_ACTION_LABELS = {
       gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji,
         from: currentAccountAddress(), name: "" }).then(function (resp) {
         sendResponse({ ok: resp.status === 200, retry: resp.status === 0, error: resp.error || "" });
+      }, function (err) {
+        // A rejected send (network/transport failure, not an HTTP status) is retryable, like a status-0 reply
+        // -- never drop it silently (gatehouse #135).
+        sendResponse({ ok: false, retry: true, error: String(err) });
       });
       return true; // async response
     }

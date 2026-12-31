@@ -606,11 +606,14 @@ _SINGLE_EMOJI_RE = re.compile(
 )
 
 
-def is_single_emoji(value: str) -> bool:
+def is_single_emoji(value: object) -> bool:
     """True when ``value`` is exactly one emoji grapheme and nothing else -- no text, no two emoji, no spaces.
     Used where a source takes any emoji rather than a fixed offered set (Gmail): membership can't gate it, so
-    its shape is checked instead."""
-    return bool(_SINGLE_EMOJI_RE.fullmatch((value or "").strip()))
+    its shape is checked instead. ``value`` comes straight off a JSON payload, so a non-string (a number, a
+    list) fails closed rather than raising."""
+    if not isinstance(value, str):
+        return False
+    return bool(_SINGLE_EMOJI_RE.fullmatch(value.strip()))
 
 
 def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "messenger") -> str:
