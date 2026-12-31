@@ -10,6 +10,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, "../../extension/chrome", name), "utf8");
+// The content script's browser wiring is skipped under node (no window), so requiring it here yields only the
+// pure helpers -- used to check an attachment's media id independently of the page's own copy (S14).
+const { mediaId: liMediaId } = require("../../extension/chrome/linkedin-content.js");
 const START = Date.UTC(2026, 11, 30, 15, 0, 0);
 const ME = "ACoAAself";
 const PAGE = 20; // messages LinkedIn gives at a time
@@ -134,6 +137,11 @@ async function openPage(quirks = {}) {
     const item = el("div." + ["msg-s-event-listitem"].concat(m.sender.hostIdentityUrn.endsWith(ME) ? [] : "msg-s-event-listitem--other").join("."),
       { "data-event-urn": id }, [el("p.msg-s-event-listitem__body", {}, [m.body.text])], { mouseover: () => { page.hovered = id; } });
     if (m.card) item.add(postCard(m.card));
+    // S14: attachment images drawn in the bubble, and (opt-in) a sender avatar in the profile-link block,
+    // which the reader must leave out. Both live on LinkedIn's media CDN; only the attachment is captured.
+    // ``.src`` is set as a real property because Bento.photoSrc reads img.src, not the attribute.
+    (m.images || []).forEach((src) => { const img = el("img.msg-s-event-listitem__image"); img.src = src; item.add(img); });
+    if (m.avatar) { const img = el("img"); img.src = m.avatar; item.add(el("a.msg-s-event-listitem__link", {}, [img])); }
     const li = el("li", {}, [item]);
     const toggle = (emoji) => () => { if (quirks.undone) later(3000, () => { page.reactions[id] = ""; }); if (!quirks.noReact) page.reactions[id] = page.reactions[id] === emoji ? "" : emoji; };
     if (his) {
@@ -429,12 +437,41 @@ test("with the stream unheard, a changed list row still brings the new line, at 
   const page = await openPage();
   page.rowText["2-bob=="] = { snippet: "Bob: Running late", time: "3:01 PM", unread: true };
   page.poke({ type: "BENTO_SCRAPE_NOW", manual: true });
+  await page.pass(0); // the enrich (photo) pass runs before the batch is sent, so let that microtask settle
   const row = page.last("2-bob==", "L");
   assert.deepEqual([row.snippet, row.from_name, row.unread, row.ts], ["Running late", "Bob Baker", true, Math.floor(page.now / 1000)]);
   delete page.rowText["2-bob=="].unread;
   page.poke({ type: "BENTO_SCRAPE_NOW", manual: true });
+  await page.pass(0);
   assert.equal(page.last("2-bob==", "L").unread, false);
   assert.equal(page.last("2-bob==", "L").source_message_id, row.source_message_id);
+});
+
+test("an image drawn in a LinkedIn bubble is captured to media; the sender avatar is not (a2850 S14)", async () => {
+  const page = await openPage();
+  const CDN = "https://media.licdn.com/dms/image/";
+  // Stand in for the capture plumbing (enrichPhotos/capturePhoto are covered in common/slack tests): record
+  // the opts and fill photos from the refs the content script collected. This exercises the REAL work --
+  // scraping the bubble's images, leaving the avatar out, and re-keying from event urn to source_message_id.
+  page.self.Bento.enrichPhotos = (rows, opts) => {
+    page.enrichOpts = opts;
+    rows.forEach((r) => (opts.refs[r.source_message_id] || []).slice(0, opts.maxPerMsg).forEach((img, i) => {
+      if (opts.cdn.test(img.src)) (r.photos = r.photos || []).push({ id: opts.mediaId(r.source_message_id, i), mime: "image/png", data: "QUJD" });
+    }));
+    return Promise.resolve();
+  };
+  // A new message in the open conversation with an attachment image AND a sender avatar, both on the CDN.
+  page.threads["2-ann=="].push(message("2-ann==", "a3", "ann", "Look at this", page.now, { images: [CDN + "one.png"], avatar: CDN + "face.png" }));
+  page.emit("messages", { data: { elements: page.threads["2-ann=="] } });
+  await page.pass(2000);
+  const row = page.rows("2-ann==", "M").find((r) => r.body_text === "Look at this");
+  assert.ok(row, "the image message was sent");
+  assert.equal(page.enrichOpts.diagType, "linkedin-photos");
+  assert.ok(page.enrichOpts.cdn.test(CDN + "x.png"));
+  // Only the attachment reached the capture refs -- the avatar in the profile-link block was left out.
+  assert.equal(page.enrichOpts.refs[row.source_message_id].length, 1);
+  assert.deepEqual(row.photos, [{ id: liMediaId(row.source_message_id, 0), mime: "image/png", data: "QUJD" }]);
+  assert.ok(!row.photos[0].id.includes(":")); // a media id must be colon-free (/api/media keys split at the first colon)
 });
 
 test("ads stay out of the inbox; InMail and Other are labelled; an archived one isn't put back", async () => {

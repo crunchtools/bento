@@ -3,8 +3,8 @@
 
 New message is ``n/a`` by settled decision (a2820): LinkedIn has no identity for a typed
 name, so a conversation is started in LinkedIn first. Label is Bento-local (``bento``, S12):
-LinkedIn has no native labels, so a label lives only in Bento. Open-attachments reads
-``n/a``; S14 flips it to native.
+LinkedIn has no native labels, so a label lives only in Bento. Open-attachments is native:
+S14 captures the images drawn in an open conversation to /api/media.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ LINKEDIN = SourceDescriptor(
         "new_message": "n/a",
         "reply": "native",
         "react": "native",
-        "open_attachments": "n/a",
+        "open_attachments": "native",  # images in the open conversation, captured to /api/media (S14)
         "spam": "n/a",
         "delete": "native",  # irreversible, behind the explicit confirm
         "mute": "native",
@@ -46,7 +46,6 @@ LINKEDIN = SourceDescriptor(
     },
     reasons={
         "new_message": "open the conversation in LinkedIn first, then reply",
-        "open_attachments": "LinkedIn attachments aren't shown yet",
         "spam": "LinkedIn's own Report/Block is the path",
         "edit_unsend": NO_EDIT_UNSEND,
         "send_attachments": NO_SEND_ATTACHMENTS,

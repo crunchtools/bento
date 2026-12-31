@@ -55,6 +55,13 @@ function bentoLiHash(s) {
   return h.toString(36);
 }
 
+// A content-addressed, COLON-FREE media id for an attachment image: the message id and the image's index,
+// hashed (reusing bentoLiHash, so an id never carries a colon -- see above). Mirrors the other sources'
+// mediaId so the server stores it and /api/media serves it the same way (S14).
+function bentoLiMediaId(sourceMessageId, index) {
+  return "P" + bentoLiHash(String(sourceMessageId || "") + "#" + String(index));
+}
+
 // The conversation id out of a LinkedIn "/messaging/thread/<id>/" href (or path). "" when absent. Used
 // ONLY to tell which conversation the page currently has open (the one DOM signal this source reads).
 function bentoLiConvIdFromHref(href) {
@@ -910,6 +917,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var BATCH_HEARD = 90; // the messages last heard of
   var BATCH_OLDEST = 40; // the oldest drawn, so the history walk can have a page sent again that Bento lost
   var MAX_CONVERSATIONS = 60;
+  // Attachment images in the open conversation, captured to /api/media (S14). Only images on LinkedIn's own
+  // media CDN are capturable; the gate (Bento.photoSrc) also takes blob:/data:, so nothing else is fetched.
+  var LINKEDIN_CDN = /^https:\/\/[a-z0-9.-]+\.licdn\.com\//;
+  var LINKEDIN_MAX_PHOTOS_PER_MSG = 6;
+  var LINKEDIN_MAX_PHOTOS_PER_BATCH = 24;
+  var LINKEDIN_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+  var liPhotoRefsByUrn = {}; // this pass's attachment imgs, keyed by event urn (remapped to source_message_id below)
+  var liPhotoRefs = {}; // source_message_id -> [img], the shape Bento.enrichPhotos reads
+  var liPhotosSkipped = 0; // images in a bubble whose origin isn't capturable, for the counts-only diag
   var convNodes = Object.create(null); // conversation id -> its node, newest facts merged in
   var messages = new Map(); // message urn -> record, in the order last heard of
   var names = Object.create(null); // member id -> display name
@@ -1125,6 +1141,16 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     drawn.forEach(function (b) {
       var record = messages.get(b.urn);
       if (!record) return;
+      // Attachment images drawn in this bubble, captured to /api/media (S14). Every image in the message's
+      // own content is taken EXCEPT a sender avatar or presence glyph (those sit in the profile/link block),
+      // gated by Bento.photoSrc so only an image on LinkedIn's media CDN (or an inline blob/data URL) is kept.
+      var imgs = [];
+      Array.prototype.forEach.call(b.item.querySelectorAll("img"), function (img) {
+        if (img.closest('[class*="profile-picture"], [class*="presence-entity"], .msg-s-event-listitem__link')) return;
+        if (Bento.photoSrc(img, LINKEDIN_CDN)) imgs.push(img);
+        else liPhotosSkipped++;
+      });
+      if (imgs.length) liPhotoRefsByUrn[b.urn] = imgs;
       if (b.own && !record.system && record.senderId) his[record.senderId] = true;
       var news = readPost(record, b);
       var before = record.reactions;
@@ -1168,6 +1194,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
 
   // One batch: a row per conversation, and every message still held (common.js sends only what changed).
   function scrapeLinkedin() {
+    liPhotoRefsByUrn = {}; // rebuilt from the open conversation each pass; readBubbles fills it (S14)
+    liPhotoRefs = {};
+    liPhotosSkipped = 0;
     readBubbles();
     var convs = conversations();
     var newerRows = bentoLiFollowRows(convs, listRows(), rowsSeen, Math.floor(Date.now() / 1000));
@@ -1197,6 +1226,11 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     var inboxIds = bentoLiInboxIds(convs, openConvId());
     var places = bentoLiPlaceNews(convs, placesTold);
     if (inboxIds.length || Object.keys(places).length) postInboxTruth(inboxIds, places);
+    // Re-key this pass's attachment images from event urn to source_message_id (set on each record in the
+    // loop above), the shape Bento.enrichPhotos reads; a record with no row this pass simply has no smid.
+    messages.forEach(function (record, urn) {
+      if (record.smid && liPhotoRefsByUrn[urn]) liPhotoRefs[record.smid] = liPhotoRefsByUrn[urn];
+    });
     return { account: LINKEDIN_ACCOUNT, account_name: LINKEDIN_ACCOUNT_NAME, messages: rows };
   }
 
@@ -1223,12 +1257,29 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     messagesIn: function (cid) { return Array.from(messages.values()).filter(function (m) { return m.cid === cid; }); }
   };
 
-  Bento.start("linkedin", scrapeLinkedin);
+  // Attach captured attachment-image bytes to the rows about to be sent (S14). LinkedIn has no mention or
+  // link rewriting to do first, so this is the photo pass alone; it always resolves, so a capture failure
+  // never drops the batch, and a re-walk re-runs it so a stored message picks up its media (idempotent).
+  function enrichLinkedin(rows) {
+    return Bento.enrichPhotos(rows, {
+      refs: liPhotoRefs,
+      mediaId: bentoLiMediaId,
+      maxPerMsg: LINKEDIN_MAX_PHOTOS_PER_MSG,
+      maxPerBatch: LINKEDIN_MAX_PHOTOS_PER_BATCH,
+      maxBytes: LINKEDIN_MAX_PHOTO_BYTES,
+      cdn: LINKEDIN_CDN,
+      diagType: "linkedin-photos",
+      skipped: liPhotosSkipped,
+    });
+  }
+
+  Bento.start("linkedin", scrapeLinkedin, enrichLinkedin);
 })();
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     hash: bentoLiHash,
+    mediaId: bentoLiMediaId,
     convIdFromHref: bentoLiConvIdFromHref,
     threadIdFromUrn: bentoLiThreadIdFromUrn,
     memberIdFromUrn: bentoLiMemberIdFromUrn,

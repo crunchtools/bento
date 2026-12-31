@@ -1,0 +1,2 @@
+Added
+Images shared in a LinkedIn conversation now show inline in Bento's reader, the way Gmail, Messages, Messenger and Slack attachments already do. When Bento reads an open LinkedIn conversation it captures the images drawn in each message, stores them in Bento's own media store, and serves them from there — so the reader never reaches LinkedIn's servers for them. Sender avatars and reaction glyphs are left out; only a message's actual attachments are captured. Message text and image bytes are never written to any log.
