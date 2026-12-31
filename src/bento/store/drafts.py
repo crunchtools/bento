@@ -349,17 +349,20 @@ class DraftsMixin(_Base):
         default_hint = "no report from the extension; check whether it was sent before retrying"
         with self._tx() as now:
             # Fail each stale send back to a draft with its own source's retry hint, read from the
-            # registry so no source is named here (S11). An unknown source gets the generic hint.
-            stale = self._conn.execute(
-                "SELECT id, source FROM drafts WHERE state = 'sending' AND updated_at < ?",
+            # registry so no source is named here (S11). Grouped by the sources present among the stale
+            # sends -- one write per source at most, not one per row. An unknown source gets the generic hint.
+            stale_sources = self._conn.execute(
+                "SELECT DISTINCT source FROM drafts WHERE state = 'sending' AND updated_at < ?",
                 (cutoff,),
             ).fetchall()
-            for row in stale:
-                descriptor = SOURCES.get(str(row["source"]))
+            for row in stale_sources:
+                source = str(row["source"])
+                descriptor = SOURCES.get(source)
                 hint = descriptor.send_retry_hint if descriptor is not None else default_hint
                 self._conn.execute(
-                    "UPDATE drafts SET state = 'draft', maybe_sent = 1, updated_at = ?, result = ? WHERE id = ?",
-                    (now, hint, row["id"]),
+                    "UPDATE drafts SET state = 'draft', maybe_sent = 1, updated_at = ?, result = ? "
+                    "WHERE state = 'sending' AND updated_at < ? AND source = ?",
+                    (now, hint, cutoff, source),
                 )
             rows = self._conn.execute(
                 "SELECT DISTINCT account FROM drafts WHERE state = 'queued' AND account != ''"
