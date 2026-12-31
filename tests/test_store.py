@@ -2476,6 +2476,73 @@ def test_ensure_first_message_rows_adds_the_thread_hex(store: Store) -> None:
     assert store.ensure_first_message_rows() == 0
 
 
+def _gmail_real_row(store: Store, account: str, thread: str, mid: str, *, ts: str, in_inbox: int = 0) -> str:
+    """Insert one real (bodied, dated) Gmail message and return its stored message id."""
+    message_id = f"gmail:{mid}"
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, from_address, subject,"
+        " body_text, eml, received_at, ts_utc, in_inbox) VALUES (?,?,'gmail',?,?,?,?,'{}',?,?,?)",
+        (message_id, f"gmail:{thread}", account, "a@example.com", "Hello", "hi", ts, ts, in_inbox),
+    )
+    store._conn.commit()
+    return message_id
+
+
+def _gmail_stub_row(store: Store, account: str, thread: str, *, received: str) -> None:
+    """Insert the dateless 'first email missing' placeholder for ``thread`` (message_id == thread id,
+    no ts_utc, no content, only a recent ingest time) -- the a2864 data shape."""
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, from_address, subject,"
+        " body_text, eml, received_at, ts_utc, in_inbox) VALUES (?,?,'gmail',?,'','','','{}',?,'',0)",
+        (f"gmail:{thread}", f"gmail:{thread}", account, received),
+    )
+    store._conn.commit()
+
+
+def test_folder_count_equals_list_over_every_folder_with_stubs(store: Store) -> None:
+    # a2864: a dateless placeholder row (ingested now, no ts_utc) made count_threads window on its ingest
+    # time, so an old Starred thread counted (4) though its list was empty. The count and its list must
+    # share one predicate and treat the stub as timeless, for EVERY folder -- not just Starred.
+    acct = "worker@example.com"
+    now = datetime.now(UTC)
+    recent = (now - timedelta(days=5)).isoformat()
+    old = (now - timedelta(days=800)).isoformat()
+    cutoff = (now - timedelta(days=90)).isoformat()
+
+    # In-window thread: a recent real message. Out-of-window thread: an old real message plus a dateless
+    # stub (the bug's shape). Stub-only thread: nothing real at all. Only the recent thread is "recent".
+    recent_real = _gmail_real_row(store, acct, "recentthread", "r1", ts=recent, in_inbox=1)
+    old_real = _gmail_real_row(store, acct, "oldthread", "o1", ts=old)
+    _gmail_stub_row(store, acct, "oldthread", received=recent)
+    _gmail_stub_row(store, acct, "stubonly", received=recent)
+
+    user_label = store.create_label("Customers", color="#f00")
+    folders: dict[str, int | None] = {
+        "allmail": None,
+        "starred": store.label_id_by_path("Starred"),
+        "sent": store.label_id_by_path("Sent"),
+        "spam": store.label_id_by_path("Spam"),
+        "trash": store.label_id_by_path("Trash"),
+        "customers": user_label.id,
+    }
+    # Both real messages carry every label, so each folder holds exactly the same two real threads.
+    for message_id in (recent_real, old_real):
+        store.set_message_labels(message_id, [lid for lid in folders.values() if lid is not None], [])
+
+    for name, label_id in folders.items():
+        count = store.count_threads(since=cutoff, accounts=[acct], label_id=label_id)
+        listed = store.list_threads(since=cutoff, accounts=[acct], label_id=label_id)
+        assert count == len(listed), f"folder {name}: count {count} != list {len(listed)}"
+        # The old-but-stubbed thread must be in neither; only the genuinely recent one survives.
+        assert count == 1, f"folder {name}: expected only the recent thread, got {count}"
+        assert all(row.thread_id != "gmail:oldthread" for row in listed)
+
+    # The inbox view (inbox_only) is no different: the stub must not float its thread back in.
+    assert store.count_threads(inbox_only=True, since=cutoff, accounts=[acct]) == len(
+        store.list_threads(inbox_only=True, since=cutoff, accounts=[acct])
+    )
+
+
 def test_a_gmail_row_waiting_for_its_source_is_not_shown(store: Store) -> None:
     # Added from its id alone, the row has only an ingest time. It must not count as a message, nor date
     # an old thread as if it had just arrived (a2821). Once its source fills it in, it shows.

@@ -37,6 +37,7 @@ from ._constants import (
     CATEGORY_PATHS,
     NON_PRIMARY_CATEGORY_TOKENS,
     RESERVED_LABEL_PATHS,
+    recent_ts,
 )
 from ._rows import (
     ThreadDetail,
@@ -180,7 +181,7 @@ class InboxMixin(_Base):
             where.append(f"thread_id NOT IN {_SNOOZED_NOW}")
             where.append(f"thread_id NOT IN {_REQUEST_THREADS}")  # requests stay out of the counts
         if since:
-            recent = "COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+            recent = f"{recent_ts()} >= ?"
             where.append(f"({_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else recent)
             params.append(since)
         if accounts is not None:
@@ -215,7 +216,7 @@ class InboxMixin(_Base):
         with self._tx() as now:
             if floor is None:
                 floor_row = self._conn.execute(
-                    "SELECT MIN(COALESCE(NULLIF(ts_utc, ''), received_at)) AS floor"  # noqa: S608
+                    f"SELECT MIN({recent_ts()}) AS floor"  # noqa: S608
                     f" FROM messages WHERE message_id IN ({placeholders})",
                     seen,
                 ).fetchone()
@@ -227,7 +228,7 @@ class InboxMixin(_Base):
                 "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragment, bound values
                 " inbox_reason = 'reconcile', inbox_changed_at = ?"
                 " WHERE account = ? AND source = ?"
-                " AND in_inbox = 1 AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                f" AND in_inbox = 1 AND {recent_ts()} >= ?"
                 f" AND message_id NOT IN ({placeholders})",
                 [now, account, source, floor, *seen],
             )
@@ -378,12 +379,12 @@ class InboxMixin(_Base):
         repushed = restored = 0
         with self._tx() as now:
             threads = self._conn.execute(
-                "SELECT thread_id, MAX(inbox_reason) AS reason, MAX(inbox_changed_at) AS changed,"
+                "SELECT thread_id, MAX(inbox_reason) AS reason, MAX(inbox_changed_at) AS changed,"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " GROUP_CONCAT(message_id) AS mids FROM messages"
                 " WHERE account = ? AND source = 'gmail' AND in_inbox = 0"
                 " AND inbox_reason IN ('user:archive', 'user:trash')"
                 " AND inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')"
-                " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                f" AND {recent_ts()} >= ?"
                 " GROUP BY thread_id",
                 (account, floor),
             ).fetchall()
@@ -491,7 +492,7 @@ class InboxMixin(_Base):
                 "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
                 " inbox_reason = 'inbox-truth', inbox_changed_at = ?"
                 " WHERE account = ? AND source = ? AND in_inbox = 0"
-                + (" AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?" if add_floored else "")
+                + (f" AND {recent_ts()} >= ?" if add_floored else "")
                 + archive_guard
                 + " AND message_id IN (SELECT mid FROM _inbox_truth)"
                 " AND thread_id NOT IN (SELECT value FROM json_each(?))",
@@ -515,7 +516,7 @@ class InboxMixin(_Base):
                     "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragments, bound values
                     " inbox_reason = 'inbox-truth', inbox_changed_at = ?"
                     " WHERE account = ? AND source = ? AND in_inbox = 1"
-                    " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                    f" AND {recent_ts()} >= ?"
                     " AND message_id NOT IN (SELECT mid FROM _inbox_truth)"
                     # A note-to-self / self-DM is in the inbox on its own identity, not because a sweep
                     # saw it (Slack's "to:me" union never matches a self-DM), so it must never be swept
@@ -583,7 +584,9 @@ class InboxMixin(_Base):
                 " inbox_reason = 'inbox-view', inbox_changed_at = ?"
                 " WHERE account = ? AND source = 'gmail' AND in_inbox = 0"
                 f" AND thread_id IN ({placeholders})"
-                " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                # Window on the shared recency predicate (a2864), so an unsourced Gmail row -- timeless, never
+                # recent anywhere else -- is not force-revived into the inbox by a view render either.
+                f" AND {recent_ts()} >= ?"
                 # Only ever revive a row the inbox lost to a decision the view can now correct: Scott's own
                 # archive/trash that Gmail may never have applied, or a search pass that dropped it. NEVER a
                 # brand-new or never-placed row (inbox-scrape/self-*/''): new mail still defaults OUT and
@@ -708,18 +711,18 @@ class InboxMixin(_Base):
             if seen:
                 self._conn.executemany("INSERT OR IGNORE INTO _cat_truth (mid) VALUES (?)", [(m,) for m in seen])
             added = self._conn.execute(
-                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " SELECT m.message_id, ? FROM messages m"
                 " WHERE m.account = ? AND m.source = ? AND m.in_inbox = 1"
-                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                f" AND {recent_ts('m.')} >= ?"
                 " AND m.message_id IN (SELECT mid FROM _cat_truth)",
                 [label_id, account, source, floor],
             ).rowcount
             removed = self._conn.execute(
-                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " SELECT m.message_id FROM messages m"
                 " WHERE m.account = ? AND m.source = ? AND m.in_inbox = 1"
-                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                f" AND {recent_ts('m.')} >= ?"
                 " AND m.message_id NOT IN (SELECT mid FROM _cat_truth))",
                 [label_id, account, source, floor],
             ).rowcount
@@ -764,19 +767,19 @@ class InboxMixin(_Base):
             if seen:
                 self._conn.executemany("INSERT OR IGNORE INTO _label_truth (mid) VALUES (?)", [(m,) for m in seen])
             added = self._conn.execute(
-                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " SELECT m.message_id, ? FROM messages m"
                 " WHERE m.account = ? AND m.source = ?"
-                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                f" AND {recent_ts('m.')} >= ?"
                 " AND m.message_id IN (SELECT mid FROM _label_truth)"
                 " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
                 [label_id, account, source, floor, changing],
             ).rowcount
             removed = self._conn.execute(
-                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " SELECT m.message_id FROM messages m"
                 " WHERE m.account = ? AND m.source = ?"
-                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                f" AND {recent_ts('m.')} >= ?"
                 " AND m.message_id NOT IN (SELECT mid FROM _label_truth)"
                 " AND m.thread_id NOT IN (SELECT value FROM json_each(?)))",
                 [label_id, account, source, floor, changing],
@@ -797,7 +800,7 @@ class InboxMixin(_Base):
             params: list[object] = [account, source]
             clause = ""
             if since:
-                clause = " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                clause = f" AND {recent_ts('m.')} >= ?"
                 params.append(since)
             primary_clause = ""
             if tab_ids:
@@ -857,7 +860,7 @@ class InboxMixin(_Base):
             clauses += " AND m.source = ?"
             params.append(source)
         if since:
-            recent = "COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+            recent = f"{recent_ts('m.')} >= ?"
             clauses += f" AND (m.{_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else f" AND {recent}"
             params.append(since)
         if accounts is not None:

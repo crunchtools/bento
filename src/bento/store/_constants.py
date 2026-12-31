@@ -188,6 +188,27 @@ _WOKE_AT = (
     " AND until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')), '')"
 )
 
+#: A Gmail row still waiting for its source: a bodyless row whose only identity is the thread id
+#: (``ensure_first_message_rows`` writes it before the first email is backfilled -- see
+#: ``add_enumerated_messages``). It carries no ``ts_utc`` and no content, only the ingest ``received_at``,
+#: so a plain ``COALESCE(ts_utc, received_at)`` makes it look as recent as the day it was ingested and its
+#: thread count, list and window floor as recent though its real mail is years old (the a2864 bug: a
+#: Starred count of 4 over an empty list). ``{p}`` is the row's alias prefix ('' / 'm.' / 'c.').
+_GMAIL_UNSOURCED = (
+    "{p}source = 'gmail' AND {p}ts_utc = '' AND {p}from_address = '' AND {p}subject = '' AND {p}body_text = ''"
+)
+
+
+def recent_ts(prefix: str = "") -> str:
+    """A row's effective timestamp for recency and windowing: its own ``ts_utc``, or the ingest
+    ``received_at`` when it never had one -- EXCEPT a Gmail row still waiting for its source
+    (``_GMAIL_UNSOURCED``), which is timeless ('') so it never counts, lists, or floors as recent. This is
+    the ONE predicate every folder count and its list share, so the two can never diverge over such a row
+    (a2864). ``prefix`` is the row's SQL alias ('' / 'm.' / 'c.')."""
+    unsourced = _GMAIL_UNSOURCED.format(p=prefix)
+    return f"CASE WHEN {unsourced} THEN '' ELSE COALESCE(NULLIF({prefix}ts_utc, ''), {prefix}received_at) END"
+
+
 #: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
 #: thread's newest message" and "is this thread in the inbox" exactly once.
 #: ``{clauses}`` takes the query's own conditions on ``m``. They narrow the threads first and the newest row is
@@ -252,7 +273,8 @@ _CHAT_PREVIEW_HIDDEN = (
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
 # row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound, and the
 # clauses' values twice: they stand once where the threads are chosen and once on the row (see _LATEST_ROW).
-_THREAD_ROW_SELECT = """
+_THREAD_ROW_SELECT = (
+    """
 SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.request, m.e2ee,
        -- A Messenger chat's own profile photo, or its latest sender's when it has none (see _store_face_locked).
@@ -309,8 +331,9 @@ WHERE m.rowid IN (SELECT (
                             AND NOT (p.source = 'messenger' AND p.date_raw <> '' AND p.date_raw NOT LIKE '%:%'
                                      AND NOT (p.date_raw GLOB '[0-9]*m' OR p.date_raw GLOB '[0-9]*h')))
            THEN ''
-           -- A Gmail row still waiting for its source has no time of its own (see _CHAT_PREVIEW_HIDDEN).
-           WHEN c.source = 'gmail' AND c.ts_utc = '' AND c.from_address = '' AND c.subject = '' AND c.body_text = ''
+           -- A Gmail row still waiting for its source has no time of its own (a2864): demoted to
+           -- timeless here exactly as recent_ts() treats it, so count and list agree on what is recent.
+           WHEN {unsourced_gmail}
            THEN '' ELSE COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
       -- At the same time the message itself outranks the list row previewing it: only the message knows its
       -- sender when the row was made from an open chat, whose preview has no "You: " (a2825).
@@ -319,7 +342,10 @@ WHERE m.rowid IN (SELECT (
 ) FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t){clauses}
 ORDER BY timestamp DESC, m.rowid DESC
 {tail}
-""".replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN).replace("{in_inbox}", _IN_INBOX)
+""".replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN)
+    .replace("{in_inbox}", _IN_INBOX)
+    .replace("{unsourced_gmail}", _GMAIL_UNSOURCED.format(p="c."))
+)
 
 # Search-query tokeniser: each token is an optional `operator:` prefix on either a "quoted phrase"
 # or a bare run of non-space characters.

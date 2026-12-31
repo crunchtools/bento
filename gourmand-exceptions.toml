@@ -516,6 +516,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/actions.py"
+pattern = "set_drafts_truth"
+justification = "set_drafts_truth: the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded column names and a literal alias prefix; every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
 path = "src/bento/store/inbox.py"
 pattern = "reconcile_inbox"
 justification = "reconcile_inbox: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
@@ -1852,4 +1859,39 @@ classification = "by_design"
 check = "CH009-random_scripts"
 path = "container/entrypoint.py"
 justification = "This is the container's ENTRYPOINT: the Containerfile copies it into the image beside the httpd.conf it starts Apache with, and tests/test_container.py covers it. It lives with the config it belongs to, and is shipped code rather than a developer script."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/actions.py"
+pattern = "set_drafts_truth"
+justification = "set_drafts_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "repush_unapplied"
+justification = "repush_unapplied: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "set_category_truth"
+justification = "set_category_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "set_label_truth"
+justification = "set_label_truth: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns and a literal alias prefix; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/labels.py"
+pattern = "set_gmail_folders"
+justification = "set_gmail_folders: ruff-required suppression(s) — the only interpolation is recent_ts(), a fixed CASE fragment over hardcoded columns; every value is bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"

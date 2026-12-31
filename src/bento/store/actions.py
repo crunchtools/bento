@@ -24,6 +24,7 @@ from ._constants import (
     ACTION_RETRY_WINDOW,
     GMAIL_LABEL_LEARN_MAX,
     RESERVED_LABEL_PATHS,
+    recent_ts,
 )
 from ._rows import _action_retry_backoff, failure_counts, slack_conv_from_permalink
 
@@ -1139,24 +1140,24 @@ class ActionsMixin(_Base):
             if seen:
                 self._conn.executemany("INSERT OR IGNORE INTO _drafts_truth (mid) VALUES (?)", [(m,) for m in seen])
             added = self._conn.execute(
-                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " SELECT m.message_id, ? FROM messages m"
                 " WHERE m.account = ? AND m.source = ?"
-                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                f" AND {recent_ts('m.')} >= ?"
                 " AND m.message_id IN (SELECT mid FROM _drafts_truth)",
                 [label_id, account, source, floor],
             ).rowcount
             self._conn.execute(
-                "UPDATE messages SET former_draft = message_id NOT IN (SELECT mid FROM _drafts_truth)"
-                " WHERE account = ? AND source = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                "UPDATE messages SET former_draft = message_id NOT IN (SELECT mid FROM _drafts_truth)"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
+                f" WHERE account = ? AND source = ? AND {recent_ts()} >= ?"
                 " AND message_id IN (SELECT message_id FROM message_labels WHERE label_id = ?)",
                 (account, source, floor, label_id),
             )
             removed = self._conn.execute(
-                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 " SELECT m.message_id FROM messages m"
                 " WHERE m.account = ? AND m.source = ?"
-                " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                f" AND {recent_ts('m.')} >= ?"
                 " AND m.message_id NOT IN (SELECT mid FROM _drafts_truth))",
                 [label_id, account, source, floor],
             ).rowcount
@@ -1168,10 +1169,10 @@ class ActionsMixin(_Base):
             sent_id = self._label_id_locked("Sent")
             if sent_id is not None and seen:
                 self._conn.execute(
-                    "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("
+                    "DELETE FROM message_labels WHERE label_id = ? AND message_id IN ("  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                     " SELECT m.message_id FROM messages m"
                     " WHERE m.account = ? AND m.source = ?"
-                    " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                    f" AND {recent_ts('m.')} >= ?"
                     " AND m.message_id IN (SELECT mid FROM _drafts_truth))",
                     (sent_id, account, source, floor),
                 )
