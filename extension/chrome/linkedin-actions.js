@@ -588,8 +588,12 @@ function bentoLiFailures(tried, now) {
     if (!message || !Bento.alive()) return undefined;
     if (message.type === "BENTO_LI_LOOK") {
       if (message.wanted) wanted = working === "walk";
+      // Signed in (S8): an authwall / login / checkpoint path means signed-out; the messaging page the content
+      // script runs on otherwise means signed-in.
+      var liPath = location.pathname || "";
+      var liLoggedOut = /\/(authwall|login|checkpoint)(\/|$)/.test(liPath) || liPath.indexOf("/uas/login") === 0;
       sendResponse({ open: page.openConvId(), busy: busyWith(), walking: working === "walk", front: document.hasFocus(),
-        touched: lastTouch > 0, unread: !!message.about && isUnread(message.about) });
+        touched: lastTouch > 0, unread: !!message.about && isUnread(message.about), signedIn: !liLoggedOut });
       return undefined;
     }
     if (message.type !== "BENTO_LI_RUN") return undefined;

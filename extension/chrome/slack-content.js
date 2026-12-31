@@ -1007,7 +1007,10 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
     if (message.type === "BENTO_SLACK_LOOK") {
       sendResponse({ open: conversationId() === message.cid, unread: sidebarUnread(message.cid),
         sized: window.innerWidth > 0 && window.innerHeight > 0, url_key: bentoSlackUrlKey(location.href),
-        reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || inUse() });
+        reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || inUse(),
+        // Signed in (S8) = the API saw at least one workspace token; null (unknown) until the API is up.
+        signedIn: window.BentoSlackApi && window.BentoSlackApi.allTeams
+          ? window.BentoSlackApi.allTeams().some(function (t) { return !!t.token; }) : null });
       return;
     }
     if (message.type === "BENTO_SLACK_MARK") {

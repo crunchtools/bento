@@ -354,6 +354,13 @@ const send = (cid, body, more) => ({ draft: { id: 1, thread_id: "linkedin:" + ci
 const act = (action, more) => ({ action: { id: 1, action, thread_id: "linkedin:2-ann==", ...more } });
 
 // ---- Reading ------------------------------------------------------------------------------------------------
+test("look reports signed-in on the messaging page (a2850 S8)", async () => {
+  // The content script only runs on /messaging; an authwall/login/checkpoint path would read signed-out, but
+  // the harness page is the real messaging page, so the LI_LOOK reply reports signed-in.
+  const page = await openPage();
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().signedIn, true);
+});
+
 test("his own messages are labelled his, and everyone else's by name", async () => {
   const page = await openPage();
   const [hello, hi] = ["Hello there", "Hi Ann"].map((words) => page.rows("2-ann==", "M").find((r) => r.body_text === words));

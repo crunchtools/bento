@@ -762,7 +762,8 @@ test("look: reports the row's state, and busy only while Scott himself is using 
   const page = slackPage({ sidebar: sidebar(), focused: true });
   // url_key is "" here because the harness tab has no workspace URL; bentoSlackUrlKey's reduction is
   // covered by its own unit test above.
-  assert.deepEqual(look(page), { open: false, unread: true, sized: true, url_key: "", reading: false, busy: false });
+  // signedIn is null here: no BentoSlackApi in this page, so the token proxy can't tell (a2850 S8).
+  assert.deepEqual(look(page), { open: false, unread: true, sized: true, url_key: "", reading: false, busy: false, signedIn: null });
   assert.equal(look(page, "D0OTHER99").unread, null);
   page.use({ isTrusted: false }); // Bento's own typing is not use
   assert.equal(look(page).busy, false);
@@ -773,6 +774,13 @@ test("look: reports the row's state, and busy only while Scott himself is using 
   assert.equal(look(background).busy, false);
   assert.equal(look(slackPage({ unshown: true })).sized, false);
   assert.equal(look(slackPage({ api: { reading: () => true } })).reading, true);
+});
+
+test("look: signed-in is true with a workspace token, false without, null when the API isn't up (a2850 S8)", () => {
+  const look = (page) => plain(page.tell({ type: "BENTO_SLACK_LOOK", cid: DM }));
+  assert.equal(look(slackPage({ api: { reading: () => false, allTeams: () => [{ token: "x" }, {}] } })).signedIn, true);
+  assert.equal(look(slackPage({ api: { reading: () => false, allTeams: () => [{}] } })).signedIn, false);
+  assert.equal(look(slackPage({})).signedIn, null); // no BentoSlackApi at all
 });
 
 // --- reactions ------------------------------------------------------------------------------------------

@@ -1630,7 +1630,7 @@ test("tendTabs reports a frozen tab that will not answer as silent (a2848 S7)", 
   assert.deepEqual([healthRow(log, "slack").tab_state, healthRow(log, "slack").answering], ["silent", false]);
 });
 
-test("tendTabs carries signed_in and the account from the gmail ping reply; a driver with no proxy reports '' (a2848 S7)", async () => {
+test("tendTabs carries signed_in per driver from the ping reply; Messages (no ping) stays unknown (a2848 S7, a2850 S8)", async () => {
   for (const [session, expected] of [[true, "yes"], [false, "no"]]) {
     const { worker, log } = tabWorker([frozenTab(1, "gmail", { url: TAB_URLS.gmail })]);
     worker.chrome.tabs.sendMessage = (_id, message, cb) => {
@@ -1643,11 +1643,26 @@ test("tendTabs carries signed_in and the account from the gmail ping reply; a dr
     const row = healthRow(log, "gmail");
     assert.deepEqual([row.tab_state, row.signed_in, row.account], ["awake", expected, "you@example.com"], String(session));
   }
-  // Slack declares no sign-in proxy yet (driver.signedIn === null), so it reports '' (unknown).
-  const { worker, log } = tabWorker([{ id: 1, on: "slack", url: TAB_URLS.slack }]);
-  await worker.tendTabs("slack", true);
+  // Slack, Messenger and LinkedIn carry a sign-in proxy (a2850 S8): a frozen tab that answers its ping with a
+  // boolean signedIn maps to yes/no; a reply without the field is unknown ("").
+  for (const [platform, ping] of [["slack", "BENTO_SLACK_LOOK"], ["messenger", "BENTO_MSGR_PROBE"], ["linkedin", "BENTO_LI_LOOK"]]) {
+    for (const [signedIn, expected] of [[true, "yes"], [false, "no"], [undefined, ""]]) {
+      const { worker, log } = tabWorker([frozenTab(1, platform, { url: TAB_URLS[platform] })]);
+      worker.chrome.tabs.sendMessage = (_id, message, cb) => {
+        if (!cb) return;
+        if (message.type === ping) cb(signedIn === undefined ? { ok: true } : { ok: true, signedIn });
+        else cb({ ok: true });
+      };
+      await worker.tendTabs(platform, true);
+      await settle();
+      assert.equal(healthRow(log, platform).signed_in, expected, `${platform} ${signedIn}`);
+    }
+  }
+  // Google Messages has no ping, so it stays unknown and a frozen tab is reported, not probed (#46, S7).
+  const { worker, log } = tabWorker([frozenTab(1, "messages", { url: TAB_URLS.messages })]);
+  await worker.tendTabs("messages", true);
   await settle();
-  assert.equal(healthRow(log, "slack").signed_in, "");
+  assert.equal(healthRow(log, "messages").signed_in, "");
 });
 
 test("tendTabs counts duplicate tabs on one account (a2848 S7)", async () => {
