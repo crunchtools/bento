@@ -2653,6 +2653,55 @@ def test_get_and_post_sync_coexist_on_one_path(app: BentoApp) -> None:
     assert set(json.loads(post.body)) >= {"connected", "synced", "last_sync"}
 
 
+def test_sync_delta_rows_carry_view_membership(app: BentoApp) -> None:
+    # The change feed's thread rows carry the fields the client needs to place a new conversation into
+    # exactly the views it belongs to (#121 step 5): inbox membership, account, and the user labels it
+    # carries. A plain received thread sits in no reserved folder, so folders is empty.
+    tid = _inbox_thread(app, "T1")
+    label = _create_label(app, "Work")
+    store = app._store
+    (mid,) = [
+        str(r["message_id"]) for r in store._conn.execute("SELECT message_id FROM messages WHERE thread_id = ?", (tid,))
+    ]
+    store.set_message_labels(mid, [int(label["id"])], [])
+    (row,) = _sync(app)["threads"]
+    assert row["thread_id"] == tid
+    assert row["in_inbox"] is True
+    assert row["account"] == "you@example.com"
+    assert row["label_ids"] == [int(label["id"])]
+    assert row["label_paths"] == ["Work"]
+    assert row["folders"] == []
+    assert "snoozed_until" in row
+
+
+def test_sync_delta_row_keeps_every_pre_membership_key(app: BentoApp) -> None:
+    # #121 step 5 only ADDS the view-membership fields to a thread row; every key the row carried
+    # before stays present and unchanged, so the existing list UI and offline cache are untouched.
+    tid = _inbox_thread(app, "T1")
+    (row,) = _sync(app)["threads"]
+    pre_membership = {
+        "thread_id": tid,
+        "source": "gmail",
+        "account": "you@example.com",
+        "from_name": "Alice",
+        "from_address": "a@example.com",
+        "subject": "Hi",
+        "snoozed_until": "",
+        "unread": False,
+        "starred": False,
+        "participants": ["Alice"],
+        "reactions": [],
+        "request": "",
+        "e2ee": False,
+        "labels": [],
+        "categories": [],
+    }
+    assert {k: row[k] for k in pre_membership} == pre_membership
+    # The display-only keys are present too (values depend on ingest shaping, so assert presence only).
+    for key in ("title", "chip", "date", "snippet", "message_count", "last_received", "timestamp", "avatar_url"):
+        assert key in row, key
+
+
 def _post(app: BentoApp, path: str, payload: dict) -> dict:
     r = app.handle("POST", path, None, json.dumps(payload).encode())
     assert r.status == 200, (path, r.status, r.body)

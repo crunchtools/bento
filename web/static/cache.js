@@ -84,36 +84,162 @@
     return map;
   }
 
-  // Patch one cached list (array of thread list-items) with a delta: drop
-  // tombstoned/archived threads, and replace any row whose thread was updated
-  // with the fresh server copy (preserving its position so the list doesn't jump
-  // under the reader). Brand-new threads are NOT inserted here — their membership
-  // in a given view isn't knowable client-side in this slice; they surface on the
-  // next full load / refresh. Returns { list, changed }.
-  function patchThreadList(threads, delta) {
+  // Whether a thread row belongs in the list for a nav selection -- the client-side mirror of the
+  // server's list filters, keyed like listKey:
+  //   "all"   -> in the inbox (in_inbox).
+  //   folder  -> account matches AND the folder fits: inbox folders ("" / "inbox" / "allinboxes") by
+  //              in_inbox, a reserved folder by its token.
+  //   label   -> scoped: the row carries that label id; unified: it carries that label path.
+  // The fields (in_inbox, folders, label_ids, label_paths) ride on the delta upserts
+  // (_thread_row_json); a row missing them doesn't match.
+  function threadBelongsToView(row, selection) {
+    if (!row) return false;
+    const s = selection || {};
+    if (s.kind === "folder") {
+      if (s.account && row.account !== s.account) return false;
+      const folder = s.folder || "";
+      if (folder === "" || folder === "inbox" || folder === "allinboxes") return !!row.in_inbox;
+      return (row.folders || []).indexOf(folder) >= 0;
+    }
+    if (s.kind === "label") {
+      if (!s.account && s.path) return (row.label_paths || []).indexOf(s.path) >= 0;
+      const ids = row.label_ids || [];
+      for (let i = 0; i < ids.length; i++) { if (String(ids[i]) === String(s.id)) return true; }
+      return false;
+    }
+    return !!row.in_inbox; // "all" (allinboxes / unknown kind)
+  }
+
+  // Whether a row carries the view-membership fields -- every server row does (via _thread_row_json's
+  // in_inbox); a bare/partial row does not, and must not be judged out of a view it can't be tested for.
+  function rowCarriesMembership(row) {
+    return !!row && typeof row.in_inbox === "boolean";
+  }
+
+  // Merge new rows into an already-newest-first list in a single linear pass, returning a new array.
+  // The new rows are sorted newest-first once, then merged -- O(n + k log k) for k new rows, rather than
+  // the O(k*n + k^2) of splicing each in. A tie places the new row ahead of an equal existing one. A row
+  // with no timestamp sorts oldest (to the end).
+  function mergeByTimestamp(list, newRows) {
+    if (!newRows || newRows.length === 0) return list;
+    const add = newRows.slice().sort(function (a, b) {
+      const ta = (a && a.timestamp) || "";
+      const tb = (b && b.timestamp) || "";
+      return ta < tb ? 1 : (ta > tb ? -1 : 0);
+    });
+    const merged = [];
+    let i = 0;
+    let j = 0;
+    while (i < list.length && j < add.length) {
+      const at = (list[i] && list[i].timestamp) || "";
+      const bt = (add[j] && add[j].timestamp) || "";
+      if (bt >= at) merged.push(add[j++]);
+      else merged.push(list[i++]);
+    }
+    while (i < list.length) merged.push(list[i++]);
+    while (j < add.length) merged.push(add[j++]);
+    return merged;
+  }
+
+  // The nav selection a stored list's key stands for -- the inverse of listKey, so _applyToStores can
+  // patch every cached view coherently (each list knows its own view from its key).
+  function selectionFromKey(key) {
+    const k = key || "";
+    if (k.indexOf("f:") === 0) {
+      const rest = k.slice(2);
+      const i = rest.indexOf(":");
+      return { kind: "folder", account: rest.slice(0, i), folder: rest.slice(i + 1) };
+    }
+    if (k.indexOf("lp:") === 0) return { kind: "label", account: "", path: k.slice(3) };
+    if (k.indexOf("l:") === 0) {
+      const rest = k.slice(2);
+      const i = rest.indexOf(":");
+      const idStr = rest.slice(i + 1);
+      return { kind: "label", account: rest.slice(0, i), id: idStr === "" ? null : Number(idStr) };
+    }
+    return { kind: "allinboxes" };
+  }
+
+  // Patch one cached list (array of thread list-items) with a delta: drop tombstoned/archived
+  // threads, replace any updated row in place (so the list doesn't jump under the reader), and --
+  // when a ``selection`` is given -- INSERT brand-new upserts that belong to that view, ordered by
+  // timestamp (newest-first, so a newer thread lands at/near the top). Without a selection the view
+  // is unknown, so new threads are not placed (they surface on the next full load). Returns
+  // { list, changed, inserted }, where ``inserted`` is the rows newly added to this view.
+  function patchThreadList(threads, delta, selection) {
     const dead = tombstonedThreadIds(delta);
     const updates = indexBy(delta && delta.threads, "thread_id");
     const src = threads || [];
-    // The common empty poll carries no tombstones and no upserts, so it can move
-    // no list at all: skip the walk and the per-view allocation entirely.
-    if (dead.size === 0 && updates.size === 0) return { list: src, changed: false };
-    // A non-empty delta still leaves most views untouched; a view holding none of
-    // the affected ids is handed back unchanged rather than rebuilt and rewritten.
+    const deltaThreads = (delta && delta.threads) || [];
+    // The common empty poll (no tombstones, no upserts) can move no list at all: skip the full-list
+    // walk and every per-view allocation, before building any index of what is already present.
+    if (dead.size === 0 && deltaThreads.length === 0) {
+      return { list: src, changed: false, inserted: [] };
+    }
+    // New rows for this view: delta upserts not already here, not tombstoned, that belong to the view.
+    // The present-set walk only happens when there are upserts that could actually be inserted.
+    const inserts = [];
+    if (selection && deltaThreads.length) {
+      const present = new Set();
+      for (let i = 0; i < src.length; i++) {
+        const t = src[i];
+        if (t && t.thread_id != null) present.add(String(t.thread_id));
+      }
+      deltaThreads.forEach(function (row) {
+        const id = row && row.thread_id != null ? String(row.thread_id) : null;
+        if (id == null || present.has(id) || dead.has(id)) return;
+        if (threadBelongsToView(row, selection)) inserts.push(row);
+      });
+    }
+    // A non-empty delta still leaves most views untouched; a view holding none of the affected ids
+    // and gaining no new rows is handed back unchanged rather than rebuilt and rewritten.
     let affected = false;
     for (let i = 0; i < src.length; i++) {
       const t = src[i];
       const id = t && t.thread_id != null ? String(t.thread_id) : null;
       if (id != null && (dead.has(id) || updates.has(id))) { affected = true; break; }
     }
-    if (!affected) return { list: src, changed: false };
+    if (!affected && inserts.length === 0) return { list: src, changed: false, inserted: [] };
     const out = [];
     src.forEach(function (t) {
       const id = t && t.thread_id != null ? String(t.thread_id) : null;
       if (id != null && dead.has(id)) return;
-      if (id != null && updates.has(id)) { out.push(updates.get(id)); return; }
+      if (id != null && updates.has(id)) {
+        const upd = updates.get(id);
+        // A thread can leave this view when it changes (a label pulled, archived from a folder): once the
+        // refreshed row no longer belongs, drop it rather than replacing in place, so the cached view keeps
+        // step with the server. Judged only when the row carries membership (every server row does, via
+        // _thread_row_json's in_inbox); a partial row that can't be judged keeps its place, as before.
+        if (selection && rowCarriesMembership(upd) && !threadBelongsToView(upd, selection)) return;
+        out.push(upd);
+        return;
+      }
       out.push(t);
     });
-    return { list: out, changed: true };
+    return { list: mergeByTimestamp(out, inserts), changed: true, inserted: inserts };
+  }
+
+  // Reconcile rows parked behind the "N new" pill against a delta they are NOT in the visible list for
+  // (so patchThreadList can't reach them): drop any now tombstoned or moved out of the view, swap in the
+  // fresher upsert for any that changed, and dedupe by thread_id -- keeping held order -- so a tapped pill
+  // never re-inserts a dead thread or a stale/duplicate copy. A held row (and any fresh upsert) carries
+  // membership, so the view test is only skipped when there is no selection.
+  function reconcileHeld(held, delta, selection) {
+    if (!held || held.length === 0) return held || [];
+    const gone = tombstonedThreadIds(delta);
+    const fresh = indexBy(delta && delta.threads, "thread_id");
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < held.length; i++) {
+      const r = held[i];
+      const id = r && r.thread_id != null ? String(r.thread_id) : null;
+      if (id == null || gone.has(id) || seen.has(id)) continue;
+      const row = fresh.has(id) ? fresh.get(id) : r;
+      if (selection && !threadBelongsToView(row, selection)) continue;
+      seen.add(id);
+      out.push(row);
+    }
+    return out;
   }
 
   // The cursor to persist after applying a delta: the delta's own, else keep what
@@ -237,7 +363,10 @@
         const rows = await _db.getAll("lists");
         const rewritten = [];
         rows.forEach(function (row) {
-          const res = patchThreadList(row.threads, delta);
+          // Each stored list knows its own view from its key, so a new thread is inserted into exactly
+          // the cached views it belongs to (and nowhere else) -- the whole cache stays coherent, not
+          // just the view in front of the reader.
+          const res = patchThreadList(row.threads, delta, selectionFromKey(row.key));
           if (res.changed) rewritten.push({ key: row.key, threads: res.list, ts: row.ts });
         });
         if (rewritten.length) await _db.putMany("lists", rewritten);
@@ -328,9 +457,13 @@
     DB_NAME: DB_NAME,
     // pure logic (exported for tests)
     listKey: listKey,
+    selectionFromKey: selectionFromKey,
     tombstonedThreadIds: tombstonedThreadIds,
     indexBy: indexBy,
+    threadBelongsToView: threadBelongsToView,
+    mergeByTimestamp: mergeByTimestamp,
     patchThreadList: patchThreadList,
+    reconcileHeld: reconcileHeld,
     nextCursor: nextCursor,
     // browser cache API
     init: init,

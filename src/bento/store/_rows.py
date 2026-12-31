@@ -86,6 +86,10 @@ class ThreadRow:
     #: Whether this is an end-to-end-encrypted Messenger conversation. Messenger takes a spam REPORT
     #: only on an e2ee chat, so the web greys "Report spam" off a non-e2ee thread. False for non-Messenger.
     e2ee: bool = False
+    #: Whether any of the thread's messages is in the inbox. Computed from the shared row SELECT (never a
+    #: stored column), so one row shape serves the list, search and the GET /api/sync change feed. The feed
+    #: carries it so the client can place a brand-new conversation into the "all"/inbox views live (#121).
+    in_inbox: bool = False
 
 
 @dataclass(frozen=True)
