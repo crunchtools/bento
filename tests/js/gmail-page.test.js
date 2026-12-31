@@ -511,3 +511,26 @@ test("once Bento has changed mail, rows drawn before it are not read as Gmail's 
   assert.equal(fresh.unread, true);
   assert.equal("source_labels" in fresh, false); // the server leaves labels alone without the field
 });
+
+test("a Gmail reaction is sent as one reply-style message carrying the emoji (a2850 S21)", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
+  assert.deepEqual([r.ok, r.retry], [true, false]);
+  assert.equal(page.posts.length, 1); // one POST, like a reply
+  const [op2, op3] = page.posts[0][1][0];
+  assert.equal(op2[0], 2); // op 2 carries the new message
+  assert.equal(op3[0], 3); // op 3 marks the thread's labels
+  const message = op2[1][1][1][0][0];
+  assert.deepEqual(message[70], ["🦄"]); // the emoji
+  assert.equal(message[74], 4); // Gmail's reaction marker
+});
+
+test("a Gmail react dry-run reports availability without sending, and a remove is refused (a2850 S21)", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  // No Add-reaction button in this headless DOM -> unavailable; a dry-run never POSTs.
+  const dry = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
+  assert.deepEqual([dry.ok, page.posts.length], [false, 0]);
+  // Gmail is add-only: a remove is refused outright and never POSTs.
+  const removed = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", remove: true } });
+  assert.deepEqual([removed.ok, removed.error, page.posts.length], [false, "Gmail can't remove a sent reaction", 0]);
+});

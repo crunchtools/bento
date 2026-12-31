@@ -451,6 +451,41 @@ def test_react_will_not_cross_threads(store: Store) -> None:
     assert all(r["emoji"] != "👍" for r in detail.messages[0].reactions)
 
 
+def _gmail_bubble(mid: str, thread: str) -> IngestMessage:
+    return IngestMessage(
+        source="gmail",
+        source_message_id=mid,
+        source_thread_id=thread,
+        from_name="Tom",
+        subject="hey",
+        ts=_PAST_TS,
+    )
+
+
+def test_gmail_react_takes_any_single_emoji_and_queues_it(store: Store) -> None:
+    # S21: Gmail is not a fixed offered set -- any one emoji grapheme is accepted and queued for the
+    # extension's sync send, even one no other source offers.
+    thread = "gmail-thread-1"
+    store.upsert_messages("scott@gmail.com", [_gmail_bubble("gm1", thread)])
+    summary = store.queue_messenger_react(f"gmail:{thread}", "gm1", "🦄")
+    assert summary is not None
+    assert summary["action"] == "react"
+    assert summary["state"] == "queued"
+    pending = store.pending_actions("scott@gmail.com")
+    assert len(pending) == 1 and pending[0]["action"] == "react"
+    # A string that is not exactly one emoji is refused outright.
+    assert store.queue_messenger_react(f"gmail:{thread}", "gm1", "nope") is None
+
+
+def test_gmail_react_refuses_a_remove(store: Store) -> None:
+    # S21: Gmail has no native remove/change of a sent reaction, so the store refuses one with a reason
+    # the webserver turns into a 409 (a cancel inside Bento's undo window never reaches here).
+    thread = "gmail-thread-2"
+    store.upsert_messages("scott@gmail.com", [_gmail_bubble("gm1", thread)])
+    refusal = store.queue_messenger_react(f"gmail:{thread}", "gm1", "👍", remove=True)
+    assert refusal == {"refused": "Gmail can't remove a sent reaction"}
+
+
 def test_delete_is_unsupported_on_a_non_messenger_thread(store: Store) -> None:
     _enable(store)
     store.upsert_messages(

@@ -594,6 +594,25 @@ def _reaction_count(entry: dict[str, object]) -> int:
         return 1
 
 
+#: One emoji grapheme: a base pictograph, optional variation selector / skin-tone modifiers, and any
+#: ZWJ-joined continuations (so 👍, ❤️, 👍🏽 and 👨‍💻 all match). Built from ranges because src/ is read-only
+#: and cannot pull a PyPI emoji package. Conservative: a pair of regional indicators (a flag) or a keycap is
+#: not matched, so those fail closed rather than queue an ambiguous reaction.
+_EMOJI_BASE = "\U0001f000-\U0001faff☀-➿⌀-⏿⬀-⯿←-⇿"
+_EMOJI_MOD = "️︎\U0001f3fb-\U0001f3ff"  # variation selectors + skin-tone modifiers
+_ZWJ = "‍"
+_SINGLE_EMOJI_RE = re.compile(
+    "[" + _EMOJI_BASE + "][" + _EMOJI_MOD + "]*(?:" + _ZWJ + "[" + _EMOJI_BASE + "][" + _EMOJI_MOD + "]*)*"
+)
+
+
+def is_single_emoji(value: str) -> bool:
+    """True when ``value`` is exactly one emoji grapheme and nothing else -- no text, no two emoji, no spaces.
+    Used where a source takes any emoji rather than a fixed offered set (Gmail): membership can't gate it, so
+    its shape is checked instead."""
+    return bool(_SINGLE_EMOJI_RE.fullmatch((value or "").strip()))
+
+
 def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "messenger") -> str:
     """Apply Scott's own add or removal of ``emoji`` to a stored reactions JSON string, local-first: the
     pill changes in Bento the instant he clicks, before the Messenger mirror confirms (batch 11). On add,

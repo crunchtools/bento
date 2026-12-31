@@ -555,3 +555,13 @@ test("labelIds: empty, missing, or malformed input is safe and never throws", ()
   // A cell with no hex is skipped; one with no labels maps to an empty array; null is skipped.
   assert.deepEqual(labelIds([null, { labels: ["^i"] }, { hex: "m1" }]), { m1: [] });
 });
+
+const { gmailCanReact } = require("../../extension/chrome/content.js");
+
+test("gmailCanReact: true only when the scope shows Gmail's Add-reaction button (a2850 S21)", () => {
+  const withButton = { querySelector: (sel) => (sel === 'button[aria-label="Add reaction"]' ? {} : null) };
+  const without = { querySelector: () => null };
+  assert.equal(gmailCanReact(withButton), true);
+  assert.equal(gmailCanReact(without), false); // group mail greys it -> no button -> B7 greyed
+  assert.equal(gmailCanReact(null), false); // a missing scope never throws
+});

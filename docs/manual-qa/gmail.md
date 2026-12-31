@@ -51,9 +51,10 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 ### B7: React (add, change, remove) (**write**)
 
-1. React to a message in Bento, change it to a different emoji, then remove it.
+1. On a one-to-one message, pick any emoji in Bento and react. Then try to change or remove it.
+2. Open a group message (more than one recipient) and look at its react control.
 
-**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in Gmail within seconds.
+**Pass when:** the reaction appears on that message in Bento at once and in Gmail within seconds, with any emoji you pick. Gmail reactions are **add-only**: Bento offers no change or remove once sent (it shows "Gmail can't remove a sent reaction"), which matches Gmail's own web client — record that as the limit, not a failure. On the group message Bento greys B7 with "Gmail doesn't allow reactions on this message". Whether add-only clears Gmail's B7 bar is Scott's call; record what you saw either way.
 
 ### B8: Open an attachment (**write**)
 

@@ -172,3 +172,20 @@ def test_preserve_own_reactions_lets_an_authoritative_clear_win() -> None:
     assert emoji.preserve_own_reactions(heart_only, '[{"emoji": "👍", "count": 1, "mine": true}]') == heart_only
     # Nothing owned before -> the scrape is returned unchanged.
     assert emoji.preserve_own_reactions('[{"emoji": "👍", "count": 1}]', "") == '[{"emoji": "👍", "count": 1}]'
+
+
+# ---- is_single_emoji (Gmail takes any one emoji, not a fixed offered set, a2850 S21) --------------
+
+
+def test_is_single_emoji_accepts_one_grapheme_and_rejects_the_rest() -> None:
+    # One pictograph, with or without a variation selector, a skin-tone modifier, or a ZWJ sequence.
+    assert emoji.is_single_emoji("👍")
+    assert emoji.is_single_emoji("❤️")
+    assert emoji.is_single_emoji("👍🏽")
+    assert emoji.is_single_emoji("👨‍💻")
+    assert emoji.is_single_emoji(" 😀 ")  # surrounding space is stripped
+    # Two emoji, text, a mix, or nothing all fail closed -- never queue an ambiguous Gmail reaction.
+    assert not emoji.is_single_emoji("👍😀")
+    assert not emoji.is_single_emoji("nope")
+    assert not emoji.is_single_emoji("👍 ok")
+    assert not emoji.is_single_emoji("")

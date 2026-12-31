@@ -488,6 +488,41 @@ function draftRequest(req, now) {
       });
     },
 
+    // Add an emoji reaction to one message. Gmail has no reaction API of its own: it sends a reaction as a
+    // reply-style message carrying the emoji, captured live (spec 003 §4, S21). Op 2 is that message -- the
+    // length-78 shape a reply uses, with [70] the emoji and [74]=4, Gmail's reaction marker; op 3 marks the
+    // thread (^io_re, ^io_fwd) over the parent. One POST, like a reply. There is NO remove op: Gmail offers
+    // none (clicking your own chip only re-syncs the view), so the server refuses a Gmail un-react; a remove
+    // inside Bento's undo window is a cancel before this ever runs. req: {thread, parent, emoji, from, name},
+    // ids decimal.
+
+    // GUESS (a2850): op 3's exact label nesting and the reaction message id were read from an elided capture;
+    // op 2's [70]/[74]/emoji are from the capture verbatim. The manual-QA B7 run confirms the whole shape.
+    react: function (req) {
+      var thread = nativeId("thread", req.thread);
+      var parent = nativeId("msg", req.parent);
+      var now = Date.now();
+      var number = BigInt(now).toString(36);
+      var nullArray = function (n) { return new Array(n).fill(null); };
+      var message = nullArray(78);
+      message[0] = "msg-a:r" + now;
+      message[1] = [1, req.from, req.name || ""].concat(nullArray(6), [req.from]);
+      message[6] = now;
+      message[8] = [null, [[0, req.emoji]], null, null, null, null, 1];
+      message[10] = ["^all", "^pfg", "^f_bt", "^f_btns", "^f_cl", "^i", "^u"];
+      message[15] = "<CA" + number + "-" + number + "@mail.gmail.com>";
+      message[17] = now;
+      message[70] = [req.emoji];
+      message[74] = 4;
+      message[77] = [];
+      var op2 = [2, [thread, [null, [[message], parent, 1, null, [now]]]]];
+      var op3 = [3, [thread, [null, null, null, null, null, null, [["^io_re", "^io_fwd"], [], [parent]]]]];
+      var payload = [null, [[op2, op3]], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
+      return post("s", payload).then(function (resp) {
+        return { status: resp.status, error: resp.error || "" };
+      });
+    },
+
     // Show Bento's changes in this tab. Gmail's page keeps its own copy of the mailbox and never
     // rereads a change this tab's session sent, and its Refresh fetches only new mail, so only a page
     // reload shows them. A hidden tab reloads when Scott next looks at it; a visible one reloads once

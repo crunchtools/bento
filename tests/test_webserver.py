@@ -1619,6 +1619,23 @@ def test_messenger_react_endpoint_queues_the_reaction(app: BentoApp) -> None:
     assert pending["source_message_id"] == "M55_m1"
 
 
+def test_gmail_react_endpoint_takes_any_emoji_and_refuses_a_remove(app: BentoApp) -> None:
+    # S21: Gmail accepts any single emoji (no fixed offered set) and is add-only -- a remove comes back 409.
+    store = app._store
+    store.upsert_messages(
+        "scott@gmail.com",
+        [webserver.IngestMessage(source="gmail", subject="hi", source_message_id="gm1", source_thread_id="t1")],
+    )
+    good = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄"})
+    assert app.handle("POST", "/api/messenger/react", None, good.encode()).status == 200
+    [pending] = store.pending_actions("scott@gmail.com")
+    assert pending["action"] == "react" and pending["emoji"] == "🦄"
+    remove = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄", "remove": True})
+    resp = app.handle("POST", "/api/messenger/react", None, remove.encode())
+    assert resp.status == 409
+    assert json.loads(resp.body)["error"] == "Gmail can't remove a sent reaction"
+
+
 def test_spam_report_action_is_accepted_only_for_an_e2ee_messenger_chat(app: BentoApp) -> None:
     store = app._store
     store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})
