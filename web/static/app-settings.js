@@ -325,6 +325,22 @@
     settingsForm.appendChild(connSet);
     populateConnectors(connBody, s);
 
+    // --- Source health (per source: tab state, freshness, work waiting, and the recovery controls) ---
+    const healthSet = el("fieldset", "bento-fieldset");
+    healthSet.appendChild(el("legend", null, "Source health"));
+    healthSet.appendChild(el("p", "bento-field__hint",
+      "Each source Bento reads through your browser: whether its tab is awake, when it last synced, and "
+        + "the controls to nudge it. A control a source doesn't allow is greyed with the reason."));
+    const healthStatus = el("div", "bento-settings__status");
+    healthStatus.setAttribute("aria-live", "polite");
+    const healthBody = el("div", "bento-source-health");
+    healthBody.setAttribute("aria-live", "polite");
+    healthBody.appendChild(el("p", "bento-field__hint", "Loading source health…"));
+    healthSet.appendChild(healthBody);
+    healthSet.appendChild(healthStatus);
+    settingsForm.appendChild(healthSet);
+    populateSourceHealth(healthBody, healthStatus);
+
     // AI models are configured per account now (Accounts → <name> → AI models), with the provider
     // fixed by the account: Red Hat on Vertex, personal on OpenRouter. There is no global model picker.
 
@@ -621,6 +637,133 @@
     renderAccountDetail(account);
     openOverlay(accountDetailView, accountDetailPanel);
   }
+
+  // --- Source health panel -------------------------------------------------
+  // The recovery controls, in server action order. Each is greyed by the SAME descriptor-driven policy
+  // the server enforces (sourceControlReason mirrors _control_refusal), so a forbidden control is never
+  // POSTed and shows its reason; the allowed ones POST to /api/sources/<id>/control (spec 003 S9a/D3).
+  const SOURCE_CONTROLS = [
+    ["read_now", "Read now"], ["wake", "Wake"], ["reattach", "Re-attach"],
+    ["open_tab", "Open a tab"], ["close_duplicates", "Close duplicates"],
+  ];
+
+  // A health time as local time, "never" when empty/unparseable.
+  function sourceHealthTime(iso) {
+    if (!iso) return "never";
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? "never"
+      : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  }
+
+  // Plain words for a tab state / sign-in state, so no raw code reaches the card.
+  function sourceTabStateLabel(state) {
+    const words = {
+      awake: "open and awake", asleep: "asleep", frozen: "frozen", closed: "closed",
+      absent: "no tab open", silent: "open but not answering", refused: "refused to load",
+    };
+    return words[state] || "unknown";
+  }
+  function sourceSignInLabel(state) { return state === "yes" ? "yes" : state === "no" ? "no" : "unknown"; }
+
+  // POST one control; on 200 a brief ok, on non-200 the server's own {error} (so a 409 shows the policy
+  // reason even if the UI were bypassed). fetch directly, not postJSON2, so the error body is read.
+  function postSourceControl(accountId, action, statusEl) {
+    fetch("/api/sources/" + encodeURIComponent(accountId) + "/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ action: action }),
+    }).then(function (resp) {
+      // The endpoint always answers JSON: 200 {ok} or 409 {error} (its policy reason).
+      return resp.json().then(function (reply) {
+        if (resp.ok) showSettingsStatus(statusEl, "success", "Done.");
+        else showSettingsStatus(statusEl, "danger", (reply && reply.error) || ("Couldn't do that (HTTP " + resp.status + ")."));
+      });
+    }).catch(function (err) {
+      console.warn("Bento: source control failed", err);
+      showSettingsStatus(statusEl, "danger", "Couldn't reach Bento.");
+    });
+  }
+
+  // One health row as a card: plain-words state, then the controls (forbidden ones greyed with reason).
+  function sourceHealthCard(row, descriptor, accountId, statusEl) {
+    const card = el("div", "bento-source-health__card");
+    card.appendChild(el("h4", "bento-source-health__title", (descriptor && descriptor.label) || row.driver || "Source"));
+    card.appendChild(el("p", "bento-field__hint", "Tab: " + sourceTabStateLabel(row.tab_state)));
+    card.appendChild(el("p", "bento-field__hint", "Signed in: " + sourceSignInLabel(row.signed_in)));
+    card.appendChild(el("p", "bento-field__hint",
+      "Last read " + sourceHealthTime(row.last_read_at) + " · last stored " + sourceHealthTime(row.last_stored_at)));
+    card.appendChild(el("p", "bento-field__hint",
+      "Waiting: " + (row.queued || 0) + " queued · " + (row.held || 0) + " held · " + (row.failed || 0) + " failed"));
+    if (row.quiet) card.appendChild(el("p", "bento-source-health__quiet", "No sync in a while"));
+    const openLabel = openStateLabel(
+      row.open_state, row.open_attempts, descriptor && descriptor.recovery && descriptor.recovery.open_cap);
+    if (openLabel) card.appendChild(el("p", "bento-field__hint", openLabel));
+    if (row.last_error) card.appendChild(el("p", "bento-source-health__error", row.last_error));
+
+    const controls = el("div", "bento-source-health__controls");
+    SOURCE_CONTROLS.forEach(function (pair) {
+      const action = pair[0];
+      const btn = el("button", "pf-v6-c-button pf-m-secondary pf-m-small");
+      btn.type = "button";
+      btn.appendChild(el("span", "pf-v6-c-button__text", pair[1]));
+      const reason = sourceControlReason(action, descriptor, row.url_key);
+      if (reason || accountId == null) {
+        btn.disabled = true;
+        btn.title = reason || "No account known for this source yet";
+      } else {
+        btn.addEventListener("click", function () { postSourceControl(accountId, action, statusEl); });
+      }
+      controls.appendChild(btn);
+    });
+    card.appendChild(controls);
+    return card;
+  }
+
+  // Fetch the descriptors, health view and accounts, then render one card per health row: descriptors
+  // carry the policy + labels, accounts map a row's address → accounts.id for the control POST. A failure
+  // shows a one-line hint. `fixtures` lets a test supply the three lists directly, skipping the fetch.
+  async function populateSourceHealth(container, statusEl, fixtures) {
+    let descriptors;
+    let health;
+    let accounts;
+    if (fixtures) {
+      descriptors = fixtures.descriptors || [];
+      health = fixtures.health || [];
+      accounts = fixtures.accounts || [];
+    } else {
+      try {
+        const [sources, healthView, accts] = await Promise.all([
+          getJSON("/api/sources"), getJSON("/api/sources/health"), getJSON("/api/accounts"),
+        ]);
+        descriptors = (sources && sources.sources) || [];
+        health = (healthView && healthView.health) || [];
+        accounts = (accts && accts.accounts) || [];
+      } catch (err) {
+        console.warn("Bento: source health unavailable", err);
+        container.textContent = "";
+        container.appendChild(el("p", "bento-field__hint", "Couldn't load source health."));
+        return;
+      }
+    }
+    container.textContent = "";
+    if (!health.length) {
+      container.appendChild(el("p", "bento-field__hint", "No sources reporting yet."));
+      return;
+    }
+    const byDriver = {};
+    descriptors.forEach(function (d) { byDriver[d.id] = d; });
+    const idByAddress = {};
+    accounts.forEach(function (a) { idByAddress[a.address] = a.id; });
+    health.forEach(function (row) {
+      const id = row.account ? idByAddress[row.account] : null;
+      container.appendChild(sourceHealthCard(row, byDriver[row.driver] || null, id == null ? null : id, statusEl));
+    });
+  }
+
+// Test-only surface (node), same guard as app-settings-detail.js.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { populateSourceHealth };
+}
 
   // Build the per-account detail form: editable display name, colour, enabled; a 3-mode Lookback
   // control; a read-only model-routing line; a Resync button; and clearly-inert placeholders for

@@ -33,6 +33,99 @@
       + ((account && account.url_example) || "its page") + ".";
   }
 
+  // Source descriptors (GET /api/sources), fetched once and cached for the page. The account detail
+  // reads mirror_setting / mirror_actions / label from them, never a source name (spec 003 unified path).
+  let bentoSourceDescriptors = null;
+  function loadSourceDescriptor(driver) {
+    const all = bentoSourceDescriptors
+      ? Promise.resolve(bentoSourceDescriptors)
+      : getJSON("/api/sources").then(function (data) {
+          bentoSourceDescriptors = (data && data.sources) || [];
+          return bentoSourceDescriptors;
+        });
+    // Let a fetch failure propagate so the caller can show an unavailable state, instead of swallowing
+    // it to null (which would read as "this source has no toggle" and leave the user no reason why).
+    return all.then(function (list) {
+      return (list || []).filter(function (d) { return d.id === driver; })[0] || null;
+    });
+  }
+
+  // The per-driver "mirror archive & read" toggle, for any source whose descriptor declares a
+  // mirror_setting AND mirrored actions (Google Messages, Messenger). Gmail keeps its own @-label block;
+  // Slack/LinkedIn get nothing. Three states map to settings[key] {enabled, dry_run}: Off / Dry run / On.
+  // Dry run PROBES the control it would click without clicking; On clicks for real; a bin archives at the
+  // source, never deletes. Appended into `anchor` so an async descriptor fetch keeps it in render order.
+  function renderMirrorToggle(anchor, descriptor, account, status) {
+    const key = mirrorToggleSetting(descriptor);
+    if (!key) return;
+    const mirSet = el("fieldset", "bento-fieldset");
+    mirSet.appendChild(el("legend", null, "Mirror archive & read to " + descriptor.label));
+    mirSet.appendChild(el("p", "bento-field__hint",
+      "When you archive, bin or mark a conversation read in Bento, do the same in the " + descriptor.label
+        + " tab you have open. Binning archives there — it never deletes, and never sends. Dry run only "
+        + "finds and reports the control it would click, so the selectors can be checked before any real click."));
+    const mirField = el("div", "bento-field");
+    const mirLabel = el("label", null, "Mode");
+    mirLabel.setAttribute("for", "acct-detail-mirror");
+    mirField.appendChild(mirLabel);
+    const mirCtl = el("span", "pf-v6-c-form-control");
+    const mirSel = el("select");
+    mirSel.id = "acct-detail-mirror";
+    [["off", "Off"], ["dry", "Dry run"], ["on", "On"]].forEach(function (pair) {
+      const opt = el("option", null, pair[1]);
+      opt.value = pair[0];
+      mirSel.appendChild(opt);
+    });
+    mirCtl.appendChild(mirSel);
+    mirField.appendChild(mirCtl);
+    mirSet.appendChild(mirField);
+    mirSel.value = mirrorSelection((appSettings && appSettings[key]) || { enabled: false, dry_run: true });
+    mirSel.addEventListener("change", function () {
+      const body = {}; // computed keys are avoided elsewhere in this file (see saveRole)
+      body[key] = mirrorTristate(mirSel.value);
+      patchSettings(body, status);
+    });
+
+    // Recent dry-run probes, only for a driver whose server exposes a log. A display concern, so a small
+    // driver->endpoint map is acceptable; Messenger has no such endpoint yet, so its toggle shows no log.
+    const logEndpoints = { messages: "/api/messages-mirror/recent" };
+    const logUrl = logEndpoints[descriptor.id];
+    if (logUrl) {
+      const msgRecent = el("div", "bento-label-mirror-log");
+      mirSet.appendChild(msgRecent);
+      getJSON(logUrl + "?account=" + encodeURIComponent(account.address))
+        .then(function (data) {
+          const rows = (data && data.recent) || [];
+          msgRecent.textContent = "";
+          if (!rows.length) {
+            msgRecent.appendChild(el("p", "bento-field__hint",
+              "No dry-run probes yet — turn on Dry run, then archive or bin a text and this shows the "
+                + "control it would click."));
+            return;
+          }
+          msgRecent.appendChild(el("p", "bento-field__hint", "Recently it would click:"));
+          const ul = el("ul", "bento-label-mirror-log__list");
+          rows.forEach(function (r) {
+            const p = r.probe || {};
+            const subj = r.subject || "(conversation)";
+            let what;
+            if (p.verb) {
+              what = "would " + (p.verb === "archive" ? "archive" : p.verb === "read" ? "mark read" : "mark unread")
+                + (p.role ? " (a " + p.role + ")" : "");
+            } else if (p.found) {
+              what = "found a control that is NOT on the allow-list — refused, won't click";
+            } else {
+              what = "no matching control found";
+            }
+            ul.appendChild(el("li", null, what + " — " + subj));
+          });
+          msgRecent.appendChild(ul);
+        })
+        .catch(function (err) { console.warn("Bento: mirror log fetch failed", err); /* non-fatal: informational */ });
+    }
+    anchor.appendChild(mirSet);
+  }
+
   function renderAccountDetail(account) {
     accountDetailForm.textContent = "";
     accountDetailForm.onsubmit = function (e) { e.preventDefault(); };
@@ -402,79 +495,21 @@
       accountDetailForm.appendChild(mirSet);
     }
 
-    // --- Mirror archive/read back to Google Messages (spec 002 step 3) ---
-    // Only for the single Messages account. Three states map to settings.messages_mirror
-    // {enabled, dry_run}: Off / Dry run / On. Dry run PROBES the control it would click (reporting its
-    // role and allow-listed label match) without clicking; On clicks for real. A Bento trash archives
-    // in Messages, never deletes.
-    if (account.kind === "messages") {
-      const msgSet = el("fieldset", "bento-fieldset");
-      msgSet.appendChild(el("legend", null, "Mirror archive & read to Google Messages"));
-      msgSet.appendChild(el("p", "bento-field__hint",
-        "When you archive, bin or mark a text conversation read in Bento, do the same in the Google "
-          + "Messages tab you have open. Binning archives in Messages — it never deletes, and never sends. "
-          + "Dry run only finds and reports the control it would click, so the selectors can be checked "
-          + "before any real click."));
-      const msgField = el("div", "bento-field");
-      const msgLabel = el("label", null, "Mode");
-      msgLabel.setAttribute("for", "acct-detail-messages-mirror");
-      msgField.appendChild(msgLabel);
-      const msgCtl = el("span", "pf-v6-c-form-control");
-      const msgSel = el("select");
-      msgSel.id = "acct-detail-messages-mirror";
-      [["off", "Off"], ["dry", "Dry run"], ["on", "On"]].forEach(function (pair) {
-        const opt = el("option", null, pair[1]);
-        opt.value = pair[0];
-        msgSel.appendChild(opt);
+    // --- Mirror archive & read back to the source's own controls (spec 003 S9a/D2) ---
+    // Descriptor-driven, replacing the old Messages-only gate: the toggle renders for any driver whose
+    // descriptor declares a mirror_setting AND mirrored actions. An anchor keeps it in render order while
+    // the descriptor fetch resolves (Gmail's own @-label block above is untouched).
+    const mirrorAnchor = el("div");
+    accountDetailForm.appendChild(mirrorAnchor);
+    loadSourceDescriptor(account.driver || account.kind)
+      .then(function (descriptor) { renderMirrorToggle(mirrorAnchor, descriptor, account, status); })
+      .catch(function (err) {
+        console.warn("Bento: /api/sources fetch failed", err);
+        mirrorAnchor.textContent = "";
+        mirrorAnchor.appendChild(
+          el("p", "bento-field__hint", "Mirror settings unavailable — couldn't load source descriptors."),
+        );
       });
-      msgCtl.appendChild(msgSel);
-      msgField.appendChild(msgCtl);
-      msgSet.appendChild(msgField);
-
-      const mm = (appSettings && appSettings.messages_mirror) || { enabled: false, dry_run: true };
-      msgSel.value = !mm.enabled ? "off" : (mm.dry_run === false ? "on" : "dry");
-      msgSel.addEventListener("change", function () {
-        const v = msgSel.value;
-        const cfg = v === "off" ? { enabled: false, dry_run: true }
-          : v === "on" ? { enabled: true, dry_run: false }
-          : { enabled: true, dry_run: true };
-        patchSettings({ messages_mirror: cfg }, status);
-      });
-
-      // Recent dry-run probes, so Scott can see what On would click before flipping it.
-      const msgRecent = el("div", "bento-label-mirror-log");
-      msgSet.appendChild(msgRecent);
-      getJSON("/api/messages-mirror/recent?account=" + encodeURIComponent(account.address))
-        .then(function (data) {
-          const rows = (data && data.recent) || [];
-          msgRecent.textContent = "";
-          if (!rows.length) {
-            msgRecent.appendChild(el("p", "bento-field__hint",
-              "No dry-run probes yet — turn on Dry run, then archive or bin a text and this shows the "
-                + "control it would click."));
-            return;
-          }
-          msgRecent.appendChild(el("p", "bento-field__hint", "Recently it would click:"));
-          const ul = el("ul", "bento-label-mirror-log__list");
-          rows.forEach(function (r) {
-            const p = r.probe || {};
-            const subj = r.subject || "(conversation)";
-            let what;
-            if (p.verb) {
-              what = "would " + (p.verb === "archive" ? "archive" : p.verb === "read" ? "mark read" : "mark unread")
-                + (p.role ? " (a " + p.role + ")" : "");
-            } else if (p.found) {
-              what = "found a control that is NOT on the allow-list — refused, won't click";
-            } else {
-              what = "no matching control found";
-            }
-            ul.appendChild(el("li", null, what + " — " + subj));
-          });
-          msgRecent.appendChild(ul);
-        })
-        .catch(function (err) { console.warn("Bento: messages-mirror log fetch failed", err); /* non-fatal: informational */ });
-      accountDetailForm.appendChild(msgSet);
-    }
 
     // --- Actions: Resync now ---
     const actSet = el("fieldset", "bento-fieldset");
@@ -733,6 +768,6 @@
 
 // Test-only surface (node), same guard as app-texts.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { accountSourceView, accountUrlPayload, accountUrlError };
+  module.exports = { accountSourceView, accountUrlPayload, accountUrlError, renderMirrorToggle };
 }
 

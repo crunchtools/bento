@@ -347,6 +347,49 @@ function bentoControlReason(source, control, messageId, sms) {
     : "Bento has only a preview of this text so far";
 }
 
+// Why the source-health recovery policy forbids a control, or "" when it is allowed. Mirrors the
+// server's _control_refusal EXACTLY (spec 003 §3.6) so the Settings panel greys the same controls the
+// server would 409: descriptor-driven, never a source name. `read_now`/`reattach` are always allowed;
+// `wake`/`close_duplicates`/`open_tab` each read a recovery field, and `open_tab` also needs a learned URL.
+function bentoSourceControlReason(action, descriptor, urlKey) {
+  const rec = (descriptor && descriptor.recovery) || {};
+  const label = (descriptor && descriptor.label) || "This source";
+  if (action === "open_tab" && !urlKey) return "this account is still learning its URL";
+  if (action === "wake" && rec.wake_tries === 0) return label + " tabs are never reloaded";
+  if (action === "close_duplicates" && rec.reattach_only) return label + " must never have a second tab";
+  if (action === "open_tab" && !rec.open_tab) return label + " is never opened by Bento";
+  return "";
+}
+
+// A health row's open state in plain words, or "" when there is nothing to say. `open_cap` is the
+// descriptor's auto-open cap, so "attempt N of M" reads from the declaration, not a literal.
+function bentoOpenStateLabel(openState, openAttempts, openCap) {
+  if (openState !== "gave_up" && openState !== "waiting") return "";
+  const attempt = openCap ? " (attempt " + (openAttempts || 0) + " of " + openCap + ")" : "";
+  return (openState === "gave_up" ? "gave up, click to open" : "waiting to open") + attempt;
+}
+
+// The settings key for a source's per-driver mirror toggle, or "" when it has none. A toggle renders
+// only when the descriptor declares BOTH a mirror_setting and mirrored actions (Google Messages,
+// Messenger today): Gmail has a mirror_setting but no mirror_actions (its own @-label block), and
+// Slack/LinkedIn declare no mirror_setting. Descriptor-driven, never a source name (spec 003, D2).
+function bentoMirrorToggleSetting(descriptor) {
+  if (!descriptor || !descriptor.mirror_setting) return "";
+  return (descriptor.mirror_actions || []).length ? descriptor.mirror_setting : "";
+}
+
+// The three-state {enabled, dry_run} mirror config for an Off/Dry run/On selection, and the inverse.
+// Shared by every native-mirror toggle so the mapping lives once (Gmail, Messages, Messenger).
+function bentoMirrorTristate(value) {
+  if (value === "off") return { enabled: false, dry_run: true };
+  if (value === "on") return { enabled: true, dry_run: false };
+  return { enabled: true, dry_run: true };
+}
+function bentoMirrorSelection(cfg) {
+  const m = cfg || {};
+  return !m.enabled ? "off" : (m.dry_run === false ? "on" : "dry");
+}
+
 // The human label for an account kind, shown in Settings and the connectors list.
 function bentoAccountKindLabel(kind) {
   if (kind === "slack") return "Slack";
@@ -417,6 +460,11 @@ if (typeof module !== "undefined" && module.exports) {
     isChatSource: bentoIsChatSource,
     sourceCanSend: bentoSourceCanSend,
     controlReason: bentoControlReason,
+    sourceControlReason: bentoSourceControlReason,
+    openStateLabel: bentoOpenStateLabel,
+    mirrorToggleSetting: bentoMirrorToggleSetting,
+    mirrorTristate: bentoMirrorTristate,
+    mirrorSelection: bentoMirrorSelection,
     accountKindLabel: bentoAccountKindLabel,
     deleteControl: bentoDeleteControl,
     mirrorOn: bentoMirrorOn,

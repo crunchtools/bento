@@ -346,6 +346,18 @@ def test_wake_is_forbidden_for_messages(app: BentoApp) -> None:
     assert _wait(app)["control"] == []  # the refusal parked nothing
 
 
+def test_open_tab_and_close_duplicates_forbidden_for_messages(app: BentoApp) -> None:
+    # Defense in depth: Google Messages is reattach-only and never opened by Bento, so the server
+    # refuses open_tab AND close_duplicates with a reason (409) even if the UI greying were bypassed.
+    app._store.upsert_account("messages", "msgs@example.com")
+    account_id = app._store.get_account("msgs@example.com").id
+    for action in ("open_tab", "close_duplicates"):
+        r = _control(app, account_id, action)
+        assert r.status == 409, action
+        assert json.loads(r.body)["error"], action  # a terse reason string
+    assert _wait(app)["control"] == []  # neither refusal parked anything
+
+
 def test_open_tab_refused_while_learning_url(app: BentoApp) -> None:
     # A gmail account whose url is still '' is not opened: Bento does not know its page yet.
     app._store.upsert_account("gmail", "you@example.com")

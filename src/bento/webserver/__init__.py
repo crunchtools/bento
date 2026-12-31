@@ -29,10 +29,19 @@ Routes:
   PATCH  /api/accounts/<id>      edit an account, or approve/dismiss a pending one
   DELETE /api/accounts/<id>      delete an account and everything Bento holds for it
   POST /api/messages/<id>/labels apply a manual label change to one message
-  GET  /api/settings             the stored settings object
+  GET  /api/settings             the stored settings object. The native-mirror keys share one
+                                 {enabled, dry_run} contract: ``messages_mirror`` and
+                                 ``messenger_mirror`` (both default enabled=false, dry_run=true) and
+                                 ``gmail_label_mirror`` -- Off (enabled=false) keeps the action
+                                 Bento-local; Dry run (enabled=true, dry_run=true) probes the control
+                                 it would drive without acting; On (enabled=true, dry_run=false)
+                                 mirrors to the source for real
   POST /api/settings             merge a partial settings object and persist it
-  GET  /api/sources              the source descriptors: id, label, URL pattern, capability
-                                 tiers and recovery policy -- declaration only, no account data
+  GET  /api/sources              the source descriptors: id, label, URL pattern, capability tiers,
+                                 recovery policy, and the native-mirror fields ``mirror_setting``
+                                 (the settings key this source's mirror rides, null when it has none)
+                                 and ``mirror_actions`` (the actions it mirrors to its own controls,
+                                 [] when none) -- declaration only, no account data
   GET  /api/recipients           ?source=&account=&q= -> {"recipients": [{name, thread_id}, ...]}:
                                  known conversations for a new-message picker on a chat source. An
                                  unknown source, or one with no picker, returns an empty list

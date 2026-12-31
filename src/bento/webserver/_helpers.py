@@ -327,6 +327,14 @@ def _validate_settings_partial(partial: dict[str, object]) -> str | None:  # noq
         for key in ("enabled", "dry_run"):
             if key in messages_mirror and not isinstance(messages_mirror[key], bool):
                 return f"messages_mirror.{key} must be a boolean"
+    # messenger_mirror shares messages_mirror's optional {enabled, dry_run} boolean shape (S9a/D1).
+    messenger_mirror = partial.get("messenger_mirror")
+    if messenger_mirror is not None:
+        if not isinstance(messenger_mirror, dict):
+            return "messenger_mirror must be an object"
+        for key in ("enabled", "dry_run"):
+            if key in messenger_mirror and not isinstance(messenger_mirror[key], bool):
+                return f"messenger_mirror.{key} must be a boolean"
     return None
 
 
