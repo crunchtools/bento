@@ -20,7 +20,7 @@ const FIXTURE = {
   slack: { id: "slack", label: "Slack", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
   messages: { id: "messages", label: "Google Messages", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
   messenger: { id: "messenger", label: "Messenger", requires_picker: true, picker_new_from_search: true, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
-  linkedin: { id: "linkedin", label: "LinkedIn", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "native" }, reasons: { new_message: "open the conversation in LinkedIn first, then reply" } },
+  linkedin: { id: "linkedin", label: "LinkedIn", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
   readonly: { id: "readonly", label: "Read-only", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "n/a" }, reasons: { new_message: "this source can't start a message" } },
 };
 _setSources(FIXTURE);
