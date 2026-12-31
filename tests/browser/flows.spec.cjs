@@ -1574,13 +1574,58 @@ test("flow 20: starring refreshes the sidebar's Starred count from the server (a
   await expect(starredNav).toContainText(/\d/);
 });
 
-// a2875 part 2: Slack exposes who reacted, so hovering a reaction names them. The seed puts a reaction
-// with reactors on the Slack DM; the reaction pill renders outside the collapsible body, so it shows
-// even on a collapsed older card.
-test("flow 21: hovering a Slack reaction names who reacted (a2875)", async ({ page }) => {
+// a2875/a2895: Slack exposes who reacted. The reactions on a message fold into ONE cluster tucked over the
+// card's bottom-right corner; clicking it opens a panel that names who reacted (the names kept from #174).
+// The cluster renders outside the collapsible body, so it shows even on a collapsed older card. The cluster
+// never toggles a reaction.
+test("flow 21: clicking the reactions cluster shows who reacted (a2875/a2895)", async ({ page }) => {
   await openThreadMatching(page, /ping on the thing|on it, sending/i);
-  const pill = page.locator("#detail-view .bento-reaction[title]").first();
-  await expect(pill).toBeVisible();
-  await expect(pill).toHaveAttribute("title", /June Parrish/);
-  await expect(pill).toHaveAttribute("title", /reacted/);
+  const cluster = page.locator('#detail-view .bento-reaction[aria-label="Show who reacted"]').first();
+  await expect(cluster).toBeVisible();
+  // The seed's reaction has a count of 2 (June Parrish and Test), so the cluster carries the combined count.
+  await expect(cluster).toContainText("2");
+  await cluster.click();
+  const panel = page.locator("#detail-view .bento-reactdetail").first();
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("June Parrish");
+});
+
+// a2895 phone width: the reaction gestures a thumb uses. A short tap on the cluster shows who reacted; a long
+// press (500ms) on a message opens the React menu; a touch that moves (a scroll) never opens it. The cluster
+// still never toggles a reaction.
+test.describe("reactions on a phone", () => {
+  test.use({ viewport: { width: 390, height: 780 }, hasTouch: true });
+  test("flow 26: a tap on the cluster shows who reacted, scrolling never reacts, a long press opens React (a2895)", async ({ page }) => {
+    await openThreadMatching(page, /ping on the thing|on it, sending/i);
+    const reactMenu = page.locator("#detail-view .bento-msg__react .bento-overflow__menu").first();
+    const panel = page.locator("#detail-view .bento-reactdetail").first();
+    await expect(reactMenu).toBeHidden();
+
+    // A short tap on the cluster shows who reacted (the open/close toggle and no-POST are the unit test's job).
+    const cluster = page.locator('#detail-view .bento-reaction[aria-label="Show who reacted"]').first();
+    await cluster.tap();
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText("June Parrish");
+
+    // A touch that begins on a message and then MOVES is a scroll: the long press is cancelled, React stays shut.
+    await page.evaluate(() => {
+      const card = document.querySelector("#detail-view .bento-msg");
+      const start = new Touch({ identifier: 1, target: card, clientX: 20, clientY: 120 });
+      card.dispatchEvent(new TouchEvent("touchstart", { touches: [start], cancelable: true, bubbles: true }));
+      const moved = new Touch({ identifier: 1, target: card, clientX: 20, clientY: 40 });
+      card.dispatchEvent(new TouchEvent("touchmove", { touches: [moved], cancelable: true, bubbles: true }));
+      const ended = new Touch({ identifier: 1, target: card, clientX: 20, clientY: 40 });
+      card.dispatchEvent(new TouchEvent("touchend", { touches: [], changedTouches: [ended], cancelable: true, bubbles: true }));
+    });
+    await page.waitForTimeout(700);
+    await expect(reactMenu).toBeHidden();
+
+    // A touch held still for 500ms is a long press: the React menu opens (done last, as the hold leaves no touchend).
+    await page.evaluate(() => {
+      const card = document.querySelector("#detail-view .bento-msg");
+      const start = new Touch({ identifier: 2, target: card, clientX: 20, clientY: 120 });
+      card.dispatchEvent(new TouchEvent("touchstart", { touches: [start], cancelable: true, bubbles: true }));
+    });
+    await expect(reactMenu).toBeVisible();
+  });
 });

@@ -8,12 +8,16 @@
 // new/changed rows to the worker, which does the actual ingest POST so
 // host_permissions bypass page CORS.
 //
-// The long-poll to GET /api/sync/wait is held HERE, in the content script,
-// rather than in the service worker: a persistent open Gmail/Slack tab stays
-// alive, whereas Chrome suspends the MV3 worker, which left the container
-// believing no browser was connected. host_permissions includes
-// http://127.0.0.1:8765/* so this cross-origin GET is allowed from the content
-// script.
+// The long-poll loop to GET /api/sync/wait is DRIVEN here, in the content script:
+// a persistent open tab stays alive and re-opens the poll each cycle, whereas a
+// worker that both held and re-opened the poll would be suspended between cycles,
+// leaving the container believing no browser was connected. But the loopback
+// FETCH itself no longer runs from the page. Chrome's Local Network Access block
+// stops a content script on a public site (linkedin.com) from reaching 127.0.0.1
+// at all, so each loopback request is proxied through the service worker, which
+// holds host_permissions for http://127.0.0.1:8765/* and is exempt from the gate
+// (see syncFetch below and the BENTO_LOOPBACK handler in background.js). The
+// worker only holds one wait at a time; the still-alive tab re-asks for the next.
 //
 // It reads your own data with your own logged-in session, read-only, and your credentials never
 // leave the page. Mostly that means scraping what the page already rendered. Where a backfill needs
@@ -224,6 +228,63 @@ function isContextInvalidated(err) {
   return /extension context invalidated/i.test(String((err && err.message) || err || ""));
 }
 
+// --- Loopback fetch, worker-proxied -------------------------------------------------------------
+// Chrome's Local Network Access block stops a content script running on a public site (linkedin.com)
+// from reaching 127.0.0.1, so the sync long-poll and its ack can no longer fetch Bento from the page.
+// syncFetch tries the page's own fetch first, and the first time Chrome refuses it, falls back to the
+// service worker (which holds host_permissions for the loopback origin and is not subject to the gate)
+// and STICKS with the worker for every later call -- re-trying the page fetch would only re-pay the
+// refusal each cycle. These are module-scope (not in the IIFE) so node:test can cover them.
+
+// Once a page-side loopback fetch has been refused, every later one goes via the worker.
+var loopbackViaWorker = false;
+
+// A minimal Response stand-in built from the worker's {status, body} reply: enough for the long-poll's
+// res.status, res.ok, res.json() and res.text(). json() on an empty body yields null, matching a
+// server that answered 204/empty rather than throwing.
+function loopbackResponse(status, body) {
+  return {
+    status: status,
+    ok: status >= 200 && status < 300,
+    json: function () { return Promise.resolve(JSON.parse(body && body.length ? body : "null")); },
+    text: function () { return Promise.resolve(body || ""); },
+  };
+}
+
+// Ask the service worker to fetch a Bento loopback URL on our behalf and wrap its {status, body} reply.
+// Rejects on a dead channel or an orphaned context (so the caller's context-invalidated / network-error
+// handling still fires) and on a worker-side fetch failure (relayed as {error}).
+function workerFetch(url, opts) {
+  return new Promise(function (resolve, reject) {
+    var msg = { type: "BENTO_LOOPBACK", url: url, method: (opts && opts.method) || "GET" };
+    try {
+      chrome.runtime.sendMessage(msg, function (reply) {
+        var lastErr = chrome.runtime.lastError;
+        if (lastErr) { reject(new Error(lastErr.message || "worker loopback channel lost")); return; }
+        if (!reply) { reject(new Error("worker loopback: no reply")); return; }
+        if (reply.error) { reject(new Error(reply.error)); return; }
+        resolve(loopbackResponse(reply.status, reply.body));
+      });
+    } catch (e) {
+      // sendMessage throws synchronously when the extension context is gone: surface it so the caller
+      // recognises the orphan and shuts down rather than backing off and retrying forever.
+      reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+// Fetch a Bento loopback URL, page-first then worker-sticky. An HTTP error (e.g. 426) comes back as a
+// real Response and must NOT trip the fallback -- only a network-level rejection (Local Network Access
+// refusal, Bento down) does. An orphaned context is re-thrown so the caller shuts the poll down.
+function syncFetch(url, opts) {
+  if (loopbackViaWorker) return workerFetch(url, opts);
+  return fetch(url, opts).catch(function (err) {
+    if (isContextInvalidated(err)) throw err;
+    loopbackViaWorker = true;
+    return workerFetch(url, opts);
+  });
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isContextInvalidated: isContextInvalidated,
@@ -236,6 +297,12 @@ if (typeof module !== "undefined" && module.exports) {
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
     enrichPhotos: enrichPhotos,
+    syncFetch: syncFetch,
+    workerFetch: workerFetch,
+    loopbackResponse: loopbackResponse,
+    // Test hooks: inspect and reset the module-scope stickiness between cases.
+    _loopbackViaWorker: function () { return loopbackViaWorker; },
+    _resetLoopback: function () { loopbackViaWorker = false; },
   };
 }
 

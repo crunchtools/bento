@@ -1842,6 +1842,95 @@ def test_snooze_endpoint_queues_gmail_snooze(app: BentoApp) -> None:
     assert (action["action"], action["wake_at"]) == ("snooze", "2099-01-04T08:00:00+00:00")
 
 
+def _chat_thread(app: BentoApp, thread_id: str, source: str) -> str:
+    """Seed one chat-source conversation (slack/messenger/linkedin/messages) in the inbox, keyed by a
+    source-prefixed Bento thread id so the snooze source archive/unarchive finds it."""
+    store = app._store
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="x", source_message_id="x1", source_thread_id="X")],
+    )
+    store._conn.execute(
+        "UPDATE messages SET thread_id = ?, source = ?, in_inbox = 1, inbox_reason = 'test'",
+        (thread_id, source),
+    )
+    store._conn.commit()
+    return thread_id
+
+
+def _thread_in_inbox(app: BentoApp, thread_id: str) -> bool:
+    row = app._store._conn.execute("SELECT MAX(in_inbox) FROM messages WHERE thread_id = ?", (thread_id,)).fetchone()
+    return bool(row[0])
+
+
+def _snooze(app: BentoApp, thread_id: str, until: str) -> int:
+    body = json.dumps({"thread_ids": [thread_id], "until": until}).encode()
+    return json.loads(app.handle("POST", "/api/snooze", None, body).body)["applied"]
+
+
+def test_snooze_archives_a_non_gmail_thread_at_the_source(app: BentoApp) -> None:
+    store = app._store
+    tid = _chat_thread(app, "linkedin:L1", "linkedin")
+    assert _snooze(app, tid, "2099-01-04T08:00:00+00:00") == 1
+    assert not _thread_in_inbox(app, tid)  # archived where it lives while it sleeps
+    rows = store._conn.execute(
+        "SELECT action, state FROM actions WHERE thread_id = ? AND actor = 'snooze'", (tid,)
+    ).fetchall()
+    assert [(r["action"], r["state"]) for r in rows] == [("archive", "queued")]
+
+
+def test_unsnooze_unarchives_a_non_gmail_thread_at_the_source(app: BentoApp) -> None:
+    store = app._store
+    tid = _chat_thread(app, "linkedin:L2", "linkedin")
+    assert _snooze(app, tid, "2099-01-04T08:00:00+00:00") == 1
+    assert _snooze(app, tid, "") == 1  # unsnooze
+    assert _thread_in_inbox(app, tid)  # unarchived at the source, back in the inbox
+    actions = [
+        str(r["action"])
+        for r in store._conn.execute(
+            "SELECT action FROM actions WHERE thread_id = ? AND actor = 'snooze' ORDER BY id", (tid,)
+        )
+    ]
+    assert actions == ["archive", "unarchive"]
+
+
+def test_a_due_source_snooze_wakes_on_a_thread_list_read(app: BentoApp) -> None:
+    store = app._store
+    tid = _chat_thread(app, "linkedin:L3", "linkedin")
+    assert _snooze(app, tid, "2099-01-04T08:00:00+00:00") == 1
+    assert not _thread_in_inbox(app, tid)
+    store._conn.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    app.handle("GET", "/api/threads", None, b"")  # a plain list read wakes it
+    assert _thread_in_inbox(app, tid)
+    assert store.snoozed_until(tid) == ""
+
+
+def test_a_due_source_snooze_wakes_on_the_pending_accounts_poll(app: BentoApp) -> None:
+    store = app._store
+    tid = _chat_thread(app, "linkedin:L4", "linkedin")
+    assert _snooze(app, tid, "2099-01-04T08:00:00+00:00") == 1
+    store._conn.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    app.handle("GET", "/api/actions/pending-accounts", None, b"")  # the extension's poll wakes it
+    assert _thread_in_inbox(app, tid)
+    assert store.snoozed_until(tid) == ""
+
+
+def test_snooze_does_not_archive_a_gmail_thread(app: BentoApp) -> None:
+    store = app._store
+    store.upsert_messages(
+        "you@example.com",
+        [webserver.IngestMessage(subject="x", source_message_id="m1", source_thread_id="t1")],
+    )
+    [tid] = [str(r["thread_id"]) for r in store._conn.execute("SELECT thread_id FROM messages")]
+    assert _snooze(app, tid, "2099-01-04T08:00:00+00:00") == 1
+    # Gmail snoozes natively: a snooze action queued for the extension, never a snooze-actor archive.
+    assert store._conn.execute("SELECT COUNT(*) FROM actions WHERE actor = 'snooze'").fetchone()[0] == 0
+    [action] = store.pending_actions("you@example.com")
+    assert action["action"] == "snooze"
+
+
 def _sending_draft(app: BentoApp) -> int:
     store = app._store
     draft = store.create_draft("you@example.com", "gmail", "compose", to_addr="a@example.com", body="Hi")

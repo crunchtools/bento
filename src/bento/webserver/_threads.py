@@ -73,6 +73,9 @@ class ThreadsMixin(_Base):
     _resolve_url = staticmethod(resolve_article_url)
 
     def _api_threads(self, query: dict[str, list[str]]) -> Response:
+        # A snooze that has come due unarchives its thread at the source on whichever of the extension's
+        # pending-accounts poll or a thread-list read happens first, so it is back in the inbox here.
+        self._wake_due_source_snoozes()
         limit = _int_param(query, "limit", 200)
         since = self._window_since()
         # account scopes a view to one account; absent means every enabled account (All inboxes).
@@ -957,7 +960,8 @@ class ThreadsMixin(_Base):
             if not (self._store.snooze_thread(tid, until) if until else self._store.unsnooze_thread(tid)):
                 continue
             done += 1
-            # Every snooze uses the platform's own archive, and waking it its unarchive (Scott). Gmail snoozes natively.
+            # Every snooze uses the platform's own archive, and waking it its unarchive (Scott). A Gmail
+            # thread snoozes natively (queued to the extension by snooze_thread), so it is left alone here.
             if self._store._gmail_thread_id(tid) is None:
                 self._store.perform_action("archive" if until else "unarchive", tid, actor="snooze")
         log.info("snooze until=%r applied to %d thread(s)", until, done)
@@ -1023,25 +1027,3 @@ class ThreadsMixin(_Base):
         # to drain it. Cheap no-op when nothing was queued.
         self._sync.poke()
         return _json(200, {"label_ids": ids}, origin)
-
-    def _thread_labels(self, path: str, origin: str | None, body: bytes) -> Response:
-        """POST /api/threads/<id>/labels {add, remove}: apply a label change to the WHOLE thread in one
-        request. The picker sends this once per thread instead of one POST per message, so a long chat
-        tags as fast as a short one. Returns ``message_labels`` ({message_id: [ids]}) for the detail
-        chips and ``label_ids`` (the thread's label union) for the list row, so the client reflects the
-        change from the row's own labels without re-fetching the thread's message bodies."""
-        thread_id = unquote(path[len("/api/threads/") : -len("/labels")])
-        parsed = _json_object_body(body, origin)
-        if isinstance(parsed, Response):
-            return parsed
-        per_message = self._store.set_thread_labels(
-            thread_id, _int_list(parsed.get("add")), _int_list(parsed.get("remove"))
-        )
-        if per_message is None:
-            return _json(404, {"error": "no such thread"}, origin)
-        # The thread's label union, path-ordered like the row chips (one query, not a client re-union).
-        union = [label.id for label in self._store.labels_for_thread(thread_id)]
-        # Filing under a customer label may have queued a Gmail delabel (item 6); wake the extension
-        # to drain it. Cheap no-op when nothing was queued.
-        self._sync.poke()
-        return _json(200, {"message_labels": per_message, "label_ids": union}, origin)

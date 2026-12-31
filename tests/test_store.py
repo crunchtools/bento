@@ -3024,6 +3024,72 @@ def test_failed_first_snooze_unsnoozes(store: Store) -> None:
     assert store.snoozed_until(tid) == ""
 
 
+# ---- snooze archives at the source; a due or early wake unarchives there (a2896) --------------
+
+
+def _chat_inbox(store: Store, thread_id: str, source: str) -> str:
+    """Seed one chat-source conversation (slack/messenger/linkedin/messages) in the inbox, keyed by a
+    source-prefixed Bento thread id so perform_action's source locators find it."""
+    store.upsert_messages("", [_msg(subject=f"Hi {thread_id}", source_thread_id="X")])
+    store._conn.execute(
+        "UPDATE messages SET thread_id = ?, source = ?, in_inbox = 1, inbox_reason = 'test'",
+        (thread_id, source),
+    )
+    store._conn.commit()
+    return thread_id
+
+
+def _in_inbox(store: Store, thread_id: str) -> bool:
+    row = store._conn.execute("SELECT MAX(in_inbox) FROM messages WHERE thread_id = ?", (thread_id,)).fetchone()
+    return bool(row[0])
+
+
+def test_due_source_snooze_unarchives_at_the_source(store: Store) -> None:
+    tid = _chat_inbox(store, "linkedin:L1", "linkedin")
+    assert store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    assert store.perform_action("archive", tid, actor="snooze")["state"] == "queued"
+    assert not _in_inbox(store, tid)  # archived where it lives: out of the inbox while it sleeps
+    assert store.due_source_snoozes() == []  # not due yet
+    # The snooze comes due: it is handed back for a source unarchive and its row dropped.
+    store._conn.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.due_source_snoozes() == [tid]
+    assert store.snoozed_until(tid) == ""
+    assert store.due_source_snoozes() == []  # idempotent: nothing left to wake
+    assert store.perform_action("unarchive", tid, actor="snooze")["state"] == "queued"
+    assert _in_inbox(store, tid)  # back in the Bento inbox
+
+
+def test_due_source_snoozes_leaves_gmail_and_unarchived_snoozes(store: Store) -> None:
+    # A Gmail snooze, even due, is never returned here: Gmail wakes its own natively.
+    store.upsert_messages(_RH, [_gmail_eml_msg("m1", _EML_MSG1)])
+    assert store.snooze_thread(f"gmail:{_THREAD_HEX}", "2099-01-04T08:00:00+00:00")
+    # A non-Gmail snooze that never archived at the source is left alone too.
+    stid = _chat_inbox(store, "slack:C1", "slack")
+    assert store.snooze_thread(stid, "2099-01-04T08:00:00+00:00")
+    store._conn.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.due_source_snoozes() == []
+
+
+def test_new_mail_hands_a_source_snooze_to_the_due_wake(store: Store) -> None:
+    tid = _chat_inbox(store, "messenger:T1", "messenger")
+    assert store.snooze_thread(tid, "2099-01-04T08:00:00+00:00")
+    # Messenger's mirror is off by default, so the archive stays Bento-local -- but it is still recorded
+    # with actor 'snooze', which is all the due wake needs to know it must unarchive at the source.
+    assert store.perform_action("archive", tid, actor="snooze") is not None
+    assert not _in_inbox(store, tid)
+    # Back-date the snooze so the thread's existing message counts as newer -- new mail wakes it early.
+    store._conn.execute("UPDATE snoozes SET created_at = '2000-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    with store._lock:
+        store._wake_snoozes_locked({tid})
+    store._conn.commit()
+    # It reads as awake at once, but is handed to the due wake to unarchive at the source (not dropped).
+    assert store.snoozed_until(tid) == ""
+    assert store.due_source_snoozes() == [tid]
+
+
 # ---- create_draft: reuse an unsent draft for the same (thread, kind) (a2821) ------------
 
 
