@@ -58,4 +58,11 @@ SLACK = SourceDescriptor(
     mirror_actions=(),  # read/unread queue inline when they changed something
     archive_is_local=True,
     opposites=(),
+    # A Slack send must name its conversation: with none, the extension has nothing to check the
+    # open page against and would post into whatever Slack has open (today's guard, unchanged).
+    send_refusal=lambda row: (
+        None
+        if str(row["slack_channel"] or "")
+        else "a Slack message must go into an existing conversation: open it in Bento and reply"
+    ),
 )

@@ -72,3 +72,64 @@ def test_a_gmail_draft_armed_for_sending_is_not_resumed(store: Store) -> None:
     again = store.create_draft("you@example.com", "gmail", "reply", thread_id="gmail:abc", body="new words")
     assert again["id"] != armed["id"]
     assert store.get_draft(armed["id"])["body"] == "going out"
+
+
+# -- S3: send guards by descriptor, plus the new Google Messages server-side check (a2847). --
+# The guards move onto each source's descriptor and run on the single send path; the strings and
+# refusals are unchanged, and the only new refusal is the Messages one the extension already makes.
+
+
+def _armed_send(store: Store, draft: dict) -> dict:
+    token = store.arm_draft(draft["id"])
+    assert token
+    return store.send_draft(draft["id"], token)
+
+
+def test_a_slack_send_without_a_conversation_is_refused(store: Store) -> None:
+    d = store.create_draft(account="", source="slack", kind="compose", body="hi")
+    assert _armed_send(store, d) == {
+        "refused": "a Slack message must go into an existing conversation: open it in Bento and reply"
+    }
+    assert store.get_draft(d["id"])["state"] == "draft"  # refused before anything is queued
+
+
+def test_a_slack_send_into_a_conversation_queues(store: Store) -> None:
+    d = store.create_draft(
+        account="", source="slack", kind="reply", thread_id="slack:C1", slack_channel="C1", body="hi"
+    )
+    assert _armed_send(store, d).get("state") == "queued"
+
+
+def test_a_linkedin_send_without_a_conversation_is_refused(store: Store) -> None:
+    d = store.create_draft(account="", source="linkedin", kind="compose", body="hi")
+    assert _armed_send(store, d) == {"refused": "a LinkedIn message must go into an existing conversation"}
+    # A derived thread is not a real, locatable conversation either.
+    derived = store.create_draft(account="", source="linkedin", kind="reply", thread_id="linkedin:derived:x", body="hi")
+    assert _armed_send(store, derived) == {"refused": "a LinkedIn message must go into an existing conversation"}
+
+
+def test_a_linkedin_send_into_a_conversation_queues(store: Store) -> None:
+    d = store.create_draft(account="", source="linkedin", kind="reply", thread_id="linkedin:abc", body="hi")
+    assert _armed_send(store, d).get("state") == "queued"
+
+
+def test_a_messages_send_without_a_conversation_is_refused(store: Store) -> None:
+    # New in S3: the server makes the extension's own check (E/messages-content.js:2155).
+    d = store.create_draft(account="", source="messages", kind="compose", body="hi")
+    assert _armed_send(store, d) == {
+        "refused": "a text must go into an existing conversation: open it in Bento and reply"
+    }
+    assert store.get_draft(d["id"])["state"] == "draft"
+
+
+def test_a_messages_send_into_a_conversation_queues(store: Store) -> None:
+    d = store.create_draft(account="", source="messages", kind="reply", thread_id="messages:abc", body="hi")
+    assert _armed_send(store, d).get("state") == "queued"
+
+
+def test_gmail_and_messenger_sends_are_not_newly_refused(store: Store) -> None:
+    # Done-when: Gmail and Messenger behaviour is unchanged by S3.
+    g = store.create_draft(account="you@example.com", source="gmail", kind="reply", thread_id="gmail:abc", body="hi")
+    assert _armed_send(store, g).get("state") == "queued"
+    m = store.create_draft(account="", source="messenger", kind="reply", thread_id="messenger:1", body="hi")
+    assert _armed_send(store, m).get("state") == "queued"

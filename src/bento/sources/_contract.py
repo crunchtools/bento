@@ -14,8 +14,9 @@ Nothing here reads the network or the store. A descriptor is pure declaration.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Literal
+from typing import Any, Literal
 
 #: The Basic tier: what a source must do to be trustworthy and useful (spec §4.3).
 BASIC: tuple[str, ...] = (
@@ -45,6 +46,17 @@ CATALOGUE: tuple[str, ...] = BASIC + ENHANCED
 #: ``native`` the platform does it through the open tab; ``bento`` Bento-local only;
 #: ``n/a`` the action has no meaning on the source and the UI says why.
 Tier = Literal["native", "bento", "n/a"]
+
+
+def existing_thread_id(thread_id: str, source_id: str) -> str | None:
+    """The source's own id behind a Bento thread id (``linkedin:<id>`` -> ``<id>``), or
+    ``None`` for another source's thread or a derived one the extension cannot locate at the
+    source. Mirrors ``Store._source_id_behind``; a send only goes into a real, locatable
+    conversation (spec §4.4, A2/A4)."""
+    prefix = source_id + ":"
+    if thread_id.startswith(prefix) and not thread_id.startswith(prefix + "derived:"):
+        return thread_id[len(prefix) :] or None
+    return None
 
 
 @dataclass(frozen=True)
@@ -81,6 +93,14 @@ class SourceDescriptor:
     mirror_actions: tuple[str, ...] = ()  # actions mirrored to the source's own controls
     archive_is_local: bool = False  # archive stamps archived_at (chat sources)
     opposites: tuple[tuple[str, ...], ...] = ()  # verb sets that undo each other
+    #: The source's own send guard, run inside ``send_draft`` after the armed-token check:
+    #: given the draft row, returns a refusal string or ``None``. ``None`` (the default) means the
+    #: source adds no guard beyond the armed-token check. Declared per source so the single send
+    #: path moves its guards here without loosening them (spec §4.4).
+    send_refusal: Callable[[Any], str | None] | None = None
+    #: What ``accounts_with_pending_sends`` tells Scott when a handed-out send is never
+    #: reported: where to check before retrying, phrased per source.
+    send_retry_hint: str = "no report from the extension; check whether it was sent before retrying"
 
     def __post_init__(self) -> None:
         missing = [a for a in CATALOGUE if a not in self.capabilities]

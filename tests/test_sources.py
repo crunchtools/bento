@@ -20,7 +20,7 @@ from bento.sources import (
     capability,
     register,
 )
-from bento.sources._contract import Recovery
+from bento.sources._contract import Recovery, existing_thread_id
 from bento.store import Store
 from bento.webserver import BentoApp
 
@@ -131,6 +131,31 @@ def test_descriptor_rejects_missing_action() -> None:
             recovery=Recovery(0, False, True, False, 0, 0),
             health_cadence_s=600,
         )
+
+
+def test_existing_thread_id_locates_only_real_conversations() -> None:
+    assert existing_thread_id("linkedin:abc", "linkedin") == "abc"
+    assert existing_thread_id("linkedin:derived:x", "linkedin") is None  # derived: not locatable
+    assert existing_thread_id("linkedin:", "linkedin") is None  # empty tail
+    assert existing_thread_id("gmail:abc", "linkedin") is None  # another source's thread
+
+
+def test_send_guards_and_retry_hints_are_declared() -> None:
+    # S3: each source's send guard lives on its descriptor; strings are unchanged.
+    assert SOURCES["slack"].send_refusal({"slack_channel": "", "thread_id": ""})
+    assert SOURCES["slack"].send_refusal({"slack_channel": "C1", "thread_id": "slack:C1"}) is None
+    assert SOURCES["messages"].send_refusal({"thread_id": ""})
+    assert SOURCES["messages"].send_refusal({"thread_id": "messages:x"}) is None
+    # A bare prefix or a derived id names no locatable conversation, so it is refused too.
+    assert SOURCES["messages"].send_refusal({"thread_id": "messages:"})
+    assert SOURCES["messages"].send_refusal({"thread_id": "messages:derived:x"})
+    assert SOURCES["linkedin"].send_refusal({"thread_id": ""})
+    assert SOURCES["linkedin"].send_refusal({"thread_id": "linkedin:x"}) is None
+    # Gmail and Messenger declare no extra send guard.
+    assert SOURCES["gmail"].send_refusal is None
+    assert SOURCES["messenger"].send_refusal is None
+    assert "Google Messages" in SOURCES["messages"].send_retry_hint
+    assert "LinkedIn" in SOURCES["linkedin"].send_retry_hint
 
 
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:
