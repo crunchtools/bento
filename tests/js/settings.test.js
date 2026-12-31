@@ -43,9 +43,9 @@ global.el = function (tag, className, text) {
 const app = require("../../web/static/app.js");
 global.bentoSourceControlReason = app.sourceControlReason;
 global.bentoOpenStateLabel = app.openStateLabel;
-global.mirrorToggleSetting = app.mirrorToggleSetting;
-global.mirrorSelection = app.mirrorSelection;
-global.mirrorTristate = app.mirrorTristate;
+global.bentoMirrorToggleSetting = app.mirrorToggleSetting;
+global.bentoMirrorSelection = app.mirrorSelection;
+global.bentoMirrorTristate = app.mirrorTristate;
 global.buildAlert = function () { return makeNode("div"); }; // app-settings.js's own showSettingsStatus uses it
 
 const { accountHealthBlock } = require("../../web/static/app-settings.js");

@@ -56,7 +56,7 @@
   // Dry run PROBES the control it would click without clicking; On clicks for real; a bin archives at the
   // source, never deletes. Appended into `anchor` so an async descriptor fetch keeps it in render order.
   function renderMirrorToggle(anchor, descriptor, account, status) {
-    const key = mirrorToggleSetting(descriptor);
+    const key = bentoMirrorToggleSetting(descriptor);
     if (!key) return;
     const mirSet = el("fieldset", "bento-fieldset");
     mirSet.appendChild(el("legend", null, "Mirror archive & read to " + descriptor.label));
@@ -79,10 +79,10 @@
     mirCtl.appendChild(mirSel);
     mirField.appendChild(mirCtl);
     mirSet.appendChild(mirField);
-    mirSel.value = mirrorSelection((appSettings && appSettings[key]) || { enabled: false, dry_run: true });
+    mirSel.value = bentoMirrorSelection((appSettings && appSettings[key]) || { enabled: false, dry_run: true });
     mirSel.addEventListener("change", function () {
       const body = {}; // computed keys are avoided elsewhere in this file (see saveRole)
-      body[key] = mirrorTristate(mirSel.value);
+      body[key] = bentoMirrorTristate(mirSel.value);
       patchSettings(body, status);
     });
 
