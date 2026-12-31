@@ -167,6 +167,23 @@ def test_send_guards_and_retry_hints_are_declared() -> None:
     assert "LinkedIn" in SOURCES["linkedin"].send_retry_hint
 
 
+def test_server_action_gates_by_descriptor() -> None:
+    # S11: perform_action's refusals read these fields instead of naming sources.
+    for sid in ("gmail", "slack", "messages"):
+        assert SOURCES[sid].menu_actions == frozenset()  # no mute/unmute/delete at the service
+        assert SOURCES[sid].has_trash is True
+        assert SOURCES[sid].reports_spam is True
+        assert SOURCES[sid].spam_requires_e2ee is False
+        assert SOURCES[sid].delete_requires_confirm is False
+    for sid in ("messenger", "linkedin"):
+        assert SOURCES[sid].menu_actions == frozenset({"mute", "unmute", "delete"})
+        assert SOURCES[sid].has_trash is False
+    assert SOURCES["messenger"].spam_requires_e2ee is True
+    assert SOURCES["messenger"].reports_spam is True
+    assert SOURCES["linkedin"].reports_spam is False
+    assert SOURCES["linkedin"].delete_requires_confirm is True
+
+
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     web = tmp_path / "web"
     web.mkdir()
