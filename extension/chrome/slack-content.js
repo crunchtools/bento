@@ -1046,6 +1046,41 @@ function bentoSlackMediaId(sourceMessageId, index) {
     });
   }
 
+  // Mirror a Bento archive/unarchive of a DM or group DM by closing/opening the conversation in Slack
+  // (slack-api.js's setConversationOpen -> conversations.close / conversations.open). Nothing in the DOM is
+  // driven and the tab is never navigated -- it is a same-origin API write, confirmed by Slack's own answer.
+  // A CHANNEL is refused in slack-api.js and left Bento-local (reported ok, so Bento's own archive stands and
+  // nothing is closed). ``respond`` is called exactly once with { ok, retry, error, calledOff?, diag }.
+  function runSlackArchive(id, cid, open, respond) {
+    var diag = { opened: 0, closed: 0, channel: 0, unsettled: 0 };
+    var done = false;
+    var cancelled = false;
+    function reply(r) {
+      if (done) return;
+      done = true;
+      activeAct = null;
+      respond(Object.assign({ diag: diag }, r));
+    }
+    activeAct = { id: id, cancel: function () { cancelled = true; reply({ ok: false, retry: true, error: "cancelled", calledOff: true }); } };
+    var api = window.BentoSlackApi;
+    if (!api || typeof api.setConversationOpen !== "function") {
+      reply({ ok: false, retry: true, error: "Slack API not ready" });
+      return;
+    }
+    api.setConversationOpen(cid, open).then(function (r) {
+      if (cancelled) return;
+      if (r && r.ok) { diag[open ? "opened" : "closed"] = 1; reply({ ok: true, error: "" }); return; }
+      // A channel is never closed: the local archive stands, so this is a success with nothing done at Slack.
+      if (r && r.reason === "channel") { diag.channel = 1; reply({ ok: true, error: "" }); return; }
+      diag.unsettled = 1;
+      reply({ ok: false, retry: true, error: "Slack didn't confirm the conversation (" + ((r && r.reason) || "unknown") + ")" });
+    }, function (err) {
+      if (cancelled) return;
+      var refused = !!(err && err.refused); // Slack's own no -- asking again won't change it
+      reply({ ok: false, retry: !refused, error: String((err && err.message) || err) });
+    });
+  }
+
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return;
     if (message.type === "BENTO_SLACK_LOOK") {
@@ -1063,6 +1098,10 @@ function bentoSlackMediaId(sourceMessageId, index) {
     }
     if (message.type === "BENTO_SLACK_REACT") {
       runSlackReact(message, message.deadline || Infinity, sendResponse);
+      return true; // async response
+    }
+    if (message.type === "BENTO_SLACK_ARCHIVE") {
+      runSlackArchive(message.id, message.cid, message.open === true, sendResponse);
       return true; // async response
     }
     if (message.type === "BENTO_SEARCH") {

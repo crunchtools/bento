@@ -22,8 +22,8 @@ SLACK = SourceDescriptor(
         "read": "native",
         "mark_read": "native",  # DM / group DM at the source; channel threads are Bento-local
         "mark_unread": "native",
-        "archive": "bento",
-        "unarchive": "bento",
+        "archive": "native",  # DM / group DM close in Slack (conversations.close); a CHANNEL's stays Bento-local
+        "unarchive": "native",  # DM / group DM reopen in Slack (conversations.open)
         "label": "bento",
         "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",
@@ -53,10 +53,12 @@ SLACK = SourceDescriptor(
     ),
     health_cadence_s=30 * 60,
     has_search=True,  # Slack's own search.messages serves the platform phrase search
-    mirror_setting=None,
-    mirror_actions=(),  # read/unread queue inline when they changed something
+    mirror_setting=None,  # no toggle: a DM/group-DM close goes out live, like Slack's read marks and LinkedIn
+    # archive/unarchive mirror to Slack for a DM or group DM only (conversations.close / conversations.open);
+    # read/unread queue inline when they changed something. A channel is never closed (its archive stays local).
+    mirror_actions=("archive", "unarchive"),
     archive_is_local=True,
-    opposites=(),
+    opposites=(("archive", "unarchive"),),  # a close then reopen (or back) leaves only the latest going out
     requires_picker=True,  # a new Slack message picks a known conversation (no typed identity)
     picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
     reaction_reactors=True,  # the Slack reactions API lists who reacted (resolved to names), so hover shows them

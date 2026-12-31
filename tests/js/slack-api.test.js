@@ -530,3 +530,47 @@ test("search: a refused search says the results are capped, not a clean no-match
   assert.deepEqual(plain(res.rows), []);
   assert.equal(res.truncated, true);
 });
+
+// ---- Native archive (a2870): close a DM/group DM, open on unarchive, never close a channel ----------
+
+test("setConversationOpen: a DM archive asks conversations.info, then conversations.close", async () => {
+  const slack = loadApi({ "conversations.info": (p) => ({ channel: { id: p.channel, is_im: true } }) });
+  const r = await slack.api.setConversationOpen("D0ABC123", false);
+  assert.deepEqual(plain(r), { ok: true, type: "dm" });
+  assert.ok(slack.calls.includes("conversations.info"));
+  assert.ok(slack.calls.includes("conversations.close"));
+  assert.ok(!slack.calls.includes("conversations.open"));
+});
+
+test("setConversationOpen: a group DM (C-prefixed on Grid) is closed by its mpim type", async () => {
+  const slack = loadApi({ "conversations.info": (p) => ({ channel: { id: p.channel, is_mpim: true } }) });
+  const r = await slack.api.setConversationOpen("C0GROUP1", false);
+  assert.deepEqual(plain(r), { ok: true, type: "mpim" });
+  assert.ok(slack.calls.includes("conversations.close"));
+});
+
+test("setConversationOpen: unarchive reopens with conversations.open, not close", async () => {
+  const slack = loadApi({ "conversations.info": (p) => ({ channel: { id: p.channel, is_im: true } }) });
+  const r = await slack.api.setConversationOpen("D0ABC123", true);
+  assert.deepEqual(plain(r), { ok: true, type: "dm" });
+  assert.ok(slack.calls.includes("conversations.open"));
+  assert.ok(!slack.calls.includes("conversations.close"));
+});
+
+test("setConversationOpen: a CHANNEL is NEVER closed", async () => {
+  const slack = loadApi({ "conversations.info": (p) => ({ channel: { id: p.channel, name: "general", is_channel: true } }) });
+  const r = await slack.api.setConversationOpen("C0CHAN99", false);
+  assert.deepEqual(plain(r), { ok: false, reason: "channel" });
+  assert.ok(slack.calls.includes("conversations.info"));
+  assert.ok(!slack.calls.includes("conversations.close"));
+  assert.ok(!slack.calls.includes("conversations.open"));
+});
+
+test("the wrapper still refuses a write that is not close/open", async () => {
+  const slack = loadApi({});
+  await assert.rejects(
+    slack.api.call("chat.postMessage", "xoxc-secret", { channel: "D0ABC123", text: "hi" }),
+    /refused non-allowlisted/,
+  );
+  assert.ok(!slack.calls.includes("chat.postMessage"));
+});

@@ -3241,6 +3241,7 @@ def test_actions_report_messages_dry_run_probe_keeps_queued_and_logs(app: BentoA
 def test_settings_enabling_messages_mirror_backfills_local_actions(app: BentoApp) -> None:
     # Archive a text while the mirror is off (Bento-local, nothing queued), then turn the mirror on:
     # the local action is re-queued so it mirrors once.
+    app._store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     _approve_account(app, "messages", "messages")
     _ingest_message(app, "m1", 2_000_000_000)
     assert app._store.perform_action("archive", "messages:c_m1")["state"] == "local"

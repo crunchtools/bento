@@ -131,19 +131,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # a background or bulk write (it rides the action a person took). Dry-run is ON by default: the
     # extension LOGS what it would strip and makes no Gmail write until dry_run is turned off.
     "gmail_label_mirror": {"enabled": True, "dry_run": True},
-    # Messages archive/read mirror: when ON, archiving, trashing or read-marking a text conversation in
-    # Bento is mirrored into the Google Messages web client through the tab Scott has open; OFF by default
-    # (a capability flag, spec 002 §9 Q2), it stays Bento-local like Slack until turned on. A Bento TRASH
-    # mirrors as an ARCHIVE, never a delete. dry_run is ON by default: turning the mirror on first PROBES
-    # each queued action against the live client (the extension finds the control it would click and
-    # reports its role and allow-listed label match via the coarse diag, without clicking); real clicks
-    # begin only once dry_run is off. It never sends a text, never opens/reloads/focuses a tab, and never
-    # clicks a control off the allow-list.
-    "messages_mirror": {"enabled": False, "dry_run": True},
-    # Messenger archive/read mirror: same native-mirror contract as messages_mirror (OFF, dry-run ON),
-    # so turning it on first PROBES each control it would click in the open Messenger tab before any
-    # real click. Per-platform behaviour is read from the descriptor's mirror_actions, never a name.
-    "messenger_mirror": {"enabled": False, "dry_run": True},
+    # Messages archive/read mirror: archiving, trashing or read-marking a text conversation in Bento is
+    # mirrored into the Google Messages web client through the tab Scott has open. ENABLED by default so a
+    # mirrored archive (including a snooze that resolves to one) is queued rather than left Bento-local;
+    # dry_run is still ON, so the mirror first PROBES each queued action against the live client (the
+    # extension finds the control it would click and reports its role and allow-listed label match via the
+    # coarse diag, WITHOUT clicking) -- real clicks begin only once Scott/Prime turn dry_run off. A Bento
+    # TRASH mirrors as an ARCHIVE, never a delete. It never sends a text, never opens/reloads/focuses a tab,
+    # and never clicks a control off the allow-list.
+    "messages_mirror": {"enabled": True, "dry_run": True},
+    # Messenger archive/read mirror: same native-mirror contract as messages_mirror (ENABLED, dry-run ON),
+    # so a mirrored archive is queued-and-probed, not Bento-local, and no real click happens until dry_run
+    # is off. Per-platform behaviour is read from the descriptor's mirror_actions, never a name.
+    "messenger_mirror": {"enabled": True, "dry_run": True},
     # The Bento-wide default MCP memory server for newsletter nuggets (see newsletter.py): {side,
     # url|url_env, credential_file|credential_file_env, *_tool, default_tags, context_query}. Empty =
     # none. An account uses it only when the server's side matches the account's (personal/work).

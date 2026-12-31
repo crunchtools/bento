@@ -120,6 +120,12 @@ class ActionsMixin(_Base):
         "delete",
     )
 
+    #: The Slack actions Bento mirrors to the source, via the web client's own API through the open tab: archive
+    #: calls conversations.close and unarchive conversations.open, for a DM or group DM only. A CHANNEL is never
+    #: closed -- in a channel /close means /leave -- so its archive stays Bento-local and is not listed here.
+    #: read/unread are NOT here: they ride the "only when something changed, only the latest" rule in perform_action.
+    _SLACK_MIRROR_ACTIONS: tuple[str, ...] = ("archive", "unarchive")
+
     #: Actions that undo each other at the source, where only the newest on a chat may go out: a retried older one
     #: would land after it and leave the chat the wrong way round (a2819). Slack's read marks and Messenger's and
     #: LinkedIn's follow the same idea in perform_action.
@@ -128,6 +134,7 @@ class ActionsMixin(_Base):
         ("messages:", ("read", "unread")),
         ("messenger:", ("archive", "unarchive")),
         ("linkedin:", ("archive", "unarchive")),
+        ("slack:", ("archive", "unarchive")),
     )
 
     #: The actions that decide the same thing about a conversation, whatever its source.
@@ -299,7 +306,7 @@ class ActionsMixin(_Base):
             if done_before is not None:
                 return done_before
             rows = self._conn.execute(
-                "SELECT message_id, in_inbox, unread, account, source, archived_at, e2ee, inbox_reason"
+                "SELECT message_id, in_inbox, unread, account, source, archived_at, e2ee, inbox_reason, chip"
                 " FROM messages WHERE thread_id = ?",
                 (thread_id,),
             ).fetchall()
@@ -448,6 +455,20 @@ class ActionsMixin(_Base):
                 and self._linkedin_thread_id(thread_id) is not None
             ):
                 state = "queued"
+            # Slack archive: a DM or group DM's archive/unarchive is mirrored to Slack too -- the extension calls
+            # the web client's conversations.close (archive) or conversations.open (unarchive) through the open tab,
+            # so the conversation leaves or returns to Slack's sidebar, matching Bento. A CHANNEL is NEVER closed
+            # (in a channel /close means /leave): its archive stays Bento-local. The gate is the DM/group-DM id shape
+            # (_slack_conversation_id: no root-ts dot) AND a DM/Group DM chip, so a channel -- even one stored under a
+            # bare id -- cannot slip through. No toggle: like Slack's read marks, it goes out live once queued.
+            if (
+                state == "local"
+                and source == "slack"
+                and action in self._SLACK_MIRROR_ACTIONS
+                and self._slack_conversation_id(thread_id) is not None
+                and str(rows[0]["chip"]) in ("DM", "Group DM")
+            ):
+                state = "queued"
             # Slack and LinkedIn: a DM or group DM's read state is marked at the source too, through its open tab.
             # Only a mark that changed something goes out, since each one moves that tab to the conversation.
             if (
@@ -478,10 +499,12 @@ class ActionsMixin(_Base):
             # Collapse a duplicate queued Messenger/LinkedIn mirror action on the same thread+verb into the one
             # already in flight: a second unarchive/mute/... while one is pending would otherwise each drive the
             # tab (unarchive re-navigates it to /archived/ forever). The local effect above already re-applied
-            # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE). LinkedIn collapses only
-            # its mirror verbs; its read/unread are already deduped by the Slack rule above.
+            # idempotently; just don't enqueue a second mirror (a2795, Prime live-QE). LinkedIn and Slack collapse
+            # only their mirror verbs; their read/unread are already deduped by the Slack rule above.
             if state == "queued" and (
-                source == "messenger" or (source == "linkedin" and action in self._LINKEDIN_MIRROR_ACTIONS)
+                source == "messenger"
+                or (source == "linkedin" and action in self._LINKEDIN_MIRROR_ACTIONS)
+                or (source == "slack" and action in self._SLACK_MIRROR_ACTIONS)
             ):
                 dup = self._conn.execute(
                     "SELECT * FROM actions WHERE thread_id = ? AND action = ? AND state IN ('queued', 'sent')"
@@ -884,6 +907,16 @@ class ActionsMixin(_Base):
                 )
         return removed
 
+    def _slack_mirror_field(self, entry: dict[str, Any]) -> None:
+        """Dress a queued Slack archive/unarchive with the DM/group-DM conversation id the extension closes or
+        opens (conversations.close / conversations.open), located by the thread id without "slack:". Only a DM or
+        group DM is ever queued -- perform_action keeps a channel's archive Bento-local -- and the extension
+        re-checks the type at the source and refuses to close a channel. In place; no-op for any other action."""
+        conv = self._slack_conversation_id(entry["thread_id"])
+        if conv is not None and entry["action"] in self._SLACK_MIRROR_ACTIONS:
+            entry["source"] = "slack"
+            entry["slack_conv_id"] = conv
+
     def pending_actions(self, account: str) -> list[dict[str, Any]]:
         """Queued actions for one account, marked 'sent' as they are handed out so the same
         action is not applied twice. Each carries the Gmail thread ids to action, and -- for item 6
@@ -976,6 +1009,8 @@ class ActionsMixin(_Base):
             if li_tid is not None:
                 entry["source"] = "linkedin"
                 entry["linkedin_thread_id"] = li_tid
+            # Slack archive/unarchive mirror: conversations.close/open for a DM or group DM (see _slack_mirror_field).
+            self._slack_mirror_field(entry)
             # A react names the target message and emoji (stashed in undo at queue time) so the
             # extension can find the bubble and pick the reaction.
             if entry["action"] == "react":
