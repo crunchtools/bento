@@ -198,3 +198,34 @@ test("renderAccountsList joins each account to its own health row and descriptor
   assert.equal(rowButtons(container, "Messages")["Open a tab"].disabled, true);
   assert.ok(rowButtons(container, "Messages")["Open a tab"].title, "a greyed control carries its reason");
 });
+
+// A transient /api/sources(/health) failure must NOT wipe the cached health/descriptors (gatehouse bugs,
+// #161): losing descriptors would also disable the nudge controls until a later good refresh. A failed
+// best-effort request keeps the prior cache; only a success replaces it.
+test("a failed source/health refresh keeps the prior cached health and descriptors (a2863)", async () => {
+  global.uiState = {
+    accounts: { accounts: [{ id: 1, address: "a@x", kind: "gmail" }], pending: [] },
+    sourceHealth: {
+      health: [{ account: "a@x", driver: "gmail", url_key: "https://mail.google.com/mail/u/0/",
+        tab_state: "awake", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
+        open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0 }],
+      descriptors: [{ id: "gmail", label: "Gmail", recovery: { wake_tries: 1, reattach_only: false, open_tab: true, open_cap: 5 } }],
+    },
+  };
+  global.persistUiState = function () {};
+  const acct = { accounts: [{ id: 1, address: "a@x", kind: "gmail" }], pending: [] };
+  global.fetch = function () { return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(acct) }); };
+  // accounts + extension-info succeed; /api/sources and /api/sources/health both FAIL.
+  global.getJSON = function (url) {
+    return url === "/api/extension-info" ? Promise.resolve(null) : Promise.reject(new Error("offline"));
+  };
+  const container = makeNode("div");
+  await populateAccounts(container);
+
+  // The failed refresh left the cache intact, not wiped to empty.
+  assert.equal(global.uiState.sourceHealth.descriptors.length, 1);
+  assert.equal(global.uiState.sourceHealth.health.length, 1);
+  // So the row still shows the prior status and keeps its controls.
+  assert.match(rowText(container, "a@x"), /Signed in: yes/);
+  assert.equal(rowButtons(container, "a@x")["Open a tab"].disabled, false);
+});

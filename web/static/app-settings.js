@@ -596,8 +596,11 @@
       container, accounts, pending, extInfo, priorHealth.health || [], priorHealth.descriptors || []
     );
     const [sources, healthView] = await Promise.all([srcReq, healthReq]);
-    const descriptors = (sources && sources.sources) || [];
-    const health = (healthView && healthView.health) || [];
+    // A failed best-effort request resolved to null (its catch); keep the PRIOR cached list for that one
+    // rather than wiping it to [] — a transient failure must not drop shown health or, worse, disable the
+    // nudge controls by losing descriptors. A SUCCESS replaces the cache, even with an empty list.
+    const descriptors = sources ? (sources.sources || []) : (priorHealth.descriptors || []);
+    const health = healthView ? (healthView.health || []) : (priorHealth.health || []);
     uiState.sourceHealth = { health: health, descriptors: descriptors };
     persistUiState();
     renderAccountsList(container, accounts, pending, extInfo, health, descriptors);
