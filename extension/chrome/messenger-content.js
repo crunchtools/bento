@@ -1821,6 +1821,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var BACKFILL_RESCAN_EVERY = 8;  // re-scroll the list only every Nth tick; reuse the catalog otherwise
   var BACKFILL_SETTLE_MS = 200;   // poll interval while a conversation opens
   var BACKFILL_OPEN_TICKS = 15;   // ~3s cap waiting for a conversation's articles to render
+  var OPEN_BY_URL_TICKS = 25;     // ~5s cap waiting for the PANE to prove the chat after opening it by URL
   var BACKFILL_SCROLL_HOPS = 25;  // scroll the list up to this many pages hunting a row that isn't rendered
   var ARCHIVED_FIND_TICKS = 75;   // look for a row on /archived/ for up to ~15s (x BACKFILL_SETTLE_MS)
   var ARCHIVED_STILL_TICKS = 10;  // a list unchanged for ~2s has finished loading
@@ -2152,6 +2153,25 @@ function bentoMsgrReactionItem(menu, emoji) {
         if (ok) harvest();
         return ok;
       });
+    });
+  }
+
+  // Second door for a LISTED chat whose row-click never proved the pane -- most often the URL leading the pane on
+  // a switch, so the row opened (openConvId === cid) while the active-row/log identity hadn't caught up yet. Go
+  // straight to the chat's own URL (the list anchor's href, so an /e2ee/t/ chat keeps its e2ee path), then wait
+  // for the PANE to prove it (provenOpenConvId), NEVER the URL -- acting on the URL alone is the a2795 Sev1 bug.
+  // Resolves whether the pane proved the chat. Waits longer than settleOpen so a slow pane switch still lands.
+  function openByUrl(cid) {
+    var a = convAnchor(cid);
+    var href = a ? (attr(a, "href") || "") : "";
+    if (openConvId() !== cid && href) navTo(href);
+    return new Promise(function (resolve) {
+      var ticks = 0;
+      (function poll() {
+        if (provenOpenConvId() === cid) { harvest(); resolve(true); return; }
+        if (++ticks >= OPEN_BY_URL_TICKS) { resolve(false); return; }
+        bgTick(BACKFILL_SETTLE_MS).then(poll);
+      })();
     });
   }
 
@@ -2923,31 +2943,58 @@ function bentoMsgrReactionItem(menu, emoji) {
     sel.addRange(range);
   }
 
-  // Run ``act(cid)`` with conversation ``cid`` open: now if the DOM PROVES it is, else click its row first and
-  // re-prove. ``onNoOpen(why)`` supplies the result when the row won't open or identity can't be proven: "later"
-  // when the Chats list hasn't loaded, or the Archived list was just searched and the tab is going back to it;
-  // "loading" when the Archived list hasn't loaded; "unlisted" when the chat had no row the last time either;
-  // else "". Shared by reply and react. Identity is proven from
-  // the rendered pane, never the URL (a2795 Sev1 CRITICAL, finding r5090524145): the URL can name ``cid`` while the pane still shows the previous chat, so typing or reacting
-  // then would hit the WRONG conversation -- a reply could go to the wrong recipient. Fail safe instead.
+  // Words for each hard open STAGE (a2879), so a failure names where it stalled: "noopen" the row and its URL never
+  // opened, "unproven" it opened but the pane never PROVED it (a2795 fail-safe), "unarchive" its Archived-row menu
+  // would not unarchive it, "unlisted" it is gone from Messenger. The soft retry whys ("later"/"loading") are the
+  // callers' to word.
+  function openStageWords(why) {
+    return {
+      noopen: "its row wouldn't open",
+      unproven: "it opened but Messenger hadn't switched the pane to it",
+      unarchive: "it couldn't be brought back from the Archived list",
+      unlisted: "it is no longer in Messenger",
+    }[why] || "the open stalled";
+  }
+
+  // Run ``act(cid)`` with conversation ``cid`` open: now if the DOM PROVES it is, else click its row (then try its
+  // own URL) and re-prove. ``onNoOpen(why)`` supplies the result when it won't open, with a named stage (see
+  // openStageWords) -- never a bare failure (a2879) -- and each why also fires a content-free diag. Shared by reply
+  // and react. Identity is proven from the rendered pane, NEVER the URL (a2795 Sev1 CRITICAL, finding r5090524145):
+  // the URL can name ``cid`` while the pane still shows the previous chat, so acting then would hit the WRONG
+  // conversation -- a reply could go to the wrong recipient. Fail safe instead.
   function withOpenConversation(cid, act, onNoOpen) {
+    // Name the stage AND emit a content-free diag (the stage and host only -- never a name or message text) so the
+    // caller never reports a generic failure, and Prime can see which why fires (a2879).
+    function noOpen(why) {
+      chrome.runtime.sendMessage(
+        { type: "BENTO_DIAG", diag: { type: "messenger-open", stage: why, host: location.host } },
+        function () { void chrome.runtime.lastError; }
+      );
+      return onNoOpen(why);
+    }
     if (provenOpenConvId() === cid) return Promise.resolve(act(cid));
     return openConvRow(cid).then(function (ok) {
       if (ok !== null) rememberCid(UNLISTED_KEY, UNLISTED_MS, cid, true); // it has a row after all
       if (ok && provenOpenConvId() === cid) return act(cid);
-      if (ok !== null) return onNoOpen("");
-      if (location.pathname.indexOf("/archived") !== 0 && !listLinks().length) return onNoOpen("later");
-      if (recentCids(UNLISTED_KEY, UNLISTED_MS)[cid]) return onNoOpen("unlisted");
+      // The row is listed but the click didn't prove the chat open. Try its own URL as a second door, re-proving
+      // from the pane (a2795). "unproven" when it opened but the pane never matched; "noopen" when it never opened.
+      if (ok !== null) {
+        return openByUrl(cid).then(function (proved) {
+          return proved ? act(cid) : noOpen(ok ? "unproven" : "noopen");
+        });
+      }
+      if (location.pathname.indexOf("/archived") !== 0 && !listLinks().length) return noOpen("later");
+      if (recentCids(UNLISTED_KEY, UNLISTED_MS)[cid]) return noOpen("unlisted");
       // The row isn't in the Chats list -- it may be archived. Unarchive it via the Archived list (which
       // returns it to the Chats list, and is what Messenger does when you message an archived chat); the next
       // try opens it there and acts -- so replying to, and composing into, an archived conversation works (a2795 bug 1).
       var unarchive = { label: /^\s*unarchive chat\s*$/i, exclude: /delete/i };
       return driveUnarchive(cid, unarchive, false).then(function (code) {
-        if (code !== 0) return onNoOpen(code === 3 ? "loading" : "");
+        if (code !== 0) return noOpen(code === 3 ? "loading" : "unarchive");
         rememberCid(UNLISTED_KEY, UNLISTED_MS, cid);
         // Just unarchived, or gone: the Chats list, freshly loaded, settles which on the next try.
         if (location.pathname.indexOf("/archived") === 0) navTo("/");
-        return onNoOpen("later");
+        return noOpen("later");
       });
     });
   }
@@ -3199,10 +3246,13 @@ function bentoMsgrReactionItem(menu, emoji) {
     return withOpenConversation(cid, replyToSmid ? openReplyThenSend : function () { return typeAndSend(cid); }, function (why) {
       if (why === "loading") return { ok: false, retry: true, error: "waiting for Messenger's archived list" };
       if (why === "later") return { ok: false, retry: true, error: "waiting for Messenger's chat list" };
-      if (why !== "unlisted") return { ok: false, error: "could not open the conversation to reply" };
-      // The chat is gone from Messenger. A new message was addressed to a person, so it starts a new chat with them.
-      if (draft.kind === "compose" && recipient) return composeNewChat();
-      return { ok: false, error: "Bento can't find this chat in Messenger, it may have been deleted there; start a new message instead" };
+      if (why === "unlisted") {
+        // The chat is gone from Messenger. A new message was addressed to a person, so it starts a new chat with them.
+        if (draft.kind === "compose" && recipient) return composeNewChat();
+        return { ok: false, error: "Bento can't find this chat in Messenger, it may have been deleted there; start a new message instead" };
+      }
+      // Listed but it wouldn't open: name WHICH stage stalled (a2879), never a bare "could not open".
+      return { ok: false, error: "could not open the conversation to reply -- " + openStageWords(why) };
     });
   }
 
@@ -3334,7 +3384,8 @@ function bentoMsgrReactionItem(menu, emoji) {
     }
     return withOpenConversation(cid, doReact, function (why) {
       if (why === "later" || why === "loading") return { ok: false, retry: true, result: 6, error: "waiting for Messenger's chat list" };
-      return { ok: false, result: 6, error: "could not open the conversation to react" };
+      // Listed but it wouldn't open: name WHICH stage stalled (a2879), never a bare "could not open".
+      return { ok: false, result: 6, error: "could not open the conversation to react -- " + openStageWords(why) };
     });
   }
 

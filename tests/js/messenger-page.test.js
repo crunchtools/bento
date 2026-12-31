@@ -69,7 +69,8 @@ class Node {
 }
 
 function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false, sweeps = false,
-  storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, sentMs = 300, requests = { know: [], spam: [] }, dress = null } = {}) {
+  storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, sentMs = 300, requests = { know: [], spam: [] }, dress = null,
+  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true } = {}) {
   const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [],
     kept, broken: { get: storageFails }, visits: [], opened: [], sent: [], batched: [], typing: true };
   const later = (ms, fn) => page.gone || page.timers.push({ at: page.now + (ms || 0), fn });
@@ -143,14 +144,22 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
 
   // The open conversation: its row is the current one, and the pane is named for it.
   const main = body.add(new Node("div", { role: "main" }));
-  page.show = (cid) => {
+  // Mark ``cid``'s list row the current one -- what the identity proof reads. ``blindPane`` never marks it (the
+  // pane stays mid-switch forever); ``paneSettleMs`` marks it only after that long (the URL leads the pane, as
+  // live), so the article+URL are there before the pane proves which chat it is (a2879).
+  const markCurrent = (cid) => {
     grid.querySelectorAll("a").forEach((a) => { delete a.attrs["aria-current"]; });
-    grid.querySelector(`a[href="/t/${cid}"]`).attrs["aria-current"] = "page";
+    const a = grid.querySelector(`a[href="/t/${cid}"]`);
+    if (a) a.attrs["aria-current"] = "page";
+  };
+  page.show = (cid) => {
     main.kids = [];
     const log = main.add(new Node("div", { role: "log", "aria-label": "Messages in conversation with Someone " + cid }));
     log.add(new Node("div", { role: "article" }));
     (page.said[cid] || []).forEach((bubble) => log.add(bubble));
     main.add(page.composer(cid));
+    if (blindPane) return;
+    if (paneSettleMs) later(paneSettleMs, () => markCurrent(cid)); else markCurrent(cid);
   };
   page.open = (cid) => {
     page.opened.push(cid);
@@ -192,14 +201,16 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     const more = button("", () => {
       more.attrs["aria-expanded"] = "true";
       const close = () => { more.attrs["aria-expanded"] = "false"; if (menu.parentElement) menu.remove(); };
-      const menu = body.add(new Node("div", { role: "menu" }, [
-        new Node("div", { role: "menuitem" }, ["Unarchive chat"], () => {
+      const items = archivedUnarchive
+        ? [new Node("div", { role: "menuitem" }, ["Unarchive chat"], () => {
           close();
           page.unarchived.push(cid);
           if (unarchives) later(goneMs, () => row.remove());
           const visits = page.visits.length;
           later(3000, () => page.visits.length === visits && page.saved.push(cid));
-        }),
+        })]
+        : []; // ``archivedUnarchive`` off: the menu lacks "Unarchive chat", as a drifted Messenger menu might
+      const menu = body.add(new Node("div", { role: "menu" }, [...items,
         new Node("div", { role: "menuitem" }, ["Delete chat"], () => { close(); page.pressed.push(cid); }),
       ]));
       page.closeMenu = close;
@@ -215,6 +226,11 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   page.go = (where) => {
     page.visits.push(where);
     if (page.reloads) { page.timers.length = 0; page.gone = true; return; }
+    if (where.startsWith("/t/")) { // a direct conversation URL renders that chat (open-by-URL), unless the pane is blind
+      context.location.pathname = where;
+      if (!blindUrl) page.show(where.split("/")[2]);
+      return;
+    }
     context.location.pathname = where;
     grid.remove();
     grid.attrs["aria-label"] = where.startsWith("/archived") ? "Archived chats" : "Chats";
@@ -721,6 +737,87 @@ test("send: a chat list with no rows yet is waited for", async () => {
   ["41", "42", "43"].forEach(page.drop);
   const outcome = await page.send();
   assert.deepEqual([outcome.ok, outcome.retry, page.visits], [false, true, []]);
+});
+
+// --- The row is LISTED but wouldn't open: each why names its stage and fires a content-free diag (a2879) ---
+const openStages = (page) => page.diags.filter((d) => d.type === "messenger-open").map((d) => d.stage);
+
+test("send: a listed chat whose pane lags the URL is opened by its own URL, and still sends (a2879)", async () => {
+  // The row-click opens the chat (URL + article) but the pane proves it only after a beat -- the a2795 race Scott hit.
+  const page = openPage({ paneSettleMs: 500 });
+  assert.deepEqual(await page.send(), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", "hello"]]);
+  assert.deepEqual(openStages(page), []); // it recovered: no failure stage
+});
+
+test("send: a listed chat whose row won't open is opened by its own URL instead (a2879)", async () => {
+  const page = openPage();
+  page.body.querySelector('a[href="/t/42"]').press = null; // clicking the row does nothing
+  assert.deepEqual(await page.send(), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", "hello"]]);
+  assert.ok(page.visits.includes("/t/42"), "it went to the chat's own URL");
+});
+
+test("send: a chat that opens but never proves the pane fails, naming the 'unproven' stage (a2879)", async () => {
+  const page = openPage({ blindPane: true }); // the pane never switches to the chat, even by URL
+  const outcome = await page.send();
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.error, /could not open the conversation to reply/);
+  assert.match(outcome.error, /pane/);
+  assert.deepEqual(page.sent, []);
+  assert.deepEqual(openStages(page), ["unproven"]);
+});
+
+test("send: a listed chat whose row and URL both won't open fails, naming the 'noopen' stage (a2879)", async () => {
+  const page = openPage({ blindUrl: true });
+  page.body.querySelector('a[href="/t/42"]').press = null; // neither the row nor its URL opens the chat
+  const outcome = await page.send();
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.error, /could not open the conversation to reply/);
+  assert.match(outcome.error, /row wouldn't open/);
+  assert.deepEqual(page.sent, []);
+  assert.deepEqual(openStages(page), ["noopen"]);
+});
+
+test("send: an archived chat whose menu won't unarchive fails, naming the 'unarchive' stage (a2879)", async () => {
+  const page = openPage({ archived: ["42"], archivedMs: 1, archivedUnarchive: false });
+  page.drop("42"); // off the Chats list, only in Archived, whose row menu lacks "Unarchive chat"
+  const outcome = await page.send();
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.error, /could not open the conversation to reply/);
+  assert.match(outcome.error, /Archived list/);
+  assert.deepEqual(page.sent, []);
+  assert.deepEqual(openStages(page), ["unarchive"]);
+});
+
+test("send: a loading archived list is held, naming the 'loading' stage (a2879)", async () => {
+  const page = openPage({ archivedMs: 60000 }); // the Archived list draws but its rows never arrive in time
+  page.drop("42");
+  const outcome = await page.send();
+  assert.deepEqual([outcome.ok, outcome.retry], [false, true]);
+  assert.match(outcome.error, /archived list/);
+  assert.ok(openStages(page).includes("loading"));
+});
+
+test("send: the generic open failures each fire exactly one content-free diag (a2879)", async () => {
+  // Every "could not open" names its stage, and the diag carries the stage and host only -- no name or message text.
+  const page = openPage({ blindPane: true });
+  await page.send();
+  const diag = page.diags.find((d) => d.type === "messenger-open");
+  assert.deepEqual(Object.keys(diag).sort(), ["host", "stage", "type"]);
+  assert.equal(diag.host, "www.messenger.com");
+});
+
+test("react: a chat that won't open to react names its stage too (a2879)", async () => {
+  const page = openPage({ blindPane: true }); // chat 42 is listed but its pane never proves open
+  let reply;
+  const react = { thread_id: "messenger:42", source_message_id: "M42_x", emoji: "\u{1F44D}", dry_run: false, remove: false };
+  page.listeners.forEach((fn) => fn({ type: "BENTO_REACT_MESSENGER", react }, null, (r) => { reply = r; }));
+  await page.run(20000);
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /could not open the conversation to react/);
+  assert.match(reply.error, /pane/);
+  assert.deepEqual(openStages(page), ["unproven"]);
 });
 
 // The New message page as the live client draws it: the matches come in two waves, and only the link inside a
