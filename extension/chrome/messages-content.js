@@ -1998,8 +1998,9 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     if (message && message.type === "BENTO_LOOK_MESSAGES") Bento.syncNow();
   });
 
-  // --- Put a text Scott wrote in Bento into the message box, for him to press Send on ---
-  // Google Messages takes Send only from a person, on purpose. Nothing here presses it (a2819).
+  // --- Put a text Scott wrote in Bento into the message box, then let the background press Send ---
+  // Google Messages takes Send only from a trusted pointer (a2819). This content script places the words and
+  // watches what becomes of them; the background does the one trusted click, over chrome.debugger (a2877).
   var SEND_TAKEN_MS = 3 * 1000;        // how long the page gets to take the words in
   var SEND_CONFIRM_MS = 15 * 1000;     // from the box emptying to the text showing up in the conversation
   var SEND_WAIT_MS = 8 * 60 * 1000;    // how long Bento waits for his press; the server gives up at ten minutes
@@ -2149,8 +2150,21 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return true; // answers once the reaction is confirmed or refused
   });
 
-  // Resolves {ok, error}: ok once the words sit in the right conversation's box, ready for his Send, and from then
-  // on awaitPress reports what became of them. Anything short of that takes Bento's words out again, and he is told why.
+  // The one enabled, visible Send button's viewport centre, in CSS pixels, for the background's trusted click
+  // (a2877), or null if it isn't there. The same button checks() counts; ready() has just proven there is one.
+  function sendButtonPoint() {
+    var button = Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-send-text-button]"), function (b) {
+      return !b.disabled && b.offsetParent !== null;
+    })[0];
+    if (!button || typeof button.getBoundingClientRect !== "function") return null;
+    var r = button.getBoundingClientRect();
+    if (!r || !r.width || !r.height) return null;
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+
+  // Resolves {ok, error}: ok once the words sit in the right conversation's box, with the Send button's point for
+  // the background to click, and from then on awaitPress reports what became of them. Anything short of that takes
+  // Bento's words out again, and he is told why.
   function prepareText(draft) {
     var cid = /^messages:/.test(draft.thread_id || "") ? draft.thread_id.slice("messages:".length) : "";
     var body = String(draft.body || "").trim();
@@ -2243,7 +2257,10 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       applying++; // holds the history walk off this tab
       return (proveOpen().cid === cid ? Promise.resolve() : openConv(cid)).then(fill).finally(function () { applying--; });
     }).then(function (reply) {
-      if (reply.ok) awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
+      if (reply.ok) {
+        reply.send = sendButtonPoint(); // where the background clicks Send: the box is ready and the button enabled
+        awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
+      }
       return reply;
     }).catch(function (err) {
       return no(err.code === "RowNotDrawn" ? "that conversation isn't near the top of the list in Google Messages"
@@ -2256,9 +2273,10 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
 
-  // The words are in the box and the press is his. Watch, touching nothing, and tell Bento once: sent, when the text
-  // shows up in the conversation; otherwise why not, with Bento's words taken back out of the box. ``maybe_sent`` goes
-  // along whenever he may have pressed Send: only his words still sitting there untouched prove that he didn't.
+  // The words are in the box and the background is about to click Send (a2877; a stuck click falls back to his own
+  // press). Watch, touching nothing, and tell Bento once: sent, when the text shows up in the conversation; otherwise
+  // why not, with Bento's words taken back out of the box. ``maybe_sent`` goes along whenever it may have gone out:
+  // only the words still sitting there untouched prove it didn't.
   // ``turn`` is the send's own, kept from the prepare, so the server can tell this late report from a newer try.
   function awaitPress(id, turn, cid, body, placed, quoting) {
     function drawn() { return Array.prototype.slice.call(document.querySelectorAll("mws-message-wrapper")); }

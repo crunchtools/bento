@@ -478,7 +478,26 @@ function loadMessagesWorker(tabs, answers) {
   const listener = { addListener: noop };
   const heard = [];
   const shown = [];
+  // Every chrome.debugger call, in order ("attach" / method name / "detach"), so a test can prove the attach ->
+  // click -> detach sequence and that detach runs even when a step fails. ``answers.attachError`` / ``commandError``
+  // make attach or the dispatch reject, as Chrome does when it refuses a debuggee or a protocol call fails.
+  const debuggerCalls = [];
   const chrome = {
+    debugger: {
+      attach: (target, _version, cb) => {
+        debuggerCalls.push("attach " + target.tabId);
+        if (answers.attachError) chrome.runtime.lastError = { message: answers.attachError };
+        cb();
+        chrome.runtime.lastError = undefined;
+      },
+      sendCommand: (target, method, params, cb) => {
+        debuggerCalls.push(method + " " + params.type + " @" + params.x + "," + params.y);
+        if (answers.commandError) chrome.runtime.lastError = { message: answers.commandError };
+        cb({});
+        chrome.runtime.lastError = undefined;
+      },
+      detach: (target, cb) => { debuggerCalls.push("detach " + target.tabId); cb(); },
+    },
     runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop,
       getManifest: () => ({ content_scripts: [{ matches: ["https://messages.google.com/*"], js: ["messages-content.js"] }] }) },
     // Putting the script back into a tab: only one listed in ``answers.revives`` comes alive.
@@ -520,6 +539,7 @@ function loadMessagesWorker(tabs, answers) {
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
   context.hear = (message, sender, reply) => heard.forEach((fn) => fn(message, sender || null, reply || noop));
   context.shown = shown;
+  context.debuggerCalls = debuggerCalls;
   return context;
 }
 
@@ -560,6 +580,71 @@ test("prepareMessagesDraft: a tab that never responds, or that Chrome keeps Bent
   assert.match((await silent.prepareMessagesDraft({ id: 1, body: "hi" })).error, /isn't responding.*not sent$/);
   const refused = loadMessagesWorker([{ id: 1 }], { refuses: true });
   assert.match((await refused.prepareMessagesDraft({ id: 1, body: "hi" })).error, /won't let Bento into.*not sent$/);
+});
+
+// --- a2877: the background presses Send itself, over chrome.debugger ---
+
+test("clickSendInMessages: attaches, clicks the Send point, then detaches -- in that order", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  const r = await worker.clickSendInMessages(1, { x: 10, y: 20 });
+  assert.equal(r.pressed, true);
+  assert.deepEqual(worker.debuggerCalls, [
+    "attach 1",
+    "Input.dispatchMouseEvent mouseMoved @10,20",
+    "Input.dispatchMouseEvent mousePressed @10,20",
+    "Input.dispatchMouseEvent mouseReleased @10,20",
+    "detach 1",
+  ]);
+});
+
+test("clickSendInMessages: no Send point means no attach and no click", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  const r = await worker.clickSendInMessages(1, null);
+  assert.equal(r.pressed, false);
+  assert.match(r.why, /couldn't find the Send button/);
+  assert.deepEqual(worker.debuggerCalls, []);
+});
+
+test("clickSendInMessages: a refused attach never clicks (nothing to detach) and says why", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { attachError: "Another debugger is already attached" });
+  const r = await worker.clickSendInMessages(1, { x: 5, y: 5 });
+  assert.equal(r.pressed, false);
+  assert.match(r.why, /couldn't reach Google Messages/);
+  assert.deepEqual(worker.debuggerCalls, ["attach 1"]); // attach failed, so no dispatch and no detach
+});
+
+test("clickSendInMessages: a dispatch that throws STILL detaches, and reports it didn't press", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { commandError: "Target closed" });
+  const r = await worker.clickSendInMessages(1, { x: 7, y: 9 });
+  assert.equal(r.pressed, false);
+  assert.match(r.why, /didn't take the Send click/);
+  // Attach, the dispatch that threw, then the detach that must run on every path.
+  assert.deepEqual(worker.debuggerCalls, ["attach 1", "Input.dispatchMouseEvent mouseMoved @7,9", "detach 1"]);
+});
+
+// A Messages tab that answers the ping and returns a ready box with the Send point.
+const PREPARED = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { ok: true, send: { x: 42, y: 99 } });
+
+test("prepareMessagesDraft: on a ready box it clicks Send itself and leaves the tab where it is", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { 1: PREPARED });
+  const r = await worker.prepareMessagesDraft({ id: 7, body: "hi", thread_id: "messages:c1" });
+  assert.equal(r, null); // waits: the tab's awaitPress reports what became of it
+  assert.deepEqual(worker.debuggerCalls, [
+    "attach 1",
+    "Input.dispatchMouseEvent mouseMoved @42,99",
+    "Input.dispatchMouseEvent mousePressed @42,99",
+    "Input.dispatchMouseEvent mouseReleased @42,99",
+    "detach 1",
+  ]);
+  assert.equal(worker.shown.includes("tab 1"), false); // no focus stolen when Bento pressed it
+});
+
+test("prepareMessagesDraft: when it can't click (attach refused), it brings the tab forward for Scott", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { 1: PREPARED, attachError: "DevTools is open" });
+  const r = await worker.prepareMessagesDraft({ id: 7, body: "hi", thread_id: "messages:c1" });
+  assert.equal(r, null); // still no second report: the same awaitPress reports the outcome
+  assert.deepEqual(worker.debuggerCalls, ["attach 1"]); // attach failed, no click
+  assert.equal(worker.shown.includes("tab 1"), true); // fell back to his own press
 });
 
 // Results objects are built in the vm realm, so bring them across before a strict structural compare.

@@ -8,7 +8,8 @@
     "scripting",
     "notifications",
     "alarms",
-    "storage"
+    "storage",
+    "debugger"
   ],
   "host_permissions": [
     "https://mail.google.com/*",

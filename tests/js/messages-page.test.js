@@ -135,6 +135,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   Object.defineProperty(page, "box", { get: () => boxOf(page.drawn) });
   page.typesHimself = (words) => { page.box.focus(); page.box.textContent = words; };
   const button = { offsetParent: {}, get disabled() { return !page.box.textContent || !!page.unaware; },
+    getBoundingClientRect: () => ({ left: 100, top: 200, width: 40, height: 40 }), // centre (120,220): the point the background clicks
     click: () => assert.fail("the script pressed Send") };
   // Scott's own press: the box empties, then his words appear, first under a placeholder.
   page.press = (words = page.box.textContent) => {
@@ -256,7 +257,9 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     let reply;
     page.listeners.forEach((fn) => fn(message, null, (r) => { reply = r; }));
     await page.run(30000);
-    return { ...reply };
+    // Bring the reply out of the vm realm whole -- a nested value (e.g. the Send point) is a vm-realm object a
+    // shallow spread would leave un-comparable across realms.
+    return reply === undefined ? {} : JSON.parse(JSON.stringify(reply));
   };
   page.prepare = (draft) => ask({ type: "BENTO_PREPARE_MESSAGES", draft: { id: 7, ...draft } });
   page.apply = async (action) => ({ ...(await ask({ type: "BENTO_APPLY_ACTIONS", actions: [{ id: 1, ...action }] })).results[0] });
@@ -513,7 +516,8 @@ test("a pass that hangs is retired, and never joined by a second one on the same
   assert.deepEqual(page.clicked, []);
 });
 
-const READY = { ok: true, error: "" };
+// A placed text carries the Send button's point (centre of the mock's 100,200,40x40 rect) for the background to click.
+const READY = { ok: true, error: "", send: { x: 120, y: 220 } };
 const UNCONFIRMED = /; check Google Messages before trying again$/;
 
 test("a text is put in the right conversation for him to send, and counts as sent only once it shows up there", async () => {
@@ -527,6 +531,15 @@ test("a text is put in the right conversation for him to send, and counts as sen
   assert.deepEqual(page.outcomes, [], "a placeholder is no proof");
   await page.run(2000);
   assert.deepEqual(page.outcomes, [[7, true, ""]]);
+});
+
+test("the placed text hands back the Send button's point for the background to click, and the script never clicks it (a2877)", async () => {
+  const page = await openPage(CONVS());
+  const reply = await page.prepare({ thread_id: "messages:b", body: "on my way" });
+  // Centre of the mock Send button's rect; the hidden second button (offsetParent null) is never chosen.
+  assert.deepEqual(reply.send, { x: 120, y: 220 });
+  // page.box.click would assert.fail; reaching here having only placed the words proves the content script never presses.
+  assert.equal(page.box.textContent, "on my way");
 });
 
 test("the draft's turn rides through to its outcome, so a late report names the try it was (a2828)", async () => {
