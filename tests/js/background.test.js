@@ -253,6 +253,17 @@ test("openSlackTabs: a known workspace with no matching tab drives nothing, neve
   assert.deepEqual(tabs.map((t) => t.id), []); // no tab for this workspace -> none, not everyone's
 });
 
+test("openSlackTabs: with no exact match, keeps an ambiguous tab but never another workspace's (a2848 S5)", async () => {
+  const S0 = "https://slack.example.test/client/T0TEAM/";
+  const worker = loadWorker([
+    { id: 50, url: "https://slack.example.test/client/T0OTHER/C0BBB" }, // positively another workspace
+    { id: 51, url: "https://slack.example.test/" },                     // no /client/ yet -> ambiguous
+  ], {});
+  await setAccounts(worker, [{ address: "T0TEAM", driver: "slack", url: S0, enabled: true }]);
+  const tabs = await worker.openSlackTabs("T0TEAM");
+  assert.deepEqual(tabs.map((t) => t.id), [51]); // the ambiguous/loading tab is kept; T0OTHER's is excluded
+});
+
 test("openSlackTabs: with no account to scope by, every live tab is offered (a2848 S5)", async () => {
   const worker = loadWorker([
     { id: 36, url: "https://slack.example.test/client/T0TEAM/C0AAA" },
