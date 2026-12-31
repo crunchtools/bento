@@ -15,12 +15,11 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // The source declarations the compose code reads (GET /api/sources): requires_picker drives the To-picker,
 // picker_new_from_search allows a typed new name (Messenger), new_message gates the From-ladder. "readonly" is
 // a synthetic source with no way to originate, to exercise the greyed-From branch (spec 003 §4.3, S10/D3).
+// The five real sources come from the generated mirror (one source of truth, kept current by
+// tests/test_source_fixtures.py); "readonly" is a synthetic source with no way to originate, kept here as a
+// local literal to exercise the greyed-From branch (spec 003 §4.3, S10/D3).
 const FIXTURE = {
-  gmail: { id: "gmail", label: "Gmail", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
-  slack: { id: "slack", label: "Slack", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
-  messages: { id: "messages", label: "Google Messages", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
-  messenger: { id: "messenger", label: "Messenger", requires_picker: true, picker_new_from_search: true, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
-  linkedin: { id: "linkedin", label: "LinkedIn", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
+  ...require("./sources.api.json"),
   readonly: { id: "readonly", label: "Read-only", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "n/a" }, reasons: { new_message: "this source can't start a message" } },
 };
 _setSources(FIXTURE);
