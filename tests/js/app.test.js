@@ -75,6 +75,13 @@ test("pickerTarget: a picker compose resolves to one existing conversation, or s
   // own New-message search starts the chat -- but still resolves a known name to its thread.
   assert.deepEqual(pickerTarget("Nobody", recs, true), { thread_id: "" });
   assert.deepEqual(pickerTarget("Ned Porter", recs, true), { thread_id: "example:2-aaa" });
+  // An empty or whitespace-only To is refused on BOTH picker kinds, so Send stays disabled and no compose goes
+  // out without a recipient -- even a search picker needs a typed name before its New-message search can run.
+  for (const allowNew of [false, true]) {
+    assert.match(pickerTarget("", recs, allowNew).error, /Type who you want to message/);
+    assert.match(pickerTarget("   ", recs, allowNew).error, /Type who you want to message/);
+    assert.match(pickerTarget(null, recs, allowNew).error, /Type who you want to message/);
+  }
 });
 
 test("failedSends: a failed LinkedIn reply is restored to its thread like a Messenger one (a2820)", () => {

@@ -65,6 +65,17 @@ test("compose: changing From to another chat account swaps the names, both ways"
   assert.deepEqual(page.list.names, ["Ned Porter"]);
 });
 
+test("compose: the recipients lookup is scoped by the encoded source AND account of the chosen From (S10/D3)", async () => {
+  // The picker names must belong to the account the message is sent from, so the GET must carry both the
+  // source and the account -- a missing or wrong account would load another account's conversations.
+  const urls = [];
+  const page = editor((url) => { urls.push(url); return byUrl(url); });
+  await page.pick("fb"); // the Messenger account "fb"
+  assert.ok(urls.includes("/api/recipients?source=messenger&account=fb"), "scoped to Messenger/fb: " + urls.join(" | "));
+  await page.pick("li"); // the LinkedIn account "li"
+  assert.ok(urls.includes("/api/recipients?source=linkedin&account=li"), "re-scoped to LinkedIn/li on From change: " + urls.join(" | "));
+});
+
 test("compose: a slow answer for the account just left never replaces the current one's names", async () => {
   const waiting = {};
   const page = editor((url) => new Promise((resolve) => { waiting[url.includes("linkedin") ? "li" : "fb"] = resolve; }));

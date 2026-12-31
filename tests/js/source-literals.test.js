@@ -23,14 +23,15 @@ const path = require("node:path");
 const STATIC_DIR = path.join(__dirname, "..", "..", "web", "static");
 const SOURCE_LITERAL = /(===|!==)\s*"(gmail|slack|messages|messenger|linkedin)"/;
 
-// Allowed occurrences, keyed by file: a line that matches SOURCE_LITERAL is fine only if it contains one
-// of these substrings. Grouped by the reason it is not a capability decision (A/B/C/D above).
+// Allowed occurrences, keyed by file: a line that matches SOURCE_LITERAL is fine only if STRIPPING these
+// substrings from it removes every source-name comparison -- an entry must cover each comparison on its line,
+// so a new one bolted on later is still caught. Grouped by the reason it is not a capability decision (A/B/C/D).
 const ALLOWED = {
   "app.js": [
     // (A) display: the human label for each account kind.
     'kind === "slack"', 'kind === "messages"', 'kind === "messenger"', 'kind === "linkedin"',
     // (A) the one chat-vs-mail predicate every caller reads by name, not inline.
-    'sourceOrKind === "slack" || sourceOrKind === "messages"',
+    'sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger" || sourceOrKind === "linkedin"',
     // (B) runtime data: the per-source deep-link builders and the Messenger media tiles return source-specific
     // DATA (a URL / attachment list), they do not gate a control.
     'thread.source !== "messenger"', 'thread.source !== "linkedin"', 'm.source !== "messenger"',
@@ -95,8 +96,12 @@ test("web controls decide capability by declaration, never by a source-name lite
     lines.forEach((line, i) => {
       if (line.trim().startsWith("//")) return; // a prose comment is not control logic
       if (!SOURCE_LITERAL.test(line)) return;
-      if (allowed.some((ok) => line.includes(ok))) return;
-      offenders.push(`${file}:${i + 1}: ${line.trim()}`);
+      // Strip every allowed expression that appears, then re-test: a comparison LEFT on the line is one the
+      // allow-list does not cover, so a new capability check added to an already-allowed line is caught rather
+      // than waved through because the line contains an allowed substring somewhere else.
+      let residual = line;
+      for (const ok of allowed) if (residual.includes(ok)) residual = residual.replace(ok, "");
+      if (SOURCE_LITERAL.test(residual)) offenders.push(`${file}:${i + 1}: ${line.trim()}`);
     });
   }
   assert.deepEqual(offenders, [], "source-name literal(s) in control logic — drive these from bentoCapability/the descriptor, or add to the TIGHT allow-list only if genuinely display/runtime/widget:\n" + offenders.join("\n"));

@@ -434,11 +434,20 @@ function bentoSelfInitial(source, letter, identityName, address) {
 // identity (no match) or is shared across people (a collapsed entry with no thread_id). Pure, DOM-free.
 function bentoPickerTarget(name, recipients, allowNew) {
   const want = String(name || "").trim().toLowerCase();
-  const matches = (recipients || []).filter(function (r) { return String(r && r.name || "").toLowerCase() === want; });
-  const one = matches.length === 1 ? matches[0] : null;
+  // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
+  if (!want) return { error: "Type who you want to message." };
+  // One pass, stopping at the second match: the compose calls this on every keystroke, so don't allocate a
+  // filtered array or keep scanning once a name is already ambiguous.
+  const list = recipients || [];
+  let one = null;
+  let count = 0;
+  for (let i = 0; i < list.length && count < 2; i++) {
+    if (String(list[i] && list[i].name || "").toLowerCase() === want) { one = list[i]; count += 1; }
+  }
+  if (count !== 1) one = null;
   if (one && one.thread_id) return { thread_id: one.thread_id };
   if (allowNew) return { thread_id: "" }; // a typed new name: the service's own New-message search finds them
-  if (!matches.length) return { error: "Pick someone you already have a conversation with." };
+  if (!count) return { error: "Pick someone you already have a conversation with." };
   return { error: "More than one conversation has that name. Open the right one and write there." };
 }
 
