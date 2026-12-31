@@ -46,7 +46,29 @@ global.bentoSourceControlReason = app.sourceControlReason;
 global.bentoOpenStateLabel = app.openStateLabel;
 global.formatDetailDate = function (v) { return String(v); };
 
-const { populateAccounts } = require("../../web/static/app-settings.js");
+const { populateAccounts, renderAccountsList } = require("../../web/static/app-settings.js");
+
+// The text of the one account row whose title matches `title`, so a join test can assert each account got
+// ITS OWN health, not a neighbour's. Rows are the .bento-account-row divs renderAccountsList appends.
+function rowText(container, title) {
+  const rows = flatten(container).filter((n) => n.className === "bento-account-row");
+  const match = rows.find((r) => flatten(r).some((n) => n.className === "bento-account-row__title" && n.textContent === title));
+  return match ? allText(match) : "";
+}
+function rowButtons(container, title) {
+  const rows = flatten(container).filter((n) => n.className === "bento-account-row");
+  const match = rows.find((r) => flatten(r).some((n) => n.className === "bento-account-row__title" && n.textContent === title));
+  if (!match) return {};
+  // Only the nudge controls, not the row's own open-button/chevron: scope to the health controls bar.
+  const controls = flatten(match).find((n) => n.className === "bento-account-health__controls");
+  if (!controls) return {};
+  const out = {};
+  flatten(controls).filter((n) => n.tagName === "button").forEach((b) => {
+    const span = (b.children || []).find((c) => c.textContent);
+    if (span) out[span.textContent] = b;
+  });
+  return out;
+}
 
 // A promise we resolve/reject by hand, so we can inspect the page BETWEEN the call and the answers landing.
 function deferred() {
@@ -132,4 +154,47 @@ test("with no cache, a failed load shows the one-line error (a2857)", async () =
   await done;
 
   assert.match(allText(container), /Couldn't load accounts/);
+});
+
+// Focused coverage for renderAccountsList's joins (gatehouse tests, #161): multiple accounts each get
+// their OWN health row (by address) and control capabilities (by the health row's driver, else the
+// account's driver/kind), an account with no health row shows the no-status hint and no controls.
+const GMAIL_DESC = { id: "gmail", label: "Gmail", recovery: { wake_tries: 1, reattach_only: false, open_tab: true, open_cap: 5 } };
+const MESSAGES_DESC = { id: "messages", label: "Messages", recovery: { wake_tries: 0, reattach_only: true, open_tab: false, open_cap: 0 } };
+
+test("renderAccountsList joins each account to its own health row and descriptor (a2863)", () => {
+  const container = makeNode("div");
+  const accounts = [
+    { id: 11, address: "g@example.com", kind: "gmail", driver: "gmail", display_name: "Gmail", enabled: true },
+    { id: 22, address: "m@example.com", kind: "messages", driver: "messages", display_name: "Messages", enabled: true },
+    { id: 33, address: "n@example.com", kind: "slack", display_name: "New", enabled: true },
+  ];
+  const health = [
+    { account: "g@example.com", driver: "gmail", url_key: "https://mail.google.com/mail/u/0/",
+      tab_state: "awake", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
+      open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0 },
+    // No driver on this row, so the descriptor join must fall back to the account's driver/kind ("messages").
+    { account: "m@example.com", driver: "", url_key: "https://messages.google.com/web/",
+      tab_state: "asleep", signed_in: "no", last_read_at: "", last_stored_at: "",
+      open_state: "idle", open_attempts: 0, last_error: "", quiet: true, queued: 0, held: 0, failed: 0 },
+    // n@example.com has NO health row at all.
+  ];
+  renderAccountsList(container, accounts, [], null, health, [GMAIL_DESC, MESSAGES_DESC]);
+
+  // Each account shows ITS OWN status, never a neighbour's.
+  assert.match(rowText(container, "Gmail"), /Signed in: yes/);
+  assert.match(rowText(container, "Gmail"), /open and awake/);
+  assert.match(rowText(container, "Messages"), /Signed in: no/);
+  assert.match(rowText(container, "Messages"), /asleep/);
+  assert.ok(!rowText(container, "Gmail").includes("Signed in: no"), "the Gmail row didn't inherit Messages' status");
+
+  // The account with no health row shows the no-status hint and offers no controls.
+  assert.match(rowText(container, "New"), /No status yet/);
+  assert.equal(Object.keys(rowButtons(container, "New")).length, 0);
+
+  // Capabilities follow the joined descriptor: Gmail allows "Open a tab" (open_tab + a learned url_key);
+  // Messages — reached via the driver/kind fallback since its health row had no driver — forbids it.
+  assert.equal(rowButtons(container, "Gmail")["Open a tab"].disabled, false);
+  assert.equal(rowButtons(container, "Messages")["Open a tab"].disabled, true);
+  assert.ok(rowButtons(container, "Messages")["Open a tab"].title, "a greyed control carries its reason");
 });

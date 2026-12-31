@@ -584,13 +584,20 @@
       return;
     }
     const extInfo = await extReq;
-    const sources = await srcReq;
-    const healthView = await healthReq;
     const accounts = listing.accounts || [];
     const pending = listing.pending || [];
+    uiState.accounts = { accounts: accounts, pending: pending };
+    persistUiState();
+    // Paint the fresh accounts as soon as accounts + extension-info are in, reusing whatever health we last
+    // cached, so a slow or stalled /api/sources(/health) can't gate showing the account data itself. The
+    // health requests stay independent and fold into the rows when they land below.
+    const priorHealth = uiState.sourceHealth || {};
+    renderAccountsList(
+      container, accounts, pending, extInfo, priorHealth.health || [], priorHealth.descriptors || []
+    );
+    const [sources, healthView] = await Promise.all([srcReq, healthReq]);
     const descriptors = (sources && sources.sources) || [];
     const health = (healthView && healthView.health) || [];
-    uiState.accounts = { accounts: accounts, pending: pending };
     uiState.sourceHealth = { health: health, descriptors: descriptors };
     persistUiState();
     renderAccountsList(container, accounts, pending, extInfo, health, descriptors);
