@@ -203,7 +203,7 @@ def _unread(store: Store) -> int:
     return int(row[0])
 
 
-def _list_row(words: str, *, unread: bool = True, cid: str = _CID) -> IngestMessage:
+def _list_row(words: str, *, unread: bool = True, cid: str = _CID, ts: float = _PAST_TS) -> IngestMessage:
     # The conversation's ONE list/summary row ("L"), as the Chats-list scrape sends it: its preview line and the
     # site's own unread flag for the whole chat. Not a real bubble.
     return IngestMessage(
@@ -218,7 +218,7 @@ def _list_row(words: str, *, unread: bool = True, cid: str = _CID) -> IngestMess
         snippet=words,
         body_text=words,
         unread=unread,
-        ts=_PAST_TS,
+        ts=ts,
     )
 
 
@@ -244,6 +244,20 @@ def test_opening_a_chat_whose_only_unread_row_is_the_summary_stays_read_across_s
 
     # A genuinely newer line (a changed preview) does re-light it -- the read only held the line it was made on.
     store.upsert_messages(MESSENGER_ACCOUNT, [_list_row("one more thing", unread=True)])
+    assert _unread(store) == 1
+
+
+def test_a_repeated_line_with_a_newer_timestamp_relights_even_when_the_preview_matches(store: Store) -> None:
+    # gatehouse r5111657554: a new message whose text happens to match the read line (a short reply, the same
+    # emoji sent again) carries a later timestamp -- that is a genuinely new line and must re-light, not be held read.
+    _enable(store)
+    tid = f"messenger:{_CID}"
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=False), _list_row("👍", unread=True, ts=_PAST_TS)])
+    read = store.perform_action("read", tid)
+    store.complete_action(read["id"], ok=True)
+    assert _unread(store) == 0
+    # Same preview text, a minute later: the same emoji sent anew. The newer ts tells it from a stale re-scrape.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_list_row("👍", unread=True, ts=_PAST_TS + 60)])
     assert _unread(store) == 1
 
 
