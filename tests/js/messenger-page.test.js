@@ -109,17 +109,14 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     later(dialogMs, () => draw(screens));
   };
   page.drop = (cid) => grid.kids.filter((row) => row.querySelector(`a[href="/t/${cid}"]`)).forEach((row) => row.remove());
-  // An archived row leaves the list at once but is saved 3 seconds later, and only if the page is still there. With
-  // ``archives`` off, Messenger puts it back instead.
+  page.archivedChats = new Set();
+  // Archiving KEEPS the row in the Chats list (live: Messenger drops it only on a reload) and flips its menu item to
+  // "Unarchive chat" -- that flip is the done signal, not the row leaving (a2884). With ``archives`` off the archive
+  // never takes: the menu stays "Archive chat". ``onArchived`` lets a test simulate a reply arriving right after.
   page.archive = (cid) => {
     const row = grid.kids.find((r) => r.querySelector(`a[href="/t/${cid}"]`));
-    page.drop(cid);
-    const visits = page.visits.length;
-    later(3000, () => {
-      if (archives && page.visits.length === visits) page.saved.push(cid);
-      if (!archives) grid.add(row);
-      if (page.onArchived) page.onArchived(row);
-    });
+    if (archives) { page.archivedChats.add(cid); page.saved.push(cid); }
+    if (page.onArchived) page.onArchived(row);
   };
   ["41", "42", "43"].forEach((cid) => {
     const more = button("", () => {
@@ -131,7 +128,11 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
           ? item("Mark as read", () => { page.marked.push("read " + cid); page.unread.delete(cid); })
           : item("Mark as unread", () => { page.marked.push("unread " + cid); page.unread.add(cid); });
         const walked = Object.keys(page.steps || {}).map((label) => item(label, () => page.walk(page.steps[label])));
-        const menu = new Node("div", { role: "menu" }, [mark, ...walked, item("Archive chat", () => page.archive(cid)),
+        // The archive item flips to "Unarchive chat" once the chat is archived, as it does live.
+        const archiveItem = page.archivedChats.has(cid)
+          ? item("Unarchive chat", () => { page.archivedChats.delete(cid); page.unarchived.push(cid); })
+          : item("Archive chat", () => page.archive(cid));
+        const menu = new Node("div", { role: "menu" }, [mark, ...walked, archiveItem,
           item("Delete chat", () => { if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); })]);
         body.add(menu);
         page.closeMenu = close;
@@ -478,10 +479,21 @@ test("delete: a dry run finds the item and presses nothing", async () => {
   assert.equal(page.body.querySelector('[role="menu"]'), null);
 });
 
-test("archive: the late menu is waited for too", async () => {
+test("archive: done when the row's menu flips to Unarchive, and the row stays in the list (a2884)", async () => {
   const page = openPage();
   assert.equal((await page.apply({ action: "archive" })).ok, true);
-  assert.deepEqual(page.listed(), ["41", "43"]);
+  assert.deepEqual(page.listed(), ["41", "42", "43"]); // live: Messenger keeps the row until a reload
+  assert.deepEqual(page.saved, ["42"]);
+  assert.ok(page.archivedChats.has("42"));
+});
+
+test("archive: a row that merely leaves the rendered window is NOT taken as done (a2884)", async () => {
+  // archives off = the archive never takes: the menu keeps offering "Archive chat". Dropping the row (as a
+  // virtualized list recycles it) must NOT read as done -- the old row-gone signal's false positive.
+  const page = openPage({ archives: false });
+  page.onArchived = (row) => row.remove(); // the row leaves the window right after the click, but nothing was archived
+  const outcome = await page.apply({ action: "archive" });
+  assert.deepEqual([outcome.ok, outcome.retry], [false, true]); // held (menu unreadable), never a false done
 });
 
 test("archive: done only once Messenger has saved it, and nothing of ours loads a page before that", async () => {
@@ -509,19 +521,19 @@ test("archive: a chat Messenger puts back is a failure, unless it is back with a
   assert.equal((await old.apply({ action: "archive" })).ok, false);
 });
 
-test("archive: a chat that already left the list is done, but only once the whole list was read", async () => {
-  const page = openPage();
-  assert.equal((await page.apply({ action: "archive" })).ok, true);
-  assert.equal((await page.apply({ id: 485, action: "archive" }, 60000)).ok, true);
-  assert.deepEqual(page.listed(), ["41", "43"]);
-  // Marking it unread has no such answer: that one is held.
-  const held = await page.apply({ id: 486, action: "unread" }, 60000);
+test("archive: a chat gone from the Chats list is done only if it is on /archived/, never just missing (a2884)", async () => {
+  // A chat with no Chats-list row but present on /archived/ IS archived: idempotent done, confirmed at the source.
+  const onArchived = openPage(); // chats 41/42/43; 90 is on /archived/
+  assert.equal((await onArchived.apply({ id: 485, action: "archive", messenger_thread_id: "90" }, 60000)).ok, true);
+  // A chat in neither list can't be confirmed, so it is held -- never a false done because its row was missing.
+  const nowhere = openPage();
+  const held = await nowhere.apply({ id: 486, action: "archive", messenger_thread_id: "nope" }, 60000);
   assert.deepEqual([held.ok, held.retry], [false, true]);
-  // He is looking at the list, so it wasn't read to its end.
-  const busy = openPage({ focused: true });
-  busy.drop("42");
-  const unsure = await busy.apply({ action: "archive" }, 60000);
-  assert.deepEqual([unsure.ok, unsure.retry], [false, true]);
+  // A non-archive action on a missing row is held as before.
+  const unreadable = openPage();
+  unreadable.drop("42");
+  const heldUnread = await unreadable.apply({ id: 487, action: "unread" }, 60000);
+  assert.deepEqual([heldUnread.ok, heldUnread.retry], [false, true]);
 });
 
 test("read and unread: press Messenger's own item, and leave a chat already in that state alone", async () => {

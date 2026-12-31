@@ -1143,6 +1143,20 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_messenger_inbox"
+justification = "reconcile_messenger_inbox and bring_back_messenger_places are the two arms of the same Messenger placement truth -- one removes chats gone at the source, the other brings archived chats back when they return to Chats (a2884). They deliberately share the seen-ids/cutoff/_tx/guarded-SELECT-then-UPDATE skeleton; the detector reads the parallel shape as duplication, but they move membership in opposite directions under different guards and merging them into one direction-flagged helper would read worse than the two mirrored readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_messenger_places"
+justification = "bring_back_messenger_places deliberately mirrors reconcile_messenger_inbox (the two arms of Messenger placement truth: bring archived chats back vs remove chats gone at the source, a2884). The shared seen-ids/cutoff/_tx/guarded-SELECT-then-UPDATE skeleton is intentional symmetry, not shared logic; the two carry opposite membership moves and different guards, so a merged helper would be indirection that reads worse."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
 path = "extension/chrome/background.js"
 pattern = "findAuthUserFor"
 justification = "findAuthUserFor and its nested tryNext retry share the account-probe shape with sendGmailReplyTab; the detector matched the try-each-tab skeleton, not shared logic -- one finds the signed-in user, the other sends a reply."
