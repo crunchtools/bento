@@ -1859,3 +1859,35 @@ a.bento-msg__media:hover .bento-msg__media-label { text-decoration: underline; }
 .bento-textsend__status { font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #6a6e73); }
 .bento-textsend--failed .bento-textsend__status { color: var(--pf-t--global--color--status--danger--default, #c9190b); }
 .bento-textsend__actions { display: flex; gap: 0.75rem; }
+
+/* ---- Feedback vocabulary (#121 step 2): two glyphs, the ring and the dot --------------------
+   The ring sits where the date is while an action is pending at the platform, and fades out over
+   300 ms once it is confirmed; the dot replaces it when the platform refused. A muted note names the
+   platform ("In Gmail" / "Sent") for 2 s on a confirmed action in the open thread. Source-blind. */
+.bento-op-ring {
+  display: inline-block;
+  inline-size: 0.6rem;
+  block-size: 0.6rem;
+  border: 1.5px solid var(--pf-t--global--text--color--subtle, #6a6e73);
+  border-radius: 50%;
+  background: transparent;
+  vertical-align: middle;
+}
+.bento-op-ring.is-synced { animation: bento-op-ring-fade 300ms ease-out forwards; }
+@keyframes bento-op-ring-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.bento-op-dot {
+  display: inline-block;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-radius: 50%;
+  background: var(--pf-t--global--color--status--danger--default, #c9190b);
+  vertical-align: middle;
+}
+.bento-op-caption,
+.bento-op-note {
+  font-size: var(--pf-t--global--font--size--xs, 0.75rem);
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}

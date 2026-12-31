@@ -39,6 +39,7 @@ const SHELL_ASSETS = [
   "/static/app.js?v=__BENTO_BUILD__",
   "/static/app-state.js?v=__BENTO_BUILD__",
   "/static/app-helpers.js?v=__BENTO_BUILD__",
+  "/static/app-opstate.js?v=__BENTO_BUILD__",
   "/static/app-actions.js?v=__BENTO_BUILD__",
   "/static/app-labels.js?v=__BENTO_BUILD__",
   "/static/app-leftpane.js?v=__BENTO_BUILD__",
