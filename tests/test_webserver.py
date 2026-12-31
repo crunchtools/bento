@@ -1818,6 +1818,23 @@ def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
 
 def test_messenger_compose_can_target_an_existing_thread(app: BentoApp) -> None:
     # M03: a Messenger compose's source and chosen conversation are PATCHable, so it sends INTO that thread.
+    # The picker offers only conversations Bento already holds, so the chosen thread exists in the store.
+    _approve_account(app, "messenger", "messenger")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_as_source(
+        app,
+        "messenger",
+        "messenger",
+        [
+            {
+                "source_message_id": "m1",
+                "source_thread_id": "999",
+                "from_name": "Alice",
+                "subject": "hi",
+                "ts": 1_700_000_000,
+            }
+        ],
+    )
     draft = json.loads(app.handle("POST", "/api/drafts", None, json.dumps({"kind": "compose"}).encode()).body)
     patch = json.dumps(
         {"account": "messenger", "source": "messenger", "thread_id": "messenger:999", "to": "Alice", "body": "hi"}
@@ -3055,6 +3072,19 @@ def test_linkedin_send_with_no_thread_is_refused_over_http(app: BentoApp) -> Non
     body = json.dumps({"kind": "compose"}).encode()
     draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
     patch = {"account": "linkedin", "source": "linkedin", "thread_id": "", "to": "Ned", "body": "hi"}
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, json.dumps(patch).encode())
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    resp = app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    assert resp.status == 403
+    assert app._store.pending_sends("linkedin") == []
+
+
+def test_send_to_a_forged_picker_thread_is_refused_over_http(app: BentoApp) -> None:
+    # A well-formed but forged/stale thread id names no conversation Bento holds, so the single send path
+    # refuses it even once armed -- a picker source can only send into a conversation it already knows (S3b).
+    body = json.dumps({"kind": "compose"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    patch = {"account": "linkedin", "source": "linkedin", "thread_id": "linkedin:FORGED", "body": "hi"}
     app.handle("PATCH", f"/api/drafts/{draft['id']}", None, json.dumps(patch).encode())
     armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
     resp = app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
