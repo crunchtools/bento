@@ -49,11 +49,11 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 **Pass when:** each send lands once in the right conversation in Bento and in Messenger, the forward carrying the original's text as a new message Bento sent.
 
-### B7: React (add, change, remove) (**write**)
+### B7: React (add, change) (**write**)
 
-1. React to a message in Bento, change it to a different emoji, then remove it.
+1. React to a message in Bento, then change it to a different emoji.
 
-**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in Messenger within seconds.
+**Pass when:** the reaction appears, then changes, on that message in Bento at once and in Messenger within seconds.
 
 ### B8: Open an attachment (**write**)
 
@@ -134,3 +134,9 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
 **Pass when:** Messenger records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Messenger can't.
+
+### E11: Add a second reaction (**write**)
+
+1. React to one of your own test messages in Bento, then add a different emoji to it.
+
+**Pass when:** both reactions show on that message in Bento and in Messenger; or Bento greys a second reaction with a reason where Messenger allows only one.

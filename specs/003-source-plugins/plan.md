@@ -614,7 +614,7 @@ Phase C, last.
   counts, `tests/test_labels.py`. **S**
 - **S13 — Manual QA to Basic and Enhanced** (docs; lane D, no code). *Files:*
   `docs/manual-qa/{gmail,slack,messages,messenger,linkedin}.md` rebuilt to the ten
-  Basic (`B1`–`B10`) and ten Enhanced (`E1`–`E10`) cases — one short click-and-see
+  Basic (`B1`–`B10`) and eleven Enhanced (`E1`–`E11`) cases — one short click-and-see
   script each, identical across all five files with only the platform's observable
   result differing; `docs/manual-qa/FRAMEWORK.md` (new; the single source for the
   cases, the unified-path rule, how a run is driven through Claude in Chrome, how a
@@ -627,7 +627,7 @@ Phase C, last.
   `FRAMEWORK.md`. **M** (docs)
 - **S13-test — Manual QA conformance** (lane D). *Files:*
   `tests/test_manual_qa_docs.py`. *Done when:* each platform file has exactly the
-  twenty case ids `B1`–`B10` and `E1`–`E10` and no others; `FRAMEWORK.md` states
+  twenty-one case ids `B1`–`B10` and `E1`–`E11` and no others; `FRAMEWORK.md` states
   the 10/10 Basic bar; `conventions.md` points at `FRAMEWORK.md`. **S** Waits: S13.
 - **S14 — Attachment capture on Slack and LinkedIn** (settled: build; one PR each).
   Slack: file blocks from `E/slack-content.js:458-592` / `E/slack-api.js:510-511`
