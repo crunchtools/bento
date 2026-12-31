@@ -788,13 +788,16 @@
     return uid;
   }
 
-  // Page through ONE search query, folding every new match into the shared ``seen`` dedup set, ingesting
-  // per page, and collecting CHANNEL threads AND DM/mpim conversations to complete later. Returns how
-  // many NEW messages it added. ``seen``/``metaCache``/``threads``/``convos`` are shared across every
-  // query of a backfill so a message matched by two queries (e.g. a DM that is also a mention) ingests,
-  // and counts toward truth, exactly once.
-  async function pageSearch(token, query, accountId, accountName, seen, metaCache, threads, convos, nameOf, selfId, membersOf, run) {
+  // Page through ONE search query, folding every new match into the shared ``seen`` dedup set, RETURNING
+  // the matched rows (the caller ingests them -- so the same walk can feed a search that only wants the
+  // rows, not an inbox write), and collecting CHANNEL threads AND DM/mpim conversations to complete later.
+  // Returns { matched, rows }: ``matched`` counts every NEW ts seen (including ones left unfiled), ``rows``
+  // are the ingestable messages. ``seen``/``metaCache``/``threads``/``convos`` are shared across every query
+  // of a backfill so a message matched by two queries (e.g. a DM that is also a mention) is produced, and
+  // counts toward truth, exactly once.
+  async function pageSearch(token, query, seen, metaCache, threads, convos, nameOf, selfId, membersOf, run) {
     var matched = 0;
+    var rows = [];
     var more = true;
     // "to:me" returns ONLY DMs and group DMs, never channel messages, so every match of this query is a
     // dm/mpim by definition -- the classifier's backstop against a Grid mpim typing as a channel.
@@ -809,7 +812,6 @@
       } catch (e) { giveUpIfStalled(run); bump(run, "search_failed"); break; } // still ``more``: this read is not the whole inbox
       var mm = (sr && sr.messages && sr.messages.matches) || [];
       if (!mm.length) { more = false; break; }
-      var batch = [];
       for (var i = 0; i < mm.length; i++) {
         var m = mm[i];
         if (!m.ts || seen[m.ts]) continue;
@@ -828,7 +830,7 @@
         var toLine = (cid && (meta.type === "dm" || meta.type === "mpim"))
           ? await toLineFor(await membersOf(cid), m.user, selfId, nameOf) : "";
         giveUpIfStalled(run);
-        batch.push(searchMatchToMsg(m, meta, cid, nm, text, selfId, av, toLine));
+        rows.push(searchMatchToMsg(m, meta, cid, nm, text, selfId, av, toLine));
         // CHANNEL threads complete via conversations.replies (starter + replies search missed).
         // DM / group DM conversations complete via conversations.history (search returns only the
         // matched messages, so the rest of the back-and-forth — other people's lines — is missing).
@@ -842,13 +844,12 @@
           convos[cid] = meta.type;
         }
       }
-      ingest(accountId, accountName, batch);
       var pages = (sr.messages.paging && sr.messages.paging.pages) || page;
       if (page >= pages) { more = false; break; }
     }
     // Stopped by a refusal or by MAX_SEARCH_PAGES: what was not read must not be taken for "gone".
     if (more) run.complete = false;
-    return matched;
+    return { matched: matched, rows: rows };
   }
 
   // The account's lookback in days (0 = all of it), or null when Bento can't say.
@@ -941,9 +942,10 @@
 
     var matched = 0;
     for (var qi = 0; qi < queries.length; qi++) {
-      matched += await pageSearch(
-        token, queries[qi], accountId, accountName, seen, metaCache, threads, convos, nameOf, uid,
-        membersOf, run);
+      var qres = await pageSearch(
+        token, queries[qi], seen, metaCache, threads, convos, nameOf, uid, membersOf, run);
+      matched += qres.matched;
+      ingest(accountId, accountName, qres.rows);
     }
 
     // Complete each distinct channel thread (adds the starter + any replies search missed).
@@ -1200,8 +1202,9 @@
       var seen = Object.create(null);
       var queries = await inboxQueries(token, uid, searchFrom(cutoffMs));
       for (var q = 0; q < queries.length; q++) {
-        matched += await pageSearch(token, queries[q], acct.id, name, seen, kit.meta, {}, {}, kit.nameOf, uid,
-          kit.membersOf, run);
+        var lres = await pageSearch(token, queries[q], seen, kit.meta, {}, {}, kit.nameOf, uid, kit.membersOf, run);
+        matched += lres.matched;
+        ingest(acct.id, name, lres.rows);
       }
       truths.push({ account: acct.id, ids: Object.keys(seen), floor: Math.ceil(cutoffMs / 1000) });
     }
