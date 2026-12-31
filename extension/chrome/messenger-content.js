@@ -3505,10 +3505,14 @@ function bentoMsgrReactionItem(menu, emoji) {
   // New-message recipient matches), or the overall wait is spent. Never rejects.
   function settleSearchResults() {
     return bentoMsgrSettle(function () {
+      // Only the first MSGR_SEARCH_MAX links can affect the capped collection, so the change signature stops
+      // there instead of traversing and allocating the whole rendered set every poll (gatehouse r5111895249).
       var links = searchResultLinks(searchResultsRegion());
-      return [].map.call(links, function (a) {
-        return (attr(a, "href") || "") + "\x1f" + (attr(a, "aria-label") || "");
-      }).join("\n");
+      var sig = [];
+      for (var i = 0; i < links.length && i < MSGR_SEARCH_MAX; i++) {
+        sig.push((attr(links[i], "href") || "") + "\x1f" + (attr(links[i], "aria-label") || ""));
+      }
+      return sig.join("\n");
     }, MSGR_SEARCH_POLL_MS, MSGR_SEARCH_QUIET_MS, MSGR_SEARCH_RESULTS_WAIT_MS);
   }
   // The rendered result rows as ingest rows, read EXACTLY as scrapeList reads a Chats-list row (so the shape
@@ -3574,8 +3578,8 @@ function bentoMsgrReactionItem(menu, emoji) {
           return { rows: result.rows, truncated: result.truncated, error: "" };
         })
         .catch(function (err) {
-          void err; // the error, never the phrase
-          return { rows: [], truncated: false, error: "messenger search failed" };
+          // Keep the error CLASS (err.name) for the diag below -- never the message or the phrase (r5111895260).
+          return { rows: [], truncated: false, error: "messenger search failed", errName: err && err.name };
         })
         .then(function (result) {
           return clearSearch(field).then(function () { return result; });
@@ -3592,7 +3596,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (!phrase) { try { sendResponse({ rows: [], truncated: false }); } catch (e) { void e; } return; } // sync: nothing to search
     runTabJob(function () { return searchMessenger(phrase); }).then(function (r) {
       chrome.runtime.sendMessage(
-        { type: "BENTO_DIAG", diag: { type: "messenger-search", rows: r.rows.length, truncated: r.truncated ? 1 : 0, failed: r.error ? 1 : 0, host: location.host } },
+        { type: "BENTO_DIAG", diag: { type: "messenger-search", rows: r.rows.length, truncated: r.truncated ? 1 : 0, failed: r.error ? 1 : 0, err: r.errName, host: location.host } },
         function () { void chrome.runtime.lastError; }
       );
       try { sendResponse({ rows: r.rows, truncated: r.truncated, error: r.error || "" }); } catch (e) { void e; }
