@@ -404,6 +404,26 @@ CREATE TABLE IF NOT EXISTS gmail_drafts (
     saved_ms        INTEGER NOT NULL DEFAULT 0, -- the time stamp Bento last gave it in Gmail
     tried_ms        TEXT NOT NULL DEFAULT '[]'  -- JSON: stamps handed out since, for writes not reported back
 );
+-- Per-source health (spec 003 §3.3), one row per (driver, account URL): the state words, counts and
+-- times that say whether a source is awake and keeping up -- never message content. ``url_key`` is the
+-- account URL the tab reduced to (e.g. /mail/u/1/ or the service origin), never a conversation path, and
+-- ``last_error`` is a fixed plain phrase, never names, numbers or ids (spec §5). The extension posts tab
+-- state here; the server stamps the read/store times. ``account`` is '' while a source is still learning
+-- which address a tab belongs to.
+CREATE TABLE IF NOT EXISTS source_health (
+    driver         TEXT NOT NULL,
+    url_key        TEXT NOT NULL,             -- the account URL the tab reduced to; never deeper
+    account        TEXT NOT NULL DEFAULT '',  -- accounts.address once known ('' while learning)
+    tab_state      TEXT NOT NULL DEFAULT '',  -- closed|asleep|frozen|absent|silent|refused|awake
+    answering      INTEGER NOT NULL DEFAULT 0,
+    signed_in      TEXT NOT NULL DEFAULT '',  -- 'yes'|'no'|'' (unknown)
+    duplicates     INTEGER NOT NULL DEFAULT 0,
+    reported_at    TEXT NOT NULL DEFAULT '',
+    last_read_at   TEXT NOT NULL DEFAULT '',  -- a read finished (even if it found nothing)
+    last_stored_at TEXT NOT NULL DEFAULT '',  -- a batch stored >= 1 row
+    last_error     TEXT NOT NULL DEFAULT '',  -- plain words, no content
+    PRIMARY KEY (driver, url_key)
+);
 """
 
 _FTS_SCHEMA = """

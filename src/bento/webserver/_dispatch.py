@@ -20,6 +20,7 @@ from bento.sync import SyncCoordinator
 
 from ._constants import (
     _GATED_EXT_PATHS,
+    _GATED_EXT_POST_PATHS,
     _HTTP_UPGRADE_REQUIRED,
     _PAGE_CHANNEL_ORIGINS,
     _PAGE_CHANNEL_PATHS,
@@ -137,7 +138,7 @@ class AppBase(_Base):
             # minute first: an orphaned content script can't upgrade itself and would otherwise re-poll
             # the instant it's refused. Everything else is refused at once: held, a few posts take all
             # six of Chrome's connections, and the check that would upgrade the extension waits behind them.
-            if path in _GATED_EXT_PATHS:
+            if path in _GATED_EXT_PATHS or (method == "POST" and path in _GATED_EXT_POST_PATHS):
                 outdated = self._outdated_response(version, origin)
                 if outdated is not None:
                     if path == "/api/sync/wait":
@@ -247,6 +248,7 @@ class AppBase(_Base):
             "/api/labels": self._api_labels,
             "/api/settings": self._api_settings,
             "/api/sources": self._api_sources,
+            "/api/sources/health": self._api_sources_health,
         }
         route = exact.get(path)
         if route is not None:
@@ -286,6 +288,7 @@ class AppBase(_Base):
             "/api/gmail-drafts/report": self._gmail_drafts_report,
             "/api/gmail-labels/ids": self._gmail_label_ids,
             "/api/diag": self._diag,
+            "/api/sources/health": self._api_sources_health_report,
             "/api/settings": self._settings_update,
             "/api/labels": self._label_create,
             "/api/snooze": self._snooze,

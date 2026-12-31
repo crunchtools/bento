@@ -113,6 +113,7 @@ from .actions import ActionsMixin, Press
 from .base import StoreBase
 from .drafts import DraftsMixin
 from .gmail_drafts import GmailDraftsMixin
+from .health import HealthMixin, SourceHealthReport
 from .history import HistoryMixin
 from .inbox import InboxMixin
 from .labels import LabelsMixin
@@ -133,6 +134,7 @@ class Store(
     ActionsMixin,
     DraftsMixin,
     GmailDraftsMixin,
+    HealthMixin,
     HistoryMixin,
     StoreBase,
 ):
@@ -202,6 +204,7 @@ __all__ = [
     "AccountsMixin",
     "ActionsMixin",
     "DraftsMixin",
+    "HealthMixin",
     "HistoryMixin",
     "InboxMixin",
     "LabelRow",
@@ -211,6 +214,7 @@ __all__ = [
     "NewslettersMixin",
     "Press",
     "SnoozesMixin",
+    "SourceHealthReport",
     "SourceLabel",
     "Store",
     "StoreBase",

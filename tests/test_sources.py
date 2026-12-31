@@ -21,7 +21,7 @@ from bento.sources import (
     register,
 )
 from bento.sources._contract import Recovery, existing_thread_id
-from bento.store import Store
+from bento.store import ACCOUNT_URL_SPECS, Store
 from bento.webserver import BentoApp
 
 _REPO = Path(__file__).resolve().parent.parent
@@ -66,6 +66,15 @@ def test_fixed_and_multi_account_flags() -> None:
     assert not by_id["gmail"].personal and not by_id["slack"].personal
     for sid in ("messages", "messenger", "linkedin"):
         assert by_id[sid].personal
+
+
+def test_account_url_specs_match_descriptors() -> None:
+    # Divergence guard: the store's ACCOUNT_URL_SPECS and the source descriptors must agree on each
+    # source's URL pattern and example. Removed at S10, when ACCOUNT_URL_SPECS is dropped in favour
+    # of the descriptors.
+    for sid, spec in ACCOUNT_URL_SPECS.items():
+        assert spec["pattern"] == SOURCES[sid].url_pattern, f"{sid} url_pattern diverged"
+        assert spec["example"] == SOURCES[sid].url_example, f"{sid} url_example diverged"
 
 
 def test_messages_recovery_is_reattach_only() -> None:
