@@ -614,13 +614,13 @@ class InboxMixin(_Base):
             self._conn.because("inbox read")
             for thread_id, place in places.items():
                 here = self._conn.execute(
-                    "SELECT MAX(in_inbox) AS inside, MAX(archived_at) AS archived, MAX(chip = 'Sponsored') AS ad"
+                    "SELECT MAX(in_inbox) AS inside, MIN(in_inbox) AS whole, MAX(chip = 'Sponsored') AS ad"
                     " FROM messages WHERE thread_id = ? AND account = ? AND source = 'linkedin'",
                     (thread_id, account),
                 ).fetchone()
-                settled = (
-                    not here["inside"] if place == "away" else here["inside"] or not here["archived"]
-                )
+                # In the inbox means every row is: a new message lands out of it (label-ingest) and must follow
+                # LinkedIn's word in, whether or not the thread was ever archived.
+                settled = not here["inside"] if place == "away" else bool(here["whole"])
                 if here["inside"] is None or settled:
                     continue
                 his_own = self._conn.execute(
