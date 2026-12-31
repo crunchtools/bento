@@ -1020,3 +1020,31 @@ test("scrape: a message Slack is still sending is left until it has its real id 
   assert.deepEqual(collected(box(ROOT), box("1798627727.x00002")), [ROOT]);
   assert.deepEqual(collected(box("")), []);
 });
+
+// --- Platform phrase search handler (a2865 B9) -----------------------------------------------
+// The worker sends BENTO_SEARCH to the tab; the content handler runs slack-api's grid-aware search (scoped to
+// the account the worker names) and hands the matches back as ingest rows. It always answers, so the worker is
+// never left waiting: no api yet, or a thrown search, both reply empty.
+
+test("search: the handler runs slack-api's search for the account and returns its rows (a2865)", async () => {
+  const seen = [];
+  const api = { search: (query, account) => { seen.push([query, account]); return Promise.resolve({ rows: [{ source_message_id: "s1" }], truncated: true }); } };
+  const page = slackPage({ api });
+  const reply = await new Promise((resolve) => page.listen({ type: "BENTO_SEARCH", query: "old thing", account: "T0TEAM01" }, resolve));
+  assert.deepEqual(seen, [["old thing", "T0TEAM01"]]);
+  assert.deepEqual(plain(reply), { rows: [{ source_message_id: "s1" }], truncated: true, error: "" });
+});
+
+test("search: with no Slack API ready yet, the handler still answers (never leaves the worker waiting) (a2865)", () => {
+  const reply = plain(slackPage({}).tell({ type: "BENTO_SEARCH", query: "x", account: "T0TEAM01" }));
+  assert.deepEqual(reply, { rows: [], truncated: false, error: "slack api not ready" });
+});
+
+test("search: a thrown search answers empty with an error, never the phrase (a2865)", async () => {
+  const api = { search: () => Promise.reject(new Error("ratelimited")) };
+  const page = slackPage({ api });
+  const reply = await new Promise((resolve) => page.listen({ type: "BENTO_SEARCH", query: "secret", account: "T0TEAM01" }, resolve));
+  assert.deepEqual(plain(reply).rows, []);
+  assert.equal(plain(reply).truncated, false);
+  assert.ok(!/secret/.test(plain(reply).error)); // the error, never the phrase
+});

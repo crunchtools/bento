@@ -29,8 +29,10 @@
 // search          how a phrase search of the service's own history reaches this source, or null when the
 //                 source has no web message-search: `{ message }` names the content-script message the
 //                 worker sends to the tab to run the search. Gmail and Slack reach their own server search;
-//                 Google Messages, Messenger and LinkedIn have none today, so the UI says "search not
-//                 available here" from `search === null` alone -- never a per-source branch.
+//                 Google Messages, Messenger and LinkedIn each drive the site's own search UI in the open
+//                 tab, read-only, for messages older than Bento's window. A source with no web search at all
+//                 declares `search` null, and the UI says "search not available here" from `search === null`
+//                 alone -- never a per-source branch.
 
 // Gmail: the mailbox (/mail/u/N) and, separately, a popped-out window (/mail/u/N/d/<id>) each name their
 // own tab group, exactly as the keep-awake pass has always grouped them; the #view fragment is dropped.
@@ -92,7 +94,7 @@ const BENTO_DRIVERS = {
     accountUrlOf: () => "https://messages.google.com/web/",
     wake: { tries: 0, reloadFrozen: false, reattachOnly: true, keepRunning: false, openTab: false },
     reloadOnUpdate: false,
-    search: null,
+    search: { message: "BENTO_SEARCH" },
   },
   messenger: {
     id: "messenger",
@@ -106,7 +108,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 3, reloadFrozen: false, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
-    search: null,
+    search: { message: "BENTO_SEARCH" },
   },
   linkedin: {
     id: "linkedin",
@@ -120,7 +122,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 3, reloadFrozen: false, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
-    search: null,
+    search: { message: "BENTO_SEARCH" },
   },
 };
 

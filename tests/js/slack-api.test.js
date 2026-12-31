@@ -478,3 +478,48 @@ test("the page says it is reading for as long as a full or light read lasts, how
     }
   }
 });
+
+// --- Platform phrase search (a2865 B9) -------------------------------------------------------
+// BentoSlackApi.search(query, account) runs the account's OWN Slack search for the EXACT phrase and hands the
+// matches back as ingest rows -- how Bento reaches messages older than the backfill window. Read-only, scoped
+// to the account, and it never ingests inline (the worker takes the returned rows and posts them as a batch).
+
+test("search: an exact phrase comes back as ingest rows, quoted so Slack matches it exactly", async () => {
+  const slack = loadApi(healthy);
+  const res = await slack.api.search("secret words", "T0TEAM01");
+  assert.deepEqual(plain(res.rows).map((r) => r.source_message_id), [DM_MATCH.ts]);
+  assert.equal(res.truncated, false);
+  assert.deepEqual(slack.queries, ['"secret words"']); // the phrase, quoted; no in:/to: scoping added
+  // A search is not a backfill: it reports nothing and ingests nothing itself -- the worker posts the rows.
+  assert.equal(slack.rows().length, 0);
+  assert.equal(slack.truth().length, 0);
+});
+
+test("search: embedded quotes are stripped before the phrase is quoted", async () => {
+  const slack = loadApi(healthy);
+  await slack.api.search('say "hi" now', "T0TEAM01");
+  assert.deepEqual(slack.queries, ['"say hi now"']);
+});
+
+test("search: an empty or whitespace phrase does nothing and touches no Slack API", async () => {
+  for (const q of ["", "   ", '""']) {
+    const slack = loadApi(healthy);
+    const res = await slack.api.search(q, "T0TEAM01");
+    assert.deepEqual(plain(res), { rows: [], truncated: false });
+    assert.equal(slack.calls.length, 0);
+  }
+});
+
+test("search: a different account's workspace is never searched (scoped to this tab's account)", async () => {
+  const slack = loadApi(healthy);
+  const res = await slack.api.search("secret words", "E0OTHERORG");
+  assert.deepEqual(plain(res), { rows: [], truncated: false });
+  assert.equal(slack.queries.length, 0); // the one signed-in workspace is not this account, so no search runs
+});
+
+test("search: a refused search says the results are capped, not a clean no-match", async () => {
+  const slack = loadApi(Object.assign({}, healthy, { "search.messages": () => { throw new Error("ratelimited"); } }));
+  const res = await slack.api.search("secret words", "T0TEAM01");
+  assert.deepEqual(plain(res.rows), []);
+  assert.equal(res.truncated, true);
+});
