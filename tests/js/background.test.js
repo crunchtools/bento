@@ -1070,10 +1070,10 @@ test("a Slack tab without scripts is given all of them, the reader too, when it 
 test("requestScrape maps each open tab to its driver and injects that driver's scripts (a2848)", () => {
   // The worker-level dispatch: a scrape poke to a scriptless tab of any source re-injects exactly the
   // scripts the driver table names for that source -- the integration the driver-table unit tests don't
-  // cover. Each tab's URL is built from the driver's own match host (the production contract) plus a
-  // fictional path, so the test asserts no hostname of its own (constitution P4).
+  // cover. Each tab's URL is this file's shared TAB_URLS fixture, independent of the driver's own match
+  // pattern (so a wrong match host is still caught) and adding no hostname of its own (constitution P4).
   const ids = Object.keys(BENTO_DRIVERS);
-  const tabs = ids.map((on, i) => ({ id: i + 1, on, url: BENTO_DRIVERS[on].match.slice(0, -1) + "fixture" }));
+  const tabs = ids.map((on, i) => ({ id: i + 1, on, url: TAB_URLS[on] }));
   const { worker } = tabWorker(tabs);
   const put = {};
   worker.chrome.scripting.executeScript = (what) => { put[what.target.tabId] = plain(what.files); };
