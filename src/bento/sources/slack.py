@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Slack, declared. Exactly today's behaviour at ``ac72135`` (plan §4).
+
+New message and open-attachments read ``n/a`` here with today's reason; S3b flips new
+message to native (the recipient picker) and S14 flips attachments. Nothing changes yet.
+"""
+
+from __future__ import annotations
+
+from ._contract import NO_EDIT_UNSEND, NO_MUTE, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+
+SLACK = SourceDescriptor(
+    id="slack",
+    label="Slack",
+    url_pattern=r"^https://app\.slack\.com/client/T[A-Z0-9]+/?$",
+    url_example="https://app.slack.com/client/T0123ABCD/",
+    multi_account=True,
+    fixed_account=None,
+    personal=False,
+    default_lookback_days=14,
+    capabilities={
+        "read": "native",
+        "mark_read": "native",  # DM / group DM at the source; channel threads are Bento-local
+        "mark_unread": "native",
+        "archive": "bento",
+        "unarchive": "bento",
+        "label": "bento",
+        "new_message": "n/a",
+        "reply": "native",
+        "react": "native",
+        "open_attachments": "n/a",
+        "spam": "n/a",
+        "delete": "n/a",
+        "mute": "n/a",
+        "snooze": "bento",
+        "edit_unsend": "n/a",
+        "send_attachments": "n/a",
+    },
+    reasons={
+        "new_message": "start a Slack message by opening a conversation and replying",
+        "open_attachments": "Slack attachments aren't shown yet",
+        "spam": "Slack has no report-spam",
+        "delete": "a Slack message can't be deleted at the source",
+        "mute": NO_MUTE,
+        "edit_unsend": NO_EDIT_UNSEND,
+        "send_attachments": NO_SEND_ATTACHMENTS,
+    },
+    recovery=Recovery(
+        wake_tries=3,
+        reload_frozen=True,
+        reattach_only=False,
+        open_tab=True,
+        open_cap=5,
+        open_backoff_s=5 * 60,
+    ),
+    health_cadence_s=30 * 60,
+    mirror_setting=None,
+    mirror_actions=(),  # read/unread queue inline when they changed something
+    archive_is_local=True,
+    opposites=(),
+)

@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The source contract: one descriptor shape every Bento source declares itself through.
+
+A Bento source has two halves (see ``specs/003-source-plugins/plan.md`` §1). This module
+is the **server half**: a frozen :class:`SourceDescriptor` that states, for one source,
+who it is, how its account URL is shaped, what every catalogue action's tier is, how a
+sleeping tab is recovered, and the per-source rules the store applies today through
+``source == "…"`` ladders. The descriptors (``gmail.py`` … ``linkedin.py``) declare
+*exactly today's behaviour*; the registry in ``__init__`` serves them and later steps
+replace the ladders with descriptor calls.
+
+Nothing here reads the network or the store. A descriptor is pure declaration.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Literal
+
+#: The Basic tier: what a source must do to be trustworthy and useful (spec §4.3).
+BASIC: tuple[str, ...] = (
+    "read",
+    "mark_read",
+    "mark_unread",
+    "archive",
+    "unarchive",
+    "label",
+    "new_message",
+    "reply",
+    "react",
+    "open_attachments",
+)
+#: The Enhanced tier: measured, not promised at launch (spec §4.3).
+ENHANCED: tuple[str, ...] = (
+    "spam",
+    "delete",
+    "mute",
+    "snooze",
+    "edit_unsend",
+    "send_attachments",
+)
+#: Every action a descriptor must declare a tier for, with no gaps.
+CATALOGUE: tuple[str, ...] = BASIC + ENHANCED
+
+#: ``native`` the platform does it through the open tab; ``bento`` Bento-local only;
+#: ``n/a`` the action has no meaning on the source and the UI says why.
+Tier = Literal["native", "bento", "n/a"]
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """How the framework keeps one source's tab awake (spec §4.1). These mirror the
+    extension driver table exactly; the server serves them so the UI can grey a control
+    the policy forbids, with the reason."""
+
+    wake_tries: int  # times a discarded tab is reloaded-in-place before giving up
+    reload_frozen: bool  # a frozen, unanswering tab may be reloaded (loses nothing)
+    reattach_only: bool  # only re-inject scripts; never reload or open (Google Messages)
+    open_tab: bool  # a missing tab may be opened in the background at the account URL
+    open_cap: int  # auto-open attempts before "gave up, click to open" (0 when !open_tab)
+    open_backoff_s: int  # first wait before a second open; doubles each attempt
+
+
+@dataclass(frozen=True)
+class SourceDescriptor:
+    """One source, declared. See ``specs/003-source-plugins/plan.md`` §3.1."""
+
+    id: str  # "gmail" … ; the messages.source / accounts.kind value
+    label: str  # "Gmail"
+    url_pattern: str  # regex a stored account URL must match
+    url_example: str  # shown in Settings
+    multi_account: bool  # True only for gmail and slack today
+    fixed_account: str | None  # "messages" | "messenger" | "linkedin" | None
+    personal: bool  # provider class, fail-closed (bento.models.is_personal)
+    default_lookback_days: int | None  # 14 for the chat sources, None for gmail
+    capabilities: dict[str, Tier]  # every catalogue action, no gaps
+    reasons: dict[str, str]  # the one-line "why" for each n/a
+    recovery: Recovery
+    health_cadence_s: int  # how long before a silent source is marked "quiet"
+    mirror_setting: str | None = None  # the settings flag its native mirror rides, if any
+    mirror_actions: tuple[str, ...] = ()  # actions mirrored to the source's own controls
+    archive_is_local: bool = False  # archive stamps archived_at (chat sources)
+    opposites: tuple[tuple[str, ...], ...] = ()  # verb sets that undo each other
+
+    def __post_init__(self) -> None:
+        missing = [a for a in CATALOGUE if a not in self.capabilities]
+        if missing:
+            raise ValueError(f"{self.id}: capabilities missing {missing}")
+        extra = [a for a in self.capabilities if a not in CATALOGUE]
+        if extra:
+            raise ValueError(f"{self.id}: capabilities has unknown actions {extra}")
+        for action, tier in self.capabilities.items():
+            if tier == "n/a" and action not in self.reasons:
+                raise ValueError(f"{self.id}: n/a action {action!r} has no reason")
+
+    def tier(self, action: str) -> Tier:
+        """This source's tier for ``action`` — ``n/a`` for an action off the catalogue,
+        so a stray name fails closed."""
+        return self.capabilities.get(action, "n/a")
+
+    def to_api(self) -> dict[str, object]:
+        """The ``GET /api/sources`` shape (plan §3.4). Declaration only, no content."""
+        return {
+            "id": self.id,
+            "label": self.label,
+            "url_pattern": self.url_pattern,
+            "url_example": self.url_example,
+            "multi_account": self.multi_account,
+            "personal": self.personal,
+            "capabilities": dict(self.capabilities),
+            "reasons": dict(self.reasons),
+            "recovery": asdict(self.recovery),
+            "health_cadence_s": self.health_cadence_s,
+        }
+
+
+#: Shared n/a reasons, so the same action reads the same everywhere it is absent.
+NO_EDIT_UNSEND = "editing or unsending a sent message isn't supported"
+NO_SEND_ATTACHMENTS = "sending attachments isn't supported yet"
+NO_MUTE = "muting a conversation isn't an action here"

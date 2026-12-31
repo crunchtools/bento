@@ -31,6 +31,8 @@ Routes:
   POST /api/messages/<id>/labels apply a manual label change to one message
   GET  /api/settings             the stored settings object
   POST /api/settings             merge a partial settings object and persist it
+  GET  /api/sources              the source descriptors: id, label, URL pattern, capability
+                                 tiers and recovery policy -- declaration only, no account data
   POST /api/ingest               the browser extension pushes scraped messages here
   POST /api/diag                 the extension posts a privacy-safe diagnostics report (logged)
   GET  /api/messages-mirror/recent  ?account=<addr> (required; 400 if missing) ->
@@ -71,6 +73,7 @@ from ._helpers import Response
 from ._media import MediaMixin
 from ._server import _BentoHTTPServer, _RequestHandler, _tls_context, serve
 from ._settings import SettingsMixin
+from ._sources import SourcesMixin
 from ._sync import SyncMixin
 from ._threads import ThreadsMixin
 
@@ -80,6 +83,7 @@ class BentoApp(
     ActionsMixin,
     ThreadsMixin,
     SettingsMixin,
+    SourcesMixin,
     ExtensionMixin,
     MediaMixin,
     AppBase,
