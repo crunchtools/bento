@@ -391,6 +391,36 @@ def test_linkedin_row_reingest_rewrites_attribution(store: Store) -> None:
     assert "Owen Keller" not in (detail.title or "")  # and the thread title is the counterpart only
 
 
+def test_linkedin_shared_post_keeps_its_author_once_known(store: Store) -> None:
+    link = "https://www.linkedin.com/feed/update/urn:li:activity:77/"
+    known = f"Look\n[Shared post by Dee Dunn: Ten rules]\n{link}"
+
+    def observe(body: str) -> tuple[str, str]:
+        row = IngestMessage(
+            source="linkedin",
+            source_message_id="M2-abc_h1",
+            source_thread_id="2-abc",
+            from_name="Ned Porter",
+            to="me",
+            subject="Look",
+            snippet=body.replace("\n", " "),
+            body_text=body,
+            ts=1_700_000_000.0,
+        )
+        store.upsert_messages("", [row])
+        detail = store.get_thread("linkedin:2-abc")
+        assert detail is not None
+        assert len(detail.messages) == 1
+        snippet = store._conn.execute("SELECT snippet FROM messages").fetchone()[0]
+        return detail.messages[0].body_text, str(snippet)
+
+    assert observe("Look\n[Shared post]")[0] == "Look\n[Shared post]"
+    assert observe(known)[0] == known  # the card has been drawn
+    assert observe(f"Look\n[Shared post]\n{link}") == (known, known.replace("\n", " "))  # heard again without it
+    fuller = known.replace("Ten rules", "Ten rules for tidy kitchens")
+    assert observe(fuller)[0] == fuller
+
+
 def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:
     # Grid refuses conversations.members, so a group-DM member known only by the handle in the
     # conversation's "mpdm-" name arrives as "@handle". The server names it from mail it has seen

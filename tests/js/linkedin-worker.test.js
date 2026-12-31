@@ -17,6 +17,7 @@ const GONE = "the page loaded again and ended the script";
 // A worker with one LinkedIn tab (or none, or ``tabs``), a queue on the server, and a clock that jumps over every wait.
 // A tab's own ``look`` answers BENTO_LI_LOOK, null when it is silent, and its ``walk`` answers BENTO_LI_WALK.
 function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [] }) {
+  const heard = (m, id) => typing.forEach((fn) => fn(m, { tab: { id } }, noop));
   const log = { walks: [], looks: [], visited: [], jobs: [], reports: [], fetched: [], diags: [] };
   let now = 1e12;
   const noop = () => undefined;
@@ -26,10 +27,10 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
   const answers = {
     BENTO_LI_LOOK: (m, tab) => {
       log.looks.push({ tab: tab.id, wanted: !!m.wanted });
-      const said = tab.look ? tab.look(now) : {};
+      const said = tab.look ? tab.look(now, m) : {};
       return said && { open: (tab.url.match(/thread\/([^/]+)/) || [])[1] || "", busy: busy(now), walking: false, front: false, ...said };
     },
-    BENTO_LI_WALK: (m, tab) => { log.walks.push({ tab: tab.id, late: now > m.before }); return tab.walk ? tab.walk(now) : { started: true }; },
+    BENTO_LI_WALK: (m, tab) => { log.walks.push({ tab: tab.id, late: now > m.before, cid: m.cid, at: tab.url }); return tab.walk ? tab.walk(now) : { started: true }; },
     BENTO_LI_RUN: (m, tab) => { log.jobs.push({ tab: tab.id, at: tab.url, job: m.job }); return run(m.job, tab, () => typing.forEach((fn) => fn({ type: "BENTO_LI_TYPING", id: m.job.draft.id }, {}, noop))); }
   };
   const chrome = {
@@ -71,7 +72,7 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     setTimeout: (fn, ms) => setTimeout(() => { now += ms; fn(); }, ms >= 30000 ? 400 : 1) });
   context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
-  return { log, drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), poke: () => context.requestScrape(false) };
+  return { log, visit: (id, cid) => heard({ type: "BENTO_LI_VISIT", cid }, id), drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), poke: () => context.requestScrape(false) };
 }
 
 const results = (log) => log.reports.flatMap((r) => r.results).map((r) => ({ ...r }));
@@ -191,6 +192,7 @@ test("a thread id that isn't one never reaches the address bar, and the log hold
 // ---- One history walk between several tabs --------------------------------------------------------------------------
 const settled = () => new Promise((resolve) => setTimeout(resolve, 60));
 const li = (id, more) => ({ id, url: THREADS + "2-t" + id + "==/", active: false, ...more });
+const walking = () => ({ walking: true, busy: "still running" });
 const walkers = (worker) => worker.log.walks.map((w) => w.tab);
 
 test("with two LinkedIn tabs, a poke starts one walk, in the tab that isn't on his screen", async () => {
@@ -259,9 +261,73 @@ test("a tab told to walk that says it didn't is followed by the next; one that s
   assert.deepEqual(walkers(silent), [1]); // it may have started
 });
 
+// ---- A visit to an archived conversation, which the list has no row to open ------------------------------------------
+const HOME = THREADS + "2-t1==/";
+const OLD = THREADS + "2-old==/";
+const onOld = (tab) => tab.url === OLD;
+
+test("a visit loads the archived conversation, walks it there, and brings the tab back when it is done", async () => {
+  let polls = 0;
+  const tab = li(1);
+  tab.look = () => (onOld(tab) && polls++ < 5 ? walking() : {});
+  const worker = loadWorker({ tabs: [tab, li(2)] });
+  worker.visit(1, "2-old==");
+  worker.visit(1, "2-old=="); // one at a time
+  worker.poke();
+  await settled();
+  assert.deepEqual(worker.log.walks.map((w) => [w.tab, w.cid, w.at, w.late]), [[1, "2-old==", OLD, false]]); // and no walk beside it
+  assert.deepEqual(worker.log.visited, [OLD, HOME]);
+  assert.ok(polls > 5 && worker.log.looks.every((l) => !l.wanted));
+  worker.poke();
+  await settled();
+  assert.equal(worker.log.walks.length, 2);
+});
+
+test("no visit is made in a tab he is using, nor to anything but a conversation id", async () => {
+  for (const [look, cid] of [[{ front: true }, "2-old=="], [{ busy: "unsent words" }, "2-old=="], [{}, "../../feed?x=1"], [{}, ""]]) {
+    const worker = loadWorker({ tabs: [li(1, { look: () => look })] });
+    worker.visit(1, cid);
+    await settled();
+    assert.deepEqual(worker.log.visited, [], JSON.stringify([look, cid]));
+  }
+});
+
+test("after a visit the tab stays where it is if he has come to it, or if going back would mark a new message read", async () => {
+  for (const after of [{ touched: true }, { front: true }, { unread: true }]) {
+    const tab = li(1);
+    tab.look = (now, m) => (!onOld(tab) ? {} : "unread" in after ? { unread: m.about === "2-t1==" } : after);
+    const worker = loadWorker({ tabs: [tab] });
+    worker.visit(1, "2-old==");
+    await settled();
+    assert.deepEqual(worker.log.visited, [OLD], JSON.stringify(after));
+  }
+});
+
+test("a send doesn't wait for a visit to finish: the visit gives way, and the tab ends where it began", async () => {
+  const tab = li(1);
+  let stopped = false;
+  tab.look = (now, m) => { stopped = stopped || !!m.wanted; return onOld(tab) && !stopped ? walking() : {}; };
+  const worker = loadWorker({ tabs: [tab], sends: [draft] });
+  worker.visit(1, "2-old==");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await worker.drainSends();
+  assert.deepEqual(results(worker.log).map((r) => r.ok), [true]);
+  assert.deepEqual(worker.log.visited, [OLD, HOME, THREADS + "2-ann==/", HOME]);
+});
+
+test("a visit that never ends is told to stop, then ended", async () => {
+  const tab = li(1);
+  tab.look = () => (onOld(tab) ? walking() : {});
+  const worker = loadWorker({ tabs: [tab] });
+  worker.visit(1, "2-old==");
+  while (worker.log.visited.length < 2) await settled();
+  assert.deepEqual(worker.log.visited, [OLD, HOME]);
+  const asked = worker.log.looks.filter((l) => l.wanted).length;
+  assert.ok(asked > 0 && asked <= 25, String(asked));
+});
+
 // ---- Which tab does what he asked for -------------------------------------------------------------------------------
 const jobTabs = (worker) => worker.log.jobs.map((j) => j.tab);
-const walking = () => ({ walking: true, busy: "still running" });
 
 test("a job takes the free tab, not the one he is using, and doesn't wait", async () => {
   const worker = loadWorker({ tabs: [li(1, { active: true, look: () => ({ front: true, busy: "in use" }) }), li(2)], sends: [draft] });

@@ -42,6 +42,7 @@ from ._rows import (
     _thread_other_parties,
     _ts_utc,
     derive_message_id,
+    forgets_shared_post,
     is_self_addressed,
 )
 from ._schema import _FTS_COLUMNS
@@ -486,6 +487,8 @@ class MessagesMixin(_Base):
                 # is idempotent, so re-applying it to a kept (already-demojized) stored value is safe.
                 snippet = demojize_to_unicode(_keep(message.snippet, existing, "snippet"))
                 body_text = demojize_to_unicode(_keep(projected.body_text, existing, "body_text"))
+                if existing is not None and forgets_shared_post(message.source, body_text, str(existing["body_text"])):
+                    subject, snippet, body_text = (str(existing[k]) for k in ("subject", "snippet", "body_text"))
                 body_html = _keep(projected.body_html, existing, "body_html")
                 # Reactions: canonicalise + demojize what the scrape/source carried. A full bubble harvest
                 # (reactions_read) is authoritative -- no reactions means Scott took them off, so clear a stale

@@ -1832,6 +1832,7 @@ chrome.runtime.onMessage.addListener(function (message) {
 const LINKEDIN_THREADS = "https://www.linkedin.com/messaging/thread/";
 const LINKEDIN_LOAD_TIMEOUT_MS = 30 * 1000;
 const LINKEDIN_YIELD_MS = 20 * 1000; // how long the history walk may take to give the tab up
+const LINKEDIN_VISIT_MS = 3 * 60 * 1000; // how long a visit to an archived conversation may take before it is told to stop
 const LINKEDIN_JOB_TIMEOUT_MS = 90 * 1000; // past linkedin-actions.js's own worst case: then the tab has died
 
 // Every LinkedIn tab whose script answers in time, as {tab, look: {open, busy, walking, front}}. One that doesn't
@@ -1848,7 +1849,7 @@ async function lookAtLinkedinTabs() {
 // stops this worker. One pick at a time: a second poke must not ask before the first has told its tab.
 let linkedinPicking = false;
 async function startLinkedinWalk() {
-  if (linkedinPicking) return;
+  if (linkedinPicking || linkedinVisiting) return;
   linkedinPicking = true;
   try {
     const tabs = await lookAtLinkedinTabs();
@@ -1874,8 +1875,13 @@ async function findLinkedinTab(cid) {
 
 // Do one job, {draft} or {action}, in the LinkedIn tab, one at a time. Resolves {ok, retry, error}.
 let linkedinTurn = Promise.resolve();
+let linkedinWaiting = 0; // jobs that haven't had their turn: a visit to an archived conversation gives way to them
 function onLinkedinTab(job) {
-  const turn = linkedinTurn.then(() => driveLinkedinTab(job)).catch((err) => {
+  linkedinWaiting++;
+  const turn = linkedinTurn.then(() => {
+    linkedinWaiting--;
+    return driveLinkedinTab(job);
+  }).catch((err) => {
     console.warn("Bento: LinkedIn job failed", err);
     return maybeOnLinkedin(job, "the LinkedIn tab stopped responding");
   });
@@ -1902,11 +1908,7 @@ async function driveLinkedinTab(job) {
   if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
   const tabId = found.tab.id;
   const moved = found.look.open !== cid;
-  if (moved) {
-    const loaded = await navigateTab(tabId, LINKEDIN_THREADS + cid + "/", LINKEDIN_LOAD_TIMEOUT_MS);
-    const until = Date.now() + PING_TIMEOUT_MS * 4;
-    while (loaded && Date.now() < until && !(await messageTab(tabId, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS)).resp) await sleep(500);
-  }
+  if (moved) await openLinkedinThread(tabId, cid);
   if (job.draft) typedDrafts.delete(job.draft.id);
   const { resp, lost } = await messageTab(tabId, { type: "BENTO_LI_RUN", job: job }, LINKEDIN_JOB_TIMEOUT_MS);
   // A page load ends the script and loses the answer. An action is tried again, since it first looks whether it is
@@ -1920,6 +1922,46 @@ async function driveLinkedinTab(job) {
   if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
   return answer;
 }
+
+// Load a conversation in a LinkedIn tab and wait for the script there to answer.
+async function openLinkedinThread(tabId, cid) {
+  const loaded = await navigateTab(tabId, LINKEDIN_THREADS + cid + "/", LINKEDIN_LOAD_TIMEOUT_MS);
+  const until = Date.now() + PING_TIMEOUT_MS * 4;
+  while (loaded && Date.now() < until && !(await messageTab(tabId, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS)).resp) await sleep(500);
+}
+
+// The history walk in a tab asks for an archived conversation, which the list has no row to open. Take the tab to it,
+// have its history collected, and bring the tab back: unless he has come to it meanwhile, or the conversation it was on
+// has a new message, which opening it would mark as read. It takes a turn like a job, so the two never pull the tab
+// different ways.
+let linkedinVisiting = false;
+chrome.runtime.onMessage.addListener(function (message, sender) {
+  if (!message || message.type !== "BENTO_LI_VISIT" || !sender.tab || linkedinVisiting) return undefined;
+  const cid = message.cid;
+  if (!/^[\w=+-]+$/.test(cid)) return undefined;
+  const tabId = sender.tab.id;
+  const look = async (more) => (await messageTab(tabId, { type: "BENTO_LI_LOOK", ...more }, PING_TIMEOUT_MS)).resp;
+  linkedinVisiting = true;
+  linkedinTurn = linkedinTurn.then(async () => {
+    const before = await look();
+    if (!before || before.busy || before.front || linkedinWaiting) return;
+    const home = await tabUrl(tabId);
+    await openLinkedinThread(tabId, cid);
+    await messageTab(tabId, { type: "BENTO_LI_WALK", cid: cid, before: Date.now() + PING_TIMEOUT_MS }, PING_TIMEOUT_MS);
+    const late = Date.now() + LINKEDIN_VISIT_MS;
+    let now = await look();
+    while (now && now.walking && Date.now() < late + LINKEDIN_YIELD_MS) {
+      await sleep(1000);
+      now = await look({ wanted: linkedinWaiting > 0 || Date.now() > late });
+    }
+    now = await look({ about: before.open });
+    const his = now ? now.touched || now.front || now.unread : (await tabUrl(tabId)).indexOf(cid) < 0;
+    if (!his) await navigateTab(tabId, home, LINKEDIN_LOAD_TIMEOUT_MS);
+  }).catch((err) => {
+    console.warn("Bento: LinkedIn history visit failed", err);
+  }).then(() => { linkedinVisiting = false; });
+  return undefined;
+});
 
 // With no LinkedIn tab open nothing is fetched, so the actions stay queued in Bento until there is one.
 async function drainLinkedinActions() {

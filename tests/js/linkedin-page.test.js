@@ -133,6 +133,7 @@ async function openPage(quirks = {}) {
     const his = page.reactions[id] || "";
     const item = el("div." + ["msg-s-event-listitem"].concat(m.sender.hostIdentityUrn.endsWith(ME) ? [] : "msg-s-event-listitem--other").join("."),
       { "data-event-urn": id }, [el("p.msg-s-event-listitem__body", {}, [m.body.text])], { mouseover: () => { page.hovered = id; } });
+    if (m.card) item.add(postCard(m.card));
     const li = el("li", {}, [item]);
     const toggle = (emoji) => () => { if (quirks.undone) later(3000, () => { page.reactions[id] = ""; }); if (!quirks.noReact) page.reactions[id] = page.reactions[id] === emoji ? "" : emoji; };
     if (his) {
@@ -148,6 +149,18 @@ async function openPage(quirks = {}) {
       li.add(el("button.msg-s-event-listitem__hover-action-button", { "aria-label": "Reply to Ann" }, [], { click: () => { page.quoted = m.body.text; quoteBar.own = m.body.text; } }));
     }
     return li;
+  };
+  // A shared post as LinkedIn draws it (live, 2026-12-31): the author's name twice, once for screen readers only.
+  const postCard = ({ author, words, id }) => {
+    const actor = "update-components-actor__";
+    const twice = (s) => el("span", {}, [el("span", {}, [s]), el("span.visually-hidden", {}, [s])]);
+    return el("div.msg-content-preview", {}, [
+      el("a." + actor + "meta-link", { href: "https://www.linkedin.com/in/x" }, [
+        el("span." + actor + "title", {}, [el("span." + actor + "single-line-truncate", {}, [twice(author)])]),
+        el("span." + actor + "supplementary-actor-info", {}, ["• 2nd"]), el("span." + actor + "description", {}, [twice("Head of Headlines")])]),
+      el("a.update-components-mini-update-v2__link-to-details-page", { href: "/feed/update/urn:li:activity:" + id + "/" }, [
+        el("div.update-components-text.update-components-update-v2__commentary", {}, [el("span.break-words", {}, [el("span", {}, [words])])])]),
+      el("button.feed-shared-inline-show-more-text__see-more-less-toggle", {}, ["…see more"])]);
   };
   const row = (cid) => {
     const list = threads[cid];
@@ -285,6 +298,7 @@ async function openPage(quirks = {}) {
           cb({ ok: true, stored: m.messages.length });
           return;
         }
+        if (m.type === "BENTO_LI_VISIT") page.asked = (page.asked || []).concat(m.cid);
         if (m.type === "BENTO_LOOKBACK") { cb(page.lookback); return; }
         if (m.type === "BENTO_LI_TYPING") { page.typing = (page.typing || []).concat({ id: m.id, box: page.box.own }); if (quirks.ownerTypes) page.box.own = "owner words"; if (quirks.workerGone) { cb(); return; } }
         if (m.type === "BENTO_DIAG") page.diags.push(m.diag);
@@ -467,6 +481,31 @@ test("files, posts, links, replies and system lines show as what they are", asyn
   assert.equal(by("Yes!").reply_to, "Hi Ann");
   assert.equal(rows.filter((r) => r.body_text === "Hi Ann").length, 1); // the quoted copy isn't a message
   assert.equal(by("Ann joined the conversation").from_name, "LinkedIn");
+});
+
+test("a shared post shows whose it is, what it says and where, in the message it came with", async () => {
+  const page = await openPage();
+  const shared = message("2-ann==", "p1", "ann", "Look", page.now, { renderContent: [{ hostUrnData: { type: "FEED_UPDATE", hostUrn: "urn:li:activity:77" } }] });
+  const hear = async () => { page.emit("messages", { data: { elements: [shared] } }); await page.pass(1000); };
+  const link = "https://www.linkedin.com/feed/update/urn:li:activity:77/";
+  await hear();
+  const [bare] = page.rows("2-ann==", "M").filter((r) => r.body_text.startsWith("Look"));
+  assert.equal(bare.body_text, "Look\n[Shared post]\n" + link); // its card isn't drawn yet
+  shared.card = { author: "Dee Dunn", words: "Ten rules " + "x".repeat(400), id: 77 };
+  page.threads["2-ann=="].push(shared);
+  await page.poke({ type: "BENTO_SCRAPE_NOW" });
+  await page.pass(1000);
+  const full = page.last("2-ann==", "M");
+  assert.match(full.body_text, /^Look\n\[Shared post by Dee Dunn: Ten rules x+…\]\nhttps:\S+77\/$/);
+  assert.ok(full.body_text.length < 420);
+  assert.equal(full.source_message_id, bare.source_message_id);
+  assert.equal(page.rows("2-ann==", "L").some((r) => r.snippet.includes("Dee")), false); // or the chat would resurface
+  page.threads["2-ann=="].pop();
+  const sent = page.sent.length;
+  await hear(); // heard again with the card off the screen
+  assert.deepEqual(page.sent.slice(sent).filter((r) => r.source_message_id === bare.source_message_id && r.body_text !== full.body_text), []);
+  assert.deepEqual([page.diags.at(-1).posts, page.diags.at(-1).postsNamed], [1, 1]);
+  assert.doesNotMatch(JSON.stringify(page.diags), /Dee|Ten rules|activity|77/);
 });
 
 test("nothing it logs holds a name, a word of a message or an id", async () => {
@@ -806,6 +845,76 @@ test("conversations with no row in the list don't use up the walk's turns, and t
   await pass(page);
   assert.deepEqual(page.opened.slice(0, 3), ["2-bob==", "2-ann==", "2-ar3=="]); // newest, but put away on LinkedIn
   assert.equal(page.diags.filter((d) => d.type === "linkedin-walk").pop().missed, 0);
+});
+
+// ---- Archived conversations ---------------------------------------------------------------------------------------
+// They have no row in the list. The page names one to the worker, which loads the tab on it and tells it to walk there.
+const ARCHIVED = { categories: ["ARCHIVE"] };
+
+// A page with Old Olga's archived conversation of ``count`` messages, and nothing else left to collect.
+async function archivedPage(count, more) {
+  const page = await openPage();
+  addConversations(page, [{ cid: "2-old==", who: "old", name: "Olga Old", more: { ...ARCHIVED, ...more } }]);
+  const newest = page.threads["2-old=="][0];
+  page.threads["2-old=="] = Array.from({ length: count - 1 }, (_, i) =>
+    message("2-old==", "o" + i, i % 2 ? ME : "old", "Old line " + i, newest.deliveredAt - (count - 1 - i) * 3600000)).concat(newest);
+  page.long["2-old=="] = { drawn: PAGE };
+  await pass(page);
+  page.visit = async (ms = 120000) => {
+    page.go("2-old==");
+    page.poke({ type: "BENTO_LI_WALK", cid: "2-old==", before: page.now + 2000 });
+    await page.pass(ms);
+  };
+  return page;
+}
+
+test("an archived conversation's whole history is collected, one visit to it, then it is left alone", async () => {
+  const page = await archivedPage(44); // LinkedIn gives it as 20, 20 and 4
+  assert.equal(page.rows("2-old==", "M").length, 1);
+  assert.deepEqual(page.asked, ["2-old=="]);
+  await page.visit();
+  assert.deepEqual([page.rows("2-old==", "M").length, page.store[MARKS]["2-old=="].whole], [44, true]);
+  assert.equal(page.opened.at(-1), "2-old=="); // the worker takes the tab back, not the page
+  assert.deepEqual(page.store.bentoLinkedinArchivedTries, {});
+  const inbox = new Set(page.truths.flat());
+  assert.equal(page.sent.some((r) => r.source_thread_id === "2-old==" && inbox.has(r.source_message_id)), false);
+  await pass(page);
+  assert.equal(page.asked.length, 1);
+});
+
+test("an archived conversation that is unread, spam or an ad is never asked for", async () => {
+  for (const more of [{ unreadCount: 1, read: false }, { categories: ["ARCHIVE", "SPAM"] }, { conversationTypeText: { text: "Sponsored" } }]) {
+    assert.equal((await archivedPage(5, more)).asked, undefined, JSON.stringify(more));
+  }
+});
+
+test("an archived conversation that never comes up is given a rest after three visits, over page loads", async () => {
+  const page = await archivedPage(5);
+  page.slow["2-old=="] = 99;
+  for (let i = 0; i < 5; i++) {
+    const asked = page.asked.length;
+    await pass(page);
+    if (page.asked.length > asked) await page.visit();
+  }
+  assert.equal(page.store.bentoLinkedinArchivedTries["2-old=="].n, 3);
+  const asked = page.asked.length;
+  await pass(page);
+  assert.equal(page.asked.length, asked);
+  await page.pass(24 * 3600 * 1000);
+  await pass(page);
+  assert.equal(page.asked.length, asked + 1);
+});
+
+test("a visit gives way to something he asked for, and the tab says when he has used it or a chat is unread", async () => {
+  const page = await archivedPage(200);
+  await page.visit(6000);
+  const look = (more) => page.poke({ type: "BENTO_LI_LOOK", ...more })();
+  assert.deepEqual([look().walking, look().touched, look({ about: "2-cat==" }).unread, look({ about: "2-ann==" }).unread], [true, false, true, false]);
+  look({ wanted: true });
+  await page.pass(15000);
+  assert.deepEqual([look().busy, page.store[MARKS]["2-old=="]?.whole || false], ["", false]);
+  page.touch();
+  assert.equal(look().touched, true);
 });
 
 test("the walk scrolls to the oldest message, in a list the page draws from the bottom up", async () => {
