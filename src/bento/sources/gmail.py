@@ -52,4 +52,5 @@ GMAIL = SourceDescriptor(
     archive_is_local=False,
     opposites=(),
     reaction_set="any",  # Gmail takes any single emoji, so the web offers a free emoji input, not the quick six
+    reaction_reactors=True,  # Gmail's reaction part names the senders, so hover shows who reacted
 )

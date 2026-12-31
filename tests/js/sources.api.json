@@ -26,6 +26,7 @@
     "multi_account": true,
     "personal": false,
     "picker_new_from_search": false,
+    "reaction_reactors": true,
     "reaction_set": "any",
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -79,6 +80,7 @@
     "multi_account": false,
     "personal": true,
     "picker_new_from_search": false,
+    "reaction_reactors": false,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -132,6 +134,7 @@
     "multi_account": false,
     "personal": true,
     "picker_new_from_search": false,
+    "reaction_reactors": false,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -189,6 +192,7 @@
     "multi_account": false,
     "personal": true,
     "picker_new_from_search": true,
+    "reaction_reactors": false,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -235,6 +239,7 @@
     "multi_account": true,
     "personal": false,
     "picker_new_from_search": false,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "delete": "a Slack message can't be deleted at the source",

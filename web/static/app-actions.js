@@ -231,6 +231,8 @@
     noteUndone(outcome.undone);
     if (!shown || outcome.trouble) reloadLists();
     if (outcome.trouble) showToast(outcome.trouble, "danger");
+    // Undoing a star/unstar reverts the Starred counts too; refresh the sidebar to match (a2875).
+    if (actionTopic(p.unsettled.verb) === "starred") loadFolders();
     // Composite action (Move to): also take off the label that was applied before the archive.
     if (p.onUndoExtra && outcome.undone.length) p.onUndoExtra(outcome.undone);
   }
@@ -341,7 +343,8 @@
     p.saved = inTurn(ids, function () { return saveAction(p, payload); });
     // Refresh the sidebar counts once the write lands, without blocking the action (a2853; vibe parity:
     // main refreshed folder counts after star only). saveAction never rejects, so the action count the
-    // sidebar shows now follows every archive/trash/read/star, not just stars.
+    // sidebar shows now follows every archive/trash/read/star, not just stars -- which subsumes a2875's
+    // star-only refresh (the Starred badge and folder counts, with no optimistic update, still track).
     p.saved.then(function () { if (typeof loadFolders === "function") loadFolders(); });
   }
 

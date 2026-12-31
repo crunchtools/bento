@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, isSingleEmoji, _setSources } = require("../../web/static/app.js");
+const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
 
 // The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
@@ -394,6 +394,7 @@ global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; ret
 global.bentoIsChatSource = isChatSource;      // real predicate under test
 global.bentoCapability = capability;          // real declaration lookup the toolbar/cards read (S10/D2)
 global.bentoReactionSet = reactionSet;        // real declaration lookup the react picker reads (any-emoji sources)
+global.bentoReactionReactors = reactionReactors; // real declaration lookup the reactor-names hover reads (a2875)
 global.bentoIsSingleEmoji = isSingleEmoji;    // real validator the any-emoji input uses (mirrors emoji.py)
 global.bentoControlReason = controlReason;
 global.bentoMirrorOn = mirrorOn;
@@ -540,6 +541,31 @@ test("thread card (Slack): a pill Bento offers is clickable, his own removes, an
     { emoji: "\u2764\uFE0F", count: 2, mine: true }, { emoji: ":parrot:", count: 1 }] }, true, false);
   assert.ok(buttonNamed(card, "Remove reaction \u2764\uFE0F"));
   assert.equal(buttonNamed(card, "React :parrot:"), undefined);
+});
+
+test("thread card: who reacted shows on a reaction's hover where the source declares it, not elsewhere (a2875)", () => {
+  // Slack declares reaction_reactors: an inert pill (an emoji Bento doesn't offer) names who reacted on
+  // hover (title) and to assistive tech (aria-label).
+  const slack = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:9.9", reactions: [
+    { emoji: ":parrot:", count: 2, reactors: ["Alice", "Bob"] }] }, true, false);
+  const pill = walkNodes(slack).find((n) => (n.className || "") === "bento-reaction");
+  assert.ok(pill, "the inert reaction pill renders");
+  assert.equal(pill.title, "Alice and Bob reacted");
+  assert.equal(pill.getAttribute("aria-label"), "Alice and Bob reacted");
+
+  // A clickable pill (one Bento offers) folds who reacted into its action aria-label and sets the title.
+  const slack2 = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:9.10", reactions: [
+    { emoji: "❤️", count: 1, mine: true, reactors: ["Carol"] }] }, true, false);
+  const own = buttonNamed(slack2, "Remove reaction ❤️ — Carol reacted");
+  assert.ok(own, "the clickable pill's aria-label carries who reacted");
+  assert.equal(own.title, "Carol reacted");
+
+  // Google Messages does NOT declare reaction_reactors, so even with reactors present no tooltip appears.
+  const sms = renderMessageCard({ source: "messages", from_name: "Jo", message_id: "messages:c_x", reactions: [
+    { emoji: "\u{1F389}", count: 1, reactors: ["Alice"] }] }, true, false);
+  const smsPill = walkNodes(sms).find((n) => ((n.className || "").indexOf("bento-reaction") === 0) && ((n.className || "").indexOf("__") < 0));
+  assert.ok(smsPill, "the pill renders");
+  assert.ok(!smsPill.title, "no reactor tooltip where the source doesn't declare it");
 });
 
 test("thread card (LinkedIn): a real bubble offers the LinkedIn reaction set and a live Reply (a2820)", () => {

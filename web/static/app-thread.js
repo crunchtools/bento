@@ -386,10 +386,20 @@
       });
   }
 
+  // "Alice", "Alice and Bob", "Alice, Bob and Carol" \u2014 the reactor list for a reaction's hover tooltip.
+  function reactorList(names) {
+    if (names.length === 1) return names[0];
+    if (names.length === 2) return names[0] + " and " + names[1];
+    return names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+  }
+
   function renderReactions(m, host) {
     const reactions = (m && m.reactions) || [];
     if (!reactions.length) return;
     const offered = bentoControlReason(m.source, "react", m.message_id) ? [] : BENTO_REACTIONS[m.source] || [];
+    // Whether this source carries who reacted, so a pill can name them on hover/long-press \u2014 read off the
+    // source declaration via the shared accessor, never a source name (a2875).
+    const showReactors = bentoReactionReactors(m.source);
     const row = el("div", "bento-msg__reactions");
     for (let i = 0; i < reactions.length; i++) {
       const r = reactions[i] || {};
@@ -399,12 +409,21 @@
       const bare = function (e) { return String(e).replace(/\ufe0f/g, ""); };
       const clickable = offered.some(function (e) { return bare(e) === bare(r.emoji); });
       const pill = el(clickable ? "button" : "span", "bento-reaction" + (r.mine ? " is-mine" : ""));
+      // Who reacted, where the source carries it: shown on hover (title) and to assistive tech (aria).
+      const names = showReactors && Array.isArray(r.reactors)
+        ? r.reactors.filter(function (n) { return typeof n === "string" && n; })
+        : [];
+      const who = names.length ? reactorList(names) + " reacted" : "";
+      if (who) pill.title = who;
       if (clickable) {
         pill.type = "button";
-        pill.setAttribute("aria-label", (r.mine ? "Remove reaction " : "React ") + String(r.emoji));
+        const act = (r.mine ? "Remove reaction " : "React ") + String(r.emoji);
+        pill.setAttribute("aria-label", who ? act + " \u2014 " + who : act);
         const emoji = String(r.emoji);
         const mine = !!r.mine;
         pill.addEventListener("click", function (e) { e.stopPropagation(); sendReaction(m, emoji, mine); });
+      } else if (who) {
+        pill.setAttribute("aria-label", who);
       }
       pill.appendChild(el("span", "bento-reaction__emoji", String(r.emoji)));
       const count = parseInt(r.count, 10);

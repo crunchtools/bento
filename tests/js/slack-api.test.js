@@ -283,8 +283,11 @@ test("settleType: Slack's own answer, asked once and remembered; no answer is no
   assert.equal(slack.api.known("C0NOBODY"), null);
 });
 
-test("backfill: reactions carry whose they are, one pill per emoji whatever the skin tone", async () => {
+test("backfill: reactions carry whose they are and who reacted, one pill per emoji whatever the skin tone", async () => {
+  const names = { U0ALEX: "Alex Rivera", U0ME: "My Self", U0SAM: "Sam Lee" };
   const slack = loadApi(Object.assign({}, healthy, {
+    // Distinct real name per user id, so reactor resolution (users.info via nameOf) is exercised.
+    "users.info": (p) => ({ user: { name: String(p.user || "").toLowerCase(), profile: { real_name: names[p.user] || "Someone" } } }),
     "conversations.history": () => ({ messages: [{ ts: DM_MATCH.ts, user: "U0ALEX", text: "hi", reactions: [
       { name: "+1", count: 1, users: ["U0ALEX"] }, { name: "+1::skin-tone-3", count: 1, users: ["U0ME"] },
       { name: "eyes", count: 2, users: ["U0ALEX", "U0SAM"] }] }] }),
@@ -292,7 +295,11 @@ test("backfill: reactions carry whose they are, one pill per emoji whatever the 
   await slack.api.backfill();
   const rows = plain(slack.relayed.filter((m) => m.type === "BENTO_BATCH").flatMap((m) => m.messages));
   const read = rows.find((r) => r.reactions_read);
-  assert.deepEqual(read.reactions, [{ emoji: ":+1:", count: 2, mine: true }, { emoji: ":eyes:", count: 2 }]);
+  // One pill per emoji (skin tone folded), ``mine`` for Scott's own, and ``reactors`` naming who reacted.
+  assert.deepEqual(read.reactions, [
+    { emoji: ":+1:", count: 2, mine: true, reactors: ["Alex Rivera", "My Self"] },
+    { emoji: ":eyes:", count: 2, reactors: ["Alex Rivera", "Sam Lee"] },
+  ]);
 });
 
 // --- Finishing, however hidden the tab and whatever happens to the page (a2805) ---------------------------

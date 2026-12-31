@@ -97,7 +97,7 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
             ts,
             "seed",
             "",
-            "",
+            row.get("reactions", ""),  # stored reactions JSON, incl. reactors where seeded (a2875)
             row["chip"],
             row["permalink"],
             summary,
@@ -211,6 +211,9 @@ def seed(db_path: str) -> None:
                 "permalink": f"https://slack.example.com/archives/D0ABC456/p179700000000000{j}",
                 "label_ids": [],
                 "ts": f"2026-12-20T1{j}:00:00+00:00",
+                # The first message carries a reaction with who reacted (Slack exposes reactors), so the
+                # reader's hover tooltip can be exercised end to end (a2875).
+                "reactions": '[{"emoji":"👍","count":2,"reactors":["June Parrish","Test"]}]' if j == 0 else "",
             },
         )
 

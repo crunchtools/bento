@@ -6,7 +6,7 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 ## Before you start
 
 - Every write case goes to your own Messenger conversation only.
-- Delete (E5) and Report spam (E10) can't be undone — get the owner's OK, and run them last.
+- Delete (E6) and Report spam (E11) can't be undone — get the owner's OK, and run them last.
 - Reload the Bento extension so Chrome runs the build under test, and note both versions.
 
 ## Basic
@@ -87,55 +87,61 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 **Pass when:** it arrives once with what Messenger's forward adds (attachments, the forwarded header or label); or Bento greys platform forward with a reason where it doesn't offer it.
 
-### E3: Star/unstar (Gmail) (**write**)
+### E3: See who reacted (hover a reaction)
+
+1. On a message that carries a reaction, hover the reaction in Bento — long-press on touch.
+
+**Pass when:** this platform doesn't expose who reacted, so Bento shows no names — record the case n/a with that reason.
+
+### E4: Star/unstar (Gmail) (**write**)
 
 1. Star a conversation in Bento, then unstar it.
 
 **Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### E4: Save a draft (Gmail) (**write**)
+### E5: Save a draft (Gmail) (**write**)
 
 1. Start a reply or message in Bento, leave without sending, and come back to it.
 
 **Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### E5: Delete (**write**)
+### E6: Delete (**write**)
 
 1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
 **Pass when:** Bento asks first; after you confirm it is gone in Bento and in Messenger (to Trash where Messenger has one); or Bento greys Delete with a reason where Messenger can't.
 
-### E6: Unsend (**write**)
+### E7: Unsend (**write**)
 
 1. Send yourself a message, then unsend it from Bento.
 
 **Pass when:** the message is withdrawn in Bento and in Messenger; or Bento greys Unsend with a reason where Messenger can't.
 
-### E7: Edit a sent message (**write**)
+### E8: Edit a sent message (**write**)
 
 1. Send yourself a message, then edit its text from Bento.
 
 **Pass when:** the edited text shows in Bento and in Messenger; or Bento greys Edit with a reason where Messenger can't.
 
-### E8: Mute (**write**)
+### E9: Mute (**write**)
 
 1. Mute a conversation in Bento, then unmute it.
 
 **Pass when:** the muted state shows in Bento and in Messenger; or Bento greys Mute with a reason where Messenger can't.
 
-### E9: Snooze (**write**)
+### E10: Snooze (**write**)
 
 1. Snooze a conversation in Bento for a short time and let it return.
 
 **Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-### E10: Report spam (**write**)
+### E11: Report spam (**write**)
 
 1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
 **Pass when:** Messenger records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Messenger can't.
 
-### E11: Add a second reaction (**write**)
+### E12: Add a second reaction (**write**)
 
 1. React to one of your own test messages in Bento, then add a different emoji to it.
 
