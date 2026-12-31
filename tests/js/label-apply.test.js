@@ -1,0 +1,122 @@
+// Applying a label (and "Move to", which applies a label then archives) must be optimistic and
+// non-blocking: the label dialog is a MODAL overlay, so if the apply awaits the server -- which holds the
+// POST open until the extension mirrors the change into Gmail / Google Messages -- the whole page is inert
+// until it lands, and if the mirror never confirms the page stays frozen until a reload. That was the a2853
+// freeze ("applying a label to a Google Messages thread locks the whole interface for a few seconds"; a
+// Move-to left nothing clickable until reload). The fix: reflect the change locally, close the picker at
+// once, and write in the background. These tests click right after the action with a server that never
+// answers -- the picker must already be closed. Driven in a stub page, like snooze.test.
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-picker.js"), "utf8");
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// app-picker.js loaded in a stub page. `postImpl()` decides how each label POST resolves (default: a
+// promise that NEVER settles -- the worst case, a mirror that never confirms). The label picker view is a
+// plain { hidden } stand-in; closeOverlay just hides it, as the real one does, so `view.hidden === true`
+// means the modal is gone and the page is clickable again.
+function pickerPage(postImpl) {
+  const LABEL = { id: 7, name: "JPMC", path: "organizations/Customers/JPMC" };
+  const msg = { message_id: "m1", labels: [] };
+  const view = { hidden: false };
+  const calls = { posts: [], toasts: [], pending: [], loadFolders: 0, loadThreads: 0, loadLabels: 0, applyCurrentView: 0, onApplied: 0 };
+  const sandbox = {
+    labelPickerView: view,
+    pickerMessages: [msg],
+    labels: [LABEL],
+    labelsById: new Map([[7, LABEL]]),
+    pickerInitialState: new Map([[7, "off"]]),
+    pickerDesiredState: new Map([[7, "on"]]), // one label toggled on -> one "add" change
+    labelUndoAdded: new Set(),
+    labelUndoName: "",
+    labelUndoSnapshot: [{ id: "m1", labels: [] }],
+    pickerDirty: false,
+    searchMode: false,
+    pickerStatus: { textContent: "", appendChild() {} },
+    buildAlert: () => ({}),
+    pickerOnApplied: null,
+    pickerMoveHandler: null,
+    closeOverlay(ov) { ov.hidden = true; },
+    showToast(text) { calls.toasts.push(text); },
+    loadFolders() { calls.loadFolders += 1; },
+    loadThreads() { calls.loadThreads += 1; },
+    loadLabels() { calls.loadLabels += 1; },
+    applyCurrentView() { calls.applyCurrentView += 1; },
+    console: { warn() {} },
+    encodeURIComponent,
+    postJSON(url, body) {
+      calls.posts.push({ url, body });
+      // Default: a promise that never settles -- the worst case, a mirror that never confirms. We keep the
+      // resolver (and never call it) so the hung write can't accidentally be garbage-collected mid-test.
+      return postImpl ? postImpl() : new Promise(function (resolve) { calls.pending.push(resolve); });
+    },
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(SOURCE, ctx);
+  return { sandbox, view, msg, calls, LABEL, ctx };
+}
+
+test("applying a label closes the modal at once, even if the server never answers", async () => {
+  const p = pickerPage(); // POST never settles -- the mirror that hangs
+  p.sandbox.pickerOnApplied = function () { p.calls.onApplied += 1; };
+  vm.runInContext("applyPickerChanges()", p.ctx);
+  // Right after the click: the modal is already gone, so the page is clickable -- no awaiting the mirror.
+  assert.equal(p.view.hidden, true, "the label picker must close immediately, before the POST resolves");
+  // The label shows on the target at once (optimistic), and the caller was told to refresh its chips.
+  assert.deepEqual(p.msg.labels, [p.LABEL]);
+  assert.equal(p.calls.onApplied, 1);
+  // The undo toast is offered, and the write was fired (in the background).
+  assert.equal(p.calls.toasts.length, 1);
+  assert.equal(p.calls.posts.length, 1);
+  assert.equal(p.calls.posts[0].url, "/api/messages/m1/labels");
+  // The body is built inside the vm realm, so compare its values, not the object (cross-realm prototypes).
+  assert.equal(p.calls.posts[0].body.add.length, 1);
+  assert.equal(p.calls.posts[0].body.add[0], 7);
+  await settle();
+  assert.equal(p.view.hidden, true); // still closed; a pending write never reopens it
+});
+
+test("once the background write lands, the spine and list reconcile from the server", async () => {
+  // The server strips the @-labels when a customer label goes on, returning the resulting label_ids.
+  const p = pickerPage(() => Promise.resolve({ label_ids: [7] }));
+  vm.runInContext("applyPickerChanges()", p.ctx);
+  assert.equal(p.view.hidden, true);
+  await settle();
+  await settle();
+  assert.deepEqual(p.msg.labels, [p.LABEL]); // reconciled from the server's answer
+  assert.equal(p.calls.loadFolders, 1); // sidebar counts refreshed once the write lands
+  assert.equal(p.calls.loadThreads, 1);
+});
+
+test("a background write that fails restores honestly and tells Scott", async () => {
+  const p = pickerPage(() => Promise.reject(new Error("server said no")));
+  vm.runInContext("applyPickerChanges()", p.ctx);
+  assert.equal(p.view.hidden, true); // closed regardless -- the failure never freezes the page
+  await settle();
+  await settle();
+  assert.equal(p.calls.loadThreads, 1); // reconciled back to the server's truth
+  // Two toasts: the optimistic undo, then the failure.
+  assert.ok(p.calls.toasts.some((t) => /couldn.t update/i.test(t)), "a failure toast: " + p.calls.toasts.join(" | "));
+});
+
+test("Move to picks a label without waiting on the mirror, then hands off to archive", async () => {
+  const p = pickerPage(); // POST never settles
+  const handed = [];
+  p.sandbox.pickerMoveHandler = function (move) { handed.push(move); };
+  vm.runInContext("pickMoveLabel", p.ctx)(p.LABEL);
+  // The picker is closed and the archive handler ran at once -- not after the label mirror confirms.
+  assert.equal(p.view.hidden, true, "Move to must close the picker immediately");
+  assert.equal(handed.length, 1);
+  assert.equal(handed[0].name, "JPMC");
+  assert.deepEqual([...handed[0].added], [7]); // copy into the test realm (move.added is built in the vm realm)
+  assert.deepEqual(p.msg.labels, [p.LABEL]); // label reflected optimistically
+  assert.equal(p.calls.posts.length, 1); // the write was fired in the background
+  await settle();
+  assert.equal(p.view.hidden, true);
+});

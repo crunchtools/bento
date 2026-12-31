@@ -10,32 +10,50 @@
     if (message) pickerStatus.appendChild(buildAlert(kind, "status", message));
   }
 
-  // Apply (add/remove) one label to every target message. Each POST returns the
-  // message's full label_ids, which we map back to label objects locally.
-  async function applyLabelToTargets(labelId, add) {
-    const body = add ? { add: [labelId] } : { remove: [labelId] };
-    for (let i = 0; i < pickerMessages.length; i++) {
-      const m = pickerMessages[i];
+  // Reflect an add/remove of one label on the given target messages at once (optimistic), and record it
+  // for the undo toast -- WITHOUT touching the server. The write follows in the background via
+  // writeLabelChanges, so a slow Gmail/Messages mirror never leaves the picker modal (and with it the
+  // whole UI) inert while it lands (a2853).
+  function reflectLabelChange(messages, labelId, add) {
+    // labelsById is built from the per-account nav tree; a global/customer label (e.g. JPMC) lives in the
+    // picker's own `labels` list but not there, so fall back to it to name the undo toast and the chip.
+    const lab = labelsById.get(labelId) || labels.find(function (l) { return l.id === labelId; });
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
       if (!m || m.message_id == null) continue;
-      const res = await postJSON(
-        "/api/messages/" + encodeURIComponent(m.message_id) + "/labels",
-        body
-      );
-      const ids = (res && res.label_ids) || [];
-      m.labels = ids
-        .map(function (id) { return labelsById.get(id); })
-        .filter(function (l) { return !!l; });
+      const has = (m.labels || []).some(function (l) { return l && l.id === labelId; });
+      if (add && !has && lab) m.labels = (m.labels || []).concat([lab]);
+      else if (!add && has) m.labels = (m.labels || []).filter(function (l) { return !(l && l.id === labelId); });
     }
     pickerDirty = true;
     // Track the session's net adds (for undo) and a name for the toast.
     if (add) {
       labelUndoAdded.add(labelId);
-      // labelsById is built from the per-account nav tree; a global/customer label (e.g. JPMC) lives
-      // in the picker's own `labels` list but not there, so fall back to it to name the undo toast.
-      const lab = labelsById.get(labelId) || labels.find(function (l) { return l.id === labelId; });
       if (lab) labelUndoName = lab.name || lab.path || "";
     } else {
       labelUndoAdded.delete(labelId);
+    }
+  }
+
+  // Write the already-reflected label changes to the server in the background. Each POST returns the
+  // message's full label_ids (the server strips @-labels when a customer label goes on), so reconcile each
+  // target from its answer -- the honest server state follows the optimistic one. Never awaited by the UI
+  // path: the picker is already closed, so the page stays clickable while the mirror lands (a2853).
+  async function writeLabelChanges(messages, changes) {
+    for (let c = 0; c < changes.length; c++) {
+      const body = changes[c].add ? { add: [changes[c].id] } : { remove: [changes[c].id] };
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (!m || m.message_id == null) continue;
+        const res = await postJSON(
+          "/api/messages/" + encodeURIComponent(m.message_id) + "/labels",
+          body
+        );
+        const ids = (res && res.label_ids) || [];
+        m.labels = ids
+          .map(function (id) { return labelsById.get(id); })
+          .filter(function (l) { return !!l; });
+      }
     }
   }
 
@@ -215,7 +233,7 @@
   // Commit the deferred toggles: add labels turned on and remove labels turned off, across every
   // target. Nothing was written before now. applyLabelToTargets sets pickerDirty, so closing then
   // shows the undo toast and reconciles counts.
-  async function applyPickerChanges() {
+  function applyPickerChanges() {
     const changes = [];
     pickerDesiredState.forEach(function (desired, id) {
       if (desired === pickerInitialState.get(id)) return;
@@ -224,16 +242,27 @@
     });
     if (!changes.length) { closeOverlay(labelPickerView); return; }
     showPickerStatus("success", "");
-    try {
-      for (let i = 0; i < changes.length; i++) {
-        await applyLabelToTargets(changes[i].id, changes[i].add);
-      }
-    } catch (err) {
-      showPickerStatus("danger", "Couldn't update those labels.");
-      return;
-    }
+    // Optimistic + non-blocking (a2853): reflect the toggles and the undo on the targets now, close the
+    // picker at once so the UI is never inert, then write to the server in the background and reconcile the
+    // spine and list only once it lands. We snapshot the targets because pickerMessages is reused when the
+    // picker reopens for another thread.
+    const targets = pickerMessages.slice();
+    changes.forEach(function (c) { reflectLabelChange(targets, c.id, c.add); });
     if (typeof pickerOnApplied === "function") pickerOnApplied();
+    showLabelUndoToast();
+    pickerDirty = false; // we own the reconcile below; don't let closeOverlay run it a second time
     closeOverlay(labelPickerView);
+    writeLabelChanges(targets, changes).then(function () {
+      loadLabels();
+      loadFolders();
+      if (searchMode) applyCurrentView(); else loadThreads();
+    }).catch(function (err) {
+      console.warn("Bento: label apply failed", err);
+      showToast("Couldn't update those labels — restored.", "danger");
+      loadLabels();
+      loadFolders();
+      loadThreads();
+    });
   }
 
   // Anchor the dropdown just under its trigger on desktop; the phone sheet ignores this (CSS makes
@@ -259,14 +288,13 @@
 
   // Move-to pick: apply the one chosen label to the picker's targets, then hand off to the move
   // handler (which archives them). A failure is reported in the picker and leaves it open.
-  async function pickMoveLabel(label) {
+  function pickMoveLabel(label) {
     showPickerStatus("success", "");
-    try {
-      await applyLabelToTargets(label.id, true);
-    } catch (err) {
-      showPickerStatus("danger", "Couldn't move to that label.");
-      return;
-    }
+    // Optimistic + non-blocking (a2853): apply the chosen label locally, close the picker at once, and
+    // write it in the background. The move handler (archive) is itself optimistic, so the whole "Move to"
+    // step reacts immediately instead of freezing the UI behind the modal while the mirror lands.
+    const targets = pickerMessages.slice();
+    reflectLabelChange(targets, label.id, true);
     const move = {
       snap: labelUndoSnapshot,
       added: Array.from(labelUndoAdded),
@@ -276,6 +304,16 @@
     pickerDirty = false;      // suppress the generic label-undo toast; the move shows its own combined one
     pickerMoveHandler = null;
     closeOverlay(labelPickerView);
+    writeLabelChanges(targets, [{ id: label.id, add: true }]).then(function () {
+      loadLabels();
+      loadFolders();
+    }).catch(function (err) {
+      console.warn("Bento: move label apply failed", err);
+      showToast("Couldn't move to that label — restored.", "danger");
+      loadLabels();
+      loadFolders();
+      loadThreads();
+    });
     if (handler) handler(move);
   }
 

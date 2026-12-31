@@ -339,6 +339,10 @@
     // action despite the global dry-run; it rides only when the toolbar's confirm dialog was cleared (a2795).
     if (opts.confirmLive) payload.confirm_live = true;
     p.saved = inTurn(ids, function () { return saveAction(p, payload); });
+    // Refresh the sidebar counts once the write lands, without blocking the action (a2853; vibe parity:
+    // main refreshed folder counts after star only). saveAction never rejects, so the action count the
+    // sidebar shows now follows every archive/trash/read/star, not just stars.
+    p.saved.then(function () { if (typeof loadFolders === "function") loadFolders(); });
   }
 
   // ---- Keyboard shortcuts (Gmail's set; on by default) ------------------------
