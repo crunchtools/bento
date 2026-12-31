@@ -3,12 +3,13 @@
 // parts. Shared state is in app-state.js (loaded first).
 "use strict";
 
-  // "learning" is the state only gmail and slack have: they take their URL from the open tab, so an
-  // empty url means detection hasn't filled it yet. A single-URL driver (messages) is never learning.
+  // "learning" means the page isn't known yet: an empty url. A single-URL driver is filled at
+  // creation, so only a driver that learns its page from the open tab is ever empty here -- no need
+  // to name which (spec 003 unified-path rule: the UI branches on state, never on the driver).
   function accountSourceView(account) {
     const driver = (account && (account.driver || account.kind)) || "";
     const url = (account && account.url) || "";
-    const learning = !url && (driver === "gmail" || driver === "slack");
+    const learning = !url;
     return {
       driver: driver,
       url: url,
