@@ -237,7 +237,7 @@ class DraftsMixin(_Base):
         sets state to 'queued'."""
         with self._tx() as now:
             row = self._conn.execute(
-                "SELECT state, send_token, source, thread_id FROM drafts WHERE id = ?", (draft_id,)
+                "SELECT state, send_token, source, thread_id, slack_channel FROM drafts WHERE id = ?", (draft_id,)
             ).fetchone()
             if row is None:
                 return None
@@ -251,6 +251,10 @@ class DraftsMixin(_Base):
             # service's thread. The web refuses this too; this is the single send path (a2820).
             if str(row["source"]) == "linkedin" and self._linkedin_thread_id(str(row["thread_id"])) is None:
                 return {"refused": "a LinkedIn message must go into an existing conversation"}
+            # A Slack send must name its conversation or thread: with none, the extension has nothing to check the
+            # open page against and would post into whatever Slack has open. A new Slack message has no picker.
+            if str(row["source"]) == "slack" and not str(row["slack_channel"] or ""):
+                return {"refused": "a Slack message must go into an existing conversation: open it in Bento and reply"}
             self._conn.execute(
                 "UPDATE drafts SET state = 'queued', send_token = '', result = '', updated_at = ? WHERE id = ?",
                 (now, draft_id),

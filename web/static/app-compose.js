@@ -44,6 +44,11 @@
       if (a.kind && !bentoSourceCanSend(a.kind)) {
         opt.textContent = base + " — read-only, can't send";
         opt.disabled = true;
+      } else if (a.kind === "slack" && a.address !== selected) {
+        // A new Slack message has no way to pick who it goes to, so Slack is offered only for a reply, whose
+        // conversation is already set; the server refuses a Slack send without one too.
+        opt.textContent = base + " — reply in a conversation to send";
+        opt.disabled = true;
       } else {
         opt.textContent = base;
       }
