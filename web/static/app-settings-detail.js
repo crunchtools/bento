@@ -18,6 +18,20 @@
     };
   }
 
+  // The PATCH body for a source-URL edit, or null for a no-op (unchanged after trimming), so the
+  // trim/no-op decision is testable without a DOM. '' is a real change: it clears the URL to unlearned.
+  function accountUrlPayload(account, rawValue) {
+    const value = (rawValue || "").trim();
+    if (value === ((account && account.url) || "")) return null;
+    return { url: value };
+  }
+
+  // Shown when the server refuses a source URL because it does not match the driver's pattern.
+  function accountUrlError(account) {
+    return "That address doesn't match this source — it should look like "
+      + ((account && account.url_example) || "its page") + ".";
+  }
+
   function renderAccountDetail(account) {
     accountDetailForm.textContent = "";
     accountDetailForm.onsubmit = function (e) { e.preventDefault(); };
@@ -90,15 +104,14 @@
     const urlInput = urlField.input;
     urlInput.placeholder = account.url_example || "";
     urlInput.addEventListener("change", function () {
-      const value = urlInput.value.trim();
-      if (value === (account.url || "")) return;
-      patchAccount(account.id, { url: value })
-        .then(function () { account.url = value; showSettingsStatus(status, "success", "Saved."); })
+      const body = accountUrlPayload(account, urlInput.value);
+      if (!body) return;
+      patchAccount(account.id, body)
+        .then(function () { account.url = body.url; showSettingsStatus(status, "success", "Saved."); })
         .catch(function (err) {
           urlInput.value = account.url || "";
           console.warn("Bento: saving account URL failed", err);
-          showSettingsStatus(status, "danger",
-            "That address doesn't match this source — it should look like " + (account.url_example || "its page") + ".");
+          showSettingsStatus(status, "danger", accountUrlError(account));
         });
     });
     srcSet.appendChild(urlField.field);
@@ -719,6 +732,6 @@
 
 // Test-only surface (node), same guard as app-texts.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { accountSourceView };
+  module.exports = { accountSourceView, accountUrlPayload, accountUrlError };
 }
 

@@ -923,7 +923,7 @@ test("thread card (text): Reply and React work on a real text and are greyed wit
   for (const control of ["reply", "react"]) assert.match(controlReason("messages", control, "messages:Mc1_~get_x"), /isn't downloaded yet/);
 });
 
-const { accountSourceView } = require("../../web/static/app-settings-detail.js");
+const { accountSourceView, accountUrlPayload, accountUrlError } = require("../../web/static/app-settings-detail.js");
 
 test("accountSourceView: a single-URL driver with its page set is not learning, surfaces example/pattern (a2849)", () => {
   const view = accountSourceView({
@@ -954,6 +954,24 @@ test("accountSourceView: a slack account with no page yet is learning (a2849)", 
 
 test("accountSourceView: even a gmail account is not learning once it has a page (a2849)", () => {
   assert.equal(accountSourceView({ driver: "gmail", url: "https://mail.google.com/mail/u/0/" }).learning, false);
+});
+
+test("accountUrlPayload: an unchanged value (after trimming) is a no-op, so the save is skipped (a2849)", () => {
+  assert.equal(accountUrlPayload({ url: "https://mail.google.com/mail/u/0/" }, "https://mail.google.com/mail/u/0/"), null);
+  assert.equal(accountUrlPayload({ url: "https://mail.google.com/mail/u/0/" }, "  https://mail.google.com/mail/u/0/  "), null);
+  assert.equal(accountUrlPayload({ url: "" }, "   "), null);
+});
+
+test("accountUrlPayload: a changed value is trimmed and returned as the PATCH body (a2849)", () => {
+  assert.deepEqual(accountUrlPayload({ url: "" }, "  https://mail.google.com/mail/u/1/ "), { url: "https://mail.google.com/mail/u/1/" });
+  // Clearing a known URL back to unlearned is a real change, not a no-op.
+  assert.deepEqual(accountUrlPayload({ url: "https://mail.google.com/mail/u/0/" }, ""), { url: "" });
+});
+
+test("accountUrlError: the rejection message names the expected shape from the account's example (a2849)", () => {
+  assert.match(accountUrlError({ url_example: "https://mail.google.com/mail/u/0/" }), /mail\.google\.com\/mail\/u\/0/);
+  // Falls back to a plain phrase when there is no example.
+  assert.match(accountUrlError({}), /its page/);
 });
 
 const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
