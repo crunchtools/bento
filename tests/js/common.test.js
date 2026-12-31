@@ -267,3 +267,59 @@ test("BENTO_KEEP_RUNNING: the page holds one Web Lock for as long as it lives, a
   assert.equal(typeof held[0][1].then, "function");
   assert.equal(locksHeldBy("messages.google.com").length, 0);
 });
+
+// The content script relays each web-UI source control from a /api/sync/wait response to the worker, so a
+// Settings button (Read now / Wake / Re-attach / Open tab / Close duplicates) stops being a no-op. Drive the
+// REAL long-poll: a fetch answers one control response then hangs, so exactly one relay is observed (a2881).
+test("longPoll relays each data.control entry to the worker as BENTO_SOURCE_CONTROL (a2881)", async () => {
+  const sent = [];
+  const noop = () => undefined;
+  let polls = 0;
+  const control = { account: "scott@example.com", driver: "gmail",
+    url_key: "https://mail.google.com/mail/u/0/", action: "wake" };
+  const fetchImpl = (url) => {
+    if (String(url).indexOf("/api/sync/wait") >= 0 && ++polls === 1) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ control: [control] }) });
+    }
+    return new Promise(noop); // a later poll (or any other fetch) hangs, so the relay fires exactly once
+  };
+  const context = vm.createContext({
+    console, URL, location: { hostname: "mail.google.com" }, document: { documentElement: {} },
+    setTimeout: () => 0, clearTimeout: noop, fetch: fetchImpl,
+    MutationObserver: function () { this.observe = noop; this.disconnect = noop; },
+    chrome: { runtime: { id: "bento", lastError: undefined, getManifest: () => ({ version: "1" }),
+      sendMessage: (m, cb) => { sent.push(m); if (cb) cb(); }, onMessage: { addListener: noop } } },
+  });
+  context.window = context;
+  vm.runInContext(fs.readFileSync(COMMON, "utf8"), context);
+  context.Bento.start("gmail", () => ({ account: "a", messages: [] }));
+  for (let i = 0; i < 6; i += 1) await new Promise(setImmediate); // let the long-poll's promise chain settle
+  const relayed = sent.filter((m) => m.type === "BENTO_SOURCE_CONTROL");
+  assert.equal(relayed.length, 1);
+  assert.deepEqual(relayed[0].control, control);
+});
+
+// A control with no action (a malformed park) is ignored, never relayed.
+test("longPoll ignores a control entry with no action (a2881)", async () => {
+  const sent = [];
+  const noop = () => undefined;
+  let polls = 0;
+  const fetchImpl = (url) => {
+    if (String(url).indexOf("/api/sync/wait") >= 0 && ++polls === 1) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ control: [{ driver: "gmail" }] }) });
+    }
+    return new Promise(noop);
+  };
+  const context = vm.createContext({
+    console, URL, location: { hostname: "mail.google.com" }, document: { documentElement: {} },
+    setTimeout: () => 0, clearTimeout: noop, fetch: fetchImpl,
+    MutationObserver: function () { this.observe = noop; this.disconnect = noop; },
+    chrome: { runtime: { id: "bento", lastError: undefined, getManifest: () => ({ version: "1" }),
+      sendMessage: (m, cb) => { sent.push(m); if (cb) cb(); }, onMessage: { addListener: noop } } },
+  });
+  context.window = context;
+  vm.runInContext(fs.readFileSync(COMMON, "utf8"), context);
+  context.Bento.start("gmail", () => ({ account: "a", messages: [] }));
+  for (let i = 0; i < 6; i += 1) await new Promise(setImmediate);
+  assert.deepEqual(sent.filter((m) => m.type === "BENTO_SOURCE_CONTROL"), []);
+});

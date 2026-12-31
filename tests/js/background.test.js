@@ -2479,3 +2479,109 @@ test("sendSlackDraft: a tab Scott has since moved himself is left where he put i
   await settle();
   assert.equal(log.navs.length, 1);
 });
+
+// performSourceControl (a2881): the worker acts on a web-UI source control a content script relayed. A fake
+// chrome records the tabs created/removed, scripts injected, tabs poked and the outcome toasts. chrome.tabs.query
+// answers per driver match (MV3 promise form, as performSourceControl awaits it) and returns [] for anything else.
+function loadControlWorker(tabsForMatch) {
+  const noop = () => undefined;
+  const listener = { addListener: noop };
+  const rec = { created: [], removed: [], injected: [], notes: [], poked: [] };
+  const chrome = {
+    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    alarms: { get: noop, create: noop, onAlarm: listener },
+    action: { onClicked: listener },
+    notifications: { create: (what) => rec.notes.push(what.message) },
+    windows: { update: noop },
+    scripting: { executeScript: ({ target, files }, cb) => { rec.injected.push({ tabId: target.tabId, files }); if (cb) cb(); } },
+    storage: { local: { get: noop, set: () => Promise.resolve() },
+      session: { get: () => Promise.resolve({}), set: () => Promise.resolve() } },
+    tabs: {
+      query: (filter, cb) => {
+        const tabs = (tabsForMatch && tabsForMatch[filter.url]) || [];
+        return cb ? cb(tabs) : Promise.resolve(tabs);
+      },
+      create: (opts, cb) => { rec.created.push(opts); if (cb) cb({ id: 999 }); },
+      remove: (id, cb) => { rec.removed.push(id); if (cb) cb(); },
+      update: (id, what, cb) => { if (cb) cb({ windowId: 1 }); },
+      sendMessage: (id, message, cb) => { rec.poked.push({ id: id, type: message.type, manual: message.manual }); if (cb) cb(); },
+      reload: noop,
+    },
+  };
+  const fetch = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+  const context = vm.createContext({ chrome, console, setTimeout: workerTimeout, clearTimeout, URL, TextEncoder, fetch });
+  context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
+  vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
+  context.__rec = rec;
+  return context;
+}
+
+test("performSourceControl: open_tab is refused for Google Messages — no tab created, a toast says so (a2881)", async () => {
+  const worker = loadControlWorker({ "https://messages.google.com/*": [] });
+  await worker.performSourceControl({ driver: "messages", url_key: "", action: "open_tab" });
+  assert.deepEqual(worker.__rec.created, []); // #46: Bento never opens a Messages tab
+  assert.equal(worker.__rec.notes.length, 1);
+  assert.match(worker.__rec.notes[0], /never opened/);
+});
+
+test("performSourceControl: open_tab for Messenger with no tab opens a background tab (a2881)", async () => {
+  const worker = loadControlWorker({ "https://www.messenger.com/*": [] });
+  await worker.performSourceControl({ driver: "messenger", url_key: "", action: "open_tab" });
+  assert.equal(worker.__rec.created.length, 1);
+  assert.equal(worker.__rec.created[0].active, false); // opened in the background
+  assert.equal(worker.__rec.created[0].url, "https://www.messenger.com/"); // accountUrlOf("") fallback
+  assert.match(worker.__rec.notes[0], /Opened Messenger/);
+});
+
+test("performSourceControl: open_tab brings an already-open tab forward rather than opening another (a2881)", async () => {
+  const worker = loadControlWorker({ "https://www.messenger.com/*": [{ id: 5 }] });
+  await worker.performSourceControl({ driver: "messenger", url_key: "", action: "open_tab" });
+  assert.deepEqual(worker.__rec.created, []);
+  assert.match(worker.__rec.notes[0], /Brought the Messenger tab forward/);
+});
+
+test("performSourceControl: close_duplicates keeps the one tab Bento uses and removes the rest (a2881)", async () => {
+  const tabs = [{ id: 1 }, { id: 2, autoDiscardable: false }, { id: 3 }];
+  const worker = loadControlWorker({ "https://mail.google.com/*": tabs });
+  await worker.performSourceControl({ driver: "gmail", action: "close_duplicates" });
+  assert.deepEqual(worker.__rec.removed.sort((a, b) => a - b), [1, 3]); // the kept tab 2 survives
+  assert.match(worker.__rec.notes[0], /Closed 2 extra Gmail tabs/);
+});
+
+test("performSourceControl: close_duplicates with one tab closes nothing (a2881)", async () => {
+  const worker = loadControlWorker({ "https://mail.google.com/*": [{ id: 1 }] });
+  await worker.performSourceControl({ driver: "gmail", action: "close_duplicates" });
+  assert.deepEqual(worker.__rec.removed, []);
+  assert.match(worker.__rec.notes[0], /No extra Gmail tabs/);
+});
+
+test("performSourceControl: wake runs the keep-awake pass for the driver and toasts (a2881)", async () => {
+  const worker = loadControlWorker({});
+  const waked = [];
+  worker.tendTabs = async (platform, wake) => { waked.push([platform, wake]); };
+  await worker.performSourceControl({ driver: "slack", action: "wake" });
+  assert.deepEqual(waked, [["slack", true]]);
+  assert.match(worker.__rec.notes[0], /Waking the Slack tab/);
+});
+
+test("performSourceControl: read_now pokes awake tabs to scrape, skipping asleep ones (a2881)", async () => {
+  const tabs = [{ id: 1 }, { id: 2, discarded: true }];
+  const worker = loadControlWorker({ "https://mail.google.com/*": tabs });
+  await worker.performSourceControl({ driver: "gmail", action: "read_now" });
+  assert.deepEqual(worker.__rec.poked, [{ id: 1, type: "BENTO_SCRAPE_NOW", manual: true }]); // tab 2 is discarded
+  assert.match(worker.__rec.notes[0], /Reading Gmail now/);
+});
+
+test("performSourceControl: reattach re-injects the driver's scripts and never reloads (a2881)", async () => {
+  const worker = loadControlWorker({ "https://www.linkedin.com/messaging/*": [{ id: 7 }] });
+  await worker.performSourceControl({ driver: "linkedin", action: "reattach" });
+  assert.deepEqual(plain(worker.__rec.injected), [{ tabId: 7, files: BENTO_DRIVERS.linkedin.scripts }]);
+  assert.match(worker.__rec.notes[0], /Re-attached to the LinkedIn tab/);
+});
+
+test("performSourceControl: an unknown driver or action does nothing (a2881)", async () => {
+  const worker = loadControlWorker({});
+  await worker.performSourceControl({ driver: "nope", action: "wake" });
+  await worker.performSourceControl({ driver: "gmail", action: "fly" });
+  assert.deepEqual([worker.__rec.created, worker.__rec.removed, worker.__rec.injected, worker.__rec.notes], [[], [], [], []]);
+});

@@ -44,7 +44,10 @@ global.bentoAccountKindLabel = app.accountKindLabel;
 // The folded-in per-account health reads these by their browser-resolvable bento* names (a2863).
 global.bentoSourceControlReason = app.sourceControlReason;
 global.bentoOpenStateLabel = app.openStateLabel;
+global.bentoAccountStatus = app.accountStatus;
+global.bentoSyncedLabel = app.syncedLabel;
 global.formatDetailDate = function (v) { return String(v); };
+global.postJSON = function () { return Promise.resolve({}); };
 
 const { populateAccounts, renderAccountsList } = require("../../web/static/app-settings.js");
 
@@ -171,32 +174,32 @@ test("renderAccountsList joins each account to its own health row and descriptor
   ];
   const health = [
     { account: "g@example.com", driver: "gmail", url_key: "https://mail.google.com/mail/u/0/",
-      tab_state: "awake", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
+      tab_state: "absent", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
       open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0 },
     // No driver on this row, so the descriptor join must fall back to the account's driver/kind ("messages").
     { account: "m@example.com", driver: "", url_key: "https://messages.google.com/web/",
-      tab_state: "asleep", signed_in: "no", last_read_at: "", last_stored_at: "",
+      tab_state: "asleep", signed_in: "yes", last_read_at: "", last_stored_at: "",
       open_state: "idle", open_attempts: 0, last_error: "", quiet: true, queued: 0, held: 0, failed: 0 },
     // n@example.com has NO health row at all.
   ];
   renderAccountsList(container, accounts, [], null, health, [GMAIL_DESC, MESSAGES_DESC]);
 
   // Each account shows ITS OWN status, never a neighbour's.
-  assert.match(rowText(container, "Gmail"), /Signed in: yes/);
-  assert.match(rowText(container, "Gmail"), /open and awake/);
-  assert.match(rowText(container, "Messages"), /Signed in: no/);
-  assert.match(rowText(container, "Messages"), /asleep/);
-  assert.ok(!rowText(container, "Gmail").includes("Signed in: no"), "the Gmail row didn't inherit Messages' status");
+  assert.match(rowText(container, "Gmail"), /No tab open/);  // its own absent tab
+  assert.match(rowText(container, "Messages"), /Tab asleep/); // its own asleep tab
+  assert.ok(!rowText(container, "Gmail").includes("Tab asleep"), "the Gmail row didn't inherit Messages' status");
 
-  // The account with no health row shows the no-status hint and offers no controls.
-  assert.match(rowText(container, "New"), /No status yet/);
-  assert.equal(Object.keys(rowButtons(container, "New")).length, 0);
+  // The account with no health row shows the idle no-tab line and offers only the quiet Sync now.
+  assert.match(rowText(container, "New"), /No tab open/);
+  assert.deepEqual(Object.keys(rowButtons(container, "New")), ["Sync now"]);
 
-  // Capabilities follow the joined descriptor: Gmail allows "Open a tab" (open_tab + a learned url_key);
-  // Messages — reached via the driver/kind fallback since its health row had no driver — forbids it.
-  assert.equal(rowButtons(container, "Gmail")["Open a tab"].disabled, false);
-  assert.equal(rowButtons(container, "Messages")["Open a tab"].disabled, true);
-  assert.ok(rowButtons(container, "Messages")["Open a tab"].title, "a greyed control carries its reason");
+  // Capabilities follow the joined descriptor: Gmail allows "Open Gmail" (open_tab + a learned url_key);
+  const gmailBtns = rowButtons(container, "Gmail");
+  assert.ok(gmailBtns["Open Gmail"], "Gmail offers the open-tab fix");
+  assert.equal(gmailBtns["Open Gmail"].disabled, false);
+  // Messages — reached via the driver/kind fallback since its health row had no driver — forbids wake
+  // (wake_tries 0), so the asleep fix falls back to reattach but still reads "Wake the tab".
+  assert.ok(rowButtons(container, "Messages")["Wake the tab"], "Messages gets the reattach-fallback wake fix");
 });
 
 // A transient /api/sources(/health) failure must NOT wipe the cached health/descriptors (gatehouse bugs,
@@ -207,7 +210,7 @@ test("a failed source/health refresh keeps the prior cached health and descripto
     accounts: { accounts: [{ id: 1, address: "a@x", kind: "gmail" }], pending: [] },
     sourceHealth: {
       health: [{ account: "a@x", driver: "gmail", url_key: "https://mail.google.com/mail/u/0/",
-        tab_state: "awake", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
+        tab_state: "absent", signed_in: "yes", last_read_at: "2026-12-31T00:00:00Z", last_stored_at: "",
         open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0 }],
       descriptors: [{ id: "gmail", label: "Gmail", recovery: { wake_tries: 1, reattach_only: false, open_tab: true, open_cap: 5 } }],
     },
@@ -226,6 +229,6 @@ test("a failed source/health refresh keeps the prior cached health and descripto
   assert.equal(global.uiState.sourceHealth.descriptors.length, 1);
   assert.equal(global.uiState.sourceHealth.health.length, 1);
   // So the row still shows the prior status and keeps its controls.
-  assert.match(rowText(container, "a@x"), /Signed in: yes/);
-  assert.equal(rowButtons(container, "a@x")["Open a tab"].disabled, false);
+  assert.match(rowText(container, "a@x"), /No tab open/);
+  assert.equal(rowButtons(container, "a@x")["Open Gmail"].disabled, false);
 });

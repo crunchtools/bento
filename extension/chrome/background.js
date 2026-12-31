@@ -2669,7 +2669,11 @@ async function tendTabs(platform, wake) {
         if (!running.length && !wake) {
           tab_state = "frozen"; // every awake tab is frozen and this pass isn't waking them
         } else {
-          resp = running.length || !ping ? null : (await messageTab(id, { type: ping }, PING_TIMEOUT_MS)).resp;
+          // Probe whenever the driver HAS a ping and the chosen tab is awake enough to answer -- the running
+          // case too, so a healthy tab's sign-in/account is actually learned (its health row read "unknown"
+          // before, because a running tab was never pinged). A source with no ping (Google Messages) stays
+          // null. A running tab is still "awake" below even if this probe races and comes back empty.
+          resp = ping ? (await messageTab(id, { type: ping }, PING_TIMEOUT_MS)).resp : null;
           if (running.length || !ping || resp) {
             if (tries) await chrome.storage.session.remove(key);
             // Healthy: a running tab, or a frozen one that still answered. A source with no ping
@@ -2779,6 +2783,92 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   } else {
     syncInboxes(true); // the full read; queues behind one in progress rather than dropping
   }
+  sendResponse({ ok: true });
+  return false;
+});
+
+// A Settings button parks a source control (Read now / Wake / Re-attach / Open tab / Close duplicates); the
+// server returns it on the long-poll and a content script relays it here. Act on it and toast the outcome.
+// The server already refuses a control the source forbids, but the open/reload guards are re-checked here too
+// so a Google Messages tab is never opened (its one web session can evict Scott's pairing, #46).
+const BENTO_SOURCE_LABELS = {
+  gmail: "Gmail", slack: "Slack", messages: "Google Messages", messenger: "Messenger", linkedin: "LinkedIn",
+};
+function bentoSourceLabel(id) {
+  if (BENTO_SOURCE_LABELS[id]) return BENTO_SOURCE_LABELS[id];
+  return id ? id.charAt(0).toUpperCase() + id.slice(1) : "source";
+}
+
+async function performSourceControl(control) {
+  control = control || {};
+  const driver = BENTO_DRIVERS[control.driver];
+  if (!driver) return;
+  const label = bentoSourceLabel(control.driver);
+  try {
+    switch (control.action) {
+      case "read_now": {
+        // Poke this source's open tabs to scrape and send now, the same message the manual toolbar poke uses.
+        const tabs = (await chrome.tabs.query({ url: driver.match })) || [];
+        tabs.forEach((tab) => {
+          if (isAsleep(tab)) return;
+          chrome.tabs.sendMessage(tab.id, { type: "BENTO_SCRAPE_NOW", manual: true }, () => { void chrome.runtime.lastError; });
+        });
+        notify("Bento", "Reading " + label + " now…");
+        break;
+      }
+      case "wake": {
+        // The existing keep-awake pass with wake=true reloads a sleeping tab in place, honouring the policy.
+        await tendTabs(control.driver, true);
+        notify("Bento", "Waking the " + label + " tab…");
+        break;
+      }
+      case "reattach": {
+        // Put the driver's content scripts back into its open tabs; never reload (a Messages reload evicts #46).
+        const tabs = (await chrome.tabs.query({ url: driver.match })) || [];
+        tabs.forEach((tab) => {
+          if (isAsleep(tab)) return;
+          chrome.scripting.executeScript({ target: { tabId: tab.id }, files: driver.scripts }, () => { void chrome.runtime.lastError; });
+        });
+        notify("Bento", "Re-attached to the " + label + " tab.");
+        break;
+      }
+      case "open_tab": {
+        if (!driver.wake.openTab) { notify("Bento", label + " is never opened by Bento."); return; } // guards #46
+        const tabs = (await chrome.tabs.query({ url: driver.match })) || [];
+        const open = tabs.find((tab) => !isAsleep(tab));
+        if (open) {
+          bringForward(open.id);
+          notify("Bento", "Brought the " + label + " tab forward.");
+        } else {
+          chrome.tabs.create({ url: control.url_key || driver.accountUrlOf(""), active: false });
+          notify("Bento", "Opened " + label + ".");
+        }
+        break;
+      }
+      case "close_duplicates": {
+        const tabs = (await chrome.tabs.query({ url: driver.match })) || [];
+        if (tabs.length <= 1) { notify("Bento", "No extra " + label + " tabs to close."); return; }
+        // Keep the tab Bento uses (the kept, awake one), then any awake one, else the first; close the rest.
+        const keep = tabs.find((tab) => tab.autoDiscardable === false && !isAsleep(tab))
+          || tabs.find((tab) => !isAsleep(tab)) || tabs[0];
+        const extra = tabs.filter((tab) => tab.id !== keep.id);
+        extra.forEach((tab) => chrome.tabs.remove(tab.id, () => { void chrome.runtime.lastError; }));
+        notify("Bento", "Closed " + extra.length + " extra " + label + " tab" + (extra.length === 1 ? "" : "s") + ".");
+        break;
+      }
+      default:
+        break; // unknown action: ignore, no toast
+    }
+  } catch (err) {
+    const verb = { read_now: "read it", wake: "wake it", reattach: "re-attach",
+      open_tab: "open it", close_duplicates: "close the extras" }[control.action] || "do it";
+    notify("Bento", "Couldn't " + verb + " — try again.");
+  }
+}
+
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_SOURCE_CONTROL" || !message.control) return;
+  performSourceControl(message.control); // fire-and-forget; don't hold the channel
   sendResponse({ ok: true });
   return false;
 });

@@ -404,6 +404,69 @@ function bentoOpenStateLabel(openState, openAttempts, openCap) {
   return (openState === "gave_up" ? "gave up, click to open" : "waiting to open") + attempt;
 }
 
+// A friendly "last synced" time: "1:47 PM" for today, "Dec 5, 1:47 PM" otherwise, "" when empty/unparseable.
+function bentoSyncedLabel(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const time = d.toLocaleString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (sameDay) return time;
+  const date = d.toLocaleString(undefined, { month: "short", day: "numeric" });
+  return date + ", " + time;
+}
+
+// One account's whole live status, pure and DOM-free so it is unit-tested directly. Given the account, its
+// health row (or null) and its /api/sources descriptor, returns { tone, line, fix } where:
+//   tone: "ok" | "warn" | "error" | "idle"  (drives the coloured dot)
+//   line: the ONE plain status line (no jargon, no raw tab/sign-in codes)
+//   fix:  { action, label } for the single contextual button, or null when nothing is wrong OR the only
+//         applicable control is one this source forbids (bentoSourceControlReason non-empty → hide it).
+function bentoAccountStatus(account, healthRow, descriptor) {
+  const nullRow = !healthRow;
+  const h = healthRow || { tab_state: "absent", signed_in: "", url_key: (account && account.url) || "" };
+  const urlKey = h.url_key || (account && account.url) || "";
+  const synced = bentoSyncedLabel(h.last_read_at);
+  const working = "Working" + (synced ? ", last synced " + synced : "");
+
+  // Each branch's fix is hidden when the source forbids its control: bentoSourceControlReason mirrors the
+  // server's _control_refusal, so the only button shown is one that can actually run.
+
+  // 1. No tab open.
+  if (h.tab_state === "absent" || h.tab_state === "closed" || h.tab_state === "refused" || h.tab_state === "" || h.tab_state == null) {
+    const label = "Open " + bentoAccountKindLabel(account && (account.kind || account.driver));
+    const allowed = bentoSourceControlReason("open_tab", descriptor, urlKey) === "";
+    return { tone: nullRow ? "idle" : "error", line: "No tab open",
+      fix: allowed ? { action: "open_tab", label: label } : null };
+  }
+  // 2. Signed in as another account.
+  if (h.signed_in === "other") {
+    const allowed = bentoSourceControlReason("open_tab", descriptor, urlKey) === "";
+    return { tone: "error", line: "Signed in as another account",
+      fix: allowed ? { action: "open_tab", label: "Switch account" } : null };
+  }
+  // 3. Signed out.
+  if (h.signed_in === "no") {
+    const allowed = bentoSourceControlReason("open_tab", descriptor, urlKey) === "";
+    return { tone: "error", line: "Signed out",
+      fix: allowed ? { action: "open_tab", label: "Sign in" } : null };
+  }
+  // 4. Tab asleep: wake, or reattach when wake is forbidden (reattach is always allowed).
+  if (h.tab_state === "asleep" || h.tab_state === "frozen" || h.tab_state === "silent") {
+    const action = bentoSourceControlReason("wake", descriptor, urlKey) === "" ? "wake" : "reattach";
+    return { tone: "warn", line: "Tab asleep", fix: { action: action, label: "Wake the tab" } };
+  }
+  // 5. Duplicates (otherwise healthy).
+  if ((h.duplicates || 0) > 0) {
+    const allowed = bentoSourceControlReason("close_duplicates", descriptor, urlKey) === "";
+    return { tone: "warn", line: working,
+      fix: allowed ? { action: "close_duplicates", label: "Close the extra tab" } : null };
+  }
+  // 6. Healthy / awake.
+  return { tone: h.quiet ? "warn" : "ok", line: working, fix: null };
+}
+
 // The settings key for a source's per-driver mirror toggle, or "" when it has none. A toggle renders
 // only when the descriptor declares BOTH a mirror_setting and mirrored actions (Google Messages,
 // Messenger today): Gmail has a mirror_setting but no mirror_actions (its own @-label block), and
@@ -512,6 +575,8 @@ if (typeof module !== "undefined" && module.exports) {
     controlReason: bentoControlReason,
     sourceControlReason: bentoSourceControlReason,
     openStateLabel: bentoOpenStateLabel,
+    accountStatus: bentoAccountStatus,
+    syncedLabel: bentoSyncedLabel,
     mirrorToggleSetting: bentoMirrorToggleSetting,
     mirrorTristate: bentoMirrorTristate,
     mirrorSelection: bentoMirrorSelection,
