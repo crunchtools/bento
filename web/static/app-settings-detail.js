@@ -3,6 +3,21 @@
 // parts. Shared state is in app-state.js (loaded first).
 "use strict";
 
+  // "learning" is the state only gmail and slack have: they take their URL from the open tab, so an
+  // empty url means detection hasn't filled it yet. A single-URL driver (messages) is never learning.
+  function accountSourceView(account) {
+    const driver = (account && (account.driver || account.kind)) || "";
+    const url = (account && account.url) || "";
+    const learning = !url && (driver === "gmail" || driver === "slack");
+    return {
+      driver: driver,
+      url: url,
+      example: (account && account.url_example) || "",
+      pattern: (account && account.url_pattern) || "",
+      learning: learning,
+    };
+  }
+
   function renderAccountDetail(account) {
     accountDetailForm.textContent = "";
     accountDetailForm.onsubmit = function (e) { e.preventDefault(); };
@@ -58,6 +73,41 @@
     enabledField.appendChild(enabled.wrap);
     idSet.appendChild(enabledField);
     accountDetailForm.appendChild(idSet);
+
+    // --- Source: the driver that synced this account, and the exact page it syncs from (spec 003, a2849).
+    //     The driver is set by detection and shown read-only; the URL is editable and validated on the
+    //     server against the driver's pattern — a 400 is surfaced and the field reverts. ---
+    const srcView = accountSourceView(account);
+    const srcSet = el("fieldset", "bento-fieldset");
+    srcSet.appendChild(el("legend", null, "Source"));
+
+    const driverField = textField("acct-detail-driver", "Service", "");
+    driverField.input.value = bentoAccountKindLabel(account.driver || account.kind);
+    driverField.input.disabled = true;
+    srcSet.appendChild(driverField.field);
+
+    const urlField = textField("acct-detail-url", "Page it syncs from", account.url || "", "url");
+    const urlInput = urlField.input;
+    urlInput.placeholder = account.url_example || "";
+    urlInput.addEventListener("change", function () {
+      const value = urlInput.value.trim();
+      if (value === (account.url || "")) return;
+      patchAccount(account.id, { url: value })
+        .then(function () { account.url = value; showSettingsStatus(status, "success", "Saved."); })
+        .catch(function (err) {
+          urlInput.value = account.url || "";
+          console.warn("Bento: saving account URL failed", err);
+          showSettingsStatus(status, "danger",
+            "That address doesn't match this source — it should look like " + (account.url_example || "its page") + ".");
+        });
+    });
+    srcSet.appendChild(urlField.field);
+
+    srcSet.appendChild(el("p", "bento-field__hint", srcView.learning
+      ? "Learned automatically from the open tab."
+      : "Must look like: " + (account.url_example || "")
+        + (account.url_pattern ? " (" + account.url_pattern + ")" : "")));
+    accountDetailForm.appendChild(srcSet);
 
     // --- Lookback: 3 modes mapping to lookback_days null / 0 / N ---
     const lbSet = el("fieldset", "bento-fieldset");
@@ -666,4 +716,9 @@
       saveBtn.disabled = false;
     }
   }
+
+// Test-only surface (node), same guard as app-texts.js.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { accountSourceView };
+}
 
