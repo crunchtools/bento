@@ -20,6 +20,7 @@ from ._constants import (
     RESERVED_FOLDER_PATHS,
     RESERVED_LABEL_PATHS,
     UNSET,
+    recent_ts,
 )
 from ._rows import LabelRow, SourceLabel, ThreadRow
 
@@ -574,8 +575,8 @@ class LabelsMixin(_Base):
             label_ids = {path: self._label_id_locked(path) for path in GMAIL_FOLDER_LABELS}
             busy = self._mid_change_locked()
             stored = self._conn.execute(
-                "SELECT message_id, thread_id, LOWER(from_address) = LOWER(account) AS own,"
-                " COALESCE(NULLIF(ts_utc, ''), received_at) >= ? AS in_window FROM messages"
+                "SELECT message_id, thread_id, LOWER(from_address) = LOWER(account) AS own,"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
+                f" {recent_ts()} >= ? AS in_window FROM messages"
                 " WHERE account = ? AND source = 'gmail'",
                 (floor or "", account),
             ).fetchall()
