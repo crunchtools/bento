@@ -584,10 +584,11 @@
     }
   }
 
-  // A nav click always lands on the list: leave an open conversation first, on every platform, so
-  // clicking Inbox (or any folder or label) from a conversation shows that list.
+  // Clicking Inbox, a folder or a label is a list navigation: it must leave any open conversation
+  // behind. Close the detail pane in place and drop the thread out of the hash (replaceState, not
+  // history.back — a nav click goes to the NEW view, not back to the previous list), so the new
+  // selection's list is what shows and the URL no longer names a thread.
   function leaveThreadForNav() {
-    if (detailView.hidden && !hashState().threadId) return;
     closeThreadPane();
     history.replaceState(null, "", listHash());
   }
