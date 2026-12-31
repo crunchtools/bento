@@ -431,7 +431,11 @@ class ActionsMixin(_Base):
                 probed = probe if isinstance(probe, dict) else {}
                 summary = self._store.note_messages_mirror_dryrun(raw_id, probed, turn)
             elif bool(item.get("retry")):
-                said = error if isinstance(error, str) and error.startswith("waiting: ") else ""
+                # A retry report means the tab wasn't ready, so nothing was attempted: whatever the tab said it
+                # is waiting on is a reason worth showing. Keep any non-empty one -- most sources (LinkedIn, and
+                # some Messenger/Messages paths) never used the "waiting: " form a few others do, so filtering on
+                # that prefix dropped every one of theirs and the hold showed an empty reason (a2888).
+                said = error if isinstance(error, str) else ""
                 summary = self._store.hold_action_not_ready(raw_id, said[:500], gmail_labels, turn=turn)
             else:
                 err = error if isinstance(error, str) else ""
