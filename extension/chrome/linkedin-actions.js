@@ -109,7 +109,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     var key = bentoLiLetters(c.name);
     var row = taken[key] ? null : rowOf[key];
     taken[key] = true;
-    return key && row && row.link && !row.unread && !c.unread && bentoLiChip(c) !== "Sponsored"
+    return key && row && row.link && !row.unread && !c.unread
       && !bentoLiCollected(marks[c.id], c.ts, cutoff) && !(misses[c.id] >= TRIES);
   }).slice(0, WALK_MOST);
 }
