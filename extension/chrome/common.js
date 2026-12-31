@@ -422,6 +422,7 @@ if (typeof module !== "undefined" && module.exports) {
             source: source,
             account: scraped.account || "",
             account_name: scraped.account_name || "",
+            account_url: scraped.account_url || "",
             messages: fresh,
             labels: scraped.labels || [],
             undownloaded: scraped.undownloaded || null,

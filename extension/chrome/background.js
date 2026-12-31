@@ -2160,6 +2160,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   const payload = {
     account: message.account || "",
     account_name: message.account_name || "",
+    account_url: message.account_url || "",
     source: message.source,
     messages: Array.isArray(message.messages) ? message.messages : [],
     labels: Array.isArray(message.labels) ? message.labels : [],

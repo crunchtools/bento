@@ -157,18 +157,31 @@ test("groupActions: a lone action is a group of one; empty or missing input is s
   assert.deepEqual(groupActions(undefined), []);
 });
 
-const { whoamiReply } = require("../../extension/chrome/content.js");
+const { whoamiReply, gmailUrlKey } = require("../../extension/chrome/content.js");
 
-test("whoamiReply: a tab whose page script saw a session reports session:true", () => {
-  assert.deepEqual(whoamiReply("a@example.com", { session: true }), { account: "a@example.com", session: true });
+test("whoamiReply: a tab whose page script saw a session reports session:true and its url_key", () => {
+  assert.deepEqual(whoamiReply("a@example.com", { session: true }, "https://mail.google.com/mail/u/1/"),
+    { account: "a@example.com", url_key: "https://mail.google.com/mail/u/1/", session: true });
 });
 
 test("whoamiReply: a timed-out or failed probe reports session:false, never throws", () => {
   // gm() resolves {status: 0, error: "session timed out"} when the page script never answers.
   assert.deepEqual(whoamiReply("a@example.com", { status: 0, error: "session timed out" }),
-    { account: "a@example.com", session: false });
-  assert.deepEqual(whoamiReply("a@example.com", undefined), { account: "a@example.com", session: false });
-  assert.deepEqual(whoamiReply("a@example.com", { session: "yes" }), { account: "a@example.com", session: false });
+    { account: "a@example.com", url_key: "", session: false });
+  assert.deepEqual(whoamiReply("a@example.com", undefined), { account: "a@example.com", url_key: "", session: false });
+  assert.deepEqual(whoamiReply("a@example.com", { session: "yes" }), { account: "a@example.com", url_key: "", session: false });
+});
+
+test("gmailUrlKey: reduces a mailbox tab to its account URL, dropping conversation, label and #view", () => {
+  assert.equal(gmailUrlKey("https://mail.google.com/mail/u/0/#inbox"), "https://mail.google.com/mail/u/0/");
+  assert.equal(gmailUrlKey("https://mail.google.com/mail/u/1/#label/Events/FMfcg123"),
+    "https://mail.google.com/mail/u/1/");
+  // A popped-out message window names its own account URL, as the keep-awake pass has always grouped it.
+  assert.equal(gmailUrlKey("https://mail.google.com/mail/u/0/d/abc123/#all"),
+    "https://mail.google.com/mail/u/0/d/abc123/");
+  // Not a mailbox URL: "" so nothing is learned.
+  assert.equal(gmailUrlKey("https://mail.google.com/chat/u/0/"), "");
+  assert.equal(gmailUrlKey(""), "");
 });
 
 const { inboxCategories } = require("../../extension/chrome/content.js");
