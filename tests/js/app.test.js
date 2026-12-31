@@ -1102,21 +1102,42 @@ test("accountUrlError: the rejection message names the expected shape from the a
 
 const { pickerLabelsForAccount } = require("../../web/static/app-picker.js");
 
-test("label picker: an account's own labels and Bento-only ones, never another Gmail account's (a2821)", () => {
+test("label picker: a Gmail target gets its own labels and Bento-only ones, never another Gmail account's (a2821)", () => {
   const saved = { nav: global.nav, labels: global.labels };
   global.labels = [{ id: 1, path: "Mine" }, { id: 2, path: "Theirs" }, { id: 3, path: "Bento" }];
   global.nav = { accounts: [
-    { address: "a@example.com", labels: [{ id: 1, path: "Mine", mirror_pending: true }] },
-    { address: "b@example.com", labels: [{ id: 2, path: "Theirs" }, { id: 3, path: "Bento", local_only: true }] },
-    { address: "slack", labels: [] },
+    { address: "a@example.com", kind: "gmail", labels: [{ id: 1, path: "Mine", mirror_pending: true }] },
+    { address: "b@example.com", kind: "gmail", labels: [{ id: 2, path: "Theirs" }, { id: 3, path: "Bento", local_only: true }] },
+    { address: "slack", kind: "slack", labels: [] },
   ] };
   const offered = (account) => pickerLabelsForAccount(account).map((l) => l.path);
   assert.deepEqual(offered("a@example.com"), ["Mine", "Bento"]);
   assert.equal(pickerLabelsForAccount("a@example.com")[0].mirror_pending, true, "the account's own flags are kept");
   assert.equal(pickerLabelsForAccount("a@example.com")[1].local_only, true);
   assert.deepEqual(offered("b@example.com"), ["Theirs", "Bento"]);
-  assert.deepEqual(offered("slack"), ["Bento"]);
   assert.deepEqual(offered(""), ["Bento"], "mixed or unknown accounts get only what works anywhere");
+  Object.assign(global, saved);
+});
+
+test("label picker: a chat target (Messenger/Messages/Slack/LinkedIn) is offered EVERY label, each Bento-local (a2872)", () => {
+  const saved = { nav: global.nav, labels: global.labels };
+  global.labels = [{ id: 1, path: "Mine" }, { id: 2, path: "Friends & Family" }, { id: 3, path: "Bento" }];
+  global.nav = { accounts: [
+    { address: "a@example.com", kind: "gmail", labels: [{ id: 1, path: "Mine", mirror_pending: true }] },
+    { address: "personal@example.com", kind: "gmail", labels: [{ id: 2, path: "Friends & Family" }, { id: 3, path: "Bento", local_only: true }] },
+    { address: "messenger", kind: "messenger", labels: [] },
+  ] };
+  const offered = (account) => pickerLabelsForAccount(account).map((l) => l.path);
+  // A Messenger thread can be filed under a personal Gmail label like Friends & Family: every label is offered.
+  assert.deepEqual(offered("messenger"), ["Mine", "Friends & Family", "Bento"]);
+  // A Gmail label offered to a chat target is applied Bento-locally there, like the chat's own labels.
+  const chat = pickerLabelsForAccount("messenger");
+  assert.equal(chat[0].local_only, true, "a Gmail label offered to a chat is Bento-local there");
+  assert.equal(chat[1].local_only, true);
+  assert.equal(chat[2].local_only, true);
+  // The Gmail targets are unchanged: each still hides the other Gmail account's labels.
+  assert.deepEqual(offered("a@example.com"), ["Mine", "Bento"]);
+  assert.deepEqual(offered("personal@example.com"), ["Friends & Family", "Bento"]);
   Object.assign(global, saved);
 });
 

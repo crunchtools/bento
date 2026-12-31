@@ -938,6 +938,29 @@ def test_threads_folder_filter(app: BentoApp) -> None:
     assert json.loads(app.handle("GET", "/api/threads", None, b"").body)["count"] == 0
 
 
+def test_unified_starred_unions_accounts_and_count_matches_list(app: BentoApp) -> None:
+    """A unified Starred under All inboxes lists every enabled account's starred threads, Gmail and
+    chat alike, and its count badge uses the SAME predicate as the list, so the two never disagree
+    (a2864, a2872)."""
+    _ingest_mixed(app)
+    rows = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)["threads"]
+    gmail_tid = next(t["thread_id"] for t in rows if t["source"] == "gmail")
+    slack_tid = next(t["thread_id"] for t in rows if t["source"] == "slack")
+    # Star one Gmail and one Slack thread; both must appear in the unified (account-less) Starred view.
+    assert app._store.perform_action("star", gmail_tid)
+    assert app._store.perform_action("star", slack_tid)
+    listed = json.loads(app.handle("GET", "/api/threads?folder=starred", None, b"").body)
+    assert listed["count"] == 2
+    assert {t["source"] for t in listed["threads"]} == {"gmail", "slack"}
+    # The All-inboxes badge equals the list length, computed from the same reserved-label predicate.
+    folders = json.loads(app.handle("GET", "/api/folders", None, b"").body)
+    assert folders["all_inboxes"]["starred"] == listed["count"] == 2
+    # Scoping to one account narrows the list; the unified view is the union of them all.
+    gmail_only = json.loads(app.handle("GET", "/api/threads?folder=starred&account=you@example.com", None, b"").body)
+    assert gmail_only["count"] == 1
+    assert all(t["source"] == "gmail" for t in gmail_only["threads"])
+
+
 def test_settings_get_defaults(app: BentoApp) -> None:
     data = json.loads(app.handle("GET", "/api/settings", None, b"").body)
     # With nothing stored, GET returns the deployment defaults verbatim.

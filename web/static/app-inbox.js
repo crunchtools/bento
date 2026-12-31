@@ -739,7 +739,7 @@
     const refreshHint = "Refresh" + (lastSyncText ? " · " + lastSyncText : "");
     refresh.setAttribute("aria-label", refreshHint);
     refresh.title = refreshHint;
-    if (syncing) refresh.classList.add("is-spinning");
+    if (syncing || listReloading) refresh.classList.add("is-spinning");
     refresh.appendChild(el("span", "bento-icon", "⟳"));
     refresh.addEventListener("click", function () { refreshBtn.click(); });
     toolbarRefreshEl = refresh; // so setSyncing can spin it and setSyncStatus can retitle it
@@ -846,9 +846,13 @@
     // All-Mail fetch must not overwrite the inbox once it finally lands. Each call takes a
     // token; a stale token (a newer load started) bails without touching state or the DOM.
     const seq = ++loadSeq;
+    // Spin the refresh ⟳ while this fetch is in flight, so a nav click -- even a re-click of the
+    // current view -- shows the list is being reloaded rather than doing nothing visible (a2872).
+    listReloading = true;
     // Stale-while-revalidate: paint the cached list for this view instantly (no network), then
     // fetch fresh below and re-render. Only show the "Loading…" placeholder when the cache has
-    // nothing for this view, so a warm cache never flashes a blank list under the reader.
+    // nothing for this view, so a warm cache never flashes a blank list under the reader. The cached
+    // paint re-renders the toolbar, so the ⟳ picks up the spin above.
     const painted = await paintCachedThreads(targetPage, seq);
     if (seq !== loadSeq) return;
     if (!painted) {
@@ -891,14 +895,16 @@
       if (selection.kind === "allinboxes" && briefEnabledHere()) await loadCachedBrief();
       else inboxBrief = null;
       if (seq !== loadSeq) return;
+      listReloading = false; // fetch landed: stop the ⟳ (applyCurrentView rebuilds the toolbar)
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
+      listReloading = false; // fetch failed, but this view's reload is over: stop the ⟳
       // Offline (or the service is briefly unreachable): if we already painted a cached list for this
       // view, keep it on screen rather than wiping it to an error. The freshness line still tells the
       // reader the data may be stale, and /api was never served from cache, so nothing here is faked.
       // Only when there was nothing to show do we clear and surface the error.
-      if (painted) return;
+      if (painted) { applyCurrentView(); return; } // re-render to drop the spinner, keep the list
       allThreads = [];
       inboxRoot.textContent = "";
       showError("Couldn't reach the Bento service.");

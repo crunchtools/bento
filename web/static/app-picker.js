@@ -463,18 +463,22 @@
     });
   }
 
-  // The labels the picker should offer for a target account: this account's own labels (its Gmail
-  // labels plus any Bento label its mail already carries, each with its local_only / mirror_pending
-  // flag) UNION every Bento-only label (one no Gmail account claims), since those are global and can be
-  // applied anywhere -- including a brand-new or never-yet-applied one, which the account tree omits.
-  // Only ANOTHER Gmail account's labels are hidden. An empty/unknown account (a mixed-target move) or
-  // a source with no labels of its own (Slack, Messages) still gets every Bento-only label.
+  // The labels the picker offers for a target account: this account's own labels (its Gmail labels plus
+  // any Bento label its mail carries, each keeping its local_only / mirror_pending flag) UNION every
+  // Bento-only label (one no Gmail account claims, applicable anywhere incl. a brand-new one). Only
+  // ANOTHER Gmail account's labels are hidden, and only from a Gmail target: a chat-source target
+  // (Messenger, Google Messages, Slack, LinkedIn) is offered EVERY label -- Gmail labels included, each
+  // applied Bento-locally there like its chat labels -- so a chat can be filed under a personal Gmail
+  // label. An empty/unknown account (a mixed-target move) still gets only the Bento-only labels.
   function pickerLabelsForAccount(account) {
     const own = new Map(); // id -> this account's flagged label
+    let acct = null;
     if (account) {
-      const acct = (nav.accounts || []).find(function (a) { return a.address === account; });
+      acct = (nav.accounts || []).find(function (a) { return a.address === account; });
       (acct && acct.labels ? acct.labels : []).forEach(function (l) { own.set(l.id, l); });
     }
+    // A chat source carries any label Bento-locally, so it hides nothing: every label is offered.
+    const isChat = !!(acct && bentoIsChatSource(acct.kind));
     // A label a Gmail account sources (local_only false in some account) is that account's own; every
     // other label is Bento-only and belongs in every picker.
     const gmailOwned = new Set();
@@ -482,10 +486,11 @@
       (a.labels || []).forEach(function (l) { if (!l.local_only) gmailOwned.add(l.id); });
     });
     return labels
-      .filter(function (l) { return own.has(l.id) || !gmailOwned.has(l.id); })
+      .filter(function (l) { return isChat || own.has(l.id) || !gmailOwned.has(l.id); })
       .map(function (l) {
         if (own.has(l.id)) return own.get(l.id);
-        // A global label no Gmail account claims is Bento-only wherever it's offered.
+        // A label this target doesn't source -- a Gmail label offered to a chat, or a Bento-only
+        // label anywhere -- is applied Bento-locally here.
         return Object.assign({}, l, { local_only: true });
       });
   }

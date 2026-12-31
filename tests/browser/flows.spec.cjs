@@ -1442,3 +1442,61 @@ test("flow 22: a text that didn't go says why and survives a reload, and Retry s
   await deliver({ ok: true });
   await expect(bubble).toContainText("Sent");
 });
+
+// Fix 1 (a2872): clicking a nav entry that is ALREADY the current view must re-fetch its list from the
+// server, not silently do nothing. All inboxes is current right after load, so re-clicking it is the
+// clearest case -- the cached rows stay on screen (stale-while-revalidate) while a fresh GET goes out.
+test("flow 18: re-clicking the current nav entry re-fetches its list from the server (a2872)", async ({ page }) => {
+  await openList(page);
+  await expect(page.locator(".bento-allinboxes")).toBeVisible();
+  const refetch = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/threads" && r.request().method() === "GET",
+    { timeout: 30_000 },
+  );
+  await page.locator(".bento-allinboxes").click();
+  const resp = await refetch; // a re-click of the current view DID hit the server
+  // All inboxes is unscoped -- the re-fetch pins it to no single account.
+  expect(new URL(resp.url()).searchParams.get("account")).toBeNull();
+  // Stale-while-revalidate kept the list visible throughout; it was never wiped to a blank/Loading state.
+  await expect(page.locator("li.bento-thread").first()).toBeVisible();
+});
+
+// Fix 2 (a2872): a unified Starred sits directly under All inboxes and lists every enabled account's
+// starred threads with no account scope. The star POST applies the reserved Starred label server-side
+// at once (the hold only defers the Gmail mirror), so the view can read what was just starred.
+test("flow 19: a unified Starred under All inboxes lists starred threads across accounts (a2872)", async ({ page }) => {
+  await openList(page);
+  // Star the first unstarred thread in All inboxes and remember it, so the assertion below is robust to
+  // any threads earlier flows may already have starred in the shared test DB.
+  const top = page.locator("li.bento-thread").filter({ has: page.locator('[aria-label="Star"]') }).first();
+  const starredSubject = (await top.locator(".bento-thread__subject").innerText()).trim();
+  const starPost = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/actions" && r.request().method() === "POST",
+  );
+  await top.locator('[aria-label="Star"]').click();
+  await starPost;
+  // The Starred entry is a top-level row under All inboxes, not one of the per-account Starred folders
+  // (those are nested inside their account sections).
+  const starredNav = page.locator("#folder-list > li > button").filter({ hasText: "Starred" });
+  await expect(starredNav).toHaveCount(1);
+  const starredList = page.waitForResponse(
+    (r) => {
+      const u = new URL(r.url());
+      return (
+        u.pathname === "/api/threads" &&
+        u.searchParams.get("folder") === "starred" &&
+        r.request().method() === "GET"
+      );
+    },
+    { timeout: 30_000 },
+  );
+  await starredNav.click();
+  const resp = await starredList;
+  // Unified: the account param is the empty-string union marker (no real account), so the server
+  // unions every enabled account's starred threads rather than scoping to one.
+  expect(new URL(resp.url()).searchParams.get("account")).toBe("");
+  // The thread just starred shows up in the unified Starred view.
+  await expect(
+    page.locator("li.bento-thread").filter({ hasText: starredSubject }),
+  ).toHaveCount(1);
+});

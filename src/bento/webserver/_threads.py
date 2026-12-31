@@ -861,6 +861,15 @@ class ThreadsMixin(_Base):
         since = self._window_since()
         enabled = self._store.enabled_account_addresses()
         settings = self._store.get_settings()
+        # Unified Starred badge for All inboxes: the SAME predicate the list uses (the reserved Starred
+        # label across every enabled account, honouring the window), so the count can never disagree
+        # with the rows the view shows (a2864). 0 until the sweep has backed the Starred label.
+        starred_label_id = self._store.label_id_by_path(FOLDER_LABEL_PATHS["starred"])
+        starred_count = (
+            self._store.count_threads(since=since, accounts=enabled, label_id=starred_label_id)
+            if starred_label_id is not None
+            else 0
+        )
         accounts_out: list[dict[str, object]] = []
         for account in self._store.list_accounts():
             if not account.enabled:
@@ -895,6 +904,8 @@ class ThreadsMixin(_Base):
                     "id": "allinboxes",
                     "label": "All inboxes",
                     "count": self._store.count_threads(inbox_only=True, since=since, accounts=enabled),
+                    # Unified Starred count (the reserved Starred label across every enabled account).
+                    "starred": starred_count,
                     # Unified LABELS section: every label in use by any account, merged by path.
                     # Opening one lists that label's conversations across all accounts together.
                     "labels": [_label_json(label) for label in self._store.labels_in_use()],
