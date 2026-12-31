@@ -162,6 +162,92 @@ test("tabsByAccount: a fixed-account driver maps its one account to a live tab (
   assert.equal(byAccount.get("messenger"), 15); // the awake tab, not the discarded one
 });
 
+test("tabsByAccount: a tab at one account's url that pings as a second url-keyed account is not routed to it (a2848 S5)", async () => {
+  // The tab sits at A's learned url (U0) but answers as B; B has its OWN learned url (U1) with no tab there.
+  // B must never be driven through a tab at A's url (wrong-account sends), and A's url is flagged as other.
+  const worker = loadWorker([{ id: 20, url: U0 + "#inbox" }], {
+    20: { account: "b@example.com", url_key: U0, session: true },
+  });
+  await setAccounts(worker, [
+    { address: "a@example.com", driver: "gmail", url: U0, enabled: true },
+    { address: "b@example.com", driver: "gmail", url: U1, enabled: true },
+  ]);
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
+  assert.equal(byAccount.has("b@example.com"), false); // never through a foreign account's tab
+  assert.equal(byAccount.has("a@example.com"), false); // no tab is actually signed in as A
+  assert.equal(worker.signedInOther(U0), true);        // A's url flagged: someone else is signed in there
+});
+
+test("tabsByAccount: a url-keyed account is not routed through a tab at a different url (a2848 S5)", async () => {
+  // A's learned url is U0, but the only tab answering as A sits at U1. A resolves ONLY through its own url, so it
+  // is left unmapped rather than driven through the foreign tab (the identity fallback used to grab it).
+  const worker = loadWorker([{ id: 23, url: U1 + "#inbox" }], {
+    23: { account: "a@example.com", url_key: U1, session: true },
+  });
+  await setAccounts(worker, [{ address: "a@example.com", driver: "gmail", url: U0, enabled: true }]);
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
+  assert.equal(byAccount.has("a@example.com"), false);
+});
+
+test("tabsByAccount: a second tab at the url signed in as another account is flagged even when the right tab is found (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 21, url: U1 + "#inbox" }, { id: 22, url: U1 + "#inbox" }], {
+    21: { account: "b@example.com", url_key: U1, session: true },        // the right one
+    22: { account: "intruder@example.com", url_key: U1, session: true }, // a wrong one at the same url
+  });
+  await setAccounts(worker, [{ address: "b@example.com", driver: "gmail", url: U1, enabled: true }]);
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
+  assert.equal(byAccount.get("b@example.com"), 21); // the matching tab still drives the account
+  assert.equal(worker.signedInOther(U1), true);     // and the wrong tab is still surfaced to the health row
+});
+
+test("openSlackTabs: prefers the tab at the account's learned url (a2848 S5)", async () => {
+  const S0 = "https://app.slack.com/client/T0TEAM/";
+  const worker = loadWorker([
+    { id: 30, url: "https://app.slack.com/client/T0TEAM/C0AAA" },
+    { id: 31, url: "https://app.slack.com/client/T0OTHER/C0BBB" },
+  ], {});
+  await setAccounts(worker, [{ address: "T0TEAM", driver: "slack", url: S0, enabled: true }]);
+  const tabs = await worker.openSlackTabs("T0TEAM");
+  assert.deepEqual(tabs.map((t) => t.id), [30]);
+});
+
+test("openSlackTabs: with no learned url, matches the workspace id in the address (a2848 S5)", async () => {
+  const worker = loadWorker([
+    { id: 32, url: "https://app.slack.com/client/T0TEAM/C0AAA" },
+    { id: 33, url: "https://app.slack.com/client/T0OTHER/C0BBB" },
+  ], {});
+  await setAccounts(worker, [{ address: "T0TEAM", driver: "slack", url: "", enabled: true }]);
+  const tabs = await worker.openSlackTabs("T0TEAM");
+  assert.deepEqual(tabs.map((t) => t.id), [32]);
+});
+
+test("openSlackTabs: falls back to every live tab when nothing matches (a2848 S5)", async () => {
+  const worker = loadWorker([
+    { id: 34, url: "https://app.slack.com/client/T0TEAM/C0AAA" },
+    { id: 35, url: "https://app.slack.com/client/T0OTHER/C0BBB" },
+  ], {});
+  await setAccounts(worker, [{ address: "T0NONE", driver: "slack", url: "", enabled: true }]);
+  const tabs = await worker.openSlackTabs("T0NONE");
+  assert.deepEqual(tabs.map((t) => t.id).sort((a, b) => a - b), [34, 35]);
+});
+
+test("refreshAccountsCache: a rejected fetch reports failure and keeps the prior cache (a2848 S5)", async () => {
+  const worker = loadWorker([], {});
+  await setAccounts(worker, [{ address: "a@example.com", driver: "gmail", url: U0, enabled: true }]);
+  assert.equal(worker.cachedAccounts().length, 1);
+  worker.bentoFetch = async () => { throw new Error("offline"); };
+  assert.equal(await worker.refreshAccountsCache(), false);
+  assert.equal(worker.cachedAccounts().length, 1); // prior cache retained, not wiped to empty
+});
+
+test("refreshAccountsCache: a malformed reply reports failure and keeps the prior cache (a2848 S5)", async () => {
+  const worker = loadWorker([], {});
+  await setAccounts(worker, [{ address: "a@example.com", driver: "gmail", url: U0, enabled: true }]);
+  worker.bentoFetch = async () => ({ ok: true, json: async () => ({ oops: true }) });
+  assert.equal(await worker.refreshAccountsCache(), false);
+  assert.equal(worker.cachedAccounts()[0].address, "a@example.com"); // reachable-but-garbled != accounts gone
+});
+
 test("tabsByAccount: tabs that don't answer are counted in the log, with how many are frozen", async () => {
   const diags = [];
   const reads = async (tabs, replies, silent) => {

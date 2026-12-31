@@ -285,7 +285,10 @@ async function refreshAccountsCache() {
   try {
     const res = await bentoFetch("/api/accounts");
     const listed = await res.json();
-    bentoAccounts = Array.isArray(listed.accounts) ? listed.accounts : [];
+    // A malformed body is "can't say", not "no accounts": keep the prior cache and report failure, the same as an
+    // unreachable Bento, so a caller never reads a reachable-but-garbled reply as every account having gone away.
+    if (!listed || !Array.isArray(listed.accounts)) return false;
+    bentoAccounts = listed.accounts;
     return true;
   } catch (err) {
     console.warn("Bento: could not read the accounts", err);
@@ -328,6 +331,14 @@ async function tabsByAccount(driver) {
       quietFrozen: [...quiet].filter((tab) => tab.frozen).length });
   }
   const byAccount = new Map();
+  // The learned urls for this driver, and the accounts keyed by them: a url-keyed account is driven ONLY through
+  // a tab at its own url, and a tab sitting at any learned url is url-keyed territory -- neither takes part in the
+  // identity fallback below, or a tab at account A's url that pings as B would be handed to B (wrong-tab drains).
+  const learnedUrls = new Set();
+  const urlKeyedAccounts = new Set();
+  for (const acc of cachedAccounts()) {
+    if (acc.driver === platform && acc.url) { learnedUrls.add(acc.url); urlKeyedAccounts.add(acc.address); }
+  }
   // Accounts with a learned url: matched by url, then identity-checked so a wrong account at that url is caught.
   for (const acc of cachedAccounts()) {
     if (acc.driver !== platform || !acc.url) continue;
@@ -341,13 +352,20 @@ async function tabsByAccount(driver) {
     }
     const chosen = picker.byAccount.get(acc.address);
     if (chosen !== undefined) byAccount.set(acc.address, chosen);
-    if (chosen === undefined && mismatch) bentoOtherUrlKeys.add(acc.url);
+    // Flag the url whenever ANY tab there answers as another account, independent of whether a matching tab was
+    // also found -- two tabs at one url (one right, one wrong) must still surface the wrong one to the health row.
+    if (mismatch) bentoOtherUrlKeys.add(acc.url);
     else bentoOtherUrlKeys.delete(acc.url);
   }
   // Everything else -- an account whose url isn't learned, or isn't in the cache -- by identity, as before.
+  // Skip tabs that sit at a learned url (those belong to a url-keyed account) and accounts that have a learned
+  // url (they resolve only through their own url), so identity never routes a url-keyed account to a foreign tab.
   const fallback = bentoTabPicker();
   for (const { tab, resp } of replies) {
-    if (resp && resp.account && !byAccount.has(resp.account)) fallback.offer(resp, tab.id);
+    if (!resp || !resp.account) continue;
+    if (learnedUrls.has(driver.accountUrlOf(tab.url || ""))) continue;
+    if (urlKeyedAccounts.has(resp.account)) continue;
+    if (!byAccount.has(resp.account)) fallback.offer(resp, tab.id);
   }
   for (const [account, tabId] of fallback.byAccount) {
     if (!byAccount.has(account)) byAccount.set(account, tabId);
