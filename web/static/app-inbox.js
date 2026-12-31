@@ -652,6 +652,10 @@
         })
       : allThreads.slice();
 
+    // Hide conversations that were just snoozed, before their POST confirms (#121 step 9). Empty in the
+    // common case, so this costs nothing until a snooze is in flight.
+    if (snoozePendingIds.size) list = list.filter(function (t) { return !snoozePendingIds.has(t.thread_id); });
+
     // Category tabs apply only in an inbox view, and only once the scrape has seen categories.
     const present = presentCategories();
     const showTabs = isInboxView() && present.size > 0;
