@@ -32,6 +32,8 @@ const {
   inboxIds,
   messageRow,
   scrapeDiag,
+  postUrl,
+  shownText,
   LINKEDIN_ACCOUNT,
 } = require("../../extension/chrome/linkedin-content.js");
 
@@ -451,9 +453,26 @@ test("parseMessages: reactions as LinkedIn lists them, whose they are, and silen
   assert.equal(of(undefined), undefined);
 });
 
+test("postUrl: the post's own address from whatever names it, and nothing else", () => {
+  const at = (what) => "https://www.linkedin.com/feed/update/urn:li:" + what + "/";
+  assert.equal(postUrl("/feed/update/urn:li:activity:77/?utm=x"), at("activity:77"));
+  assert.equal(postUrl("urn:li:fsd_update:(urn:li:ugcPost:88,MESSAGING_RESHARE,EMPTY,DEFAULT,false)"), at("ugcPost:88"));
+  assert.equal(postUrl("https://www.linkedin.com/feed/update/urn%3Ali%3Ashare%3A99"), at("share:99"));
+  for (const none of ["", undefined, "https://evil.example/", "urn:li:fsd_profile:ACoAAself"]) assert.equal(postUrl(none), "");
+});
+
+test("shownText: only the shared post's own label is filled in, with what is known of it", () => {
+  const post = { url: "", author: "", words: "" };
+  assert.equal(shownText({ body: "[Shared post] is what he typed\n[Shared post]", post: { ...post, author: "Dee $& Dunn" } }),
+    "[Shared post] is what he typed\n[Shared post by Dee $& Dunn]");
+  assert.equal(shownText({ body: "[Shared post]", post: { ...post, words: "Hi" } }), "[Shared post: Hi]");
+  assert.equal(shownText({ body: "[Shared post]", post }), "[Shared post]");
+  assert.equal(shownText({ body: "[Shared post]", post: null }), "[Shared post]");
+});
+
 test("scrapeDiag: counts and flags only -- no name, text or urn anywhere", () => {
   assert.deepEqual(scrapeDiag({ conversations: 3, messages: 7, unread: 2, observed: { realtime: 4 }, sawSelfId: "ACoAAself", selfProven: true }), {
-    type: "linkedin-scrape", conversations: 3, messages: 7, unread: 2, newerRows: 0, parseFailures: 0, heard_realtime: 4,
+    type: "linkedin-scrape", conversations: 3, messages: 7, unread: 2, newerRows: 0, posts: 0, postsNamed: 0, parseFailures: 0, heard_realtime: 4,
     sawSelfId: true, selfProven: true,
   });
 });

@@ -6,7 +6,8 @@
 //      as a person would, and answers only with what the page then shows.
 //   2. The history walk: while he isn't using the tab, it opens a few conversations he has already read, slowly,
 //      so the page loads their messages and linkedin-content.js can file them. Never an unread one: opening it
-//      would tell the sender it was read.
+//      would tell the sender it was read. An archived one has no row to open it by, so the worker takes the tab to
+//      it, one a pass, and back.
 // No request is ever made or replayed. Controls are matched by their exact words, because Delete and Report sit
 // right beside Archive. Message text is typed and compared here, never logged.
 
@@ -72,6 +73,8 @@ function bentoLiCollect(mark, at, oldest, ended) {
   return { at: at, back: Math.min(mark.back, oldest), whole: mark.whole || (ended && oldest <= mark.back) };
 }
 
+var WALK_MOST = 3; // conversations a pass; the next pass is minutes away
+
 /**
  * The conversations the history walk should open now, inbox ones first, those never opened before those half done,
  * then newest: already read, not an ad, not collected, and with a row in the list to open it by. A row is known only
@@ -87,7 +90,6 @@ function bentoLiCollect(mark, at, oldest, ended) {
  * @returns {Object[]} up to three of ``convs``, unchanged, in the order to open them
  */
 function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
-  var MOST = 3; // conversations a pass; the next pass is minutes away
   var TRIES = 3; // passes one that won't open is tried on, until the page reloads
   var rowOf = Object.create(null);
   rows.forEach(function (r) {
@@ -103,7 +105,30 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     taken[key] = true;
     return key && row && row.link && !row.unread && !c.unread && bentoLiChip(c) !== "Sponsored"
       && !bentoLiCollected(marks[c.id], c.ts, cutoff) && !(misses[c.id] >= TRIES);
-  }).slice(0, MOST);
+  }).slice(0, WALK_MOST);
+}
+
+/**
+ * The archived conversation to collect next, or null: already read, not an ad or spam, and not collected; one never
+ * opened before one half done, then the newest. The list doesn't draw these, so they are opened by id.
+ *
+ * @param {Object[]} convs  conversation records, newest first
+ * @param {Object<string, Object>} marks  conversation id -> its mark (see bentoLiCollect)
+ * @param {Object<string, {n: number, at: number}>} tries  conversation id -> how often it failed, and when it last did
+ * @param {number} cutoff  the oldest time Bento keeps, 0 for all of it
+ * @param {number} now  epoch seconds
+ */
+function bentoLiArchivedNext(convs, marks, tries, cutoff, now) {
+  return convs.filter(function (c) {
+    var categories = c.categories || [];
+    return categories.indexOf("ARCHIVE") >= 0 && categories.indexOf("SPAM") < 0 && bentoLiChip(c) !== "Sponsored"
+      && !c.unread && !bentoLiCollected(marks[c.id], c.ts, cutoff) && bentoLiFailures(tries[c.id], now) < 3;
+  }).sort(function (a, b) { return !!marks[a.id] - !!marks[b.id]; })[0] || null;
+}
+
+// How often a conversation failed to be collected. A day later it starts over: LinkedIn may only have been down.
+function bentoLiFailures(tried, now) {
+  return tried && now - tried.at < 24 * 60 * 60 ? tried.n : 0;
 }
 
 (function () {
@@ -557,12 +582,14 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   }
 
   // BENTO_LI_LOOK: which conversation is open, and whether the tab is free; ``wanted`` asks a history walk to stop.
+  // ``touched`` is whether he has used the tab since it loaded, ``unread`` whether the conversation ``about`` is.
   // BENTO_LI_RUN: do one job in it. Answers {ok, retry, error}, and ``touched`` when he used the tab meanwhile.
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || !Bento.alive()) return undefined;
     if (message.type === "BENTO_LI_LOOK") {
       if (message.wanted) wanted = working === "walk";
-      sendResponse({ open: page.openConvId(), busy: busyWith(), walking: working === "walk", front: document.hasFocus() });
+      sendResponse({ open: page.openConvId(), busy: busyWith(), walking: working === "walk", front: document.hasFocus(),
+        touched: lastTouch > 0, unread: !!message.about && isUnread(message.about) });
       return undefined;
     }
     if (message.type !== "BENTO_LI_RUN") return undefined;
@@ -592,6 +619,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
 
   // ---- The history walk ----------------------------------------------------------------------------------------
   var WALK_MARKS = "bentoLinkedinSpans"; // conversation id -> its mark (see bentoLiCollect)
+  var ARCHIVED_TRIES = "bentoLinkedinArchivedTries"; // conversation id -> {n, at}; kept, since a visit loads the page anew
   var WALK_OLD_MARKS = ["bentoLinkedinWalked", "bentoLinkedinCollected", "bentoLinkedinHistory"]; // marked too much
   var WALK_PAUSE_MS = 4 * 1000;
   var WALK_OLDER_PAGES = 3; // new to Bento, for one conversation in one pass
@@ -639,17 +667,24 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     });
   }
 
+  function isUnread(cid) {
+    return page.conversations().some(function (c) { return c.id === cid && c.unread; });
+  }
+
   // Open a conversation by its row in the list, in place. Its name has to be on one row only, and it must still be
-  // read: someone may have written since the walk was planned. Resolves true once it is shown and its messages have
-  // stopped coming, even if there is only one.
+  // read: someone may have written since the walk was planned. Resolves whether it came up.
   function openRow(conv) {
-    var unread = page.conversations().some(function (c) { return c.id === conv.id && c.unread; });
-    if (unread) return Promise.resolve(false);
-    var held = 0;
-    var still = 0;
+    if (isUnread(conv.id)) return Promise.resolve(false);
     var rows = page.listRows().filter(function (r) { return bentoLiLetters(r.name) === bentoLiLetters(conv.name); });
     if (rows.length !== 1 || !rows[0].link || rows[0].unread) return Promise.resolve(false);
     rows[0].link.click();
+    return settled(conv);
+  }
+
+  // Resolves true once a conversation is shown and its messages have stopped coming, even if there is only one.
+  function settled(conv) {
+    var held = 0;
+    var still = 0;
     return until(12 * 1000, function () {
       var now = showing(conv.id) ? page.messagesIn(conv.id).length : 0;
       still = now && now === held ? still + 1 : 0;
@@ -658,12 +693,13 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     });
   }
 
-  // Open one conversation and go up it, a page at a time, until its history is all in Bento, a few pages were new, or
-  // something stops it. The mark is saved after each page, and only for what Bento has stored, so the next pass goes
-  // on from there. Getting back to there means passing the pages it has already; those aren't counted. With a message
-  // on screen that Bento doesn't know nothing is marked, since the mark would hide that gap for good.
+  // Open one conversation with ``open`` (openRow or settled) and go up it, a page at a time, until its history is all
+  // in Bento, a few pages were new, or something stops it. The mark is saved after each page, and only for what Bento
+  // has stored, so the next pass goes on from there. Getting back to there means passing the pages it has already;
+  // those aren't counted. With a message on screen that Bento doesn't know nothing is marked, since the mark would
+  // hide that gap for good.
   // Resolves "opened", "missed" when it wouldn't open, or "unheard" when it stopped at a message unknown to Bento.
-  function walkOne(conv, marks, cutoff, stop) {
+  function walkOne(conv, open, marks, cutoff, stop) {
     var added = 0;
     var empty = 0; // tries in a row that brought nothing older
     function goUp() {
@@ -693,12 +729,36 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
         });
       });
     }
-    return openRow(conv).then(function (opened) {
+    return open(conv).then(function (opened) {
       return opened ? goUp() : "missed";
     });
   }
 
-  function walk() {
+  // Collect the archived conversation the worker has just loaded the page on. It counts as a failed try until it is
+  // done, so one that breaks the page isn't loaded for ever. Resolves as walkOne does.
+  function visit(cid, tries, marks, cutoff, stop) {
+    var now = Math.floor(Date.now() / 1000);
+    tries[cid] = { n: bentoLiFailures(tries[cid], now) + 1, at: now };
+    return keepTries().then(function () {
+      return until(12 * 1000, function () {
+        return page.conversations().filter(function (c) { return c.id === cid; })[0];
+      });
+    }).then(function (conv) {
+      return conv ? walkOne(conv, settled, marks, cutoff, stop) : "missed";
+    }).then(function (how) {
+      if (how !== "opened") return how;
+      delete tries[cid];
+      return keepTries().then(function () { return how; });
+    });
+    function keepTries() {
+      var save = {};
+      save[ARCHIVED_TRIES] = tries;
+      return chrome.storage.local.set(save);
+    }
+  }
+
+  // Collect ``cid``, the archived conversation the page was loaded on, or without one what the list's rows lead to.
+  function walk(cid) {
     if (busyWith() || document.hasFocus() || !page.openConvId()) return;
     working = "walk";
     wanted = false;
@@ -707,27 +767,39 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     var opened = 0;
     var missed = 0;
     var unheard = 0; // of those opened
+    var archived = null; // the archived one to ask the worker for
+    var count = function (how) {
+      if (how === "missed") missed++;
+      else opened++;
+      if (how === "unheard") unheard++;
+    };
     // He came back to the tab, has something for it to do, or the extension was reloaded: stop where it is.
     var stop = function () { return wanted || !Bento.alive() || lastTouch > startedAt || document.hasFocus(); };
     chrome.storage.local.remove(WALK_OLD_MARKS).then(function () {
-      return Promise.all([chrome.storage.local.get(WALK_MARKS), lookbackCutoff()]);
+      return Promise.all([chrome.storage.local.get(WALK_MARKS), lookbackCutoff(), chrome.storage.local.get(ARCHIVED_TRIES)]);
     }).then(function (known) {
       var marks = known[0][WALK_MARKS] || {};
       var cutoff = known[1];
+      var tries = known[2][ARCHIVED_TRIES] || {};
       if (cutoff === null) return undefined;
-      return bentoLiWalkPlan(page.conversations(), page.listRows(), marks, misses, cutoff).reduce(function (before, conv) {
+      if (cid) return visit(cid, tries, marks, cutoff, stop).then(count);
+      var plan = bentoLiWalkPlan(page.conversations(), page.listRows(), marks, misses, cutoff);
+      if (plan.length < WALK_MOST) {
+        var others = page.conversations().filter(function (c) { return plan.every(function (p) { return p.id !== c.id; }); });
+        archived = bentoLiArchivedNext(others, marks, tries, cutoff, Math.floor(startedAt / 1000));
+      }
+      return plan.reduce(function (before, conv) {
         return before.then(function () {
           if (stop()) return undefined;
-          return walkOne(conv, marks, cutoff, stop).then(function (how) {
-            if (how === "missed") missed++;
-            else opened++;
-            if (how === "unheard") unheard++;
+          return walkOne(conv, openRow, marks, cutoff, stop).then(function (how) {
+            count(how);
             if (how !== "opened") misses[conv.id] = (misses[conv.id] || 0) + 1;
             return wait(WALK_PAUSE_MS);
           });
         });
       }, Promise.resolve());
     }).then(function () {
+      if (cid) return undefined; // the worker takes the tab home
       var back = page.conversations().filter(function (c) { return c.id === home; })[0];
       if (back && !stop() && page.openConvId() !== home) return openRow(back);
       return undefined;
@@ -737,8 +809,12 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
       working = "";
       if (opened + missed && Bento.alive()) {
         chrome.runtime.sendMessage({
-          type: "BENTO_DIAG", diag: { type: "linkedin-walk", opened: opened, missed: missed, unheard: unheard }
+          type: "BENTO_DIAG", diag: { type: "linkedin-walk", opened: opened, missed: missed, unheard: unheard, archived: cid ? 1 : 0 }
         }, function () { void chrome.runtime.lastError; });
+      }
+      // Last of all: it loads this page anew.
+      if (archived && !stop() && !isUnread(archived.id)) {
+        chrome.runtime.sendMessage({ type: "BENTO_LI_VISIT", cid: archived.id }, function () { void chrome.runtime.lastError; });
       }
     });
   }
@@ -748,7 +824,7 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || message.type !== "BENTO_LI_WALK" || !Bento.alive()) return;
     var walking = working;
-    if (Date.now() <= message.before) walk();
+    if (Date.now() <= message.before) walk(message.cid);
     sendResponse({ started: !walking && working === "walk" });
   });
 })();

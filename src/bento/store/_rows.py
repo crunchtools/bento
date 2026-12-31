@@ -463,6 +463,13 @@ class _Projected:
     expected_count: int = 0
 
 
+def forgets_shared_post(source: str, body_text: str, stored: str) -> bool:
+    """Whether a LinkedIn message came back without the author and words of the post it shares, which Bento has.
+    LinkedIn's data only points to the post: the rest is read while the conversation is open on LinkedIn."""
+    known = "[Shared post by " in stored or "[Shared post: " in stored
+    return source == "linkedin" and known and "[Shared post]" in body_text
+
+
 def _action_retry_backoff(retries: int) -> timedelta:
     """How long a transient hold waits before the action is handed out again: exponential in the
     number of holds so far, capped at ACTION_RETRY_BACKOFF_CAP."""
