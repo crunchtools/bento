@@ -49,8 +49,14 @@ function bentoReactionSet(source) {
 
 // Whether a typed value is one emoji, mirroring the server's is_single_emoji (emoji.py) so the free input
 // rejects what the server would. A default-presentation emoji stands alone (✅, 😀, 🎉); a text-default
-// symbol counts only when it carries VS16 (➡️, ☀️), so bare arrows and symbols (→, ☀) fail. The server is
-// the final authority on the POST; this is the inline UX gate. One grapheme only (Intl.Segmenter when present).
+// symbol counts only when it carries VS16 (➡️, ☀️), so bare arrows and symbols (→, ☀) fail. The server
+// is the final authority on the POST; this is the inline UX gate. The whole string must be ONE emoji cluster:
+// the pattern is anchored at both ends so trailing text (😀hello) is refused even where Intl.Segmenter
+// is unavailable, and the grapheme count (when Segmenter is present) rejects two clusters that each look emoji.
+const BENTO_EMOJI_ATOM = "(?:\\p{Emoji_Presentation}|\\p{Extended_Pictographic}\\uFE0F)";
+const BENTO_EMOJI_CLUSTER = new RegExp(
+  "^" + BENTO_EMOJI_ATOM + "(?:[\\u{1F3FB}-\\u{1F3FF}]|\\u200D" + BENTO_EMOJI_ATOM + ")*$", "u",
+); // one base, then optional skin-tone modifiers and ZWJ-joined parts (👍🏽, 👨‍👩‍👧), end to end
 function bentoIsSingleEmoji(value) {
   if (typeof value !== "string") return false;
   const s = value.trim();
@@ -59,8 +65,7 @@ function bentoIsSingleEmoji(value) {
     const graphemes = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(s));
     if (graphemes.length !== 1) return false;
   }
-  if (/^\p{Emoji_Presentation}/u.test(s)) return true; // renders as emoji with no VS16 needed
-  return /\uFE0F/.test(s) && /^\p{Extended_Pictographic}/u.test(s); // a text-default symbol, made emoji by VS16
+  return BENTO_EMOJI_CLUSTER.test(s);
 }
 
 // Pure, DOM-free source/kind helpers at module scope (outside the IIFE), exported under the node

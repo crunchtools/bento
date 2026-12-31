@@ -472,6 +472,10 @@ test("thread card (Gmail): typing an emoji POSTs an add, a non-emoji is refused 
   add.click();
   assert.deepEqual(posts.map((p) => [p.url, p.body.source_message_id, p.body.emoji, p.body.remove]),
     [["/api/messenger/react", "M1", "✅", false]]);
+  // The Enter key submits the same way the Add button does.
+  input.value = "\u{1F389}"; // 🎉
+  input._listeners.keydown({ key: "Enter", stopPropagation() {}, preventDefault() {} });
+  assert.deepEqual(posts.map((p) => p.body.emoji), ["✅", "\u{1F389}"]);
   Object.assign(global, { postJSON: saved.post, currentThread: saved.ct, showToast: saved.toast,
     detailContent: saved.dc, viewMode: saved.vm, textArea: saved.ta, bentoAddReaction: saved.add,
     bentoRemoveReaction: saved.rm, bentoReactionIsMine: saved.mine });
@@ -483,10 +487,25 @@ test("reactionSet: Gmail is the any-emoji source; a quick-set source and the unk
   assert.equal(reactionSet("nope"), "");
 });
 
-test("isSingleEmoji: a presentation emoji or a VS16'd symbol passes; bare symbols, words and non-strings fail", () => {
-  for (const ok of ["✅", "\u{1F44D}", "\u{1F389}", "➡️", "☀️"]) assert.equal(isSingleEmoji(ok), true, ok);
-  for (const no of ["→", "☀", "➡", "hi", "\u{1F44D}\u{1F44D}", "", "  ", 5, null, undefined]) {
+test("isSingleEmoji: a presentation emoji or a VS16'd symbol passes; bare symbols, words, trailing text and non-strings fail", () => {
+  for (const ok of ["✅", "\u{1F44D}", "\u{1F389}", "➡️", "☀️", "\u{1F44D}\u{1F3FD}"]) assert.equal(isSingleEmoji(ok), true, ok);
+  // Bare symbols, words, an emoji with trailing text, two emoji, and non-strings all fail.
+  for (const no of ["→", "☀", "➡", "hi", "\u{1F600}hello", "\u{1F44D}\u{1F44D}", "", "  ", 5, null, undefined]) {
     assert.equal(isSingleEmoji(no), false, String(no));
+  }
+});
+
+test("isSingleEmoji: with no Intl.Segmenter, the anchored pattern still passes one emoji and rejects trailing text", () => {
+  const real = Intl.Segmenter;
+  try {
+    Intl.Segmenter = undefined; // force the fallback branch (gatehouse #151)
+    assert.equal(isSingleEmoji("\u{1F44D}"), true);
+    assert.equal(isSingleEmoji("➡️"), true);
+    assert.equal(isSingleEmoji("\u{1F600}hello"), false); // trailing text refused by the end anchor, not Segmenter
+    assert.equal(isSingleEmoji("\u{1F44D}\u{1F44D}"), false);
+    assert.equal(isSingleEmoji("→"), false);
+  } finally {
+    Intl.Segmenter = real;
   }
 });
 
