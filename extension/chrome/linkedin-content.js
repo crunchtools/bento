@@ -839,9 +839,10 @@ function bentoLiTextMatches(body, phrase) {
 // through the normal row-builder (bentoLiMessageRow), using its conversation's counterparts/group/chip, so a search
 // row is shaped EXACTLY as the ordinary scrape's -- the server dedups them against the window Bento already holds.
 // A message whose conversation isn't known is skipped: its counterparts are unknown, so a row would read as a note
-// to himself. Capped at ``cap`` with ``truncated`` set once the cap is reached (as Gmail, a full slice may be only
-// part of the matches). ``records`` are expected already carrying senderName/outgoing and twin marks, as the scrape
-// sets them, so an id is stable across a scrape and a search. Pure and node-testable.
+// to himself. Capped at ``cap`` with ``truncated`` set only when a FURTHER valid match exists beyond the cap -- so
+// exactly ``cap`` matches and no more reports truncated:false (nothing was cut), matching the Messenger rule rather
+// than over-reporting at exactly-cap. ``records`` are expected already carrying senderName/outgoing and twin marks,
+// as the scrape sets them, so an id is stable across a scrape and a search. Pure and node-testable.
 function bentoLiSearchHits(records, phrase, convById, cap) {
   var rows = [];
   var truncated = false;
@@ -855,11 +856,8 @@ function bentoLiSearchHits(records, phrase, convById, cap) {
     if (!conv) continue;
     var row = bentoLiMessageRow(record, conv.counterparts, conv.group, bentoLiChip(conv));
     if (!row) continue;
+    if (rows.length >= limit) { truncated = true; break; } // a genuine (cap+1)th match exists -> truncated
     rows.push(row);
-    if (rows.length >= limit) {
-      truncated = true;
-      break;
-    }
   }
   return { rows: rows, truncated: truncated };
 }

@@ -1268,6 +1268,18 @@ test("a Google Messages platform search that fills the cap flags its result as t
   assert.deepEqual([r.rows.length, r.truncated], [50, true]);
 });
 
+test("a Google Messages search reports truncated:false at exactly the cap, true only past it (a2871 gatehouse r5111895238)", async () => {
+  const exact = await openPage(CONVS());
+  exact.search.results = Array.from({ length: 50 }, (_, i) => ({ cid: "a", name: "Alex", sender: "Alex", body: "hit " + i, id: "e" + i }));
+  const re = await exact.searchFor("hit");
+  assert.deepEqual([re.rows.length, re.truncated], [50, false]); // exactly the cap and no more -> nothing was cut
+
+  const over = await openPage(CONVS());
+  over.search.results = Array.from({ length: 51 }, (_, i) => ({ cid: "a", name: "Alex", sender: "Alex", body: "hit " + i, id: "o" + i }));
+  const ro = await over.searchFor("hit");
+  assert.deepEqual([ro.rows.length, ro.truncated], [50, true]); // one genuine match beyond the cap
+});
+
 test("after a Google Messages search the field is cleared and the prior view is restored", async () => {
   const page = await openPage(CONVS());
   page.search.results = [{ cid: "a", name: "Alex", sender: "Alex", body: "old thing", id: "h1" }];

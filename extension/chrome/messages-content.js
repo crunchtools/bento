@@ -1710,13 +1710,15 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // (source/source_message_id/source_thread_id/from/snippet/body_text/ts). Each result's conversation, direction,
   // sender and exact time are READ from the result's own DOM, never guessed; a row the builder rejects (no text)
   // is dropped. Capped at MESSAGES_SEARCH_MAX so a common phrase can't pull a huge slice of history; truncated
-  // when the rows fill the cap. A result that throws is counted out by bentoMsgCollect, never fatal. The phrase
-  // itself is never read back off the page -- only the results' own fields.
+  // only when a FURTHER valid match exists beyond the cap (so exactly cap matches and no more reports
+  // truncated:false), matching the Messenger rule rather than over-reporting at exactly-cap. A result that
+  // throws is counted out by bentoMsgCollect, never fatal. The phrase is never read back off the page.
   function scrapeSearchResults(nowDate) {
     var items = document.querySelectorAll(MESSAGES_SEARCH_RESULT_SEL);
     var rows = [];
+    var truncated = false;
     bentoMsgCollect(items.length, function (i) {
-      if (rows.length >= MESSAGES_SEARCH_MAX) return null;
+      if (truncated) return null; // a (cap+1)th valid match was already seen -> stop building further rows
       var item = items[i];
       var a = q(item, "a[href]");
       var cid = a ? bentoMsgConvIdFromHref(attr(a, "href")) : attr(item, "data-e2e-conversation");
@@ -1739,8 +1741,11 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         // the exact absolute time from the result's aria-label, else its rendered timestamp label
         whenText: bentoMsgAriaWhen(ariaLabel) || whenText(item)
       }, nowDate);
-    }, function (row) { rows.push(row); });
-    return { rows: rows, truncated: rows.length >= MESSAGES_SEARCH_MAX };
+    }, function (row) {
+      if (rows.length < MESSAGES_SEARCH_MAX) rows.push(row);
+      else truncated = true; // the valid (cap+1)th match -> truncated; nothing beyond the cap is kept
+    });
+    return { rows: rows, truncated: truncated };
   }
 
   // Put the tab back as it was before the search: empty the search field so the live results clear and the

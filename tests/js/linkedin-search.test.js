@@ -166,6 +166,20 @@ test("a LinkedIn platform search caps its result and flags it truncated", async 
   assert.equal(r.truncated, true);
 });
 
+test("a LinkedIn platform search reports truncated:false at exactly the cap, true only past it (a2871 gatehouse r5111895226)", async () => {
+  const exact = linkedinPage({});
+  exact.hits = Array.from({ length: 100 }, (_, i) => msg("m" + i, ANN, "the old thing number " + i, exact.at(6000 + i)));
+  const re = await exact.search("old thing");
+  assert.equal(re.rows.length, 100); // LINKEDIN_SEARCH_MAX
+  assert.equal(re.truncated, false); // exactly the cap and no more -> nothing was cut
+
+  const over = linkedinPage({});
+  over.hits = Array.from({ length: 101 }, (_, i) => msg("m" + i, ANN, "the old thing number " + i, over.at(6000 + i)));
+  const ro = await over.search("old thing");
+  assert.equal(ro.rows.length, 100);
+  assert.equal(ro.truncated, true); // one genuine match beyond the cap
+});
+
 test("a LinkedIn platform search restores the prior view: the search is cleared, the tab left as found", async () => {
   const page = linkedinPage({});
   page.hits = hitsFor(page);
