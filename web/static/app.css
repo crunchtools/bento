@@ -804,9 +804,6 @@ body { margin: 0; }
   width: 100%;
 }
 
-/* Greyed, inert folders (Starred/Sent/Drafts/Spam/Trash until backed). */
-.bento-folder--empty { opacity: 0.6; }
-
 /* --- Settings → Accounts rows (clickable row + enable switch). --- */
 .bento-accounts { display: flex; flex-direction: column; gap: 0.5rem; }
 .bento-account-row {

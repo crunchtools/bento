@@ -53,17 +53,15 @@
     return item;
   }
 
-  // One account's folder row. Only Inbox and All Mail are backed; the rest render greyed
-  // and inert, like Gmail showing an empty Starred/Sent/Trash.
+  // One account's folder row. Every folder opens and reads the same whether or not it holds mail,
+  // Gmail-style: Sent, Trash and All Mail are plain, with no count badge (a2882). A folder is NEVER
+  // muted just because its badge is zero -- the badge now counts unread, so a zero badge means "nothing
+  // new", not "empty", and a folder full of read mail must not look disabled.
   function accountFolderItem(account, f) {
-    // Every folder opens, empty or not (an empty Spam is just empty). An empty system folder is
-    // drawn muted so the full ones stand out.
-    const empty = f.id !== "inbox" && f.id !== "allmail" && !(Number(f.count) || 0);
     const item = el("li", "pf-v6-c-nav__item");
     item.setAttribute("role", "listitem");
     const link = el("button", "pf-v6-c-nav__link");
     link.type = "button";
-    if (empty) link.classList.add("bento-folder--empty");
     const isCurrent =
       !searchMode &&
       selection.kind === "folder" &&
