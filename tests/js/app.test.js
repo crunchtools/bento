@@ -11,16 +11,9 @@ const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, 
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
 // controls read are kept: per-action tier, each n/a reason, and the spam-is-e2ee-only runtime flag. The
 // app-shell fetch does this in the browser; under node the tests load it by hand before anything renders.
-const EDIT = "editing or unsending a sent message isn't supported";
-const SENDATT = "sending attachments isn't supported yet";
-const MUTE = "muting a conversation isn't an action here";
-const BENTO_SOURCES_FIXTURE = {
-  gmail: { id: "gmail", label: "Gmail", requires_picker: false, picker_new_from_search: false, reaction_set: "any", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-  slack: { id: "slack", label: "Slack", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "bento", unarchive: "bento", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "n/a", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Slack has no report-spam", delete: "a Slack message can't be deleted at the source", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-  messages: { id: "messages", label: "Google Messages", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "bento", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Google Messages has no report-spam", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-  messenger: { id: "messenger", label: "Messenger", requires_picker: true, picker_new_from_search: true, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "Messenger has no labels or folders", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: true },
-  linkedin: { id: "linkedin", label: "LinkedIn", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "LinkedIn has no labels or folders", spam: "LinkedIn's own Report/Block is the path", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-};
+// The source declarations, generated from SourceDescriptor.to_api() (one source of truth, kept current by
+// tests/test_source_fixtures.py) so this mirror can never drift from the real descriptors again.
+const BENTO_SOURCES_FIXTURE = require("./sources.api.json");
 _setSources(BENTO_SOURCES_FIXTURE);
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
@@ -108,8 +101,9 @@ test("capability: tier and n/a reason come from the declaration, fail closed on 
   // The tier is read from the declaration; a non-n/a action carries no reason.
   assert.deepEqual(capability("gmail", "spam"), { tier: "native", reason: "" });
   assert.deepEqual(capability("slack", "label"), { tier: "bento", reason: "" });
+  assert.deepEqual(capability("messenger", "label"), { tier: "bento", reason: "" }); // Bento-local labels (a2852)
   // An n/a action carries the plugin's own one-line reason.
-  assert.deepEqual(capability("messenger", "label"), { tier: "n/a", reason: "Messenger has no labels or folders" });
+  assert.deepEqual(capability("slack", "spam"), { tier: "n/a", reason: "Slack has no report-spam" });
   assert.deepEqual(capability("linkedin", "spam"), { tier: "n/a", reason: "LinkedIn's own Report/Block is the path" });
   // Fail closed: an unknown source, an unknown action, or a source not in the loaded map -> n/a, no reason.
   assert.deepEqual(capability("nope", "spam"), { tier: "n/a", reason: "" });
@@ -776,9 +770,11 @@ test("thread toolbar (LinkedIn): Open in LinkedIn is a real link-out; Report spa
     (b) => b.getAttribute("aria-label") === "Report spam — LinkedIn's own Report/Block is the path"
   );
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the LinkedIn Report/Block reason on both paths");
-  // Labels and Move to are greyed with the LinkedIn no-labels reason.
-  assert.ok(buttonNamed(toolbar, "Labels — LinkedIn has no labels or folders"), "Labels greyed on LinkedIn");
-  assert.ok(buttonNamed(toolbar, "Move to — LinkedIn has no labels or folders"), "Move to greyed on LinkedIn");
+  // Labels and Move to are live Bento-local actions on LinkedIn now (a2852), not greyed.
+  const labels = buttonNamed(toolbar, "Labels");
+  assert.ok(labels && !labels.disabled, "Labels is a live Bento-local action on LinkedIn");
+  const moveTo = buttonNamed(toolbar, "Move to");
+  assert.ok(moveTo && !moveTo.disabled, "Move to is a live Bento-local action on LinkedIn");
   // Delete reads "Delete chat" (irreversible, confirm-gated), not the plain reversible trash.
   assert.ok(buttonNamed(toolbar, "Delete chat"), "Delete is the irreversible Delete chat on LinkedIn");
 });

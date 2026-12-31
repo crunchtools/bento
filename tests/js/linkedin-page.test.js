@@ -1208,6 +1208,42 @@ test("two identical messages in one second are both kept, whichever is heard of 
   assert.equal((await ids([twins[0], message("2-ann==", "t1-again", "ann", "Ha", at)])).length, 1, "one message under two names");
 });
 
+test("a still-sending own bubble is skipped until it settles, so a send stores once, not twice (a2874)", async () => {
+  const at = START - 5000;
+  // The render LinkedIn draws the instant Scott hits Send: his own words, but no settled msg_message urn
+  // yet and no deliveredAt. The settled bubble that replaces it carries both; harvesting the optimistic one
+  // too stored the message twice (the a2874 duplicate). "Fresh send" is not in openPage's default thread.
+  const optimistic = { body: { text: "Fresh send" }, createdAt: at,
+    sender: { hostIdentityUrn: "urn:li:fsd_profile:" + ME }, conversation: { entityUrn: convUrn("2-ann==") }, reactionSummaries: [] };
+  const settled = message("2-ann==", "sent1", ME, "Fresh send", at + 3000);
+  const own = async (order) => {
+    const page = await openPage();
+    for (const node of order) { page.emit("messages", { data: { elements: [node] } }); await page.pass(5000); }
+    return page.rows("2-ann==", "M").filter((r) => r.body_text === "Fresh send" && r.from_address === "self");
+  };
+  assert.equal((await own([optimistic])).length, 0, "the optimistic still-sending render is not stored");
+  assert.equal((await own([optimistic, settled])).length, 1, "once it settles, exactly one copy is stored");
+  assert.equal((await own([settled])).length, 1, "a settled send stores normally");
+});
+
+test("skip is narrow: a delivered own bubble and any incoming bubble are never dropped (a2874)", async () => {
+  const at = START - 5000;
+  // Skip ONLY the pre-ack own render. A delivered own bubble (deliveredAt set, even without a urn) must still
+  // store -- a sent message is never lost -- and an incoming bubble is never Scott's send, so never skipped.
+  const deliveredNoUrn = { body: { text: "Landed ok" }, deliveredAt: at,
+    sender: { hostIdentityUrn: "urn:li:fsd_profile:" + ME }, conversation: { entityUrn: convUrn("2-ann==") }, reactionSummaries: [] };
+  const incomingNoUrn = { body: { text: "From Ann now" }, createdAt: at,
+    sender: { hostIdentityUrn: "urn:li:fsd_profile:ann" }, conversation: { entityUrn: convUrn("2-ann==") }, reactionSummaries: [] };
+  const rowsFor = async (node, body) => {
+    const page = await openPage();
+    page.emit("messages", { data: { elements: [node] } });
+    await page.pass(5000);
+    return page.rows("2-ann==", "M").filter((r) => r.body_text === body);
+  };
+  assert.equal((await rowsFor(deliveredNoUrn, "Landed ok")).length, 1, "a delivered own bubble is stored");
+  assert.equal((await rowsFor(incomingNoUrn, "From Ann now")).length, 1, "an incoming bubble is stored");
+});
+
 test("a send is still confirmed after many others in the same tab", async () => {
   const page = await openPage();
   for (let i = 0; i < 30; i++) page.emit("created", { value: message("2-bob==", "many" + i, ME, "Again", page.now + i) });
