@@ -16,11 +16,13 @@ from bento.emoji import demojize_to_unicode, normalize_reactions, predates_own_r
 
 from ._constants import (
     _ACTIONS_IN_FLIGHT,
+    _BODILESS_ACCOUNTS_SQL,
     _BODY_COLLISION_LIMIT,
     _BODY_MISS_LIMIT,
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
     _SLACK_TO_HANDLE_RE,
+    _UNSUMMARISED_SQL,
     GMAIL_FOLDER_CHECK_MAX,
     GMAIL_GHOST_CHECK_MAX,
     GMAIL_GHOST_MIN_AGE,
@@ -42,6 +44,8 @@ from ._rows import (
     derive_message_id,
     is_self_addressed,
 )
+from ._schema import _FTS_COLUMNS
+from ._search_index import index_message, is_indexed, unindex_message
 
 log = logging.getLogger("bento.store")
 
@@ -100,25 +104,7 @@ class MessagesMixin(_Base):
             mid = str(row["message_id"])
             self._conn.execute("UPDATE messages SET body_text = ? WHERE message_id = ?", (text, mid))
             if self._fts:
-                meta = self._conn.execute(
-                    "SELECT subject, from_name, from_address, to_line, snippet FROM messages WHERE message_id = ?",
-                    (mid,),
-                ).fetchone()
-                if meta is not None:
-                    self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (mid,))
-                    self._conn.execute(
-                        "INSERT INTO messages_fts (message_id, subject, from_name,"
-                        " from_address, to_line, body_text, snippet) VALUES (?,?,?,?,?,?,?)",
-                        (
-                            mid,
-                            str(meta["subject"]),
-                            str(meta["from_name"]),
-                            str(meta["from_address"]),
-                            str(meta["to_line"]),
-                            text,
-                            str(meta["snippet"]),
-                        ),
-                    )
+                index_message(self._conn, mid)
             repaired += 1
         log.info("derived body_text from html for %d message(s)", repaired)
 
@@ -746,21 +732,14 @@ class MessagesMixin(_Base):
                         int(message.sms),
                     ),
                 )
-                if self._fts:
-                    self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
-                    self._conn.execute(
-                        "INSERT INTO messages_fts (message_id, subject, from_name,"
-                        " from_address, to_line, body_text, snippet) VALUES (?,?,?,?,?,?,?)",
-                        (
-                            message_id,
-                            subject,
-                            from_name,
-                            from_address,
-                            to_line,
-                            body_text,
-                            snippet,
-                        ),
-                    )
+                # Most of a scrape is messages Bento already holds unchanged: their index row stands.
+                indexed_text = (subject, from_name, from_address, to_line, body_text, snippet)
+                if self._fts and (
+                    existing is None
+                    or indexed_text != tuple(str(existing[name]) for name in _FTS_COLUMNS[1:])
+                    or not is_indexed(self._conn, message_id)
+                ):
+                    index_message(self._conn, message_id)
                 # One list-preview row per conversation. A scraper id-scheme change (a different hash for
                 # the same conversation) would otherwise leave the old L row beside the new one, and a
                 # stale L row with an empty ts_utc then drags the whole thread to the ingest time. On
@@ -1020,7 +999,7 @@ class MessagesMixin(_Base):
             (collider,),
         )
         if self._fts:
-            self._conn.execute("UPDATE messages_fts SET body_text = '' WHERE message_id = ?", (collider,))
+            index_message(self._conn, collider)
         log.warning(
             "set_message_body: cleared stale sibling %s holding Message-ID %s; accepting %s into thread %s (heal %d)",
             collider,
@@ -1140,20 +1119,7 @@ class MessagesMixin(_Base):
                 (message_id,),
             )
             if self._fts:
-                self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
-                self._conn.execute(
-                    "INSERT INTO messages_fts (message_id, subject, from_name,"
-                    " from_address, to_line, body_text, snippet) VALUES (?,?,?,?,?,?,?)",
-                    (
-                        message_id,
-                        str(existing["subject"]),
-                        from_name,
-                        from_address,
-                        to_line,
-                        body_text,
-                        str(existing["snippet"]),
-                    ),
-                )
+                index_message(self._conn, message_id)
         return True
 
     def repair_duplicated_gmail_bodies(self) -> dict[str, int]:
@@ -1199,10 +1165,7 @@ class MessagesMixin(_Base):
                 if self._fts:
                     # The row's indexed body is now the wrong (shared) text; blank it until the
                     # per-message backfill refills and re-indexes it with this message's own body.
-                    self._conn.execute(
-                        "UPDATE messages_fts SET body_text = '' WHERE message_id = ?",
-                        (mid,),
-                    )
+                    index_message(self._conn, mid)
         if victims:
             log.info(
                 "repair: %d multi-message Gmail thread(s); cleared %d duplicated message "
@@ -1258,14 +1221,7 @@ class MessagesMixin(_Base):
                     (from_name, from_address, to_line, ts_utc, expected_count, mid),
                 )
                 if self._fts:
-                    self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (mid,))
-                    self._conn.execute(
-                        "INSERT INTO messages_fts (message_id, subject, from_name,"
-                        " from_address, to_line, body_text, snippet)"
-                        " SELECT message_id, subject, from_name, from_address, to_line, body_text, snippet"
-                        " FROM messages WHERE message_id = ?",
-                        (mid,),
-                    )
+                    index_message(self._conn, mid)
                 updated += 1
         if updated:
             log.info("resync: re-derived identity/thread-size from source for %d of %d Gmail row(s)", updated, sourced)
@@ -1317,7 +1273,7 @@ class MessagesMixin(_Base):
                 mid = str(row["message_id"])
                 self._conn.execute("UPDATE messages SET to_line = ? WHERE message_id = ?", (to_line, mid))
                 if self._fts:
-                    self._conn.execute("UPDATE messages_fts SET to_line = ? WHERE message_id = ?", (to_line, mid))
+                    index_message(self._conn, mid)
                 filled += 1
         if filled:
             log.info("backfill: filled the recipient line on %d chat row(s)", filled)
@@ -1420,12 +1376,7 @@ class MessagesMixin(_Base):
         Returns the fields the worker summarises with: ``{message_id, account, subject, body_text}``."""
         capped = max(1, min(int(limit), 200))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT message_id, account, subject, body_text FROM messages"
-                " WHERE TRIM(COALESCE(body_text, '')) <> '' AND TRIM(COALESCE(summary, '')) = ''"
-                " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT ?",
-                (capped,),
-            ).fetchall()
+            rows = self._conn.execute(_UNSUMMARISED_SQL, (capped,)).fetchall()
         return [
             {
                 "message_id": str(row["message_id"]),
@@ -1440,10 +1391,7 @@ class MessagesMixin(_Base):
         """The Gmail accounts with any message still missing a body, so the extension opens a tab
         only when there is work. Empty once the backfill has caught up."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT account FROM messages WHERE source = 'gmail' AND files_only = 0"
-                " AND TRIM(COALESCE(body_text, '')) = '' AND account <> ''"
-            ).fetchall()
+            rows = self._conn.execute(_BODILESS_ACCOUNTS_SQL).fetchall()
         return [str(row["account"]) for row in rows]
 
     def body_backfill_stats(self) -> dict[str, int]:
@@ -1479,7 +1427,7 @@ class MessagesMixin(_Base):
         self._conn.execute("DELETE FROM message_labels WHERE message_id = ?", (message_id,))
         self._conn.execute("DELETE FROM messages WHERE message_id = ?", (message_id,))
         if self._fts:
-            self._conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
+            unindex_message(self._conn, message_id)
 
     def gmail_reminder_candidates(self, account: str) -> list[str]:
         """Up to GMAIL_FOLDER_CHECK_MAX stored messages of ``account`` (Gmail hex ids) that look like a
@@ -1584,7 +1532,9 @@ class MessagesMixin(_Base):
         # "Daily Status" rows from one sender). The normalised-account guard then rejects the
         # rare cross-account collision of identical from+subject+date.
         twins = self._conn.execute(
-            "SELECT message_id, account FROM messages WHERE message_id LIKE 'gmail:derived:%'"
+            # A range, not a LIKE: only this uses the key, and it runs for every Gmail message stored.
+            "SELECT message_id, account FROM messages"
+            " WHERE message_id >= 'gmail:derived:' AND message_id < 'gmail:derived;'"
             " AND from_address = ? AND subject = ? AND date_raw = ?",
             (from_address, subject, message.date),
         ).fetchall()

@@ -13,6 +13,7 @@ from bento.eml import DEFAULT_SOURCE, KNOWN_SOURCES
 
 from ._constants import _UNSET, ACCOUNT_COLORS, DEFAULT_SETTINGS, SLACK_DEFAULT_LOOKBACK_DAYS
 from ._rows import Account, _deep_merge
+from ._search_index import forget_deleted
 from .history import ACCOUNT_REMOVED
 
 log = logging.getLogger("bento.store")
@@ -328,5 +329,7 @@ class AccountsMixin(_Base):
             self._conn.because(ACCOUNT_REMOVED)
             for table, sql, params in statements:
                 removed[table] = self._conn.execute(sql, params).rowcount
+            if self._fts:
+                forget_deleted(self._conn)
         log.info("store: deleted account %s (%d messages)", address, removed["messages"])
         return removed

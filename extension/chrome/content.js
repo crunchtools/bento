@@ -1256,7 +1256,7 @@ var BENTO_ACTION_LABELS = {
     // Label catalog rides alongside the rows as a top-level batch field.
     return {
       account: account,
-      messages: messages,
+      messages: currentRows(messages),
       labels: scrapeLabelCatalog(),
       // The view this scrape came from (e.g. "#inbox", "#label/Events"), read from the page's
       // OWN hash at the moment of scraping -- never from what a sweep intended. A bare or empty
@@ -1299,6 +1299,29 @@ var BENTO_ACTION_LABELS = {
       }
       window.addEventListener("message", onReply);
       window.postMessage(Object.assign({ bento: "gm-req", id: id, kind: kind }, extra || {}), location.origin);
+    });
+  }
+
+  // The messages drawn when Bento changed mail from this tab, by id. The page never redraws such a change, so
+  // until it reloads (a hidden tab, not before Scott looks at it) those rows are what Gmail had before.
+  var drawnBeforeChange = null;
+
+  // Bento changed mail: have the page reload when it can, and stop reading what is drawn as Gmail's word.
+  function refreshGmail() {
+    drawnBeforeChange = drawnBeforeChange || Object.create(null);
+    document.querySelectorAll("tr.zA").forEach(function (row) {
+      drawnBeforeChange[readGmailIds(row).legacyMsgHex] = true;
+    });
+    return gm("refresh");
+  }
+
+  // The scraped rows that still say something true. A message that came since is new, but its
+  // conversation's labels may be the old ones, so it goes without them; Bento's own reads bring them.
+  function currentRows(messages) {
+    if (!drawnBeforeChange) return messages;
+    return messages.filter(function (m) { return !drawnBeforeChange[m.source_message_id]; }).map(function (m) {
+      delete m.source_labels;
+      return m;
     });
   }
 
@@ -2302,7 +2325,7 @@ var BENTO_ACTION_LABELS = {
       ["keydown", "mousedown"].forEach(function (type) { document.removeEventListener(type, noteHim, true); });
       if (!heActed && location.hash !== savedHash) location.hash = savedHash;
       if (copyGone) result.copy_gone = true;
-      return result.retry ? result : gm("refresh").then(function () { return result; });
+      return result.retry ? result : refreshGmail().then(function () { return result; });
     }
     // Throw away what Bento opened itself, or it would sit in Gmail's Drafts and block the next try. Resolves
     // whether nothing of it is left.
@@ -2408,7 +2431,7 @@ var BENTO_ACTION_LABELS = {
               function () { void chrome.runtime.lastError; });
           });
         });
-        return chain.then(function () { return gm("refresh"); }).then(function () { return results; });
+        return chain.then(function () { return refreshGmail(); }).then(function () { return results; });
       }).then(function (done) {
         actionDiag({ step: "batch-done", count: done.length });
         sendResponse({ results: done });
@@ -2469,7 +2492,7 @@ var BENTO_ACTION_LABELS = {
     if (message.type === "BENTO_SYNC_GMAIL_DRAFT") {
       syncGmailDraft(message.draft).then(function (r) {
         // Only a reload shows the change in this tab, and a tab Scott is looking at is not reloaded for it.
-        if (document.hidden && (r.outcome === "saved" || r.outcome === "discarded")) gm("refresh");
+        if (document.hidden && (r.outcome === "saved" || r.outcome === "discarded")) refreshGmail();
         return r;
       }).then(sendResponse, function (err) { sendResponse({ outcome: "failed", error: String(err) }); });
       return true; // async response

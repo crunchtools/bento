@@ -9,18 +9,18 @@ mixins in isolation; it is imported only under ``TYPE_CHECKING`` and adds nothin
 from __future__ import annotations
 
 import sqlite3
-import threading
 from contextlib import AbstractContextManager
 from datetime import tzinfo
 from typing import Any, Protocol
 
+from ._lock import StoreLock
 from ._rows import ThreadRow
 from .history import HistoryConnection
 
 
 class StoreProtocol(Protocol):
     _conn: HistoryConnection
-    _lock: threading.Lock
+    _lock: StoreLock
     _display_tz: tzinfo
     _fts: bool
     _gmail_shown: set[str]

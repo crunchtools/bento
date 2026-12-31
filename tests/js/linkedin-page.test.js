@@ -91,7 +91,7 @@ async function openPage(quirks = {}) {
     "2-cat==": conversation("2-cat==", ["cat"], threads["2-cat=="][0], { unreadCount: 1, read: false })
   };
   if (quirks.unknown) delete convs[quirks.unknown].conversationParticipants;
-  const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], store: {}, listeners: [], heard: [], opened: [],
+  const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], places: [], store: {}, listeners: [], heard: [], opened: [],
     archived: {}, muted: {}, deleted: [], drafts: 0, focused: false, reactions: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
   const location = { pathname: "/messaging/thread/2-ann==/", host: "www.linkedin.com", hostname: "www.linkedin.com", origin: "https://www.linkedin.com" };
   const at_ = () => location.pathname.split("/")[3] || "";
@@ -169,7 +169,7 @@ async function openPage(quirks = {}) {
     const items = { "Move to Other": null, [page.archived[cid] ? "Unarchive" : "Archive"]: () => {
         if (quirks.stuck) return;
         page.archived[cid] = !page.archived[cid];
-        page.changedAt = page.now;
+        changed("?action=" + (page.archived[cid] ? "addCategory" : "removeCategory"), JSON.stringify({ conversationUrns: [convUrn(quirks.other || cid)], category: quirks.category || "ARCHIVE" }));
         if (quirks.undone) later(3000, () => { page.archived[cid] = !page.archived[cid]; });
         if (quirks.leaves) location.pathname = "/messaging/thread/2-bob==/";
       },
@@ -194,7 +194,7 @@ async function openPage(quirks = {}) {
     kids.push(el("div", { id: "message-box-keyboard", "aria-hidden": "false" }, [el("button", {}, ["😂"], { click: wrong("emoji for the message box") })]),
       el("div", { id: "reaction-keyboard", "aria-hidden": String(!page.keyboardOn) }, page.emojis || []));
     if (page.asking) {
-      const answer = (yes) => () => { page.asking = false; if (yes) { page.deleted.push(cid); location.pathname = "/messaging/"; } };
+      const answer = (yes) => () => { page.asking = false; if (yes) { if (!quirks.unasked) changed("?ids=List(" + encodeURIComponent(convUrn(cid)) + ")"); page.deleted.push(cid); location.pathname = "/messaging/"; } };
       kids.push(el("div", { role: "alertdialog" }, ["Delete this conversation?", el("button", {}, ["Cancel"], { click: answer(false) }),
         el("button", {}, [quirks.oddAnswer || "Delete"], { click: answer(true) })]));
     }
@@ -203,6 +203,9 @@ async function openPage(quirks = {}) {
 
   // -- the page's own data, through the real observer
   const window = { location, listeners: [] };
+  // The page's own change to a conversation. LinkedIn answers with nothing but whether it took it.
+  const changed = (query, body) => { window.fetch("/voyager/api/voyagerMessagingDashMessengerConversations" + query, { method: "POST", body }); };
+  const answer = () => new Promise((resolve) => { later(2000, () => { page.acceptedAt = page.now; resolve({ ok: !quirks.undone }); }); });
   function emit(kind, json) {
     const urls = { messages: "/voyager/api/voyagerMessagingGraphQL/graphql?queryId=messengerMessages.1", conversations: "/voyager/api/voyagerMessagingGraphQL/graphql?queryId=messengerConversations.1",
       created: "/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage", marked: "/voyager/api/voyagerMessagingDashMessengerConversations?ids=List(x)" };
@@ -285,7 +288,7 @@ async function openPage(quirks = {}) {
         if (m.type === "BENTO_LOOKBACK") { cb(page.lookback); return; }
         if (m.type === "BENTO_LI_TYPING") { page.typing = (page.typing || []).concat({ id: m.id, box: page.box.own }); if (quirks.ownerTypes) page.box.own = "owner words"; if (quirks.workerGone) { cb(); return; } }
         if (m.type === "BENTO_DIAG") page.diags.push(m.diag);
-        if (m.type === "BENTO_INBOX_TRUTH") page.truths.push(m.ids);
+        if (m.type === "BENTO_INBOX_TRUTH") { page.truths.push(m.ids); page.places.push(m.places); }
         if (cb) cb({ ok: true });
       } },
     storage: { local: { get: async (k) => ({ [k]: page.store[k] }), set: async (o) => { Object.assign(page.store, JSON.parse(JSON.stringify(o))); }, remove: async (keys) => { keys.forEach((k) => delete page.store[k]); } } }
@@ -293,7 +296,7 @@ async function openPage(quirks = {}) {
   class FakeDate extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } }
   const warned = [];
   const context = vm.createContext(Object.assign(window, { window, chrome, Date: FakeDate, TextDecoder, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
-    MutationObserver: class { observe() {} disconnect() {} }, fetch: () => new Promise(() => undefined),
+    MutationObserver: class { observe() {} disconnect() {} }, fetch: (url) => (/MessengerConversations/.test(url) ? answer() : new Promise(() => undefined)),
     console: { ...console, warn: (...a) => warned.push(a.join(" ")) },
     setTimeout: (fn, ms) => { const t = { at: page.now + (ms || 0), fn }; page.timers.push(t); return t; },
     clearTimeout: (t) => { page.timers = page.timers.filter((x) => x !== t); } }));
@@ -423,6 +426,30 @@ test("ads stay out of the inbox; InMail and Other are labelled; an archived one 
   assert.deepEqual(["2-adv==", "2-rec==", "2-oth==", "2-ann=="].map((c) => page.last(c, "L").chip), ["Sponsored", "InMail", "Other", "DM"]);
   const inbox = page.truths.pop().join(" ");
   assert.deepEqual(["2-adv==", "2-arc==", "2-rec==", "2-oth=="].map((c) => inbox.includes(c)), [false, false, true, true]);
+});
+
+test("one archived or moved back on LinkedIn, here or on his phone, is told to Bento, once", async () => {
+  const page = await openPage();
+  const told = () => Object.assign({}, ...page.places.splice(0));
+  assert.deepEqual(told(), { "2-ann==": "inbox", "2-bob==": "inbox", "2-cat==": "inbox" });
+  const move = async (...categories) => {
+    page.realtime.progress("data: " + JSON.stringify({ result: { entityUrn: convUrn("2-bob=="), categories } }) + "\n");
+    await page.pass(1000);
+    return told();
+  };
+  assert.deepEqual(await move("ARCHIVE"), { "2-bob==": "away" });
+  assert.deepEqual(await move("ARCHIVE"), {});
+  assert.deepEqual(await move("INBOX", "PRIMARY_INBOX"), { "2-bob==": "inbox" });
+});
+
+test("one that is only missing from a list LinkedIn sends stays in the inbox", async () => {
+  const page = await openPage();
+  page.places.length = page.truths.length = 0;
+  page.emit("conversations", { data: { elements: [conversation("2-ann==", ["ann"], message("2-ann==", "a9", "ann", "Only me", page.now))] } });
+  await page.pass(1000);
+  assert.ok(page.truths.length);
+  assert.deepEqual(Object.assign({}, ...page.places), {}, "nothing is said to have moved");
+  assert.ok(page.truths.pop().some((id) => id.includes("2-bob==")), "and it is still listed");
 });
 
 test("files, posts, links, replies and system lines show as what they are", async () => {
@@ -593,10 +620,13 @@ test("a reaction or an archive LinkedIn takes back before saving it is never cal
 });
 
 for (const [how, quirks] of [["stays in", {}], ["leaves", { leaves: true }]]) {
-  test("an archive is answered only once LinkedIn has had 5 seconds to save it, when it " + how + " the pane", async () => {
+  test("an archive is done only once LinkedIn accepts it, when it " + how + " the pane", async () => {
     const page = await openPage(quirks);
     assert.equal((await page.run(act("archive"))).ok, true);
-    assert.ok(page.answeredAt - page.changedAt >= 5000, String(page.answeredAt - page.changedAt));
+    assert.ok(page.answeredAt >= page.acceptedAt, String(page.answeredAt - page.acceptedAt));
+    for (const no of [{ undone: true }, { other: "2-bob==" }, { category: "STARRED" }]) {
+      assert.equal((await (await openPage({ ...quirks, ...no })).run(act("archive"))).ok, false, JSON.stringify(no));
+    }
   });
 }
 
@@ -607,12 +637,13 @@ test("read is answered only once LinkedIn has had 5 seconds to save it", async (
   assert.ok(page.answeredAt - asked >= 5000);
 });
 
-test("a conversation no longer in LinkedIn: archive and delete are done already, and the rest fail at once", async () => {
+test("nothing is called done in a conversation LinkedIn did not open and does not list", async () => {
   const page = await openPage(); // LinkedIn opened Ann's instead
   const lost = { thread_id: "linkedin:2-lost==" };
-  for (const verb of ["archive", "delete"]) assert.equal((await page.run(act(verb, lost))).ok, true);
-  const unread = await page.run(act("unread", lost));
-  assert.deepEqual([unread.ok, unread.retry], [false, false]);
+  for (const verb of ["archive", "delete", "unread"]) {
+    const answer = await page.run(act(verb, lost));
+    assert.deepEqual([answer.ok, answer.retry], [false, false], verb);
+  }
   assert.equal((await page.run(send("2-lost==", "Hi"))).ok, false);
   assert.deepEqual([page.pressed, page.posted], [undefined, undefined]);
   // One LinkedIn still lists only hasn't opened yet.
@@ -648,6 +679,21 @@ test("delete answers LinkedIn's own question, and cancels one it doesn't know", 
   const odd = await openPage({ oddAnswer: "Report and leave" });
   assert.match((await odd.run(act("delete"))).error, /nothing was deleted/);
   assert.deepEqual([odd.deleted, odd.asking], [[], false]); // it pressed Cancel
+  const unasked = await openPage({ unasked: true }); // the page moved on, and LinkedIn was never asked
+  assert.equal((await unasked.run(act("delete"))).ok, false);
+});
+
+test("an archived conversation leaves Bento's inbox list and comes back when it is moved back", async () => {
+  const page = await openPage();
+  const listed = async () => { await page.pass(5000); return page.truths.at(-1).includes(page.last("2-ann==", "L").source_message_id); };
+  assert.equal(await listed(), true);
+  await page.run(act("archive"));
+  assert.equal(await listed(), false);
+  page.archived["2-ann=="] = false; // the menu says "Archive" again, though LinkedIn has it archived
+  assert.equal((await page.run(act("unarchive"))).ok, false);
+  page.archived["2-ann=="] = true;
+  await page.run(act("unarchive"));
+  assert.equal(await listed(), true);
 });
 
 // ---- Another chat on the same page ------------------------------------------------------------------------------

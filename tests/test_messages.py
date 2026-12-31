@@ -973,6 +973,24 @@ def test_a_new_text_repeating_the_latest_one_shows_too(store: Store) -> None:
     assert shown() == 2
 
 
+@pytest.mark.parametrize("poll", ["change feed", "list"])
+def test_polling_does_not_sort_a_long_conversation_once_per_message(store: Store, poll: str) -> None:
+    def steps() -> int:
+        ticks: list[int] = []
+        store._conn.set_progress_handler(lambda: ticks.append(1), 50)
+        if poll == "list":
+            store.list_threads(accounts=[MESSAGES_ACCOUNT])
+        else:
+            store.sync_delta("2020-01-01T00:00:00", [MESSAGES_ACCOUNT])
+        store._conn.set_progress_handler(None, 0)
+        return len(ticks)
+
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_{n}", ts=_PAST_TS + n) for n in range(100)])
+    few = steps()
+    store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_{n}", ts=_PAST_TS + n) for n in range(100, 400)])
+    assert steps() < few * 8  # four times the messages: sorting per message would cost sixteen times the work
+
+
 def test_finding_the_newest_line_does_not_read_the_whole_conversation(store: Store) -> None:
     store.upsert_messages(MESSAGES_ACCOUNT, [_text(f"M{_CID}_1", ts=_PAST_TS)])
     ran: list[str] = []

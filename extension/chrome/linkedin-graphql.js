@@ -13,7 +13,8 @@
 //   - the page's realtime stream, and of that only the events that name a message or a conversation: that is
 //     how a message reaches a conversation nobody has open, and how a read on the phone gets here;
 //   - the answer to the page's own "create message" call: proof that a message was really posted;
-//   - the BODY of the page's own "change this conversation" call, which says only what was marked read.
+//   - the address and BODY of the page's own "change this conversation" calls, once LinkedIn has accepted them: which
+//     conversation was marked read, archived, moved back or deleted.
 // It posts that text to the isolated world. Message text and participant names are never logged. Everything
 // is wrapped so it can never throw into the page.
 (function () {
@@ -31,7 +32,7 @@
     var u = String(url || "");
     if (/\/realtime\/connect\b/.test(u)) return "realtime";
     if (/[Mm]essagingDashMessengerMessages\b.*[?&]action=createMessage\b/.test(u)) return "created";
-    if (/[Mm]essagingDashMessengerConversations\b/.test(u) && !/[?&]action=/.test(u)) return "marked";
+    if (/[Mm]essagingDashMessengerConversations\b/.test(u)) return "marked";
     if (u.indexOf(GQL_PATH) < 0) return "";
     if (u.indexOf("messengerConversations") >= 0) return "conversations";
     if (u.indexOf("messengerMessages") >= 0) return "messages";
@@ -48,6 +49,12 @@
     } catch (e) {
       void e;
     }
+  }
+
+  // One accepted change to a conversation. LinkedIn's answer to most is empty, so what was asked is handed on instead.
+  function emitChange(method, url, body) {
+    if (/^get$/i.test(method || "GET")) return;
+    emit("marked", JSON.stringify({ url: url, body: typeof body === "string" ? body : "" }));
   }
 
   // The realtime stream is lines of "data: {json}" that never end. Hand on each complete line that names a
@@ -77,7 +84,7 @@
             function (res) {
               try {
                 if (kind === "marked") {
-                  if (res.ok) emit(kind, init && init.body);
+                  if (res.ok) emitChange((init && init.method) || input.method, url, init && init.body);
                   return;
                 }
                 if (!res.ok) return;
@@ -116,6 +123,7 @@
   XMLHttpRequest.prototype.open = function (method, url) {
     try {
       this.__bentoLiKind = kindFor(String(url || ""));
+      this.__bentoLiCall = [method, String(url || "")];
     } catch (e) {
       this.__bentoLiKind = "";
     }
@@ -143,7 +151,8 @@
         xhr.addEventListener("load", function () {
           try {
             if (kind === "realtime" || xhr.status < 200 || xhr.status > 299) return;
-            emit(kind, kind === "marked" ? body : xhr.responseText || "");
+            if (kind === "marked") emitChange(xhr.__bentoLiCall[0], xhr.__bentoLiCall[1], body);
+            else emit(kind, xhr.responseText || "");
           } catch (e) {
             void e;
           }

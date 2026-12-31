@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, tzinfo
@@ -17,14 +16,18 @@ from typing import TYPE_CHECKING
 # did when the whole store lived in one module.
 from bento import store
 
+from ._constants import _BODILESS_INDEX, _UNSUMMARISED_INDEX
+from ._lock import StoreLock
 from ._search import _slack_cid_from_permalink
+from ._search_index import ensure_rows, forget_deleted
 from .history import HistoryConnection
 
 log = logging.getLogger("bento.store")
 
 # Fixed PRAGMA statements for the one-shot repairs' version gate (PRAGMA takes no bound parameter, and these
 # are literals so the version is never string-formatted into SQL). One entry per one-shot repair.
-_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2"}
+_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2", 3: "PRAGMA user_version = 3"}
+_GMAIL_REPAIRED = 3
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -46,7 +49,7 @@ class StoreBase(_Base):
         self._path = str(db_path)
         if self._path != ":memory:":
             Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = StoreLock()
         #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
         self._gmail_shown: set[str] = set()
         self._conn = HistoryConnection(self._path, check_same_thread=False)
@@ -58,6 +61,7 @@ class StoreBase(_Base):
                 self._conn.executescript(store._FTS_SCHEMA)
                 self._fts = True
                 self._migrate_fts()
+                ensure_rows(self._conn)
             except sqlite3.OperationalError:
                 # A SQLite without the FTS5 module: the store still works, just unindexed.
                 self._fts = False
@@ -69,14 +73,18 @@ class StoreBase(_Base):
         self._ensure_folder_labels()
         # Repair any thread whose replies were stamped with the thread's first message (the om
         # permmsgid bug), so the per-message backfill refills each reply with its own source. Takes
-        # its own lock, so it runs after the init block. Idempotent and self-limiting.
-        self.repair_duplicated_gmail_bodies()
+        # its own lock, so it runs after the init block. Both this and the resync below read every
+        # stored source, which held a start up for half a minute, so they run once (user_version 3).
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if version < _GMAIL_REPAIRED:
+            self.repair_duplicated_gmail_bodies()
         # Re-derive sender/recipients/timestamp and the thread-size estimate for rows that ALREADY
         # hold real source: a row backfilled before set_message_body re-derived identity kept the list
         # row's conversation-level sender (a reply showing the thread's displayed name, never "me") and
         # had expected_count 0 (so the enumeration worklist never noticed its missing siblings). Both
         # are recomputed from the row's own stored eml. Idempotent and self-limiting.
-        self._resync_identity_from_eml()
+        if version < _GMAIL_REPAIRED:
+            self._resync_identity_from_eml()
         # Add the first message of every short thread that is missing it (the thread hex IS the first
         # message's id). Runs after the resync so expected_count is set and short threads are visible;
         # the backfill then fills each. Idempotent and self-limiting.
@@ -93,6 +101,9 @@ class StoreBase(_Base):
         # system notice Messenger could not attribute). The scrape now skips these, so a re-harvest never
         # re-ingests them -- the rows stored before that fix would otherwise linger forever (a2795 QE #9).
         self.clean_placeholder_sender_rows()
+        if version < _GMAIL_REPAIRED:
+            # Stamped last: a higher version would make the two repairs above skip.
+            self._conn.execute(_SET_USER_VERSION[_GMAIL_REPAIRED])
 
     @contextmanager
     def _tx(self) -> Iterator[str]:
@@ -322,6 +333,18 @@ class StoreBase(_Base):
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
         # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+        # The label trees ask, label by label, which accounts have it.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_label_sources_label ON label_sources(label_id, source, account)"
+        )
+        # Holds every column that scan reads, so a poll never walks past the message bodies.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_change_feed"
+            " ON messages(account, thread_id, ts_utc, received_at, inbox_changed_at)"
+        )
+        # The summariser asks every few seconds and nearly always finds nothing. Holds only the rows still waiting.
+        self._conn.execute(_UNSUMMARISED_INDEX)
+        self._conn.execute(_BODILESS_INDEX)
 
     def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
@@ -350,6 +373,8 @@ class StoreBase(_Base):
             if self._fts:
                 self._conn.execute("DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM _victims)")
             self._conn.execute("DELETE FROM messages WHERE message_id IN (SELECT message_id FROM _victims)")
+            if self._fts:
+                forget_deleted(self._conn)
             self._conn.execute("DROP TABLE _victims")
             for thread_id, account in touched:
                 self._mark_thread_departed_locked(thread_id, account)

@@ -112,17 +112,21 @@ class LabelsMixin(_Base):
             label
             for label in self._labels_query(
                 """
-                WITH base AS (
+                -- Counted once for every label. Counting inside the SELECT walked the whole account
+                -- again for each label (5s on a 1,000-label account); CROSS JOIN keeps the order.
+                WITH counts AS MATERIALIZED (
+                    SELECT ml.label_id AS label_id, COUNT(DISTINCT m.thread_id) AS threads
+                      FROM message_labels ml CROSS JOIN messages m ON m.message_id = ml.message_id
+                     WHERE m.account = ?
+                     GROUP BY ml.label_id
+                ),
+                base AS MATERIALIZED (
                     SELECT id, path FROM labels
                     WHERE id IN (SELECT label_id FROM label_sources WHERE account = ?)
-                       OR id IN (SELECT ml.label_id FROM message_labels ml
-                                 JOIN messages m ON m.message_id = ml.message_id
-                                 WHERE m.account = ?)
+                       OR id IN (SELECT label_id FROM counts)
                 )
                 SELECT l.id, l.name, l.parent_id, l.color, l.path,
-                       (SELECT COUNT(DISTINCT m.thread_id)
-                          FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
-                         WHERE ml.label_id = l.id AND m.account = ?) AS count,
+                       COALESCE((SELECT threads FROM counts WHERE label_id = l.id), 0) AS count,
                        -- Bento-only here: no Gmail source for this account, so applying it never
                        -- mirrors to Gmail (matches the _queue_relabel_locked mirror criterion).
                        (NOT EXISTS (SELECT 1 FROM label_sources s
@@ -139,7 +143,7 @@ class LabelsMixin(_Base):
                    OR EXISTS (SELECT 1 FROM base b WHERE b.path LIKE l.path || '/%')
                 ORDER BY l.path
                 """,
-                (address, address, address, address, address),
+                (address, address, address, address),
             )
             if label.path not in RESERVED_LABEL_PATHS
         ]

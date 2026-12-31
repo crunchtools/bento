@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import quote
 
+from ._search_index import ensure_rows, index_message
+
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -403,13 +405,8 @@ def _reindex(conn: sqlite3.Connection, message_id: str) -> None:
     """Bring the search index in step with one message, when this database has one."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'").fetchone() is None:
         return
-    conn.execute("DELETE FROM messages_fts WHERE message_id = ?", (message_id,))
-    conn.execute(
-        "INSERT INTO messages_fts (message_id, subject, from_name, from_address, to_line, body_text, snippet)"
-        " SELECT message_id, subject, from_name, from_address, to_line, body_text, snippet"
-        " FROM messages WHERE message_id = ?",
-        (message_id,),
-    )
+    ensure_rows(conn)
+    index_message(conn, message_id)
 
 
 def restore(conn: HistoryConnection, history_id: int) -> bool:

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from bento.emoji import reactions_to_list
 
 from ._constants import (
+    _ANY_AGE_IN_INBOX,
     _CHAT_PREVIEW_HIDDEN,
     _CHAT_SELF_ROW,
     _IN_INBOX,
@@ -172,7 +173,8 @@ class InboxMixin(_Base):
             where.append(f"thread_id NOT IN {_SNOOZED_NOW}")
             where.append(f"thread_id NOT IN {_REQUEST_THREADS}")  # requests stay out of the counts
         if since:
-            where.append("COALESCE(NULLIF(ts_utc, ''), received_at) >= ?")
+            recent = "COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+            where.append(f"({_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else recent)
             params.append(since)
         if accounts is not None:
             where.append("account IN (" + ",".join("?" for _ in accounts) + ")")
@@ -527,6 +529,51 @@ class InboxMixin(_Base):
             self._conn.execute("DELETE FROM _inbox_truth")
         return (added, removed)
 
+    def set_linkedin_places(self, account: str, places: dict[str, str]) -> tuple[int, int]:
+        """Follow where LinkedIn keeps each conversation: ``places`` is {thread_id: "inbox" or "away"} for those
+        LinkedIn itself just named. One archived there leaves the inbox, stamped like an archive in Bento so
+        that only a newer message or LinkedIn's own word brings it back; one moved back there returns. A change
+        Scott made in Bento wins while it is on its way and for ten minutes after, since what the tab
+        heard may predate it. An ad never enters the inbox. Returns (threads put back, threads put away)."""
+        moved = {"inbox": 0, "away": 0}
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.because("inbox read")
+            for thread_id, place in places.items():
+                here = self._conn.execute(
+                    "SELECT MAX(in_inbox) AS inside, MAX(archived_at) AS archived, MAX(chip = 'Sponsored') AS ad"
+                    " FROM messages WHERE thread_id = ? AND account = ? AND source = 'linkedin'",
+                    (thread_id, account),
+                ).fetchone()
+                settled = (
+                    not here["inside"] if place == "away" else here["inside"] or not here["archived"] or here["ad"]
+                )
+                if here["inside"] is None or settled:
+                    continue
+                his_own = self._conn.execute(
+                    "SELECT 1 FROM actions WHERE thread_id = ? AND action IN ('archive', 'unarchive', 'delete')"
+                    " AND (state IN ('queued', 'sent')"
+                    " OR (state = 'done' AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))",
+                    (thread_id,),
+                ).fetchone()
+                if his_own is not None:
+                    continue
+                self._conn.execute(
+                    "UPDATE messages SET in_inbox = ?, archived_at = ?, inbox_reason = ?, inbox_changed_at = ?"
+                    " WHERE thread_id = ? AND account = ? AND source = 'linkedin'",
+                    (
+                        int(place == "inbox"),
+                        "" if place == "inbox" else now,
+                        f"linkedin:{place}",
+                        now,
+                        thread_id,
+                        account,
+                    ),
+                )
+                moved[place] += 1
+            self._conn.commit()
+        return moved["inbox"], moved["away"]
+
     def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
         """Slack read-state from its own sidebar (the only source that knows it; the read-only web API
         does not expose unread on Enterprise Grid). ``rows`` is each sidebar conversation the scrape saw
@@ -729,7 +776,8 @@ class InboxMixin(_Base):
         ``label_id`` to list only threads with a message carrying that label,
         ``inbox_only`` to list only threads with a message in the inbox, ``since`` (an ISO
         timestamp) to list only threads whose latest message is at or after it (the sync
-        window), or ``accounts`` to list only threads belonging to one of those accounts (the
+        window, which a LinkedIn conversation in the inbox is let off), or ``accounts`` to list
+        only threads belonging to one of those accounts (the
         per-account and All-inboxes views). A snoozed thread is left out of the inbox until it is
         due. ``view`` "archived" lists threads out of the inbox that are not in Trash, Spam or
         Snoozed: what was archived, on any platform. An empty ``accounts`` list yields nothing."""
@@ -742,7 +790,8 @@ class InboxMixin(_Base):
             clauses += " AND m.source = ?"
             params.append(source)
         if since:
-            clauses += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+            recent = "COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+            clauses += f" AND (m.{_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else f" AND {recent}"
             params.append(since)
         if accounts is not None:
             clauses += " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
@@ -787,11 +836,10 @@ class InboxMixin(_Base):
                 " WHERE ml.label_id = ?)"
             )
             params.append(label_id)
-        params.append(limit)
         with self._lock:
             rows = self._conn.execute(
                 _THREAD_ROW_SELECT.format(clauses=clauses, tail="LIMIT ?"),
-                params,
+                [*params, *params, limit],
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
@@ -1032,25 +1080,25 @@ class InboxMixin(_Base):
         if upserts_only:
             inbox_filter = f" AND {_IN_INBOX} AND {_NOT_SNOOZED}"
             if window:
-                inbox_filter += " AND COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?"
+                inbox_filter += f" AND (m.{_ANY_AGE_IN_INBOX} OR COALESCE(NULLIF(m.ts_utc, ''), m.received_at) >= ?)"
                 params.append(window)
-        params.append(page + 1)  # +1 row probes whether another page follows; it is never returned
+        clauses = f" AND m.account IN ({account_ph}) AND {self._CHANGE_INSTANT} > ?{inbox_filter}"
         scan = (
             f"SELECT m.thread_id AS thread_id, {self._CHANGE_INSTANT} AS ci,"  # noqa: S608 -- fixed fragments; the only interpolations are placeholder lists and vetted SQL constants above
             " COALESCE(NULLIF(m.ts_utc, ''), m.received_at) AS activity,"
-            f" {_VISIBLE_THREAD} AS visible FROM messages m"
-            f" WHERE {_LATEST_ROW} AND m.account IN ({account_ph}) AND {self._CHANGE_INSTANT} > ?"
-            f"{inbox_filter} ORDER BY ci ASC, m.rowid ASC LIMIT ?"
+            f" {_VISIBLE_THREAD} AS visible, m.{_ANY_AGE_IN_INBOX} AS any_age FROM messages m"
+            f" WHERE {_LATEST_ROW.format(clauses=clauses)}{clauses} ORDER BY ci ASC, m.rowid ASC LIMIT ?"
         )
         with self._lock:
-            rows = self._conn.execute(scan, params).fetchall()
+            # The clauses stand twice in the scan. The +1 row probes whether another page follows; it is never returned.
+            rows = self._conn.execute(scan, [*params, *params, page + 1]).fetchall()
             has_more = len(rows) > page
             rows = rows[:page]
             upsert_ids: list[str] = []
             tombstones: list[str] = []
             for r in rows:
                 tid = str(r["thread_id"])
-                in_window = not window or str(r["activity"]) >= window
+                in_window = not window or bool(r["any_age"]) or str(r["activity"]) >= window
                 if r["visible"] and in_window:
                     upsert_ids.append(tid)
                 else:
@@ -1086,12 +1134,12 @@ class InboxMixin(_Base):
                 id_ph = ",".join("?" for _ in upsert_ids)
                 up_rows = self._conn.execute(
                     _THREAD_ROW_SELECT.format(clauses=f" AND m.thread_id IN ({id_ph})", tail=""),
-                    upsert_ids,
+                    [*upsert_ids, *upsert_ids],
                 ).fetchall()
                 upserts = self._rows_to_threadrows(up_rows)
         return upserts, tombstones, next_cursor
 
-    def search_threads(  # noqa: C901, PLR0912, PLR0915 -- search_threads assembles SQL across independent filter facets
+    def search_threads(  # noqa: C901, PLR0912 -- search_threads assembles SQL across independent filter facets
         self, q: str, accounts: list[str] | None = None, limit: int = 100, offset: int = 0
     ) -> list[ThreadRow]:
         """Full-text + operator search across ALL stored mail (every account and source), returned
@@ -1178,12 +1226,10 @@ class InboxMixin(_Base):
                 " JOIN labels l ON l.id = ml.label_id WHERE LOWER(l.path) LIKE ?)"
             )
             params.append("%" + sub + "%")
-        params.append(limit)
-        params.append(offset)
         with self._lock:
             rows = self._conn.execute(
                 _THREAD_ROW_SELECT.format(clauses=clauses, tail="LIMIT ? OFFSET ?"),
-                params,
+                [*params, *params, limit, offset],
             ).fetchall()
             return self._rows_to_threadrows(rows)
 

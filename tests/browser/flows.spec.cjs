@@ -383,6 +383,19 @@ test("flow 7: the detail view opens at phone width", async ({ page }) => {
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
 });
 
+// A toast keeps its box after it fades. At phone width that box sat over the reply buttons and took their taps.
+test("flow 7b: a toast that has faded takes no taps, and a showing one still does", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openList(page);
+  await page.evaluate(() => showToast("Archived 1 conversation"));
+  const alert = page.locator("#bento-toast .pf-v6-c-alert");
+  await expect(alert).toHaveCSS("pointer-events", "auto");
+  const gap = await alert.evaluate((a) => window.innerHeight - a.getBoundingClientRect().bottom);
+  expect(gap).toBeGreaterThanOrEqual(56); // clear of the reply buttons at the bottom edge
+  await page.evaluate(() => document.getElementById("bento-toast").classList.remove("is-shown"));
+  await expect(alert).toHaveCSS("pointer-events", "none");
+});
+
 // Helpers for the cross-source presentation flows (a2769). Open a thread by matching text in its row.
 async function openThreadMatching(page, re) {
   await openList(page);

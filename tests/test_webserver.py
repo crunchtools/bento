@@ -8,6 +8,7 @@ import copy
 import json
 import re
 import ssl
+import time
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -3095,3 +3096,39 @@ def test_a_slack_message_still_being_sent_is_not_stored(app: BentoApp) -> None:
     assert [str(row["message_id"]) for row in stored] == [f"slack:{int(now)}.939919"]
     # Other sources' ids have their own shapes.
     assert _post(app, "/api/ingest", batch | {"source": "messages", "messages": [rows[1]]})["stored"] == 1
+
+
+def test_only_the_long_poll_refusal_of_an_old_extension_is_held(
+    app: BentoApp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Held posts took all six of Chrome's connections, so the version check that would have updated the
+    # extension waited behind them and Bento collected nothing for eight minutes.
+    (tmp_path / "ext" / "manifest.json").write_text('{"version": "0.7.1"}', encoding="utf-8")
+    held: list[float] = []
+    monkeypatch.setattr("bento.webserver._dispatch.time.sleep", held.append)
+    for path in ("/api/ingest", "/api/diag", "/api/inbox-truth"):
+        assert app.handle("POST", path + "?v=0.7.0", None, b"{}").status == 426
+    assert held == []
+    assert app.handle("GET", "/api/sync/wait?v=0.7.0", None, b"").status == 426
+    assert held == [webserver.STALE_HOLD_SECONDS]
+
+
+def test_linkedin_conversation_archived_on_linkedin_leaves_the_inbox(app: BentoApp) -> None:
+    row = {
+        "source": "linkedin", "source_message_id": "Lc1_h", "source_thread_id": "c1", "from_name": "Milo Sandberg",
+        "to": "me", "chip": "DM", "subject": "hi", "snippet": "hi", "body_text": "hi", "ts": time.time(),
+    }  # fmt: skip
+    app._store.upsert_account("linkedin", "linkedin")
+    app._store.update_account(app._store.get_account("linkedin").id, status="approved", enabled=True)
+    app.handle("POST", "/api/ingest", None, json.dumps({"account": "linkedin", "messages": [row]}).encode())
+
+    def told(ids: list[str], places: object) -> list[str]:
+        body = {"account": "linkedin", "source": "linkedin", "ids": ids, "places": places, "removals": False}
+        assert json.loads(app.handle("POST", "/api/inbox-truth", None, json.dumps(body).encode()).body)["applied"]
+        listed = json.loads(app.handle("GET", "/api/threads?account=linkedin", None, b"").body)["threads"]
+        return [t["thread_id"] for t in listed]
+
+    assert told(["Lc1_h"], {"c1": "inbox"}) == ["linkedin:c1"]
+    assert told([], {"c1": "away"}) == []
+    assert told([], ["not a map"]) == []
+    assert told([], {"c1": "inbox"}) == ["linkedin:c1"]

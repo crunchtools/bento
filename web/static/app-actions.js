@@ -276,6 +276,14 @@
     return Object.assign({}, delta, { tombstones: { threads: left } });
   }
 
+  // What Delete does to this conversation: its source's control, named for the confirm.
+  function chatDelete(threadId) {
+    const source = threadId.split(":")[0];
+    const row = (allThreads || []).concat(searchResults || []).find(function (t) { return t && t.thread_id === threadId; });
+    const name = ((row && (row.title || row.subject)) || "").trim();
+    return bentoDeleteControl(source, bentoMirrorOn(source, appSettings), name);
+  }
+
   // ``opts`` lets a composite action (Move to = label + archive) override the toast text and add an
   // extra undo step (reverting the label) that gets the conversations whose archive was undone.
   function doThreadAction(action, threadIds, value, opts) {
@@ -283,6 +291,26 @@
     opts = opts || {};
     // The star button passes the desired state; the server wants an explicit verb.
     const verb = action === "star" ? (value ? "star" : "unstar") : action;
+    // A list row, swipe, key or the selection bar asks for Trash, which a LinkedIn chat (and a mirrored Messenger
+    // chat) doesn't have: theirs is "Delete chat", which can't be undone, so it goes through the same confirm as
+    // the open conversation's button, one chat at a time.
+    if (verb === "trash" && !opts.confirmLive) {
+      const chats = threadIds.filter(function (id) { return chatDelete(id).verb === "delete"; });
+      if (chats.length) {
+        const rest = threadIds.filter(function (id) { return chats.indexOf(id) < 0; });
+        if (rest.length) doThreadAction("trash", rest, value, opts);
+        if (chats.length > 1 || rest.length) {
+          showToast("Delete chats one at a time: open the chat and use Delete chat.", "danger");
+          return;
+        }
+        const del = chatDelete(chats[0]);
+        bentoConfirmDialog({
+          title: del.label, body: del.confirm, confirmLabel: del.label,
+          onConfirm: function () { doThreadAction(del.verb, chats, undefined, { confirmLive: true }); },
+        });
+        return;
+      }
+    }
     if (undoable) clearTimeout(undoable.timer); // the toast is this action's now; the last one stands
 
     const ids = threadIds.slice();

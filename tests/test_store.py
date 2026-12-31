@@ -2088,6 +2088,7 @@ def test_mail_given_up_on_is_asked_for_once_more_after_the_upgrade(tmp_path: Pat
         "worker@example.com", [IngestMessage(source="gmail", source_message_id="pics", source_thread_id=_THREAD_HEX)]
     )
     old._conn.execute("DROP TRIGGER history_deleted")  # which that version did not have either
+    old._conn.execute("DROP INDEX idx_messages_bodiless")
     old._conn.execute("ALTER TABLE messages DROP COLUMN files_only")  # as an earlier version left it
     old._conn.execute("UPDATE messages SET body_misses = ?", (_BODY_MISS_LIMIT,))
     old._conn.commit()
@@ -2205,6 +2206,21 @@ def test_ensure_first_message_rows_adds_the_thread_hex(store: Store) -> None:
     assert f"gmail:{_THREAD_HEX}" in worklist
     # Idempotent: a second pass adds nothing now the first message is held.
     assert store.ensure_first_message_rows() == 0
+
+
+def test_a_gmail_row_waiting_for_its_source_is_not_shown(store: Store) -> None:
+    # Added from its id alone, the row has only an ingest time. It must not count as a message, nor date
+    # an old thread as if it had just arrived (a2821). Once its source fills it in, it shows.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m3", _EML_MSG3)])
+    before = store.list_threads()[0]
+    assert store.ensure_first_message_rows() == 1
+    after = store.list_threads()[0]
+    assert (after.message_count, after.timestamp, after.from_name) == (1, before.timestamp, before.from_name)
+    detail = store.get_thread(f"gmail:{_THREAD_HEX}")
+    assert (detail.message_count, len(detail.messages)) == (1, 1)
+    assert store.set_message_body(f"gmail:{_THREAD_HEX}", _EML_MSG1) is True
+    assert store.list_threads()[0].message_count == 2
+    assert len(store.get_thread(f"gmail:{_THREAD_HEX}").messages) == 2
 
 
 def test_ensure_first_message_rows_skips_threads_that_hold_their_first(store: Store) -> None:
@@ -2863,6 +2879,41 @@ def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> No
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
 
 
+def test_a_row_drawn_before_a_label_change_does_not_undo_it(store: Store) -> None:
+    ids = _label_truth_setup(store)
+    store.set_message_labels("gmail:m3", [ids["Customers/Acme"]], [])  # queues a relabel
+    store.sync_message_source_labels("gmail:m3", "gmail", [])
+    assert "Customers/Acme" in _paths_on(store, "gmail:m3")
+    [action] = store.pending_actions(_RH)
+    store.complete_action(action["id"], ok=True)
+    store.sync_message_source_labels("gmail:m3", "gmail", [])  # done just now: still guarded
+    assert "Customers/Acme" in _paths_on(store, "gmail:m3")
+    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    store._conn.commit()
+    store.sync_message_source_labels("gmail:m3", "gmail", [])
+    assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
+
+
+def test_a_row_drawn_before_a_gmail_read_mark_does_not_undo_it(store: Store) -> None:
+    drawn = replace(_gmail_eml_msg("m1", _EML_MSG1), unread=True)
+    store.upsert_messages(_RH, [drawn])
+
+    def unread() -> int:
+        return int(store._conn.execute("SELECT unread FROM messages WHERE message_id = 'gmail:m1'").fetchone()[0])
+
+    assert unread() == 1
+    thread_id = store._conn.execute("SELECT thread_id FROM messages WHERE message_id = 'gmail:m1'").fetchone()[0]
+    store.perform_action("read", thread_id)
+    store.upsert_messages(_RH, [drawn])
+    assert unread() == 0
+    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = ?", (long_ago,))
+    store._conn.commit()
+    store.upsert_messages(_RH, [drawn])
+    assert unread() == 1
+
+
 def test_gmail_labels_to_learn_caps_and_rotates(store: Store) -> None:
     from bento.store import GMAIL_LABEL_LEARN_MAX
 
@@ -3116,6 +3167,27 @@ def test_sync_delta_window_excludes_old_inbox_threads_from_upserts(store: Store)
     up, tomb, _ = store.sync_delta(_EPOCH, accounts, window="2023-01-01T00:00:00+00:00")
     assert [t.thread_id for t in up] == [fresh]
     assert stale in tomb
+
+
+@pytest.mark.parametrize(("source", "shown"), [("linkedin", True), ("messenger", False)])
+def test_an_old_conversation_in_the_inbox_shows_on_linkedin_only(store: Store, source: str, shown: bool) -> None:
+    accounts, window = ["you@example.com"], "2023-01-01T00:00:00+00:00"
+    old = _inbox(store, "OLD")
+    archived = _inbox(store, "ARCHIVED")
+    store._conn.execute(
+        "UPDATE messages SET source = ?, ts_utc = '2020-01-01T00:00:00+00:00',"
+        " received_at = '2020-01-01T00:00:00+00:00', in_inbox = (thread_id = ?)",
+        (source, old),
+    )
+    store._conn.commit()
+    want = [old] if shown else []
+    assert [t.thread_id for t in store.list_threads(inbox_only=True, since=window, accounts=accounts)] == want
+    assert store.count_threads(inbox_only=True, since=window, accounts=accounts) == len(want)
+    assert store.list_threads(since=window, accounts=accounts) == []
+    for reset in (True, False):
+        up, tomb, _ = store.sync_delta(_EPOCH, accounts, window=window, upserts_only=reset)
+        assert [t.thread_id for t in up] == want
+        assert (archived in tomb) is not reset
 
 
 def test_sync_delta_snoozed_thread_is_a_tombstone_not_an_upsert(store: Store) -> None:
@@ -4334,3 +4406,75 @@ def test_older_linkedin_messages_collected_later_arrive_read_and_stay_out_of_the
     assert (thread.message_count, thread.unread) == (21, False)
     inbox = store._conn.execute("SELECT COUNT(*) FROM messages WHERE in_inbox = 1").fetchone()[0]
     assert inbox == 0
+
+
+def _linkedin_in_inbox(store: Store, chip: str = "DM") -> None:
+    line = IngestMessage(
+        source="linkedin", source_message_id="Lc1_h", source_thread_id="c1", from_name="Milo Sandberg", to="me",
+        chip=chip, subject="hi", snippet="hi", body_text="hi", ts=1_700_000_000.0,
+    )  # fmt: skip
+    store.upsert_messages("linkedin", [line])
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+
+
+def _linkedin_is_in_inbox(store: Store) -> bool:
+    return bool(store._conn.execute("SELECT MAX(in_inbox) FROM messages").fetchone()[0])
+
+
+def test_linkedin_conversation_archived_on_linkedin_leaves_the_inbox_and_comes_back(store: Store) -> None:
+    _linkedin_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "away"}) == (0, 1)
+    assert not _linkedin_is_in_inbox(store)
+    # Another tab still holds the old list: repeating it must not bring the conversation back.
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox", "linkedin:unknown": "away"}) == (0, 0)
+
+
+def test_linkedin_place_never_undoes_a_fresh_change_made_in_bento(store: Store) -> None:
+    _linkedin_in_inbox(store)
+    action = store.perform_action("archive", "linkedin:c1")
+    assert action is not None
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # still on its way
+    store._conn.execute("UPDATE actions SET state = 'done'")
+    store._conn.commit()
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # only just done
+    store._conn.execute("UPDATE actions SET updated_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+
+
+def test_linkedin_place_never_puts_an_ad_in_the_inbox(store: Store) -> None:
+    _linkedin_in_inbox(store, chip="Sponsored")
+    store._conn.execute("UPDATE messages SET in_inbox = 0, archived_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)
+    assert not _linkedin_is_in_inbox(store)
+
+
+def test_linkedin_conversation_missing_from_a_partial_list_stays_in_the_inbox(store: Store) -> None:
+    _linkedin_in_inbox(store)
+    store.set_inbox_truth("linkedin", "linkedin", {"Lother_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert store.set_linkedin_places("linkedin", {"linkedin:other": "inbox"}) == (0, 0)
+    assert _linkedin_is_in_inbox(store)
+
+
+def test_linkedin_conversation_from_years_ago_that_linkedin_never_archived_comes_back(store: Store) -> None:
+    # Bento called the archive done when the page only moved on. LinkedIn kept it in Other, and its last line is years
+    # old, so the archive stamp outranked every list it was in.
+    line = IngestMessage(
+        source="linkedin", source_message_id="Lc1_h", source_thread_id="c1", from_name="Milo Sandberg", to="me",
+        chip="Other", subject="hi", snippet="hi", body_text="hi", ts=1_458_000_000.0,
+    )  # fmt: skip
+    store.upsert_messages("linkedin", [line])
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    store.set_inbox_truth("linkedin", "linkedin", {"Lc1_h"}, floor="2020-01-01T00:00:00", remove=False)
+    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
+    assert [t.thread_id for t in store.list_threads(inbox_only=True)] == ["linkedin:c1"]

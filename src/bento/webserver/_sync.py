@@ -326,6 +326,15 @@ class SyncMixin(_Base):
         )
         return _json(200, {"applied": True, "set": result.get("set", 0), "cleared": len(cleared)}, origin)
 
+    def _linkedin_places(self, account: str, raw_places: object) -> None:
+        """Follow the conversations a LinkedIn tab says were archived, or moved back to the inbox, on LinkedIn."""
+        if not isinstance(raw_places, dict):
+            return
+        places = {f"linkedin:{cid}": place for cid, place in raw_places.items() if place in ("inbox", "away")}
+        back, out = self._store.set_linkedin_places(account, places)
+        if back or out:
+            log.info("linkedin places %s: %d back in the inbox, %d put away", account, back, out)
+
     def _inbox_truth(self, origin: str | None, body: bytes) -> Response:  # noqa: C901, PLR0911 -- one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, messenger inbox sweep, messenger requests reconcile), each an early return
         """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
         confirms the rendered search really is in:inbox, pages to the window edge, and posts every
@@ -368,6 +377,8 @@ class SyncMixin(_Base):
             guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
             if guard is not None:
                 return guard
+        if source == "linkedin":
+            self._linkedin_places(account, parsed.get("places"))
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
         seen = {f"{source}:{i}" for i in ids}

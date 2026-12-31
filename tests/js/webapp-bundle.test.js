@@ -15,7 +15,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { sendTrouble, pendingToShow } = require("../../web/static/app.js");
+const { sendTrouble, pendingToShow, deleteControl } = require("../../web/static/app.js");
 
 const STATIC_DIR = path.join(__dirname, "..", "..", "web", "static");
 
@@ -137,4 +137,29 @@ test("a chat reply that fails while its bubble is showing: the button says what 
     assert.ok(words(detailContent).includes("Sending…")); // on its way again, with nothing to press twice
     assert.deepEqual(all(detailContent).filter((n) => n.tag === "button"), []);
   }
+});
+
+test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's Delete chat, never Trash", () => {
+  // The page's own action code, run with stand-ins for the list and the confirm; the actions it goes on to take
+  // are caught instead of run.
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("  function chatDelete"), source.indexOf("  // ---- Keyboard shortcuts"));
+  const seen = { asked: [], acted: [], toasts: [] };
+  const ctx = vm.createContext({
+    allThreads: [{ thread_id: "linkedin:2-a==", title: "Ann" }], searchResults: [], appSettings: {},
+    bentoDeleteControl: deleteControl, bentoMirrorOn: () => true,
+    bentoConfirmDialog: (opts) => seen.asked.push(opts),
+    showToast: (text) => seen.toasts.push(text), seen: seen,
+  });
+  vm.runInContext(code + "\nthis.act = doThreadAction;" +
+    "\ndoThreadAction = function (verb, ids, value, opts) { seen.acted.push([verb, ids, !!(opts && opts.confirmLive)]); };", ctx);
+  ctx.act("trash", ["linkedin:2-a=="]);
+  assert.equal(seen.acted.length, 0, "nothing sent until the red button");
+  assert.match(seen.asked[0].body, /Ann in LinkedIn/);
+  seen.asked[0].onConfirm();
+  assert.deepEqual(seen.acted.at(-1), ["delete", ["linkedin:2-a=="], true]);
+  // A mail beside a chat: the mail is trashed and the chat is left for its own Delete chat.
+  ctx.act("trash", ["gmail:1", "linkedin:2-a=="]);
+  assert.deepEqual([seen.acted.at(-1), seen.asked.length], [["trash", ["gmail:1"], false], 1]);
+  assert.match(seen.toasts.at(-1), /one at a time/);
 });

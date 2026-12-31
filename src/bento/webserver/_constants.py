@@ -8,7 +8,7 @@ from datetime import timedelta
 
 log = logging.getLogger("bento.server")
 
-# How long to hold a stale (outdated) extension request before answering 426. An orphaned content
+# How long to hold a stale (outdated) extension long-poll before answering 426. An orphaned content
 # script from an outdated tab can't self-upgrade, so it re-polls the instant it's refused -- ~100
 # requests in three minutes. Making the refusal take a minute turns that spin into one slow request.
 STALE_HOLD_SECONDS = 60.0

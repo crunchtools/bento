@@ -1135,10 +1135,15 @@ body { margin: 0; }
 }
 .bento-toast.is-shown { opacity: 1; transform: translateY(0); }
 .bento-toast .pf-v6-c-alert {
-  pointer-events: auto;
   max-inline-size: 30rem;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
   background: var(--pf-t--global--background--color--primary--default, #fff);
+}
+/* Only a toast that is showing takes taps: a faded one still covers Reply all and Forward on a phone. */
+.bento-toast.is-shown .pf-v6-c-alert { pointer-events: auto; }
+/* On a phone the reply buttons and message box sit at the bottom edge, so the toast shows above them. */
+@media (max-width: 47.99rem) {
+  .bento-toast { inset-block-end: 4rem; }
 }
 
 /* ===== Inbox category tabs ========================================================== */

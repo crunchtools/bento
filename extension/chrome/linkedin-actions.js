@@ -205,9 +205,11 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
 
   // LinkedIn opened something else instead, and doesn't list this conversation: it is no longer there.
   function gone(cid) {
-    var others = page.conversations();
-    return !!page.openConvId() && page.openConvId() !== cid && others.length > 0
-      && !others.some(function (c) { return c.id === cid; });
+    return !!page.openConvId() && page.openConvId() !== cid && page.conversations().length > 0 && !page.knows(cid);
+  }
+
+  function archived(cid) {
+    return page.conversations().some(function (c) { return c.id === cid && (c.categories || []).indexOf("ARCHIVE") >= 0; });
   }
 
   // Resolves whether what ``check`` finds is still so once the page has had time to save it.
@@ -480,10 +482,12 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   function menu(action) {
     var cid = bentoLiCidOf(action.thread_id);
     var verb = action.action;
-    // Whether the page shows it has happened. An archived or deleted conversation usually leaves the pane.
+    var before = page.changeCount();
+    // Whether the page shows a mark has happened.
     function happened() {
-      if (page.openConvId() !== cid) return Promise.resolve(verb !== "mute" && verb !== "unmute");
-      if (verb === "delete") return Promise.resolve(false);
+      if (page.openConvId() !== cid) {
+        return Promise.resolve(verb === "unread" && page.conversations().some(function (c) { return c.id === cid && c.unread; }));
+      }
       return menuItems(cid).then(function (items) {
         closeMenu(cid);
         return bentoLiMenuChoice(verb, items.map(Bento.text)).done;
@@ -492,11 +496,20 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
     return menuItems(cid).then(function (items) {
       var choice = bentoLiMenuChoice(verb, items.map(Bento.text));
       if (choice.done || choice.index < 0) closeMenu(cid);
+      // The menu can still offer "Archive" on one that LinkedIn itself says is archived.
+      if (choice.done && verb === "unarchive" && archived(cid)) return fail("LinkedIn's menu doesn't offer that on this conversation");
       if (choice.done) return DONE;
       if (choice.index < 0) return fail("LinkedIn's menu doesn't offer that on this conversation");
       items[choice.index].click();
       return (verb === "delete" ? confirmDelete() : Promise.resolve(true)).then(function (agreed) {
         if (!agreed) return fail("LinkedIn's delete question wasn't what Bento expected; nothing was deleted");
+        // The page moves on to another conversation whether or not LinkedIn took it: only LinkedIn's own yes counts.
+        if (verb === "archive" || verb === "unarchive" || verb === "delete") {
+          return until(SEND_CONFIRM_MS, function () { return page.accepted(verb, cid, before); }).then(function (yes) {
+            if (yes && verb === "delete") page.forget(cid);
+            return yes ? DONE : fail("LinkedIn didn't confirm it; check LinkedIn");
+          });
+        }
         return wait(3 * STEP_MS).then(happened).then(function (yes) {
           return yes || wait(5 * STEP_MS).then(happened);
         }).then(function (yes) { return yes && saved(happened); }).then(function (yes) { return yes ? DONE : fail("LinkedIn didn't show that it was done"); });
@@ -527,11 +540,10 @@ function bentoLiWalkPlan(convs, rows, marks, misses, cutoff) {
   // ---- What the worker asks ------------------------------------------------------------------------------------
   function run(job, cid) {
     if (!showing(cid)) {
-      // It never came up, so nothing was done. Archiving or deleting one that is no longer there is done already;
-      // anything else in it can't be. If it may only be slow, an action is tried again.
+      // It never came up, so nothing was done, and not finding it doesn't prove it was archived or deleted before.
+      // If it may only be slow, an action is tried again.
       if (job.draft) return fail("the conversation didn't open in LinkedIn; not sent");
       if (!gone(cid)) return later("waiting for the conversation to open in LinkedIn");
-      if (job.action.action === "archive" || job.action.action === "delete") return DONE;
       return fail("that conversation is no longer in LinkedIn");
     }
     if (job.draft) return send(job.draft);

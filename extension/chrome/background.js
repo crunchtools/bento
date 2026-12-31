@@ -209,7 +209,9 @@ chrome.runtime.onMessage.addListener(function (message) {
       // A Messenger /requests/ walk's {cid: 'request'|'spam'} map (a2795 M22): the server sets each class and,
       // on a complete both-tab walk, clears the flag on any thread no longer in Requests. Forwarded when present.
       request_classes:
-        message.request_classes && typeof message.request_classes === "object" ? message.request_classes : undefined
+        message.request_classes && typeof message.request_classes === "object" ? message.request_classes : undefined,
+      // Where LinkedIn now keeps the conversations that moved: {id: 'inbox'|'away'}. Forwarded when present.
+      places: message.places && typeof message.places === "object" ? message.places : undefined
     })
   }).catch(function (err) {
     console.warn("Bento: inbox-truth relay failed", err);

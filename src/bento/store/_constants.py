@@ -186,11 +186,17 @@ _WOKE_AT = (
 
 #: Shared SQL idioms over the latest-message row ``m`` of a thread, so the change feed defines "a
 #: thread's newest message" and "is this thread in the inbox" exactly once.
+#: ``{clauses}`` takes the query's own conditions on ``m``. They narrow the threads first and the newest row is
+#: picked once per thread: picking it for every message sorts a long chat once per message in it.
 _LATEST_ROW = (
-    "m.rowid = (SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id"
+    "m.rowid IN (SELECT (SELECT c.rowid FROM messages c WHERE c.thread_id = t.thread_id"
     " ORDER BY COALESCE(NULLIF(c.ts_utc, ''), c.received_at) DESC, c.rowid DESC LIMIT 1)"
+    " FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t)"
 )
 _IN_INBOX = "m.thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
+#: LinkedIn keeps a conversation in its inbox for years, and Bento's copy has to match it, so the sync window
+#: doesn't hide one there. Messenger's window stays: hundreds of old chats sit in its inbox.
+_ANY_AGE_IN_INBOX = "source = 'linkedin'"
 _NOT_SNOOZED = f"m.thread_id NOT IN {_SNOOZED_NOW}"
 #: Threads a Messenger message-request/spam classification keeps out of the inbox and the unread counts
 #: (both kinds hidden from the inbox). The two kinds split across views: "You may know" requests show in the
@@ -216,6 +222,7 @@ _CHAT_SELF_ROW = (
 # to the hour, so a repeat within it is the same line. A group's preview starts with the sender ("Alex: hi") and
 # may be cut short: 40 characters settle it.
 # LinkedIn (a2820): hidden by a message at or after its time, or the same snippet within an hour of it.
+# Gmail (a2821): a row known only by its id is hidden beside real messages until its source fills it in.
 _CHAT_PREVIEW_HIDDEN = (
     " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%' OR message_id LIKE 'linkedin:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
@@ -231,13 +238,16 @@ _CHAT_PREVIEW_HIDDEN = (
     " OR (mb.message_id LIKE 'linkedin:M%'"
     " AND (COALESCE(julianday(mb.ts_utc) >= julianday(messages.ts_utc), 0)"
     " OR (mb.snippet = messages.snippet"
-    " AND COALESCE(ABS(julianday(mb.ts_utc) - julianday(messages.ts_utc)) <= 1.0 / 24, 0))))))) "
+    " AND COALESCE(ABS(julianday(mb.ts_utc) - julianday(messages.ts_utc)) <= 1.0 / 24, 0)))))))"
+    " AND NOT (source = 'gmail' AND ts_utc = '' AND from_address = '' AND subject = '' AND body_text = ''"
+    " AND EXISTS (SELECT 1 FROM messages fb WHERE fb.thread_id = messages.thread_id AND fb.ts_utc <> '')) "
 )
 
 # One row per thread (its latest message's fields plus derived title/count/unread/starred), newest
 # first. Shared by list_threads (the folder/label views) and search_threads (full-text search) so the
 # two can never drift in row shape. ``{clauses}`` takes extra AND-conditions on the latest-message
-# row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound.
+# row ``m``; ``{tail}`` takes the LIMIT (and OFFSET, for paged search). Values are always bound, and the
+# clauses' values twice: they stand once where the threads are chosen and once on the row (see _LATEST_ROW).
 _THREAD_ROW_SELECT = """
 SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
        m.subject, m.date_raw, m.snippet, m.received_at, m.reactions, m.chip, m.request, m.e2ee,
@@ -278,8 +288,8 @@ SELECT m.thread_id, m.source, m.account, m.from_name, m.from_address,
            WHERE c2.thread_id = m.thread_id AND l2.path = 'Starred'
        ) AS starred
 FROM messages m
-WHERE m.rowid = (
-    SELECT c.rowid FROM messages c WHERE c.thread_id = m.thread_id
+WHERE m.rowid IN (SELECT (
+    SELECT c.rowid FROM messages c WHERE c.thread_id = t.thread_id
     -- Pick the thread's representative row by time, but DEMOTE a coarse Messenger list-summary row (its time
     -- came from an Nd/Nw/Ny or weekday/date age label, with no clock) when the thread also holds a PRECISE
     -- row (a real bubble with a clock, or an Nm/Nh preview): a coarse "1w" placeholder must not override a
@@ -291,12 +301,15 @@ WHERE m.rowid = (
                 AND EXISTS (SELECT 1 FROM messages p WHERE p.thread_id = c.thread_id
                             AND NOT (p.source = 'messenger' AND p.date_raw <> '' AND p.date_raw NOT LIKE '%:%'
                                      AND NOT (p.date_raw GLOB '[0-9]*m' OR p.date_raw GLOB '[0-9]*h')))
+           THEN ''
+           -- A Gmail row still waiting for its source has no time of its own (see _CHAT_PREVIEW_HIDDEN).
+           WHEN c.source = 'gmail' AND c.ts_utc = '' AND c.from_address = '' AND c.subject = '' AND c.body_text = ''
            THEN '' ELSE COALESCE(NULLIF(c.ts_utc, ''), c.received_at) END DESC,
       -- At the same time the message itself outranks the list row previewing it: only the message knows its
       -- sender when the row was made from an open chat, whose preview has no "You: " (a2825).
       c.message_id LIKE 'messenger:L%' ASC,
       c.rowid DESC LIMIT 1
-){clauses}
+) FROM (SELECT DISTINCT m.thread_id FROM messages m WHERE 1{clauses}) t){clauses}
 ORDER BY timestamp DESC, m.rowid DESC
 {tail}
 """.replace("{preview_hidden}", _CHAT_PREVIEW_HIDDEN)
@@ -486,4 +499,21 @@ _ENUM_PENDING_SQL_ACCOUNT = (
     " WHERE source = 'gmail' AND account = ? AND thread_id NOT IN"
     " (SELECT thread_id FROM enum_attempts WHERE tried_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days'))"
     " GROUP BY thread_id HAVING want > have ORDER BY recent DESC, thread_id LIMIT ?"
+)
+
+# A Gmail message still missing its text, whose accounts are asked for on every pass. Same words in both, as below.
+_BODILESS = "source = 'gmail' AND files_only = 0 AND TRIM(COALESCE(body_text, '')) = ''"
+_BODILESS_INDEX = "CREATE INDEX IF NOT EXISTS idx_messages_bodiless ON messages(account) WHERE " + _BODILESS
+_BODILESS_ACCOUNTS_SQL = "SELECT DISTINCT account FROM messages WHERE " + _BODILESS + " AND account <> ''"  # noqa: S608
+
+# A message with a body and no summary yet. The index and the query must say it in the same words, or SQLite reads the
+# whole table instead.
+_UNSUMMARISED = "TRIM(COALESCE(body_text, '')) <> '' AND TRIM(COALESCE(summary, '')) = ''"
+_UNSUMMARISED_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_messages_unsummarised ON messages(message_id) WHERE " + _UNSUMMARISED
+)
+_UNSUMMARISED_SQL = (
+    "SELECT message_id, account, subject, body_text FROM messages WHERE "  # noqa: S608 -- both halves are constants
+    + _UNSUMMARISED
+    + " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC LIMIT ?"
 )
