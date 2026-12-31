@@ -1,0 +1,2 @@
+Fixed
+The per-account "Mirror archive & read" toggle (for Google Messages and Messenger) now renders again: it had been calling helper functions by names that only resolve in the test harness, not in the browser, so opening those accounts' settings threw instead of showing the toggle. A new test loads the whole web app the way the browser does and runs the settings controls, so this class of slip is caught before it ships.

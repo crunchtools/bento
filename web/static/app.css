@@ -794,6 +794,7 @@ body { margin: 0; }
 .bento-account-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.6rem;
 }
 /* The row's main body is a button that opens the per-account detail. */
@@ -874,30 +875,28 @@ body { margin: 0; }
 .bento-newsletter-sender { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.5rem; font-size: 0.8rem;
   color: var(--pf-t--global--text--color--subtle, #6a6e73); }
 
-/* --- Settings → Connectors (read-only dashboard). --- */
-.bento-connectors { display: flex; flex-direction: column; gap: 0.3rem; }
-.bento-connectors__heading {
-  font-size: 0.85rem;
-  font-weight: 600;
-  margin-block: 0.5rem 0.1rem;
-}
-.bento-connectors__row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.35rem;
-  font-size: 0.85rem;
-}
-.bento-connectors__name { font-weight: 600; }
-.bento-connectors__key {
-  flex: 0 0 6rem;
+/* --- Per-account live health, folded into each Accounts row and the account dialog (a2863). --- */
+/* Full-width below the row's name+toggle line (the row is flex-wrap), so an account is one box. */
+.bento-account-health { flex: 1 1 100%; display: flex; flex-direction: column; gap: 0.25rem; }
+.bento-account-health p { margin: 0; }
+.bento-account-health__line {
+  font-size: 0.8rem;
   color: var(--pf-t--global--text--color--subtle, #6a6e73);
 }
-.bento-connectors__actions {
+/* Quiet = overdue; error = failing. Warning / danger text so a struggling account stands out. */
+.bento-account-health__quiet {
+  font-size: 0.8rem;
+  color: var(--pf-t--global--color--status--warning--default, #b98412);
+}
+.bento-account-health__error {
+  font-size: 0.8rem;
+  color: var(--pf-t--global--color--status--danger--default, #c9190b);
+}
+.bento-account-health__controls {
   display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  margin-block-start: 0.6rem;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-block-start: 0.15rem;
 }
 
 /* Inert placeholder fieldset: fields with no backend yet, shown dimmed. */

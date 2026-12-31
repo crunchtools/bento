@@ -446,6 +446,40 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
 });
 
+// a2863 (Scott's call): Settings is ONE Accounts list, each account a self-contained box carrying its own
+// live health — signed in, tab state, last sync — with the nudge controls. The old standalone Connectors
+// and Source health sections are gone, and the per-account dialog shows the SAME status at the top.
+test("flow 9c: each account box shows its live health; Connectors/Source health sections are gone", async ({ page }) => {
+  await openList(page);
+  await page.locator("#settings-btn").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(false);
+
+  // The two standalone sections are gone: no fieldset legend names them anymore.
+  await expect(page.locator("#settings-view legend", { hasText: /^Connectors$/ })).toHaveCount(0);
+  await expect(page.locator("#settings-view legend", { hasText: /^Source health$/ })).toHaveCount(0);
+
+  // The Gmail account's own box carries its live status (seeded: signed in, tab awake, a recent sync).
+  const gmailRow = page
+    .locator("#settings-view .bento-account-row")
+    .filter({ has: page.locator(".bento-account-row__title", { hasText: /^Test$/ }) });
+  await expect(gmailRow.locator(".bento-account-health")).toContainText("Signed in: yes");
+  await expect(gmailRow.locator(".bento-account-health")).toContainText("open and awake");
+  await expect(gmailRow.locator(".bento-account-health")).toContainText("Last synced");
+  await expect(gmailRow.locator(".bento-account-health")).not.toContainText("never");
+  // The nudge controls are reachable from the row (descriptor-driven, never a source name).
+  await expect(gmailRow.locator('.bento-account-health__controls button', { hasText: /^Read now$/ })).toHaveCount(1);
+
+  // The dialog shows the SAME status at the top, under a "Status" legend.
+  await gmailRow.locator(".bento-account-row__open").click();
+  await expect.poll(() => hidden(page, "#account-detail-view")).toBe(false);
+  await expect(page.locator("#account-detail-form legend", { hasText: /^Status$/ })).toHaveCount(1);
+  await expect(page.locator("#account-detail-form .bento-account-health")).toContainText("Signed in: yes");
+  await page.locator("#account-detail-back").click();
+  await expect.poll(() => hidden(page, "#account-detail-view")).toBe(true);
+  await page.locator("#settings-back").click();
+  await expect.poll(() => hidden(page, "#settings-view")).toBe(true);
+});
+
 // a2849 S10/D3: a new message to Google Messages now goes through a recipient picker (requires_picker), so
 // the Messages account is a selectable From -- no longer greyed "read-only" -- and choosing it turns To into a
 // picker over known conversations. The old "read-only, can't send" greying is gone.
