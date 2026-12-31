@@ -76,6 +76,9 @@ class SyncMixin(_Base):
         self._sweep_requested = None
         open_messages = self._messages_open_requested
         self._messages_open_requested = ""
+        # One-shot source controls the web UI parked (S9b): the content script relays each to the worker.
+        controls = self._pending_controls
+        self._pending_controls = []
         return _json(
             200,
             {
@@ -83,6 +86,7 @@ class SyncMixin(_Base):
                 "reload": reload_needed,
                 "sweep": sweep,
                 "open_messages": open_messages,
+                "control": controls,
                 "boot_id": self._boot_id,
             },
         )

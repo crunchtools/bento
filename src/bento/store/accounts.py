@@ -140,6 +140,18 @@ class AccountsMixin(_Base):
             ).fetchone()
         return None if row is None else self._row_to_account(row)
 
+    def get_account_by_id(self, account_id: int) -> Account | None:
+        """The account with this primary-key id, or None if there is no such account. Used by the
+        web-UI source controls, which address an account by its id."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, kind, address, display_name, color, enabled, lookback_days, default_tab,"
+                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at, url"
+                " FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_account(row)
+
     def effective_lookback_days(self, address: str, default_days: int) -> int:
         """The window (in days) that governs an account: its own lookback_days override when set,
         else ``default_days`` (the global sync_window_days). 0 means all mail."""

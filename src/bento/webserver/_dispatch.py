@@ -86,6 +86,7 @@ class AppBase(_Base):
         # on demand, instead of waiting for the alarm or a toolbar click.
         self._sweep_requested = None
         self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
+        self._pending_controls: list[dict[str, object]] = []  # one-shot controls for the extension (S9b)
         # {version: last_seen_iso} for every extension build that has called in, so Settings can
         # show stale copies still polling and the gate can refuse them.
         self._ext_versions_seen = {}
@@ -314,6 +315,9 @@ class AppBase(_Base):
             return self._nugget_action(path[len("/api/nuggets/") :], origin)
         if path.startswith("/api/drafts/"):
             return self._draft_action(path[len("/api/drafts/") :], origin, body)
+        if path.startswith("/api/sources/") and path.endswith("/control"):
+            account_id = path[len("/api/sources/") : -len("/control")]
+            return self._api_sources_control(account_id, origin, body)
         return _json(404, {"error": "not found"})
 
     def _draft_action(self, rest: str, origin: str | None, body: bytes) -> Response:

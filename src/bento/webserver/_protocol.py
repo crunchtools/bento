@@ -51,6 +51,7 @@ class _AppState:
     _drain_on_connect: bool
     _sweep_requested: dict[str, object] | None
     _messages_open_requested: str
+    _pending_controls: list[dict[str, object]]
     _ext_versions_seen: dict[str, str]
     _ext_current_version: str
     _ext_current_checkin: str | None
@@ -203,6 +204,8 @@ class _AppMethods(Protocol):
     def _api_sources_health(self) -> Response: ...
 
     def _api_sources_health_report(self, origin: str | None, body: bytes) -> Response: ...
+
+    def _api_sources_control(self, account_id: str, origin: str | None, body: bytes) -> Response: ...
 
     def _static(self, rel: str) -> Response: ...
 

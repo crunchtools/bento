@@ -191,6 +191,9 @@ def test_view_carries_no_extra_free_text(app: BentoApp) -> None:
         "last_read_at",
         "last_stored_at",
         "last_error",
+        "open_attempts",
+        "open_state",
+        "next_open_at",
         "quiet",
         "queued",
         "held",
@@ -266,3 +269,111 @@ def test_inbox_truth_stamps_a_read_that_stores_nothing(app: BentoApp) -> None:
     row = _health_row(app, "you@example.com")
     assert row["last_read_at"]
     assert row["last_stored_at"] == ""
+
+
+# ---- open bookkeeping on the report (a2849 S9b-srv) ---------------------------------------------
+
+
+def test_report_carries_open_bookkeeping(app: BentoApp) -> None:
+    # A report folds its auto-open state into the same (driver, url_key) row that carries tab state,
+    # and the view surfaces all three columns.
+    report = {
+        "driver": "gmail",
+        "url_key": _GMAIL_URL,
+        "account": "you@example.com",
+        "tab_state": "absent",
+        "open_attempts": 3,
+        "open_state": "waiting",
+        "next_open_at": "2026-12-31T00:05:00+00:00",
+    }
+    assert app.handle("POST", "/api/sources/health", None, json.dumps(report).encode()).status == 200
+    row = _health_row(app, "you@example.com")
+    assert row["open_attempts"] == 3
+    assert row["open_state"] == "waiting"
+    assert row["next_open_at"] == "2026-12-31T00:05:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"driver": "gmail", "url_key": _GMAIL_URL, "open_state": "whatever"},  # not a known open state
+        {"driver": "gmail", "url_key": _GMAIL_URL, "open_attempts": -1},  # a count is never negative
+        {"driver": "gmail", "url_key": _GMAIL_URL, "open_attempts": True},  # a bool is not an int here
+        {"driver": "gmail", "url_key": _GMAIL_URL, "next_open_at": 5},  # not a string
+        {"driver": "gmail", "url_key": _GMAIL_URL, "next_open_at": "x" * 50},  # beyond the cap
+    ],
+)
+def test_bad_open_bookkeeping_is_rejected(app: BentoApp, bad: dict) -> None:
+    assert app.handle("POST", "/api/sources/health", None, json.dumps(bad).encode()).status == 400
+    assert json.loads(app.handle("GET", "/api/sources/health", None, b"").body)["health"] == []
+
+
+# ---- the control endpoint and its one-shot (a2849 S9b-srv) --------------------------------------
+
+
+def _control(app: BentoApp, account_id: object, action: str) -> object:
+    return app.handle("POST", f"/api/sources/{account_id}/control", None, json.dumps({"action": action}).encode())
+
+
+def _wait(app: BentoApp) -> dict:
+    # Answer the long-poll at once instead of parking it, matching how the sync-wait tests drive it.
+    app._drain_on_connect = True
+    return json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+
+
+def test_allowed_control_parks_a_one_shot(app: BentoApp) -> None:
+    _approve_gmail(app._store, "you@example.com")
+    account_id = app._store.get_account("you@example.com").id
+    r = _control(app, account_id, "read_now")
+    assert r.status == 200
+    assert json.loads(r.body) == {"ok": True}
+    # A control that was never allowed never parks: a refused wake leaves the queue empty.
+    assert _wait(app)["control"] == [
+        {"account": "you@example.com", "driver": "gmail", "url_key": _GMAIL_URL, "action": "read_now"}
+    ]
+    # The long-poll hands a parked control over exactly once; a second poll's list is empty.
+    assert _wait(app)["control"] == []
+
+
+def test_wake_is_forbidden_for_messages(app: BentoApp) -> None:
+    # Google Messages is reattach-only and never reloaded, so wake is refused with a reason (409).
+    app._store.upsert_account("messages", "msgs@example.com")
+    account_id = app._store.get_account("msgs@example.com").id
+    r = _control(app, account_id, "wake")
+    assert r.status == 409
+    assert json.loads(r.body)["error"]  # a terse reason string
+    assert _wait(app)["control"] == []  # the refusal parked nothing
+
+
+def test_open_tab_refused_while_learning_url(app: BentoApp) -> None:
+    # A gmail account whose url is still '' is not opened: Bento does not know its page yet.
+    app._store.upsert_account("gmail", "you@example.com")
+    app._store.update_account(app._store.get_account("you@example.com").id, status="approved", enabled=True)
+    account_id = app._store.get_account("you@example.com").id
+    r = _control(app, account_id, "open_tab")
+    assert r.status == 409
+    assert "learning its URL" in json.loads(r.body)["error"]
+
+
+def test_open_tab_resets_the_open_backoff(app: BentoApp) -> None:
+    _approve_gmail(app._store, "you@example.com")
+    account_id = app._store.get_account("you@example.com").id
+    # Pre-seed a source that has given up opening.
+    app._store._conn.execute(
+        "INSERT INTO source_health (driver, url_key, open_state, open_attempts) VALUES ('gmail', ?, 'gave_up', 5)",
+        (_GMAIL_URL,),
+    )
+    app._store._conn.commit()
+    assert _control(app, account_id, "open_tab").status == 200
+    health = json.loads(app.handle("GET", "/api/sources/health", None, b"").body)["health"]
+    gmail = next(r for r in health if r["driver"] == "gmail")
+    assert gmail["open_state"] == "idle"
+    assert gmail["open_attempts"] == 0
+
+
+def test_unknown_control_and_unknown_account(app: BentoApp) -> None:
+    _approve_gmail(app._store, "you@example.com")
+    account_id = app._store.get_account("you@example.com").id
+    assert _control(app, account_id, "do_a_barrel_roll").status == 400
+    assert _control(app, 999999, "read_now").status == 404
+    assert _control(app, "not-a-number", "read_now").status == 404
