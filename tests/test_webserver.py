@@ -3712,6 +3712,36 @@ def test_search_status_tracks_a_query_from_submit_to_done(app: BentoApp) -> None
     }
 
 
+def test_search_submit_coalesces_a_duplicate_while_a_run_is_in_flight(app: BentoApp) -> None:
+    # A resubmit of a phrase an account is already searching must NOT start a parallel run or reset its
+    # status: otherwise the earlier run's late ``done`` report completes the new submission early and the UI
+    # stops polling before the newer run reports (gatehouse r5112000231). A fresh run only starts once done.
+    def status() -> dict:
+        return json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)
+
+    submit = json.dumps({"account": "a@example.com", "query": "plan"}).encode()
+    assert json.loads(app.handle("POST", "/api/search", None, submit).body) == {"queued": True}
+    app.handle("GET", "/api/search/pending?account=a@example.com", None, b"")  # hand out -> running, park emptied
+    assert status()["accounts"] == [{"account": "a@example.com", "state": "running", "found": 0}]
+
+    # Resubmit while that run is still running: coalesced -- queued:True, status unchanged, nothing re-parked.
+    assert json.loads(app.handle("POST", "/api/search", None, submit).body) == {"queued": True}
+    assert status()["accounts"] == [{"account": "a@example.com", "state": "running", "found": 0}]
+    assert json.loads(app.handle("GET", "/api/search/pending-accounts", None, b"").body) == {"accounts": []}
+
+    # The single run completes on its report.
+    done = json.dumps({"account": "a@example.com", "query": "plan", "found": 2, "done": True}).encode()
+    app.handle("POST", "/api/search/report", None, done)
+    assert status() == {"accounts": [{"account": "a@example.com", "state": "done", "found": 2}], "done": True}
+
+    # Once done, a resubmit is a FRESH run: back to queued and re-parked for the worker.
+    assert json.loads(app.handle("POST", "/api/search", None, submit).body) == {"queued": True}
+    assert status()["accounts"] == [{"account": "a@example.com", "state": "queued", "found": 0}]
+    assert json.loads(app.handle("GET", "/api/search/pending-accounts", None, b"").body) == {
+        "accounts": ["a@example.com"]
+    }
+
+
 def test_search_status_is_done_for_an_untracked_query(app: BentoApp) -> None:
     # A phrase nothing was submitted for (or that a restart dropped) reports no sources and done=true, so
     # the UI stops waiting rather than spinning forever. A report whose submit was never seen is ignored.

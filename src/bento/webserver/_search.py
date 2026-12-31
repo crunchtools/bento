@@ -50,8 +50,7 @@ class SearchMixin(_Base):
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
-        account = parsed.get("account")
-        query = parsed.get("query")
+        account, query = parsed.get("account"), parsed.get("query")
         bad = (
             "account is required"
             if not (isinstance(account, str) and account.strip())
@@ -64,13 +63,26 @@ class SearchMixin(_Base):
         if bad:
             return _json(400, {"error": bad}, origin)
         account, query = cast("str", account), cast("str", query)  # validated non-empty strings above
+        return self._park_search(origin, account, query)
+
+    def _park_search(self, origin: str | None, account: str, query: str) -> Response:
+        """Record a validated phrase search in the park and wake the worker, bounded and coalesced.
+
+        Coalesce a duplicate submit of a phrase this account is ALREADY searching (queued or running):
+        keep the one in-flight run rather than starting a parallel one. Without this, a resubmit resets the
+        status to queued and the earlier run's late ``done`` report then marks the new submission done, so
+        the UI stops polling before the newer run reports (gatehouse r5112000231). A fresh run for the same
+        phrase+account only starts once the previous one has finished (state ``done`` or never tracked).
+        """
+        if (self._search_status.get(query, {}).get(account) or {}).get("state") in ("queued", "running"):
+            return _json(200, {"queued": True}, origin)
         # Keep the park bounded, so a worker that never polls can't grow memory: a new phrase past an
         # account's cap -- or a brand-new account past the account cap -- is refused, not a waiting one.
         bucket = self._search_requested.get(account, set())
-        over = len(bucket) >= _MAX_PENDING_PER_ACCOUNT or (
-            account not in self._search_requested and len(self._search_requested) >= _MAX_PENDING_ACCOUNTS
-        )
-        if query not in bucket and over:
+        if query not in bucket and (
+            len(bucket) >= _MAX_PENDING_PER_ACCOUNT
+            or (account not in self._search_requested and len(self._search_requested) >= _MAX_PENDING_ACCOUNTS)
+        ):
             return _json(200, {"queued": False}, origin)
         self._search_requested.setdefault(account, set()).add(query)
         self._note_search(query, account, "queued")
