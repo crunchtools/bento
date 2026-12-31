@@ -112,6 +112,10 @@
   // in flight (so the ⟳ spins), and a ref to the current toolbar ⟳ (rebuilt each render).
   let lastSyncText = "";
   let syncing = false;
+  // A nav click (including re-clicking the current view) re-fetches the list; the toolbar ⟳ spins
+  // while that fetch is in flight, so a re-click is never silent (a2872). Separate from `syncing`
+  // (the heavier /api/sync pull) so the two never clobber each other's spin state.
+  let listReloading = false;
   let toolbarRefreshEl = null;
   let currentThread = null; // open thread detail
   let viewMode = "summary"; // "summary" (default) | "original"

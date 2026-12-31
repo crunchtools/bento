@@ -43,16 +43,11 @@
     const aiBadge = countBadge(info.count, "threads");
     if (aiBadge) link.appendChild(aiBadge);
     link.addEventListener("click", function () {
-      // First tap selects All inboxes; a second tap on the already-current row toggles its LABELS
-      // section (no chevron, Gmail-ish). The state persists in localStorage. Read the selection live
-      // (not the captured flag): selectAllInboxes doesn't rebuild the sidebar, so a stale capture would
-      // never see the row become current.
-      if (!searchMode && selection.kind === "allinboxes") {
-        setAllInboxesLabelsCollapsed(!allInboxesLabelsCollapsed());
-        renderSidebar();
-      } else {
-        selectAllInboxes();
-      }
+      // Every click selects and (re)loads All inboxes -- including a click on the already-current row,
+      // which re-fetches the list (cached paint first, then fresh, with the ⟳ spinning) rather than
+      // doing nothing (a2872). The LABELS section's own collapse now lives on its "Labels" heading, so
+      // this row is free to always reload like every other nav entry.
+      selectAllInboxes();
     });
     item.appendChild(link);
     return item;
@@ -304,13 +299,32 @@
       : buildLabelTree(labels);
     if (!forest.length) return null;
     const frag = document.createDocumentFragment();
-    const heading = el("li", "bento-nav__heading", "Labels");
+    // The "Labels" heading is this section's collapse control (its chevron), persisted in localStorage.
+    // A label filter pins it open so matches are always visible. The heading ALWAYS renders (even when
+    // collapsed) so there is a way back open -- the All inboxes row no longer toggles it (a2872).
+    const collapsed = allInboxesLabelsCollapsed() && !filtering;
+    const heading = el("li", "bento-nav__heading");
     heading.setAttribute("role", "presentation");
-    frag.appendChild(heading);
-    const allAccount = { address: "" };
-    forest.forEach(function (root) {
-      frag.appendChild(labelNavItem(allAccount, root, 0, filtering));
+    const headBtn = el("button", "bento-nav__heading-btn");
+    headBtn.type = "button";
+    headBtn.disabled = filtering;
+    headBtn.setAttribute("aria-expanded", String(!collapsed));
+    const caret = el("span", "bento-account__caret", collapsed ? "▸" : "▾");
+    caret.setAttribute("aria-hidden", "true");
+    headBtn.appendChild(caret);
+    headBtn.appendChild(el("span", null, "Labels"));
+    headBtn.addEventListener("click", function () {
+      setAllInboxesLabelsCollapsed(!allInboxesLabelsCollapsed());
+      renderSidebar();
     });
+    heading.appendChild(headBtn);
+    frag.appendChild(heading);
+    if (!collapsed) {
+      const allAccount = { address: "" };
+      forest.forEach(function (root) {
+        frag.appendChild(labelNavItem(allAccount, root, 0, filtering));
+      });
+    }
     return frag;
   }
 
@@ -394,11 +408,35 @@
     loadDrafts();
   }
 
+  // The unified Starred row under All inboxes: every enabled account's starred threads, Gmail and chat
+  // alike (server folder=starred, no account scope). Carries a count badge (same predicate as the list,
+  // a2864), omitted at zero like Gmail. Separate from the unlabelled unified folders below because only
+  // it shows a count.
+  function unifiedStarredItem() {
+    const item = el("li", "pf-v6-c-nav__item");
+    item.setAttribute("role", "listitem");
+    const link = el("button", "pf-v6-c-nav__link");
+    link.type = "button";
+    if (!searchMode && selection.kind === "folder" && selection.account === "" && selection.folder === "starred") {
+      link.classList.add("pf-m-current");
+      link.setAttribute("aria-current", "page");
+    }
+    link.appendChild(el("span", "bento-folder__label", "Starred"));
+    const count = (nav.all_inboxes && Number(nav.all_inboxes.starred)) || 0;
+    const badge = countBadge(count, "threads");
+    if (badge) link.appendChild(badge);
+    link.addEventListener("click", function () { selectFolder("", "starred"); });
+    item.appendChild(link);
+    return item;
+  }
+
   function renderSidebar() {
     folderList.textContent = "";
     folderList.appendChild(allInboxesNavItem());
-    // Archived, Spam and Trash across every account and platform, right under All inboxes. Requests is
-    // the Messenger message-request folder ("You may know" + Spam), which the inbox and counts hide.
+    // Starred first (Gmail-ish), then Archived, Spam and Trash across every account and platform, right
+    // under All inboxes. Requests is the Messenger message-request folder ("You may know" + Spam), which
+    // the inbox and counts hide.
+    folderList.appendChild(unifiedStarredItem());
     [["archived", "Archived"], ["requests", "Requests"], ["spam", "Spam"], ["trash", "Trash"]].forEach(function (pair) {
       const item = el("li", "pf-v6-c-nav__item");
       item.setAttribute("role", "listitem");
@@ -425,11 +463,10 @@
       item.appendChild(link);
       folderList.appendChild(item);
     }
-    // Hide the unified LABELS section when collapsed -- unless a label filter is active, so filtering
-    // still reveals matches.
-    const unified = (allInboxesLabelsCollapsed() && !navLabelFilter)
-      ? null
-      : unifiedLabelsSection();
+    // The unified LABELS section renders its own collapse control (the "Labels" heading), so it is
+    // always built when there are labels to show; the heading stays put when collapsed so the rows can
+    // be brought back.
+    const unified = unifiedLabelsSection();
     if (unified) folderList.appendChild(unified);
     (nav.accounts || []).forEach(function (account) {
       folderList.appendChild(accountSection(account));

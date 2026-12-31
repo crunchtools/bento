@@ -557,6 +557,24 @@ body { margin: 0; }
   color: var(--pf-t--global--text--color--subtle, #6a6e73);
 }
 
+/* The "Labels" heading doubles as the unified-labels collapse control: a borderless button that
+   inherits the heading's typography/colour from its .bento-nav__heading parent and shows a caret. */
+.bento-nav__heading-btn {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs, 0.25rem);
+  inline-size: 100%;
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: start;
+}
+.bento-nav__heading-btn:disabled { cursor: default; }
+
 /* ---- Label chips --------------------------------------------------------- */
 .bento-chips {
   display: flex;

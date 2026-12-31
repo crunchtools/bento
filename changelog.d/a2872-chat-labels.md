@@ -1,0 +1,2 @@
+Fixed
+The Move-to / label picker on a chat conversation (Messenger, Google Messages, Slack or LinkedIn) now offers all of your labels, including your Gmail accounts' labels, so you can file a Messenger chat or a text under a personal Gmail label like Friends & Family. The label is kept inside Bento for the chat, just as chat labels already are; filing within a Gmail account is unchanged, and still never shows another Gmail account's labels.
