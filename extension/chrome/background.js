@@ -52,6 +52,18 @@ async function bentoFetchNoted(path, opts) {
   return res;
 }
 
+// A content script on a site Chrome's Local Network Access shuts out of 127.0.0.1 (LinkedIn) asks the worker to hold
+// its sync long-poll, and its acks, instead: the worker's own fetch is not blocked. Only the two sync paths.
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_LOOPBACK") return undefined;
+  const path = String(message.path || "");
+  if (path.indexOf("/api/sync/wait") !== 0 && path.indexOf("/api/sync/handled") !== 0) return undefined;
+  fetch(BENTO_URL + path, { method: message.method === "POST" ? "POST" : "GET" })
+    .then(async function (res) { sendResponse({ status: res.status, body: await res.text() }); })
+    .catch(function (err) { sendResponse({ error: String((err && err.message) || err) }); });
+  return true;
+});
+
 const ALARM_NAME = "bento-periodic-sync";
 const ALARM_PERIOD_MINUTES = 5;
 // Between those, Google Messages alone is looked at every minute, so a new text its page didn't announce still shows

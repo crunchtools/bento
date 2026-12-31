@@ -280,6 +280,26 @@ if (typeof module !== "undefined" && module.exports) {
     "http://127.0.0.1:8765/api/sync/handled?v=" + encodeURIComponent(EXT_VERSION);
   var SYNC_ERROR_BACKOFF_MS = 3000;
 
+  // Fetch a sync URL from this page, or through the worker once the page's own fetch was refused: Chrome's Local
+  // Network Access blocks some sites (LinkedIn) from reaching 127.0.0.1, and the worker is not blocked.
+  var viaWorker = false;
+  function workerFetch(url, method) {
+    return new Promise(function (resolve, reject) {
+      chrome.runtime.sendMessage({ type: "BENTO_LOOPBACK", path: url.replace(/^https?:\/\/[^/]+/, ""), method: method || "GET" }, function (r) {
+        if (chrome.runtime.lastError || !r || r.error) { reject(new Error((r && r.error) || "worker fetch failed")); return; }
+        resolve({ status: r.status, ok: r.status >= 200 && r.status < 300, json: function () { return Promise.resolve(JSON.parse(r.body || "null")); } });
+      });
+    });
+  }
+  function syncFetch(url, opts) {
+    if (viaWorker) return workerFetch(url, opts && opts.method);
+    return fetch(url, opts).catch(function (err) {
+      if (isContextInvalidated(err)) throw err;
+      viaWorker = true;
+      return workerFetch(url, opts && opts.method);
+    });
+  }
+
   function text(el) {
     if (!el) return "";
     var t = el.textContent;
@@ -534,7 +554,7 @@ if (typeof module !== "undefined" && module.exports) {
       // Stop entirely if this script was orphaned by an extension update: no context, no polling.
       if (stopped) return;
       if (isContextGone()) { shutdown(); return; }
-      fetch(SYNC_WAIT_URL)
+      syncFetch(SYNC_WAIT_URL)
         .then(function (res) {
           // 426 = this copy is older than the served build. STOP everything -- disconnect the
           // observer and timers too, not just the poll -- and flag it (the worker shows a badge);
@@ -578,7 +598,7 @@ if (typeof module !== "undefined" && module.exports) {
             // Ack the refresh so the phone's Refresh reads "up to date" even when the scrape
             // had nothing new (otherwise the server waits, then reports "didn't respond").
             try {
-              fetch(SYNC_HANDLED_URL, { method: "POST" }).catch(function (err) { console.warn("Bento: sync-ack failed", err);});
+              syncFetch(SYNC_HANDLED_URL, { method: "POST" }).catch(function (err) { console.warn("Bento: sync-ack failed", err);});
             } catch (ackErr) {
               void ackErr;
             }
