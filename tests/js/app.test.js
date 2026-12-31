@@ -2,7 +2,7 @@
 // bails under node, so requiring it yields only the module-scope helpers -- the single predicate that
 // decides "chat, not mail" and the account-kind label. The rest of the web UI (reply boxes, view
 // modes, rendering) is exercised by the Playwright flow harness in tests/browser.
-const { test } = require("node:test");
+const { test, mock } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
@@ -536,36 +536,67 @@ test("thread card: More is greyed with its reason on every source, since there i
   }
 });
 
-test("thread card (Slack): a pill Bento offers is clickable, his own removes, and any other is inert", () => {
-  const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2", reactions: [
-    { emoji: "\u2764\uFE0F", count: 2, mine: true }, { emoji: ":parrot:", count: 1 }] }, true, false);
-  assert.ok(buttonNamed(card, "Remove reaction \u2764\uFE0F"));
-  assert.equal(buttonNamed(card, "React :parrot:"), undefined);
+test("thread card (Slack): reactions are one cluster that shows who reacted and never toggles (a2895)", () => {
+  // The old per-emoji toggle pills are gone. Every reaction on a message now folds into ONE cluster tucked
+  // over the card's corner: tapping it shows who reacted, it never adds or removes a reaction.
+  const posts = [];
+  const saved = global.postJSON;
+  global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
+  try {
+    const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2", reactions: [
+      { emoji: "\u2764\uFE0F", count: 2, mine: true }, { emoji: ":parrot:", count: 1 }] }, true, false);
+    // No clickable toggle pills survive: the a2795 "Remove reaction"/"React <emoji>" affordances are gone.
+    assert.equal(buttonNamed(card, "Remove reaction \u2764\uFE0F"), undefined);
+    assert.equal(buttonNamed(card, "React :parrot:"), undefined);
+    // One cluster button carries both emoji and the combined count, and says what a tap does.
+    const cluster = buttonNamed(card, "Show who reacted");
+    assert.ok(cluster, "the cluster is a single 'Show who reacted' button");
+    assert.equal(cluster.getAttribute("aria-expanded"), "false");
+    assert.deepEqual(
+      walkNodes(cluster).filter((n) => (n.className || "").indexOf("bento-reaction__emoji") >= 0).map((n) => n.textContent),
+      ["\u2764\uFE0F", ":parrot:"]);
+    const count = walkNodes(cluster).find((n) => (n.className || "").indexOf("bento-reaction__count") >= 0);
+    assert.equal(count.textContent, "3", "the cluster shows the combined count");
+    // His own reaction tints the cluster, and the card is flagged for the corner placement.
+    assert.ok((cluster.className || "").indexOf("is-mine") >= 0);
+    assert.ok(card.classList.contains("has-reactions"));
+    // Clicking the cluster toggles the who-reacted panel open and shut, and NEVER POSTs a reaction.
+    const panel = walkNodes(card).find((n) => (n.className || "").indexOf("bento-reactdetail") >= 0);
+    assert.equal(panel.hidden, true);
+    cluster.click();
+    assert.equal(panel.hidden, false);
+    assert.equal(cluster.getAttribute("aria-expanded"), "true");
+    cluster.click();
+    assert.equal(panel.hidden, true);
+    assert.equal(cluster.getAttribute("aria-expanded"), "false");
+    assert.equal(posts.length, 0, "the cluster never sends a reaction");
+  } finally {
+    global.postJSON = saved;
+  }
 });
 
-test("thread card: who reacted shows on a reaction's hover where the source declares it, not elsewhere (a2875)", () => {
-  // Slack declares reaction_reactors: an inert pill (an emoji Bento doesn't offer) names who reacted on
-  // hover (title) and to assistive tech (aria-label).
+test("thread card: the who-reacted panel names reactors where the source declares them, counts elsewhere (a2875/a2895)", () => {
+  const rows = (card) => walkNodes(card).filter((n) => (n.className || "") === "bento-reactdetail__row");
+  const who = (row) => walkNodes(row).find((n) => (n.className || "").indexOf("bento-reactdetail__who") >= 0).textContent;
+  const emoji = (row) => walkNodes(row).find((n) => (n.className || "").indexOf("bento-reactdetail__emoji") >= 0).textContent;
+
+  // Slack declares reaction_reactors: the panel a tap opens names who reacted (the #174 names, kept).
   const slack = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:9.9", reactions: [
     { emoji: ":parrot:", count: 2, reactors: ["Alice", "Bob"] }] }, true, false);
-  const pill = walkNodes(slack).find((n) => (n.className || "") === "bento-reaction");
-  assert.ok(pill, "the inert reaction pill renders");
-  assert.equal(pill.title, "Alice and Bob reacted");
-  assert.equal(pill.getAttribute("aria-label"), "Alice and Bob reacted");
+  const slackRows = rows(slack);
+  assert.equal(slackRows.length, 1);
+  assert.equal(emoji(slackRows[0]), ":parrot:");
+  assert.equal(who(slackRows[0]), "Alice and Bob");
 
-  // A clickable pill (one Bento offers) folds who reacted into its action aria-label and sets the title.
-  const slack2 = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:9.10", reactions: [
-    { emoji: "❤️", count: 1, mine: true, reactors: ["Carol"] }] }, true, false);
-  const own = buttonNamed(slack2, "Remove reaction ❤️ — Carol reacted");
-  assert.ok(own, "the clickable pill's aria-label carries who reacted");
-  assert.equal(own.title, "Carol reacted");
-
-  // Google Messages does NOT declare reaction_reactors, so even with reactors present no tooltip appears.
+  // Google Messages does NOT declare reaction_reactors: the panel falls back to a count, never a name.
   const sms = renderMessageCard({ source: "messages", from_name: "Jo", message_id: "messages:c_x", reactions: [
-    { emoji: "\u{1F389}", count: 1, reactors: ["Alice"] }] }, true, false);
-  const smsPill = walkNodes(sms).find((n) => ((n.className || "").indexOf("bento-reaction") === 0) && ((n.className || "").indexOf("__") < 0));
-  assert.ok(smsPill, "the pill renders");
-  assert.ok(!smsPill.title, "no reactor tooltip where the source doesn't declare it");
+    { emoji: "\u{1F389}", count: 3, reactors: ["Alice"] }] }, true, false);
+  assert.equal(who(rows(sms)[0]), "3 people", "no reactor names where the source doesn't declare them");
+
+  // Your own solo reaction with no reactor list reads "You".
+  const mine = renderMessageCard({ source: "messages", from_name: "Jo", message_id: "messages:c_y", reactions: [
+    { emoji: "\u{1F44D}", count: 1, mine: true }] }, true, false);
+  assert.equal(who(rows(mine)[0]), "You");
 });
 
 test("thread card (LinkedIn): a real bubble offers the LinkedIn reaction set and a live Reply (a2820)", () => {
@@ -588,7 +619,9 @@ test("thread card (LinkedIn): a list-PREVIEW row greys React and Reply with a 'p
   assert.ok(reply && reply.disabled, "Reply greyed with the box-below reason on a list row");
 });
 
-test("thread card (LinkedIn): his own pill is a clickable toggle that POSTs a removal to the SHARED react endpoint (a2820)", () => {
+test("thread card (LinkedIn): picking his own emoji in the React menu POSTs a removal to the SHARED react endpoint (a2820/a2895)", () => {
+  // The cluster no longer removes a reaction; that is the React menu's job now. Picking the emoji he already
+  // reacted with toggles it OFF through the shared endpoint, the linkedin: prefix stripped.
   const posts = [];
   const saved = {
     post: global.postJSON, ct: global.currentThread, toast: global.showToast, ta: global.textArea,
@@ -609,18 +642,89 @@ test("thread card (LinkedIn): his own pill is a clickable toggle that POSTs a re
     const card = renderMessageCard(
       { source: "linkedin", from_name: "Ned", message_id: "linkedin:M2-abc_m3", reactions: [{ emoji: "\u{1F44D}", count: 1, mine: true }] },
       true, false);
-    const pill = buttonNamed(card, "Remove reaction \u{1F44D}");
-    assert.ok(pill, "his own LinkedIn reaction renders as a clickable removal pill");
-    pill.click();
+    // The cluster is a who-reacted button, not a removal toggle.
+    assert.equal(buttonNamed(card, "Remove reaction \u{1F44D}"), undefined, "the cluster is not a removal toggle");
+    const item = buttonNamed(card, "React \u{1F44D}");
+    assert.ok(item, "the React menu offers the emoji he already reacted with");
+    item.click();
     assert.equal(posts.length, 1);
     assert.equal(posts[0].url, "/api/messenger/react", "LinkedIn reacts through the shared endpoint, not a LinkedIn-only one");
     assert.equal(posts[0].body.source_message_id, "M2-abc_m3", "the linkedin: prefix is stripped");
-    assert.equal(posts[0].body.remove, true, "clicking his own pill removes it");
+    assert.equal(posts[0].body.remove, true, "picking his own emoji removes it");
   } finally {
     global.postJSON = saved.post; global.currentThread = saved.ct; global.textArea = saved.ta;
     global.detailContent = saved.dc; global.viewMode = saved.vm;
     global.showToast = saved.toast; global.bentoAddReaction = saved.add; global.bentoRemoveReaction = saved.rm;
     global.bentoReactionIsMine = saved.mine;
+  }
+});
+
+test("thread card (Slack): picking a quick emoji in the React menu POSTs an add to the shared react endpoint (a2895)", () => {
+  // The add/change path for a quick-set source: picking an emoji he has NOT reacted with POSTs an add.
+  const posts = [];
+  const saved = {
+    post: global.postJSON, ct: global.currentThread, toast: global.showToast, ta: global.textArea,
+    dc: global.detailContent, vm: global.viewMode,
+    add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine,
+  };
+  global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
+  global.showToast = () => null;
+  global.textArea = null;
+  global.detailContent = makeNode("div");
+  global.viewMode = "full";
+  global.bentoAddReaction = addReaction;
+  global.bentoRemoveReaction = removeReaction;
+  global.bentoReactionIsMine = reactionIsMine;
+  global.currentThread = { thread_id: "slack:1.2", source: "slack", account: "", messages: [] };
+  try {
+    const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2" }, true, false);
+    const item = buttonNamed(card, "React ✅"); // ✅, one of Slack's quick six
+    assert.ok(item, "the React menu offers the Slack quick set");
+    item.click();
+    assert.deepEqual(posts.map((p) => [p.url, p.body.source_message_id, p.body.emoji, p.body.remove]),
+      [["/api/messenger/react", "1.2", "✅", false]]);
+  } finally {
+    global.postJSON = saved.post; global.currentThread = saved.ct; global.textArea = saved.ta;
+    global.detailContent = saved.dc; global.viewMode = saved.vm;
+    global.showToast = saved.toast; global.bentoAddReaction = saved.add; global.bentoRemoveReaction = saved.rm;
+    global.bentoReactionIsMine = saved.mine;
+  }
+});
+
+test("bindLongPressReact: a 500ms touch-hold opens the React menu; a move cancels it so scrolling never reacts (a2895)", () => {
+  // A touchstart on the card body (not a button) that is held for 500ms opens the React menu, the phone's way
+  // to react. A touchmove before then cancels it, so a scroll that begins on a message never reacts.
+  const pickerMenu = (card) => {
+    const wrap = walkNodes(card).find((n) => (n.className || "").indexOf("bento-msg__react") >= 0);
+    return wrap && wrap.children.find((c) => (c.className || "").indexOf("bento-overflow__menu") >= 0);
+  };
+  const touch = (target) => ({ touches: [{}], target, stopPropagation() {}, preventDefault() {} });
+  const bodyTarget = { closest: () => null }; // a touch that did not land on a button/link/input
+
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    // Held long enough: the menu opens.
+    const held = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:7.7" }, true, false);
+    assert.equal(pickerMenu(held).hidden, true, "the React menu starts closed");
+    held._listeners.touchstart(touch(bodyTarget));
+    mock.timers.tick(500); // the long-press fires
+    mock.timers.tick(1);   // bentoOpen's deferred open() runs
+    assert.equal(pickerMenu(held).hidden, false, "a 500ms hold opens the React menu");
+
+    // A move before the hold completes cancels it: scrolling never reacts.
+    const scrolled = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:8.8" }, true, false);
+    scrolled._listeners.touchstart(touch(bodyTarget));
+    scrolled._listeners.touchmove(touch(bodyTarget));
+    mock.timers.tick(600);
+    assert.equal(pickerMenu(scrolled).hidden, true, "a move cancels the long press, so a scroll never opens React");
+
+    // A touch that lands on a control (a button) is ignored outright.
+    const onButton = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:9.9" }, true, false);
+    onButton._listeners.touchstart(touch({ closest: () => ({}) }));
+    mock.timers.tick(600);
+    assert.equal(pickerMenu(onButton).hidden, true, "a long press that starts on a control does not open React");
+  } finally {
+    mock.timers.reset();
   }
 });
 
@@ -1060,8 +1164,10 @@ test("thread card (text): Reply and React work on a real text and are greyed wit
   assert.ok(buttonNamed(card, "Reply") && !buttonNamed(card, "Reply").disabled);
   assert.ok(buttonNamed(card, "React 😂"), "Google Messages' own six");
   assert.equal(buttonNamed(card, "React 😆"), undefined, "not Messenger's");
-  assert.equal(allButtons(card).filter((b) => b.getAttribute("aria-label") === "React ❤").length, 2, "the pill and the picker");
-  assert.equal(buttonNamed(card, "React 🎉"), undefined, "an emoji outside the six can be seen, not pressed");
+  // Both reactions fold into one who-reacted cluster now; "React ❤" is only the picker's add button (a2895).
+  assert.ok(buttonNamed(card, "Show who reacted"), "the reactions render as a single cluster");
+  assert.equal(allButtons(card).filter((b) => b.getAttribute("aria-label") === "React ❤").length, 1, "only the picker offers React ❤");
+  assert.equal(buttonNamed(card, "React 🎉"), undefined, "an emoji outside the six is in the cluster, not a picker item");
   const sms = renderMessageCard({ ...preview, message_id: "messages:Mc1_y", sms: true }, true, false);
   const noQuote = buttonNamed(sms, "Reply — A plain SMS text can't be quoted; use the box below");
   assert.ok(noQuote && noQuote.disabled);
