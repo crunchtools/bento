@@ -833,6 +833,14 @@ test("requests visit: it makes way for a send, and clears nothing it didn't get 
   assert.deepEqual(page.visits, ["/t/41"]);
 });
 
+test("probe reports signed-in with a conversation grid and signed-out on a login form (a2850 S8)", () => {
+  const probe = (page) => { let r; page.listeners.forEach((fn) => fn({ type: "BENTO_MSGR_PROBE" }, null, (x) => { r = x; })); return r; };
+  const page = openPage();
+  assert.equal(probe(page).signedIn, true); // the conversation grid is drawn -> signed in
+  page.body.add(new Node("input", { name: "pass", type: "password" }));
+  assert.equal(probe(page).signedIn, false); // a login form means signed-out, even with a grid behind it
+});
+
 test("a reply is stored with the message it quotes, and any other bubble without one", async () => {
   const quote = (words) => new Node("div", { role: "button", "aria-label": "Go to replied message" },
     [new Node("div", {}, ["Original message:"]), new Node("span", { dir: "auto" }, [words])]);

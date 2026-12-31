@@ -48,6 +48,10 @@ function bentoSlackAccountUrl(url) {
   return m[1] + (m[2] ? m[2] + "/" : "/");
 }
 
+// Map a ping reply's boolean sign-in proxy to the health vocabulary (S8): "yes"/"no", or "" (unknown) when
+// the probe couldn't tell -- no reply, or the field absent. Gmail keeps its own, reading resp.session.
+const bentoSignedInProxy = (resp) => (!resp || resp.signedIn == null ? "" : (resp.signedIn ? "yes" : "no"));
+
 const BENTO_DRIVERS = {
   gmail: {
     match: "https://mail.google.com/*",
@@ -66,7 +70,7 @@ const BENTO_DRIVERS = {
     match: "https://app.slack.com/*",
     scripts: ["common.js", "slack-content.js", "slack-api.js"],
     ping: "BENTO_SLACK_LOOK",
-    signedIn: null,
+    signedIn: bentoSignedInProxy,
     account: "url",
     fixedAccount: null,
     accountUrlOf: bentoSlackAccountUrl,
@@ -91,7 +95,7 @@ const BENTO_DRIVERS = {
     match: "https://www.messenger.com/*",
     scripts: ["common.js", "messenger-content.js"],
     ping: "BENTO_MSGR_PROBE",
-    signedIn: null,
+    signedIn: bentoSignedInProxy,
     account: "fixed",
     fixedAccount: "messenger",
     accountUrlOf: () => "https://www.messenger.com/",
@@ -104,7 +108,7 @@ const BENTO_DRIVERS = {
     match: "https://www.linkedin.com/messaging/*",
     scripts: ["common.js", "linkedin-content.js", "linkedin-actions.js"],
     ping: "BENTO_LI_LOOK",
-    signedIn: null,
+    signedIn: bentoSignedInProxy,
     account: "fixed",
     fixedAccount: "linkedin",
     accountUrlOf: () => "https://www.linkedin.com/messaging/",

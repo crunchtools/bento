@@ -3352,9 +3352,14 @@ function bentoMsgrReactionItem(menu, emoji) {
       var c = bentoMsgrConvIdFromHref(attr(links[i], "href"));
       if (c && !seen[c]) { seen[c] = true; rowCids.push(c); }
     }
+    // Signed in (S8): a Messenger login form means signed-out; a drawn conversation grid means signed-in;
+    // anything else (a still-loading shell) is unknown. GUESS (a2850): the login-form selector is Facebook's
+    // classic password field -- the manual-QA run confirms it against a signed-out messenger.com.
+    var loggedOut = !!document.querySelector('input[name="pass"], input[type="password"]');
+    var signedIn = loggedOut ? false : (links.length > 0 ? true : null);
     try {
       sendResponse({ ok: true, openCid: openConvId(), rowCids: rowCids, hasGrid: links.length > 0,
-        archived: location.pathname.indexOf("/archived") === 0 });
+        archived: location.pathname.indexOf("/archived") === 0, signedIn: signedIn });
     } catch (e) { void e; }
     return true;
   });

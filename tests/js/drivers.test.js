@@ -46,6 +46,23 @@ test("Google Messages is recovery-only: never woken, reloaded, kept, opened, or 
   assert.equal(m.ping, null); // it has no harmless question to answer; a frozen one is reported, not probed
 });
 
+test("each driver maps its ping reply to a sign-in state; Messages reports nothing (a2850 S8)", () => {
+  // Gmail's own path reads the session probe.
+  assert.equal(BENTO_DRIVERS.gmail.signedIn({ session: true }), "yes");
+  assert.equal(BENTO_DRIVERS.gmail.signedIn({ session: false }), "no");
+  // Slack, Messenger and LinkedIn share the proxy: a boolean signedIn in the reply -> yes/no; absent or a
+  // null probe -> "" (unknown); no reply at all -> "".
+  for (const id of ["slack", "messenger", "linkedin"]) {
+    assert.equal(BENTO_DRIVERS[id].signedIn({ signedIn: true }), "yes", id);
+    assert.equal(BENTO_DRIVERS[id].signedIn({ signedIn: false }), "no", id);
+    assert.equal(BENTO_DRIVERS[id].signedIn({ signedIn: null }), "", id);
+    assert.equal(BENTO_DRIVERS[id].signedIn({}), "", id);
+    assert.equal(BENTO_DRIVERS[id].signedIn(null), "", id);
+  }
+  // Messages has no ping, so no sign-in proxy: a frozen tab is reported, not probed (#46, S7).
+  assert.equal(BENTO_DRIVERS.messages.signedIn, null);
+});
+
 test("only Slack reloads a frozen tab; every source but Messages is kept awake and reloaded on update", () => {
   assert.equal(BENTO_DRIVERS.slack.wake.reloadFrozen, true);
   for (const id of ["gmail", "messenger", "linkedin"]) {
