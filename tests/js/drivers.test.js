@@ -121,11 +121,12 @@ test("the fixed chat sources reduce any URL to their own messaging page", () => 
   assert.equal(BENTO_DRIVERS.linkedin.accountUrlOf(""), "https://www.linkedin.com/messaging/");
 });
 
-test("only the sources with a web history search declare a search method (a2848 S19)", () => {
-  assert.deepEqual(BENTO_DRIVERS.gmail.search, { message: "BENTO_SEARCH" });
-  assert.deepEqual(BENTO_DRIVERS.slack.search, { message: "BENTO_SEARCH" });
-  for (const id of ["messages", "messenger", "linkedin"]) {
-    assert.equal(BENTO_DRIVERS[id].search, null, id); // no web message-search today; UI says so from this
+test("every source that can reach a web history search declares the search message (a2848 S19, a2865 B9)", () => {
+  // Gmail and Slack reach their own server search; the chat sources drive the site's own search UI in the open
+  // tab (a2865). All route through the one BENTO_SEARCH message; the worker picks the tab by driver, no per-source
+  // branch. A source with no web search at all would declare search null and the UI would say so from that alone.
+  for (const id of ["gmail", "slack", "messages", "messenger", "linkedin"]) {
+    assert.deepEqual(BENTO_DRIVERS[id].search, { message: "BENTO_SEARCH" }, id);
   }
 });
 

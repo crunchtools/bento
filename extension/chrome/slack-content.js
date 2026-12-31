@@ -1065,6 +1065,25 @@ function bentoSlackMediaId(sourceMessageId, index) {
       runSlackReact(message, message.deadline || Infinity, sendResponse);
       return true; // async response
     }
+    if (message.type === "BENTO_SEARCH") {
+      // Platform phrase search (B9): run this account's own Slack search for Scott's EXACT phrase (slack-api's
+      // search, grid-aware and scoped to message.account) and hand the matches back as ingest rows for the
+      // "search" view; the server dedups them against the window Bento already holds. A failure answers empty
+      // with an error -- never the phrase -- so a failed search is told apart from a genuine no-match, and the
+      // worker is always answered or it waits out its timeout.
+      var searchApi = window.BentoSlackApi;
+      if (!searchApi || typeof searchApi.search !== "function") {
+        sendResponse({ rows: [], truncated: false, error: "slack api not ready" });
+        return;
+      }
+      searchApi.search(message.query || "", message.account || "").then(function (res) {
+        sendResponse({ rows: (res && res.rows) || [], truncated: !!(res && res.truncated), error: "" });
+      }, function (err) {
+        console.warn("Bento: Slack search failed:", err); // the error, never the phrase
+        sendResponse({ rows: [], truncated: false, error: String(err) });
+      });
+      return true; // async response
+    }
     if (message.type === "BENTO_CANCEL_SLACK") {
       // A draft and an action can have the same number, so the worker says which of the two it means.
       var job = { send: activeSend, act: activeAct }[message.job];

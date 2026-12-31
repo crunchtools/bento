@@ -1274,9 +1274,44 @@
     return _sharedNameOf;
   }
 
+  // Platform phrase search (B9): run the account's OWN Slack search for Scott's EXACT phrase (quoted, embedded
+  // quotes stripped) and hand the matches back as ingest rows -- how Bento reaches messages older than the
+  // backfill window. Grid-aware like the backfill: one token reads a whole grid, so only the workspaces that
+  // resolve to ``account`` are searched and a message matched twice is produced once (shared ``seen``).
+  // Read-only (search.messages); the token never leaves. Returns { rows, truncated }: truncated when the paged
+  // search stopped short (run.complete went false at MAX_SEARCH_PAGES or a refusal), or a workspace failed, so
+  // the worker says "capped" not a clean no-match. The caller (slack-content) answers empty on a throw.
+  async function search(query, account) {
+    var phrase = String(query || "").replace(/"/g, "").trim();
+    if (!phrase) return { rows: [], truncated: false };
+    var teams = allTeams().filter(function (t) { return !!t.token; });
+    if (!teams.length) return { rows: [], truncated: false };
+    var run = { complete: true, tally: {}, timeouts: timeouts };
+    var seen = Object.create(null);
+    var meta = Object.create(null);
+    var done = Object.create(null);
+    var rows = [];
+    for (var i = 0; i < teams.length; i++) {
+      var token = teams[i].token;
+      var acct = await accountFor(teams[i]);
+      if (acct.guess) { run.complete = false; continue; } // couldn't place this workspace: not a clean no-match
+      if (account && acct.id !== account) continue;        // another account's workspace: not this search's tab
+      if (done[acct.id]) continue;                         // one token already read this (grid) account
+      done[acct.id] = true;
+      var uid = await myUserId(token);
+      var nameOf = makeNameResolver(token);
+      var membersOf = makeMembersResolver(token, meta, run);
+      // threads/convos are thrown away ({}): a phrase search wants the matching messages, not whole threads
+      // completed back (that is the inbox backfill's job, and it would multiply the read).
+      var res = await pageSearch(token, '"' + phrase + '"', seen, meta, {}, {}, nameOf, uid, membersOf, run);
+      for (var r = 0; r < res.rows.length; r++) rows.push(res.rows[r]);
+    }
+    return { rows: rows, truncated: !run.complete };
+  }
+
   window.BentoSlackApi = {
     startedWith: window.Bento,
-    probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, call: call, allTeams: allTeams,
+    probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, call: call, allTeams: allTeams, search: search,
     // Whether a read is under way in this page, which taking the page elsewhere would cut off.
     reading: function () { return !!(_running || _light); },
     // What this page has settled about a conversation: its { type, chip }, or null when it hasn't yet.
