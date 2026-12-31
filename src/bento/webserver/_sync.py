@@ -129,15 +129,20 @@ class SyncMixin(_Base):
         windows = [self._window_since_for(account), self._window_since() if source == "gmail" else None]
         return max((window for window in windows if window), default=_ALL_TIME)
 
-    def _restore_inbox_from_view(self, account: str, source: str, view: str, threads: set[str]) -> None:
+    def _restore_inbox_from_view(
+        self, account: str, source: str, view: str, threads: set[str], message_ids: set[str]
+    ) -> None:
         """Bring back any thread Bento stranded out of the inbox that Gmail's own Inbox VIEW still renders
         (a2862). A confirmed #inbox / #category scrape is Gmail's word that these threads are in the inbox,
-        so it corrects the in:inbox SEARCH's blind spot. Add-only and lag/in-flight guarded in the store, so
-        a stale render can never undo a fresh archive and the view never sweeps anything out."""
-        if source != "gmail" or not threads or not (view == "inbox" or view.startswith("category/")):
+        so it corrects the in:inbox SEARCH's blind spot. The store matches a stored row by the thread id the
+        view reports OR by a message id it reports -- the message id survives Gmail re-keying a thread id on
+        relabel, so a single-message thread keyed by that message id is still reachable (a2876). Add-only and
+        lag/in-flight guarded in the store, so a stale render can never undo a fresh archive and the view
+        never sweeps anything out."""
+        if source != "gmail" or not (threads or message_ids) or not (view == "inbox" or view.startswith("category/")):
             return
         restored = self._store.restore_inbox_from_view(
-            account, "gmail", threads, self._truth_floor_for(account, "gmail")
+            account, "gmail", threads, self._truth_floor_for(account, "gmail"), message_ids=message_ids
         )
         if restored:
             # No account identifier here: it can be an email address (PII), and the sweep's other log
@@ -272,12 +277,13 @@ class SyncMixin(_Base):
         # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the
         # rendered list, so any view-based inference is unsafe. Membership (in and out) is owned only
         # by set_inbox_truth(), fed by the confirmed #search/in:inbox page-through (/api/inbox-truth).
-        #
         # ONE exception, add-only: Gmail's search index can lag its own Inbox label VIEW, so the in:inbox
         # SEARCH that feeds set_inbox_truth sometimes omits a thread Gmail's Inbox still shows -- stranding a
         # thread Bento archived but Gmail never did (a2862). A confirmed #inbox / #category render is Gmail's
-        # own word that these threads are in the inbox, so restore any such thread Bento stranded out of it.
-        self._restore_inbox_from_view(account, default_source, view, threads)
+        # own word they are in the inbox, so restore any such thread Bento stranded, matched by the stable
+        # message ids too so a re-keyed thread is still reached (a2876; see _restore_inbox_from_view).
+        view_mids = {derive_message_id(account, m) for m in messages if m.source == "gmail"}
+        self._restore_inbox_from_view(account, default_source, view, threads, view_mids)
         if stored:
             self._sync.note_ingest()
         # A read of this account's source finished (even storing nothing): record it for source health,

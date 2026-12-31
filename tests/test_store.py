@@ -1772,6 +1772,63 @@ def test_inbox_view_restore_respects_the_sync_window_floor(store: Store) -> None
     assert _membership(store, "gmail:m1") == (1, "inbox-view")
 
 
+#: A single-message thread Gmail keyed thread == message (its stored thread_id equals its message id), and
+#: the NEW thread id Gmail minted when it re-keyed the thread on relabel (a2876).
+_REKEY_HEX = "1a2607929b92e32a"
+_REKEY_NEW_HEX = "1a2607929b92ffff"
+
+
+def _gmail_single_msg(mid: str, thread: str) -> IngestMessage:
+    """A Gmail message with an explicit thread id, for the re-key case where thread id and message id differ."""
+    return IngestMessage(source="gmail", source_message_id=mid, source_thread_id=thread, eml=_EML_MSG1)
+
+
+def test_inbox_view_restores_a_rekeyed_thread_by_its_stable_message_id(store: Store) -> None:
+    # a2876: Gmail re-keys a thread's id when it is relabelled. A single-message thread Bento stored keyed by
+    # its message id (thread_id == message id) was archived in Bento but is still in Gmail's Inbox; a fresh
+    # #inbox render now reports the conversation under a NEW thread id, so matching the restore only on the
+    # thread id misses the stored row and strands it forever. The message id survives the re-key, so the view
+    # restore reaches the stored row by it.
+    store.upsert_messages("worker@example.com", [_gmail_single_msg(_REKEY_HEX, _REKEY_HEX)])
+    store.set_inbox_truth("worker@example.com", "gmail", {_REKEY_HEX}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_REKEY_HEX}")
+    [act] = store.pending_actions("worker@example.com")
+    store.complete_action(act["id"], ok=True)
+    _age_bento_archive(store)
+    assert _membership(store, f"gmail:{_REKEY_HEX}") == (0, "user:archive")
+
+    # The view render carries Gmail's NEW thread id, which matches no stored row: thread-id matching alone
+    # restores nothing.
+    assert store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_REKEY_NEW_HEX}"}, "2000-01-01") == 0
+    assert _membership(store, f"gmail:{_REKEY_HEX}")[0] == 0
+
+    # But the render still reports the stable message id, which does match the stored row: restore by it.
+    restored = store.restore_inbox_from_view(
+        "worker@example.com",
+        "gmail",
+        {f"gmail:{_REKEY_NEW_HEX}"},
+        "2000-01-01",
+        message_ids={f"gmail:{_REKEY_HEX}"},
+    )
+    assert restored == 1
+    assert _membership(store, f"gmail:{_REKEY_HEX}") == (1, "inbox-view")
+
+
+def test_inbox_view_message_id_match_still_wont_push_fresh_mail_in(store: Store) -> None:
+    # a2876 guard: matching the view restore on a message id must keep the add-only arm's safety -- a
+    # brand-new, never-placed row (inbox_reason 'inbox-scrape', not an archive the view can correct) is NOT
+    # pushed into the inbox by a render, however the render names it, so a stale view can't surface fresh mail.
+    store.upsert_messages("worker@example.com", [_gmail_single_msg(_REKEY_HEX, _REKEY_HEX)])
+    assert _membership(store, f"gmail:{_REKEY_HEX}") == (0, "inbox-scrape")
+    assert (
+        store.restore_inbox_from_view(
+            "worker@example.com", "gmail", set(), "2000-01-01", message_ids={f"gmail:{_REKEY_HEX}"}
+        )
+        == 0
+    )
+    assert _membership(store, f"gmail:{_REKEY_HEX}")[0] == 0
+
+
 def test_a_gmail_archive_is_not_done_until_gmail_confirms_it(store: Store) -> None:
     # Regression (a2862): queuing an archive must NOT mark it done. It stays queued, Bento hiding the
     # thread locally, until the extension reports Gmail actually applied it (complete_action ok=True).

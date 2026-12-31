@@ -679,25 +679,50 @@ class InboxMixin(_Base):
             self._conn.execute("DELETE FROM _inbox_truth")
         return (added, removed)
 
-    def restore_inbox_from_view(self, account: str, source: str, thread_ids: set[str], floor: str | None) -> int:
+    def restore_inbox_from_view(
+        self,
+        account: str,
+        source: str,
+        thread_ids: set[str],
+        floor: str | None,
+        message_ids: set[str] | None = None,
+    ) -> int:
         """Gmail's own Inbox VIEW (a confirmed #inbox / #category render Scott is looking at) lists these
         threads, so they ARE in Gmail's inbox -- even when the in:inbox SEARCH page-through that feeds
         set_inbox_truth omits them, which Gmail's search index does when it lags its own label view (seen
         live: Gmail's Inbox showed a thread that an `in:inbox` search would not return, leaving a thread
         Bento had archived but Gmail never actually archived stranded out of Bento's inbox for good, a2862).
 
-        ADD-ONLY and GMAIL-ONLY: bring back a stored row whose thread the view lists and that Bento has out
-        of the inbox, UNLESS Scott's own archive/trash is fresh or still on its way -- the same lag and
-        in-flight guard set_inbox_truth's add arm uses, so a view read that predates his archive can never
-        undo it. A thread still shown keeps its 'inbox-view' vouch fresh so the SEARCH sweep's removal arm
-        leaves it be (see set_inbox_truth). It NEVER removes: a rendered view is not a complete paged read,
-        so it can only vouch for what it shows -- removal stays the search's job. ``floor`` bounds it to the
-        sync window, as the truth passes are; a non-Gmail source, an empty thread set, or no floor is a
-        no-op. Returns the count restored."""
-        if source != "gmail" or not thread_ids or not floor:
+        A row is matched by EITHER the current thread id the view reports OR a stored MESSAGE id the view
+        reports. Gmail re-keys a thread's id when it is relabelled, so the id a fresh render carries can
+        differ from the one Bento stored against the archived row -- a single-message thread's stored row
+        is keyed by that message id, and matching only on the re-keyed thread id missed it, leaving the
+        thread stranded forever (a2876). The message id is stable across a re-key, so it is the reliable
+        link back to the stored row; the thread-id arm still catches multi-message threads the view lists.
+
+        ADD-ONLY and GMAIL-ONLY: bring back a stored row the view lists and that Bento has out of the inbox,
+        UNLESS Scott's own archive/trash is fresh or still on its way -- the same lag and in-flight guard
+        set_inbox_truth's add arm uses, so a view read that predates his archive can never undo it. A thread
+        still shown keeps its 'inbox-view' vouch fresh so the SEARCH sweep's removal arm leaves it be (see
+        set_inbox_truth). It NEVER removes: a rendered view is not a complete paged read, so it can only
+        vouch for what it shows -- removal stays the search's job. ``floor`` bounds it to the sync window, as
+        the truth passes are; a non-Gmail source, no floor, or neither a thread nor a message id is a no-op.
+        Returns the count restored."""
+        threads = sorted(thread_ids or set())
+        mids = sorted(message_ids or set())
+        if source != "gmail" or not floor or (not threads and not mids):
             return 0
-        threads = sorted(thread_ids)
-        placeholders = ",".join("?" for _ in threads)
+        # Match a stored row by the thread id the view reports OR by a message id it reports; the latter
+        # survives Gmail's re-key of a thread id, so the archived row stays reachable (a2876).
+        match_parts: list[str] = []
+        match_params: list[object] = []
+        if threads:
+            match_parts.append("thread_id IN (" + ",".join("?" for _ in threads) + ")")
+            match_params.extend(threads)
+        if mids:
+            match_parts.append("message_id IN (" + ",".join("?" for _ in mids) + ")")
+            match_params.extend(mids)
+        match_sql = "(" + " OR ".join(match_parts) + ")"
         # Refresh a still-shown vouch only once it is half-stale, so a continuously-shown thread stays safe
         # from the search's removal arm without bumping inbox_changed_at (and re-sending the thread down the
         # change feed) on every scrape.
@@ -708,14 +733,14 @@ class InboxMixin(_Base):
             self._conn.execute(
                 "UPDATE messages SET inbox_changed_at = ?"  # noqa: S608 -- fixed fragments, bound values
                 " WHERE account = ? AND source = 'gmail' AND in_inbox = 1 AND inbox_reason = 'inbox-view'"
-                f" AND thread_id IN ({placeholders}) AND inbox_changed_at < ?",
-                [now, account, *threads, refresh_before],
+                f" AND {match_sql} AND inbox_changed_at < ?",
+                [now, account, *match_params, refresh_before],
             )
             return self._conn.execute(
                 "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
                 " inbox_reason = 'inbox-view', inbox_changed_at = ?"
                 " WHERE account = ? AND source = 'gmail' AND in_inbox = 0"
-                f" AND thread_id IN ({placeholders})"
+                f" AND {match_sql}"
                 # Window on the shared recency predicate (a2864), so an unsourced Gmail row -- timeless, never
                 # recent anywhere else -- is not force-revived into the inbox by a view render either.
                 f" AND {recent_ts()} >= ?"
@@ -728,7 +753,7 @@ class InboxMixin(_Base):
                 " AND (inbox_reason NOT LIKE 'user:%'"
                 " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
                 " AND thread_id NOT IN (SELECT value FROM json_each(?))",
-                [now, account, *threads, floor, leaving],
+                [now, account, *match_params, floor, leaving],
             ).rowcount
 
     def set_linkedin_places(self, account: str, places: dict[str, str]) -> tuple[int, int]:
