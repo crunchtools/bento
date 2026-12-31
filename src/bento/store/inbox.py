@@ -427,6 +427,7 @@ class InboxMixin(_Base):
         account: str,
         seen_thread_ids: set[str],
         floor: str | None = None,
+        complete: bool = False,
         margin: int = 5,
         confirm_gap_min: int = 10,
     ) -> dict[str, object]:
@@ -435,16 +436,19 @@ class InboxMixin(_Base):
         (``bring_back_messenger_places``) -- an add is safe on any read. Then remove the chats gone at the
         source, under guards.
 
-        A ``floor`` (the walk's deepest drawn instant) bounds the removal to what the walk covered, so a single
-        honest walk is safe to sweep on at once: only the cross-tab shrink guard applies (refuse a walk below
-        the high-water bar minus ``margin``, so a shrunk/second-tab read can't sweep). This replaces, for a
-        floored walk, the two-walk candidate wait that never let a first walk sweep -- which is why a chat
-        deleted below the recent window was never dropped (a2884).
+        A ``complete`` walk reached the list's bottom, so it is authoritative over the WHOLE list: every unseen
+        thread is eligible regardless of age (sweep floor None), and a single honest walk sweeps at once. A
+        ``floor`` (the walk's deepest drawn instant) instead bounds a PARTIAL walk's removal to what it covered,
+        so a deep walk reaches a chat deleted below the recent window without a bottom-of-list read. Either way a
+        single walk is safe to sweep on: only the cross-tab shrink guard applies (refuse a walk below the
+        high-water bar minus ``margin``, so a shrunk/second-tab read can't sweep). This is what lets a short
+        complete walk drop a chat Scott deleted (a2884, Prime live), and replaced the two-walk candidate wait
+        that never let a first walk sweep.
 
-        Without a floor the removal would drop EVERY unseen thread, so the conservative two-walk gate stays:
-        record the first walk as a candidate and sweep only when a SECOND walk at least ``confirm_gap_min``
-        minutes later agrees within ``margin``, so a mis-claimed-complete first walk never empties the inbox.
-        Returns {applied, removed, high_water, back[, swept][, skipped]}."""
+        With neither a floor nor ``complete`` the removal would drop EVERY unseen thread off an unbounded read,
+        so the conservative two-walk gate stays: record the first walk as a candidate and sweep only when a
+        SECOND walk at least ``confirm_gap_min`` minutes later agrees within ``margin``, so a mis-claimed read
+        never empties the inbox. Returns {applied, removed, high_water, back[, swept][, skipped]}."""
         back = len(self.bring_back_messenger_places(account, seen_thread_ids))  # takes its own lock; must not nest
         count = len(seen_thread_ids)
         now = datetime.now(UTC)
@@ -456,10 +460,12 @@ class InboxMixin(_Base):
         high = int(row["high_water"]) if row else 0
         cand = int(row["candidate_count"]) if row else 0
         cand_at = str(row["candidate_at"]) if row else ""
-        if floor is not None:
+        if complete or floor is not None:
             if high > 0 and count < high - margin:
                 return {"applied": False, "removed": 0, "high_water": high, "skipped": "below high-water", "back": back}
-            return self._do_messenger_sweep(account, seen_thread_ids, max(high, count), floor=floor, back=back)
+            # A complete walk saw the whole list -> no age bound; a partial walk is bounded by its floor.
+            sweep_floor = None if complete else floor
+            return self._do_messenger_sweep(account, seen_thread_ids, max(high, count), floor=sweep_floor, back=back)
         if high > 0:
             if count < high - margin:
                 return {"applied": False, "removed": 0, "high_water": high, "skipped": "below high-water", "back": back}

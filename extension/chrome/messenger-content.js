@@ -2078,13 +2078,14 @@ function bentoMsgrReactionItem(menu, emoji) {
       // Authoritative Messenger placement read (a2795 A01, a2884): the conversation ids this walk enumerated.
       // The server brings back any archived chat now back in Chats, then drops any inbox thread the walk did not
       // see (gone at the source), under its own guards. ``floor`` is the walk's deepest drawn instant (the oldest
-      // drawn row, rounded up), so the server sweeps only what the walk covered: a deep walk reaches a chat deleted
-      // below the recent window, and a partial walk removes nothing below where it reached. Sent only when the walk
-      // held at least a floor of chats AND either reached the bottom or has a usable floor; without a floor the
-      // server falls back to its conservative two-walk gate.
+      // drawn row, rounded up), so a PARTIAL walk sweeps only what it covered: a deep walk reaches a chat deleted
+      // below the recent window, and removes nothing below where it reached. A COMPLETE walk reached the list's
+      // bottom, so it is authoritative over the WHOLE list at any size -- a genuinely small inbox (Prime live: 7
+      // chats) must still sweep what Scott deleted, so the INBOX_SWEEP_MIN size floor gates only the partial walk,
+      // never a complete one. A complete walk sends complete=true and the server sweeps every unseen thread.
       var cids = r.convs.map(function (c) { return c.cid; }).filter(Boolean);
       var floor = bentoMsgrRemovalFloor(r.convs, new Date());
-      if (r.convs.length >= INBOX_SWEEP_MIN && (r.complete || floor !== null)) {
+      if ((r.complete && cids.length) || (r.convs.length >= INBOX_SWEEP_MIN && floor !== null)) {
         var payload = {
           type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger",
           authoritative_threads: cids, complete: r.complete
@@ -2144,24 +2145,29 @@ function bentoMsgrReactionItem(menu, emoji) {
     // wherever his list sits) must never be lost to the reset-to-top that follows -- that was reported live as a
     // drawn row coming back "messenger row not rendered" (a2884, Prime live). Try that first, both plain /t/ and
     // /e2ee/t/ (convAnchor matches either), and only hunt when it isn't drawn.
+    // Resolves {row, complete}: ``row`` is the anchor or null; ``complete`` is true when the whole list was seen
+    // (the row was found, or the walk reached the bottom without it), false only when the hop cap was hit first.
+    // The caller uses ``complete`` to tell "already gone from a fully-walked list" from "not surfaced yet" (a2884).
     var here = convAnchor(cid);
-    if (here) return Promise.resolve(here);
+    if (here) return Promise.resolve({ row: here, complete: true });
     var env = chatListEnv();
     // Start the hunt at the TOP, then page DOWN: the row may be ABOVE where the list sits (a2795 #16b). Page DOWN
     // by scrolling the LAST rendered row into view (env.scrollDown), NOT by writing scrollTop -- setting scrollTop
     // does NOT move Messenger's virtualized list, only scrollIntoView on a real row does (a2795 B05). The old hunt
     // wrote scrollTop, so a row below the window was never surfaced and every action on it held (a2884, Prime live).
-    if (!env.hasContainer()) return Promise.resolve(convAnchor(cid));
+    if (!env.hasContainer()) return Promise.resolve({ row: convAnchor(cid), complete: true });
     env.toTop();
     return env.settle().then(function () {
       return new Promise(function (resolve) {
         var hops = 0, lastCount = -1;
         function reach() {
           var a = convAnchor(cid);
-          if (a) { resolve(a); return; }
+          if (a) { resolve({ row: a, complete: true }); return; }
           var count = listLinks().length;
-          // The window stopped growing across a scroll -> the list's bottom is rendered and the row isn't there.
-          if (hops >= BACKFILL_SCROLL_HOPS || count === lastCount) { resolve(null); return; }
+          // The window stopped growing across a scroll -> the list's bottom is rendered: a COMPLETE walk that did
+          // not find the row (it is genuinely not in Chats). Hitting the hop cap first is an INCOMPLETE walk.
+          if (count === lastCount) { resolve({ row: null, complete: true }); return; }
+          if (hops >= BACKFILL_SCROLL_HOPS) { resolve({ row: null, complete: false }); return; }
           lastCount = count;
           hops++;
           env.scrollDown();
@@ -2176,7 +2182,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   // Resolves whether it opened, or null when it has no row; nudges an add-only scrape when it does open.
   // ``superseded`` is the backfill's guard: once its pass is over, the row is found but never clicked.
   function openConvRow(cid, superseded) {
-    return scrollRowIntoView(cid).then(function (a) {
+    return scrollRowIntoView(cid).then(function (found) {
+      var a = found.row;
       if (!a) return null;
       if (superseded && superseded()) return false;
       try { a.click(); } catch (e) { void e; return false; }
@@ -2819,13 +2826,14 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // A row that will not surface. For an ARCHIVE a missing row is NEVER proof of done -- the row may be virtualized
-  // out of the rendered window, or the archive may never have taken -- so hold and retry: a later pass surfaces the
-  // row (or the chat is genuinely gone). Never navigate to /archived/ to confirm mid-apply: that reloads the tab and
-  // kills this action's reply, which stranded the archives of rows below the window as "no response" (a2884, Prime
-  // live). For a delete whose confirm was already pressed, the chat leaving the whole list is still the signal.
-  function missingRow(act, mark) {
-    if (act.action === "archive") return Promise.resolve(3);
+  // A row that will not surface. For an ARCHIVE: a row absent from a FULLY-walked Chats list (``complete``) is
+  // already archived -- archiving moves a chat out of Chats, so a complete-list absence is the done state, reported
+  // idempotently with NO navigation (a2884, Prime live: re-sent archives of already-archived chats held forever). A
+  // row absent from a PARTIAL walk (the hop cap hit before the bottom) is only one we failed to surface -> hold and
+  // retry. Never navigate to /archived/ to confirm mid-apply: that reloads the tab and kills this action's reply.
+  // For a delete whose confirm was already pressed, the chat leaving the whole list is still the signal.
+  function missingRow(act, mark, complete) {
+    if (act.action === "archive") return Promise.resolve(complete ? 0 : 3);
     if (mark !== "clicked") return Promise.resolve(3);
     var cid = act.messenger_thread_id;
     return bentoMsgrListWalk(chatListEnv(), LIST_WALK_MAX_STEPS).then(function (walk) {
@@ -2882,8 +2890,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     // put the list back where Scott had it once we're done so a row action doesn't scroll his sidebar away.
     var scroller = chatListScroller();
     var startTop = scroller ? scroller.scrollTop : 0;
-    return scrollRowIntoView(cid).then(function (a) {
-      if (!a || !a.closest('[role="row"]')) return missingRow(act, mark);
+    return scrollRowIntoView(cid).then(function (found) {
+      var a = found.row;
+      if (!a || !a.closest('[role="row"]')) return missingRow(act, mark, found.complete);
       // Confirmed before and still listed: slow to go, or back with a new message. Pressing again could lose that.
       if (mark) return awaitDeleted(cid, act.id);
       var wasUnread = rowUnread(rowOf(a), a);

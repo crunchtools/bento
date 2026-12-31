@@ -319,17 +319,18 @@ class SyncMixin(_Base):
         return None
 
     def _messenger_inbox_sweep(
-        self, account: str, authoritative: list[str], floor: str | None, origin: str | None
+        self, account: str, authoritative: list[str], floor: str | None, complete: bool, origin: str | None
     ) -> Response:
         """Placement truth from a Messenger Chats-list walk (a2795 A01, a2884). Brings back any archived chat the
         walk shows is back in Chats, then drops any in-inbox thread the walk did not see -- gone at the source.
-        ``floor`` (the walk's deepest drawn instant, or None for a bottom-of-list read) bounds the removal to
-        what the walk covered, so a deep walk reaches chats deleted long ago. The store guards the removal on a
-        per-account high-water mark (refuse a walk below the largest accepted minus a margin, so a shrunk/second-
-        tab walk can't drive it) AND on unread / recent-row / recent-action, and logs the swept ids only (a
-        conversation id is opaque, never message content)."""
+        A ``complete`` walk reached the list's bottom, so it is authoritative over the WHOLE list and every unseen
+        thread is eligible regardless of age. A partial walk instead carries a ``floor`` (its deepest drawn instant)
+        that bounds the removal to what it covered, so a deep walk reaches chats deleted long ago without a
+        bottom-of-list read. The store guards the removal on a per-account high-water mark (refuse a walk below the
+        largest accepted minus a margin, so a shrunk/second-tab walk can't drive it) AND on unread / recent-row /
+        recent-action, and logs the swept ids only (a conversation id is opaque, never message content)."""
         result = self._store.messenger_sweep_if_authoritative(
-            account, {f"messenger:{c}" for c in authoritative}, floor=floor
+            account, {f"messenger:{c}" for c in authoritative}, floor=floor, complete=complete
         )
         back = result.get("back", 0)
         if not result.get("applied"):
@@ -350,7 +351,7 @@ class SyncMixin(_Base):
             back,
             len(swept),
             len(authoritative),
-            "bottom" if floor is None else "set",
+            "complete" if complete else ("bottom" if floor is None else "set"),
             result.get("high_water"),
             ", ".join(swept),
         )
@@ -431,7 +432,7 @@ class SyncMixin(_Base):
             # None when the walk sent none (a bottom-of-list read, or an older client), which removes every
             # unseen thread under the store's conservative two-walk gate instead (a2884).
             walk_floor = _messages_removal_floor(parsed.get("floor"))
-            return self._messenger_inbox_sweep(account, authoritative, walk_floor, origin)
+            return self._messenger_inbox_sweep(account, authoritative, walk_floor, complete, origin)
         # Messenger M22: a /requests/ walk posts the class of each conversation it saw ({cid: 'request'|'spam'}).
         # The server sets those classes and, on a COMPLETE both-tab walk, clears the flag on any thread no longer
         # in Messenger's Requests, so a stale request/spam flag can't strand a conversation in that view.
