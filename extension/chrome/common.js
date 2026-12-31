@@ -561,7 +561,9 @@ if (typeof module !== "undefined" && module.exports) {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(function () {
         debounceTimer = null;
-        syncNow(false);
+        // A background scrape must never crash the tab: the DOM can be momentarily unreadable (mid-render, a
+        // recycled node), and this fires unattended on every mutation, so a transient read throw is swallowed.
+        try { syncNow(false); } catch (e) { void e; }
       }, OBSERVER_DEBOUNCE_MS);
     }
 

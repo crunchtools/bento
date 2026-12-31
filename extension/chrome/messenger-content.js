@@ -2140,26 +2140,35 @@ function bentoMsgrReactionItem(menu, emoji) {
   // sweep all need it (a2795 live-QE #16). Does NOT click: a row-menu action must not open the chat (that
   // would mark it read).
   function scrollRowIntoView(cid) {
-    var el = chatListScroller();
-    // Start the hunt at the TOP of the list, then scan DOWN: the row may be ABOVE where the list currently
-    // sits (e.g. the 2nd row while the tab is parked mid-list), and scanning only downward from the current
-    // position would never reach it (a2795 live-QE #16b). The caller restores the list's scroll afterwards.
-    if (el) el.scrollTop = 0;
-    return new Promise(function (resolve) {
-      var hops = 0;
-      function reach() {
-        var a = convAnchor(cid);
-        if (a) { resolve(a); return; }
-        if (!el || hops >= BACKFILL_SCROLL_HOPS || el.scrollTop + el.clientHeight >= el.scrollHeight) {
-          resolve(null); return;
+    // A row already drawn is found in the CURRENT DOM with NO scroll: a row Scott has in view (near the top, or
+    // wherever his list sits) must never be lost to the reset-to-top that follows -- that was reported live as a
+    // drawn row coming back "messenger row not rendered" (a2884, Prime live). Try that first, both plain /t/ and
+    // /e2ee/t/ (convAnchor matches either), and only hunt when it isn't drawn.
+    var here = convAnchor(cid);
+    if (here) return Promise.resolve(here);
+    var env = chatListEnv();
+    // Start the hunt at the TOP, then page DOWN: the row may be ABOVE where the list sits (a2795 #16b). Page DOWN
+    // by scrolling the LAST rendered row into view (env.scrollDown), NOT by writing scrollTop -- setting scrollTop
+    // does NOT move Messenger's virtualized list, only scrollIntoView on a real row does (a2795 B05). The old hunt
+    // wrote scrollTop, so a row below the window was never surfaced and every action on it held (a2884, Prime live).
+    if (!env.hasContainer()) return Promise.resolve(convAnchor(cid));
+    env.toTop();
+    return env.settle().then(function () {
+      return new Promise(function (resolve) {
+        var hops = 0, lastCount = -1;
+        function reach() {
+          var a = convAnchor(cid);
+          if (a) { resolve(a); return; }
+          var count = listLinks().length;
+          // The window stopped growing across a scroll -> the list's bottom is rendered and the row isn't there.
+          if (hops >= BACKFILL_SCROLL_HOPS || count === lastCount) { resolve(null); return; }
+          lastCount = count;
+          hops++;
+          env.scrollDown();
+          env.settle().then(reach);
         }
-        hops++;
-        el.scrollTop = el.scrollTop + (el.clientHeight || 400);
-        bgTick(BACKFILL_SETTLE_MS).then(reach);
-      }
-      // Let the reset-to-top virtualise its rows in before the first check (an immediate check would read
-      // the pre-reset DOM); when there's no scroller, check synchronously.
-      if (el) bgTick(BACKFILL_SETTLE_MS).then(reach); else reach();
+        reach();
+      });
     });
   }
 
