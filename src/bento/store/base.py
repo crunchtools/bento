@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 from collections.abc import Iterator
@@ -336,60 +335,49 @@ class StoreBase(_Base):
         says so (the group's raw 'mpdm-…' name, or 'Group DM'). A '#name' chip proves nothing either way, so a
         message that has only that is left alone: it may be a real channel thread.
 
-        A folded message takes the group's read state, and goes away with it if it was archived since. Idempotent
-        and cheap: only threads keyed by a ts are looked at. Returns how many were moved. The caller holds the
+        A folded message takes the group's read state, and goes away with it if it was archived since. Idempotent.
+        Returns how many were moved. The caller holds the
         write."""
-        # A ts starts with a digit and a conversation id with a letter: this range is exactly the ts-keyed threads.
-        strays = [
-            (row, f"slack:{cid}")
-            for row in self._conn.execute(
-                "SELECT message_id, thread_id, account, chip, permalink FROM messages"
-                " WHERE thread_id >= 'slack:0' AND thread_id < 'slack::' AND permalink != ''"
-            ).fetchall()
-            if (cid := _slack_cid_from_permalink(str(row["permalink"])))
-        ]
-        groups = {
-            str(row["thread_id"]): row
-            for row in self._conn.execute(
-                "SELECT thread_id, MAX(unread) AS unread, MAX(archived_at) AS archived_at FROM messages"
-                " WHERE chip = 'Group DM' AND thread_id IN (SELECT value FROM json_each(?)) GROUP BY thread_id",
-                (json.dumps(sorted({target for _, target in strays})),),
-            )
-        }
+        # A ts starts with a digit and a conversation id with a letter, so the ranges are the ts-keyed threads and
+        # the C… to G… ones. ``g`` is the group the permalink names (…/archives/<id>/p…), when Bento holds it.
+        strays = self._conn.execute(
+            "SELECT m.message_id, m.thread_id, m.account, m.permalink, g.unread, g.archived_at FROM messages m"
+            " LEFT JOIN (SELECT thread_id, MAX(unread) AS unread, MAX(archived_at) AS archived_at FROM messages"
+            "  WHERE thread_id >= 'slack:C' AND thread_id < 'slack:H' AND chip = 'Group DM' GROUP BY thread_id) g"
+            " ON g.thread_id = 'slack:' || substr(m.permalink, instr(m.permalink, '/archives/') + 10,"
+            "  instr(substr(m.permalink, instr(m.permalink, '/archives/') + 10), '/') - 1)"
+            " WHERE m.thread_id >= 'slack:0' AND m.thread_id < 'slack::' AND m.permalink LIKE '%/archives/%/%'"
+            " AND (g.thread_id IS NOT NULL OR m.chip = 'Group DM' OR m.chip LIKE '#mpdm-%')"
+        ).fetchall()
         touched: dict[str, str] = {}
-        moved = 0
-        for row, target in strays:
-            chip = str(row["chip"])
-            group = groups.get(target)
-            if group is None and chip != "Group DM" and not chip.startswith("#mpdm-"):
-                continue
+        for row in strays:
             message_id = str(row["message_id"])
+            target = f"slack:{_slack_cid_from_permalink(str(row['permalink']))}"
             self._conn.because("migration")
             self._conn.execute(
                 "UPDATE messages SET thread_id = ?, chip = 'Group DM',"
                 " to_line = CASE WHEN to_line LIKE '#%' THEN '' ELSE to_line END WHERE message_id = ?",
                 (target, message_id),
             )
-            if group is not None:
-                archived_at = str(group["archived_at"])
+            if row["unread"] is not None:  # the group is there already
                 self._conn.execute(
-                    "UPDATE messages SET unread = ? WHERE message_id = ?", (int(group["unread"]), message_id)
+                    "UPDATE messages SET unread = ? WHERE message_id = ?", (int(row["unread"]), message_id)
                 )
+                # Never archived is '', which no time is before.
                 self._conn.execute(
                     "UPDATE messages SET in_inbox = 0, archived_at = ?"
                     " WHERE message_id = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) <= ?",
-                    (archived_at, message_id, archived_at),
+                    (str(row["archived_at"]), message_id, str(row["archived_at"])),
                 )
             if self._fts:
                 index_message(self._conn, message_id)
             touched[str(row["thread_id"])] = touched[target] = str(row["account"])
-            moved += 1
         # Every device hears of both: the threads that lost a message, and the group that gained it.
         for thread_id, account in touched.items():
             self._mark_thread_departed_locked(thread_id, account)
-        if moved:
-            log.info("store: folded %d split Slack group-DM message(s) into their conversation", moved)
-        return moved
+        if strays:
+            log.info("store: folded %d split Slack group-DM message(s) into their conversation", len(strays))
+        return len(strays)
 
     def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
