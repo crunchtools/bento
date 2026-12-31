@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from bento.eml import DEFAULT_SOURCE, KNOWN_SOURCES
 
-from ._constants import _UNSET, ACCOUNT_COLORS, DEFAULT_SETTINGS, SLACK_DEFAULT_LOOKBACK_DAYS
+from ._constants import _UNSET, ACCOUNT_COLORS, ACCOUNT_URL_SPECS, DEFAULT_SETTINGS, SLACK_DEFAULT_LOOKBACK_DAYS
 from ._rows import Account, _deep_merge
 from ._search_index import forget_deleted
 from .history import ACCOUNT_REMOVED
@@ -65,6 +65,7 @@ class AccountsMixin(_Base):
         status = row["status"] if "status" in keys else "approved"
         memory_server = json.loads(row["memory_server"]) if "memory_server" in keys and row["memory_server"] else None
         newsletter_enabled_at = row["newsletter_enabled_at"] if "newsletter_enabled_at" in keys else ""
+        url = row["url"] if "url" in keys else ""
         return Account(
             id=int(row["id"]),
             kind=str(row["kind"]),
@@ -79,6 +80,7 @@ class AccountsMixin(_Base):
             status=str(status or "approved"),
             memory_server=memory_server if isinstance(memory_server, dict) else None,
             newsletter_enabled_at=str(newsletter_enabled_at or ""),
+            url=str(url or ""),
         )
 
     def upsert_account(self, kind: str, address: str, display_name: str = "") -> None:
@@ -104,10 +106,12 @@ class AccountsMixin(_Base):
             lookback = (
                 SLACK_DEFAULT_LOOKBACK_DAYS if resolved_kind in ("slack", "messages", "messenger", "linkedin") else None
             )
+            # Single-URL drivers know their page at once; gmail/slack learn it from the first tab ('').
+            url = ACCOUNT_URL_SPECS.get(resolved_kind, {}).get("fixed", "")
             self._conn.execute(
-                "INSERT INTO accounts (kind, address, display_name, color, enabled, lookback_days, status)"
-                " VALUES (?,?,?,?,0,?,'pending')",
-                (resolved_kind, address, display, color, lookback),
+                "INSERT INTO accounts (kind, address, display_name, color, enabled, lookback_days, status, url)"
+                " VALUES (?,?,?,?,0,?,'pending',?)",
+                (resolved_kind, address, display, color, lookback, url),
             )
 
     def list_accounts(self, status: str = "approved") -> list[Account]:
@@ -117,7 +121,7 @@ class AccountsMixin(_Base):
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, kind, address, display_name, color, enabled, lookback_days, default_tab,"
-                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at"
+                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at, url"
                 " FROM accounts WHERE status = ?"
                 " ORDER BY enabled DESC, display_name COLLATE NOCASE, address",
                 (status,),
@@ -130,7 +134,7 @@ class AccountsMixin(_Base):
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, kind, address, display_name, color, enabled, lookback_days, default_tab,"
-                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at"
+                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at, url"
                 " FROM accounts WHERE address = ?",
                 ((address or "").strip(),),
             ).fetchone()
@@ -226,6 +230,7 @@ class AccountsMixin(_Base):
         status: str | None = None,
         memory_server: object = _UNSET,
         newsletter_enabled_at: str | None = None,
+        url: str | None = None,
     ) -> Account | None:
         """Update an account's enabled/name/colour/lookback/default_tab/model overrides (only the
         fields given), returning the updated row or None if there is no such account. ``lookback_days``
@@ -237,7 +242,9 @@ class AccountsMixin(_Base):
         ``status`` is 'approved'/'pending'/'dismissed' or None to leave it; the caller pairs approval
         with enabling the account. ``memory_server`` (sentinel, like lookback_days) is a validated
         config dict, or None to use the Bento default. ``newsletter_enabled_at`` is an ISO stamp to
-        turn newsletter nuggets on from then, '' to turn them off, or None to leave it."""
+        turn newsletter nuggets on from then, '' to turn them off, or None to leave it. ``url`` is the
+        page the account syncs from (spec 003 §4.2), '' to clear it back to unlearned, or None to leave
+        it; the caller validates it against the driver's pattern before passing it here."""
         changes: dict[str, object] = {
             column: value
             for column, value in (
@@ -249,6 +256,7 @@ class AccountsMixin(_Base):
                 ("drafter_model", drafter_model),
                 ("status", status),
                 ("newsletter_enabled_at", newsletter_enabled_at),
+                ("url", url),
             )
             if value is not None
         }
@@ -267,11 +275,25 @@ class AccountsMixin(_Base):
                 )
             row = self._conn.execute(
                 "SELECT id, kind, address, display_name, color, enabled, lookback_days, default_tab,"
-                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at"
+                " summarizer_model, drafter_model, status, memory_server, newsletter_enabled_at, url"
                 " FROM accounts WHERE id = ?",
                 (account_id,),
             ).fetchone()
         return None if row is None else self._row_to_account(row)
+
+    def learn_account_url(self, address: str, url: str) -> bool:
+        """Record the page a Gmail or Slack account syncs from, learned from the first tab that
+        identifies as that account (spec 003 §3.5). Writes only onto an empty ``url`` -- so a value set
+        at migration (the single-URL drivers) or already learned is never overwritten -- and ignores a
+        blank ``url``. Returns True when it set the column. The caller has already matched the tab to
+        this account, so the URL is trusted; the driver-pattern check guards the user-facing PATCH."""
+        address = (address or "").strip()
+        url = (url or "").strip()
+        if not address or not url:
+            return False
+        with self._tx():
+            cur = self._conn.execute("UPDATE accounts SET url = ? WHERE address = ? AND url = ''", (url, address))
+        return cur.rowcount > 0
 
     def delete_account(self, account_id: int) -> dict[str, int] | None:
         """Delete an account and everything Bento holds for it, in one transaction: its messages

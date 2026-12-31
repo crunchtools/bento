@@ -212,6 +212,9 @@ class Account:
     memory_server: dict[str, Any] | None = None
     #: When newsletter nuggets were turned on for this account (ISO-8601), '' when off.
     newsletter_enabled_at: str = ""
+    #: The exact page this account syncs from, matched to a browser tab by URL (spec 003 §4.2).
+    #: '' until known: single-URL drivers get it at creation, gmail/slack learn it from the first tab.
+    url: str = ""
 
 
 @dataclass(frozen=True)

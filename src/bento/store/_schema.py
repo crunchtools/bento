@@ -219,7 +219,12 @@ CREATE TABLE IF NOT EXISTS accounts (
     memory_server    TEXT,
     -- When newsletter nuggets were turned on for this account ('' = off). Only newsletters dated
     -- after it are digested in the background; an older one only when Scott opens its Summary tab.
-    newsletter_enabled_at TEXT NOT NULL DEFAULT ''
+    newsletter_enabled_at TEXT NOT NULL DEFAULT '',
+    -- The exact page this account syncs from, used to match it to a browser tab by URL (spec 003
+    -- §4.2). Single-URL drivers (messages/messenger/linkedin) get theirs at creation; gmail and slack
+    -- learn it from the first identifying tab, so '' means "not learned yet" and nothing is opened for
+    -- it. Validated against the driver's ACCOUNT_URL_SPECS pattern before it is stored.
+    url          TEXT NOT NULL DEFAULT ''
 );
 -- Newsletter digests: the context-aware summary of one newsletter message, cached so it is made
 -- once. status 'done', or 'not_newsletter' for a checked message so the worker doesn't recheck it.
