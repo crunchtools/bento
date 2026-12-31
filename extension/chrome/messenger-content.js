@@ -1054,7 +1054,7 @@ function bentoMsgrReactionSig(reactionsJson) {
 }
 
 // The open Reactions dialog as { "<emoji>": ["Name", ...] } keyed by the six known quick reactions, each name
-// once and in first-seen order, or {} when it names nobody. The live dialog (read 2026-12-31) has no list or row
+// once and in first-seen order, or {} when it names nobody. The live dialog has no list or row
 // roles: under its "All N" / per-emoji tabs, each person is a plain block holding an avatar (<svg><image>), a
 // 28px <img alt="<emoji>"> for their reaction, their name, and a hint -- "Click to view profile", or "Click to
 // remove" on Scott's own reaction, which reads "You". So each known-emoji img climbs to the nearest ancestor that

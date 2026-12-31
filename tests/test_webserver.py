@@ -4165,6 +4165,8 @@ def test_folder_view_restores_an_old_thread_the_window_would_drop(app: BentoApp)
     # ...but the authoritative folder listing restores it regardless of age.
     assert _post_inbox_truth(app, ["M1"], removals=False, folder_view=True).status == 200
     assert _msg_in_inbox(app, "gmail:M1") == 1
+
+
 def test_inbox_truth_linkedin_authoritative_sweep_removes_a_deleted_conversation(app: BentoApp) -> None:
     # a2892: /api/inbox-truth routes a LinkedIn authoritative_threads post to the generalized sweep off the
     # descriptor (no source name), so a conversation deleted at LinkedIn -- absent from a complete list walk,
