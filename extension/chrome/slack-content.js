@@ -21,13 +21,15 @@ function bentoSlackSelfDmTo(convType, channelName, selfName) {
 }
 
 // The account URL this Slack tab reduces to -- the workspace (/client/<T…>), carrying no channel or
-// thread below it (constitution P1, P2). Mirrors drivers.js bentoSlackAccountUrl for the page context,
-// since drivers.js runs only in the worker; it is the url_key the worker matches a tab to an account by
-// (spec 003 §3.5). "" when the href has no host. Pure and exported for node:test.
+// thread below it (constitution P1, P2). It is the url_key the worker matches a tab to an account by,
+// and the account_url the server learns ONCE (spec 003 §3.5). So it returns "" until a workspace id is
+// in the path: Slack's loading shell and any non-/client URL have no workspace, and learning the bare
+// host there would stick and block the real workspace URL from ever being learned. Pure, exported for
+// node:test. (The worker's drivers.js bentoSlackAccountUrl keeps the host as a tab-grouping fallback;
+// this one is stricter because a learned-once URL must actually name the workspace.)
 function bentoSlackUrlKey(href) {
-  var m = /^(https?:\/\/[^/]+)(\/client\/[A-Za-z0-9]+)?/.exec(href || "");
-  if (!m) return "";
-  return m[1] + (m[2] ? m[2] + "/" : "/");
+  var m = /^(https?:\/\/[^/]+)(\/client\/[A-Za-z0-9]+)/.exec(href || "");
+  return m ? m[1] + m[2] + "/" : "";
 }
 
 // The reply guard, pure so it can be unit-tested without a DOM. ``want`` is the draft's slack_channel:

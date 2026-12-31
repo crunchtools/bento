@@ -28,8 +28,9 @@ test("urlKey: reduces a Slack tab to its workspace URL, dropping the channel and
   assert.equal(urlKey("https://app.slack.com/client/T0ABC123/C0DEF456/thread/C0DEF456-1700000000.000100"),
     "https://app.slack.com/client/T0ABC123/");
   assert.equal(urlKey("https://app.slack.com/client/T0ABC123"), "https://app.slack.com/client/T0ABC123/");
-  // No workspace in the path yet (the loading shell): the host alone, so nothing deeper is learned.
-  assert.equal(urlKey("https://app.slack.com/"), "https://app.slack.com/");
+  // No workspace in the path yet (the loading shell): "" so the bare host is never learned as the account
+  // URL, which would stick (learn-once) and block the real workspace URL.
+  assert.equal(urlKey("https://app.slack.com/"), "");
   assert.equal(urlKey(""), "");
 });
 
