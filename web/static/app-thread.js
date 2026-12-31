@@ -948,7 +948,14 @@
     }
     function openLabels(e) {
       const anchor = e && (e.currentTarget || (e.target && e.target.closest("button")));
-      if (currentThread) openLabelPicker(currentThread.messages || [], function () {
+      if (!currentThread) return;
+      // One target: the open conversation, seeded from the labels already on screen. The whole-thread
+      // write updates the row and the detail chips optimistically; onApplied just re-renders here.
+      openLabelPicker([{
+        thread_id: currentThread.thread_id,
+        account: currentThread.account || "",
+        labels: threadLabelObjects(currentThread.messages || []),
+      }], function () {
         renderDetailLabelsBar(); renderDetailBody();
       }, { anchor: anchor, account: currentThread.account || "" });
     }

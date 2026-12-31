@@ -227,7 +227,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await expect(moved).toHaveCount(0);
 
   // Undo brings it back and takes the label off again, on the server too.
-  const unlabelled = page.waitForResponse((r) => /\/api\/messages\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
+  const unlabelled = page.waitForResponse((r) => /\/api\/threads\/slack.*\/labels$/.test(decodeURIComponent(r.url()))
     && r.request().postDataJSON().remove.length > 0);
   await page.locator("#bento-toast").getByText("Undo").click();
   expect((await unlabelled).status()).toBe(200);

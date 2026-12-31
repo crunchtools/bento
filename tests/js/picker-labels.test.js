@@ -1,0 +1,175 @@
+// Labeling is one request per THREAD, not one per message (a2887). The picker opens from the labels
+// the UI already holds (a list row's own chips, or the open conversation's), so a 1,000-message chat
+// opens and saves as fast as a short one: applyPickerChanges fires a single POST /api/threads/<id>/labels
+// per target thread, and reflects the result onto the list row and the open conversation at once, so
+// "Back to the list" never shows the row briefly missing the label. Driven in a stub page, like snooze.test.
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-picker.js"), "utf8");
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+/** app-picker.js loaded in a stub page. `postImpl(url, body)` decides how each label POST resolves. */
+function pickerPage(postImpl) {
+  const posts = [];
+  const sandbox = {
+    // State the picker reads/writes (declared in app-helpers.js in the browser).
+    pickerTargets: [],
+    pickerInitialState: new Map(),
+    pickerDesiredState: new Map(),
+    pickerLabels: [],
+    pickerDirty: false,
+    pickerOnApplied: null,
+    labelUndoAdded: new Set(),
+    labelUndoName: "",
+    labelUndoSnapshot: null,
+    // Catalogs the picker resolves ids against.
+    labels: [],
+    labelsById: new Map(),
+    // The views reflectThreadLabels updates optimistically.
+    allThreads: [],
+    currentThread: null,
+    // DOM / app seams the apply path touches, stubbed to no-ops.
+    labelPickerView: {},
+    pickerStatus: { textContent: "", appendChild() {} },
+    closeOverlay() {},
+    showToast() {},
+    loadLabels() {},
+    loadFolders() {},
+    loadThreads() {},
+    console: { warn() {}, error() {} },
+    postJSON(url, body) {
+      posts.push({ url, body });
+      return Promise.resolve(postImpl ? postImpl(url, body) : { label_ids: [], message_labels: {} });
+    },
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(SOURCE, ctx);
+  return {
+    sandbox,
+    posts,
+    // applyPickerChanges is optimistic + non-blocking (a2853): it reflects and closes synchronously, then
+    // writes in the background. Flush the background writes so assertions see the reconciled state too.
+    apply: async () => { vm.runInContext("applyPickerChanges", ctx)(); await settle(); await settle(); },
+    undo: (snap, added) => vm.runInContext("undoLabelChange", ctx)(snap, added),
+  };
+}
+
+/** Register a label in both catalogs so labelLookup resolves its id to an object. */
+function addLabel(p, id, path) {
+  const label = { id, name: path, path };
+  p.sandbox.labels.push(label);
+  p.sandbox.labelsById.set(id, label);
+  return label;
+}
+
+/** Normalize a value created inside the VM realm so deepEqual compares by structure, not prototype. */
+function plain(v) {
+  return JSON.parse(JSON.stringify(v));
+}
+
+test("applying a label fires ONE request per thread, to the thread endpoint", async () => {
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 7, "Projects/RHEL");
+  // One target thread that doesn't carry label 7 yet; the user toggled it on.
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "a@x", labels: [] }];
+  p.sandbox.allThreads = [{ thread_id: "gmail:T1", labels: [] }];
+  p.sandbox.pickerInitialState = new Map([[7, "off"]]);
+  p.sandbox.pickerDesiredState = new Map([[7, "on"]]);
+
+  await p.apply();
+
+  // Exactly one POST, to the WHOLE-thread endpoint (never /api/messages/.../labels).
+  assert.equal(p.posts.length, 1);
+  assert.equal(p.posts[0].url, "/api/threads/gmail%3AT1/labels");
+  assert.deepEqual(plain(p.posts[0].body), { add: [7], remove: [] });
+  assert.ok(!p.posts.some((q) => q.url.indexOf("/api/messages/") === 0));
+  // The list row was updated optimistically from the response, the moment the write landed.
+  assert.deepEqual(plain(p.sandbox.allThreads[0].labels.map((l) => l.id)), [7]);
+});
+
+test("a 1,000-message thread is still one request (the picker never sees message count)", async () => {
+  // The target carries only the thread id and the row's label union -- no per-message data at all --
+  // so the request count is independent of how long the conversation is.
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 3, "Keep");
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:huge", account: "a@x", labels: [] }];
+  p.sandbox.allThreads = [{ thread_id: "gmail:huge", labels: [] }];
+  p.sandbox.pickerInitialState = new Map([[3, "off"]]);
+  p.sandbox.pickerDesiredState = new Map([[3, "on"]]);
+
+  await p.apply();
+
+  assert.equal(p.posts.length, 1);
+  assert.equal(p.posts[0].url, "/api/threads/gmail%3Ahuge/labels");
+});
+
+test("a bulk apply is one request per thread, each the whole thread", async () => {
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 9, "Done");
+  p.sandbox.pickerTargets = [
+    { thread_id: "gmail:A", account: "a@x", labels: [] },
+    { thread_id: "gmail:B", account: "a@x", labels: [] },
+  ];
+  p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }, { thread_id: "gmail:B", labels: [] }];
+  p.sandbox.pickerInitialState = new Map([[9, "off"]]);
+  p.sandbox.pickerDesiredState = new Map([[9, "on"]]);
+
+  await p.apply();
+
+  assert.deepEqual(p.posts.map((q) => q.url), ["/api/threads/gmail%3AA/labels", "/api/threads/gmail%3AB/labels"]);
+  assert.ok(p.posts.every((q) => q.body.add[0] === 9));
+});
+
+test("labeling the OPEN conversation updates its chips and its list row at once", async () => {
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: { "gmail:m1": body.add } }));
+  addLabel(p, 4, "Now");
+  p.sandbox.currentThread = { thread_id: "gmail:T1", messages: [{ message_id: "gmail:m1", labels: [] }], labels: [] };
+  p.sandbox.allThreads = [{ thread_id: "gmail:T1", labels: [] }];
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "a@x", labels: [] }];
+  p.sandbox.pickerInitialState = new Map([[4, "off"]]);
+  p.sandbox.pickerDesiredState = new Map([[4, "on"]]);
+
+  await p.apply();
+
+  // Detail chips (thread + per-message) and the list row all carry the label immediately.
+  assert.deepEqual(plain(p.sandbox.currentThread.labels.map((l) => l.id)), [4]);
+  assert.deepEqual(plain(p.sandbox.currentThread.messages[0].labels.map((l) => l.id)), [4]);
+  assert.deepEqual(plain(p.sandbox.allThreads[0].labels.map((l) => l.id)), [4]);
+});
+
+test("re-applying a label the thread already has writes nothing", async () => {
+  const p = pickerPage();
+  const keep = addLabel(p, 2, "Keep");
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "a@x", labels: [keep] }];
+  // Desired matches initial (already on): applyPickerChanges should post nothing.
+  p.sandbox.pickerInitialState = new Map([[2, "on"]]);
+  p.sandbox.pickerDesiredState = new Map([[2, "on"]]);
+
+  await p.apply();
+
+  assert.equal(p.posts.length, 0);
+});
+
+test("undo restores each thread in one request to the thread endpoint", async () => {
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 1, "Orig");
+  addLabel(p, 5, "Added");
+  // Two threads were labeled this session (added id 5); their snapshot held only id 1.
+  const snap = [
+    { thread_id: "gmail:A", account: "a@x", labels: [1] },
+    { thread_id: "gmail:B", account: "a@x", labels: [1] },
+  ];
+  p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }, { thread_id: "gmail:B", labels: [] }];
+
+  await p.undo(snap, [5]);
+
+  // One POST per thread, to the thread endpoint: re-add the original, remove the session's addition.
+  assert.deepEqual(p.posts.map((q) => q.url), ["/api/threads/gmail%3AA/labels", "/api/threads/gmail%3AB/labels"]);
+  assert.ok(p.posts.every((q) => q.body.add.indexOf(1) >= 0 && q.body.remove.indexOf(5) >= 0));
+});

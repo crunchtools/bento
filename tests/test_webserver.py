@@ -1113,6 +1113,42 @@ def test_message_labels_apply_and_missing(app: BentoApp) -> None:
     assert missing.status == 404
 
 
+def test_thread_labels_apply_whole_thread_in_one_request(app: BentoApp) -> None:
+    # A three-message thread: ONE POST to the thread endpoint labels every message, where the old
+    # picker would have fired one POST per message. This is the long-thread guard -- a 1,000-message
+    # chat is one request, not a thousand -- scaled to what the test harness ingests.
+    _ingest(
+        app,
+        [
+            {"source_message_id": "g1", "subject": "Hi", "source_thread_id": "T1"},
+            {"source_message_id": "g2", "subject": "Re: Hi", "source_thread_id": "T1"},
+            {"source_message_id": "g3", "subject": "Re: Hi", "source_thread_id": "T1"},
+        ],
+    )
+    tag = _create_label(app, "Tagged")
+    body = json.dumps({"add": [tag["id"]], "remove": []}).encode()
+    r = app.handle("POST", "/api/threads/gmail:T1/labels", None, body)
+    assert r.status == 200
+    out = json.loads(r.body)
+    # Per-message ids for the detail chips, and the thread union for the list row.
+    assert out["message_labels"] == {"gmail:g1": [tag["id"]], "gmail:g2": [tag["id"]], "gmail:g3": [tag["id"]]}
+    assert out["label_ids"] == [tag["id"]]
+    # The row now carries the label, drawn straight from the thread's own labels.
+    data = json.loads(app.handle("GET", f"/api/threads?label={tag['id']}", None, b"").body)
+    assert data["count"] == 1 and data["threads"][0]["thread_id"] == "gmail:T1"
+    # Removing it across the thread is likewise one request, and clears every message.
+    r = app.handle("POST", "/api/threads/gmail:T1/labels", None, json.dumps({"remove": [tag["id"]]}).encode())
+    assert json.loads(r.body)["message_labels"] == {"gmail:g1": [], "gmail:g2": [], "gmail:g3": []}
+    detail = json.loads(app.handle("GET", "/api/threads/gmail:T1", None, b"").body)
+    assert detail["labels"] == [] and all(m["labels"] == [] for m in detail["messages"])
+
+
+def test_thread_labels_missing_thread_is_404(app: BentoApp) -> None:
+    _ingest(app, [{"source_message_id": "g1", "subject": "Hi", "source_thread_id": "T1"}])
+    r = app.handle("POST", "/api/threads/gmail:nope/labels", None, json.dumps({"add": [1]}).encode())
+    assert r.status == 404
+
+
 def test_bento_local_labels_on_messenger_and_linkedin(app: BentoApp) -> None:
     # S12: Messenger and LinkedIn have no native labels, so label/unlabel is Bento-local -- it applies and
     # counts like any label (never written back to the platform).
