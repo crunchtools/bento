@@ -128,6 +128,21 @@ class SyncMixin(_Base):
         windows = [self._window_since_for(account), self._window_since() if source == "gmail" else None]
         return max((window for window in windows if window), default=_ALL_TIME)
 
+    def _restore_inbox_from_view(self, account: str, source: str, view: str, threads: set[str]) -> None:
+        """Bring back any thread Bento stranded out of the inbox that Gmail's own Inbox VIEW still renders
+        (a2862). A confirmed #inbox / #category scrape is Gmail's word that these threads are in the inbox,
+        so it corrects the in:inbox SEARCH's blind spot. Add-only and lag/in-flight guarded in the store, so
+        a stale render can never undo a fresh archive and the view never sweeps anything out."""
+        if source != "gmail" or not threads or not (view == "inbox" or view.startswith("category/")):
+            return
+        restored = self._store.restore_inbox_from_view(
+            account, "gmail", threads, self._truth_floor_for(account, "gmail")
+        )
+        if restored:
+            # No account identifier here: it can be an email address (PII), and the sweep's other log
+            # lines already carry it for correlation by timestamp.
+            log.info("inbox view: restored %d thread(s) the in:inbox search omitted", restored)
+
     def _api_sync_delta(self, query: dict[str, list[str]]) -> Response:
         """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.
 
@@ -256,6 +271,12 @@ class SyncMixin(_Base):
         # Ingest NEVER sets inbox membership from a view and NEVER reconciles: the URL hash leads the
         # rendered list, so any view-based inference is unsafe. Membership (in and out) is owned only
         # by set_inbox_truth(), fed by the confirmed #search/in:inbox page-through (/api/inbox-truth).
+        #
+        # ONE exception, add-only: Gmail's search index can lag its own Inbox label VIEW, so the in:inbox
+        # SEARCH that feeds set_inbox_truth sometimes omits a thread Gmail's Inbox still shows -- stranding a
+        # thread Bento archived but Gmail never did (a2862). A confirmed #inbox / #category render is Gmail's
+        # own word that these threads are in the inbox, so restore any such thread Bento stranded out of it.
+        self._restore_inbox_from_view(account, default_source, view, threads)
         if stored:
             self._sync.note_ingest()
         # A read of this account's source finished (even storing nothing): record it for source health,

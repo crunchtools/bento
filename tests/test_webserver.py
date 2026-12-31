@@ -3677,3 +3677,38 @@ def test_search_submit_bounds_the_pending_park(app: BentoApp) -> None:
     # A phrase already parked is not a new one, so re-submitting it is still accepted.
     assert json.loads(submit("a@example.com", "phrase 0").body) == {"queued": True}
     assert submit("b@example.com", "x" * (_MAX_QUERY_LEN + 1)).status == 400
+
+
+def test_inbox_view_ingest_restores_a_thread_the_search_index_hid(app: BentoApp) -> None:
+    # End to end (a2862): a thread Scott archived in Bento that Gmail never actually archived, and that
+    # Gmail's in:inbox SEARCH index no longer lists, is stranded out of Bento's inbox -- until Gmail's
+    # own Inbox VIEW is scraped and ingested (view="#inbox"), which is Gmail's word that it IS in the
+    # inbox and restores it. No search pass can bring it back, because the search never sees it.
+    store = app._store
+    msg = {
+        "from_address": "shop@example.net",
+        "subject": "Your order has shipped",
+        "source_thread_id": "T1",
+        "source_message_id": "M1",
+    }
+    body = json.dumps({"account": "you@example.com", "view": "#inbox", "messages": [msg]}).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+    # It was in the inbox, then Scott archived it; Gmail answered ok but never applied it. Age it past lag.
+    store.set_inbox_truth("you@example.com", "gmail", {"M1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", "gmail:T1")
+    [(action_id,)] = store._conn.execute("SELECT id FROM actions").fetchall()
+    store.complete_action(action_id, ok=True)
+    store._conn.execute(
+        "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
+    )
+    store._conn.execute(
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+    )
+    store._conn.commit()
+    assert store._conn.execute("SELECT in_inbox FROM messages WHERE message_id = 'gmail:M1'").fetchone()[0] == 0
+
+    # Gmail's Inbox VIEW still renders the thread: scraping and ingesting that view restores membership.
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+    row = store._conn.execute("SELECT in_inbox, inbox_reason FROM messages WHERE message_id = 'gmail:M1'").fetchone()
+    assert (row[0], row[1]) == (1, "inbox-view")
