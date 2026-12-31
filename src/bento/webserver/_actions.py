@@ -387,9 +387,23 @@ class ActionsMixin(_Base):
             return _json(400, {"error": "account is required"})
         return _json(200, {"actions": self._store.pending_actions(account)})
 
+    def _wake_due_source_snoozes(self) -> int:
+        """Unarchive at the source each non-Gmail thread whose snooze has come due and that a snooze
+        archived there, dropping its snooze -- so it returns to the inbox on the platform as well as in
+        Bento (Scott: every snooze uses the platform's own archive). Driven both by the extension's
+        pending-accounts poll and by a thread-list read, whichever comes first. Returns how many woke."""
+        woke = self._store.due_source_snoozes()
+        for tid in woke:
+            self._store.perform_action("unarchive", tid, actor="snooze")
+        if woke:
+            self._sync.poke()  # a queued source unarchive: wake the parked extension long-poll to mirror it
+        return len(woke)
+
     def _actions_pending_accounts(self) -> Response:
         """The accounts that have queued actions, without marking any sent -- so the extension
-        opens a background tab only for accounts that actually need mirroring."""
+        opens a background tab only for accounts that actually need mirroring. A snooze that has come
+        due is first unarchived at the source here (the extension's frequent poll)."""
+        self._wake_due_source_snoozes()
         return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response:
