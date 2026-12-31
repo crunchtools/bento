@@ -126,12 +126,19 @@
     anchor.appendChild(mirSet);
   }
 
-  function renderAccountDetail(account) {
+  function renderAccountDetail(account, healthRow, descriptor) {
     accountDetailForm.textContent = "";
     accountDetailForm.onsubmit = function (e) { e.preventDefault(); };
 
     const status = el("div", "bento-settings__status");
     status.setAttribute("aria-live", "polite");
+
+    // --- Status: the SAME live health the account's row shows, at the top of the dialog (a2863):
+    //     signed in, tab state, last sync, a quiet/error warning, and the nudge controls. ---
+    const healthSet = el("fieldset", "bento-fieldset");
+    healthSet.appendChild(el("legend", null, "Status"));
+    healthSet.appendChild(accountHealthBlock(account, healthRow || null, descriptor || null, { compact: false }));
+    accountDetailForm.appendChild(healthSet);
 
     // --- Identity: display name + colour + enabled ---
     const idSet = el("fieldset", "bento-fieldset");
@@ -610,77 +617,6 @@
     // Per-account sync-status detail (no backend field).
     soonSet.appendChild(el("p", "bento-field__hint", "Per-account sync status — pending backend support."));
     accountDetailForm.appendChild(soonSet);
-  }
-
-  // Read-only Connectors dashboard: a line per account (dot, name, kind, on/off, lookback) and the
-  // AI model connection (backend, project, base model, two role models). Reuses /api/accounts and
-  // the settings already rendered.
-  async function populateConnectors(container, settings) {
-    const s = settings || {};
-    let accounts;
-    try {
-      accounts = ((await getJSON("/api/accounts")) || {}).accounts || [];
-    } catch (err) {
-      container.textContent = "";
-      container.appendChild(el("p", "bento-field__hint", "Couldn't load connectors."));
-      return;
-    }
-    container.textContent = "";
-
-    container.appendChild(el("h3", "bento-connectors__heading", "Accounts"));
-    if (!accounts.length) {
-      container.appendChild(el("p", "bento-field__hint", "No accounts connected yet."));
-    } else {
-      accounts.forEach(function (a) {
-        const line = el("div", "bento-connectors__row");
-        line.appendChild(accountObjDot(a));
-        line.appendChild(el("span", "bento-connectors__name", a.display_name || a.address));
-        line.appendChild(el("span", "bento-account-row__dot-sep", "·"));
-        line.appendChild(el("span", null, bentoAccountKindLabel(a.kind)));
-        line.appendChild(el("span", "bento-account-row__dot-sep", "·"));
-        line.appendChild(el("span", null, a.enabled ? "on" : "off"));
-        line.appendChild(el("span", "bento-account-row__dot-sep", "·"));
-        line.appendChild(el("span", null, lookbackSummary(a.lookback_days).replace(/^Lookback: /, "")));
-        container.appendChild(line);
-      });
-    }
-
-    // AI models are per account now: one line each showing the fixed provider and the chosen
-    // Summarizer/Drafter (or "default", or the no-key state for a personal account without a key).
-    container.appendChild(el("h3", "bento-connectors__heading", "AI models"));
-    accounts.forEach(function (a) {
-      const provider = a.provider || accountProvider(a.address);
-      const line = el("div", "bento-connectors__row");
-      line.appendChild(el("span", "bento-connectors__key", a.display_name || a.address));
-      let detail;
-      if (provider === "openrouter" && a.openrouter_key_present !== true) {
-        detail = providerLabel(provider) + " · no key";
-      } else {
-        detail = providerLabel(provider)
-          + " · " + (a.summarizer_model || "default")
-          + " / " + (a.drafter_model || "default");
-      }
-      line.appendChild(el("span", null, detail));
-      container.appendChild(line);
-    });
-
-    // Resync all: queue a full sweep across every account.
-    const actions = el("div", "bento-connectors__actions");
-    const resyncAll = el("button", "pf-v6-c-button pf-m-secondary");
-    resyncAll.type = "button";
-    resyncAll.appendChild(el("span", "pf-v6-c-button__text", "Resync all"));
-    const connStatus = el("span", "bento-field__hint");
-    resyncAll.addEventListener("click", function () {
-      resyncAll.disabled = true;
-      connStatus.textContent = "";
-      postJSON("/api/sweep", { full: true })
-        .then(function () { connStatus.textContent = "Sweep queued."; })
-        .catch(function (err) { console.warn("Bento: resync request failed", err); connStatus.textContent = "Couldn't request a resync."; })
-        .finally(function () { resyncAll.disabled = false; });
-    });
-    actions.appendChild(resyncAll);
-    actions.appendChild(connStatus);
-    container.appendChild(actions);
   }
 
   // Fill the Settings "Browser extension" block from /api/extension-info: the served vs
