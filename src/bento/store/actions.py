@@ -391,14 +391,25 @@ class ActionsMixin(_Base):
             if action in ("read", "unread"):
                 undo["unread"] = {str(r["message_id"]): int(r["unread"]) for r in rows}
                 target = 1 if action == "unread" else 0
+                # Bump the change instant alongside the flag (issue #121 step 7): a read/unread flip must
+                # travel the GET /api/sync feed so another open client re-fetches and sees it, as an
+                # archive/trash already does by bumping inbox_changed_at.
                 self._conn.executemany(
-                    "UPDATE messages SET unread = ? WHERE message_id = ?",
-                    [(target, mid) for mid in message_ids],
+                    "UPDATE messages SET unread = ?, inbox_changed_at = ? WHERE message_id = ?",
+                    [(target, now, mid) for mid in message_ids],
                 )
             if action == "star":
                 undo["removed_star"] = self._add_label_to_messages_locked("Starred", message_ids)
             if action == "unstar":
                 undo["added_star"] = self._remove_label_from_messages_locked("Starred", message_ids)
+            if action in ("star", "unstar"):
+                # A star flip is stored as a label, with no column of its own, so bump the change instant
+                # explicitly (issue #121 step 7) -- otherwise the feed never carries it and a second open
+                # client stays stale.
+                self._conn.executemany(
+                    "UPDATE messages SET inbox_changed_at = ? WHERE message_id = ?",
+                    [(now, mid) for mid in message_ids],
+                )
 
             gmail_tid = self._gmail_thread_id(thread_id)
             gmail_thread_ids = [gmail_tid] if gmail_tid else []
