@@ -6,7 +6,7 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 ## Before you start
 
 - Every write case goes to your own Messenger conversation only.
-- Delete (E4) and Report spam (E9) can't be undone — get the owner's OK, and run them last.
+- Delete (E5) and Report spam (E10) can't be undone — get the owner's OK, and run them last.
 - Reload the Bento extension so Chrome runs the build under test, and note both versions.
 
 ## Basic
@@ -41,13 +41,13 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 **Pass when:** it sends to exactly that conversation and arrives once in Bento and in Messenger.
 
-### B6: Reply, Reply all, and Forward (**write**)
+### B6: Reply, Reply all, and Bento forward (**write**)
 
 1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).
 2. Reply all: on Gmail use Reply all; on a chat platform send a normal message into the conversation, which already reaches everyone.
-3. Forward a message to another conversation.
+3. Bento forward: forward a message to another conversation from Bento's Forward.
 
-**Pass when:** each send lands once in the right conversation in Bento and in Messenger, carrying the original content where forwarded.
+**Pass when:** each send lands once in the right conversation in Bento and in Messenger, the forward carrying the original's text as a new message Bento sent.
 
 ### B7: React (add, change, remove) (**write**)
 
@@ -81,49 +81,55 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 **Pass when:** the message arrives with the attachment in Bento and in Messenger; or Bento greys attachment-send with a reason where Messenger can't.
 
-### E2: Star/unstar (Gmail) (**write**)
+### E2: Platform forward (**write**)
+
+1. Forward a message to yourself using Messenger's own forward, offered from Bento.
+
+**Pass when:** it arrives once with what Messenger's forward adds (attachments, the forwarded header or label); or Bento greys platform forward with a reason where it doesn't offer it.
+
+### E3: Star/unstar (Gmail) (**write**)
 
 1. Star a conversation in Bento, then unstar it.
 
 **Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### E3: Save a draft (Gmail) (**write**)
+### E4: Save a draft (Gmail) (**write**)
 
 1. Start a reply or message in Bento, leave without sending, and come back to it.
 
 **Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### E4: Delete (**write**)
+### E5: Delete (**write**)
 
 1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
 **Pass when:** Bento asks first; after you confirm it is gone in Bento and in Messenger (to Trash where Messenger has one); or Bento greys Delete with a reason where Messenger can't.
 
-### E5: Unsend (**write**)
+### E6: Unsend (**write**)
 
 1. Send yourself a message, then unsend it from Bento.
 
 **Pass when:** the message is withdrawn in Bento and in Messenger; or Bento greys Unsend with a reason where Messenger can't.
 
-### E6: Edit a sent message (**write**)
+### E7: Edit a sent message (**write**)
 
 1. Send yourself a message, then edit its text from Bento.
 
 **Pass when:** the edited text shows in Bento and in Messenger; or Bento greys Edit with a reason where Messenger can't.
 
-### E7: Mute (**write**)
+### E8: Mute (**write**)
 
 1. Mute a conversation in Bento, then unmute it.
 
 **Pass when:** the muted state shows in Bento and in Messenger; or Bento greys Mute with a reason where Messenger can't.
 
-### E8: Snooze (**write**)
+### E9: Snooze (**write**)
 
 1. Snooze a conversation in Bento for a short time and let it return.
 
 **Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-### E9: Report spam (**write**)
+### E10: Report spam (**write**)
 
 1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
