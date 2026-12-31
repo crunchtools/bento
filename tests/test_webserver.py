@@ -4058,3 +4058,28 @@ def test_folder_view_adds_back_a_thread_the_search_dropped(app: BentoApp) -> Non
 
     assert _post_inbox_truth(app, ["M1"], removals=False, folder_view=True).status == 200
     assert _msg_in_inbox(app, "gmail:M1") == 1
+
+
+def test_folder_view_restores_an_old_thread_the_window_would_drop(app: BentoApp) -> None:
+    # a2876 / Mondo: Gmail's own Inbox-FOLDER (fd) listing is the authoritative label index, so a thread it
+    # lists is in the inbox however old it is. A thread last touched months before the sync window that Bento
+    # has out of the inbox (a stale 'label-ingest' row, like the live Mondo thread) is dropped by the age floor
+    # on a rendered-view add, but a folder-view pass restores it regardless of age.
+    store = app._store
+    store.update_settings({"sync_window_days": 14})  # a real window, so an old thread sits outside it
+    old = (datetime.now(UTC) - timedelta(days=120)).isoformat()  # well before the 14-day window
+    _gmail_inbox_scrape(app, "T1", "M1")
+    store._conn.execute(
+        "UPDATE messages SET received_at = ?, ts_utc = ?, in_inbox = 0, inbox_reason = 'label-ingest'"
+        " WHERE message_id = 'gmail:M1'",
+        (old, old),
+    )
+    store._conn.commit()
+    assert _msg_in_inbox(app, "gmail:M1") == 0
+
+    # A rendered-view add is floored, so it leaves the old thread out...
+    assert _post_inbox_truth(app, ["M1"], removals=False, folder_view=False).status == 200
+    assert _msg_in_inbox(app, "gmail:M1") == 0
+    # ...but the authoritative folder listing restores it regardless of age.
+    assert _post_inbox_truth(app, ["M1"], removals=False, folder_view=True).status == 200
+    assert _msg_in_inbox(app, "gmail:M1") == 1

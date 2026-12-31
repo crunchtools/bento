@@ -103,6 +103,13 @@ path = "tests/_fakes.py"
 justification = "The msg() test builder takes boolean fixture toggles (list_unsub, in_inbox) to construct Message test data; boolean builder parameters are idiomatic in test fixtures, not production flag proliferation."
 classification = "by_design"
 
+[[exceptions]]
+check = "CH006-primitive_obsession"
+path = "src/bento/store/inbox.py"
+pattern = "set_inbox_truth"
+justification = "set_inbox_truth's two bools are orthogonal dimensions of one truth pass, not a primitive-obsession smell: 'remove' is whether the pass is a complete page-through that may sweep (vs an add-only quick pass), and 'unfloored_adds' (a2876) is whether the read is Gmail's own authoritative Inbox-folder label index, whose adds ignore the age floor. Both are keyword-only, so every call names them."
+classification = "by_design"
+
 # -- a2586's test-lint policy, inherited by this branch --
 [[exceptions]]
 check = "EV002-manifest_lint_suppression"

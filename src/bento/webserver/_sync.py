@@ -463,7 +463,12 @@ class SyncMixin(_Base):
         # list and sends a removal floor, so only conversations newer than it are swept and older,
         # possibly virtualised ones are left alone.
         removals, floor = _resolve_chat_removal_floor(parsed, source, removals, self._truth_floor_for(account, source))
-        added, removed = self._store.set_inbox_truth(account, source, seen, floor=floor, remove=removals)
+        # Gmail's own Inbox-FOLDER (fd) listing is the authoritative label index, so a thread it lists is in
+        # the inbox however old it is: let a folder-view ADD ignore the age floor (removal stays floored). A
+        # rendered #inbox/#category view keeps the floor -- a stale render must not drag old mail in (a2876).
+        added, removed = self._store.set_inbox_truth(
+            account, source, seen, floor=floor, remove=removals, unfloored_adds=folder_view
+        )
         if removals and source == "gmail":
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
             repushed, restored = self._store.repush_unapplied(account, seen, floor)

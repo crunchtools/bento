@@ -562,13 +562,15 @@ class InboxMixin(_Base):
                 repushed += 1
         return repushed, restored
 
-    def set_inbox_truth(
+    def set_inbox_truth(  # noqa: PLR0913 -- orthogonal truth-pass dimensions (floor/remove/unfloored_adds), each distinct
         self,
         account: str,
         source: str,
         seen_ids: set[str],
         floor: str | None = None,
+        *,
         remove: bool = True,
+        unfloored_adds: bool = False,
     ) -> tuple[int, int]:
         """Authoritative inbox membership from a #search/in:inbox page-through. Within the window
         ``floor``, the seen ids are inbox mail: set exactly those rows to in_inbox=1. When ``remove``
@@ -578,6 +580,11 @@ class InboxMixin(_Base):
         is archived off a partial read. This is the only place membership is set to 1 -- no scrape view
         is ever trusted, because Gmail's URL hash leads the rendered list. An empty set is a no-op (a
         failed sweep must never empty the inbox). Returns (added, removed). ``floor`` is required.
+
+        ``unfloored_adds`` lifts the age floor on the ADD arm only (removal stays floored): for a read that
+        is Gmail's own Inbox-FOLDER (fd) listing, the authoritative label index, a listed thread is in the
+        inbox however old it is, so an archived thread last touched before the sync window is still restored
+        (a2876). A rendered #inbox view keeps the floor -- that path restores through restore_inbox_from_view.
 
         The id namespace is keyed on ``source`` (``gmail:``/``slack:``), so this serves Slack too: on
         Slack there is no external archive, so inbox membership is defined here from the account's
@@ -618,8 +625,10 @@ class InboxMixin(_Base):
             # the seen set, so a conversation still listed is in the inbox however old it is -- the age
             # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL
             # below, so a virtualised old row is never swept. Gmail/Slack page a windowed search, so their
-            # ADD stays floored.
-            add_floored = source not in ("messages", "messenger", "linkedin")
+            # ADD stays floored -- UNLESS ``unfloored_adds``: Gmail's own Inbox-FOLDER (fd) listing is the
+            # authoritative label index for what is in the inbox right now, so a thread it lists is in the
+            # inbox however old it is (a thread last touched before the window, a2876). Removal stays floored.
+            add_floored = source not in ("messages", "messenger", "linkedin") and not unfloored_adds
             added = self._conn.execute(
                 "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
                 " inbox_reason = 'inbox-truth', inbox_changed_at = ?"

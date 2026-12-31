@@ -1829,6 +1829,30 @@ def test_inbox_view_message_id_match_still_wont_push_fresh_mail_in(store: Store)
     assert _membership(store, f"gmail:{_REKEY_HEX}")[0] == 0
 
 
+def test_folder_truth_beats_the_age_floor_but_a_view_render_does_not(store: Store) -> None:
+    # a2876 / Mondo: a thread last touched before the sync window that Gmail's inbox still lists. Gmail's own
+    # Inbox-FOLDER (fd) listing is the authoritative label index, so its truth pass restores the thread
+    # regardless of age; a rendered #inbox view must NOT (a stale render can't drag old mail in), so it stays
+    # floored. The two arms diverge on exactly this old, out-of-window thread.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])  # dated 2026-12-17
+    store._conn.execute("UPDATE messages SET in_inbox = 0, inbox_reason = 'inbox-truth' WHERE message_id = 'gmail:m1'")
+    store._conn.commit()
+    floor = "2027-06-01T00:00:00+00:00"  # after the message's date: it is outside the window
+
+    # The rendered-view restore keeps the floor (reason is eligible, so only the floor can be gating it).
+    assert store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, floor) == 0
+    assert _membership(store, "gmail:m1")[0] == 0
+    # A floored truth add (the rendered search path) also leaves the old thread out.
+    assert store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor=floor, remove=False) == (0, 0)
+    assert _membership(store, "gmail:m1")[0] == 0
+    # The authoritative folder listing restores it regardless of age.
+    added, _ = store.set_inbox_truth(
+        "worker@example.com", "gmail", {"m1"}, floor=floor, remove=False, unfloored_adds=True
+    )
+    assert added == 1
+    assert _membership(store, "gmail:m1") == (1, "inbox-truth")
+
+
 def test_a_gmail_archive_is_not_done_until_gmail_confirms_it(store: Store) -> None:
     # Regression (a2862): queuing an archive must NOT mark it done. It stays queued, Bento hiding the
     # thread locally, until the extension reports Gmail actually applied it (complete_action ok=True).
