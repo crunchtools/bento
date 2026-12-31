@@ -17,7 +17,7 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
 // do nothing, and ``status`` is how it answers one (0: it can't be reached). Gmail refuses every list request after
 // ``readsUntil``. ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity }) {
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [], postThrows = "" }) {
   const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [] };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
@@ -87,14 +87,22 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   const look = (none) => (selector) => { if (/Send|button|Message Body|editable/.test(selector)) page.touched += 1; return none; };
   const document = { hidden: true, addEventListener() {}, querySelector: look(null), querySelectorAll: look([]), title: "" };
   const context = vm.createContext({
-    console, URL, document, XMLHttpRequest: XHR, setTimeout, clearTimeout, BigInt, crypto,
+    console, URL, document, XMLHttpRequest: XHR, clearTimeout, BigInt, crypto,
+    // gm()'s 30 s fallback timer is cleared on reply; unref it so a test that rejects gm (and never replies)
+    // doesn't keep the runner alive for 30 s on a dangling handle.
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; },
     location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", pathname: "/mail/u/0/", hash: "#inbox" },
     addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
     removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
     chrome: { runtime: { lastError: null, sendMessage: (message) => page.told.push(plain(message)), onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
   });
   context.window = context;
-  context.postMessage = (data) => setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
+  context.postMessage = (data) => {
+    // Simulate a window.postMessage failure for one gm-req kind, so gm()'s executor throws and its promise
+    // rejects -- the only way to exercise a rejected gm() request (gatehouse #135).
+    if (postThrows && data && data.bento === "gm-req" && data.kind === postThrows) throw new Error("postMessage failed");
+    setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
+  };
   // ``rows`` is the drawn list, [{hex, thread, subject, unread, chips}]; page.scrape() reads it as Bento does.
   const rowNode = (r) => ({
     subject: r.subject,
@@ -105,6 +113,14 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   });
   page.rows = [];
   document.querySelectorAll = (selector) => (selector === "tr.zA" ? page.rows.map(rowNode) : look([])(selector));
+  // A per-message Add-reaction affordance: only the message whose legacy hex is in ``reactable`` carries the
+  // button, so the dry-run's target-scoped lookup can be told apart from a whole-document one (gatehouse #135).
+  const reactableSet = new Set(reactable);
+  document.querySelector = (selector) => {
+    const m = /^\[data-legacy-message-id="([0-9a-f]+)"\]$/i.exec(selector);
+    if (m) return { querySelector: (sel) => (/Add reaction/.test(sel) && reactableSet.has(m[1]) ? {} : null) };
+    return look(null)(selector);
+  };
   context.Bento = {
     MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
     q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject } : null),
@@ -510,4 +526,48 @@ test("once Bento has changed mail, rows drawn before it are not read as Gmail's 
   assert.equal(fresh.source_message_id, "1a2c600000000001");
   assert.equal(fresh.unread, true);
   assert.equal("source_labels" in fresh, false); // the server leaves labels alone without the field
+});
+
+test("a Gmail reaction is sent as one reply-style message carrying the emoji (a2850 S21)", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
+  assert.deepEqual([r.ok, r.retry], [true, false]);
+  assert.equal(page.posts.length, 1); // one POST, like a reply
+  const [op2, op3] = page.posts[0][1][0];
+  assert.equal(op2[0], 2); // op 2 carries the new message
+  assert.equal(op3[0], 3); // op 3 marks the thread's labels
+  const message = op2[1][1][1][0][0];
+  assert.deepEqual(message[70], ["🦄"]); // the emoji
+  assert.equal(message[74], 4); // Gmail's reaction marker
+});
+
+test("a Gmail react dry-run reports availability without sending, and a remove is refused (a2850 S21)", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  // No Add-reaction button on the target message -> unavailable; a dry-run never POSTs.
+  const dry = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
+  assert.deepEqual([dry.ok, page.posts.length], [false, 0]);
+  // Gmail is add-only: a remove is refused outright and never POSTs.
+  const removed = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", remove: true } });
+  assert.deepEqual([removed.ok, removed.error, page.posts.length], [false, "Gmail can't remove a sent reaction", 0]);
+});
+
+test("a Gmail react dry-run reads the TARGET message's affordance, not the whole conversation (a2850 S21)", async () => {
+  // Group mail greys the reaction control per message, so availability must be read from the target's own
+  // button -- a sibling message carrying one must not report the target as reactable (gatehouse #135).
+  const onTarget = gmailPage({ mail: conversation("^i"), find: () => true, reactable: [M1] });
+  const yes = await onTarget.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
+  assert.deepEqual([yes.ok, onTarget.posts.length], [true, 0]);
+  // Only a SIBLING (M2) carries the button; the target (M1) does not -> the target is unavailable.
+  const onSibling = gmailPage({ mail: conversation("^i"), find: () => true, reactable: [M2] });
+  const no = await onSibling.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
+  assert.deepEqual([no.ok, onSibling.posts.length], [false, 0]);
+});
+
+test("a rejected Gmail react request answers retryable, not silently dropped (a2850 S21)", async () => {
+  // gm() rejects only if its executor throws (here postMessage fails). The react handler's rejection path must
+  // still answer -- retryably, like a status-0 reply -- rather than leave the sendResponse hanging (#135).
+  const page = gmailPage({ mail: conversation("^i"), find: () => true, postThrows: "react" });
+  const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
+  assert.deepEqual([r.ok, r.retry], [false, true]);
+  assert.equal(page.posts.length, 0); // nothing reached the network
 });

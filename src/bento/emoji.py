@@ -594,6 +594,40 @@ def _reaction_count(entry: dict[str, object]) -> int:
         return 1
 
 
+#: Two classes of emoji, so a plain arrow or symbol can't pass as a reaction (gatehouse #135):
+#:   * default-presentation emoji (Emoji_Presentation=Yes) -- the supplementary pictograph block and the
+#:     specific BMP code points Unicode renders as emoji by default -- match on their own;
+#:   * text-default symbols that only become emoji with an explicit VS16 (U+FE0F) -- arrows, dingbats,
+#:     technical and misc symbols -- match ONLY when that selector follows, so a bare "→" or "☀" is rejected.
+#: Built from ranges because src/ is read-only and cannot pull a PyPI emoji package. Conservative: a flag
+#: (a pair of regional indicators) or a keycap is not matched, so those fail closed rather than queue an
+#: ambiguous reaction.
+_EMOJI_PRES = (
+    "\U0001f000-\U0001faff"
+    "⌚⌛⏩-⏬⏰⏳◽◾☔☕♈-♓♿⚓⚡"
+    "⚪⚫⚽⚾⛄⛅⛎⛔⛪⛲⛳⛵⛺⛽✅"
+    "✊✋✨❌❎❓-❕❗➕-➗➰➿⬛⬜⭐⭕"
+)
+_EMOJI_TEXT = "←-⇿⌀-⏿☀-➿⬀-⯿"  # text default: emoji only with a VS16
+_SKIN = "\U0001f3fb-\U0001f3ff"  # skin-tone modifiers
+_VS16 = "️"  # the emoji variation selector
+_ZWJ = "‍"
+#: One emoji atom: a default-presentation emoji (optional skin tone, optional VS16), or a text-default symbol
+#: made emoji by a required VS16. A grapheme is one atom plus any ZWJ-joined atoms (👨‍💻).
+_EMOJI_ATOM = "(?:[" + _EMOJI_PRES + "][" + _SKIN + "]?" + _VS16 + "?|[" + _EMOJI_TEXT + "]" + _VS16 + ")"
+_SINGLE_EMOJI_RE = re.compile(_EMOJI_ATOM + "(?:" + _ZWJ + _EMOJI_ATOM + ")*")
+
+
+def is_single_emoji(value: object) -> bool:
+    """True when ``value`` is exactly one emoji grapheme and nothing else -- no text, no two emoji, no spaces.
+    Used where a source takes any emoji rather than a fixed offered set (Gmail): membership can't gate it, so
+    its shape is checked instead. ``value`` comes straight off a JSON payload, so a non-string (a number, a
+    list) fails closed rather than raising."""
+    if not isinstance(value, str):
+        return False
+    return bool(_SINGLE_EMOJI_RE.fullmatch(value.strip()))
+
+
 def apply_own_reaction(stored: str, emoji: str, remove: bool, source: str = "messenger") -> str:
     """Apply Scott's own add or removal of ``emoji`` to a stored reactions JSON string, local-first: the
     pill changes in Bento the instant he clicks, before the Messenger mirror confirms (batch 11). On add,

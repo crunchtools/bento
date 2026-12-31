@@ -9,7 +9,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from bento.emoji import apply_own_reaction
+from bento.emoji import apply_own_reaction, is_single_emoji
 from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
 from bento.sources import KNOWN_SOURCES, SOURCES
 
@@ -634,6 +634,7 @@ class ActionsMixin(_Base):
                 "messages": MESSAGES_REACTIONS,
                 "slack": SLACK_REACTIONS,
                 "linkedin": LINKEDIN_REACTIONS,
+                "gmail": None,  # Gmail takes any single emoji, not a fixed set
             }.get(source, ())
             # Where the extension finds a Slack message; {} for the other sources, None when it can't be found.
             place = self._slack_message_place_locked(thread_id, source_message_id) if source == "slack" else {}
@@ -641,14 +642,20 @@ class ActionsMixin(_Base):
             # message to react to until the conversation is opened, so refuse it (a2820).
             if source == "linkedin" and source_message_id.startswith("L"):
                 return None
-            if emoji not in offered or not source_message_id or place is None:
+            # Gmail reactions are add-only: there is no native remove/change of a sent reaction. A remove
+            # before anything is sent is a cancel the UI handles inside Bento's undo window, never queued here.
+            if source == "gmail" and remove:
+                return {"refused": "Gmail can't remove a sent reaction"}
+            # Gmail (offered is None) takes any single emoji; the fixed-set sources gate on membership.
+            emoji_ok = is_single_emoji(emoji) if offered is None else emoji in offered
+            if not emoji_ok or not source_message_id or place is None:
                 return None
             full_mid = f"{source}:{source_message_id}"
             account = str(rows[0]["account"])
             mirrored = messenger_mirror and self._messenger_thread_id(thread_id) is not None
             # LinkedIn, like Slack and Messages, always queues a react (never dry-run): it is one click on one
             # message, and a pill that never left Bento would be a lie.
-            queued = source in ("messages", "slack", "linkedin") or mirrored
+            queued = source in ("messages", "slack", "linkedin", "gmail") or mirrored
             state = "queued" if queued else "local"
             # Local-first (Scott's rule): change the stored pill now, and stash the prior value so a mirror
             # failure restores it via _rollback_locked. The harvested bubble reconciles it on the next read. The

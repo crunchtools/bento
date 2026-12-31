@@ -102,6 +102,15 @@ function bentoWhoamiReply(account, state, urlKey) {
   return { account: account, url_key: urlKey || "", session: !!(state && state.session === true) };
 }
 
+// Whether the given DOM scope offers a Gmail reaction: Gmail draws a "button[aria-label='Add reaction']"
+// on each message a reader may react to, and greys (removes) it on the messages it won't take -- group
+// mail most of all (spec 003 §4, S21). The react dry-run reports this so the webapp greys B7's react
+// chip per message. Pure and exported for node:test. GUESS (a2850): the exact aria-label is from a live
+// capture; the manual-QA B7 run confirms it against grouped and ungrouped mail.
+function bentoGmailCanReact(scope) {
+  return !!(scope && scope.querySelector && scope.querySelector('button[aria-label="Add reaction"]'));
+}
+
 // Gmail's internal web-sync label ids (the ^-prefixed strings in a message's label list, m[10]) that
 // mark an inbox category, mapped to the #category token the server knows (store.py CATEGORY_LABEL_PATHS).
 // Both families are matched -- the current ^smartlabel_* and the older ^sq_ig_i_* -- so a vocabulary
@@ -1159,7 +1168,7 @@ var BENTO_ACTION_LABELS = {
     var hay =
       attr(acctEl, "aria-label") + " " + text(acctEl) + " " + attr(acctEl, "title");
     // Match the address body only, so wrapping punctuation like the "(" in
-    // "Scott (scott@gmail.com)" never leaks into the stored account.
+    // "Scott (someone@example.com)" never leaks into the stored account.
     var addr = hay.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
     return addr ? addr[0] : "";
   }
@@ -2511,6 +2520,43 @@ var BENTO_ACTION_LABELS = {
       }).then(sendResponse, function (err) { sendResponse({ outcome: "failed", error: String(err) }); });
       return true; // async response
     }
+    if (message.type === "BENTO_GMAIL_REACT") {
+      var want = message.react || {};
+      // Gmail offers no remove or change: the server refuses it with a 409 before it reaches a tab
+      // (store/actions.py), so a remove that still arrives here is a bug upstream -- never POST one.
+      if (want.remove) {
+        sendResponse({ ok: false, retry: false, error: "Gmail can't remove a sent reaction" });
+        return; // sync reply
+      }
+      // A dry-run never sends: it reports whether THIS message takes a reaction, read from its own
+      // Add-reaction affordance, so the webapp can grey B7 on group mail. Scope to the target message, not
+      // the whole conversation: Gmail greys the control per message, so a sibling's button must not report
+      // the target as reactable (gatehouse #135). GUESS (a2850): the open message wrapper carries its bare
+      // legacy hex on data-legacy-message-id -- the B7 manual-QA run confirms it.
+      if (want.dry_run) {
+        var dryId = /^[0-9a-f]+$/i.test(want.source_message_id || "") ? want.source_message_id : "";
+        var dryTarget = dryId ? document.querySelector('[data-legacy-message-id="' + dryId + '"]') : null;
+        sendResponse({ ok: bentoGmailCanReact(dryTarget), retry: false, error: "" });
+        return; // sync reply
+      }
+      var reactThread = hexToDecimal(want.thread_id || "");
+      var reactParent = hexToDecimal(want.source_message_id || "");
+      if (!reactThread || !reactParent) {
+        sendResponse({ ok: false, retry: false, error: "no Gmail id to react to" });
+        return; // sync reply
+      }
+      // Gmail stamps the authenticated sender on the reaction send, so from/name only keep the payload
+      // well-formed; the account address is this tab's own.
+      gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji,
+        from: currentAccountAddress(), name: "" }).then(function (resp) {
+        sendResponse({ ok: resp.status === 200, retry: resp.status === 0, error: resp.error || "" });
+      }, function (err) {
+        // A rejected send (network/transport failure, not an HTTP status) is retryable, like a status-0 reply
+        // -- never drop it silently (gatehouse #135).
+        sendResponse({ ok: false, retry: true, error: String(err) });
+      });
+      return true; // async response
+    }
     if (message.type === "BENTO_BACKFILL_BODIES") {
       var bodies = Array.isArray(message.bodies) ? message.bodies : [];
       backfillBodies(bodies).then(function (r) {
@@ -2528,6 +2574,7 @@ if (typeof module !== "undefined" && module.exports) {
     notReadyResults: bentoNotReadyResults,
     whoamiReply: bentoWhoamiReply,
     gmailUrlKey: bentoGmailUrlKey,
+    gmailCanReact: bentoGmailCanReact,
     inboxCategories: bentoInboxCategories,
     groupActions: bentoGroupActions,
     confirmChange: bentoConfirmChange,

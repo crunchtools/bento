@@ -929,12 +929,17 @@ function injectMessenger(tabId) {
 // script finds and verifies the emoji without clicking.
 function sendReact(tabId, action) {
   const texts = action.source === "messages";
+  const gmail = action.source === "gmail";
+  // A transport miss is held (retry) for the sources whose tab may just be busy or reloading; Gmail reacts
+  // through its sync service, so a miss there retries too.
+  const retry = texts || gmail;
+  const reactType = gmail ? "BENTO_GMAIL_REACT" : texts ? "BENTO_REACT_MESSAGES" : "BENTO_REACT_MESSENGER";
   return new Promise((resolve) => {
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      resolve([{ id: action.id, ok: false, retry: texts, error: "react timed out" }]);
+      resolve([{ id: action.id, ok: false, retry: retry, error: "react timed out" }]);
     }, ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS);
     const react = {
       thread_id: action.thread_id,
@@ -943,12 +948,12 @@ function sendReact(tabId, action) {
       dry_run: action.dry_run,
       remove: action.remove,
     };
-    chrome.tabs.sendMessage(tabId, { type: texts ? "BENTO_REACT_MESSAGES" : "BENTO_REACT_MESSENGER", react: react }, (resp) => {
+    chrome.tabs.sendMessage(tabId, { type: reactType, react: react }, (resp) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (chrome.runtime.lastError || !resp) {
-        resolve([{ id: action.id, ok: false, retry: texts, error: "no response from tab" }]);
+        resolve([{ id: action.id, ok: false, retry: retry, error: "no response from tab" }]);
         return;
       }
       resolve([{ id: action.id, ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "" }]);

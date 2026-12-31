@@ -374,6 +374,8 @@ class ActionsMixin(_Base):
         summary = self._store.queue_messenger_react(thread_id, source_message_id, emoji, actor="web", remove=remove)
         if summary is None:
             return _json(400, {"error": "not a message Bento can react to, or an unsupported reaction"}, origin)
+        if "refused" in summary:
+            return _json(409, {"error": summary["refused"]}, origin)
         if summary["state"] == "queued":
             self._sync.poke()
         return _json(200, {"reacted": summary}, origin)

@@ -89,7 +89,7 @@ def test_messages_recovery_is_reattach_only() -> None:
 def test_capability_is_fail_closed() -> None:
     assert capability("gmail", "read") == "native"
     assert capability("slack", "archive") == "bento"
-    assert capability("gmail", "react") == "n/a"
+    assert capability("gmail", "react") == "native"
     # Unknown source or action is n/a, never native.
     assert capability("nope", "read") == "n/a"
     assert capability("gmail", "teleport") == "n/a"

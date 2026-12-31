@@ -792,6 +792,13 @@ classification = "by_design"
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/content.js"
+pattern = "bentoGmailCanReact"
+justification = "The rule for whether a Gmail message offers a reaction: Gmail draws an Add-reaction button on the ones it takes and greys it on the rest (group mail). Pure and exported so node:test pins the predicate on its own; inlined in the react dry-run it could only be tested through a DOM stub. Mirrors bentoGmailFolders (a2850 S21)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/content.js"
 pattern = "bentoGmailWindowQuery"
 justification = "Has two callers: readGmailMessages calls it, and readThread passes it to ids.map by name, which the check does not count as a call. It is also exported so node:test pins how a Gmail id's filing time becomes a search."
 classification = "by_design"

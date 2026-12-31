@@ -23,7 +23,7 @@ GMAIL = SourceDescriptor(
         "label": "native",  # native for Gmail's own labels, Bento-local for Bento-only ones
         "new_message": "native",
         "reply": "native",
-        "react": "n/a",
+        "react": "native",  # add any emoji; add-only, and per message (Gmail greys it on group mail)
         "open_attachments": "native",
         "spam": "native",
         "delete": "native",  # Trash, never a permanent delete
@@ -33,7 +33,6 @@ GMAIL = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "react": "Gmail has no emoji reactions",
         "mute": NO_MUTE,
         "edit_unsend": NO_EDIT_UNSEND,
         "send_attachments": NO_SEND_ATTACHMENTS,
