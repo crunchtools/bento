@@ -1902,6 +1902,55 @@ def test_inbox_truth_authoritative_threads_sweeps_absent_messenger_threads(app: 
     assert membership == {"messenger:keep": 1, "messenger:gone": 0}
 
 
+def test_inbox_truth_authoritative_with_floor_sweeps_on_the_first_walk(app: BentoApp) -> None:
+    # The walk posts its deepest drawn instant (floor, epoch seconds); the removal is bounded to what it covered,
+    # so a single honest walk sweeps at once -- no two-walk wait, which never let a first walk drop a chat deleted
+    # below the recent window (a2884).
+    store = app._store
+    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    for cid in ("keep", "gone"):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+            " VALUES (?,?,'messenger','me','{}',?,?,1)",
+            (f"messenger:M{cid}_x", f"messenger:{cid}", old, old),
+        )
+    store._conn.commit()
+    floor_epoch = (datetime.now(UTC) - timedelta(days=60)).timestamp()
+    body = json.dumps(
+        {"account": "me", "source": "messenger", "authoritative_threads": ["keep"], "floor": floor_epoch}
+    ).encode()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["applied"] is True
+    assert resp["removed"] == 1  # swept on the FIRST walk, no candidate aging needed
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_inbox_truth_authoritative_brings_back_a_mirrored_archive_moved_to_chats(app: BentoApp) -> None:
+    # A chat archived in Bento (the archive reached Messenger) that is back in Messenger's Chats -- Messenger
+    # moved it back when a reply arrived -- returns to Bento's inbox off the same authoritative walk (a2884).
+    store = app._store
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox, archived_at)"
+        " VALUES ('messenger:Mellek_x','messenger:ellek','messenger','me','{}',?,?,0,?)",
+        (hour_ago, hour_ago, hour_ago),
+    )
+    store._conn.execute(
+        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at)"
+        " VALUES ('archive','messenger:ellek','me','done',?,?)",
+        (hour_ago, hour_ago),
+    )
+    store._conn.commit()
+    body = json.dumps({"account": "me", "source": "messenger", "authoritative_threads": ["ellek"]}).encode()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["back"] == 1
+    row = store._conn.execute(
+        "SELECT in_inbox, archived_at FROM messages WHERE thread_id = 'messenger:ellek'"
+    ).fetchone()
+    assert (row["in_inbox"], row["archived_at"]) == (1, "")
+
+
 def test_chat_forward_composes_into_the_picked_conversation(app: BentoApp) -> None:
     # A forward on a chat source is a new message into the conversation the user picked, carrying the
     # source message's text under a "Forwarded from <label>" line. Bento composes it down the one send
