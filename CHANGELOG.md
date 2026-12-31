@@ -7,6 +7,12 @@ user's side (constitution R1).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-31
+
+### Fixed
+
+- Opening a Messenger conversation in Bento now marks it read, the way opening an email or a Slack chat already does, and it stays read after you navigate away instead of springing back to bold. Before, a Messenger chat you had just read kept showing unread, and the next background refresh would re-light any chat you had marked read by hand. The read stays inside Bento and sends no "Seen" to the other person unless you have turned the Messenger read mirror on, so merely glancing at a chat still never tells the sender you saw it — only an explicit Mark as read (or the mirror you opted into) does that.
+
 ## [0.8.0] - 2026-12-31
 
 ### Added
