@@ -1887,7 +1887,7 @@ def test_reconcile_messenger_inbox_sweeps_threads_absent_from_the_walk(store: St
     old = datetime.now(UTC) - timedelta(days=30)
     _messenger_inbox_row(store, "keep", ts=old)
     _messenger_inbox_row(store, "gone", ts=old)
-    swept = store.reconcile_messenger_inbox("me", {"messenger:keep"})
+    swept = store.reconcile_inbox_from_walk("me", "messenger", {"messenger:keep"})
     assert swept == ["messenger:gone"]
     membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
     assert membership == {"messenger:keep": 1, "messenger:gone": 0}
@@ -1907,7 +1907,7 @@ def test_reconcile_messenger_inbox_guards_unread_recent_row_and_recent_action(st
         (now, now),
     )
     store._conn.commit()
-    assert store.reconcile_messenger_inbox("me", {"messenger:other"}) == []
+    assert store.reconcile_inbox_from_walk("me", "messenger", {"messenger:other"}) == []
     assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
 
 
@@ -1919,17 +1919,17 @@ def test_messenger_sweep_high_water_refuses_a_shrunk_walk(store: Store) -> None:
     for i in range(200):
         _messenger_inbox_row(store, f"c{i}", ts=old)
     # Establish the bar at 144 via two agreeing walks (confirm_gap_min=0 skips the install wait here).
-    store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
-    r1 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
+    r1 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(144)}, confirm_gap_min=0)
     assert r1["applied"] is True
     assert r1["high_water"] == 144
     assert r1["removed"] == 56  # c144..c199 dropped; c0..c143 kept
-    r2 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(56)})
+    r2 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(56)})
     assert r2["applied"] is False
     assert r2["removed"] == 0
     assert r2["high_water"] == 144  # the bar is unchanged by a refused walk
     # A walk within the margin is accepted and raises the bar.
-    r3 = store.messenger_sweep_if_authoritative("me", {f"messenger:c{i}" for i in range(160)})
+    r3 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(160)})
     assert r3["applied"] is True
     assert r3["high_water"] == 160
 
@@ -1942,21 +1942,166 @@ def test_messenger_sweep_waits_for_two_agreeing_walks_before_the_first_sweep(sto
     for i in range(60):
         _messenger_inbox_row(store, f"c{i}", ts=old)
     seen = {f"messenger:c{i}" for i in range(50)}
-    r1 = store.messenger_sweep_if_authoritative("me", seen)
+    r1 = store.sweep_if_authoritative("me", "messenger", seen)
     assert r1["applied"] is False  # recorded as a candidate, nothing swept
-    r2 = store.messenger_sweep_if_authoritative("me", seen)
+    r2 = store.sweep_if_authoritative("me", "messenger", seen)
     assert r2["applied"] is False  # a second walk too soon is still refused
     assert all(v == 1 for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall())
     # Age the candidate past the confirm gap; a second agreeing walk now sweeps and sets the bar.
     store._conn.execute(
-        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        "UPDATE inbox_sweep_state SET candidate_at = ? WHERE source = 'messenger'",
         ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
     )
     store._conn.commit()
-    r3 = store.messenger_sweep_if_authoritative("me", seen)
+    r3 = store.sweep_if_authoritative("me", "messenger", seen)
     assert r3["applied"] is True
     assert r3["high_water"] == 50
     assert r3["removed"] == 10  # c50..c59 dropped
+
+
+def test_reconcile_messenger_inbox_floored_reaches_only_what_the_walk_covered(store: Store) -> None:
+    # The walk's floor bounds the sweep: a chat deleted BELOW the floor (older than the deepest row the walk
+    # drew) is left alone, while a gone chat at or above it is dropped. A deeper walk (lower floor) reaches an
+    # old deleted chat the shallow top-of-list floor never covered -- the a2884 fix for chats Scott deleted on
+    # Messenger that were older than the recent window.
+    nov = datetime(2026, 11, 1, tzinfo=UTC)
+    dec = datetime(2026, 12, 20, tzinfo=UTC)
+    _messenger_inbox_row(store, "keep", ts=dec)
+    _messenger_inbox_row(store, "gone_recent", ts=dec)
+    _messenger_inbox_row(store, "gone_old", ts=nov)
+    floor = datetime(2026, 12, 1, tzinfo=UTC).isoformat()  # between the two gone chats
+    swept = store.reconcile_inbox_from_walk("me", "messenger", {"messenger:keep"}, floor=floor)
+    assert swept == ["messenger:gone_recent"]
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone_recent": 0, "messenger:gone_old": 1}
+    # A deeper floor now reaches the old chat too.
+    deep = datetime(2026, 10, 1, tzinfo=UTC).isoformat()
+    assert store.reconcile_inbox_from_walk("me", "messenger", {"messenger:keep"}, floor=deep) == ["messenger:gone_old"]
+
+
+def test_reconcile_messenger_inbox_stamps_gone_at_source(store: Store) -> None:
+    # A swept chat carries the recoverable reason 'gone-at-source' (never deleted), so it can come back (a2884).
+    old = datetime.now(UTC) - timedelta(days=30)
+    _messenger_inbox_row(store, "gone", ts=old)
+    store.reconcile_inbox_from_walk("me", "messenger", {"messenger:other"})
+    reason = store._conn.execute("SELECT inbox_reason FROM messages WHERE thread_id = 'messenger:gone'").fetchone()[0]
+    assert reason == "gone-at-source"
+
+
+def test_messenger_sweep_floored_sweeps_on_the_first_walk(store: Store) -> None:
+    # With a floor the removal is bounded to what the walk covered, so a single honest walk sweeps at once -- no
+    # two-walk candidate wait, which never let a first walk drop a long-deleted chat (a2884). A shrunk floored
+    # walk is still refused by the cross-tab high-water guard.
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(20):
+        _messenger_inbox_row(store, f"c{i}", ts=old)
+    floor = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+    r = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(15)}, floor=floor)
+    assert r["applied"] is True
+    assert r["removed"] == 5  # c15..c19, on the FIRST walk
+    assert r["high_water"] == 15
+    r2 = store.sweep_if_authoritative("me", "messenger", {f"messenger:c{i}" for i in range(5)}, floor=floor)
+    assert r2["applied"] is False  # 5 is below 15 - margin(5): a shrunk walk never sweeps
+    assert r2["skipped"] == "below high-water"
+
+
+def test_messenger_sweep_complete_walk_sweeps_every_unseen_thread_at_any_age(store: Store) -> None:
+    # A COMPLETE walk reached the list's bottom, so it is authoritative over the whole list: it sweeps an unseen
+    # chat OLDER than any chat still in the list, which a floored walk (bounded to its deepest drawn row) would
+    # miss. This is Prime's live case -- a short, fully-drawn Chats list (7 chats) that must still drop the stale
+    # "Events" chats Scott deleted months ago (a2884). It sweeps on the FIRST walk, with no floor and no two-walk wait.
+    recent = datetime.now(UTC) - timedelta(days=1)
+    stale = datetime(2026, 10, 1, tzinfo=UTC)  # older than anything still in Chats
+    for i in range(7):
+        _messenger_inbox_row(store, f"keep{i}", ts=recent)
+    _messenger_inbox_row(store, "events1", ts=stale)
+    _messenger_inbox_row(store, "events2", ts=stale)
+    seen = {f"messenger:keep{i}" for i in range(7)}
+    r = store.sweep_if_authoritative("me", "messenger", seen, complete=True)
+    assert r["applied"] is True
+    assert sorted(r["swept"]) == ["messenger:events1", "messenger:events2"]  # both stale chats, on the first walk
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership["messenger:events1"] == 0
+    assert membership["messenger:events2"] == 0
+    assert all(membership[f"messenger:keep{i}"] == 1 for i in range(7))
+    # A later, much smaller "complete" read is still refused by the cross-tab high-water guard.
+    r2 = store.sweep_if_authoritative("me", "messenger", {"messenger:keep0"}, complete=True)
+    assert r2["applied"] is False
+    assert r2["skipped"] == "below high-water"
+
+
+def _messenger_archived_row(
+    store: Store, cid: str, *, archived_at: str, ts: datetime | None = None, account: str = "me", request: str = ""
+) -> None:
+    """Insert one out-of-inbox, Bento-archived Messenger row for thread ``messenger:<cid>`` (a2884)."""
+    received = (ts or datetime.now(UTC)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc,"
+        " in_inbox, archived_at, request) VALUES (?,?,'messenger',?,'{}',?,?,0,?,?)",
+        (f"messenger:M{cid}_x", f"messenger:{cid}", account, received, received, archived_at, request),
+    )
+    store._conn.commit()
+
+
+def _messenger_action(
+    store: Store, cid: str, *, state: str, updated_at: str, action: str = "archive", account: str = "me"
+) -> None:
+    store._conn.execute(
+        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+        (action, f"messenger:{cid}", account, state, updated_at, updated_at),
+    )
+    store._conn.commit()
+
+
+def test_bring_back_messenger_places_returns_a_mirrored_archive_back_in_chats(store: Store) -> None:
+    # Michael Ellek: archived in Bento (the archive reached Messenger), then he replied, so Messenger moved the
+    # chat back to Chats. Its presence in the walk is the platform's word that it belongs in the inbox again, so
+    # Bento brings it back -- the placement truth LinkedIn's places sweep already follows (a2884).
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_archived_row(store, "ellek", archived_at=hour_ago)
+    _messenger_action(store, "ellek", state="done", updated_at=hour_ago)  # the archive reached Messenger
+    assert store.bring_back_places("me", "messenger", {"messenger:ellek"}, "messenger:inbox") == ["messenger:ellek"]
+    row = store._conn.execute("SELECT in_inbox, archived_at, inbox_reason FROM messages").fetchone()
+    assert (row["in_inbox"], row["archived_at"], row["inbox_reason"]) == (1, "", "messenger:inbox")
+
+
+def test_bring_back_messenger_places_leaves_a_local_only_archive_alone(store: Store) -> None:
+    # Chris Campbell: archived in Bento but the archive never reached Messenger (state 'local'), so the chat
+    # never left Chats. Its being there is NOT Messenger moving it back -- that is a2893's to replay, not this
+    # one's to resurrect, so a2884 leaves it archived.
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_archived_row(store, "campbell", archived_at=hour_ago)
+    _messenger_action(store, "campbell", state="local", updated_at=hour_ago)
+    assert store.bring_back_places("me", "messenger", {"messenger:campbell"}, "messenger:inbox") == []
+    assert store._conn.execute("SELECT in_inbox FROM messages").fetchone()[0] == 0
+
+
+def test_bring_back_messenger_places_respects_the_user_action_grace(store: Store) -> None:
+    # A mirrored archive is past grace, but a fresh archive is still on its way: don't fight Scott's own change,
+    # even though the chat is back in the walk (a2884).
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_archived_row(store, "fresh", archived_at=hour_ago)
+    _messenger_action(store, "fresh", state="done", updated_at=hour_ago)
+    _messenger_action(store, "fresh", state="queued", updated_at=datetime.now(UTC).isoformat())
+    assert store.bring_back_places("me", "messenger", {"messenger:fresh"}, "messenger:inbox") == []
+    assert store._conn.execute("SELECT MAX(in_inbox) FROM messages").fetchone()[0] == 0
+
+
+def test_messenger_sweep_brings_back_and_sweeps_in_one_authoritative_walk(store: Store) -> None:
+    # One floored walk both returns a mirrored archive that is back in Chats AND drops a chat gone at the source.
+    old = datetime.now(UTC) - timedelta(days=30)
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    _messenger_inbox_row(store, "keep", ts=old)
+    _messenger_inbox_row(store, "gone", ts=old)
+    _messenger_archived_row(store, "ellek", archived_at=hour_ago, ts=old)
+    _messenger_action(store, "ellek", state="done", updated_at=hour_ago)
+    floor = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+    r = store.sweep_if_authoritative("me", "messenger", {"messenger:keep", "messenger:ellek"}, floor=floor)
+    assert r["applied"] is True
+    assert r["back"] == 1
+    assert r["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0, "messenger:ellek": 1}
 
 
 def _messenger_row_full(store: Store, cid: str, mid: str, *, date_raw: str, ts_iso: str, account: str = "me") -> None:
@@ -2003,7 +2148,7 @@ def test_reconcile_messenger_inbox_empty_set_is_a_no_op(store: Store) -> None:
     # An empty authoritative set must never empty the inbox (a failed/short walk is refused upstream, but
     # the store guards it too).
     _messenger_inbox_row(store, "keep")
-    assert store.reconcile_messenger_inbox("me", set()) == []
+    assert store.reconcile_inbox_from_walk("me", "messenger", set()) == []
     assert [v for (v,) in store._conn.execute("SELECT in_inbox FROM messages").fetchall()] == [1]
 
 
@@ -5223,3 +5368,90 @@ def test_update_account_sets_url(store: Store) -> None:
     updated = store.update_account(acct.id, url="https://mail.google.com/mail/u/0/")
     assert updated is not None
     assert updated.url == "https://mail.google.com/mail/u/0/"
+
+
+# --- a2892: the Messenger walk mechanism, generalized off SourceDescriptor.placement ---
+
+
+def _linkedin_inbox_row(store: Store, cid: str, *, ts: datetime | None = None, account: str = "linkedin") -> None:
+    """Insert one in-inbox LinkedIn row for thread ``linkedin:<cid>`` (a2892 generalized-sweep tests)."""
+    received = (ts or datetime.now(UTC)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox, unread)"
+        " VALUES (?,?,'linkedin',?,'{}',?,?,1,0)",
+        (f"linkedin:L{cid}_x", f"linkedin:{cid}", account, received, received),
+    )
+    store._conn.commit()
+
+
+def test_sweep_if_authoritative_is_source_generic_for_linkedin(store: Store) -> None:
+    # a2892: the same walk mechanism Messenger uses, now descriptor-driven, sweeps a LinkedIn conversation
+    # deleted at LinkedIn (absent from a complete conversation-list walk) while keeping one still listed.
+    old = datetime.now(UTC) - timedelta(days=30)
+    _linkedin_inbox_row(store, "keep", ts=old)
+    _linkedin_inbox_row(store, "gone", ts=old)
+    r = store.sweep_if_authoritative("linkedin", "linkedin", {"linkedin:keep"}, complete=True)
+    assert r["applied"] is True
+    assert r["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"linkedin:keep": 1, "linkedin:gone": 0}
+    reason = store._conn.execute("SELECT inbox_reason FROM messages WHERE thread_id='linkedin:gone'").fetchone()[0]
+    assert reason == "gone-at-source"  # stamped from the descriptor's placement.gone_reason
+
+
+def test_sweep_if_authoritative_partial_read_never_removes_below_its_floor_linkedin(store: Store) -> None:
+    # a2892: a floored partial LinkedIn walk reaches only what it covered -- a conversation older than the
+    # floor it never scrolled to is never taken for gone, so a partial read removes nothing below the floor.
+    old = datetime.now(UTC) - timedelta(days=30)
+    _linkedin_inbox_row(store, "keep", ts=datetime.now(UTC))
+    _linkedin_inbox_row(store, "old_gone", ts=old)
+    floor = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    r = store.sweep_if_authoritative("linkedin", "linkedin", {"linkedin:keep"}, floor=floor)
+    assert r["removed"] == 0  # old_gone is below the floor the walk reached
+    assert _linkedin_is_in_inbox(store)
+
+
+def test_messenger_sweep_state_is_keyed_per_source(store: Store) -> None:
+    # a2892: the high-water bar is per (account, source), so two sources on one account never share a bar.
+    old = datetime.now(UTC) - timedelta(days=30)
+    for i in range(40):
+        _messenger_inbox_row(store, f"m{i}", ts=old, account="me")
+        _linkedin_inbox_row(store, f"l{i}", ts=old, account="me")
+    store.sweep_if_authoritative("me", "messenger", {f"messenger:m{i}" for i in range(40)}, complete=True)
+    store.sweep_if_authoritative("me", "linkedin", {f"linkedin:l{i}" for i in range(40)}, complete=True)
+    bars = dict(store._conn.execute("SELECT source, high_water FROM inbox_sweep_state WHERE account='me'").fetchall())
+    assert bars == {"messenger": 40, "linkedin": 40}
+
+
+# --- a2893: replay to the platform every archive recorded 'local' while a mirror was off ---
+
+
+def _enable_messenger_mirror(store: Store, *, dry_run: bool = True) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": dry_run}})
+
+
+def test_backfill_local_mirror_replays_messenger_local_archives(store: Store) -> None:
+    # a2893: an archive applied while the Messenger mirror was OFF sits 'local' (nothing reached Messenger);
+    # turning the mirror on replays it, once and idempotently.
+    store.update_settings({"messenger_mirror": {"enabled": False}})  # on by default since a2870
+    _messenger_inbox_row(store, "cA", account="messenger")
+    store.perform_action("archive", "messenger:cA")
+    assert store.pending_actions("messenger") == []  # local while the mirror is off
+    _enable_messenger_mirror(store, dry_run=True)
+    assert store.backfill_local_mirror("messenger") == 1
+    assert {e["action"] for e in store.pending_actions("messenger")} == {"archive"}
+    assert store.backfill_local_mirror("messenger") == 0  # idempotent: no 'local' row left
+
+
+def test_backfill_local_mirror_is_a_no_op_for_a_source_with_no_native_mirror(store: Store) -> None:
+    # a2893: Slack has no native archive mirror (mirror_actions empty), so a local Slack action has nothing
+    # to replay -- the backfill leaves it untouched.
+    now = datetime.now(UTC).isoformat()
+    store._conn.execute(
+        "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, created_at, updated_at)"
+        " VALUES ('web', 'archive', 'slack:C1', 'slack', '[]', '{}', 'local', ?, ?)",
+        (now, now),
+    )
+    store._conn.commit()
+    assert store.backfill_local_mirror("slack") == 0
+    assert store._conn.execute("SELECT state FROM actions WHERE thread_id='slack:C1'").fetchone()[0] == "local"

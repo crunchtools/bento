@@ -14,6 +14,7 @@ from __future__ import annotations
 from ._contract import (
     NO_EDIT_UNSEND,
     NO_SEND_ATTACHMENTS,
+    Placement,
     Recovery,
     SourceDescriptor,
     existing_thread_id,
@@ -65,6 +66,21 @@ LINKEDIN = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "mute", "unmute", "delete"),
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),
+    # LinkedIn hands an explicit {thread_id: "inbox"|"away"} verdict per conversation it names (``places``),
+    # which places an archived/returned chat. a2892 ADDS the complete-list read: its inbox conversation
+    # list, walked to the floor, drives the authoritative sweep so a conversation LinkedIn no longer lists
+    # at all -- deleted at LinkedIn, which ``places`` never mentions -- leaves Bento's inbox (gone-at-source),
+    # while places keeps owning the inbox/away moves. It is a DOM list (an ADD is un-floored) with a client
+    # floor, and the sweep's bring-back resurrects only a chat Scott archived in Bento that LinkedIn relisted.
+    placement=Placement(
+        complete_list_read=True,
+        authoritative_sweep=True,
+        per_thread_places=True,
+        dom_list=True,
+        client_floor=True,
+        bring_back_reason="linkedin:inbox",
+        gone_reason="gone-at-source",
+    ),
     # A LinkedIn send must name an existing conversation, or the person picked from LinkedIn's people
     # search (``linkedin:new:<profile id>``, a2869). A typed name is neither, so an empty or
     # non-LinkedIn thread id is refused (a2820).

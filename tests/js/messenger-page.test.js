@@ -70,7 +70,7 @@ class Node {
 
 function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false, sweeps = false,
   storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, sentMs = 300, requests = { know: [], spam: [] }, dress = null,
-  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true } = {}) {
+  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true, below = [], e2ee = [] } = {}) {
   const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [],
     kept, broken: { get: storageFails }, visits: [], opened: [], sent: [], batched: [], typing: true };
   const later = (ms, fn) => page.gone || page.timers.push({ at: page.now + (ms || 0), fn });
@@ -109,19 +109,16 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     later(dialogMs, () => draw(screens));
   };
   page.drop = (cid) => grid.kids.filter((row) => row.querySelector(`a[href="/t/${cid}"]`)).forEach((row) => row.remove());
-  // An archived row leaves the list at once but is saved 3 seconds later, and only if the page is still there. With
-  // ``archives`` off, Messenger puts it back instead.
+  page.archivedChats = new Set();
+  // Archiving KEEPS the row in the Chats list (live: Messenger drops it only on a reload) and flips its menu item to
+  // "Unarchive chat" -- that flip is the done signal, not the row leaving (a2884). With ``archives`` off the archive
+  // never takes: the menu stays "Archive chat". ``onArchived`` lets a test simulate a reply arriving right after.
   page.archive = (cid) => {
     const row = grid.kids.find((r) => r.querySelector(`a[href="/t/${cid}"]`));
-    page.drop(cid);
-    const visits = page.visits.length;
-    later(3000, () => {
-      if (archives && page.visits.length === visits) page.saved.push(cid);
-      if (!archives) grid.add(row);
-      if (page.onArchived) page.onArchived(row);
-    });
+    if (archives) { page.archivedChats.add(cid); page.saved.push(cid); }
+    if (page.onArchived) page.onArchived(row);
   };
-  ["41", "42", "43"].forEach((cid) => {
+  const chatRow = (cid) => {
     const more = button("", () => {
       more.attrs["aria-expanded"] = "true";
       later(menuMs, () => {
@@ -131,16 +128,40 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
           ? item("Mark as read", () => { page.marked.push("read " + cid); page.unread.delete(cid); })
           : item("Mark as unread", () => { page.marked.push("unread " + cid); page.unread.add(cid); });
         const walked = Object.keys(page.steps || {}).map((label) => item(label, () => page.walk(page.steps[label])));
-        const menu = new Node("div", { role: "menu" }, [mark, ...walked, item("Archive chat", () => page.archive(cid)),
+        // The archive item flips to "Unarchive chat" once the chat is archived, as it does live.
+        const archiveItem = page.archivedChats.has(cid)
+          ? item("Unarchive chat", () => { page.archivedChats.delete(cid); page.unarchived.push(cid); })
+          : item("Archive chat", () => page.archive(cid));
+        const menu = new Node("div", { role: "menu" }, [mark, ...walked, archiveItem,
           item("Delete chat", () => { if (!page.noDialog) later(dialogMs, () => page.openDialog(cid)); })]);
         body.add(menu);
         page.closeMenu = close;
         if (page.onMenu) page.onMenu();
       });
     }, { "aria-label": "More options for Someone", "aria-expanded": "false" });
-    const link = new Node("a", { href: "/t/" + cid, "aria-label": "Someone " + cid }, ["Someone"], () => page.open(cid));
-    grid.add(new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [link, more])]));
-  });
+    // Live hrefs carry a trailing slash, and an end-to-end-encrypted chat's path is /e2ee/t/<cid>/ (a2884 live).
+    const href = e2ee.includes(cid) ? "/e2ee/t/" + cid + "/" : "/t/" + cid;
+    const link = new Node("a", { href, "aria-label": "Someone " + cid }, ["Someone"], () => page.open(cid));
+    return new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [link, more])]);
+  };
+  ["41", "42", "43"].forEach((cid) => grid.add(chatRow(cid)));
+  // Virtualization: rows named in ``below`` are NOT drawn until the list is paged down -- Messenger renders only a
+  // ~21-row window, so a row below it has no DOM until the list scrolls to it. Crucially the live list is moved ONLY
+  // by scrollIntoView() on a real row element; setting scrollTop does NOT move it (a2795 B05). So each deep row is
+  // revealed when the LAST drawn row's scrollIntoView is called, never by a scrollTop write -- the exact shape that
+  // broke scrollRowIntoView's downward hunt live while the list-walk's scrollIntoView-based scroll worked (a2884).
+  if (below.length) {
+    grid.clientHeight = 400;
+    grid.scrollHeight = 400 * (below.length + 2); // looks scrollable so nearestScroller picks the grid
+    const deep = below.map(chatRow);
+    let shown = 0;
+    const wireLast = () => {
+      const links = grid.all.filter((n) => n.tag === "a");
+      const last = links[links.length - 1];
+      if (last) last.scrollIntoView = () => { if (shown < deep.length) { grid.add(deep[shown++]); wireLast(); } };
+    };
+    wireLast();
+  }
 
   // The open conversation: its row is the current one, and the pane is named for it.
   const main = body.add(new Node("div", { role: "main" }));
@@ -222,6 +243,7 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   page.unarchived = [];
   page.fetched = [];
   page.requestsRead = [];
+  page.inboxTruth = [];
   page.saved = [];
   page.go = (where) => {
     page.visits.push(where);
@@ -327,6 +349,7 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         }
         if (m.type === "BENTO_MSGR_BACKFILL_CLAIM") { reply({ granted: sweeps }); return; }
         if (m.diag) page.diags.push(m.diag);
+        if (m.type === "BENTO_INBOX_TRUTH") page.inboxTruth.push({ threads: m.authoritative_threads, complete: m.complete, floored: m.floor !== undefined });
         if (m.request_classes) page.requestsRead.push([{ ...m.request_classes }, m.complete]);
         if (m.type === "BENTO_BATCH") page.batched.push(...m.messages);
         if (reply) reply({ ok: true, stored: (m.messages || []).length });
@@ -478,10 +501,21 @@ test("delete: a dry run finds the item and presses nothing", async () => {
   assert.equal(page.body.querySelector('[role="menu"]'), null);
 });
 
-test("archive: the late menu is waited for too", async () => {
+test("archive: done when the row's menu flips to Unarchive, and the row stays in the list (a2884)", async () => {
   const page = openPage();
   assert.equal((await page.apply({ action: "archive" })).ok, true);
-  assert.deepEqual(page.listed(), ["41", "43"]);
+  assert.deepEqual(page.listed(), ["41", "42", "43"]); // live: Messenger keeps the row until a reload
+  assert.deepEqual(page.saved, ["42"]);
+  assert.ok(page.archivedChats.has("42"));
+});
+
+test("archive: a row that merely leaves the rendered window is NOT taken as done (a2884)", async () => {
+  // archives off = the archive never takes: the menu keeps offering "Archive chat". Dropping the row (as a
+  // virtualized list recycles it) must NOT read as done -- the old row-gone signal's false positive.
+  const page = openPage({ archives: false });
+  page.onArchived = (row) => row.remove(); // the row leaves the window right after the click, but nothing was archived
+  const outcome = await page.apply({ action: "archive" });
+  assert.deepEqual([outcome.ok, outcome.retry], [false, true]); // held (menu unreadable), never a false done
 });
 
 test("archive: done only once Messenger has saved it, and nothing of ours loads a page before that", async () => {
@@ -509,19 +543,81 @@ test("archive: a chat Messenger puts back is a failure, unless it is back with a
   assert.equal((await old.apply({ action: "archive" })).ok, false);
 });
 
-test("archive: a chat that already left the list is done, but only once the whole list was read", async () => {
+test("archive: a row drawn only after the list is paged down is found, clicked and confirmed (a2884)", async () => {
+  // Shape from Prime's live report (978-981): the row sits below the rendered window, which the list reveals ONLY
+  // when scrolled by scrollIntoView, never by a scrollTop write. driveRow must page down to it, click Archive and
+  // confirm by the flip -- not give up with "messenger row not rendered" (its downward hunt used to write scrollTop,
+  // a no-op on the live list, so a deep row was never surfaced).
+  const page = openPage({ below: ["75", "76", "77"] }); // three rows below the window, one per scroll
+  assert.equal(page.body.querySelector('a[href="/t/77"]'), null, "the deepest row starts undrawn");
+  const outcome = await page.apply({ id: 490, action: "archive", messenger_thread_id: "77" }, 60000);
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(page.saved, ["77"]);
+  assert.ok(page.archivedChats.has("77"));
+  assert.deepEqual(page.visits, []); // surfaced by scrolling, never by a page-reloading /archived/ visit
+});
+
+test("archive: an end-to-end-encrypted row (/e2ee/t/<cid>/) is found by cid and archived (a2884)", async () => {
+  // Shape (986-989) from Prime's live report: an e2ee chat's href is /e2ee/t/<cid>/, not /t/<cid>. convAnchor must
+  // still match it by cid so a drawn e2ee row is found in the current DOM and archived, not held as "not rendered".
+  const page = openPage({ e2ee: ["42"] });
+  assert.ok(page.body.querySelector('a[href="/e2ee/t/42/"]'), "the row carries the e2ee href");
+  const outcome = await page.apply({ action: "archive", messenger_thread_id: "42" }, 60000);
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(page.saved, ["42"]);
+  assert.ok(page.archivedChats.has("42"));
+});
+
+test("archive: a menu showing Unarchive never reports an archive done without a click (a2884)", async () => {
+  // Shape (b) from Prime's live report: openRowMenu reading an "Unarchive chat" menu -- a stale or wrong-row read,
+  // or an already-archived chat -- once let an archive come back result=0 in under a second with no click. With no
+  // ``already`` on the archive control, only finding and clicking "Archive chat" is done; an Unarchive-only menu
+  // is the plain "no such item" failure, and nothing is touched.
   const page = openPage();
-  assert.equal((await page.apply({ action: "archive" })).ok, true);
-  assert.equal((await page.apply({ id: 485, action: "archive" }, 60000)).ok, true);
-  assert.deepEqual(page.listed(), ["41", "43"]);
-  // Marking it unread has no such answer: that one is held.
-  const held = await page.apply({ id: 486, action: "unread" }, 60000);
+  page.archivedChats.add("42"); // its row menu now offers "Unarchive chat", not "Archive chat"
+  const outcome = await page.apply({ action: "archive" });
+  assert.equal(outcome.ok, false);
+  assert.deepEqual(page.saved, []); // nothing clicked, nothing archived
+  assert.ok(page.archivedChats.has("42")); // left exactly as it was found
+});
+
+test("archive: a chat absent from a fully-walked Chats list is already archived -> done, no nav (a2884)", async () => {
+  // Prime live (978-981, 986-989): re-sent archives of chats already archived (gone from Chats) held forever. A
+  // complete-list absence -- the walk reached the bottom and the cid wasn't there -- is the done state, reported
+  // idempotently, never by a page-reloading /archived/ visit.
+  const gone = openPage();
+  const done = await gone.apply({ id: 486, action: "archive", messenger_thread_id: "nope" }, 60000);
+  assert.deepEqual([done.ok, done.retry], [true, false]);
+  assert.deepEqual(gone.visits, []); // never navigated to /archived/ to confirm
+});
+
+test("archive: a chat absent only because the hunt hit its cap still holds and retries (a2884)", async () => {
+  // A list the hunt could NOT walk to the bottom of (the hop cap hit while rows kept loading) is a PARTIAL walk:
+  // an absent cid there is only one we failed to surface, never assumed archived. Hold and retry, never a false done.
+  const many = Array.from({ length: 30 }, (_, i) => String(100 + i)); // more rows than the hunt's hop cap
+  const page = openPage({ below: many });
+  const held = await page.apply({ id: 487, action: "archive", messenger_thread_id: "nope" }, 120000);
   assert.deepEqual([held.ok, held.retry], [false, true]);
-  // He is looking at the list, so it wasn't read to its end.
-  const busy = openPage({ focused: true });
-  busy.drop("42");
-  const unsure = await busy.apply({ action: "archive" }, 60000);
-  assert.deepEqual([unsure.ok, unsure.retry], [false, true]);
+  assert.deepEqual(page.visits, []);
+});
+
+test("unread: a missing row is held and retried as before (a2884)", async () => {
+  // A non-archive action has no idempotent "already done" state from an absence -- it still just holds.
+  const unreadable = openPage();
+  unreadable.drop("42");
+  const heldUnread = await unreadable.apply({ id: 488, action: "unread" }, 60000);
+  assert.deepEqual([heldUnread.ok, heldUnread.retry], [false, true]);
+});
+
+test("sweep: a small COMPLETE Chats walk still posts the authoritative inbox truth so a short list sweeps (a2884)", async () => {
+  // Prime live: a 7-chat inbox never swept because the walk (3 here) was below INBOX_SWEEP_MIN and the payload was
+  // never sent. A COMPLETE walk is authoritative at any size, so it posts complete=true and the server drops what
+  // Scott deleted. A partial walk still needs the size floor, so it stays gated.
+  const page = openPage({ sweeps: true });
+  await page.run(80000);
+  const truth = page.inboxTruth.find((t) => t.complete);
+  assert.ok(truth, "a complete small walk posted the authoritative inbox truth");
+  assert.deepEqual([...truth.threads].sort(), ["41", "42", "43"]);
 });
 
 test("read and unread: press Messenger's own item, and leave a chat already in that state alone", async () => {

@@ -364,18 +364,22 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
--- The high-water mark of the largest authoritative Messenger Chats-list walk ever accepted, per account
--- (a2795 A01). The server refuses an inbox sweep from a walk whose count is below this minus a margin -- a
--- shrunk/stalled/partial walk, including one from a second tab that only saw a fraction of the list -- so a
--- complete walk's bar is remembered across tabs and reloads, which a per-tab in-memory counter could not do.
-CREATE TABLE IF NOT EXISTS messenger_sweep_state (
-    account    TEXT PRIMARY KEY,
+-- The high-water mark of the largest authoritative complete-list walk ever accepted, per (account, source)
+-- (a2795 A01; generalized off SourceDescriptor.placement in a2892, was the Messenger-only messenger_sweep_state).
+-- The server refuses an inbox sweep from a walk whose count is below this minus a margin -- a shrunk/stalled/
+-- partial walk, including one from a second tab that only saw a fraction of the list -- so a complete walk's
+-- bar is remembered across tabs and reloads, which a per-tab in-memory counter could not do. Only a source that
+-- declares placement.authoritative_sweep (Messenger, LinkedIn) writes a row.
+CREATE TABLE IF NOT EXISTS inbox_sweep_state (
+    account    TEXT NOT NULL,
+    source     TEXT NOT NULL,
     high_water INTEGER NOT NULL DEFAULT 0,
     -- Before a bar exists, the first complete walk is only a CANDIDATE (count + when): the first sweep waits
     -- for a SECOND complete walk >= 10 minutes later that agrees within the margin, so a half-rendered first
     -- walk is never trusted on its own (a2795 A01 first-walk gap). Cleared once the bar is set.
     candidate_count INTEGER NOT NULL DEFAULT 0,
-    candidate_at    TEXT NOT NULL DEFAULT ''
+    candidate_at    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, source)
 );
 
 -- Threads that lost their LAST message (re-threaded away, or dropped by a contamination repair). The change

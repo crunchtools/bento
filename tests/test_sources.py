@@ -282,3 +282,41 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     for row in rows:
         assert row["search"] is True, row["id"]
     assert all(SOURCES[sid].has_search is True for sid in KNOWN_SOURCES)
+
+
+def test_placement_opt_in_per_source() -> None:
+    # a2892: every built-in has a complete-list read it reconciles placement from; the authoritative walk-count
+    # sweep (bring-back + gone-at-source + high-water) is declared only by the sources that drive it.
+    assert all(SOURCES[s].placement.complete_list_read for s in KNOWN_SOURCES)
+    assert {s for s in KNOWN_SOURCES if SOURCES[s].placement.authoritative_sweep} == {"messenger", "linkedin"}
+    assert SOURCES["linkedin"].placement.per_thread_places is True
+    assert SOURCES["messenger"].placement.message_requests is True
+    # Gmail alone keeps its archive at the source, vouches from its own inbox view, and re-queues a stale archive.
+    assert SOURCES["gmail"].placement.server_view_membership is True
+    assert SOURCES["gmail"].placement.server_view_restore is True
+    assert SOURCES["gmail"].placement.repush_unapplied is True
+    assert SOURCES["gmail"].placement.dom_list is False
+    # The whole-drawn-list (DOM) sources add un-floored; Gmail/Slack page a windowed search.
+    assert {s for s in KNOWN_SOURCES if SOURCES[s].placement.dom_list} == {"messages", "messenger", "linkedin"}
+
+
+def test_placement_default_is_a_no_op() -> None:
+    # A descriptor that declares no placement (the test-only sixth source) opts into nothing, so the
+    # placement path treats it as having no complete read.
+    sixth = SourceDescriptor(
+        id="_fake2",
+        label="Fake2",
+        url_pattern=r"^https://fake2\.example\.com/$",
+        url_example="https://fake2.example.com/",
+        multi_account=False,
+        fixed_account="_fake2",
+        personal=True,
+        default_lookback_days=14,
+        capabilities=dict.fromkeys(CATALOGUE, "n/a"),
+        reasons=dict.fromkeys(CATALOGUE, "test source"),
+        recovery=Recovery(0, False, True, False, 0, 0),
+        health_cadence_s=600,
+    )
+    assert sixth.placement.complete_list_read is False
+    assert sixth.placement.authoritative_sweep is False
+    assert sixth.placement.gone_reason == "gone-at-source"

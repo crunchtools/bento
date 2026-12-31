@@ -138,14 +138,22 @@ class SettingsMixin(_Base):
         if error is not None:
             return _json(400, {"error": error}, origin)
         merged = self._store.update_settings(partial)
-        # Turning the Messages mirror on mirrors, once, the archive/trash/read actions applied in Bento
-        # while it was off (they sit 'local', having written nothing to Messages). Re-queue them so the
-        # extension probes (dry_run) or clicks them; the nudge drains the queue on the next long-poll.
-        if isinstance(partial.get("messages_mirror"), dict) and bool(
-            (merged.get("messages_mirror") or {}).get("enabled")
-        ):
-            requeued = self._store.backfill_messages_mirror()
+        # Turning a source's native mirror on replays, once, the archive/trash/read actions applied in Bento
+        # while it was off (they sit 'local', having written nothing to the source). Re-queue them so the
+        # extension probes (dry_run) or clicks them; the nudge drains the queue on the next long-poll. Driven
+        # off each descriptor's mirror_setting flag, naming no source, so every mirror source (Messages,
+        # Messenger) replays the same way -- a one-shot, idempotent migration (a2893).
+        poked = False
+        for descriptor in SOURCES.values():
+            flag = descriptor.mirror_setting
+            if not flag or not isinstance(partial.get(flag), dict):
+                continue
+            if not bool((merged.get(flag) or {}).get("enabled")):
+                continue
+            requeued = self._store.backfill_local_mirror(descriptor.id)
             if requeued:
-                log.info("messages mirror enabled: re-queued %d local action(s) to mirror", requeued)
-                self._sync.poke()
+                log.info("%s mirror enabled: re-queued %d local action(s) to mirror", descriptor.id, requeued)
+                poked = True
+        if poked:
+            self._sync.poke()
         return _json(200, merged, origin)

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from bento.eml import DEFAULT_SOURCE, IngestMessage
+from bento.sources import SOURCES
 from bento.store import (
     CATEGORY_LABEL_PATHS,
     SourceLabel,
@@ -124,9 +125,12 @@ class SyncMixin(_Base):
 
     def _truth_floor_for(self, account: str, source: str) -> str:
         """How far back a read of ``account`` speaks for: its window, or everything when that is all mail.
-        The extension reads Gmail back to the GLOBAL window whatever the account's own lookback is, so for
-        Gmail it is the newer of the two: mail older than the read looked must not be taken for gone."""
-        windows = [self._window_since_for(account), self._window_since() if source == "gmail" else None]
+        The extension reads a source with no lookback of its own (Gmail, ``default_lookback_days`` None) back
+        to the GLOBAL window, so for it the floor is the newer of the two: mail older than the read looked must
+        not be taken for gone. Read off the descriptor, not a source name (a2892)."""
+        desc = SOURCES.get(source)
+        reads_global_window = desc is not None and desc.default_lookback_days is None
+        windows = [self._window_since_for(account), self._window_since() if reads_global_window else None]
         return max((window for window in windows if window), default=_ALL_TIME)
 
     def _restore_inbox_from_view(
@@ -139,10 +143,16 @@ class SyncMixin(_Base):
         relabel, so a single-message thread keyed by that message id is still reachable (a2876). Add-only and
         lag/in-flight guarded in the store, so a stale render can never undo a fresh archive and the view
         never sweeps anything out."""
-        if source != "gmail" or not (threads or message_ids) or not (view == "inbox" or view.startswith("category/")):
+        desc = SOURCES.get(source)
+        if (
+            desc is None
+            or not desc.placement.server_view_restore
+            or not (threads or message_ids)
+            or not (view == "inbox" or view.startswith("category/"))
+        ):
             return
         restored = self._store.restore_inbox_from_view(
-            account, "gmail", threads, self._truth_floor_for(account, "gmail"), message_ids=message_ids
+            account, source, threads, self._truth_floor_for(account, source), message_ids=message_ids
         )
         if restored:
             # No account identifier here: it can be an email address (PII), and the sweep's other log
@@ -324,24 +334,27 @@ class SyncMixin(_Base):
             return _json(200, {"applied": False, "skipped": "empty id set"}, origin)
         return None
 
-    def _messenger_inbox_sweep(
-        self, account: str, authoritative: list[str], floor: str | None, complete: bool, origin: str | None
+    def _authoritative_inbox_sweep(  # noqa: PLR0913, PLR0917 -- one walk: (account, source) key it, the rest shape it
+        self, account: str, source: str, authoritative: list[str], floor: str | None, complete: bool, origin: str | None
     ) -> Response:
-        """Placement truth from a Messenger Chats-list walk (a2795 A01, a2884). Brings back any archived chat the
-        walk shows is back in Chats, then drops any in-inbox thread the walk did not see -- gone at the source.
+        """Placement truth from a complete-list walk, for any source that declares ``placement.authoritative_sweep``
+        (a2795 A01, a2884 Messenger; a2892 generalized -- LinkedIn). Brings back any archived chat the walk shows is
+        back in the source's list, then drops any in-inbox thread the walk did not see -- gone at the source.
         A ``complete`` walk reached the list's bottom, so it is authoritative over the WHOLE list and every unseen
         thread is eligible regardless of age. A partial walk instead carries a ``floor`` (its deepest drawn instant)
         that bounds the removal to what it covered, so a deep walk reaches chats deleted long ago without a
-        bottom-of-list read. The store guards the removal on a per-account high-water mark (refuse a walk below the
-        largest accepted minus a margin, so a shrunk/second-tab walk can't drive it) AND on unread / recent-row /
-        recent-action, and logs the swept ids only (a conversation id is opaque, never message content)."""
-        result = self._store.messenger_sweep_if_authoritative(
-            account, {f"messenger:{c}" for c in authoritative}, floor=floor, complete=complete
+        bottom-of-list read. The store guards the removal on a per-(account, source) high-water mark (refuse a walk
+        below the largest accepted minus a margin, so a shrunk/second-tab walk can't drive it) AND on unread /
+        recent-row / recent-action, and logs the swept ids only (a conversation id is opaque, never message
+        content)."""
+        result = self._store.sweep_if_authoritative(
+            account, source, {f"{source}:{c}" for c in authoritative}, floor=floor, complete=complete
         )
         back = result.get("back", 0)
         if not result.get("applied"):
             log.info(
-                "messenger inbox sweep %s: brought back %s, removal refused for a %d-conversation walk (high-water %s)",
+                "%s inbox sweep %s: brought back %s, removal refused for a %d-conversation walk (high-water %s)",
+                source,
                 account,
                 back,
                 len(authoritative),
@@ -351,8 +364,9 @@ class SyncMixin(_Base):
         raw_swept = result.get("swept")
         swept = raw_swept if isinstance(raw_swept, list) else []
         log.info(
-            "messenger inbox sweep %s: brought back %s, dropped %d thread(s) absent from a %d-conversation walk"
+            "%s inbox sweep %s: brought back %s, dropped %d thread(s) absent from a %d-conversation walk"
             " (floor=%s, high-water %s): %s",
+            source,
             account,
             back,
             len(swept),
@@ -410,7 +424,8 @@ class SyncMixin(_Base):
         # source keys the truth to the right id namespace (gmail:/slack:); Slack's backfill posts
         # source="slack", the Gmail sweep omits it and defaults to gmail. Only known sources are honoured.
         raw_source = parsed.get("source")
-        source = raw_source if raw_source in ("gmail", "slack", "messages", "messenger", "linkedin") else "gmail"
+        source = raw_source if isinstance(raw_source, str) and raw_source in SOURCES else "gmail"
+        placement = SOURCES[source].placement
         raw_ids = parsed.get("ids")
         ids = [i for i in raw_ids if isinstance(i, str)] if isinstance(raw_ids, list) else []
         complete = parsed.get("complete") is True
@@ -433,17 +448,17 @@ class SyncMixin(_Base):
         # this post, so handle it before the id-based Gmail/Slack path below.
         raw_auth = parsed.get("authoritative_threads")
         authoritative = [t for t in raw_auth if isinstance(t, str)] if isinstance(raw_auth, list) else None
-        if authoritative and source == "messenger":
+        if authoritative and placement.authoritative_sweep:
             # The walk's deepest drawn instant (epoch seconds -> ISO), bounding the removal to what it covered;
             # None when the walk sent none (a bottom-of-list read, or an older client), which removes every
             # unseen thread under the store's conservative two-walk gate instead (a2884).
             walk_floor = _messages_removal_floor(parsed.get("floor"))
-            return self._messenger_inbox_sweep(account, authoritative, walk_floor, complete, origin)
+            return self._authoritative_inbox_sweep(account, source, authoritative, walk_floor, complete, origin)
         # Messenger M22: a /requests/ walk posts the class of each conversation it saw ({cid: 'request'|'spam'}).
         # The server sets those classes and, on a COMPLETE both-tab walk, clears the flag on any thread no longer
         # in Messenger's Requests, so a stale request/spam flag can't strand a conversation in that view.
         raw_rc = parsed.get("request_classes")
-        if isinstance(raw_rc, dict) and source == "messenger":
+        if isinstance(raw_rc, dict) and placement.message_requests:
             return self._messenger_requests_reconcile(account, raw_rc, complete, origin)
         if removals:
             guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
@@ -453,7 +468,7 @@ class SyncMixin(_Base):
         # nothing new (spec §4.1: last_read is stamped for any finished read). Record it for source
         # health before the no-ids early return below; it never stores message rows, so stored is False.
         self._store.stamp_source_read(account, stored=False)
-        if source == "linkedin":
+        if placement.per_thread_places:
             self._linkedin_places(account, parsed.get("places"))
         if not ids:
             return _json(200, {"applied": True, "added": 0, "removed": 0, "quick": True}, origin)
@@ -469,7 +484,7 @@ class SyncMixin(_Base):
         added, removed = self._store.set_inbox_truth(
             account, source, seen, floor=floor, remove=removals, unfloored_adds=folder_view
         )
-        if removals and source == "gmail":
+        if removals and placement.repush_unapplied:
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
             repushed, restored = self._store.repush_unapplied(account, seen, floor)
             if repushed or restored:

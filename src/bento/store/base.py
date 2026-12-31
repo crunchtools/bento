@@ -325,13 +325,22 @@ class StoreBase(_Base):
             if column not in health_cols:
                 self._conn.execute(statement)
         sweep_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(messenger_sweep_state)")}
-        if sweep_cols and "candidate_count" not in sweep_cols:
-            # The first-walk candidate (a2795 A01 first-walk gap): a db that created the table before these
-            # columns existed gets them here; a fresh db gets them from _SCHEMA.
+        if sweep_cols:
+            # a2795 A01 first-walk gap: a db that created the single-source table before these columns
+            # existed gets them here, so the carry-over below can read them.
+            if "candidate_count" not in sweep_cols:
+                self._conn.execute(
+                    "ALTER TABLE messenger_sweep_state ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.execute("ALTER TABLE messenger_sweep_state ADD COLUMN candidate_at TEXT NOT NULL DEFAULT ''")
+            # a2892: the per-account Messenger bar becomes one row per (account, source). Carry the accumulated
+            # high-water across under source='messenger' so a sweep is not re-gated after upgrade, then drop the
+            # single-source table (inbox_sweep_state is created by the _SCHEMA pass above).
             self._conn.execute(
-                "ALTER TABLE messenger_sweep_state ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 0"
+                "INSERT OR IGNORE INTO inbox_sweep_state (account, source, high_water, candidate_count, candidate_at)"
+                " SELECT account, 'messenger', high_water, candidate_count, candidate_at FROM messenger_sweep_state"
             )
-            self._conn.execute("ALTER TABLE messenger_sweep_state ADD COLUMN candidate_at TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("DROP TABLE messenger_sweep_state")
 
         # Index the GET /api/sync change feed's scan (rows whose inbox membership changed after a
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the

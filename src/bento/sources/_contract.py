@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 #: The Basic tier: what a source must do to be trustworthy and useful (spec §4.3).
@@ -83,6 +83,38 @@ class Recovery:
 
 
 @dataclass(frozen=True)
+class Placement:
+    """How one source reconciles Bento inbox placement from a read of its OWN list (a2892).
+
+    The reference is the Messenger complete-walk mechanism (a2884): a list read brings back any chat
+    the source shows is back, drops any in-inbox thread the read did not see (gone at the source), and
+    gates the removal on a per-account high-water mark so a shrunk or second-tab read can't sweep. a2892
+    lifts that, plus every other ``source == "…"`` ladder the placement path carried (the webserver
+    dispatch, ``set_inbox_truth``, the removal-floor helper, ingest membership), into this one
+    declaration, so the store and the server name no source -- each reads the descriptor instead.
+
+    ``complete_list_read`` is the opt-in: a source that can prove it read its whole list declares it, and
+    its placement follows the platform after a full read. A source with no complete read leaves it False
+    and its placement stays whatever its ingest already does -- the reasons/strings below are then unused.
+    The ``_sweep`` fields drive the generalized authoritative sweep (``sweep_if_authoritative``); the
+    others name the mechanism a source uses instead when it reconciles through ``set_inbox_truth``."""
+
+    complete_list_read: bool = False  # the source can prove it read its whole list (the opt-in)
+    authoritative_sweep: bool = False  # a seen-set walk drives bring-back + gone-at-source + the high-water gate
+    per_thread_places: bool = False  # the source also hands an explicit {thread_id: "inbox"|"away"} verdict
+    message_requests: bool = False  # the source has a message-requests tab to reconcile (Messenger M22)
+    dom_list: bool = False  # membership is the whole drawn DOM list, so an ADD is NOT window-floored
+    client_floor: bool = False  # a removal is bounded by a floor the client sends (the chat sources, Slack)
+    server_view_membership: bool = False  # ingest infers inbox membership from the rendered view (Gmail)
+    server_view_restore: bool = False  # the source's own inbox view can vouch-restore a stranded thread (Gmail)
+    repush_unapplied: bool = False  # a complete read still listing a Bento-archived thread re-queues it (Gmail)
+    #: ``inbox_reason`` the authoritative sweep stamps when its walk brings a thread back / sweeps it out.
+    #: Meaningful only when ``authoritative_sweep`` is set; the other sources stamp through ``set_inbox_truth``.
+    bring_back_reason: str = ""
+    gone_reason: str = "gone-at-source"
+
+
+@dataclass(frozen=True)
 class SourceDescriptor:
     """One source, declared. See ``specs/003-source-plugins/plan.md`` §3.1."""
 
@@ -102,6 +134,9 @@ class SourceDescriptor:
     mirror_actions: tuple[str, ...] = ()  # actions mirrored to the source's own controls
     archive_is_local: bool = False  # archive stamps archived_at (chat sources)
     opposites: tuple[tuple[str, ...], ...] = ()  # verb sets that undo each other
+    #: How this source reconciles inbox placement from a read of its own list (a2892). Default is the
+    #: no-op placement (no complete read); the five built-ins each declare their own.
+    placement: Placement = field(default_factory=Placement)
     #: The source's own send guard, run inside ``send_draft`` after the armed-token check:
     #: given the draft row, returns a refusal string or ``None``. ``None`` (the default) means the
     #: source adds no guard beyond the armed-token check. Declared per source so the single send

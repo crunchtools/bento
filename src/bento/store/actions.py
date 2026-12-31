@@ -1416,32 +1416,55 @@ class ActionsMixin(_Base):
             for r in rows
         ]
 
-    def backfill_messages_mirror(self) -> int:
-        """Re-queue the Messages mirror actions that were applied in Bento while the mirror was OFF, so
-        they are mirrored once now that it is on. These sit in state 'local' (Bento applied the archive/
-        trash/read locally but queued nothing). For each local messages action whose verb is mirrorable
-        and whose conversation id is still locatable, flip it to 'queued' and record the Messages
-        conversation id on the row (its gmail_thread_ids was empty). Idempotent: only 'local' rows are
-        touched, so re-enabling never re-queues one already queued, sent or done. Returns how many were
-        re-queued."""
+    def backfill_local_mirror(self, source: str) -> int:
+        """Replay to the platform every archive (and other mirror action) ``source`` recorded 'local' because
+        its mirror was off or missing, once that mirror exists (a2893; generalizes backfill_messages_mirror off
+        ``SourceDescriptor.mirror_actions``, naming no source). A 'local' row is one Bento applied locally but
+        queued nothing -- the archive never reached the platform, so ``bring_back_places`` leaves it alone and
+        this is what sends it. For each local action of ``source`` whose verb is mirrorable and whose
+        conversation is still locatable, flip it to 'queued' so the extension mirrors it on the next long-poll.
+
+        A one-shot migration with an idempotent guard: only state='local' rows are touched, so re-enabling the
+        mirror (or running it again) never re-queues one already queued, sent or done, and there is nothing for
+        Scott to see or confirm. Returns how many were re-queued; 0 for a source with no mirror actions."""
+        descriptor = SOURCES.get(source)
+        if descriptor is None or not descriptor.mirror_actions:
+            return 0  # no native mirror (Slack, Gmail-chat): a local action has nothing to replay to
+        mirror_actions = set(descriptor.mirror_actions)
+        # The per-source conversation locator: only a row whose conversation is still findable can be mirrored;
+        # a derived/stale id stays local. Any source without one has nothing locatable to replay.
+        locators = {
+            "messages": self._messages_thread_id,
+            "messenger": self._messenger_thread_id,
+            "linkedin": self._linkedin_thread_id,
+        }
+        locate = locators.get(source)
+        if locate is None:
+            return 0
         with self._tx() as now:
-            # All local messages actions; the mirrorable-verb filter is applied in Python so the SQL
-            # stays a constant string (no dynamic IN list), and the id-locatable check reuses the locator.
+            # All local rows of this source; the mirrorable-verb filter is applied in Python so the SQL stays a
+            # constant string (no dynamic IN list), and the id-locatable check reuses the locator. thread_id is
+            # a trusted "<source>:…" fragment, bound as a parameter.
             rows = self._conn.execute(
-                "SELECT id, action, thread_id FROM actions WHERE state = 'local' AND thread_id LIKE 'messages:%'"
+                "SELECT id, action, thread_id FROM actions WHERE state = 'local' AND thread_id LIKE ?",
+                (f"{source}:%",),
             ).fetchall()
             requeued = 0
             for row in rows:
-                if str(row["action"]) not in self._MESSAGES_MIRROR_ACTIONS:
-                    continue  # star/unstar/relabel: not mirrored to Messages
-                if self._messages_thread_id(str(row["thread_id"])) is None:
-                    continue  # not a locatable Messages conversation (a derived id); leave it local
+                if str(row["action"]) not in mirror_actions:
+                    continue  # a non-mirrored verb (star/relabel): leave it local
+                if locate(str(row["thread_id"])) is None:
+                    continue  # not a locatable conversation (a derived id); leave it local
                 self._conn.execute(
                     "UPDATE actions SET state = 'queued', updated_at = ? WHERE id = ?",
                     (now, int(row["id"])),
                 )
                 requeued += 1
         return requeued
+
+    def backfill_messages_mirror(self) -> int:
+        """Messages' entry to the generalized local-mirror replay (a2893; see ``backfill_local_mirror``)."""
+        return self.backfill_local_mirror("messages")
 
     def _late_report_locked(
         self, action_id: int, row: sqlite3.Row, said: str, labels: dict[str, dict[str, list[str]]] | None = None

@@ -32,6 +32,9 @@ const {
   conversationRow,
   placeNews,
   inboxIds,
+  inboxConvIds,
+  removalFloor,
+  shouldSweep,
   messageRow,
   scrapeDiag,
   postUrl,
@@ -390,6 +393,66 @@ test("inboxIds: no open conversation keeps list order; empty records give an emp
   const recs = [{ id: "2-aaa==", counterparts: ["A"], name: "A", snippet: "x", ts: 1, unread: false, group: false, outgoing: false }];
   assert.deepEqual(inboxIds(recs, ""), [conversationRow(recs[0]).source_message_id]);
   assert.deepEqual(inboxIds([], "2-x=="), []);
+});
+
+// ---- authoritative placement sweep (a2892): bare-cid seen-set, removal floor, gate -------------------
+
+test("inboxConvIds: de-duped BARE conversation ids of the in-inbox convs (not L-row message ids)", () => {
+  const recs = [
+    { id: "2-aaa==", ts: 1766966400 },
+    { id: "2-bbb==", ts: 1766966460 },
+    { id: "2-aaa==", ts: 1766966400 }, // a duplicate conversation id collapses to one
+  ];
+  const ids = inboxConvIds(recs);
+  assert.deepEqual(ids, ["2-aaa==", "2-bbb=="]);
+  assert.ok(ids.every((x) => !x.startsWith("L") && !x.includes(":"))); // bare cids, the sweep's key shape
+});
+
+test("inboxConvIds: excludes ARCHIVE and SPAM, keeps a Sponsored InMail (a2883); empty gives an empty list", () => {
+  const recs = [
+    { id: "2-in==", ts: 10 },
+    { id: "2-arch==", ts: 11, categories: ["ARCHIVE"] },
+    { id: "2-spam==", ts: 12, categories: ["SPAM"] },
+    { id: "2-ad==", ts: 13, type: "Sponsored" },
+  ];
+  assert.deepEqual(inboxConvIds(recs), ["2-in==", "2-ad=="]);
+  assert.deepEqual(inboxConvIds([]), []);
+  assert.deepEqual(inboxConvIds(null), []);
+});
+
+test("removalFloor: the oldest drawn in-inbox conv's ts, rounded up one second", () => {
+  const recs = [
+    { id: "2-new==", ts: 1766966460 },
+    { id: "2-old==", ts: 1766966400 },
+  ];
+  assert.equal(removalFloor(recs), 1766966401); // oldest (1766966400) + 1
+});
+
+test("removalFloor: a STARRED conv contributes no floor (it may sit out of recency order, like a pin)", () => {
+  const recs = [
+    { id: "2-star==", ts: 1000, categories: ["STARRED"] }, // old star -> must NOT drag the floor down
+    { id: "2-a==", ts: 1766966400 },
+    { id: "2-b==", ts: 1766966460 },
+  ];
+  assert.equal(removalFloor(recs), 1766966401); // anchored on the oldest NON-starred conv
+});
+
+test("removalFloor: null when empty, all-starred, all-archived, or no parseable time", () => {
+  assert.equal(removalFloor([]), null);
+  assert.equal(removalFloor(null), null);
+  assert.equal(removalFloor([{ id: "2-s==", ts: 5, categories: ["STARRED"] }]), null);
+  assert.equal(removalFloor([{ id: "2-arch==", ts: 5, categories: ["ARCHIVE"] }]), null);
+  assert.equal(removalFloor([{ id: "2-a==", ts: null }, { id: "2-b==", ts: undefined }]), null);
+});
+
+test("shouldSweep: a complete walk with any ids sweeps; a floored partial needs >= 10 convs; else no", () => {
+  const ten = Array.from({ length: 10 }, (_, i) => "2-" + i);
+  const nine = ten.slice(0, 9);
+  assert.equal(shouldSweep(["2-a=="], true, null), true); // complete, any ids, floor irrelevant
+  assert.equal(shouldSweep([], true, null), false); // complete but nothing seen
+  assert.equal(shouldSweep(ten, false, 1766966401), true); // partial but floored and >= 10
+  assert.equal(shouldSweep(nine, false, 1766966401), false); // floored but too few drawn
+  assert.equal(shouldSweep(ten, false, null), false); // >= 10 but no floor -> unbounded, unsafe
 });
 
 // ---- messages parse ----------------------------------------------------------------------------------

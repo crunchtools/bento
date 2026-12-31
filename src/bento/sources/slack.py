@@ -7,7 +7,7 @@ message to native (the recipient picker) and S14 flips attachments. Nothing chan
 
 from __future__ import annotations
 
-from ._contract import NO_EDIT_UNSEND, NO_MUTE, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+from ._contract import NO_EDIT_UNSEND, NO_MUTE, NO_SEND_ATTACHMENTS, Placement, Recovery, SourceDescriptor
 
 SLACK = SourceDescriptor(
     id="slack",
@@ -59,6 +59,15 @@ SLACK = SourceDescriptor(
     mirror_actions=("archive", "unarchive"),
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),  # a close then reopen (or back) leaves only the latest going out
+    # Slack's complete read is a full conversations.list / "to:me" backfill that posts how far back it
+    # searched (a client floor): the DM / group-DM membership is that windowed union, reconciled through
+    # set_inbox_truth, not the walk-count authoritative_sweep. Archive is Bento-local, so a new message
+    # resurrects a conversation through set_inbox_truth's archive guard; there is no gone-at-source sweep.
+    placement=Placement(
+        complete_list_read=True,
+        dom_list=False,
+        client_floor=True,
+    ),
     requires_picker=True,  # a new Slack message picks a known conversation (no typed identity)
     picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
     reaction_reactors=True,  # the Slack reactions API lists who reacted (resolved to names), so hover shows them

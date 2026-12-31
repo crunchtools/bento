@@ -626,8 +626,9 @@ test("thread card: the who-reacted panel names reactors where the source declare
   assert.equal(emoji(slackRows[0]), ":parrot:");
   assert.equal(who(slackRows[0]), "Alice and Bob");
 
-  // Google Messages does NOT declare reaction_reactors: the panel falls back to a count, never a name.
-  const sms = renderMessageCard({ source: "messages", from_name: "Jo", message_id: "messages:c_x", reactions: [
+  // A source that does not declare reaction_reactors (all five shipped sources do since a2878): the panel
+  // falls back to a count, never a name.
+  const sms = renderMessageCard({ source: "nosuchsource", from_name: "Jo", message_id: "messages:c_x", reactions: [
     { emoji: "\u{1F389}", count: 3, reactors: ["Alice"] }] }, true, false);
   assert.equal(who(rows(sms)[0]), "3 people", "no reactor names where the source doesn't declare them");
 

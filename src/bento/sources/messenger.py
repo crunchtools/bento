@@ -8,7 +8,7 @@ chat; the capability is declared native and the server refuses the non-e2ee case
 
 from __future__ import annotations
 
-from ._contract import NO_EDIT_UNSEND, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+from ._contract import NO_EDIT_UNSEND, NO_SEND_ATTACHMENTS, Placement, Recovery, SourceDescriptor
 
 MESSENGER = SourceDescriptor(
     id="messenger",
@@ -55,6 +55,19 @@ MESSENGER = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "read", "unread", "mute", "unmute", "delete", "spam"),
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),
+    # The reference mechanism (a2884): a Chats-list walk posts its whole conversation-id set with a floor
+    # and a complete flag, and drives the authoritative sweep -- bring back any chat back in Chats, drop
+    # any in-inbox thread the walk did not see (gone at the source), gated on the per-account high-water
+    # mark. It is a DOM list (an ADD is un-floored) and reconciles its message-requests tab too (M22).
+    placement=Placement(
+        complete_list_read=True,
+        authoritative_sweep=True,
+        message_requests=True,
+        dom_list=True,
+        client_floor=True,
+        bring_back_reason="messenger:inbox",
+        gone_reason="gone-at-source",
+    ),
     menu_actions=frozenset({"mute", "unmute", "delete"}),  # its conversation menu, nowhere else
     has_trash=False,  # Messenger has no Trash; "Delete chat" is its destructive verb
     spam_requires_e2ee=True,  # report spam only on an encrypted chat

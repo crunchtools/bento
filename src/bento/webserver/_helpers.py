@@ -21,6 +21,7 @@ from bento.newsletter import (
     validate_memory_server,
 )
 from bento.sources import SOURCES
+from bento.sources._contract import Placement
 from bento.store import (
     Account,
     LabelRow,
@@ -155,8 +156,11 @@ def _resolve_chat_removal_floor(
     no usable floor was sent, degrade to an add-only pass rather than risk emptying a virtualised list.
     Slack sends how far back it searched, which bounds a pass the same way: the lookback may have been
     raised since that search began, and what it never looked for must not be taken for gone. A no-op for
-    every other source."""
-    if source != "slack" and not (removals and source in ("messages", "messenger", "linkedin")):
+    every other source. Read off ``SourceDescriptor.placement`` (a2892), not a source name: a source
+    resolves a client floor when it is one (``client_floor``) and that floor will be USED -- for the
+    removal (``removals``) or for a window-floored ADD (a non-DOM source's add arm, ``not dom_list``)."""
+    place = SOURCES[source].placement if source in SOURCES else Placement()
+    if not (place.client_floor and (removals or not place.dom_list)):
         return removals, window_floor
     messages_floor = _messages_removal_floor(parsed.get("floor"))
     if messages_floor is None:
@@ -649,8 +653,10 @@ def _inbox_membership(source: str, view: str, source_labels: list[str]) -> bool 
     are always in the inbox for now. A Gmail message is in the inbox if it carries the INBOX
     label or was seen in the inbox view; if it was seen in a specific non-inbox view (a label,
     search, sent, all...) it is not. An unknown view (the extension did not say) returns None,
-    leaving the stored membership unchanged."""
-    if source != "gmail":
+    leaving the stored membership unchanged. Only a source that declares ``placement.server_view_membership``
+    (Gmail) infers membership from the view; every other source is always in the inbox here (a2892)."""
+    place = SOURCES[source].placement if source in SOURCES else Placement()
+    if not place.server_view_membership:
         return True
     if "INBOX" in source_labels:
         return True

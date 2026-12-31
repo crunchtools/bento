@@ -2029,7 +2029,7 @@ def test_inbox_truth_authoritative_threads_sweeps_absent_messenger_threads(app: 
     assert first["applied"] is False  # first walk is only a candidate (A01 first-walk gap)
     # Age the candidate past the confirm gap so a second agreeing walk sweeps.
     store._conn.execute(
-        "UPDATE messenger_sweep_state SET candidate_at = ?",
+        "UPDATE inbox_sweep_state SET candidate_at = ? WHERE source = 'messenger'",
         ((datetime.now(UTC) - timedelta(minutes=11)).isoformat(),),
     )
     store._conn.commit()
@@ -2037,6 +2037,88 @@ def test_inbox_truth_authoritative_threads_sweeps_absent_messenger_threads(app: 
     assert resp["removed"] == 1
     membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
     assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_inbox_truth_authoritative_with_floor_sweeps_on_the_first_walk(app: BentoApp) -> None:
+    # The walk posts its deepest drawn instant (floor, epoch seconds); the removal is bounded to what it covered,
+    # so a single honest walk sweeps at once -- no two-walk wait, which never let a first walk drop a chat deleted
+    # below the recent window (a2884).
+    store = app._store
+    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    for cid in ("keep", "gone"):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+            " VALUES (?,?,'messenger','me','{}',?,?,1)",
+            (f"messenger:M{cid}_x", f"messenger:{cid}", old, old),
+        )
+    store._conn.commit()
+    floor_epoch = (datetime.now(UTC) - timedelta(days=60)).timestamp()
+    body = json.dumps(
+        {"account": "me", "source": "messenger", "authoritative_threads": ["keep"], "floor": floor_epoch}
+    ).encode()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["applied"] is True
+    assert resp["removed"] == 1  # swept on the FIRST walk, no candidate aging needed
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:gone": 0}
+
+
+def test_inbox_truth_complete_walk_sweeps_a_stale_chat_older_than_the_list(app: BentoApp) -> None:
+    # A complete walk (complete=true) reached the list's bottom, so it sweeps a chat OLDER than anything still in
+    # the list on the FIRST walk, even when the walk carries a floor at the oldest drawn row -- Prime's live case,
+    # a short fully-drawn Chats list that must still drop the stale "Events" chats Scott deleted months ago (a2884).
+    store = app._store
+    recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    stale = datetime(2026, 10, 1, tzinfo=UTC).isoformat()
+    for cid, when in [("keep", recent), ("events", stale)]:
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+            " VALUES (?,?,'messenger','me','{}',?,?,1)",
+            (f"messenger:M{cid}_x", f"messenger:{cid}", when, when),
+        )
+    store._conn.commit()
+    # The floor is the deepest DRAWN row (the kept recent chat) -- a floored walk would miss the older "events" chat,
+    # but complete=true makes the server sweep every unseen thread regardless of age.
+    floor_epoch = (datetime.now(UTC) - timedelta(days=2)).timestamp()
+    body = json.dumps(
+        {
+            "account": "me",
+            "source": "messenger",
+            "authoritative_threads": ["keep"],
+            "floor": floor_epoch,
+            "complete": True,
+        }
+    ).encode()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["applied"] is True
+    assert resp["removed"] == 1  # the stale chat, below the floor, swept on the FIRST walk because the walk is complete
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"messenger:keep": 1, "messenger:events": 0}
+
+
+def test_inbox_truth_authoritative_brings_back_a_mirrored_archive_moved_to_chats(app: BentoApp) -> None:
+    # A chat archived in Bento (the archive reached Messenger) that is back in Messenger's Chats -- Messenger
+    # moved it back when a reply arrived -- returns to Bento's inbox off the same authoritative walk (a2884).
+    store = app._store
+    hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox, archived_at)"
+        " VALUES ('messenger:Mellek_x','messenger:ellek','messenger','me','{}',?,?,0,?)",
+        (hour_ago, hour_ago, hour_ago),
+    )
+    store._conn.execute(
+        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at)"
+        " VALUES ('archive','messenger:ellek','me','done',?,?)",
+        (hour_ago, hour_ago),
+    )
+    store._conn.commit()
+    body = json.dumps({"account": "me", "source": "messenger", "authoritative_threads": ["ellek"]}).encode()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["back"] == 1
+    row = store._conn.execute(
+        "SELECT in_inbox, archived_at FROM messages WHERE thread_id = 'messenger:ellek'"
+    ).fetchone()
+    assert (row["in_inbox"], row["archived_at"]) == (1, "")
 
 
 def test_chat_forward_composes_into_the_picked_conversation(app: BentoApp) -> None:
@@ -4083,3 +4165,46 @@ def test_folder_view_restores_an_old_thread_the_window_would_drop(app: BentoApp)
     # ...but the authoritative folder listing restores it regardless of age.
     assert _post_inbox_truth(app, ["M1"], removals=False, folder_view=True).status == 200
     assert _msg_in_inbox(app, "gmail:M1") == 1
+def test_inbox_truth_linkedin_authoritative_sweep_removes_a_deleted_conversation(app: BentoApp) -> None:
+    # a2892: /api/inbox-truth routes a LinkedIn authoritative_threads post to the generalized sweep off the
+    # descriptor (no source name), so a conversation deleted at LinkedIn -- absent from a complete list walk,
+    # which `places` never reports -- leaves Bento's inbox.
+    store = app._store
+    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    for cid in ("keep", "gone"):
+        store._conn.execute(
+            "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+            " VALUES (?,?,'linkedin','linkedin','{}',?,?,1)",
+            (f"linkedin:L{cid}_x", f"linkedin:{cid}", old, old),
+        )
+    store._conn.commit()
+    body = json.dumps(
+        {"account": "linkedin", "source": "linkedin", "authoritative_threads": ["keep"], "complete": True}
+    ).encode()
+    resp = json.loads(app.handle("POST", "/api/inbox-truth", None, body).body)
+    assert resp["applied"] is True
+    assert resp["removed"] == 1
+    membership = dict(store._conn.execute("SELECT thread_id, in_inbox FROM messages").fetchall())
+    assert membership == {"linkedin:keep": 1, "linkedin:gone": 0}
+
+
+def test_enabling_messenger_mirror_replays_local_archives_via_settings(app: BentoApp) -> None:
+    # a2893: turning the Messenger mirror on through the settings endpoint replays, once, an archive applied
+    # while it was off (state 'local'), the same one-shot the Messages mirror already does.
+    store = app._store
+    now = datetime.now(UTC).isoformat()
+    store._conn.execute(
+        "INSERT INTO messages (message_id, thread_id, source, account, eml, received_at, ts_utc, in_inbox)"
+        " VALUES ('messenger:McA_x', 'messenger:cA', 'messenger', 'messenger', '{}', ?, ?, 0)",
+        (now, now),
+    )
+    store._conn.execute(
+        "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, created_at, updated_at)"
+        " VALUES ('web', 'archive', 'messenger:cA', 'messenger', '[]', '{}', 'local', ?, ?)",
+        (now, now),
+    )
+    store._conn.commit()
+    assert store.pending_actions("messenger") == []  # local while the mirror is off
+    body = json.dumps({"messenger_mirror": {"enabled": True, "dry_run": True}}).encode()
+    assert app.handle("POST", "/api/settings", None, body).status == 200
+    assert {e["action"] for e in store.pending_actions("messenger")} == {"archive"}  # replayed to the platform

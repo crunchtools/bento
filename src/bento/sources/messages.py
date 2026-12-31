@@ -12,6 +12,7 @@ from ._contract import (
     NO_EDIT_UNSEND,
     NO_MUTE,
     NO_SEND_ATTACHMENTS,
+    Placement,
     Recovery,
     SourceDescriptor,
     existing_thread_id,
@@ -64,6 +65,14 @@ MESSAGES = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "read", "unread", "trash"),
     archive_is_local=True,
     opposites=(("archive", "trash", "unarchive"), ("read", "unread")),
+    # Google Messages posts its WHOLE drawn conversation list (a DOM list: an ADD is un-floored, so a
+    # listed conversation is in the inbox at any age) plus a removal floor, reconciled through
+    # set_inbox_truth -- the floored removal, but not the walk-count authoritative_sweep. Archive is local.
+    placement=Placement(
+        complete_list_read=True,
+        dom_list=True,
+        client_floor=True,
+    ),
     # New in S3: the server makes the check the extension already makes
     # (E/messages-content.js:2155), and at least as strictly -- a text must name a locatable
     # conversation (a non-empty "messages:" id, never a derived one), the same discipline as the

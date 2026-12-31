@@ -465,7 +465,7 @@ def test_a_chat_moved_back_to_the_inbox_survives_a_read_from_before(store: Store
     store.set_inbox_truth("messenger", "messenger", {"messenger:elsewhere"}, floor="2000-01-01")
     assert _one(store, "SELECT in_inbox FROM messages") == 1
     _set(store, "UPDATE actions SET updated_at = ?", _LONG_AGO)  # still on its way, for a while now
-    store.reconcile_messenger_inbox("messenger", {"messenger:elsewhere"})
+    store.reconcile_inbox_from_walk("messenger", "messenger", {"messenger:elsewhere"})
     assert _one(store, "SELECT in_inbox FROM messages") == 1
 
 

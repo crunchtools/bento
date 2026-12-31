@@ -787,6 +787,56 @@ function bentoLiInboxIds(convRecords, openId) {
   return ids;
 }
 
+// The authoritative placement sweep's SEEN-SET (a2892): the de-duped BARE conversation ids (``conv.id``, e.g.
+// "2-abc…") of the in-inbox conversations. These are the ids the server keys the sweep on ("linkedin:" + id,
+// the SAME shape ``places`` uses), NOT the "L" row source_message_id bentoLiInboxIds returns (that one keys the
+// separate id-membership post and would match no stored thread for the sweep). bentoLiInInbox decides membership.
+// Pure and node-testable.
+function bentoLiInboxConvIds(convRecords) {
+  var ids = [];
+  var seen = Object.create(null);
+  var list = Array.isArray(convRecords) ? convRecords : [];
+  for (var i = 0; i < list.length; i++) {
+    if (!bentoLiInInbox(list[i])) continue;
+    var id = list[i] && list[i].id;
+    if (!id || seen[id]) continue;
+    seen[id] = true;
+    ids.push(id);
+  }
+  return ids;
+}
+
+// The authoritative sweep's removal floor as epoch SECONDS -- the oldest DRAWN in-inbox conversation's activity
+// time -- or null when no removal is safe, mirroring bentoMsgrRemovalFloor. The list is recency-ordered, so a
+// floor at the oldest drawn conv keeps every virtualised (older, off-screen) conv safe while a thread gone at the
+// source drops out; the server removes only an unseen thread newer than the floor. A STARRED conv is EXCLUDED (it
+// may sit out of recency order, like a Messenger pin), yet still rides in the seen-set and is never swept. The
+// time rounds UP past its whole second so an off-screen conv sharing it stays below the floor (server bound ``>=``);
+// a LinkedIn conv carries a precise epoch-seconds ``ts``, so no DST day-rounding applies. Null when empty,
+// all-starred, or no conv has a parseable time. Pure and DOM-free.
+function bentoLiRemovalFloor(convRecords) {
+  var list = Array.isArray(convRecords) ? convRecords : [];
+  var floor = null;
+  for (var i = 0; i < list.length; i++) {
+    var conv = list[i] || {};
+    if (!bentoLiInInbox(conv)) continue; // only the in-inbox seen-set anchors the floor
+    if ((conv.categories || []).indexOf("STARRED") >= 0) continue; // a star sits out of recency order -> no floor
+    var ts = conv.ts;
+    if (typeof ts !== "number" || !isFinite(ts)) continue; // no parseable time -> contributes no floor
+    var c = Math.floor(ts) + 1; // round up past the whole second the conv names
+    if (floor === null || c < floor) floor = c; // the OLDEST drawn conv sets the floor
+  }
+  return floor;
+}
+
+// Mirror Messenger's gate: a complete walk with any ids is authoritative over the WHOLE list; otherwise only a
+// floored PARTIAL read of at least INBOX_SWEEP_MIN conversations may sweep, and only within its drawn span. Pure.
+var INBOX_SWEEP_MIN = 10;
+function bentoLiShouldSweep(convIds, complete, floor) {
+  var n = Array.isArray(convIds) ? convIds.length : 0;
+  return (complete && n > 0) || (floor !== null && n >= INBOX_SWEEP_MIN);
+}
+
 // What a message's id is made from: its sender, second and words, which stay the same however it is heard of.
 function bentoLiIdSeed(msg) {
   return (msg.senderId || "") + "\x1f" + (msg.ts === null || msg.ts === undefined ? "" : String(msg.ts)) + "\x1f" + (msg.body || "");
@@ -1287,6 +1337,21 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     );
   }
 
+  // The authoritative placement sweep post (a2892): the BARE conversation ids of the in-inbox list, so the server
+  // -- LinkedIn's descriptor declares placement.authoritative_sweep -- brings back any chat now back in the list
+  // and drops any inbox thread this read did not see, bounded by ``floor`` (the oldest drawn conv, epoch seconds)
+  // since the walk cannot prove it reached LinkedIn's bottom (``complete`` is always false). It MUST be a SEPARATE
+  // message from postInboxTruth: the server returns early on an authoritative_threads post, so this carries NO
+  // ids/places or they would skip the id-membership and places passes.
+  function postAuthoritativeThreads(convIds, complete, floor) {
+    var payload = {
+      type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin",
+      authoritative_threads: convIds, complete: complete
+    };
+    if (floor !== null) payload.floor = floor;
+    chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
+  }
+
   function sendDiag(diag) {
     chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: diag }, function () { void chrome.runtime.lastError; });
   }
@@ -1326,6 +1391,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     var inboxIds = bentoLiInboxIds(convs, openConvId());
     var places = bentoLiPlaceNews(convs, placesTold);
     if (inboxIds.length || Object.keys(places).length) postInboxTruth(inboxIds, places);
+    // Authoritative placement sweep (a2892), a SEPARATE post from the id-membership one above. The list accrues
+    // from observed payloads and this read cannot prove it reached LinkedIn's bottom, so complete is always false
+    // and the floor keeps the partial read safe (it sweeps only within the drawn span).
+    var sweepIds = bentoLiInboxConvIds(convs);
+    var removalFloor = bentoLiRemovalFloor(convs);
+    var sweepComplete = false;
+    if (bentoLiShouldSweep(sweepIds, sweepComplete, removalFloor)) {
+      postAuthoritativeThreads(sweepIds, sweepComplete, removalFloor);
+    }
     // Re-key this pass's attachment images from event urn to source_message_id (set on each record in the
     // loop above), the shape Bento.enrichPhotos reads; a record with no row this pass simply has no smid.
     messages.forEach(function (record, urn) {
@@ -1510,6 +1584,9 @@ if (typeof module !== "undefined" && module.exports) {
     conversationRow: bentoLiConversationRow,
     inInbox: bentoLiInInbox,
     inboxIds: bentoLiInboxIds,
+    inboxConvIds: bentoLiInboxConvIds,
+    removalFloor: bentoLiRemovalFloor,
+    shouldSweep: bentoLiShouldSweep,
     placeNews: bentoLiPlaceNews,
     messageRow: bentoLiMessageRow,
     textMatches: bentoLiTextMatches,

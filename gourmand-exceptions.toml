@@ -342,8 +342,29 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/inbox.py"
-pattern = "reconcile_messenger_inbox"
-justification = "reconcile_messenger_inbox: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+pattern = "reconcile_inbox_from_walk"
+justification = "reconcile_inbox_from_walk: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_places"
+justification = "bring_back_places: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "_do_sweep"
+justification = "_do_sweep: ruff-required suppression(s) — (account, source) key one sweep and the rest tune one guarded removal, so the argument count is the generalized sweep's own shape, not accidental growth (a2892). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
+pattern = "sweep_if_authoritative"
+justification = "sweep_if_authoritative: ruff-required suppression(s) — (account, source) key one sweep and the rest tune its gate (floor/complete/margin/confirm_gap), the generalized sweep's own shape (a2892). The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
 
 [[exceptions]]
@@ -516,6 +537,13 @@ classification = "by_design"
 
 [[exceptions]]
 check = "EV001-lint_suppression"
+path = "src/bento/webserver/_sync.py"
+pattern = "_authoritative_inbox_sweep"
+justification = "_authoritative_inbox_sweep: ruff-required suppression(s) — one complete-list walk, keyed by (account, source) with the rest shaping it (authoritative/floor/complete/origin); the argument count is the generalized endpoint's own shape, not accidental growth (a2892). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
 path = "src/bento/webserver/_actions.py"
 pattern = "_summarizer_tick"
 justification = "_summarizer_tick: ruff-required suppression(s) — lazy import (inside the function to break an import cycle / avoid import cost). The underlying rule is satisfied by design; the noqa documents why."
@@ -545,8 +573,15 @@ classification = "by_design"
 [[exceptions]]
 check = "DB002-unsafe_sql_construction"
 path = "src/bento/store/inbox.py"
-pattern = "reconcile_messenger_inbox"
-justification = "reconcile_messenger_inbox: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the victim ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+pattern = "reconcile_inbox_from_walk"
+justification = "reconcile_inbox_from_walk: the SQL is a fixed fragment; column names are hardcoded and every value (account, source, the seen thread ids, the victim ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_places"
+justification = "bring_back_places: the SQL is a fixed fragment; column names are hardcoded and every value (account, source, the seen thread ids, the brought-back ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]
@@ -1139,6 +1174,34 @@ check = "CH012-copy_paste_detection"
 path = "src/bento/store/inbox.py"
 pattern = "get_thread"
 justification = "The detector matched get_thread against messages.py's _collapse_messenger_bubble_twins on the lock-free thread-scoped-SELECT-then-iterate-rows skeleton, not on any shared logic: one builds a thread's ThreadDetail, the other collapses a pending/sent bubble twin. Coincidental shape, the same hub-reader pairing already noted for sync_delta/get_thread; merging them would read worse than two focused functions."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "reconcile_inbox_from_walk"
+justification = "reconcile_inbox_from_walk and bring_back_places are the two arms of the same generalized placement truth -- one removes threads gone at the source, the other brings archived chats back when they return to the list (a2884; source-generic a2892). They deliberately share the seen-ids/cutoff/_tx/guarded-SELECT-then-UPDATE skeleton; the detector reads the parallel shape as duplication, but they move membership in opposite directions under different guards and merging them into one direction-flagged helper would read worse than the two mirrored readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_places"
+justification = "bring_back_places deliberately mirrors reconcile_inbox_from_walk (the two arms of placement truth: bring archived chats back vs remove threads gone at the source, a2884/a2892). The shared seen-ids/cutoff/_tx/guarded-SELECT-then-UPDATE skeleton is intentional symmetry, not shared logic; the two carry opposite membership moves and different guards, so a merged helper would be indirection that reads worse."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "sweep_if_authoritative"
+justification = "sweep_if_authoritative is the third arm of the same generalized placement-truth family as reconcile_inbox_from_walk and bring_back_places (a2884; source-generic a2892): it drives the bring-back and the gone-at-source sweep together behind the high-water/floor guards. It shares the family's seen-ids/cutoff/_tx skeleton, so the detector's cluster anchor lands on it; the arms move membership in different directions under different guards and merging them reads worse than the mirrored readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "_do_sweep"
+justification = "_do_sweep is the fourth member of the generalized placement-truth cluster (a2884/a2892): the private helper sweep_if_authoritative calls to apply one sweep once the guards pass. It shares the family's seen-ids/cutoff/_tx skeleton the detector reads as duplication; it is deliberate symmetry with reconcile_inbox_from_walk/bring_back_places, not shared logic."
 classification = "by_design"
 
 [[exceptions]]
