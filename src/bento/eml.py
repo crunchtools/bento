@@ -462,6 +462,27 @@ def html_to_text(html: str) -> str:
 _REACTION_CONTENT_TYPE = "text/vnd.google.email-reaction+json"
 
 
+def _reaction_senders(senders: object) -> list[str]:
+    """The reactor names from a Gmail reaction entry's ``senders``/``users`` list, for the reader's hover.
+    Gmail's shape is uncontractual, so this is loose: a member may be a bare string (name or email) or an
+    object carrying ``name``/``displayName``/``email``/``address``. Returns a candidate name per member;
+    the store (``normalize_reactions``) is what trims and de-dupes. Pure; never raises."""
+    if not isinstance(senders, list):
+        return []
+
+    def name_of(s: object) -> str:
+        if isinstance(s, str):
+            return s
+        if isinstance(s, dict):
+            for key in ("name", "displayName", "email", "address"):
+                value = s.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        return ""
+
+    return [n for n in map(name_of, senders) if n]
+
+
 def _part_reactions(message: EmailMessage) -> str:  # noqa: C901, PLR0912 -- loose parser over Gmail's uncontracted email-reaction JSON shapes
     """Read emoji reactions from the message's ``text/vnd.google.email-reaction+json`` part, if
     present, into a JSON string ``[{"emoji","count"}]`` (raw emoji/shortcodes -- ``store``
@@ -502,15 +523,19 @@ def _part_reactions(message: EmailMessage) -> str:  # noqa: C901, PLR0912 -- loo
                     emoji = f":{name}:"
             if not emoji:
                 continue
+            senders = entry.get("senders") or entry.get("users")
+            reactors = _reaction_senders(senders)
             count = entry.get("count")
             if count is None:
-                senders = entry.get("senders") or entry.get("users")
                 count = len(senders) if isinstance(senders, list) else 1
             try:
                 count = int(count)
             except (ValueError, TypeError):
                 count = 1
-            out.append({"emoji": emoji, "count": max(count, 1)})
+            row: dict[str, object] = {"emoji": emoji, "count": max(count, 1)}
+            if reactors:
+                row["reactors"] = reactors  # who reacted, for the reader's hover (a2875); store cleans it
+            out.append(row)
         if not out:
             return ""
         return json.dumps(out, ensure_ascii=False, separators=(",", ":"))

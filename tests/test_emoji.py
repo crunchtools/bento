@@ -86,6 +86,22 @@ def test_normalize_reactions_empty_and_malformed() -> None:
     assert emoji.normalize_reactions(["junk", 42, {"count": 1}]) == ""  # no emoji/name -> all dropped
 
 
+def test_normalize_reactions_keeps_reactors_cleaned_and_deduped() -> None:
+    # ``reactors`` (who reacted) survives normalization: trimmed, one per name with order kept, non-strings dropped.
+    out = emoji.normalize_reactions(
+        [{"name": "tada", "count": 2, "reactors": ["  Alice ", "Bob", "Alice", "", 7, None]}]
+    )
+    assert json.loads(out) == [{"emoji": "🎉", "count": 2, "reactors": ["Alice", "Bob"]}]
+
+
+def test_normalize_reactions_drops_empty_or_nonlist_reactors() -> None:
+    # No ``reactors`` key is added when the source carries none (or a malformed value).
+    assert json.loads(emoji.normalize_reactions([{"name": "fire", "reactors": []}])) == [{"emoji": "🔥", "count": 1}]
+    assert json.loads(emoji.normalize_reactions([{"name": "fire", "reactors": "Alice"}])) == [
+        {"emoji": "🔥", "count": 1}
+    ]
+
+
 def test_normalize_reactions_unknown_custom_emoji_kept_as_literal() -> None:
     # An unknown shortcode has no glyph, so it stays a literal ``:name:`` rather than being dropped.
     out = emoji.normalize_reactions([{"name": "totally_unknown_custom_emoji"}])

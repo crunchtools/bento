@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from email import message_from_string
+from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 from bento.eml import (
     IngestMessage,
+    _part_reactions,
+    _reaction_senders,
     compose_eml,
     html_to_text,
     parse_date_utc,
@@ -246,3 +250,49 @@ def test_parse_eml_reads_message_id_and_references() -> None:
     assert parsed.message_id == "<reply@example.com>"
     # References + In-Reply-To, deduped, own id excluded.
     assert parsed.references == ("<orig@example.com>", "<mid@example.com>")
+
+
+# ---- Gmail reaction part: who reacted (a2875) -------------------------------------------------
+
+
+def test_reaction_senders_accepts_strings_and_objects() -> None:
+    assert _reaction_senders(["Alice", "Bob"]) == ["Alice", "Bob"]
+    assert _reaction_senders([{"name": "N"}, {"displayName": "D"}, {"email": "e@x"}, {"address": "a@x"}]) == [
+        "N",
+        "D",
+        "e@x",
+        "a@x",
+    ]
+    assert _reaction_senders("not a list") == []
+    # Extraction only; the store (normalize_reactions) trims and de-dupes, so no trimming is asserted here.
+    assert _reaction_senders([1, {"no": "usable key"}, "Carol"]) == ["Carol"]
+
+
+def _reaction_message(reaction_payload: str) -> EmailMessage:
+    # A multipart whose one part is Gmail's text/vnd.google.email-reaction+json, the shape _part_reactions walks.
+    msg = EmailMessage()
+    msg["Subject"] = "hi"
+    msg.set_content("body text")
+    msg.make_mixed()
+    reaction = EmailMessage()
+    reaction.set_content(reaction_payload, subtype="vnd.google.email-reaction+json")
+    msg.attach(reaction)
+    return msg
+
+
+def test_part_reactions_captures_senders_as_reactors() -> None:
+    payload = json.dumps(
+        {
+            "reactions": [
+                {"emoji": "🎉", "senders": ["Alice", {"name": "Bob"}, {"email": "c@example.com"}]},
+                {"name": "fire", "count": 2},
+            ]
+        }
+    )
+    out = json.loads(_part_reactions(_reaction_message(payload)))
+    # Count defaults to the number of senders; the reactor names ride along, and an entry with no
+    # senders carries no ``reactors`` key.
+    assert out == [
+        {"emoji": "🎉", "count": 3, "reactors": ["Alice", "Bob", "c@example.com"]},
+        {"emoji": ":fire:", "count": 2},
+    ]

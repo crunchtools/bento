@@ -156,6 +156,13 @@ async function bentoRunPlatformSearch(opts) {
   }
 }
 
+// Whether the source carries WHO reacted, so the reader may name them on a reaction's hover/long-press.
+// Read off the declaration, never a source name; a stray name or a failed fetch falls to false (a2875).
+function bentoReactionReactors(source) {
+  const descriptor = (BENTO_SOURCES || {})[source];
+  return !!(descriptor && descriptor.reaction_reactors);
+}
+
 // Whether a typed value is one emoji, mirroring the server's is_single_emoji (emoji.py) so the free input
 // rejects what the server would. A default-presentation emoji stands alone (✅, 😀, 🎉); a text-default
 // symbol counts only when it carries VS16 (➡️, ☀️), so bare arrows and symbols (→, ☀) fail. The server
@@ -678,6 +685,7 @@ if (typeof module !== "undefined" && module.exports) {
     isChatSource: bentoIsChatSource,
     capability: bentoCapability,
     reactionSet: bentoReactionSet,
+    reactionReactors: bentoReactionReactors,
     isSingleEmoji: bentoIsSingleEmoji,
     searchableAccounts: bentoSearchableAccounts,
     searchStripRows: bentoSearchStripRows,

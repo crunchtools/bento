@@ -59,6 +59,7 @@ SLACK = SourceDescriptor(
     opposites=(),
     requires_picker=True,  # a new Slack message picks a known conversation (no typed identity)
     picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
+    reaction_reactors=True,  # the Slack reactions API lists who reacted (resolved to names), so hover shows them
     # A Slack send must name its conversation: with none, the extension has nothing to check the
     # open page against and would post into whatever Slack has open (today's guard, unchanged).
     send_refusal=lambda row: (

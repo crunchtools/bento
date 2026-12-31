@@ -39,22 +39,23 @@ A platform is **supported at Basic only when all ten Basic cases pass** a manual
 QA run driven through Claude in Chrome. The launch bar is Basic-supported on all
 five platforms, at 10 of 10 each.
 
-### Enhanced (11, in this order)
+### Enhanced (12, in this order)
 
 - **E1 — Send an attachment.**
 - **E2 — Platform forward.** The platform's own forward, keeping what it adds
   (attachments, the forwarded-message header, the platform's forwarded label).
   Where a driver implements it, it replaces Bento forward behind the same Forward
   control; B6 then passes through it.
-- **E3 — Star/unstar** (Gmail).
-- **E4 — Save a draft** (Gmail).
-- **E5 — Delete.**
-- **E6 — Unsend.**
-- **E7 — Edit a sent message.**
-- **E8 — Mute.**
-- **E9 — Snooze.**
-- **E10 — Report spam.**
-- **E11 — Add a second reaction.** Add a different emoji to a message you have
+- **E3 — See who reacted.** Hover a reaction (long-press on touch) to see who reacted. Read-only; no reaction is added or changed.
+- **E4 — Star/unstar** (Gmail).
+- **E5 — Save a draft** (Gmail).
+- **E6 — Delete.**
+- **E7 — Unsend.**
+- **E8 — Edit a sent message.**
+- **E9 — Mute.**
+- **E10 — Snooze.**
+- **E11 — Report spam.**
+- **E12 — Add a second reaction.** Add a different emoji to a message you have
   already reacted to, keeping the first.
 
 Enhanced is measured, not required. A platform that doesn't offer an Enhanced
@@ -90,8 +91,8 @@ The run stays inside these limits:
   case needs (send yourself the message you're about to act on); afterwards undo
   what the case changed — dismiss failed sends, discard test drafts, put back
   anything muted, archived, labelled or snoozed.
-- **Destructive cases need the owner's OK every run, and run last.** Delete (E5)
-  and Report spam (E10) can't be undone.
+- **Destructive cases need the owner's OK every run, and run last.** Delete (E6)
+  and Report spam (E11) can't be undone.
 
 A case **passes** when the observable result named in its script is true in
 **both** Bento and the platform. It **fails** when any part of that isn't true —
@@ -113,7 +114,7 @@ who ran it, then a table — one row per case, in order:
 |---|---|---|
 | B1 | pass | arrived once, unread, right time |
 | B6 | fail | forward landed twice in the target thread |
-| E6 | n/a | platform has no unsend; greyed with reason |
+| E7 | n/a | platform has no unsend; greyed with reason |
 
 Keep private data out of the record: **no message text, names, email addresses,
 phone numbers, or thread and workspace ids.** Describe the conversation instead

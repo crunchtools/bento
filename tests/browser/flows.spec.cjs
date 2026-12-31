@@ -1554,3 +1554,33 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
   // slow CI runner where the final poll lands late.
   await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
 });
+
+// a2875 part 3: starring a conversation has no optimistic Starred count, so the fix refreshes the
+// sidebar from the server after the star lands. The crux is that a GET /api/folders fires after the
+// star POST and the unified Starred badge then shows a non-zero count.
+test("flow 20: starring refreshes the sidebar's Starred count from the server (a2875)", async ({ page }) => {
+  await openList(page);
+  const top = page.locator("li.bento-thread").filter({ has: page.locator('[aria-label="Star"]') }).first();
+  const refreshed = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/folders" && r.request().method() === "GET",
+    { timeout: 30_000 },
+  );
+  await top.locator('[aria-label="Star"]').click();
+  const resp = await refreshed; // the star triggered a sidebar count refresh
+  const folders = await resp.json();
+  expect(Number(folders.all_inboxes.starred)).toBeGreaterThan(0);
+  // The unified Starred row under All inboxes now carries a count badge (absent at zero).
+  const starredNav = page.locator("#folder-list > li > button").filter({ hasText: "Starred" });
+  await expect(starredNav).toContainText(/\d/);
+});
+
+// a2875 part 2: Slack exposes who reacted, so hovering a reaction names them. The seed puts a reaction
+// with reactors on the Slack DM; the reaction pill renders outside the collapsible body, so it shows
+// even on a collapsed older card.
+test("flow 21: hovering a Slack reaction names who reacted (a2875)", async ({ page }) => {
+  await openThreadMatching(page, /ping on the thing|on it, sending/i);
+  const pill = page.locator("#detail-view .bento-reaction[title]").first();
+  await expect(pill).toBeVisible();
+  await expect(pill).toHaveAttribute("title", /June Parrish/);
+  await expect(pill).toHaveAttribute("title", /reacted/);
+});

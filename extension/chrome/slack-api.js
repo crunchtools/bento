@@ -468,26 +468,46 @@
   }
 
   // The Slack API carries reactions on a message as [{name, count, users}]. Map to Bento's
-  // [{emoji: ":name:", count, mine}] -- the server demojizes the shortcode to Unicode on ingest, and keeps a
-  // workspace's custom emoji as the literal ":name:". ``mine`` is Scott's own. A skin tone is dropped, so
-  // one thumbs-up is one pill whoever's hand it is. [] when there are none.
-  function mapSlackReactions(m, selfId) {
+  // [{emoji: ":name:", count, mine, reactors}] -- the server demojizes the shortcode to Unicode on ingest, and
+  // keeps a workspace's custom emoji as the literal ":name:". ``mine`` is Scott's own. ``reactors`` is who
+  // reacted, each ``users`` id resolved to a display name via nameOf (cached users.info), so the reader can
+  // show them on hover (a2875). A skin tone is dropped, so one thumbs-up is one pill whoever's hand it is. []
+  // when there are none. Async because name resolution is.
+  async function mapSlackReactions(m, selfId, nameOf) {
     var byName = Object.create(null);
+    var order = [];
     ((m && m.reactions) || []).forEach(function (r) {
       if (!r || !r.name) return;
       var name = r.name.replace(/::skin-tone-\d$/, "");
-      var pill = byName[name] || (byName[name] = { emoji: ":" + name + ":", count: 0 });
+      var pill = byName[name];
+      if (!pill) { pill = byName[name] = { emoji: ":" + name + ":", count: 0, _users: [] }; order.push(name); }
       pill.count += r.count || 1;
+      (r.users || []).forEach(function (u) { if (u && pill._users.indexOf(u) === -1) pill._users.push(u); });
       if (selfId && (r.users || []).indexOf(selfId) !== -1) pill.mine = true;
     });
-    return Object.keys(byName).map(function (name) { return byName[name]; });
+    var out = [];
+    for (var i = 0; i < order.length; i++) {
+      var pill = byName[order[i]];
+      var users = pill._users;
+      delete pill._users;
+      if (nameOf && users.length) {
+        var names = [];
+        for (var j = 0; j < users.length; j++) {
+          var nm = await nameOf(users[j]);
+          if (nm && names.indexOf(nm) === -1) names.push(nm);  // one name per person, in order
+        }
+        if (names.length) pill.reactors = names;
+      }
+      out.push(pill);
+    }
+    return out;
   }
 
   // A search.messages match -> a Bento message. ``meta`` is the channel's {type, chip}; ``cid`` its id;
   // ``textBody`` has had id-mentions resolved by the caller. Grouping follows the conversation (see
   // slackThreadId); the per-message subject is its own first line (the ROW title comes from the thread
   // root, server-side); the chip is the conversation descriptor.
-  function searchMatchToMsg(m, meta, cid, name, textBody, selfId, avatarUrl, toLine) {
+  async function searchMatchToMsg(m, meta, cid, name, textBody, selfId, avatarUrl, toLine, nameOf) {
     var ts = m.ts || "";
     var threadTs = threadTsFromPermalink(m.permalink) || m.thread_ts || "";
     var msg = {
@@ -509,7 +529,7 @@
       body_text: textBody,
       body_html: "",
       eml: "",
-      reactions: mapSlackReactions(m, selfId),
+      reactions: await mapSlackReactions(m, selfId, nameOf),
       // Slack's own canonical message URL, for "Open in Slack". search.messages returns it.
       permalink: m.permalink || "",
       // Sender's profile photo (image_72); Bento caches/serves it, "" falls back to an initial.
@@ -523,7 +543,7 @@
   // A conversations.replies message -> a Bento message. A channel thread groups under its root ts; a DM
   // thread folds into that day's DM bucket (slackThreadId). ``name`` is the pre-resolved sender name,
   // ``textBody`` the mention-resolved text.
-  function replyToMsg(m, meta, cid, rootTs, name, textBody, selfId, avatarUrl, toLine) {
+  async function replyToMsg(m, meta, cid, rootTs, name, textBody, selfId, avatarUrl, toLine, nameOf) {
     var ts = m.ts || "";
     var msg = {
       source: "slack",
@@ -544,7 +564,7 @@
       body_text: textBody,
       body_html: "",
       eml: "",
-      reactions: mapSlackReactions(m, selfId),
+      reactions: await mapSlackReactions(m, selfId, nameOf),
       reactions_read: true, // history and replies carry every reaction, so none here means none
       // conversations.replies rarely carries a permalink; "" preserves any the root search match set.
       permalink: m.permalink || "",
@@ -830,7 +850,7 @@
         var toLine = (cid && (meta.type === "dm" || meta.type === "mpim"))
           ? await toLineFor(await membersOf(cid), m.user, selfId, nameOf) : "";
         giveUpIfStalled(run);
-        rows.push(searchMatchToMsg(m, meta, cid, nm, text, selfId, av, toLine));
+        rows.push(await searchMatchToMsg(m, meta, cid, nm, text, selfId, av, toLine, nameOf));
         // CHANNEL threads complete via conversations.replies (starter + replies search missed).
         // DM / group DM conversations complete via conversations.history (search returns only the
         // matched messages, so the rest of the back-and-forth — other people's lines — is missing).
@@ -908,7 +928,7 @@
       var avatar = m.user ? await nameOf.avatar(m.user) : "";
       var to = await toLineFor(members, m.user, uid, nameOf);
       giveUpIfStalled(run);
-      rows.push(replyToMsg(m, meta, cid, rootTs, name, text, uid, avatar, to));
+      rows.push(await replyToMsg(m, meta, cid, rootTs, name, text, uid, avatar, to, nameOf));
     }
     return rows;
   }

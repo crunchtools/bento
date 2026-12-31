@@ -531,6 +531,15 @@ def demojize_to_unicode(text: str) -> str:
     return _SHORTCODE_RE.sub(repl, text)
 
 
+def _clean_reactors(value: object) -> list[str]:
+    """The reactor names on one reaction, cleaned: non-empty trimmed strings, one per name with order
+    kept. Anything else (missing, not a list, non-string members) yields ``[]``. Pure; never raises."""
+    if not isinstance(value, list):
+        return []
+    trimmed = [name.strip() for name in value if isinstance(name, str) and name.strip()]
+    return list(dict.fromkeys(trimmed))  # order-preserving unique
+
+
 def normalize_reactions(value: object) -> str:  # noqa: C901 -- normalize_reactions accepts several caller-supplied reaction shapes
     """Normalise a reactions value -- a list of ``{"emoji"/"name", "count"}`` or an already
     JSON-encoded string of the same -- to a compact JSON string ``[{"emoji","count"}]`` with
@@ -567,6 +576,9 @@ def normalize_reactions(value: object) -> str:  # noqa: C901 -- normalize_reacti
         entry: dict[str, object] = {"emoji": emoji, "count": count}
         if item.get("mine") is True:
             entry["mine"] = True  # a source that says whose it is (Slack)
+        reactors = _clean_reactors(item.get("reactors"))
+        if reactors:
+            entry["reactors"] = reactors  # who reacted, where the source carries it (Slack, Gmail) (a2875)
         out.append(entry)
     if not out:
         return ""

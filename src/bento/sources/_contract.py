@@ -132,6 +132,12 @@ class SourceDescriptor:
     #: carries a fixed quick set in the web (the chat sources) or declares react ``n/a``. The web reads
     #: this off the declaration, never a source name (gatehouse: re-enable Gmail react).
     reaction_set: str | None = None
+    #: True when this source carries WHO reacted (the reactor identities) on each reaction, so the reader
+    #: can show their names on hover/long-press. Declared per source: only where the identities arrive in
+    #: structured data Bento keeps (Slack's reaction user list, Gmail's reaction senders). A source that
+    #: doesn't surface reactors leaves this False, and the web shows no reactor tooltip for it -- read off
+    #: the declaration, never a source name (a2875).
+    reaction_reactors: bool = False
 
     def __post_init__(self) -> None:
         missing = [a for a in CATALOGUE if a not in self.capabilities]
@@ -170,6 +176,9 @@ class SourceDescriptor:
             # "any" where the react control offers a free single-emoji input (Gmail) rather than a fixed
             # quick set; the web branches the picker off this, never a source name (re-enable Gmail react).
             "reaction_set": self.reaction_set,
+            # Whether this source carries who reacted, so the reader can show reactor names on hover; the
+            # web gates the reactor tooltip on this flag, never a source name (a2875).
+            "reaction_reactors": self.reaction_reactors,
             # A spam report is live only on an encrypted chat (Messenger): a RUNTIME condition the web
             # can't read from the spam tier (native), so the flag rides along and the UI greys a plain
             # chat with its own reason, keyed off this, not a source name (spec 003 §4.3, S10/D2).

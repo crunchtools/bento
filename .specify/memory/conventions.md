@@ -61,7 +61,7 @@ amendment Scott approves. Where a platform doesn't fully support a Basic case's
 concept, the case passes on what the platform offers, under a platform exception
 Scott approves and FRAMEWORK.md lists; nothing else is excused.
 
-The ten Basic cases, the eleven Enhanced cases, how a run is done, how a run is
+The ten Basic cases, the twelve Enhanced cases, how a run is done, how a run is
 recorded, and how it is scored are in
 [docs/manual-qa/FRAMEWORK.md](../../docs/manual-qa/FRAMEWORK.md). Each platform
 file under `docs/manual-qa/` holds only that platform's click-and-see scripts.
