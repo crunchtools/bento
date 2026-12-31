@@ -50,6 +50,20 @@ constitution by ID rather than restating it here.
   `specs/`, `.specify/`, docs and a changelog fragment — never `src/`.
 - **A spec cites the constitution by ID**, and never restates a fleet rule (D3).
 
+## Manual QA: Basic and Enhanced
+
+Every platform runs the same QA cases through the same Bento screens. The UX and
+every code path from the Bento interface to the server are identical for all
+platforms. Only the drivers and scrapers differ, behind the source plugin
+contract. A platform is supported at Basic only when all ten Basic cases pass a
+manual QA run driven through Claude in Chrome. Adding or changing a case is an
+amendment Scott approves.
+
+The ten Basic cases, the nine Enhanced cases, how a run is done, how a run is
+recorded, and how it is scored are in
+[docs/manual-qa/FRAMEWORK.md](../../docs/manual-qa/FRAMEWORK.md). Each platform
+file under `docs/manual-qa/` holds only that platform's click-and-see scripts.
+
 ## Amending this file
 
 This file records workflow conventions only. A change to what Bento's *code* must

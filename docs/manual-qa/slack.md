@@ -1,199 +1,130 @@
 # Manual QA: Slack
 
-25 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
-
-Cases marked **write** send something or change something in the account.
+The Slack scripts for the Basic and Enhanced QA cases. The bar, how a run is
+done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README](README.md) first.
 
 ## Before you start
 
-- Post only in your self-DM, the Slack DM with yourself. Every write case runs there.
-- Never post to a channel or to another person. This is a real workplace Slack. That means replying in a channel's thread isn't checked by hand here.
-- SL-12 (mentions) needs real activity from someone else. Note the kind of conversation you used, never its name or text.
+- Every write case goes to your own Slack conversation only.
+- Delete (E4) and Report spam (E9) can't be undone — get the owner's OK, and run them last.
+- Reload the Bento extension so Chrome runs the build under test, and note both versions.
 
-## Core (weight 5): every day, data at stake
+## Basic
 
-### SL-01: A new DM arrives
-**Action:** read
+### B1: A new message arrives
 
-1. Have someone DM you in Slack, or post to your self-DM from your phone.
-2. Watch Bento's inbox without opening Slack.
+1. Have a new message arrive in a conversation (send yourself one).
 
-**Pass when:** Within a minute the DM jumps to the top of Bento with the right time, shows unread, and the message is in the thread when you open it.
+**Pass when:** within a minute it appears once in Bento's inbox under the right conversation, unread, with the right sender and time, matching Slack.
 
-### SL-02: Send in an existing DM (**write**)
-**Action:** reply
+### B2: Read/unread (**write**)
 
-1. Open your self-DM in Bento.
-2. Type a message and press Send.
-3. Start typing something in another Slack conversation, then send a second message from Bento without finishing it.
+1. Mark a conversation read in Bento, then mark it unread again.
 
-**Pass when:** Each message posts once in your Slack self-DM, and Bento's Sending bubble turns into the real message. What you were typing in Slack is untouched, and none of Bento's text is left in a Slack message box.
+**Pass when:** each change shows in Bento at once and in Slack within seconds.
 
-### SL-03: Reply in a thread in your self-DM (**write**)
-**Action:** reply
+### B3: Archive/unarchive (**write**)
 
-1. In your self-DM, start a thread on one of your messages from Slack.
-2. In Bento, reply in that thread.
+1. Archive a conversation in Bento, then bring it back.
 
-**Pass when:** The reply posts once inside that thread in Slack, not as a new top-level message.
+**Pass when:** it leaves the inbox and returns in Bento, and the same change shows in Slack.
 
-### SL-04: New message from scratch (**write**)
-**Action:** new_message
+### B4: Label/unlabel (**write**)
 
-1. Press Compose in Bento and choose Slack.
-2. Pick yourself as the recipient, write a message, and Send.
+1. Add a label to a conversation in Bento, then remove it (Bento's own labels where Slack has none).
 
-**Pass when:** It posts once in your self-DM; Bento shows it there, not as an email draft. Cc and Subject are hidden.
+**Pass when:** the label appears then clears in Bento; where Slack has labels, the change shows there too.
 
-### SL-05: Your self-DMs land in the inbox (**write**)
-**Action:** read
+### B5: New message from scratch (**write**)
 
-1. Post to your self-DM in Slack.
+1. Start a new message in Bento, pick a conversation you already have, write a body, and send.
 
-**Pass when:** It shows in Bento's inbox as a note to yourself, once.
+**Pass when:** it sends to exactly that conversation and arrives once in Bento and in Slack.
 
-### SL-06: No misfiles or duplicates
-**Action:** read
+### B6: Reply, Reply all, and Forward (**write**)
 
-1. Use Slack normally for 30 minutes across DMs, group DMs and channels.
-2. Compare several conversations in Bento with Slack.
+1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).
+2. Reply all: on Gmail use Reply all; on a chat platform send a normal message into the conversation, which already reaches everyone.
+3. Forward a message to another conversation.
 
-**Pass when:** Every message sits in its own conversation and thread, once. Nothing from one channel shows up in another.
+**Pass when:** each send lands once in the right conversation in Bento and in Slack, carrying the original content where forwarded.
 
-### SL-07: Unread matches Slack
-**Action:** read
+### B7: React (add, change, remove) (**write**)
 
-1. Leave a new DM unread, check Bento.
-2. Read it in Slack, wait a minute, check Bento again.
+1. React to a message in Bento, change it to a different emoji, then remove it.
 
-**Pass when:** Bento shows it unread, then read once you've read it in Slack.
+**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in Slack within seconds.
 
-## Important (weight 3)
+### B8: Open an attachment (**write**)
 
-### SL-08: React to a message (**write**)
-**Action:** react
+1. Send yourself a message with an attachment, and open it in Bento.
 
-1. React with a thumbs-up to a message in your self-DM from Bento.
+**Pass when:** Bento shows the attachment by name and opens or downloads it; Slack shows the same attachment.
 
-**Pass when:** The reaction shows on that message in Slack within seconds, and in Bento at once.
+### B9: Search for a phrase
 
-### SL-09: Remove a reaction (**write**)
-**Action:** react
+1. Search Bento for an exact multi-word phrase from a Slack message older than Bento's stored window (14-90 days).
 
-1. Remove the reaction you just added, from Bento.
+**Pass when:** Bento passes the phrase to Slack, brings that older message back, and you can open it and reply.
 
-**Pass when:** It disappears in Bento at once and in Slack within seconds.
+### B10: Open in the platform
 
-### SL-10: Channel, DM and group DM told apart
-**Action:** read
+1. On a conversation in Bento, use Open in Slack.
 
-1. Look at one channel, one DM and one group DM in Bento.
+**Pass when:** Slack opens that exact conversation, in the right account.
 
-**Pass when:** Each carries the right chip and name (#channel, person, or the group's members), matching Slack.
+## Enhanced
 
-### SL-11: Thread replies grouped under their root
-**Action:** read
+### E1: Send an attachment (**write**)
 
-1. Open a channel thread with several replies in Bento.
+1. Compose or reply in Bento, attach a file, and send to yourself.
 
-**Pass when:** Replies sit under their root message in order, not scattered as separate conversations.
+**Pass when:** the message arrives with the attachment in Bento and in Slack; or Bento greys attachment-send with a reason where Slack can't.
 
-### SL-12: Mentions surface
-**Action:** read
+### E2: Star/unstar (Gmail) (**write**)
 
-1. Have someone @mention you in a channel.
+1. Star a conversation in Bento, then unstar it.
 
-**Pass when:** Bento shows the mention in the inbox with the right channel and sender, unread.
+**Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### SL-13: Edits and deletes reflected (**write**)
-**Action:** read
+### E3: Save a draft (Gmail) (**write**)
 
-1. In your self-DM in Slack, edit one of your messages, then delete another.
+1. Start a reply or message in Bento, leave without sending, and come back to it.
 
-**Pass when:** Bento shows the edited text and drops the deleted message within a minute.
+**Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### SL-14: List complete, ordered, real times
-**Action:** read
+### E4: Delete (**write**)
 
-1. Compare Bento's Slack conversations with Slack's sidebar, newest first.
+1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
-**Pass when:** Every recent conversation appears once, newest first, with Slack's times; no batch shares one placeholder time.
+**Pass when:** Bento asks first; after you confirm it is gone in Bento and in Slack (to Trash where Slack has one); or Bento greys Delete with a reason where Slack can't.
 
-### SL-15: History backfill
-**Action:** read
+### E5: Unsend (**write**)
 
-1. Open a conversation you haven't opened since Bento started.
+1. Send yourself a message, then unsend it from Bento.
 
-**Pass when:** It shows its real recent history with per-message senders, not just the latest message.
+**Pass when:** the message is withdrawn in Bento and in Slack; or Bento greys Unsend with a reason where Slack can't.
 
-### SL-16: A failed send says so (**write**)
-**Action:** reply
+### E6: Edit a sent message (**write**)
 
-1. Send to your self-DM while Slack can't take it (for example, with the Slack tab closed long enough to time out).
+1. Send yourself a message, then edit its text from Bento.
 
-**Pass when:** Bento marks the message Not sent with Retry, Edit and Dismiss; nothing claims it sent.
+**Pass when:** the edited text shows in Bento and in Slack; or Bento greys Edit with a reason where Slack can't.
 
-### SL-17: Mark as unread and read (**write**)
-**Action:** mark_read
+### E7: Mute (**write**)
 
-1. Mark your self-DM unread from Bento, then read.
+1. Mute a conversation in Bento, then unmute it.
 
-**Pass when:** Slack shows it unread, then read, within a minute each.
+**Pass when:** the muted state shows in Bento and in Slack; or Bento greys Mute with a reason where Slack can't.
 
-### SL-18: Survives an extension reload
-**Action:** read
+### E8: Snooze (**write**)
 
-1. Reload the Bento extension, then keep using Bento and Slack.
+1. Snooze a conversation in Bento for a short time and let it return.
 
-**Pass when:** New messages keep arriving, sends work, and nothing is duplicated.
+**Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-## Edge cases (weight 1)
+### E9: Report spam (**write**)
 
-### SL-19: Open in Slack
-**Action:** none
+1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
-1. In a Bento thread, use Open in Slack.
-
-**Pass when:** Slack opens on that exact conversation (and thread, for a reply).
-
-### SL-20: Controls are honest
-**Action:** none
-
-1. Hover every toolbar button on a Slack thread.
-
-**Pass when:** Every control either works or is greyed out with a reason Slack has no such thing.
-
-### SL-21: Archive in Bento (**write**)
-**Action:** archive
-
-1. Archive your self-DM in Bento.
-
-**Pass when:** It leaves Bento's inbox and is findable in Archived; Slack itself is untouched, and Bento says so.
-
-### SL-22: Files and attachments shown honestly
-**Action:** open_attachments
-
-1. Open a conversation with a file, an image and a link unfurl.
-
-**Pass when:** Each shows as a clear placeholder with its name in the right place; nothing broken or blank.
-
-### SL-23: Older history
-**Action:** read
-
-1. In a long conversation in Bento, scroll up past the loaded messages.
-
-**Pass when:** Older messages load in order, with no gaps or repeats.
-
-### SL-24: Huddles, bots and system messages
-**Action:** read
-
-1. Open a channel with a bot post, a huddle notice and a join message.
-
-**Pass when:** They show as what they are, never as a DM from a person and never as unread noise.
-
-### SL-25: Message text never logged
-**Action:** none
-
-1. After a session, read Bento's server log and the extension's diagnostics.
-
-**Pass when:** No message text appears anywhere; diagnostics are counts and codes only.
+**Pass when:** Slack records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Slack can't.

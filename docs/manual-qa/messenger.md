@@ -1,196 +1,130 @@
 # Manual QA: Messenger
 
-24 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
-
-Cases marked **write** send something or change something in the account.
+The Messenger scripts for the Basic and Enhanced QA cases. The bar, how a run is
+done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README](README.md) first.
 
 ## Before you start
 
-- Run every write case in your self-chat, the Messenger chat with yourself, unless the case says otherwise.
-- The self-chat can't be reported, so MS-25 needs another chat.
-- MS-21 (mute) is retired: mute doesn't count toward a platform being supported. Its id isn't reused.
-- MS-24 (delete) and MS-25 (report spam) can't be undone. Run them last.
+- Every write case goes to your own Messenger conversation only.
+- Delete (E4) and Report spam (E9) can't be undone — get the owner's OK, and run them last.
+- Reload the Bento extension so Chrome runs the build under test, and note both versions.
 
-## Core (weight 5): every day, data at stake
+## Basic
 
-### MS-01: A new message arrives in an existing chat
-**Action:** read
+### B1: A new message arrives
 
-1. Have someone message you in a chat you already have (or message yourself from your phone).
-2. Watch Bento's inbox without opening the chat.
+1. Have a new message arrive in a conversation (send yourself one).
 
-**Pass when:** Within a minute the chat jumps to the top of Bento with the right time, shows unread, and the new message is in the thread when you open it.
+**Pass when:** within a minute it appears once in Bento's inbox under the right conversation, unread, with the right sender and time, matching Messenger.
 
-### MS-02: Send a message in an existing chat (**write**)
-**Action:** reply
+### B2: Read/unread (**write**)
 
-1. Open your self-chat in Bento.
-2. Type a message and press Send.
+1. Mark a conversation read in Bento, then mark it unread again.
 
-**Pass when:** It posts once in Messenger, in that chat, and Bento's Sending bubble turns into the real message.
+**Pass when:** each change shows in Bento at once and in Messenger within seconds.
 
-### MS-03: Start a new conversation from scratch (**write**)
-**Action:** new_message
+### B3: Archive/unarchive (**write**)
 
-1. Press Compose in Bento and choose Facebook Messenger.
-2. Pick a person (yourself), type a message, send.
+1. Archive a conversation in Bento, then bring it back.
 
-**Pass when:** Messenger opens or reuses that chat and the message posts once; Bento shows it in that chat, not as an email draft.
+**Pass when:** it leaves the inbox and returns in Bento, and the same change shows in Messenger.
 
-### MS-04: Reply directly to a specific message (**write**)
-**Action:** reply
+### B4: Label/unlabel (**write**)
 
-1. In your self-chat, hover a message in Bento and use Reply.
-2. Type and send.
+1. Add a label to a conversation in Bento, then remove it (Bento's own labels where Messenger has none).
 
-**Pass when:** Messenger shows it as a reply quoting that exact message, posted once in the right chat.
+**Pass when:** the label appears then clears in Bento; where Messenger has labels, the change shows there too.
 
-### MS-05: Like a message (**write**)
-**Action:** react
+### B5: New message from scratch (**write**)
 
-1. In your self-chat, hover a message in Bento and react with a heart.
+1. Start a new message in Bento, pick a conversation you already have, write a body, and send.
 
-**Pass when:** The heart shows on that message in Messenger within seconds, and in Bento at once.
+**Pass when:** it sends to exactly that conversation and arrives once in Bento and in Messenger.
 
-### MS-06: Unlike a message (**write**)
-**Action:** react
+### B6: Reply, Reply all, and Forward (**write**)
 
-1. Click your own heart under the message in Bento.
+1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).
+2. Reply all: on Gmail use Reply all; on a chat platform send a normal message into the conversation, which already reaches everyone.
+3. Forward a message to another conversation.
 
-**Pass when:** The heart disappears in Bento at once and in Messenger within seconds.
+**Pass when:** each send lands once in the right conversation in Bento and in Messenger, carrying the original content where forwarded.
 
-### MS-07: A message to yourself lands in the inbox (**write**)
-**Action:** read
+### B7: React (add, change, remove) (**write**)
 
-1. Send yourself a message in Messenger (your self-chat).
+1. React to a message in Bento, change it to a different emoji, then remove it.
 
-**Pass when:** It appears in Bento's inbox once, in your self-chat, within a minute. This is the QA path, so it must always work.
+**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in Messenger within seconds.
 
-### MS-08: Nothing misfiled, nothing duplicated
-**Action:** read
+### B8: Open an attachment (**write**)
 
-1. Switch quickly between many chats in Messenger for 30 minutes.
-2. Check Bento's misfiled counter and a busy thread.
+1. Send yourself a message with an attachment, and open it in Bento.
 
-**Pass when:** Every message sits in its own chat, nothing repeats, and the misfiled counter, if the build shows one, stays at 0.
+**Pass when:** Bento shows the attachment by name and opens or downloads it; Messenger shows the same attachment.
 
-### MS-09: Unread matches Messenger
-**Action:** read
+### B9: Search for a phrase
 
-1. Find an unread chat, check Bento.
-2. Read it in Messenger, wait a minute, check Bento again.
+1. Search Bento for an exact multi-word phrase from a Messenger message older than Bento's stored window (14-90 days).
 
-**Pass when:** Bento shows it unread, then read once you've read it in Messenger.
+**Pass when:** Bento passes the phrase to Messenger, brings that older message back, and you can open it and reply.
 
-### MS-10: Group chats show who said what
-**Action:** read
+### B10: Open in the platform
 
-1. Open a group chat in Bento.
+1. On a conversation in Bento, use Open in Messenger.
 
-**Pass when:** Each message shows the member who sent it, and the title is the group's name.
+**Pass when:** Messenger opens that exact conversation, in the right account.
 
-## Important (weight 3)
+## Enhanced
 
-### MS-11: Change your reaction (**write**)
-**Action:** react
+### E1: Send an attachment (**write**)
 
-1. In your self-chat, react with a heart, then pick a thumbs-up on the same message.
+1. Compose or reply in Bento, attach a file, and send to yourself.
 
-**Pass when:** Messenger keeps one reaction per person, so only the thumbs-up remains, in both Messenger and Bento.
+**Pass when:** the message arrives with the attachment in Bento and in Messenger; or Bento greys attachment-send with a reason where Messenger can't.
 
-### MS-12: See other people's reactions
-**Action:** read
+### E2: Star/unstar (Gmail) (**write**)
 
-1. Have someone react to one of your messages (or find one).
+1. Star a conversation in Bento, then unstar it.
 
-**Pass when:** The reaction and its count show under that message in Bento.
+**Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### MS-13: Mark a chat unread (**write**)
-**Action:** mark_unread
+### E3: Save a draft (Gmail) (**write**)
 
-1. In Bento, mark your self-chat as unread.
+1. Start a reply or message in Bento, leave without sending, and come back to it.
 
-**Pass when:** Messenger shows it unread within a minute.
+**Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### MS-14: Archive a chat (**write**)
-**Action:** archive
+### E4: Delete (**write**)
 
-1. Archive your self-chat in Bento.
-2. Then send yourself a message.
+1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
-**Pass when:** It leaves Messenger's Chats list; the new message brings it back to the top in both.
+**Pass when:** Bento asks first; after you confirm it is gone in Bento and in Messenger (to Trash where Messenger has one); or Bento greys Delete with a reason where Messenger can't.
 
-### MS-15: The chat list is complete, in order, with real times
-**Action:** read
+### E5: Unsend (**write**)
 
-1. Compare Bento's Messenger chats with messenger.com, newest first.
+1. Send yourself a message, then unsend it from Bento.
 
-**Pass when:** Every recent chat appears once, newest first, with Messenger's times; no batch of chats shares one placeholder date.
+**Pass when:** the message is withdrawn in Bento and in Messenger; or Bento greys Unsend with a reason where Messenger can't.
 
-### MS-16: Chats you never opened show real messages
-**Action:** read
+### E6: Edit a sent message (**write**)
 
-1. Pick a chat you haven't opened lately and open it in Bento after Bento has had an hour.
+1. Send yourself a message, then edit its text from Bento.
 
-**Pass when:** It shows the real conversation and who's in it, not just the one-line preview.
+**Pass when:** the edited text shows in Bento and in Messenger; or Bento greys Edit with a reason where Messenger can't.
 
-### MS-17: Scroll back through older history
-**Action:** read
+### E7: Mute (**write**)
 
-1. Open a long chat in Bento and load older messages.
+1. Mute a conversation in Bento, then unmute it.
 
-**Pass when:** History goes back months with no gaps.
+**Pass when:** the muted state shows in Bento and in Messenger; or Bento greys Mute with a reason where Messenger can't.
 
-### MS-18: Open in Messenger
-**Action:** none
+### E8: Snooze (**write**)
 
-1. In a Bento thread, use Open in Messenger.
+1. Snooze a conversation in Bento for a short time and let it return.
 
-**Pass when:** messenger.com opens on that exact chat.
+**Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-### MS-19: A failed send says so (**write**)
-**Action:** reply
+### E9: Report spam (**write**)
 
-1. Send to your self-chat while Messenger can't take it (for example, with the Messenger tab closed long enough to time out).
+1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
-**Pass when:** Bento shows the message as failed with Retry, never a Sending bubble that spins forever.
-
-### MS-20: Survives an extension reload
-**Action:** read
-
-1. Reload the Bento extension, then keep using Bento and Messenger.
-
-**Pass when:** Reading and actions resume, nothing duplicates, and the Google Messages tab is left alone.
-
-## Edge cases (weight 1)
-
-### MS-22: Message requests stay separate
-**Action:** read
-
-1. Open Requests in Bento and compare with messenger.com/requests.
-
-**Pass when:** Requests show there and nowhere else.
-
-### MS-23: Controls are honest
-**Action:** none
-
-1. Hover every toolbar button on a Messenger thread.
-
-**Pass when:** Each control works or is greyed out with a specific reason; nothing does nothing.
-
-### MS-24: Delete a chat (**write**)
-**Action:** delete
-
-1. Get the owner's OK for this run first; without it, mark the case n/a. Use a throwaway chat.
-2. Delete that chat in Bento.
-
-**Pass when:** Bento asks first; after you confirm, it's gone from Messenger.
-
-### MS-25: Report spam (**write**)
-**Action:** spam
-
-1. Get the owner's OK for this run first; without it, mark the case n/a. Use an encrypted throwaway chat whose other member has agreed to it.
-2. Use Report spam on it.
-3. On an unencrypted chat, look at the Report spam control but don't use it.
-
-**Pass when:** Messenger records the report; on unencrypted chats it's greyed out with the reason.
+**Pass when:** Messenger records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Messenger can't.

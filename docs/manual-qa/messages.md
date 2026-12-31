@@ -1,202 +1,131 @@
 # Manual QA: Google Messages
 
-25 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
-
-Cases marked **write** send something or change something in the account.
+The Google Messages scripts for the Basic and Enhanced QA cases. The bar, how a run is
+done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README](README.md) first.
 
 ## Before you start
 
-- Run every write case in your text conversation with yourself, unless the case says otherwise.
-- Never open a second messages.google.com tab. It breaks pairing with the phone. If a case closes the tab, reopen just one.
-- GM-25 (delete) can't be undone. Run it last.
+- Every write case goes to your own Google Messages conversation only.
+- Delete (E4) and Report spam (E9) can't be undone — get the owner's OK, and run them last.
+- Reload the Bento extension so Chrome runs the build under test, and note both versions.
+- Google Messages allows only one tab and is never reloaded; hand over the open tab for the run.
 
-## Core (weight 5): every day, data at stake
+## Basic
 
-### GM-01: A new text arrives in an existing conversation
-**Action:** read
+### B1: A new message arrives
 
-1. Text yourself from another phone, or have someone text you in a conversation you already have.
-2. Watch Bento's inbox without opening the conversation.
+1. Have a new message arrive in a conversation (send yourself one).
 
-**Pass when:** Within a minute the conversation jumps to the top of Bento with the right time, shows unread, and the new message is in the thread when you open it.
+**Pass when:** within a minute it appears once in Bento's inbox under the right conversation, unread, with the right sender and time, matching Google Messages.
 
-### GM-02: Send a text in an existing conversation (**write**)
-**Action:** reply
+### B2: Read/unread (**write**)
 
-1. Open your text conversation with yourself in Bento.
-2. Type a message and press Send.
+1. Mark a conversation read in Bento, then mark it unread again.
 
-**Pass when:** It sends once from Google Messages in that conversation, and Bento's Sending bubble turns into the real message.
+**Pass when:** each change shows in Bento at once and in Google Messages within seconds.
 
-### GM-03: Start a new conversation from scratch (**write**)
-**Action:** new_message
+### B3: Archive/unarchive (**write**)
 
-1. Press Compose in Bento and choose Google Messages.
-2. Pick yourself as the recipient, write a message, and Send.
+1. Archive a conversation in Bento, then bring it back.
 
-**Pass when:** Google Messages sends it once to you; Bento shows it in that conversation, not as an email draft. Cc and Subject are hidden.
+**Pass when:** it leaves the inbox and returns in Bento, and the same change shows in Google Messages.
 
-### GM-04: Texts you send yourself land in the inbox (**write**)
-**Action:** read
+### B4: Label/unlabel (**write**)
 
-1. Text yourself from your phone.
+1. Add a label to a conversation in Bento, then remove it (Bento's own labels where Google Messages has none).
 
-**Pass when:** It shows in Bento's inbox as a note to yourself, once, not hidden as sent-only.
+**Pass when:** the label appears then clears in Bento; where Google Messages has labels, the change shows there too.
 
-### GM-05: No misfiles or duplicates
-**Action:** read
+### B5: New message from scratch (**write**)
 
-1. Switch between many conversations in Google Messages for 30 minutes while texts come in.
-2. Compare a few conversations in Bento with Google Messages.
+1. Start a new message in Bento, pick a conversation you already have, write a body, and send.
 
-**Pass when:** Every message sits in its own conversation, once. Nothing from one person shows up in another's thread.
+**Pass when:** it sends to exactly that conversation and arrives once in Bento and in Google Messages.
 
-### GM-06: Unread matches Google Messages
-**Action:** read
+### B6: Reply, Reply all, and Forward (**write**)
 
-1. Leave a new text unread, check Bento.
-2. Read it in Google Messages, wait a minute, check Bento again.
+1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).
+2. Reply all: on Gmail use Reply all; on a chat platform send a normal message into the conversation, which already reaches everyone.
+3. Forward a message to another conversation.
 
-**Pass when:** Bento shows it unread, then read once you've read it in Google Messages.
+**Pass when:** each send lands once in the right conversation in Bento and in Google Messages, carrying the original content where forwarded.
 
-### GM-07: Pairing is never broken
-**Action:** none
+### B7: React (add, change, remove) (**write**)
 
-1. Use Bento normally for an hour with your one Google Messages tab open.
-2. Check your phone's Device pairing list and the tab.
+1. React to a message in Bento, change it to a different emoji, then remove it.
 
-**Pass when:** Bento never opens a second messages.google.com tab, the tab stays paired, and your phone shows no new pairing prompt.
+**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in Google Messages within seconds.
 
-## Important (weight 3)
+### B8: Open an attachment (**write**)
 
-### GM-08: Reply to a specific message (**write**)
-**Action:** reply
+1. Send yourself a message with an attachment, and open it in Bento.
 
-1. In Bento, hover a message in your self-conversation and choose Reply.
-2. Write a reply and Send.
+**Pass when:** Bento shows the attachment by name and opens or downloads it; Google Messages shows the same attachment.
 
-**Pass when:** Google Messages shows it as a reply to that exact message (on RCS), posted once in the right conversation; on SMS Bento greys Reply out with the reason.
+### B9: Search for a phrase
 
-### GM-09: React to a message (**write**)
-**Action:** react
+1. Search Bento for an exact multi-word phrase from a Google Messages message older than Bento's stored window (14-90 days).
 
-1. React with a thumbs-up to a message in your self-conversation from Bento.
+**Pass when:** Bento passes the phrase to Google Messages, brings that older message back, and you can open it and reply.
 
-**Pass when:** The reaction shows on that message in Google Messages within seconds, and in Bento at once.
+### B10: Open in the platform
 
-### GM-10: Remove a reaction (**write**)
-**Action:** react
+1. On a conversation in Bento, use Open in Google Messages.
 
-1. Remove the reaction you just added, from Bento.
+**Pass when:** Google Messages opens that exact conversation, in the right account.
 
-**Pass when:** It disappears in Bento at once and in Google Messages within seconds.
+## Enhanced
 
-### GM-11: Group senders are right
-**Action:** read
+### E1: Send an attachment (**write**)
 
-1. Open a group text in Bento.
+1. Compose or reply in Bento, attach a file, and send to yourself.
 
-**Pass when:** Each message shows the person who sent it, matching Google Messages, never the group name or a phone number.
+**Pass when:** the message arrives with the attachment in Bento and in Google Messages; or Bento greys attachment-send with a reason where Google Messages can't.
 
-### GM-12: Conversation list complete, ordered, real times
-**Action:** read
+### E2: Star/unstar (Gmail) (**write**)
 
-1. Compare Bento's Google Messages conversations with messages.google.com, newest first.
+1. Star a conversation in Bento, then unstar it.
 
-**Pass when:** Every recent conversation appears once, newest first, with Google Messages' times; no batch shares one placeholder time.
+**Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### GM-13: Never-opened conversations show their history
-**Action:** read
+### E3: Save a draft (Gmail) (**write**)
 
-1. Find a conversation you haven't opened since Bento started.
-2. Open it in Bento.
+1. Start a reply or message in Bento, leave without sending, and come back to it.
 
-**Pass when:** It shows its real recent history with per-message senders, not just the one-line preview.
+**Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### GM-14: Archive (**write**)
-**Action:** archive
+### E4: Delete (**write**)
 
-1. Archive your self-conversation from Bento.
-2. Then text yourself again.
+1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
-**Pass when:** It moves to Archived in Google Messages; the new text brings it back to the inbox in both.
+**Pass when:** Bento asks first; after you confirm it is gone in Bento and in Google Messages (to Trash where Google Messages has one); or Bento greys Delete with a reason where Google Messages can't.
 
-### GM-15: Mark as unread and read (**write**)
-**Action:** mark_read
+### E5: Unsend (**write**)
 
-1. Mark your self-conversation unread from Bento, then mark it read.
+1. Send yourself a message, then unsend it from Bento.
 
-**Pass when:** Google Messages shows it unread, then read, within a minute each.
+**Pass when:** the message is withdrawn in Bento and in Google Messages; or Bento greys Unsend with a reason where Google Messages can't.
 
-### GM-16: RCS and SMS both handled
-**Action:** read
+### E6: Edit a sent message (**write**)
 
-1. Open one RCS conversation and one SMS/MMS conversation in Bento.
+1. Send yourself a message, then edit its text from Bento.
 
-**Pass when:** Both show their messages correctly; controls that only work on RCS (reactions, replies) are greyed out on SMS with a reason.
+**Pass when:** the edited text shows in Bento and in Google Messages; or Bento greys Edit with a reason where Google Messages can't.
 
-### GM-17: A failed send says so (**write**)
-**Action:** reply
+### E7: Mute (**write**)
 
-1. Send to yourself while Google Messages can't take it (for example, with the phone offline or the tab closed long enough to time out).
+1. Mute a conversation in Bento, then unmute it.
 
-**Pass when:** Bento marks the message Not sent with Retry, Edit and Dismiss; nothing claims it sent. If you never pressed Send, Google Messages' box is empty again.
+**Pass when:** the muted state shows in Bento and in Google Messages; or Bento greys Mute with a reason where Google Messages can't.
 
-### GM-18: Survives an extension reload
-**Action:** read
+### E8: Snooze (**write**)
 
-1. Reload the Bento extension, then keep using Bento and Google Messages.
+1. Snooze a conversation in Bento for a short time and let it return.
 
-**Pass when:** New texts keep arriving, sends work, and nothing is duplicated.
+**Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-## Edge cases (weight 1)
+### E9: Report spam (**write**)
 
-### GM-19: Older history
-**Action:** read
+1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
-1. In a long conversation in Bento, scroll up past the loaded messages.
-
-**Pass when:** Older messages load in order, with no gaps or repeats.
-
-### GM-20: Open in Google Messages
-**Action:** none
-
-1. In a Bento thread, use Open in Google Messages.
-
-**Pass when:** Your existing messages.google.com tab switches to that exact conversation; no second tab opens.
-
-### GM-21: Controls are honest
-**Action:** none
-
-1. Hover every toolbar button on a Google Messages thread.
-
-**Pass when:** Every control either works or is greyed out with a reason Google Messages has no such thing (labels, folders, mute where unsupported).
-
-### GM-22: Spam and blocked
-**Action:** read
-
-1. Compare Bento's Spam view with Google Messages' Spam & blocked.
-
-**Pass when:** Spam conversations show only in Spam, never in the inbox; blocked numbers don't surface.
-
-### GM-23: Phone numbers and text never logged
-**Action:** none
-
-1. After a session, read Bento's server log and the extension's diagnostics.
-
-**Pass when:** No message text and no phone numbers appear anywhere; diagnostics are counts and codes only.
-
-### GM-24: Media and attachments shown honestly
-**Action:** open_attachments
-
-1. Open a conversation with a photo, a voice message and a link.
-
-**Pass when:** Each shows as a clear placeholder (image, voice, link) in the right place; nothing broken or blank.
-
-### GM-25: Delete a conversation (**write**)
-**Action:** delete
-
-1. Get the owner's OK for this run first; without it, mark the case n/a. Use a throwaway conversation.
-2. Delete it from Bento.
-
-**Pass when:** Bento asks first; after you confirm, it's gone from Google Messages.
+**Pass when:** Google Messages records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Google Messages can't.
