@@ -51,6 +51,20 @@
     add.forEach(function (id) { const l = labelLookup(id); if (l) next = next.concat([l]); });
     target.labels = next;
     reflectThreadLabels(target.thread_id, next, null);
+    // Keep the open conversation's per-message chips in step too: reflectThreadLabels only sets the
+    // thread-union bar, not the per-message chips, when it has no server answer yet (null), so apply the
+    // same add/remove to each message now. The write's response reconciles the exact per-message set --
+    // including the server's @-label strip -- when it lands (a2887 gatehouse).
+    const open = typeof currentThread !== "undefined" ? currentThread : null;
+    if (open && open.thread_id === target.thread_id && open.messages) {
+      open.messages.forEach(function (m) {
+        let ml = (m.labels || []).filter(function (l) { return remove.indexOf(l.id) === -1; });
+        add.forEach(function (id) {
+          if (!ml.some(function (l) { return l.id === id; })) { const lo = labelLookup(id); if (lo) ml = ml.concat([lo]); }
+        });
+        m.labels = ml;
+      });
+    }
     pickerDirty = true;
     add.forEach(function (id) { labelUndoAdded.add(id); });
     remove.forEach(function (id) { labelUndoAdded.delete(id); });
@@ -70,24 +84,44 @@
     const ids = (res && res.label_ids) || [];
     target.labels = ids.map(labelLookup).filter(Boolean);
     reflectThreadLabels(target.thread_id, target.labels, res && res.message_labels);
+    // Record the reconciled label set on the matching undo-snapshot entry, so undo restores only what
+    // ACTUALLY changed (labels the strip/remove took off) and never re-adds a label the thread still
+    // carries -- re-adding the whole before-union would spread a partial label onto messages that never
+    // had it (a2887 gatehouse).
+    const snapshot = typeof labelUndoSnapshot !== "undefined" ? labelUndoSnapshot : null;
+    const entry = snapshot && snapshot.find
+      ? snapshot.find(function (s) { return s.thread_id === target.thread_id; })
+      : null;
+    if (entry) entry.afterIds = ids.slice();
   }
 
-  // Restore every target thread to its pre-picker labels: re-add the originals (incl. the @-labels
-  // the server stripped on a customer-label apply) and remove the labels added this session. Customer
-  // labels are left out of the add set so re-adding never re-triggers the server's @-label strip; a
-  // pre-existing customer label is untouched (it was never removed), so it stays. One request per
-  // thread, like the apply.
+  // Restore every target thread to its pre-picker labels. With the write's reconciled "after" set
+  // recorded (the common case), re-add ONLY the labels that are gone now -- the @-labels the customer
+  // rule stripped, or a label the user removed -- and drop the labels added this session; a label the
+  // thread still carries is left untouched, so a partial label never spreads to every message (a2887
+  // gatehouse). Customer labels are never re-added (that would re-trigger the strip). If undo is clicked
+  // before the write lands (no "after" yet), fall back to the union-based restore so stripped @-labels
+  // are still put back. One request per thread, like the apply.
   async function undoLabelChange(snap, addedIds) {
     const CUSTOMER = "organizations/customers/";
+    const notCustomer = function (id) {
+      const l = labelLookup(id);
+      return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
+    };
     try {
       for (let i = 0; i < snap.length; i++) {
         const s = snap[i];
-        const snapSet = new Set(s.labels);
-        const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
-        const add = s.labels.filter(function (id) {
-          const l = labelLookup(id);
-          return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
-        });
+        const beforeSet = new Set(s.labels);
+        let add;
+        let remove;
+        if (s.afterIds) {
+          const afterSet = new Set(s.afterIds);
+          add = s.labels.filter(function (id) { return !afterSet.has(id) && notCustomer(id); });
+          remove = s.afterIds.filter(function (id) { return !beforeSet.has(id); });
+        } else {
+          add = s.labels.filter(notCustomer);
+          remove = addedIds.filter(function (id) { return !beforeSet.has(id); });
+        }
         const res = await postJSON("/api/threads/" + encodeURIComponent(s.thread_id) + "/labels",
           { add: add, remove: remove });
         const ids = (res && res.label_ids) || [];

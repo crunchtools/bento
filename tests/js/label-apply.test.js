@@ -25,7 +25,7 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 function pickerPage(postImpl) {
   const LABEL = { id: 7, name: "JPMC", path: "organizations/Customers/JPMC" };
   // One target thread (seeded from its own labels, as the picker opens from a row) and its list row.
-  const target = { thread_id: "gmail:T1", account: "a@x", labels: [] };
+  const target = { thread_id: "gmail:T1", account: "you@example.com", labels: [] };
   const row = { thread_id: "gmail:T1", labels: [] };
   const view = { hidden: false };
   const calls = { posts: [], toasts: [], pending: [], loadFolders: 0, loadThreads: 0, loadLabels: 0, applyCurrentView: 0, onApplied: 0 };
@@ -40,7 +40,7 @@ function pickerPage(postImpl) {
     pickerDesiredState: new Map([[7, "on"]]), // one label toggled on -> one "add" change
     labelUndoAdded: new Set(),
     labelUndoName: "",
-    labelUndoSnapshot: [{ thread_id: "gmail:T1", account: "a@x", labels: [] }],
+    labelUndoSnapshot: [{ thread_id: "gmail:T1", account: "you@example.com", labels: [] }],
     pickerDirty: false,
     searchMode: false,
     pickerStatus: { textContent: "", appendChild() {} },

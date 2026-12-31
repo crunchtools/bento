@@ -77,7 +77,7 @@ test("applying a label fires ONE request per thread, to the thread endpoint", as
   const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
   addLabel(p, 7, "Projects/RHEL");
   // One target thread that doesn't carry label 7 yet; the user toggled it on.
-  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "a@x", labels: [] }];
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "you@example.com", labels: [] }];
   p.sandbox.allThreads = [{ thread_id: "gmail:T1", labels: [] }];
   p.sandbox.pickerInitialState = new Map([[7, "off"]]);
   p.sandbox.pickerDesiredState = new Map([[7, "on"]]);
@@ -98,7 +98,7 @@ test("a 1,000-message thread is still one request (the picker never sees message
   // so the request count is independent of how long the conversation is.
   const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
   addLabel(p, 3, "Keep");
-  p.sandbox.pickerTargets = [{ thread_id: "gmail:huge", account: "a@x", labels: [] }];
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:huge", account: "you@example.com", labels: [] }];
   p.sandbox.allThreads = [{ thread_id: "gmail:huge", labels: [] }];
   p.sandbox.pickerInitialState = new Map([[3, "off"]]);
   p.sandbox.pickerDesiredState = new Map([[3, "on"]]);
@@ -113,8 +113,8 @@ test("a bulk apply is one request per thread, each the whole thread", async () =
   const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
   addLabel(p, 9, "Done");
   p.sandbox.pickerTargets = [
-    { thread_id: "gmail:A", account: "a@x", labels: [] },
-    { thread_id: "gmail:B", account: "a@x", labels: [] },
+    { thread_id: "gmail:A", account: "you@example.com", labels: [] },
+    { thread_id: "gmail:B", account: "you@example.com", labels: [] },
   ];
   p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }, { thread_id: "gmail:B", labels: [] }];
   p.sandbox.pickerInitialState = new Map([[9, "off"]]);
@@ -131,7 +131,7 @@ test("labeling the OPEN conversation updates its chips and its list row at once"
   addLabel(p, 4, "Now");
   p.sandbox.currentThread = { thread_id: "gmail:T1", messages: [{ message_id: "gmail:m1", labels: [] }], labels: [] };
   p.sandbox.allThreads = [{ thread_id: "gmail:T1", labels: [] }];
-  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "a@x", labels: [] }];
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "you@example.com", labels: [] }];
   p.sandbox.pickerInitialState = new Map([[4, "off"]]);
   p.sandbox.pickerDesiredState = new Map([[4, "on"]]);
 
@@ -146,7 +146,7 @@ test("labeling the OPEN conversation updates its chips and its list row at once"
 test("re-applying a label the thread already has writes nothing", async () => {
   const p = pickerPage();
   const keep = addLabel(p, 2, "Keep");
-  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "a@x", labels: [keep] }];
+  p.sandbox.pickerTargets = [{ thread_id: "gmail:T1", account: "you@example.com", labels: [keep] }];
   // Desired matches initial (already on): applyPickerChanges should post nothing.
   p.sandbox.pickerInitialState = new Map([[2, "on"]]);
   p.sandbox.pickerDesiredState = new Map([[2, "on"]]);
@@ -162,8 +162,8 @@ test("undo restores each thread in one request to the thread endpoint", async ()
   addLabel(p, 5, "Added");
   // Two threads were labeled this session (added id 5); their snapshot held only id 1.
   const snap = [
-    { thread_id: "gmail:A", account: "a@x", labels: [1] },
-    { thread_id: "gmail:B", account: "a@x", labels: [1] },
+    { thread_id: "gmail:A", account: "you@example.com", labels: [1] },
+    { thread_id: "gmail:B", account: "you@example.com", labels: [1] },
   ];
   p.sandbox.allThreads = [{ thread_id: "gmail:A", labels: [] }, { thread_id: "gmail:B", labels: [] }];
 
@@ -172,4 +172,33 @@ test("undo restores each thread in one request to the thread endpoint", async ()
   // One POST per thread, to the thread endpoint: re-add the original, remove the session's addition.
   assert.deepEqual(p.posts.map((q) => q.url), ["/api/threads/gmail%3AA/labels", "/api/threads/gmail%3AB/labels"]);
   assert.ok(p.posts.every((q) => q.body.add.indexOf(1) >= 0 && q.body.remove.indexOf(5) >= 0));
+});
+
+test("undo never re-adds a label the thread still carries (no spreading a partial label)", async () => {
+  // The thread carried label 2 on only some of its messages (so it's in the before-union). The user
+  // added label 9; the write reconciled to after = [2, 9]. Undo must remove 9 and leave 2 ALONE -- not
+  // re-add 2 across every message, which would change messages that never had it (a2887 gatehouse).
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 2, "Partial");
+  addLabel(p, 9, "Added");
+  const snap = [{ thread_id: "gmail:T1", account: "you@example.com", labels: [2], afterIds: [2, 9] }];
+
+  await p.undo(snap, [9]);
+
+  assert.equal(p.posts.length, 1);
+  assert.deepEqual(plain(p.posts[0].body), { add: [], remove: [9] }); // 2 (still present) is NOT re-added
+});
+
+test("undo re-adds an @-label the customer rule stripped", async () => {
+  // Before: @Action (id 1). Applying the customer label (id 5) stripped @Action, so after = [5]. Undo
+  // must put @Action back and drop the customer label -- re-adding the stripped label, never the customer.
+  const p = pickerPage((url, body) => ({ label_ids: body.add, message_labels: {} }));
+  addLabel(p, 1, "@Action");
+  addLabel(p, 5, "organizations/Customers/Acme");
+  const snap = [{ thread_id: "gmail:T1", account: "you@example.com", labels: [1], afterIds: [5] }];
+
+  await p.undo(snap, [5]);
+
+  assert.equal(p.posts.length, 1);
+  assert.deepEqual(plain(p.posts[0].body), { add: [1], remove: [5] });
 });

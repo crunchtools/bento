@@ -271,12 +271,18 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
     await page.click("#" + afterEsc.id);
   }
   await expect(page.locator(".bento-picker__apply")).toBeVisible();
+  // The apply is optimistic and non-blocking (a2853): the picker closes at once and the whole-thread
+  // write (a2887) goes out in the background. Wait for that write to land before reloading, so the
+  // assertion below reads the server's persisted state and never races the reload cancelling the POST.
+  const saved = page.waitForResponse(
+    (r) => /\/api\/threads\/.*\/labels$/.test(decodeURIComponent(r.url())) && r.request().method() === "POST",
+  );
   await page.click(".bento-picker__apply");
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(true);
+  expect((await saved).status()).toBe(200);
 
-  // Apply must persist, not just close the UI. The write refreshes the list (dropping the
-  // keyboard cursor), so reload, return to the same row via the same navigation, reopen the
-  // picker, and confirm Acme now reads checked -- i.e. the write reached the server.
+  // Apply must persist, not just close the UI. So reload, return to the same row via the same
+  // navigation, reopen the picker, and confirm Acme now reads checked -- i.e. the write reached the server.
   await openList(page);
   await page.locator(".bento-listbar__range").click();
   await page.keyboard.press("j");
