@@ -827,6 +827,13 @@ classification = "by_design"
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/gmail-sync.js"
+pattern = "inboxFolderBucket"
+justification = "inboxFolderBucket is a pure, exported gate (which Inbox-folder bucket a Gmail hash is -- Primary, a category token, or none) kept as a named function so it can be unit-tested in isolation, exactly like isInboxHash; its sole production caller is the browser-only fd capture, which node's test harness cannot exercise. The named seam is where the test reaches, not an extraction to dodge a length warning (a2876)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/gmail-sync.js"
 pattern = "inboxFolderCapture"
 justification = "inboxFolderCapture is the pure, exported decision for whether a sync response is an Inbox-folder (fd) load and the snapshot to keep; named so the capture/gating behaviour (fd+inbox kept, other folders/endpoints ignored) is unit-tested, since its sole caller is the browser-only XHR listener node cannot exercise (a2862)."
 classification = "by_design"

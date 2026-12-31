@@ -57,6 +57,18 @@ function isInboxHash(hash) {
   return h === "" || h === "inbox" || h.indexOf("inbox/") === 0;
 }
 
+// A hash's Inbox-folder capture bucket, or null when the hash is not part of the Inbox: 'primary' for the
+// Inbox view (isInboxHash), or the category token ('promotions', ...) for one of Gmail's category TABS, which
+// are inbox mail too. The fd folder capture spans all of them, so the inbox-truth it feeds covers the whole
+// Inbox and not just Primary -- a thread under a non-Primary tab was otherwise never in the folder listing and
+// so never restored (a2876). One snapshot is kept per bucket so each tab's fd load accumulates into the union
+// instead of the last tab clobbering the others. Pure and exported for tests.
+function inboxFolderBucket(hash) {
+  var m = /^#?category\/([a-z]+)/i.exec(String(hash || ""));
+  if (m) return m[1].toLowerCase();
+  return isInboxHash(hash) ? "primary" : null;
+}
+
 // The labels Gmail's own client puts on a draft it saves. The request below names no others.
 var DRAFT_LABELS = ["^all", "^r", "^r_bt", "^io_im", "^io_imc3"];
 
@@ -107,7 +119,9 @@ function draftRequest(req, now) {
   if (typeof module !== "undefined" && module.exports) {
     module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
       parseThreads: parseThreads, parseDrafts: parseDrafts, isInboxHash: isInboxHash,
-      inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder };
+      inboxFolderBucket: inboxFolderBucket,
+      inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder,
+      freshInboxFolderUnion: freshInboxFolderUnion };
   }
   if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
@@ -123,11 +137,13 @@ function draftRequest(req, now) {
   // interval so an active tab's capture is always fresh, short enough that a stale one expires quickly.
   var INBOX_FOLDER_TTL_MS = 10 * 60 * 1000;
   var staleView = false; // Bento changed mail since this page loaded; reload before Scott reads it
-  // Conversations from Gmail's own last Inbox-folder (fd) load: {threads, whole, at}. The fd request is
-  // the one the Inbox page itself makes, read off the LABEL index -- unlike the in:inbox SEARCH, which
-  // Gmail's search index can lag, hiding a thread the Inbox still shows (a2862). The worker reads this
-  // (gm "inboxFolder") to ADD such a thread back to the inbox truth. null until an inbox fd is seen.
-  var inboxFolder = null;
+  // Conversations from Gmail's own Inbox-folder (fd) loads, one snapshot per inbox bucket (Primary and each
+  // category tab): {key: {threads, whole, at}}. The fd request is the one the Inbox page itself makes, read
+  // off the LABEL index -- unlike the in:inbox SEARCH, which Gmail's search index can lag, hiding a thread the
+  // Inbox still shows (a2862). The worker reads the UNION of the fresh buckets (gm "inboxFolder") to ADD back
+  // any thread the search omits, covering the whole Inbox and not only the tab last viewed (a2876). Empty
+  // until an inbox or category fd is seen.
+  var inboxFolders = {};
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -203,7 +219,7 @@ function draftRequest(req, now) {
           var snap = inboxFolderCapture(kind, location.hash, root, Date.now());
           if (snap) {
             snap.threads = rememberNativeIds(snap.threads);
-            inboxFolder = snap;
+            inboxFolders[snap.key] = snap;
           }
         } catch (err) {
           observerStats.inboxFolderErrors = (observerStats.inboxFolderErrors || 0) + 1;
@@ -341,8 +357,10 @@ function draftRequest(req, now) {
   // index can lag, hiding a thread the Inbox still shows (a2862). Pure (no rememberNativeIds side effect, so
   // the caller does that) and exported for tests.
   function inboxFolderCapture(kind, hash, root, now) {
-    if (kind !== "fd" || !isInboxHash(hash)) return null;
-    return { threads: parseThreads(root), whole: listIsWhole(root), at: now };
+    if (kind !== "fd") return null;
+    var bucket = inboxFolderBucket(hash);
+    if (!bucket) return null;
+    return { key: bucket, threads: parseThreads(root), whole: listIsWhole(root), at: now };
   }
 
   // The captured Inbox folder if it is still fresh enough to act on, else null. A snapshot older than
@@ -351,6 +369,28 @@ function draftRequest(req, now) {
   // Pure and exported for tests.
   function freshInboxFolder(snapshot, now, ttlMs) {
     return snapshot && now - snapshot.at <= ttlMs ? snapshot : null;
+  }
+
+  // The union of every still-fresh per-category Inbox-folder snapshot (a2876): the whole Inbox, not just the
+  // tab Scott last had open. ``folders`` maps bucket key -> snapshot; threads are deduped by thread id so a
+  // conversation listed under one tab is counted once, and a stale bucket (older than ``ttlMs``) is dropped
+  // for the same gatehouse reason freshInboxFolder enforces. ``whole`` is false -- a union is never a single
+  // complete page, and the folder read only ever ADDS (removals stay on the search path), so removal never
+  // reads it. null when nothing fresh was captured. Pure and exported for tests.
+  function freshInboxFolderUnion(folders, now, ttlMs) {
+    var fresh = Object.keys(folders || {})
+      .map(function (k) { return folders[k]; })
+      .filter(function (s) { return s && now - s.at <= ttlMs; });
+    if (!fresh.length) return null;
+    var byThread = {};
+    var at = 0;
+    fresh.forEach(function (s) {
+      if (s.at > at) at = s.at;
+      (s.threads || []).forEach(function (t) {
+        if (t && t.thread && !byThread[t.thread]) byThread[t.thread] = t;
+      });
+    });
+    return { threads: Object.keys(byThread).map(function (id) { return byThread[id]; }), whole: false, at: at };
   }
 
   // The affected conversations out of a mutate ("s") response, as a content-free
@@ -442,9 +482,9 @@ function draftRequest(req, now) {
     // the search omits. {status:0} until an inbox fd load has been seen. This replays nothing: it hands
     // back what Gmail's own page already fetched, so it never makes a request of its own.
     inboxFolder: function () {
-      var fresh = freshInboxFolder(inboxFolder, Date.now(), INBOX_FOLDER_TTL_MS);
-      if (!fresh) return Promise.resolve({ status: 0, error: "no fresh inbox folder load seen yet" });
-      return Promise.resolve({ status: 200, whole: fresh.whole, threads: fresh.threads, at: fresh.at });
+      var union = freshInboxFolderUnion(inboxFolders, Date.now(), INBOX_FOLDER_TTL_MS);
+      if (!union) return Promise.resolve({ status: 0, error: "no fresh inbox folder load seen yet" });
+      return Promise.resolve({ status: 200, whole: union.whole, threads: union.threads, at: union.at });
     },
 
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
@@ -599,10 +639,10 @@ function draftRequest(req, now) {
     // the reply to Bento is out. Never while a compose or reply is open.
     refresh: function () {
       staleView = true;
-      // Bento just changed mail, so the last captured Inbox folder predates the change: drop it rather than
+      // Bento just changed mail, so the captured Inbox folders predate the change: drop them all rather than
       // re-post a pre-change list that could re-add a thread Bento just archived (a2862). The next inbox fd
-      // load recaptures a current one.
-      inboxFolder = null;
+      // loads recapture current ones.
+      inboxFolders = {};
       if (!document.hidden) setTimeout(function () { reloadIfStale(); }, RELOAD_DELAY_MS);
       return Promise.resolve({ refreshed: !document.hidden });
     }
