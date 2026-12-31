@@ -185,6 +185,17 @@ test("a Gmail platform search returns the phrase's hits as ingest rows (a2850 S1
   assert.ok(page.lists.some((l) => l.query === '"old thing"' && l.count === 50));
 });
 
+test("a Gmail platform search strips embedded quotes before quoting the phrase (a2850 S19)", async () => {
+  // A phrase that itself contains quotes must not break out of the quoted query: the handler strips the
+  // embedded quotes, then wraps the result once (gatehouse #142). So `say "hi" now` reaches Gmail as the
+  // single quoted phrase "say hi now", never as a query with stray quotes in it.
+  const hit = { thread: "1a2c700000000003", hex: "1a2c700000000013", labels: [], ts: 70 };
+  const page = gmailPage({ mail: [hit], find: (q, m) => q === '"say hi now"' && m.thread === hit.thread });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: 'say "hi" now' });
+  assert.deepEqual(r.rows.map((row) => row.source_message_id), [hit.hex]);
+  assert.ok(page.lists.some((l) => l.query === '"say hi now"')); // one clean pair of quotes, none embedded
+});
+
 test("a Gmail platform search that fills to the cap flags its result as truncated (a2850 S19)", async () => {
   // When the read returns GMAIL_SEARCH_MAX rows the matches may be only a slice, so "truncated" rides back
   // and the worker can tell Scott the results are capped, not all of them (gatehouse #142). Fifty matching
