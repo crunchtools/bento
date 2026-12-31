@@ -1029,6 +1029,72 @@ function bentoMsgrParseReactions(raw, labels) {
   return found.length ? JSON.stringify(found) : "";
 }
 
+// --- Who reacted (a2898) -----------------------------------------------------------------------------
+// The inline badge carries counts alone; Messenger names who reacted ONLY in the Reactions dialog the badge
+// opens (a group chat's stored reactions are {emoji,count} with no names). These pure helpers read that dialog
+// and fold the names back into the SAME reactions JSON the harvest already stores -- shape [{emoji,count}] with
+// an extra reactors:[names] where known, which the server and the web panel already carry for Slack and Gmail.
+// bentoMsgrReadReactorDialog maps Messenger's OWN dialog DOM from the codebase's aria-label conventions, not a
+// live read (no messenger.com egress on this seat): it is the one isolated place to adjust, and a wrong guess
+// yields {} (no names), never a bad capture.
+
+// A reactions JSON ("[{emoji,count}]") parsed to an array, or [] for "" or anything malformed. Pure.
+function bentoMsgrSafeReactions(reactionsJson) {
+  if (!reactionsJson) return [];
+  try {
+    var v = JSON.parse(reactionsJson);
+    return Array.isArray(v) ? v.filter(function (r) { return r && r.emoji; }) : [];
+  } catch (e) { void e; return []; }
+}
+
+// A stable, order- and count-free signature of a reactions JSON's emoji set, so a capture knows when a message's
+// reactions changed and its cached reactor names went stale. "" for none. Pure.
+function bentoMsgrReactionSig(reactionsJson) {
+  return bentoMsgrSafeReactions(reactionsJson).map(function (r) { return r.emoji; }).sort().join("|");
+}
+
+// The open Reactions dialog as { "<emoji>": ["Name", ...] } keyed by the six known quick reactions, each name
+// once and in first-seen order, or {} when it names nobody. Its default view lists one row per person: the row's
+// text is the name, and a small <img alt="<emoji>"> is the reaction (an avatar img has no known-emoji alt, so a
+// row without one is skipped; a bare count or an e2ee system stand-in is not a name). Reads only the passed
+// element -- pure given it, node-testable with a fake dialog.
+function bentoMsgrReadReactorDialog(dialog) {
+  var out = {};
+  if (!dialog || !dialog.querySelectorAll) return out;
+  var rows = dialog.querySelectorAll('[role="listitem"]');
+  if (!rows.length) rows = dialog.querySelectorAll('[role="row"]');
+  for (var i = 0; i < rows.length; i++) {
+    var emoji = "";
+    var imgs = rows[i].querySelectorAll("img[alt]");
+    for (var j = 0; j < imgs.length && !emoji; j++) {
+      var alt = (imgs[j].getAttribute && imgs[j].getAttribute("alt")) || "";
+      if (MESSENGER_REACTIONS.indexOf(alt) !== -1) emoji = alt; // the reaction image; an avatar has no such alt
+    }
+    if (!emoji) continue;
+    var name = String(rows[i].textContent || "").replace(/\s+/g, " ").trim();
+    if (!name || /^\d+$/.test(name) || bentoMsgrIsPlaceholderName(name)) continue;
+    name = name.slice(0, 80);
+    if (!out[emoji]) out[emoji] = [];
+    if (out[emoji].indexOf(name) === -1) out[emoji].push(name);
+  }
+  return out;
+}
+
+// ``reactionsJson`` ("[{emoji,count}]") with a reactors:[names] folded into each entry from ``byEmoji``
+// ({emoji:[names]}); an entry whose emoji has no names is left as {emoji,count}. Returns the re-serialized JSON,
+// or the input unchanged when there is nothing to add. Pure.
+function bentoMsgrAttachReactors(reactionsJson, byEmoji) {
+  var list = bentoMsgrSafeReactions(reactionsJson);
+  if (!list.length || !byEmoji) return reactionsJson || "";
+  var changed = false;
+  var out = list.map(function (r) {
+    var names = byEmoji[r.emoji];
+    if (names && names.length) { changed = true; return { emoji: r.emoji, count: r.count, reactors: names.slice() }; }
+    return { emoji: r.emoji, count: r.count };
+  });
+  return changed ? JSON.stringify(out) : (reactionsJson || "");
+}
+
 // An encrypted chat names a bubble "<user>@msgr.<number>" and a plain one "mid.$...". For about 300ms after a
 // send, though, the encrypted bubble carries only the bare "<number>" (live DOM, a2795 M19), and a harvest in
 // that window stored the message under it. This is the source_message_id that harvest would have used for this
@@ -1449,6 +1515,16 @@ function bentoMsgrReactionItem(menu, emoji) {
     return bentoMsgrParseReactions(raw, labels);
   }
 
+  // The bubble's reactions JSON with the reactor names folded in when a capture pass has read this message's
+  // Reactions dialog for this exact reaction set (a2898). The inline badge still supplies the emoji+count; the
+  // cache only adds who reacted, and only while it matches (a changed reaction set re-reads). "" stays "".
+  function articleReactionsWithReactors(art, mid) {
+    var reactions = articleReactions(art);
+    var cached = mid && msgrReactors[mid];
+    if (!reactions || !cached || cached.sig !== bentoMsgrReactionSig(reactions)) return reactions;
+    return bentoMsgrAttachReactors(reactions, cached.reactors);
+  }
+
   // Whether an outgoing bubble is still sending (see bentoMsgrIsPending): gathers its id, aria-busy and the
   // concatenated aria-label status text from the live article and applies the pure rule (batch 15).
   function articlePending(art, outgoing, mid) {
@@ -1521,7 +1597,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         mid: mid,
         info: info,
         art: arts[a], // the article element, so the row loop can read its bubble images for media capture
-        reactions: articleReactions(arts[a]),
+        reactions: articleReactionsWithReactors(arts[a], mid),
         replyTo: articleReplyTo(arts[a]),
         pending: outgoing && articlePending(arts[a], true, mid), // a still-sending bubble is skipped (batch 15)
       });
@@ -1905,6 +1981,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var actionBusy = false;         // an apply/react is running in this tab; the backfill pauses so it can't navigate away (#17)
   var backfilling = false;        // a conversation-list backfill sweep is in flight (see runBackfill)
   var backfillGen = 0;            // bumped per pass; an older pass whose gen != this exits at its next step (M22)
+  var msgrReactors = Object.create(null); // mid -> {sig, reactors:{emoji:[names]}}, read from the Reactions dialog (a2898)
   var backfillStartedAt = 0;      // when the in-flight sweep set ``backfilling`` (for the watchdog)
   var BACKFILL_DONE_KEY = "bentoMsgrBackfillDone"; // cid -> when a sweep last read it, kept across page loads
   var BACKFILL_DONE_MS = 60 * 60 * 1000; // then read it again, for messages that came in since
@@ -2056,6 +2133,76 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
   setInterval(runWalkBack, WALKBACK_INTERVAL_MS);
+
+  // --- Who reacted: read the Reactions dialog (a2898) --------------------------------------
+  // The inline badge gives counts only; the names live in the dialog the badge opens. While Scott is AWAY (never
+  // in his view, so no dialog he could see flash), open each reacted message's dialog one at a time, read who
+  // reacted, cache it against the message, close the dialog, and let the next harvest fold the names into that
+  // message's stored reactions (scrapeOpen). Capped per pass and gated like the walk-back, so it never races
+  // Scott or an action and is never rapid. Read-only: it opens and closes the dialog, it never reacts.
+  var REACTOR_CAPTURE_INTERVAL_MS = 90 * 1000;
+  var REACTOR_DIALOG_TRIES = 25;   // ~2s (x APPLY_MENU_SETTLE_MS) for the dialog to render after the badge click
+  var REACTOR_MAX_PER_PASS = 3;    // a few messages per pass -- deliberate, not rapid automation
+  var REACTOR_CACHE_MAX = 500;     // bound the per-mid cache so a long session can't grow it without limit
+
+  // The open-log articles whose reactions still have names to read: a non-empty inline badge whose emoji set
+  // differs from what we last cached for that message. [{art, mid, sig}], capped at ``cap``.
+  function reactorTargets(cap) {
+    var arts = document.querySelectorAll('[role="main"] [role="log"] [role="article"]');
+    var out = [];
+    for (var i = 0; i < arts.length && out.length < cap; i++) {
+      var mid = articleMid(arts[i]);
+      if (!mid) continue;
+      var reactions = articleReactions(arts[i]);
+      if (!reactions) continue;
+      var sig = bentoMsgrReactionSig(reactions);
+      var cached = msgrReactors[mid];
+      if (cached && cached.sig === sig) continue; // already read for this exact reaction set
+      out.push({ art: arts[i], mid: mid, sig: sig });
+    }
+    return out;
+  }
+
+  // Open one article's Reactions dialog, read who reacted into {emoji:[names]}, and ALWAYS leave the dialog
+  // closed (its own Close/Done, else Escape -- a synthetic Escape may not dismiss a Messenger dialog, a2795 M21).
+  function readOneReactorDialog(art) {
+    // The badge that opens the "who reacted" dialog -- NOT the "React with an emoji" picker. Messenger labels it
+    // "See who reacted" (the string parseReactions is tested against); fall back to an "N reactions" label.
+    var badge = controlMatching(art, /see who reacted/i) || controlMatching(art, /^\s*\d+\s+reactions?\b/i);
+    if (!badge || !clickControl(badge)) return Promise.resolve({});
+    return pollFor(function () { return q(document, '[role="dialog"]'); }, REACTOR_DIALOG_TRIES).then(function (dialog) {
+      var names = dialog ? bentoMsgrReadReactorDialog(dialog) : {};
+      var closeBtn = dialog ? dialogStepTarget(dialog, /^\s*(close|done)\s*$/i) : null;
+      if (!(closeBtn && realClick(closeBtn))) closeMenu();
+      return bgTick(APPLY_MENU_SETTLE_MS).then(function () {
+        if (q(document, '[role="dialog"]')) closeMenu();
+        return names;
+      });
+    });
+  }
+
+  // One capture pass: only while a thread is open, Scott is away, and nothing else is driving the tab. Reads a
+  // few messages' Reactions dialogs serialized behind any running job, caches the names (even {} -- so a set that
+  // names nobody is not reopened), then harvests so the names reach the server through the normal reactions path.
+  function captureReactorsPass() {
+    if (actionBusy || backfilling || walkingBack || !openConvId() || userViewing()) return;
+    var targets = reactorTargets(REACTOR_MAX_PER_PASS);
+    if (!targets.length) return;
+    runTabJob(function () {
+      var i = 0;
+      return (function next() {
+        if (i >= targets.length || userViewing()) return Promise.resolve(); // Scott came back -> don't open a dialog
+        var t = targets[i++];
+        if (!t.art.isConnected) return next();
+        return readOneReactorDialog(t.art).then(function (byEmoji) {
+          if (Object.keys(msgrReactors).length >= REACTOR_CACHE_MAX) msgrReactors = Object.create(null);
+          msgrReactors[t.mid] = { sig: t.sig, reactors: byEmoji };
+          return bgTick(APPLY_MENU_SETTLE_MS).then(next);
+        });
+      })().then(function () { harvest(); });
+    });
+  }
+  setInterval(captureReactorsPass, REACTOR_CAPTURE_INTERVAL_MS);
 
   // --- Conversation-list backfill (a2795) -------------------------------------------------
   // Most threads only ever show their one-line list preview because Scott never opened them, so the
@@ -3763,6 +3910,9 @@ if (typeof module !== "undefined" && module.exports) {
     actionControl: bentoMsgrActionControl,
     reactionItem: bentoMsgrReactionItem,
     parseReactions: bentoMsgrParseReactions,
+    reactionSig: bentoMsgrReactionSig,
+    readReactorDialog: bentoMsgrReadReactorDialog,
+    attachReactors: bentoMsgrAttachReactors,
     isPending: bentoMsgrIsPending,
     supersededId: bentoMsgrSupersededId,
     shareUrl: bentoMsgrShareUrl,

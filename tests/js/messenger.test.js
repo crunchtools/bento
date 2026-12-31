@@ -48,6 +48,9 @@ const {
   actionControl,
   reactionItem,
   parseReactions,
+  reactionSig,
+  readReactorDialog,
+  attachReactors,
   isPending,
   supersededId,
   shareUrl,
@@ -1373,6 +1376,63 @@ test("parseReactions: harvests the known quick reactions from a badge, ignores b
   // No known reaction -> "".
   assert.equal(parseReactions("See who reacted"), "");
   assert.equal(parseReactions(""), "");
+});
+
+// --- Who reacted: the Reactions dialog (a2898) -------------------------------------------------------
+
+// A fake Reactions-dialog row: its reaction is an <img alt="<emoji>"> (an avatar img carries no known-emoji
+// alt and is ignored), its text is the person's name. Mirrors the live "All" view's one-row-per-person shape.
+function fakeReactorRow(name, emoji, { avatar = true } = {}) {
+  const imgs = [];
+  if (avatar) imgs.push({ getAttribute: (a) => (a === "alt" ? "" : null) }); // avatar: no known-emoji alt
+  if (emoji) imgs.push({ getAttribute: (a) => (a === "alt" ? emoji : null) });
+  return {
+    textContent: name,
+    querySelectorAll: (sel) => (sel === "img[alt]" ? imgs : []),
+  };
+}
+function fakeReactorDialog(rows, role = "listitem") {
+  return { querySelectorAll: (sel) => (sel === `[role="${role}"]` ? rows : []) };
+}
+
+test("reactionSig: a stable, order-free signature of a badge's emoji set", () => {
+  assert.equal(reactionSig(JSON.stringify([{ emoji: "👍", count: 1 }, { emoji: "😆", count: 1 }])),
+    reactionSig(JSON.stringify([{ emoji: "😆", count: 2 }, { emoji: "👍", count: 3 }]))); // order- and count-free
+  assert.notEqual(reactionSig(JSON.stringify([{ emoji: "👍", count: 1 }])),
+    reactionSig(JSON.stringify([{ emoji: "👍", count: 1 }, { emoji: "❤", count: 1 }]))); // a new emoji -> stale
+  assert.equal(reactionSig(""), "");
+  assert.equal(reactionSig("not json"), "");
+});
+
+test("readReactorDialog: names each reactor under the emoji they used, trimmed, deduped and ordered", () => {
+  const dialog = fakeReactorDialog([
+    fakeReactorRow("  June  Parrish \n", "😆"), // whitespace collapsed and trimmed to the name
+    fakeReactorRow("Scott", "👍"),
+    fakeReactorRow("June Parrish", "😆"), // the same person twice (two tabs) -> one name
+    fakeReactorRow("Ana", "👍"),
+  ]);
+  assert.deepEqual(readReactorDialog(dialog), { "😆": ["June Parrish"], "👍": ["Scott", "Ana"] });
+});
+
+test("readReactorDialog: falls back to role=row, drops non-names, ignores emoji-less rows, never throws", () => {
+  assert.deepEqual(readReactorDialog(fakeReactorDialog([fakeReactorRow("Ana", "❤")], "row")), { "❤": ["Ana"] });
+  // A bare count, a system stand-in, no name, or no known reaction all contribute nothing.
+  assert.deepEqual(readReactorDialog(fakeReactorDialog([
+    fakeReactorRow("12", "👍"), fakeReactorRow("A participant", "👍"),
+    fakeReactorRow("", "👍"), fakeReactorRow("Ana", ""),
+  ])), {});
+  assert.deepEqual(readReactorDialog(null), {});
+  assert.deepEqual(readReactorDialog({}), {});
+});
+
+test("attachReactors: folds reactor names into the matching entries, leaves the rest as count-only", () => {
+  const badge = JSON.stringify([{ emoji: "😆", count: 1 }, { emoji: "👍", count: 2 }]);
+  assert.equal(attachReactors(badge, { "😆": ["June Parrish"] }),
+    JSON.stringify([{ emoji: "😆", count: 1, reactors: ["June Parrish"] }, { emoji: "👍", count: 2 }]));
+  // Nothing to add -> the input JSON is returned unchanged (never a spurious rewrite).
+  assert.equal(attachReactors(badge, {}), badge);
+  assert.equal(attachReactors(badge, { "❤": ["Nobody here"] }), badge); // emoji not on the badge
+  assert.equal(attachReactors("", { "👍": ["Ana"] }), "");
 });
 
 // --- Settling ids and attachments, from the live page (a2795 M19 + media) ---------------------------------

@@ -866,6 +866,14 @@ pattern = "maybeSlackBackfillOnAlarm"
 justification = "Named throttled alarm trigger for the Slack backfill, deliberately on its own cadence and not gated by the Gmail sweep flag; a named step, not over-decomposition."
 classification = "by_design"
 
+# -- the pure, exported reactors-folding helper, kept a named seam for unit tests (a2898) --
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messenger-content.js"
+pattern = "bentoMsgrAttachReactors"
+justification = "bentoMsgrAttachReactors is the pure, exported fold of reactor names (read from Messenger's Reactions dialog) into a message's reactions JSON; named so the fold is unit-tested in isolation (added/count-only/no-op cases in messenger.test.js). Its sole production caller is articleReactionsWithReactors inside the browser-only scrape, which node cannot exercise -- the named seam is where the test reaches, not an extraction to dodge a length warning (a2898)."
+classification = "by_design"
+
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/background.js"
