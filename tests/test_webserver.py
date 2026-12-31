@@ -1887,6 +1887,49 @@ def test_chat_forward_into_an_unknown_conversation_is_refused(app: BentoApp) -> 
     assert r.status == 400
 
 
+def test_chat_forward_patched_to_a_forged_target_is_refused_at_send(app: BentoApp) -> None:
+    # A draft is PATCHable after create, so the create-time target check can be bypassed by editing the
+    # forward draft's thread_id to a forged conversation. The send path guards it too: send_draft refuses a
+    # picker-source forward whose target names nothing Bento holds, with a 403 (gatehouse #137).
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    app.handle(
+        "POST",
+        "/api/ingest",
+        None,
+        json.dumps(
+            {
+                "account": "workspace",
+                "source": "slack",
+                "messages": [
+                    {
+                        "source_message_id": "1700000000.000111",
+                        "subject": "hi",
+                        "body_text": "the original words",
+                        "source_thread_id": "D0SRC111",
+                        "ts": 1_700_000_000,
+                    }
+                ],
+            }
+        ).encode(),
+    )
+    _ingest_slack_thread(app, "D0TGT222")
+    draft = json.loads(
+        app.handle(
+            "POST",
+            "/api/drafts",
+            None,
+            json.dumps({"kind": "forward", "thread_id": "slack:D0SRC111", "forward_to": "slack:D0TGT222"}).encode(),
+        ).body
+    )
+    # Edit the stored forward to aim at a conversation Bento never saw, then arm and send.
+    app.handle("PATCH", f"/api/drafts/{draft['id']}", None, json.dumps({"thread_id": "slack:D0FORGED"}).encode())
+    armed = json.loads(app.handle("POST", f"/api/drafts/{draft['id']}/arm", None, b"").body)
+    r = app.handle("POST", f"/api/drafts/{draft['id']}/send", None, json.dumps({"token": armed["token"]}).encode())
+    assert r.status == 403
+    assert not app._store.pending_sends("slack")  # nothing was queued for the extension
+
+
 def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
     # M03 compose picker: the recipients endpoint lists known Messenger conversations by their OWN name --
     # the other party's from_name, NOT a message preview (subject here is message text, and must not show

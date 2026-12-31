@@ -258,13 +258,16 @@ class DraftsMixin(_Base):
             refusal = guard(row) if guard is not None else None
             if refusal:
                 return {"refused": refusal}
-            # A picker-source compose chose its conversation from the ones Bento already holds, so beyond the
-            # descriptor's format guard its thread id must name a real stored conversation: a well-formed but
-            # stale or forged picked id names nothing here, so refuse rather than send into the void or the
-            # wrong conversation (S3b, gatehouse). A reply is already anchored to the thread it answers, and
-            # the empty-id / channel-only cases stay with the descriptor's own guard above.
+            # A picker-source compose or forward chose its conversation from the ones Bento already holds, so
+            # beyond the descriptor's format guard its thread id must name a real stored conversation: a
+            # well-formed but stale or forged picked id names nothing here, so refuse rather than send into the
+            # void or the wrong conversation (S3b, gatehouse). A chat forward is a compose into the picked
+            # target, so it is guarded the same way -- and here, not only at create, because a draft is
+            # PATCHable: a forward_to edited to a forged target after create must still be refused at send
+            # (a2850 S20, gatehouse #137). A reply is already anchored to the thread it answers, and the
+            # empty-id / channel-only cases stay with the descriptor's own guard above.
             tid = str(row["thread_id"])
-            if descriptor is not None and descriptor.requires_picker and row["kind"] == "compose" and tid:
+            if descriptor is not None and descriptor.requires_picker and row["kind"] in ("compose", "forward") and tid:
                 known = self._conn.execute(
                     "SELECT 1 FROM messages WHERE thread_id = ? AND source = ? LIMIT 1",
                     (tid, str(row["source"])),
