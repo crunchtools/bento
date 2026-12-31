@@ -39,6 +39,35 @@ function bentoCapability(source, action) {
   return { tier: tier, reason: reason };
 }
 
+// The source's declared reaction_set: "any" where it takes any single emoji (Gmail), so the web offers a
+// free emoji input rather than a fixed quick set; "" otherwise (no any-emoji input declared). Read off the
+// declaration, never a source name, so a stray name or a failed fetch falls to "" (gatehouse: Gmail react).
+function bentoReactionSet(source) {
+  const descriptor = (BENTO_SOURCES || {})[source];
+  return (descriptor && descriptor.reaction_set) || "";
+}
+
+// Whether a typed value is one emoji, mirroring the server's is_single_emoji (emoji.py) so the free input
+// rejects what the server would. A default-presentation emoji stands alone (✅, 😀, 🎉); a text-default
+// symbol counts only when it carries VS16 (➡️, ☀️), so bare arrows and symbols (→, ☀) fail. The server
+// is the final authority on the POST; this is the inline UX gate. The whole string must be ONE emoji cluster:
+// the pattern is anchored at both ends so trailing text (😀hello) is refused even where Intl.Segmenter
+// is unavailable, and the grapheme count (when Segmenter is present) rejects two clusters that each look emoji.
+const BENTO_EMOJI_ATOM = "(?:\\p{Emoji_Presentation}|\\p{Extended_Pictographic}\\uFE0F)";
+const BENTO_EMOJI_CLUSTER = new RegExp(
+  "^" + BENTO_EMOJI_ATOM + "(?:[\\u{1F3FB}-\\u{1F3FF}]|\\u200D" + BENTO_EMOJI_ATOM + ")*$", "u",
+); // one base, then optional skin-tone modifiers and ZWJ-joined parts (👍🏽, 👨‍👩‍👧), end to end
+function bentoIsSingleEmoji(value) {
+  if (typeof value !== "string") return false;
+  const s = value.trim();
+  if (!s) return false;
+  if (typeof Intl !== "undefined" && Intl.Segmenter) {
+    const graphemes = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(s));
+    if (graphemes.length !== 1) return false;
+  }
+  return BENTO_EMOJI_CLUSTER.test(s);
+}
+
 // Pure, DOM-free source/kind helpers at module scope (outside the IIFE), exported under the node
 // guard so tests/js can cover them like the extension modules.
 //
@@ -476,6 +505,8 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isChatSource: bentoIsChatSource,
     capability: bentoCapability,
+    reactionSet: bentoReactionSet,
+    isSingleEmoji: bentoIsSingleEmoji,
     // Tests load the declarations by hand (there is no app-shell fetch under node).
     _setSources: function (map) { BENTO_SOURCES = map || {}; },
     controlReason: bentoControlReason,

@@ -241,6 +241,10 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     # S10/D3: the From-ladder and picker read picker_new_from_search per source (Messenger alone can search).
     assert gmail["picker_new_from_search"] is False
     assert next(r for r in rows if r["id"] == "messenger")["picker_new_from_search"] is True
+    # Gmail takes any single emoji, so the web offers a free emoji input, not the quick six; the chat
+    # sources carry their quick set in the web and declare no any-emoji input.
+    assert gmail["reaction_set"] == "any"
+    assert next(r for r in rows if r["id"] == "slack")["reaction_set"] is None
     # The endpoint carries declaration only -- no account URL or content.
     assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
     messages = next(r for r in rows if r["id"] == "messages")

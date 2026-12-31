@@ -50,4 +50,5 @@ GMAIL = SourceDescriptor(
     mirror_actions=(),  # Gmail queues by a locatable thread id, not a mirror-action set
     archive_is_local=False,
     opposites=(),
+    reaction_set="any",  # Gmail takes any single emoji, so the web offers a free emoji input, not the quick six
 )

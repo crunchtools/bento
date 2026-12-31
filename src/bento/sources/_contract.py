@@ -121,6 +121,12 @@ class SourceDescriptor:
     #: own search finds the person), vs. choosing only an existing conversation (Slack, Google Messages,
     #: where a typed name is not an identity). The compose picker reads this, never a source name.
     picker_new_from_search: bool = False
+    #: Which reaction set the web react control offers. ``"any"`` means the source takes any single
+    #: emoji (Gmail), so the picker is a free emoji input validated with ``is_single_emoji`` instead
+    #: of the quick six. ``None`` (the default) means the source has no any-emoji input: it either
+    #: carries a fixed quick set in the web (the chat sources) or declares react ``n/a``. The web reads
+    #: this off the declaration, never a source name (gatehouse: re-enable Gmail react).
+    reaction_set: str | None = None
 
     def __post_init__(self) -> None:
         missing = [a for a in CATALOGUE if a not in self.capabilities]
@@ -153,6 +159,9 @@ class SourceDescriptor:
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
             "picker_new_from_search": self.picker_new_from_search,
+            # "any" where the react control offers a free single-emoji input (Gmail) rather than a fixed
+            # quick set; the web branches the picker off this, never a source name (re-enable Gmail react).
+            "reaction_set": self.reaction_set,
             # A spam report is live only on an encrypted chat (Messenger): a RUNTIME condition the web
             # can't read from the spam tier (native), so the flag rides along and the UI greys a plain
             # chat with its own reason, keyed off this, not a source name (spec 003 §4.3, S10/D2).

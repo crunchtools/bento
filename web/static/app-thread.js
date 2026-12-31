@@ -370,7 +370,7 @@
   // rolling back if the queue refuses. Shared by the react picker and a click on a reaction pill, so both toggle
   // (a2795 C02). ``remove`` true removes the emoji, false adds Scott's.
   function sendReaction(m, emoji, remove) {
-    if (!currentThread || !m || !BENTO_REACTIONS[m.source] || !emoji) return;
+    if (!currentThread || !m || !bentoReactsHere(m.source) || !emoji) return;
     const smid = bareMessageId(m);
     if (!smid) return;
     const prev = m.reactions;
@@ -516,14 +516,58 @@
     linkedin: ["👍", "❤", "👏", "😂", "😮", "😊"],
   };
 
+  // Whether Bento can offer a react picker for this source: a fixed quick set (the chat sources) or a free
+  // single-emoji input where the source takes any emoji (Gmail, reaction_set "any"). A source declaring react
+  // native but neither is left without a button (bentoReactionSet off the declaration, never a source name).
+  function bentoReactsHere(source) {
+    return !!BENTO_REACTIONS[source] || bentoReactionSet(source) === "any";
+  }
+
   // A message's id as its own service knows it, without Bento's "<source>:" in front.
   function bareMessageId(m) {
     return String(m.message_id || "").replace(m.source + ":", "");
   }
 
-  // The per-message react control. For a Messenger message or a text the icon opens a small menu of the six quick
-  // reactions; picking one POSTs it, and the extension mirrors it (into Messenger, dry-run until confirmed).
-  // Any other source is greyed with its reason before this is reached. Mirrors overflowMenu's open/outside-click close.
+  // The react menu for a source that takes any single emoji (Gmail): a free emoji input, validated with
+  // is_single_emoji (the same rule as the server, which stays the authority on the POST). Enter or the Add
+  // button submits; a non-emoji is refused inline rather than sent. Gmail reactions are add-only, so this
+  // never toggles one off (the server refuses a remove with 409). Built into the open/close menu like the
+  // quick set, so a message, a close, and the outside-click behaviour all match.
+  function anyEmojiMenu(m, menu, close) {
+    const smid = bareMessageId(m);
+    const row = el("div", "bento-react__anyrow");
+    const input = el("input", "bento-react__anyinput");
+    input.type = "text";
+    input.setAttribute("aria-label", "Type an emoji to react with");
+    input.setAttribute("maxlength", "16"); // one emoji grapheme, with room for VS16/ZWJ sequences
+    const add = el("button", "bento-overflow__item bento-react__anyadd", "Add");
+    add.type = "button";
+    const err = el("div", "bento-react__anyerr");
+    err.hidden = true;
+    function submit() {
+      const emoji = (input.value || "").trim();
+      if (!bentoIsSingleEmoji(emoji)) { err.textContent = "Pick a single emoji."; err.hidden = false; return; }
+      close();
+      if (!currentThread || !smid) return;
+      sendReaction(m, emoji, false); // add-only; never a toggle-off for Gmail
+    }
+    add.addEventListener("click", function (e) { e.stopPropagation(); submit(); });
+    input.addEventListener("keydown", function (e) {
+      e.stopPropagation();
+      if (e.key === "Enter") { e.preventDefault(); submit(); }
+    });
+    input.addEventListener("click", function (e) { e.stopPropagation(); });
+    row.appendChild(input);
+    row.appendChild(add);
+    menu.appendChild(row);
+    menu.appendChild(err);
+  }
+
+  // The per-message react control. For a source with a fixed quick set (Messenger, a text, Slack, LinkedIn)
+  // the icon opens a small menu of the six quick reactions; picking one POSTs it, and the extension mirrors
+  // it (into the source, dry-run until confirmed). For a source that takes any single emoji (Gmail) it opens
+  // a free emoji input instead. Any other source is greyed with its reason before this is reached. Mirrors
+  // overflowMenu's open/outside-click close.
   function reactionPicker(m) {
     const wrap = el("div", "bento-overflow bento-msg__react");
     const btn = cardIcon(svgIcon("react"), "React", null);
@@ -532,7 +576,9 @@
     function onDocClick() { close(); }
     function close() { menu.hidden = true; document.removeEventListener("click", onDocClick); }
     const smid = bareMessageId(m);
-    BENTO_REACTIONS[m.source].forEach(function (emoji) {
+    if (!BENTO_REACTIONS[m.source] && bentoReactionSet(m.source) === "any") {
+      anyEmojiMenu(m, menu, close);
+    } else BENTO_REACTIONS[m.source].forEach(function (emoji) {
       const mi = el("button", "bento-overflow__item bento-react__emoji");
       mi.type = "button";
       mi.setAttribute("aria-label", "React " + emoji);
@@ -636,11 +682,11 @@
       starred ? "Starred" : "Star", function () {
         if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
       }));
-    // React where the source declares the action AND Bento has a quick-emoji set for it: the picker needs
-    // that set, and only the chat sources carry one (Gmail declares react native but reacts through its own
-    // UI, with no Bento picker -- so the button stays hidden for it, as before #10/S10). A bubble Bento
-    // can't yet react to (a list preview) is greyed with its reason (bentoControlReason, runtime).
-    if (bentoCapability(m.source, "react").tier !== "n/a" && BENTO_REACTIONS[m.source]) {
+    // React where the source declares the action AND Bento can offer a picker for it: either a fixed quick
+    // set (the chat sources) or a free single-emoji input where the source takes any emoji (Gmail, reaction_set
+    // "any"). A source that declares react native but offers neither stays hidden. A bubble Bento can't yet
+    // react to (a list preview) is greyed with its reason (bentoControlReason, runtime).
+    if (bentoCapability(m.source, "react").tier !== "n/a" && bentoReactsHere(m.source)) {
       const noReact = bentoControlReason(m.source, "react", m.message_id);
       right.appendChild(noReact
         ? greyedIcon("react", "React", noReact)

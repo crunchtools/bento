@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, _setSources } = require("../../web/static/app.js");
+const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, isSingleEmoji, _setSources } = require("../../web/static/app.js");
 
 // The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
@@ -15,7 +15,7 @@ const EDIT = "editing or unsending a sent message isn't supported";
 const SENDATT = "sending attachments isn't supported yet";
 const MUTE = "muting a conversation isn't an action here";
 const BENTO_SOURCES_FIXTURE = {
-  gmail: { id: "gmail", label: "Gmail", requires_picker: false, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  gmail: { id: "gmail", label: "Gmail", requires_picker: false, picker_new_from_search: false, reaction_set: "any", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
   slack: { id: "slack", label: "Slack", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "bento", unarchive: "bento", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "n/a", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Slack has no report-spam", delete: "a Slack message can't be deleted at the source", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
   messages: { id: "messages", label: "Google Messages", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "bento", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Google Messages has no report-spam", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
   messenger: { id: "messenger", label: "Messenger", requires_picker: true, picker_new_from_search: true, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "Messenger has no labels or folders", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: true },
@@ -399,6 +399,8 @@ global.el = function (tag, className, text) { const n = makeNode(tag); if (class
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
 global.bentoCapability = capability;          // real declaration lookup the toolbar/cards read (S10/D2)
+global.bentoReactionSet = reactionSet;        // real declaration lookup the react picker reads (any-emoji sources)
+global.bentoIsSingleEmoji = isSingleEmoji;    // real validator the any-emoji input uses (mirrors emoji.py)
 global.bentoControlReason = controlReason;
 global.bentoMirrorOn = mirrorOn;
 global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
@@ -425,16 +427,86 @@ global.bentoSendTrouble = sendTrouble; // real helper under test (shared failed-
 const { textSendsToShow, textSendBubble, queueText } = require("../../web/static/app-texts.js");
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
-test("thread card: the React button is hidden for Gmail -- react is native but there is no web picker (a2850/#140)", () => {
-  // Gmail declares react native (it reacts through its own Add-reaction button via the extension, add-only),
-  // but has no entry in app-thread's BENTO_REACTIONS quick set. The card must hide the button WITHOUT throwing:
-  // #140 briefly gated react on the capability tier alone, so reactionPicker ran for Gmail and BENTO_REACTIONS
-  // ["gmail"].forEach threw, blanking the whole detail view. The gate also needs a quick-emoji set.
+test("thread card (Gmail): React opens a free emoji input, not the quick six (a2850/B7)", () => {
+  // Gmail takes any single emoji (reaction_set "any"), so the card shows React and its menu is a free emoji
+  // input rather than a fixed set. #140 had briefly hidden it because reactionPicker threw with no quick set;
+  // the picker now branches on the any-emoji set, so the button is back for Gmail B7 without throwing.
   let card;
   assert.doesNotThrow(() => {
-    card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
+    card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com",
+      message_id: "gmail:M1" }, true, false);
   });
-  assert.equal(buttonNamed(card, "React"), undefined);
+  const react = buttonNamed(card, "React");
+  assert.ok(react && !react.disabled, "React is offered for Gmail");
+  // The menu is the free input, not a quick-six emoji button.
+  assert.ok(walkNodes(card).some((n) => n.tagName === "input" && (n.className || "").indexOf("bento-react__anyinput") >= 0),
+    "a free emoji input is offered");
+  assert.equal(allButtons(card).filter((b) => (b.className || "").indexOf("bento-react__emoji") >= 0).length, 0,
+    "no fixed quick-six buttons for an any-emoji source");
+});
+
+test("thread card (Gmail): typing an emoji POSTs an add, a non-emoji is refused inline (a2850/B7)", () => {
+  const saved = { post: global.postJSON, ct: global.currentThread, toast: global.showToast, dc: global.detailContent,
+    vm: global.viewMode, ta: global.textArea, add: global.bentoAddReaction, rm: global.bentoRemoveReaction, mine: global.bentoReactionIsMine };
+  const posts = [];
+  global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
+  global.showToast = () => null;
+  global.textArea = null; // sendReaction redraws before POSTing; with no messages renderDetailBody returns at once
+  global.detailContent = makeNode("div");
+  global.viewMode = "full";
+  global.bentoAddReaction = addReaction;
+  global.bentoRemoveReaction = removeReaction;
+  global.bentoReactionIsMine = reactionIsMine;
+  global.currentThread = { thread_id: "gmail:t1", source: "gmail", account: "", messages: [] };
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", message_id: "gmail:M1" }, true, false);
+  const input = walkNodes(card).find((n) => n.tagName === "input" && (n.className || "").indexOf("bento-react__anyinput") >= 0);
+  const add = allButtons(card).find((b) => (b.className || "").indexOf("bento-react__anyadd") >= 0);
+  const err = walkNodes(card).find((n) => (n.className || "").indexOf("bento-react__anyerr") >= 0);
+  // A bare arrow is not a single emoji: refused inline, nothing POSTed.
+  input.value = "→"; // "→"
+  add.click();
+  assert.equal(posts.length, 0);
+  assert.equal(err.hidden, false);
+  // A real emoji POSTs an add (remove:false) to the shared react endpoint.
+  input.value = "✅"; // "✅"
+  add.click();
+  assert.deepEqual(posts.map((p) => [p.url, p.body.source_message_id, p.body.emoji, p.body.remove]),
+    [["/api/messenger/react", "M1", "✅", false]]);
+  // The Enter key submits the same way the Add button does.
+  input.value = "\u{1F389}"; // 🎉
+  input._listeners.keydown({ key: "Enter", stopPropagation() {}, preventDefault() {} });
+  assert.deepEqual(posts.map((p) => p.body.emoji), ["✅", "\u{1F389}"]);
+  Object.assign(global, { postJSON: saved.post, currentThread: saved.ct, showToast: saved.toast,
+    detailContent: saved.dc, viewMode: saved.vm, textArea: saved.ta, bentoAddReaction: saved.add,
+    bentoRemoveReaction: saved.rm, bentoReactionIsMine: saved.mine });
+});
+
+test("reactionSet: Gmail is the any-emoji source; a quick-set source and the unknown are ''", () => {
+  assert.equal(reactionSet("gmail"), "any");
+  assert.equal(reactionSet("slack"), "");
+  assert.equal(reactionSet("nope"), "");
+});
+
+test("isSingleEmoji: a presentation emoji or a VS16'd symbol passes; bare symbols, words, trailing text and non-strings fail", () => {
+  for (const ok of ["✅", "\u{1F44D}", "\u{1F389}", "➡️", "☀️", "\u{1F44D}\u{1F3FD}"]) assert.equal(isSingleEmoji(ok), true, ok);
+  // Bare symbols, words, an emoji with trailing text, two emoji, and non-strings all fail.
+  for (const no of ["→", "☀", "➡", "hi", "\u{1F600}hello", "\u{1F44D}\u{1F44D}", "", "  ", 5, null, undefined]) {
+    assert.equal(isSingleEmoji(no), false, String(no));
+  }
+});
+
+test("isSingleEmoji: with no Intl.Segmenter, the anchored pattern still passes one emoji and rejects trailing text", () => {
+  const real = Intl.Segmenter;
+  try {
+    Intl.Segmenter = undefined; // force the fallback branch (gatehouse #151)
+    assert.equal(isSingleEmoji("\u{1F44D}"), true);
+    assert.equal(isSingleEmoji("➡️"), true);
+    assert.equal(isSingleEmoji("\u{1F600}hello"), false); // trailing text refused by the end anchor, not Segmenter
+    assert.equal(isSingleEmoji("\u{1F44D}\u{1F44D}"), false);
+    assert.equal(isSingleEmoji("→"), false);
+  } finally {
+    Intl.Segmenter = real;
+  }
 });
 
 test("thread card: a Messenger video is a still under a play badge that opens in Messenger, once (a2795 media)", () => {
