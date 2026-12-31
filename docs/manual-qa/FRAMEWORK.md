@@ -43,6 +43,8 @@ five platforms, at 10 of 10 each.
 - **E1 — Send an attachment.**
 - **E2 — Platform forward.** The platform's own forward, keeping what it adds
   (attachments, the forwarded-message header, the platform's forwarded label).
+  Where a driver implements it, it replaces Bento forward behind the same Forward
+  control; B6 then passes through it.
 - **E3 — Star/unstar** (Gmail).
 - **E4 — Save a draft** (Gmail).
 - **E5 — Delete.**
