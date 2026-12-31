@@ -60,7 +60,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Bento shows it unread, then read once you've read it in Google Messages.
 
 ### GM-07: Pairing is never broken
-**Action:** none
+**Action:** trust
 
 1. Use Bento normally for an hour with your one Google Messages tab open.
 2. Check your phone's Device pairing list and the tab.
@@ -159,14 +159,14 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Older messages load in order, with no gaps or repeats.
 
 ### GM-20: Open in Google Messages
-**Action:** none
+**Action:** trust
 
 1. In a Bento thread, use Open in Google Messages.
 
 **Pass when:** Your existing messages.google.com tab switches to that exact conversation; no second tab opens.
 
 ### GM-21: Controls are honest
-**Action:** none
+**Action:** trust
 
 1. Hover every toolbar button on a Google Messages thread.
 
@@ -180,7 +180,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Spam conversations show only in Spam, never in the inbox; blocked numbers don't surface.
 
 ### GM-23: Phone numbers and text never logged
-**Action:** none
+**Action:** trust
 
 1. After a session, read Bento's server log and the extension's diagnostics.
 

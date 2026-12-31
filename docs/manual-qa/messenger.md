@@ -142,7 +142,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** History goes back months with no gaps.
 
 ### MS-18: Open in Messenger
-**Action:** none
+**Action:** trust
 
 1. In a Bento thread, use Open in Messenger.
 
@@ -172,7 +172,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Requests show there and nowhere else.
 
 ### MS-23: Controls are honest
-**Action:** none
+**Action:** trust
 
 1. Hover every toolbar button on a Messenger thread.
 

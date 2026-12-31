@@ -152,14 +152,14 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Older messages load in order, with no gaps or repeats.
 
 ### LI-19: Open in LinkedIn
-**Action:** none
+**Action:** trust
 
 1. In a Bento thread, use Open in LinkedIn.
 
 **Pass when:** LinkedIn opens on that exact conversation.
 
 ### LI-20: Controls are honest
-**Action:** none
+**Action:** trust
 
 1. Hover every toolbar button on a LinkedIn thread.
 
@@ -187,7 +187,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** They show as what they are, never as a message from a person and never as unread noise.
 
 ### LI-24: Names and text never logged
-**Action:** none
+**Action:** trust
 
 1. After a session, read Bento's server log and the extension's diagnostics.
 

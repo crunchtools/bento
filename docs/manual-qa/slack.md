@@ -150,14 +150,14 @@ Cases marked **write** send something or change something in the account.
 ## Edge cases (weight 1)
 
 ### SL-19: Open in Slack
-**Action:** none
+**Action:** trust
 
 1. In a Bento thread, use Open in Slack.
 
 **Pass when:** Slack opens on that exact conversation (and thread, for a reply).
 
 ### SL-20: Controls are honest
-**Action:** none
+**Action:** trust
 
 1. Hover every toolbar button on a Slack thread.
 
@@ -192,7 +192,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** They show as what they are, never as a DM from a person and never as unread noise.
 
 ### SL-25: Message text never logged
-**Action:** none
+**Action:** trust
 
 1. After a session, read Bento's server log and the extension's diagnostics.
 

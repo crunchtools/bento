@@ -148,7 +148,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Each attachment shows with its name and opens or downloads correctly.
 
 ### GL-19: Open in Gmail
-**Action:** none
+**Action:** trust
 
 1. In a Bento thread, use Open in Gmail.
 
@@ -176,7 +176,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** Each mail sits in the same tab as in Gmail.
 
 ### GL-23: Controls are honest
-**Action:** none
+**Action:** trust
 
 1. Hover every toolbar button on a Gmail thread.
 
@@ -190,7 +190,7 @@ Cases marked **write** send something or change something in the account.
 **Pass when:** It returns to the inbox in Gmail and Bento.
 
 ### GL-25: Message text and addresses never logged
-**Action:** none
+**Action:** trust
 
 1. After a session, read Bento's server log and the extension's diagnostics.
 
