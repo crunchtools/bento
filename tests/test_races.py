@@ -393,8 +393,15 @@ def test_a_row_from_before_a_read_mark_does_not_undo_it(store: Store, source: st
     store.upsert_messages(account, [_seen(source, unread=True)])
     assert _one(store, "SELECT MAX(unread) FROM messages") == 0
     _landed_long_ago(store)
-    store.upsert_messages(account, [_seen(source, unread=True)])  # marked unread there since
-    assert _one(store, "SELECT MAX(unread) FROM messages") == 1
+    store.upsert_messages(account, [_seen(source, unread=True)])  # the list row still shows unread
+    # Gmail/Messages/LinkedIn trust the site once a read has landed, so a later unread is a genuine re-mark.
+    # Messenger does NOT: its Chats list keeps a chat's SUMMARY row ("L") bold even after a mark-read mirror has
+    # landed (a2873), so an unchanged-preview re-light is a stale list state, not a fresh unread -- the read holds.
+    assert _one(store, "SELECT MAX(unread) FROM messages") == (0 if source == "messenger" else 1)
+    if source == "messenger":
+        # Only a genuinely newer line (a changed preview) re-lights it: the read held the line it was made on.
+        store.upsert_messages(account, [_seen(source, unread=True, line="are you there?")])
+        assert _one(store, "SELECT MAX(unread) FROM messages") == 1
 
 
 @pytest.mark.parametrize("source", ["messages", "linkedin"])

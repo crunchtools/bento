@@ -444,6 +444,7 @@ class MessagesMixin(_Base):
             misfiled = self._misfiled_messages_threads_locked(account, messages)
             own_texts = self._own_text_threads_locked(messages, text_self_name) if text_self_name else set()
             marked = self._read_marks_to_keep_locked()
+            summary_reads = self._messenger_summary_reads_to_keep_locked()
             clicked = self._own_reactions_on_their_way_locked()
             stored = 0
             for message in messages:
@@ -628,13 +629,25 @@ class MessagesMixin(_Base):
                     spoke.add(thread_id)
                 if self_msg:
                     unread = 1 if surfaces else int(existing["unread"]) if existing is not None else 0
-                elif (
-                    existing is not None
-                    and thread_id in marked
-                    and (not (message.source_message_id or "").startswith("L") or snippet == str(existing["snippet"]))
+                elif existing is not None and (
+                    # What was read may be older than a mark he just made in Bento, so a message Bento already holds
+                    # keeps its mark. A list ("L") row stands for the latest line, so only while it is still that line.
+                    (
+                        thread_id in marked
+                        and (
+                            not (message.source_message_id or "").startswith("L")
+                            or self._summary_row_stands_for_read_line(message, ts_utc, snippet, existing)
+                        )
+                    )
+                    # a2873: Messenger's Chats list keeps a group chat's SUMMARY ("L") row bold even after a mark-read
+                    # mirror has landed, so once that read falls out of `marked` the next scrape would re-light it --
+                    # the thread's one remaining unread row. A landed Bento read still holds the L row read for the
+                    # line it was made on, until a genuinely newer line arrives or Scott marks the chat unread again.
+                    or (
+                        thread_id in summary_reads
+                        and self._summary_row_stands_for_read_line(message, ts_utc, snippet, existing)
+                    )
                 ):
-                    # What was read may be older than a mark he just made in Bento, so a message Bento already
-                    # holds keeps its mark. A list row stands for the latest line, so only while that is the same.
                     unread = int(existing["unread"])
                 else:
                     unread = self._unread_locked(message, existing, thread_id, from_address, snippet)
@@ -808,6 +821,34 @@ class MessagesMixin(_Base):
         only_here = {str(row["thread_id"]) for row in latest if str(row["state"]) == "local"}
         gmail = {tid for tid in self._mid_change_locked("read", "unread") if tid.startswith("gmail:")}
         return only_here | gmail | self._mid_change_locked("read", "unread", landed=False)
+
+    def _messenger_summary_reads_to_keep_locked(self) -> set[str]:
+        """Messenger threads whose latest read/unread mark in Bento is a READ, landed or not (a2873). Unlike a
+        bubble, a Messenger chat's list SUMMARY row ("L", one per conversation) stays bold on Messenger's own Chats
+        list even after a mark-read mirror has applied; once that read has landed the thread drops out of
+        ``_read_marks_to_keep_locked`` and the next list scrape re-lights the L row -- the thread's one remaining
+        unread row. Keeping the thread here holds that L row read (the caller bounds it to an unchanged preview, and
+        never applies it to a bubble) until a genuinely newer line arrives or Scott marks the chat unread again. The
+        caller holds the lock."""
+        latest = self._conn.execute(
+            "SELECT thread_id, action, MAX(id) FROM actions WHERE action IN ('read', 'unread')"
+            " AND state != 'undone' AND thread_id LIKE 'messenger:%' GROUP BY thread_id"
+        )
+        return {str(row["thread_id"]) for row in latest if str(row["action"]) == "read"}
+
+    def _summary_row_stands_for_read_line(
+        self, message: IngestMessage, ts_utc: str, snippet: str, existing: sqlite3.Row
+    ) -> bool:
+        """True when a list ("L") summary scrape still stands for the exact line a Bento read was made on, so that
+        read keeps the row read rather than the scrape re-lighting it. Only an "L" row is a summary; a real message
+        is its own line. The preview must be unchanged AND the line no newer than the stored one: a genuinely newer
+        line -- a changed preview, or a later timestamp even when the text repeats (a short reply or the same emoji
+        sent again) -- re-lights the thread (a2873 / gatehouse r5111657554). When neither side carries a comparable
+        time, the unchanged preview alone holds it. The caller holds the lock."""
+        if not (message.source_message_id or "").startswith("L") or snippet != str(existing["snippet"]):
+            return False
+        new, stored = _ts_seconds(ts_utc), _ts_seconds(str(existing["ts_utc"]))
+        return new is None or stored is None or new <= stored
 
     def _own_reactions_on_their_way_locked(self) -> dict[str, list[tuple[str, bool]]]:
         """Scott's own reactions a read may be too old to show: message id -> [(emoji, taken off)]. The caller

@@ -7,6 +7,10 @@ user's side (constitution R1).
 
 ## [Unreleased]
 
+### Fixed
+
+- A Messenger group chat you have read no longer springs back to unread. Messenger keeps a chat's row bold on its own Chats list even after you mark it read, so Bento's background refresh kept re-lighting the chat's summary row — the one unread row left once its messages were all read — and the chat stayed bold in Bento. Bento now keeps a chat you read in Bento read across refreshes, until a genuinely newer message arrives or you mark it unread yourself.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added
