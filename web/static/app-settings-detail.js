@@ -43,9 +43,11 @@
           bentoSourceDescriptors = (data && data.sources) || [];
           return bentoSourceDescriptors;
         });
-    return all
-      .then(function (list) { return (list || []).filter(function (d) { return d.id === driver; })[0] || null; })
-      .catch(function (err) { console.warn("Bento: /api/sources fetch failed", err); return null; });
+    // Let a fetch failure propagate so the caller can show an unavailable state, instead of swallowing
+    // it to null (which would read as "this source has no toggle" and leave the user no reason why).
+    return all.then(function (list) {
+      return (list || []).filter(function (d) { return d.id === driver; })[0] || null;
+    });
   }
 
   // The per-driver "mirror archive & read" toggle, for any source whose descriptor declares a
@@ -499,9 +501,15 @@
     // the descriptor fetch resolves (Gmail's own @-label block above is untouched).
     const mirrorAnchor = el("div");
     accountDetailForm.appendChild(mirrorAnchor);
-    loadSourceDescriptor(account.driver || account.kind).then(function (descriptor) {
-      renderMirrorToggle(mirrorAnchor, descriptor, account, status);
-    });
+    loadSourceDescriptor(account.driver || account.kind)
+      .then(function (descriptor) { renderMirrorToggle(mirrorAnchor, descriptor, account, status); })
+      .catch(function (err) {
+        console.warn("Bento: /api/sources fetch failed", err);
+        mirrorAnchor.textContent = "";
+        mirrorAnchor.appendChild(
+          el("p", "bento-field__hint", "Mirror settings unavailable — couldn't load source descriptors."),
+        );
+      });
 
     // --- Actions: Resync now ---
     const actSet = el("fieldset", "bento-fieldset");
