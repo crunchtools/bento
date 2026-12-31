@@ -390,6 +390,9 @@ class ActionsMixin(_Base):
     def _actions_pending_accounts(self) -> Response:
         """The accounts that have queued actions, without marking any sent -- so the extension
         opens a background tab only for accounts that actually need mirroring."""
+        # A source snooze that ran out is unarchived at the source here, on the extension's frequent poll.
+        for tid in self._store.due_source_snoozes():
+            self._store.perform_action("unarchive", tid, actor="snooze")
         return _json(200, {"accounts": self._store.accounts_with_pending_actions()})
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response:

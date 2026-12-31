@@ -952,10 +952,14 @@ class ThreadsMixin(_Base):
         if not isinstance(raw_ids, list) or not isinstance(until, str):
             return _json(400, {"error": "thread_ids and until are required"}, origin)
         thread_ids = [t for t in raw_ids if isinstance(t, str)]
-        if until:
-            done = sum(1 for tid in thread_ids if self._store.snooze_thread(tid, until))
-        else:
-            done = sum(1 for tid in thread_ids if self._store.unsnooze_thread(tid))
+        done = 0
+        for tid in thread_ids:
+            if not (self._store.snooze_thread(tid, until) if until else self._store.unsnooze_thread(tid)):
+                continue
+            done += 1
+            # Every snooze uses the platform's own archive, and waking it its unarchive (Scott). Gmail snoozes natively.
+            if self._store._gmail_thread_id(tid) is None:
+                self._store.perform_action("archive" if until else "unarchive", tid, actor="snooze")
         log.info("snooze until=%r applied to %d thread(s)", until, done)
         if done:
             self._sync.poke()  # wake the parked extension long-poll to mirror it in Gmail promptly

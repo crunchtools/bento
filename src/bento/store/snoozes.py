@@ -119,6 +119,20 @@ class SnoozesMixin(_Base):
             ),
         )
 
+    def due_source_snoozes(self) -> list[str]:
+        """The non-Gmail threads whose snooze has run out and that a snooze archived at the source: their snooze is
+        dropped here and the caller unarchives them there, so they come back to the inbox on the platform as well as
+        in Bento (Scott: every snooze uses the platform's own archive). Gmail wakes its own snoozes."""
+        with self._tx():
+            rows = self._conn.execute(
+                "SELECT s.thread_id FROM snoozes s WHERE s.until <= strftime('%Y-%m-%dT%H:%M:%S', 'now')"
+                " AND s.thread_id NOT LIKE 'gmail:%' AND EXISTS (SELECT 1 FROM actions a WHERE a.thread_id = s.thread_id"
+                " AND a.actor = 'snooze' AND a.action = 'archive' AND a.created_at >= s.created_at)"
+            ).fetchall()
+            due = [str(r["thread_id"]) for r in rows]
+            self._conn.executemany("DELETE FROM snoozes WHERE thread_id = ?", [(t,) for t in due])
+        return due
+
     def list_snoozed_threads(self, accounts: list[str], limit: int = 200) -> list[ThreadRow]:
         """The Snoozed folder: threads of ``accounts`` snoozed and not yet due, newest first."""
         if not accounts:
