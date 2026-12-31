@@ -335,6 +335,13 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/inbox.py"
+pattern = "bring_back_messenger_places"
+justification = "bring_back_messenger_places: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
 pattern = "search_threads"
 justification = "search_threads: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
@@ -533,6 +540,13 @@ check = "DB002-unsafe_sql_construction"
 path = "src/bento/store/inbox.py"
 pattern = "reconcile_messenger_inbox"
 justification = "reconcile_messenger_inbox: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the victim ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "bring_back_messenger_places"
+justification = "bring_back_messenger_places: the SQL is a fixed fragment; column names are hardcoded and every value (account, the seen thread ids, the brought-back ids) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]

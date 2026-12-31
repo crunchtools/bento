@@ -853,8 +853,6 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
       env.restore(startTop);
       return { convs: convs, steps: steps, restored: true, complete: !!complete };
     }
-    env.harvest();
-    absorb();
     function step() {
       if (env.focused()) return finish(false);
       if (steps >= max || (env.superseded && env.superseded())) return finish(false); // a newer pass took over
@@ -867,7 +865,17 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
         return step();
       });
     }
-    return step();
+    function begin() {
+      env.harvest();
+      absorb();
+      return step();
+    }
+    // Start at the newest row so the drawn set is a top-contiguous prefix of the recency-ordered list: then
+    // every conversation NOT drawn is older than the oldest drawn row, which is what makes the walk's removal
+    // floor trustworthy (a2884). Settle once so the top window renders before the first harvest. Guarded, so a
+    // fake env without toTop (the unit tests) walks from wherever it starts, unchanged.
+    if (env.toTop) { env.toTop(); return env.settle().then(begin); }
+    return begin();
   });
 }
 
@@ -2034,7 +2042,10 @@ function bentoMsgrReactionItem(menu, emoji) {
       for (var j = 0; j < spans.length; j++) {
         if (text(spans[j]) === "Unread message:") { unread = true; break; }
       }
-      out.push({ cid: cid, unread: unread });
+      // whenText + pinned so the walk can compute its deep removal floor (bentoMsgrRemovalFloor): the oldest
+      // drawn row's time bounds the authoritative sweep so it reaches chats deleted below the recent window
+      // without a wrong removal of a virtualised row (a2884). A pin sits out of recency order -> excluded there.
+      out.push({ cid: cid, unread: unread, whenText: whenText(scope), pinned: rowPinned(row, links[i]) });
     }
     return out;
   }
@@ -2059,19 +2070,22 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (superseded) env.superseded = superseded; // stop enumerating if a newer pass has started (M22)
     return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
       backfillCatalog = r.convs;
-      // Authoritative Messenger inbox sweep (a2795 A01): the COMPLETE set of conversation ids a NATURALLY-finished
-      // list walk enumerated. The server drops from the inbox any Messenger thread not in it (archived or moved to
-      // Requests on Messenger's side), under its own guards -- a per-account high-water mark that refuses a walk
-      // below the largest ever accepted minus a margin (so a half-rendered or second-tab partial walk can't empty
-      // the inbox, across tabs and reloads), plus never an unread, recently-active or recently-actioned thread. The
-      // client only sends a walk that reached the bottom on its own and holds at least a floor of chats; the
-      // cross-tab shrink guard lives on the server, which a per-tab counter here could not do.
+      // Authoritative Messenger placement read (a2795 A01, a2884): the conversation ids this walk enumerated.
+      // The server brings back any archived chat now back in Chats, then drops any inbox thread the walk did not
+      // see (gone at the source), under its own guards. ``floor`` is the walk's deepest drawn instant (the oldest
+      // drawn row, rounded up), so the server sweeps only what the walk covered: a deep walk reaches a chat deleted
+      // below the recent window, and a partial walk removes nothing below where it reached. Sent only when the walk
+      // held at least a floor of chats AND either reached the bottom or has a usable floor; without a floor the
+      // server falls back to its conservative two-walk gate.
       var cids = r.convs.map(function (c) { return c.cid; }).filter(Boolean);
-      if (r.complete && r.convs.length >= INBOX_SWEEP_MIN) {
-        chrome.runtime.sendMessage(
-          { type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger", authoritative_threads: cids },
-          function () { void chrome.runtime.lastError; }
-        );
+      var floor = bentoMsgrRemovalFloor(r.convs, new Date());
+      if (r.convs.length >= INBOX_SWEEP_MIN && (r.complete || floor !== null)) {
+        var payload = {
+          type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger",
+          authoritative_threads: cids, complete: r.complete
+        };
+        if (floor !== null) payload.floor = floor;
+        chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
       }
       return r.convs;
     });
@@ -2095,6 +2109,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     // throttled background tab still waits ~900ms of real time, not a clamped minute (a2795 M22).
     env.settle = function () { return bgTick(LIST_WALK_SETTLE_MS); };
     env.visibleConvs = visibleConvs;
+    // Jump to the newest row before the walk, so its drawn set is a top-contiguous prefix and its removal floor
+    // can be trusted (a2884); scrollRowIntoView uses the same reset-to-top before a downward scan.
+    env.toTop = function () { if (el) el.scrollTop = 0; };
     return env;
   }
 

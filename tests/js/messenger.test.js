@@ -1021,6 +1021,37 @@ test("listWalk: carries each conversation's unread flag and does nothing while S
   assert.deepEqual(r2, { convs: [], steps: 0, restored: false, complete: false });
 });
 
+test("listWalk: resets to the top and carries each row's whenText, so the removal floor is trustworthy (a2884)", async () => {
+  // Parked mid-list (pos 2): without toTop the walk would miss the two newest rows above it and floor on a row
+  // that is not actually the oldest drawn. toTop jumps to the newest row first, so the drawn set is a
+  // top-contiguous prefix; every row's whenText survives so bentoMsgrRemovalFloor can read the oldest.
+  const rows = [
+    { cid: "c0", whenText: "2m" },
+    { cid: "c1", whenText: "1h" },
+    { cid: "c2", whenText: "Dec 3" },
+    { cid: "c3", whenText: "Nov 1" },
+  ];
+  const s = { pos: 2, top: 500, topped: false };
+  const env = {
+    hasContainer: () => true,
+    focused: () => false,
+    scrollTop: () => s.top,
+    restore: (t) => { s.top = t; },
+    scrollDown: () => { s.pos += 2; },
+    harvest: () => {},
+    visibleConvs: () => rows.slice(s.pos, s.pos + 2),
+    settle: () => Promise.resolve(),
+    toTop: () => { s.topped = true; s.pos = 0; s.top = 0; },
+  };
+  const r = await listWalk(env, 20);
+  assert.equal(s.topped, true); // jumped to the newest row before reading
+  assert.deepEqual(r.convs.map((c) => c.cid), ["c0", "c1", "c2", "c3"]); // the top rows a mid-list park would miss
+  assert.deepEqual(r.convs.map((c) => c.whenText), ["2m", "1h", "Dec 3", "Nov 1"]);
+  assert.equal(r.complete, true);
+  assert.equal(s.top, 500); // Scott's scroll position restored
+  assert.equal(removalFloor(r.convs, NOW), nextLocalMidnight(parseWhen("Nov 1", NOW))); // floors on the oldest drawn
+});
+
 test("listWalk: a walk cut short by the step cap is not marked complete (a2795 A01)", async () => {
   // More rows than the cap can reach: the walk stops on maxSteps, not on a natural bottom, so it must NOT
   // be trusted as the whole list -- complete stays false so the sweep never runs off a partial walk.
