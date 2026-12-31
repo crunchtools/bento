@@ -1,7 +1,8 @@
 "use strict";
 
-// Unit tests for the worker's choice of Gmail tab per account (extension/chrome/tabpick.js). With
-// two tabs open on one account, a stale tab that answers WHOAMI first must not win over a live one.
+// Unit tests for tabpick.js, the pure tie-break the worker's tabsByAccount uses to choose among tabs that
+// share an account (or a URL key): with two tabs open on one account, a stale tab that answers WHOAMI first
+// must not win over a live one. URL-keyed routing itself lives in background.js (see background.test.js).
 
 const test = require("node:test");
 const assert = require("node:assert/strict");

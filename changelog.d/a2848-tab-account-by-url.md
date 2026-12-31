@@ -1,0 +1,2 @@
+Changed
+The extension now ties each open Gmail or Slack tab to its account by the page URL that account syncs from, so two Gmail accounts open on two /mail/u/N mailboxes each have their actions and sends routed to their own tab; a tab signed in as a different account than the one stored for that URL is left alone and flagged, and an account whose URL isn't learned yet still resolves through the identity ping.

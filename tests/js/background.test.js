@@ -1,8 +1,9 @@
 "use strict";
 
-// Worker-level test of openGmailTabs (extension/chrome/background.js): the worker is loaded into a
-// node vm with a fake chrome, so the real WHOAMI round trip feeds the real tab picker. Guards the
-// case that stranded every action on one account: two tabs open, the stale one answering first.
+// Worker-level test of tabsByAccount (extension/chrome/background.js): the worker is loaded into a
+// node vm with a fake chrome, so the real WHOAMI round trip feeds the real tab matching. Guards the
+// case that stranded every action on one account (two tabs open, the stale one answering first) and
+// the S5 URL-keyed routing: two accounts on two /mail/u/N URLs each drive their own tab.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -82,35 +83,86 @@ function loadWorker(tabs, replies) {
   return context;
 }
 
-test("openGmailTabs: a live tab wins over a stale one on the same account that answered first", async () => {
+// Fill the worker's /api/accounts cache for a test (the URL-keyed matching reads it), then leave bentoFetch
+// answering nothing else. Gmail's /mail/u/N mailboxes under one documentation host.
+const U0 = "https://mail.google.com/mail/u/0/";
+const U1 = "https://mail.google.com/mail/u/1/";
+async function setAccounts(worker, accounts) {
+  worker.bentoFetch = async (path) => path.startsWith("/api/accounts")
+    ? { ok: true, json: async () => ({ accounts: accounts }) }
+    : { ok: true, json: async () => ({}) };
+  await worker.refreshAccountsCache();
+}
+
+test("tabsByAccount: a live tab wins over a stale one on the same account that answered first", async () => {
   const worker = loadWorker([{ id: 1 }, { id: 2 }], {
     1: { account: "a@example.com", session: false },
     2: { account: "a@example.com", session: true },
   });
-  const byAccount = await worker.openGmailTabs();
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
   assert.equal(byAccount.get("a@example.com"), 2);
 });
 
-test("openGmailTabs: a stale tab is still used when it is the account's only tab", async () => {
+test("tabsByAccount: a stale tab is still used when it is the account's only tab", async () => {
   const worker = loadWorker([{ id: 1 }, { id: 2 }], {
     1: { account: "a@example.com", session: false },
     2: { account: "b@example.com", session: true },
   });
-  const byAccount = await worker.openGmailTabs();
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
   assert.equal(byAccount.get("a@example.com"), 1);
   assert.equal(byAccount.get("b@example.com"), 2);
 });
 
-test("openGmailTabs: a discarded tab or one that never answers is left out", async () => {
+test("tabsByAccount: a discarded tab or one that never answers is left out", async () => {
   const worker = loadWorker([{ id: 1, discarded: true }, { id: 2 }], {
     1: { account: "a@example.com", session: true },
     2: undefined,
   });
-  const byAccount = await worker.openGmailTabs();
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
   assert.equal(byAccount.size, 0);
 });
 
-test("openGmailTabs: tabs that don't answer are counted in the log, with how many are frozen", async () => {
+test("tabsByAccount: two Gmail tabs on different account URLs each resolve to their own account (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 10, url: U0 + "#inbox" }, { id: 11, url: U1 + "#inbox" }], {
+    10: { account: "a@example.com", url_key: U0, session: true },
+    11: { account: "b@example.com", url_key: U1, session: true },
+  });
+  await setAccounts(worker, [
+    { address: "a@example.com", driver: "gmail", url: U0, enabled: true },
+    { address: "b@example.com", driver: "gmail", url: U1, enabled: true },
+  ]);
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
+  assert.equal(byAccount.get("a@example.com"), 10);
+  assert.equal(byAccount.get("b@example.com"), 11);
+});
+
+test("tabsByAccount: a tab signed in as another account at the url is skipped and flagged other (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 12, url: U1 + "#inbox" }], {
+    12: { account: "intruder@example.com", url_key: U1, session: true },
+  });
+  await setAccounts(worker, [{ address: "b@example.com", driver: "gmail", url: U1, enabled: true }]);
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
+  assert.equal(byAccount.has("b@example.com"), false); // never the wrong tab for the stored account
+  assert.equal(worker.signedInOther(U1), true); // flagged for the health report
+});
+
+test("tabsByAccount: an account whose url is not learned yet resolves through the identity ping (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 13, url: U0 + "#inbox" }], {
+    13: { account: "a@example.com", url_key: U0, session: true },
+  });
+  await setAccounts(worker, [{ address: "a@example.com", driver: "gmail", url: "", enabled: true }]);
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.gmail);
+  assert.equal(byAccount.get("a@example.com"), 13);
+});
+
+test("tabsByAccount: a fixed-account driver maps its one account to a live tab (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 14, discarded: true }, { id: 15 }], {});
+  const byAccount = await worker.tabsByAccount(BENTO_DRIVERS.messenger);
+  assert.equal(byAccount.size, 1);
+  assert.equal(byAccount.get("messenger"), 15); // the awake tab, not the discarded one
+});
+
+test("tabsByAccount: tabs that don't answer are counted in the log, with how many are frozen", async () => {
   const diags = [];
   const reads = async (tabs, replies, silent) => {
     const worker = loadWorker(tabs, replies);
@@ -120,13 +172,64 @@ test("openGmailTabs: tabs that don't answer are counted in the log, with how man
       worker.chrome.tabs.sendMessage = (id, message, callback) => { if (id !== silent) tell(id, message, callback); };
       worker.setTimeout = (fn) => workerTimeout(fn, 5);
     }
-    return [...(await worker.openGmailTabs()).values()];
+    return [...(await worker.tabsByAccount(BENTO_DRIVERS.gmail)).values()];
   };
   const mine = { account: "a@example.com", session: true };
   assert.deepEqual(await reads([{ id: 1 }], { 1: mine }), [1]);
   assert.deepEqual(diags, []); // nothing to say when all answer
   assert.deepEqual(await reads([{ id: 1 }, { id: 2, frozen: true }, { id: 3 }], { 1: mine }, 2), [1]);
   assert.deepEqual(diags, [["gmail-tabs", { tabs: 3, tabsQuiet: 2, quietFrozen: 1 }]]);
+});
+
+test("drainSends: two Gmail accounts on two URLs each send through their own tab (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 20, url: U0 }, { id: 21, url: U1 }], {
+    20: { account: "a@example.com", url_key: U0, session: true },
+    21: { account: "b@example.com", url_key: U1, session: true },
+  });
+  const accounts = [
+    { address: "a@example.com", driver: "gmail", url: U0, enabled: true },
+    { address: "b@example.com", driver: "gmail", url: U1, enabled: true },
+  ];
+  const sent = [];
+  worker.sendGmailInTab = async (tabId, draft) => { sent.push([draft.account, tabId]); return { ok: true }; };
+  worker.syncInboxes = () => undefined; // the post-send inbox pull is not under test here
+  worker.bentoFetch = async (path) => {
+    if (path.startsWith("/api/accounts")) return { ok: true, json: async () => ({ accounts: accounts }) };
+    if (path.startsWith("/api/sends/pending-accounts")) {
+      return { ok: true, json: async () => ({ accounts: ["a@example.com", "b@example.com"] }) };
+    }
+    if (path.startsWith("/api/sends/pending")) {
+      const who = decodeURIComponent(path.split("account=")[1]);
+      return { ok: true, json: async () => ({ sends: [{ id: who === "a@example.com" ? 1 : 2, account: who }] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.refreshAccountsCache();
+  await worker.drainSends();
+  assert.deepEqual(sent.sort(), [["a@example.com", 20], ["b@example.com", 21]]);
+});
+
+test("drainActions: two Gmail accounts on two URLs each apply in their own tab (a2848 S5)", async () => {
+  const worker = loadWorker([{ id: 30, url: U0 }, { id: 31, url: U1 }], {
+    30: { account: "a@example.com", url_key: U0, session: true },
+    31: { account: "b@example.com", url_key: U1, session: true },
+  });
+  const accounts = [
+    { address: "a@example.com", driver: "gmail", url: U0, enabled: true },
+    { address: "b@example.com", driver: "gmail", url: U1, enabled: true },
+  ];
+  const applied = [];
+  worker.applyForAccount = async (tabId, address) => { applied.push([address, tabId]); };
+  worker.bentoFetch = async (path) => {
+    if (path.startsWith("/api/accounts")) return { ok: true, json: async () => ({ accounts: accounts }) };
+    if (path.startsWith("/api/actions/pending-accounts")) {
+      return { ok: true, json: async () => ({ accounts: ["a@example.com", "b@example.com"] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.refreshAccountsCache();
+  await worker.drainActions();
+  assert.deepEqual(applied.sort(), [["a@example.com", 30], ["b@example.com", 31]]);
 });
 
 // A worker whose fetch records every request (method, path without the version tag, parsed JSON
@@ -1188,7 +1291,7 @@ test("drainActions: a Slack workspace's marks go to the Slack tab and are report
   const marks = [];
   const { worker } = slackSendWorker({ answer: marker({}, marks) });
   const reports = [];
-  worker.openGmailTabs = () => assert.fail("a Slack account was handed to Gmail");
+  worker.tabsByAccount = () => assert.fail("a Slack account was handed to Gmail");
   worker.bentoFetch = async (url, options) => {
     if (options) { reports.push(...JSON.parse(options.body).results); return { ok: true, json: async () => ({}) }; }
     const body = url.includes("pending-accounts") ? { accounts: ["E0GRID01"] }
@@ -1397,7 +1500,7 @@ test("drainGmailDrafts: writes only where the account's tab is open, and stops a
   const worker = loadWorker([], {});
   const [asked, reports, fetched] = [[], [], []];
   const outcomes = [{ outcome: "" }, { outcome: "saved" }, { outcome: "failed", error: "odd" }, { outcome: "saved" }];
-  worker.openGmailTabs = async () => new Map([["a@example.com", 7]]);
+  worker.tabsByAccount = async () => new Map([["a@example.com", 7]]);
   worker.drainSends = () => assert.fail("a draft copy went near sending");
   worker.bentoFetch = async (url, options) => {
     fetched.push(url);
@@ -1422,7 +1525,7 @@ test("a request Bento refuses is logged by path and status, and folders stop the
   await worker.postFolders("you@example.com", 1, [{ ok: true, folders: { a1: [] } }]);
   assert.deepEqual(asked, ["/api/gmail-folders"]);
   // Two lists refused; then one that comes, whose report is refused.
-  worker.openGmailTabs = async () => new Map([["a@example.com", 7]]);
+  worker.tabsByAccount = async () => new Map([["a@example.com", 7]]);
   await worker.drainGmailDrafts();
   worker.bentoFetch = async (url, options) => (options ? { ok: false, status: 503 } : { ok: true,
     json: async () => (url.includes("accounts") ? { accounts: ["a@example.com"] } : { drafts: [{ id: 1, account: "a@example.com" }] }) });

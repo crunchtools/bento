@@ -111,10 +111,10 @@ test("message bodies are read one batch at a time, and no faster for being asked
 
 test("a round that goes wrong doesn't stop the next one", async () => {
   const w = loadWorker({ actions: [[act(1)]] });
-  const { openGmailTabs } = w.worker;
-  w.worker.openGmailTabs = async () => { throw new Error("no tabs"); };
+  const { tabsByAccount } = w.worker;
+  w.worker.tabsByAccount = async () => { throw new Error("no tabs"); };
   await w.worker.drainActions();
-  w.worker.openGmailTabs = openGmailTabs;
+  w.worker.tabsByAccount = tabsByAccount;
   w.worker.drainActions();
   await settle();
   assert.equal(w.asked.length, 1);
