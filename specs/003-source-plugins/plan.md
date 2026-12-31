@@ -648,12 +648,20 @@ lane and its waits so no seat idles.*
   `tests/js/background.test.js`; D — `E/{content,slack-content,messages-content,
   messenger-content,linkedin-content}.js`, `tests/js/*-page.test.js`. **M** each.
   Waits: S19-wkr on S7; S19-content on S19-wkr **and** S4b-ext.
-- **S20 — Forward and quote-reply on the chat platforms (B6)** (lane D). A reply
-  that targets one message (quote-reply; a thread reply on Slack) and a forward to
-  another conversation, on Slack, Messages, Messenger and LinkedIn. *Files:*
-  `E/{slack,messages,messenger,linkedin}-content.js`, `E/linkedin-actions.js`,
-  `tests/js/*-page.test.js`. **M** Waits: S2 (the `BENTO_BATCH` forward block in
-  B's `E/background.js`) **and** S4b-ext.
+- **S20 — Forward and quote-reply on the chat platforms (B6).** *Quote-reply*
+  (a message-targeted reply) already sends on all four chat drivers — Messages via
+  `reply_to_message_id`, Messenger via `reply_to`, LinkedIn via `quote()`, Slack as
+  a thread reply — and each is already pinned by a page test (Slack's thread
+  composer, Messages' quote bubble, Messenger's Reply on the bubble, LinkedIn
+  quoting the answered message), so S20 adds no quote-reply code.
+  *Forward* is a compose to a conversation the user picks through the S3b recipient
+  picker, sent down the one send path, carrying the source message's text under a
+  `Forwarded from <conversation label>` header line — no native forward dialog, so
+  LinkedIn forwards like the rest, as a new message into the picked conversation.
+  The forward body is built server-side in `_draft_create`/`_threads` (lane A,
+  coordinated with its owner). *Files:* `tests/js/{slack,messages,messenger,
+  linkedin}-page.test.js` (lane D); `S/store/drafts.py`, `S/webserver/_threads.py`
+  (lane A). **M** Waits: S3b (the recipient picker) **and** S4b-ext.
 - **S21 — Gmail reactions (B7)** (lane D). Add react / change / remove on Gmail to
   match the other drivers. *Files:* `E/content.js`, `tests/js/*-page.test.js`.
   **S** Waits: S4b-ext.
