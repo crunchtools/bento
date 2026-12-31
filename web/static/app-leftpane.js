@@ -584,9 +584,19 @@
     }
   }
 
+  // Clicking Inbox, a folder or a label is a list navigation: it must leave any open conversation
+  // behind. Close the detail pane in place and drop the thread out of the hash (replaceState, not
+  // history.back — a nav click goes to the NEW view, not back to the previous list), so the new
+  // selection's list is what shows and the URL no longer names a thread.
+  function leaveThreadForNav() {
+    closeThreadPane();
+    history.replaceState(null, "", listHash());
+  }
+
   function selectAllInboxes() {
     selection = { kind: "allinboxes" };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();
@@ -595,6 +605,7 @@
   function selectFolder(account, folder) {
     selection = { kind: "folder", account: account, folder: folder };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();
@@ -605,6 +616,7 @@
     // history (every conversation ever, Gmail + Slack), not the windowed per-account list.
     selection = { kind: "label", account: account, id: id, path: path || "" };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();

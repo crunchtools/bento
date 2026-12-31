@@ -577,35 +577,26 @@ test("flow 12: Gmail, Slack and Messages share one email-shaped presentation", a
 // sender, date, snippet), the newest opens expanded with its "to …" line and action icons. Clicking a
 // collapsed card expands it. A card with no recipient shows no "to …" line at all (the old "to …"
 // placeholder was the bug Scott saw on channel posts and texts).
-test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no 'to' line", async ({ page }) => {
-  await stabilizeOpenThread(page); // keep a background sync from collapsing the card we expand
+test("flow 16: chat messages all render expanded; a recipient-less card shows no 'to' line (a2890)", async ({ page }) => {
+  await stabilizeOpenThread(page); // keep a background sync from re-rendering mid-assert
   await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
   const cards = page.locator("#detail-content .bento-msg");
   await expect.poll(() => cards.count()).toBe(2);
-  const oldest = cards.first(); // "ping on the thing" -- collapses
-  const newest = cards.last();  // "on it, sending"   -- opens expanded
+  const oldest = cards.first(); // "ping on the thing"
+  const newest = cards.last();  // "on it, sending"
 
-  // The newest card is expanded: its "to …" line and its action icons show, its preview is hidden.
-  await expect(newest).toHaveClass(/is-open/);
-  await expect(newest.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
-  await expect(newest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
-  await expect(newest.locator(".bento-msg__preview")).toBeHidden();
-
-  // The oldest card is collapsed: just the snippet line shows; the "to …" line and the action icons
-  // are hidden, while the avatar, sender and date stay.
-  await expect(oldest).toHaveClass(/is-collapsed/);
-  await expect(oldest.locator(".bento-msg__preview")).toBeVisible();
-  await expect(oldest.locator(".bento-msg__meta")).toBeHidden();
-  await expect(oldest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeHidden();
-  await expect(oldest.locator(".bento-msg__avatar")).toBeVisible();
-  await expect(oldest.locator(".bento-msg__name")).toBeVisible();
-
-  // Clicking the collapsed card's head expands it: its "to …" line and icons appear, preview goes away.
-  await oldest.locator(".bento-msg__head").click();
-  await expect(oldest).toHaveClass(/is-open/);
-  await expect(oldest.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
-  await expect(oldest.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
-  await expect(oldest.locator(".bento-msg__preview")).toBeHidden();
+  // A chat conversation reads as a run of open bubbles: EVERY message is expanded, keyed off the chat
+  // source, not just the newest (email-style collapse of older messages is covered by flow 15's long
+  // Gmail thread). So both cards show their "to …" line and action icons, with no collapsed preview.
+  for (const card of [oldest, newest]) {
+    await expect(card).toHaveClass(/is-open/);
+    await expect(card).not.toHaveClass(/is-collapsed/);
+    await expect(card.locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
+    await expect(card.locator('[aria-label="Star"], [aria-label="Starred"]')).toBeVisible();
+    await expect(card.locator(".bento-msg__preview")).toBeHidden();
+    await expect(card.locator(".bento-msg__avatar")).toBeVisible();
+    await expect(card.locator(".bento-msg__name")).toBeVisible();
+  }
 
   // A recipient-less card (a Slack channel post, recipientHint → "") renders no "to …" line at all,
   // not even expanded -- never the old "to …" placeholder. Back to the list first (we are in the
@@ -622,15 +613,23 @@ test("flow 16: thread cards collapse Gmail-style; a recipient-less card shows no
   await expect(chanCard.locator(".bento-msg__to")).toHaveCount(0); // no "to …" line rendered
 });
 
-// a2793: the same collapse behaviour holds at phone width (~400px), where .bento-msg__right wraps to
-// its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded.
+// a2793: email's collapse behaviour holds at phone width (~400px), where .bento-msg__right wraps to
+// its own line. The collapsed card still hides its "to" line and icons; the newest stays expanded. Run
+// on a Gmail thread -- chat threads render every message expanded now (a2890), so collapse is a mail trait.
 test("flow 17: collapsed cards hold at mobile width", async ({ page }) => {
   await page.setViewportSize({ width: 400, height: 844 });
-  await openThreadMatching(page, /Jparrish|ping on the thing|on it, sending/i);
+  await openList(page);
+  await page.fill("#search-input", "Pagingthread");
+  await page.press("#search-input", "Enter");
+  const longRow = page.locator("li.bento-thread").filter({ hasText: /Pagingthread/i }).first();
+  await expect(longRow).toBeVisible();
+  await longRow.click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   const cards = page.locator("#detail-content .bento-msg");
-  await expect.poll(() => cards.count()).toBe(2);
+  await expect.poll(() => cards.count()).toBe(50); // the newest page of the 55-message thread
+  // The newest (last) card is expanded; the oldest loaded (first) is collapsed, its "to" line and
+  // star icon hidden -- the mobile wrap must not undo the collapse.
   await expect(cards.last()).toHaveClass(/is-open/);
-  await expect(cards.last().locator(".bento-msg__meta .bento-msg__to")).toBeVisible();
   await expect(cards.first()).toHaveClass(/is-collapsed/);
   await expect(cards.first().locator(".bento-msg__meta")).toBeHidden();
   await expect(cards.first().locator('[aria-label="Star"], [aria-label="Starred"]')).toBeHidden();

@@ -520,6 +520,20 @@ test("thread card: a Messenger video is a still under a play badge that opens in
   assert.equal(nodes.filter((n) => n.className === "bento-message__body").length, 0);
 });
 
+test("thread card: a chat message always renders expanded, keyed off the chat predicate not a source name (a2890)", () => {
+  // Prime's chat-log spec: every chat bubble (Slack/Messages/Messenger/LinkedIn) opens expanded, even when the
+  // render asks for collapsed -- only mail collapses older messages to a preview line. Keyed off
+  // bentoIsChatSource so every chat mirror behaves the same, never a single source literal.
+  for (const source of ["slack", "messages", "messenger", "linkedin"]) {
+    const card = renderMessageCard({ source, from_name: "Bo", message_id: source + ":M1" }, false, false);
+    assert.ok((card.className || "").indexOf("is-open") >= 0, source + ": chat card is expanded");
+    assert.ok((card.className || "").indexOf("is-collapsed") < 0, source + ": chat card is not collapsed");
+  }
+  // A mail card still honours the caller: an older Gmail message asked collapsed stays collapsed.
+  const gmail = renderMessageCard({ source: "gmail", from_name: "Al", from_address: "a@x.com", message_id: "gmail:M2" }, false, false);
+  assert.ok((gmail.className || "").indexOf("is-collapsed") >= 0, "an older Gmail card stays collapsed");
+});
+
 test("thread card (Slack): React offers six emoji and Reply is live", () => {
   const card = renderMessageCard({ source: "slack", from_name: "Bob", message_id: "slack:1.2" }, true, false);
   for (const name of ["React", "Reply", "React \u{1F44D}", "React \u2764\uFE0F", "React \u2705"]) {

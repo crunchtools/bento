@@ -677,6 +677,10 @@
   // One message card. Earlier messages in a multi-message thread start collapsed (a single line:
   // sender · snippet · date) and expand on click; the newest stays open.
   function renderMessageCard(m, expanded, summaryMode) {
+    // A chat message (Slack/Messages/Messenger/LinkedIn) always renders expanded: a chat log reads as
+    // a run of open bubbles, not a stack of collapsed preview lines. Keyed off the source predicate,
+    // never a single source literal, so every chat mirror behaves the same (bento#48 is the fuller view).
+    if (bentoIsChatSource(m.source)) expanded = true;
     const card = el("div", "bento-msg" + (expanded ? " is-open" : " is-collapsed"));
 
     const head = el("div", "bento-msg__head");
@@ -1269,9 +1273,10 @@
     }
 
     // One card per message, oldest first (newest at the bottom), drawn the same email shape for every
-    // source: only the newest message stays expanded, the rest collapse to their preview line. Slack's
-    // channel/DM members ride each message's "to …" header line, so there is no separate participants
-    // row above the thread. (A chat-log view that expands the whole history is later work, bento#48.)
+    // source. On mail, only the newest message passed here stays expanded and the rest collapse to a
+    // preview line; a chat conversation overrides that in renderMessageCard and keeps every message
+    // expanded (a2890), reading as a run of bubbles. Slack's channel/DM members ride each message's
+    // "to …" header line, so there is no separate participants row above the thread.
     const summaryMode = viewMode === "summary";
     // Long threads load the newest page; a "Load older" control at the top pages the rest in on
     // demand (older messages collapsed, like Gmail), keeping the reader's scroll position put.
