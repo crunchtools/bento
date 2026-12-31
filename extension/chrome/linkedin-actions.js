@@ -509,9 +509,15 @@ function bentoLiFailures(tried, now) {
     var items = function () { return all(pane(cid), ".msg-thread-actions__dropdown-option").filter(drawn); };
     return until(8 * 1000, function () {
       if (items().length) return true;
-      // LinkedIn fills an open menu when its fade-in starts, and Chrome starts none in a background tab. Say it has.
-      var opened = document.hidden && only(cid, button + "[aria-expanded='true']");
-      if (opened) opened.dispatchEvent(new TransitionEvent("transitionstart", { propertyName: "visibility", bubbles: true }));
+      // LinkedIn fills an open menu only once its fade-in's transition starts, and Chrome starts no transition in a
+      // tab that isn't drawing -- a background tab, or a visible but UNFOCUSED one (a2888 live QE). Whenever the menu
+      // is open but still empty, start it ourselves, on the button and on the dropdown content it fades in.
+      var opened = only(cid, button + "[aria-expanded='true']");
+      if (opened) {
+        [opened, Bento.q(pane(cid), ".artdeco-dropdown__content")].forEach(function (el) {
+          if (el) el.dispatchEvent(new TransitionEvent("transitionstart", { propertyName: "visibility", bubbles: true }));
+        });
+      }
       return false;
     }).then(items);
   }

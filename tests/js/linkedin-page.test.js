@@ -208,9 +208,12 @@ async function openPage(quirks = {}) {
     const inside = [];
     if (drawn && threads[drawn] && quirks.spinmail) inside.push(el("div.msg-spinmail-thread-presenter", {}, [])); // an InMail: no message list, no urns
     else if (drawn && threads[drawn]) inside.push(Object.assign(el("div.msg-s-message-list", {}, drawnOf(drawn).map(bubble)), { scrollHeight: 900, scrollTop: 0, on: { scroll: () => scrolled(drawn, inside.find((e) => "scrollTop" in e).scrollTop) } }));
-    inside.push(form, el("button.msg-thread-actions__control", { "aria-expanded": String(!!page.menuOpen) }, [], { click: () => { page.menuOpen = !page.menuOpen; page.menuFilled = !page.hidden; },
-      transitionstart: (e) => { if (e.propertyName === "visibility" && e.bubbles && page.menuOpen) page.menuFilled = true; } }));
-    if (page.menuOpen && page.menuFilled) inside.push(...menu());
+    // LinkedIn fills the menu only when its fade-in's transition starts; a tab that isn't drawing (hidden, or with
+    // quirks.menuNeedsNudge: visible but unfocused) never starts it on its own and leaves the open menu empty.
+    const fill = (e) => { if (e.propertyName === "visibility" && e.bubbles && page.menuOpen) page.menuFilled = true; };
+    inside.push(form, el("button.msg-thread-actions__control", { "aria-expanded": String(!!page.menuOpen) }, [],
+      { click: () => { page.menuOpen = !page.menuOpen; page.menuFilled = !page.hidden && !quirks.menuNeedsNudge; }, transitionstart: fill }));
+    if (page.menuOpen) inside.push(el("div.artdeco-dropdown__content", {}, page.menuFilled ? menu() : [], { transitionstart: fill }));
     kids.push(el("div.msg-pane", {}, inside));
     // One keyboard for every message: filled on first use, and hidden, not emptied, when it is shut.
     if (page.reactWith && !page.emojis) page.emojis = ["👍", "❤️", "😂"].map((e) => el("li", {}, [el("button", {}, [e], { click: () => { page.reactWith(e)(); page.keyboardOn = ""; } })]));
@@ -781,6 +784,13 @@ test("a kind whose menu has no Delete is archived instead, and says so (a2888)",
   assert.match(r.error, /archived it instead/);
   assert.equal(page.archived["2-ann=="], true);
   assert.deepEqual(page.deleted, []); // there was no Delete to press, so nothing was deleted
+});
+
+test("a visible but unfocused window, its open menu left empty, is nudged so the delete goes through (a2888)", async () => {
+  const page = await openPage({ menuNeedsNudge: true }); // not hidden, but LinkedIn draws no items until the fade-in starts
+  const r = await page.run(act("delete"));
+  assert.equal(r.ok, true); // the nudge now fires whenever the open menu is empty, not only in a hidden tab
+  assert.deepEqual(page.deleted, ["2-ann=="]);
 });
 
 test("an InMail drawn with no message list is still recognised as open and deleted (a2888)", async () => {
