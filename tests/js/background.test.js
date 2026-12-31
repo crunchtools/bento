@@ -11,6 +11,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const EXT = path.join(__dirname, "../../extension/chrome");
+const { BENTO_DRIVERS } = require("../../extension/chrome/drivers.js");
 
 // A worker's timers, cleared once its test is over: some run for a minute, and node waits for every one.
 const pending = new Set();
@@ -1064,6 +1065,25 @@ test("a Slack tab without scripts is given all of them, the reader too, when it 
   worker.requestScrape(true); // by hand, so LinkedIn's history walk isn't started too
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
   assert.deepEqual(put, [manifest.content_scripts.find((c) => c.matches[0].includes("slack")).js]);
+});
+
+test("requestScrape maps each open tab to its driver and injects that driver's scripts (a2848)", () => {
+  // The worker-level dispatch: a scrape poke to a scriptless tab of any source re-injects exactly the
+  // scripts the driver table names for that source -- the integration the driver-table unit tests don't
+  // cover. Each tab's URL is this file's shared TAB_URLS fixture, independent of the driver's own match
+  // pattern (so a wrong match host is still caught) and adding no hostname of its own (constitution P4).
+  const ids = Object.keys(BENTO_DRIVERS);
+  const tabs = ids.map((on, i) => ({ id: i + 1, on, url: TAB_URLS[on] }));
+  const { worker } = tabWorker(tabs);
+  const put = {};
+  worker.chrome.scripting.executeScript = (what) => { put[what.target.tabId] = plain(what.files); };
+  worker.chrome.tabs.sendMessage = (_id, _message, cb) => { // no content script yet: injection must follow
+    worker.chrome.runtime.lastError = { message: "Receiving end does not exist." };
+    if (cb) cb();
+    worker.chrome.runtime.lastError = undefined;
+  };
+  worker.requestScrape(true);
+  tabs.forEach((tab) => assert.deepEqual(put[tab.id], BENTO_DRIVERS[tab.on].scripts, tab.on));
 });
 
 test("Slack mark: a tab open since before an update gets its script back", async () => {

@@ -11,6 +11,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const MANIFEST = path.join(__dirname, "../../extension/chrome/manifest.json");
+const { BENTO_DRIVERS } = require("../../extension/chrome/drivers.js");
 
 function manifest() {
   return JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
@@ -45,4 +46,13 @@ test("manifest registers the background service worker", () => {
   assert.ok(m.background, "manifest has no background section");
   assert.equal(typeof m.background.service_worker, "string");
   assert.ok(m.background.service_worker.length > 0, "background.service_worker is empty");
+});
+
+test("every source the manifest loads scripts into has a driver, and no driver names a host the manifest doesn't", () => {
+  const m = manifest();
+  const idleScripts = (m.content_scripts || []).filter((cs) => cs.world !== "MAIN");
+  const manifestMatches = new Set(idleScripts.flatMap((cs) => cs.matches || []));
+  const driverMatches = new Set(Object.values(BENTO_DRIVERS).map((d) => d.match));
+  assert.deepEqual([...driverMatches].sort(), [...manifestMatches].sort(),
+    "the driver table and the manifest's page-world content_scripts cover different hosts");
 });
