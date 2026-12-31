@@ -68,12 +68,12 @@ function bentoSearchableAccounts(accounts, sources) {
 // The per-source "searching…" strip model from a /api/search/status payload. ONE row per SOURCE (its
 // descriptor label), deduped across accounts of the same kind -- two Slack accounts show one "Slack"
 // row -- in the order the submitted set first names each kind. The ``submitted`` set fixes the row set
-// and its labels up front, so a source that never reports still has a row to settle at the deadline.
-// State folds the per-account states: "running" while any account is queued/running (or not yet in the
-// status payload), "done" once every account of that kind reported done, and "unreachable" once the
-// deadline passed without that -- a source stuck spinning is settled, not left forever. ``found`` sums
-// the hits each kind's accounts reported, so the end state can tell "older matches merged" from none.
-function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline) {
+// up front, so a source that never reports still has a row to settle. State folds the per-account states:
+// "running" while any account is queued/running (or absent from the payload), "done" once every account of
+// that kind reported done, and "unreachable" once the run is over without that -- ``atDeadline``, OR the
+// server called the whole phrase ``phraseDone`` while this source never reported (gatehouse r5111687205).
+// ``found`` sums the hits each kind reported, so the end state can tell "older matches merged" from none.
+function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phraseDone) {
   const map = sources || {};
   const byAccount = {};
   (((statusPayload || {}).accounts) || []).forEach(function (s) {
@@ -99,7 +99,8 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline) {
         allDone = false; // not yet reported into the status payload -> still working
       }
     });
-    const state = allDone ? "done" : (atDeadline ? "unreachable" : "running");
+    const settled = atDeadline || phraseDone;
+    const state = allDone ? "done" : (settled ? "unreachable" : "running");
     return { kind: kind, label: descriptor.label || kind, state: state, found: found };
   });
 }
@@ -139,14 +140,16 @@ async function bentoRunPlatformSearch(opts) {
     try { status = await opts.getStatus(opts.query); } catch (e) { console.warn("Bento: search status poll failed", e && e.name); status = null; }
     if (opts.currentSeq() !== opts.seq) return;
     const atDeadline = (opts.now() - start) >= opts.deadlineMs;
-    const rows = bentoSearchStripRows(opts.submitted, status, opts.sources, atDeadline);
+    const done = !!(status && status.done);
+    // ``done`` settles any source that never reported to "unreachable", so the whole-phrase-done exit below
+    // can't leave a strip row spinning forever when the server stops tracking the query (gatehouse r5111687205).
+    const rows = bentoSearchStripRows(opts.submitted, status, opts.sources, atDeadline, done);
     const totalFound = rows.reduce(function (n, r) { return n + (r.found || 0); }, 0);
     if (totalFound > mergedFound) {
       mergedFound = totalFound;
       await opts.refreshThreads(); // a source reported new older hits -> fold them in
       if (opts.currentSeq() !== opts.seq) return;
     }
-    const done = !!(status && status.done);
     opts.renderStrip(rows, { done: done, atDeadline: atDeadline });
     if (done || atDeadline) return;
     await opts.sleep(opts.intervalMs);

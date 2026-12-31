@@ -3564,17 +3564,22 @@ function bentoMsgrReactionItem(menu, emoji) {
           return { rows: [], truncated: false, error: "could not enter the search phrase" };
         });
       }
-      return settleSearchResults().then(function () {
-        var result = collectSearchRows();
-        return clearSearch(field).then(function () {
+      // Clear the field after EVERY outcome -- a clean read, a rejected settle, OR a throw while collecting
+      // rows -- so a failure never leaves Scott's own search box full (gatehouse r5111687208). The catch sits
+      // after the collect step, not as settleSearchResults' reject arm, so a throw in collectSearchRows is
+      // caught too; the final then clears the field once, whichever arm produced the result.
+      return settleSearchResults()
+        .then(function () {
+          var result = collectSearchRows();
           return { rows: result.rows, truncated: result.truncated, error: "" };
-        });
-      }, function (err) {
-        void err; // the error, never the phrase
-        return clearSearch(field).then(function () {
+        })
+        .catch(function (err) {
+          void err; // the error, never the phrase
           return { rows: [], truncated: false, error: "messenger search failed" };
+        })
+        .then(function (result) {
+          return clearSearch(field).then(function () { return result; });
         });
-      });
     });
   }
 
@@ -3592,9 +3597,10 @@ function bentoMsgrReactionItem(menu, emoji) {
       );
       try { sendResponse({ rows: r.rows, truncated: r.truncated, error: r.error || "" }); } catch (e) { void e; }
     }, function (err) {
-      void err; // never the phrase
+      // Record the error CLASS (err.name, e.g. "TypeError") in the diag so operational failures can be told
+      // apart -- never the message or the phrase (gatehouse r5111687223).
       chrome.runtime.sendMessage(
-        { type: "BENTO_DIAG", diag: { type: "messenger-search", failed: 1, host: location.host } },
+        { type: "BENTO_DIAG", diag: { type: "messenger-search", failed: 1, err: err && err.name, host: location.host } },
         function () { void chrome.runtime.lastError; }
       );
       // Always answer, or the worker waits out its timeout (gatehouse #142).

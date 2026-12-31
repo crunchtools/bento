@@ -223,3 +223,106 @@ test("runPlatformSearch settles at the deadline rather than spinning forever on 
   assert.equal(last.meta.atDeadline, true);
   assert.equal(last.rows[0].state, "unreachable");
 });
+
+test("searchStripRows: an unreported source settles to unreachable once the phrase is done, not forever-running", () => {
+  const submitted = [{ address: "slackA", kind: "slack" }, { address: "me@example.com", kind: "gmail" }];
+  // The server called the whole phrase done with only Slack tracked -- gmail's submit was never recorded.
+  const status = { accounts: [{ account: "slackA", state: "done", found: 2 }], done: true };
+  assert.deepEqual(searchStripRows(submitted, status, SOURCES, false, true), [
+    { kind: "slack", label: "Slack", state: "done", found: 2 },
+    { kind: "gmail", label: "Gmail", state: "unreachable", found: 0 }, // settled, not left spinning
+  ]);
+  // Before the phrase is done the same unreported source is still legitimately running.
+  assert.equal(searchStripRows(submitted, status, SOURCES, false, false).find((r) => r.kind === "gmail").state, "running");
+});
+
+// Minimal single-poll driver: one getStatus, instant sleeps, no seq change. `getStatus` is whatever the test
+// hands in, so it can reject or report a half-tracked done; records every renderStrip for the assertions.
+function pollOnce(getStatus, opts) {
+  opts = opts || {};
+  const clock = { t: 0 };
+  const calls = { status: 0, strip: [] };
+  return {
+    clock: clock,
+    calls: calls,
+    run: () => runPlatformSearch({
+      query: "phrase",
+      submitted: opts.submitted || [{ address: "slack", kind: "slack" }],
+      sources: SOURCES,
+      seq: 1,
+      currentSeq: () => 1,
+      getStatus: () => { calls.status += 1; return getStatus(calls.status, clock); },
+      refreshThreads: () => Promise.resolve(),
+      renderStrip: (rows, meta) => { calls.strip.push({ rows: rows, meta: meta }); },
+      sleep: () => Promise.resolve(),
+      now: () => clock.t,
+      intervalMs: 1500,
+      deadlineMs: 90000,
+    }),
+  };
+}
+
+test("runPlatformSearch settles an unreported source to unreachable when the phrase reports done (a2871 gatehouse r5111687205)", async () => {
+  // done:true with only slack tracked -- gmail's submit was never recorded. The loop must not exit leaving
+  // gmail's row spinning: it settles to unreachable before returning.
+  const h = pollOnce(
+    () => Promise.resolve({ accounts: [{ account: "slack", state: "done", found: 1 }], done: true }),
+    { submitted: [{ address: "slack", kind: "slack" }, { address: "me@example.com", kind: "gmail" }] },
+  );
+  await h.run();
+  const last = h.calls.strip[h.calls.strip.length - 1];
+  assert.equal(last.meta.done, true);
+  assert.equal(last.rows.find((r) => r.kind === "slack").state, "done");
+  assert.equal(last.rows.find((r) => r.kind === "gmail").state, "unreachable");
+});
+
+test("runPlatformSearch keeps polling through a failed status request and still settles (a2871 gatehouse r5111687215)", async () => {
+  // The first poll's status request rejects; the loop must recover (no unhandled rejection) and poll again.
+  const h = pollOnce((n) => (n === 1
+    ? Promise.reject(new Error("boom"))
+    : Promise.resolve({ accounts: [{ account: "slack", state: "done", found: 0 }], done: true })));
+  await h.run();
+  assert.equal(h.calls.status, 2);
+  assert.equal(h.calls.strip[h.calls.strip.length - 1].meta.done, true);
+});
+
+test("runPlatformSearch settles at the deadline when the status request keeps failing", async () => {
+  // The status endpoint is down every tick; past the deadline the loop still returns with the row settled.
+  const h = pollOnce((n, clock) => { clock.t = 90000; return Promise.reject(new Error("down")); });
+  await h.run();
+  const last = h.calls.strip[h.calls.strip.length - 1];
+  assert.equal(last.meta.atDeadline, true);
+  assert.equal(last.rows[0].state, "unreachable");
+});
+
+test("runPlatformSearch waits for EVERY submit, not just the first, before polling (a2871 gatehouse r5111633436)", async () => {
+  // Two accounts with independently controlled submits: the poll must not start until BOTH settle, so an
+  // implementation that begins after the first submit lands would fail this.
+  const gateA = deferred();
+  const gateB = deferred();
+  const calls = { status: 0 };
+  const run = runPlatformSearch({
+    query: "phrase",
+    submitted: [{ address: "slackA", kind: "slack" }, { address: "me@example.com", kind: "gmail" }],
+    sources: SOURCES,
+    seq: 1,
+    currentSeq: () => 1,
+    submit: (a) => (a.address === "slackA" ? gateA.promise : gateB.promise),
+    submitWaitMs: 5000,
+    getStatus: () => { calls.status += 1; return Promise.resolve({ accounts: [{ account: "slackA", state: "done", found: 0 }, { account: "me@example.com", state: "done", found: 0 }], done: true }); },
+    refreshThreads: () => Promise.resolve(),
+    renderStrip: () => undefined,
+    sleep: (ms) => (ms >= 5000 ? new Promise(() => undefined) : Promise.resolve()), // the bounded wait never fires here
+    now: () => 0,
+    intervalMs: 1500,
+    deadlineMs: 90000,
+  });
+  await flush();
+  assert.equal(calls.status, 0); // both submits outstanding -> no poll
+  gateA.resolve();
+  await flush();
+  assert.equal(calls.status, 0); // the FIRST submit settled, the second is still in flight -> still no poll
+  gateB.resolve();
+  await run;
+  assert.equal(calls.status, 1); // both settled -> now it polls
+});
