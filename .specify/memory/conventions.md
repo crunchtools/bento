@@ -59,7 +59,7 @@ contract. A platform is supported at Basic only when all ten Basic cases pass a
 manual QA run driven through Claude in Chrome. Adding or changing a case is an
 amendment Scott approves.
 
-The ten Basic cases, the nine Enhanced cases, how a run is done, how a run is
+The ten Basic cases, the ten Enhanced cases, how a run is done, how a run is
 recorded, and how it is scored are in
 [docs/manual-qa/FRAMEWORK.md](../../docs/manual-qa/FRAMEWORK.md). Each platform
 file under `docs/manual-qa/` holds only that platform's click-and-see scripts.

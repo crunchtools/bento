@@ -22,10 +22,12 @@ scripts.
 - **B3 — Archive/unarchive.**
 - **B4 — Label/unlabel.**
 - **B5 — New message from scratch.**
-- **B6 — Reply/Reply all/Forward.** Reply targets one message and one person:
-  Gmail Reply; quote-reply on chat platforms (a thread reply on Slack). Reply
-  all: Gmail Reply all; a normal message into the conversation on chat platforms.
-  Forward: forward to another conversation.
+- **B6 — Reply/Reply all/Bento forward.** Reply targets one message and one
+  person: Gmail Reply; quote-reply on chat platforms (a thread reply on Slack).
+  Reply all: Gmail Reply all; a normal message into the conversation on chat
+  platforms. Bento forward: Bento sends a new message to a picked conversation,
+  carrying the original's text, the same way on every platform; the platform's
+  own forward is not used.
 - **B7 — React (add, change, remove).**
 - **B8 — Open an attachment.**
 - **B9 — Search for a phrase,** reaching the platform for messages older than
@@ -36,17 +38,21 @@ A platform is **supported at Basic only when all ten Basic cases pass** a manual
 QA run driven through Claude in Chrome. The launch bar is Basic-supported on all
 five platforms, at 10 of 10 each.
 
-### Enhanced (9, in this order)
+### Enhanced (10, in this order)
 
 - **E1 — Send an attachment.**
-- **E2 — Star/unstar** (Gmail).
-- **E3 — Save a draft** (Gmail).
-- **E4 — Delete.**
-- **E5 — Unsend.**
-- **E6 — Edit a sent message.**
-- **E7 — Mute.**
-- **E8 — Snooze.**
-- **E9 — Report spam.**
+- **E2 — Platform forward.** The platform's own forward, keeping what it adds
+  (attachments, the forwarded-message header, the platform's forwarded label).
+  Where a driver implements it, it replaces Bento forward behind the same Forward
+  control; B6 then passes through it.
+- **E3 — Star/unstar** (Gmail).
+- **E4 — Save a draft** (Gmail).
+- **E5 — Delete.**
+- **E6 — Unsend.**
+- **E7 — Edit a sent message.**
+- **E8 — Mute.**
+- **E9 — Snooze.**
+- **E10 — Report spam.**
 
 Enhanced is measured, not required. A platform that doesn't offer an Enhanced
 action leaves that case out rather than failing it (see Scoring).
@@ -81,8 +87,8 @@ The run stays inside these limits:
   case needs (send yourself the message you're about to act on); afterwards undo
   what the case changed — dismiss failed sends, discard test drafts, put back
   anything muted, archived, labelled or snoozed.
-- **Destructive cases need the owner's OK every run, and run last.** Delete (E4)
-  and Report spam (E9) can't be undone.
+- **Destructive cases need the owner's OK every run, and run last.** Delete (E5)
+  and Report spam (E10) can't be undone.
 
 A case **passes** when the observable result named in its script is true in
 **both** Bento and the platform. It **fails** when any part of that isn't true —
@@ -104,7 +110,7 @@ who ran it, then a table — one row per case, in order:
 |---|---|---|
 | B1 | pass | arrived once, unread, right time |
 | B6 | fail | forward landed twice in the target thread |
-| E5 | n/a | platform has no unsend; greyed with reason |
+| E6 | n/a | platform has no unsend; greyed with reason |
 
 Keep private data out of the record: **no message text, names, email addresses,
 phone numbers, or thread and workspace ids.** Describe the conversation instead
