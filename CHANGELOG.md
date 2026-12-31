@@ -7,6 +7,22 @@ user's side (constitution R1).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
+### Added
+
+- New conversations now appear in the inbox live, without a reload. The GET /api/sync change feed carries each thread's view membership — whether it is in the inbox, the account it belongs to, and the labels and folders it sits in — and the local cache inserts a new row into exactly the views it belongs to. When the list is scrolled to the top and no conversation is open, a new row slides in at the top; otherwise an "N new" pill waits above the list and reveals the held rows when tapped.
+- The source-health panel can now flag a tab that is signed in as a different account than the one Bento syncs from that web address — Gmail's /u/N mailboxes can follow sign-in order — showing "Signed in: another account" instead of a misleading "unknown", so a mis-signed-in tab is visible at a glance.
+
+### Changed
+
+- Groundwork for Slack message search: the Slack history-search routine now returns its matched messages to the caller instead of filing them into the inbox inline, so the same search can later power an on-demand lookup without writing anything away. No change to how backfill fills the inbox.
+- The extension now ties each open Gmail or Slack tab to its account by the page URL that account syncs from, so two Gmail accounts open on two /mail/u/N mailboxes each have their actions and sends routed to their own tab; a tab signed in as a different account than the one stored for that URL is left alone and flagged, and an account whose URL isn't learned yet still resolves through the identity ping.
+
+### Fixed
+
+- A thread you archived in Bento that Gmail never actually archived no longer stays hidden forever. Gmail's search index can lag its own Inbox view, so Bento's inbox refresh (which reads the search) sometimes never saw such a thread again and so never brought it back. Bento now also trusts Gmail's own Inbox view: a thread Gmail still shows in the inbox is restored, and a thread the view vouched for is no longer swept out by the search alone. Archives are still only marked done once Gmail confirms them.
+
 ## [0.8.1] - 2026-12-31
 
 ### Fixed
