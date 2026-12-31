@@ -139,7 +139,9 @@ class SyncMixin(_Base):
             account, "gmail", threads, self._truth_floor_for(account, "gmail")
         )
         if restored:
-            log.info("inbox view %s: restored %d thread(s) the in:inbox search omitted", account, restored)
+            # No account identifier here: it can be an email address (PII), and the sweep's other log
+            # lines already carry it for correlation by timestamp.
+            log.info("inbox view: restored %d thread(s) the in:inbox search omitted", restored)
 
     def _api_sync_delta(self, query: dict[str, list[str]]) -> Response:
         """GET /api/sync?since=<cursor> -- the change feed the browser's IndexedDB cache consumes.

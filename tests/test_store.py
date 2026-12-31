@@ -1724,6 +1724,26 @@ def test_an_aged_inbox_view_vouch_no_longer_blocks_the_search(store: Store) -> N
     assert _membership(store, "gmail:m1")[0] == 0
 
 
+def test_inbox_view_restore_respects_the_sync_window_floor(store: Store) -> None:
+    # A thread older than the sync window is NOT restored, even when the Inbox view lists it: the floor
+    # bounds the view restore exactly as it bounds the truth passes, so a stale render can't drag very old
+    # mail back into the inbox (a2862).
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])  # dated 2026-12-17
+    store._conn.execute("UPDATE messages SET in_inbox = 0, inbox_reason = 'inbox-truth' WHERE message_id = 'gmail:m1'")
+    store._conn.commit()
+    # Floor AFTER the message's date: it is outside the window, so the view may not bring it back.
+    assert (
+        store.restore_inbox_from_view(
+            "worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, "2027-06-01T00:00:00+00:00"
+        )
+        == 0
+    )
+    assert _membership(store, "gmail:m1")[0] == 0
+    # Within the window the same thread IS restored, confirming the floor is exactly what gated it.
+    assert store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, "2000-01-01") == 1
+    assert _membership(store, "gmail:m1") == (1, "inbox-view")
+
+
 def test_a_gmail_archive_is_not_done_until_gmail_confirms_it(store: Store) -> None:
     # Regression (a2862): queuing an archive must NOT mark it done. It stays queued, Bento hiding the
     # thread locally, until the extension reports Gmail actually applied it (complete_action ok=True).
