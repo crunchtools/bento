@@ -331,7 +331,8 @@ def test_archived_text_with_no_machine_ts_is_not_resurrected_by_a_re_scrape(stor
 # ---- Step 3, T8: Bento-local archive/read; no mirror unless the flag is on -------------------
 
 
-def test_read_mark_applies_locally_and_stays_local_by_default(store: Store) -> None:
+def test_read_mark_applies_locally_and_stays_local_when_mirror_disabled(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("u1", subject="ping", unread=True)])
     rows = {r.thread_id: r for r in store.list_threads(source="messages")}
     assert rows[f"messages:{_CID}"].unread is True
@@ -345,7 +346,8 @@ def test_read_mark_applies_locally_and_stays_local_by_default(store: Store) -> N
     assert "messages" not in store.accounts_with_pending_actions()
 
 
-def test_archive_is_local_by_default_not_queued(store: Store) -> None:
+def test_archive_is_local_when_mirror_disabled_not_queued(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
     summary = store.perform_action("archive", f"messages:{_CID}")
     assert summary is not None
@@ -714,6 +716,7 @@ def test_trash_mirrors_as_an_archive_never_a_delete(store: Store) -> None:
 
 def test_trash_stays_local_when_the_mirror_is_off(store: Store) -> None:
     # Mirror off: a trash drops the text from Bento's inbox but writes nothing to Messages.
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages(MESSAGES_ACCOUNT, [_text("m1", subject="hey")])
     summary = store.perform_action("trash", f"messages:{_CID}")
     assert summary is not None

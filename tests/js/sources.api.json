@@ -218,7 +218,7 @@
   },
   "slack": {
     "capabilities": {
-      "archive": "bento",
+      "archive": "native",
       "delete": "n/a",
       "edit_unsend": "n/a",
       "label": "bento",
@@ -233,12 +233,15 @@
       "send_attachments": "n/a",
       "snooze": "bento",
       "spam": "n/a",
-      "unarchive": "bento"
+      "unarchive": "native"
     },
     "health_cadence_s": 1800,
     "id": "slack",
     "label": "Slack",
-    "mirror_actions": [],
+    "mirror_actions": [
+      "archive",
+      "unarchive"
+    ],
     "mirror_setting": null,
     "multi_account": true,
     "personal": false,

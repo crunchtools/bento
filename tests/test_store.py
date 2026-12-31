@@ -4178,16 +4178,18 @@ def _enable_messages_mirror(store: Store, *, dry_run: bool = True) -> None:
     store.update_settings({"messages_mirror": {"enabled": True, "dry_run": dry_run}})
 
 
-def test_messages_mirror_defaults_off_and_dry_run_on() -> None:
-    # Off by default (a capability flag), but dry_run on so the first enable PROBES before it clicks.
-    assert DEFAULT_SETTINGS["messages_mirror"] == {"enabled": False, "dry_run": True}
+def test_messages_mirror_defaults_on_and_dry_run_on() -> None:
+    # Enabled by default (a2870) so a mirrored archive is queued-and-probed, not Bento-local; dry_run stays on
+    # so it PROBES each control before any real click.
+    assert DEFAULT_SETTINGS["messages_mirror"] == {"enabled": True, "dry_run": True}
 
 
-def test_messages_archive_stays_local_until_mirror_enabled(store: Store) -> None:
+def test_messages_archive_stays_local_when_mirror_disabled(store: Store) -> None:
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     tid = _messages_conv(store, "conv1")
     summary = store.perform_action("archive", tid)
     assert summary is not None
-    assert summary["state"] == "local"  # mirror off: Bento-local like Slack, nothing queued for Messages
+    assert summary["state"] == "local"  # mirror off: Bento-local like a channel, nothing queued for Messages
     assert store.pending_actions("messages") == []
 
 
@@ -4293,6 +4295,7 @@ def test_messages_mirror_log_is_capped_at_40_per_account(store: Store) -> None:
 
 def test_backfill_messages_mirror_requeues_only_local_messages_actions(store: Store) -> None:
     # Actions applied in Bento while the mirror was OFF sit 'local'; turning it on mirrors them once.
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     archive_tid = _messages_conv(store, "cA")
     trash_tid = _messages_conv(store, "cB")
     store.perform_action("archive", archive_tid)

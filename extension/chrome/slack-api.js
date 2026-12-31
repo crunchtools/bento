@@ -5,22 +5,26 @@
 // Security (enforced here in code, per the project principle):
 //  - Your Slack token (xoxc), read from the web client's own localStorage, stays in this closure's
 //    memory. It is NEVER sent to Bento, written to storage, or logged -- not even in a diag.
-//  - Only READ-ONLY methods are callable (ALLOWED below). The wrapper refuses anything else, so a bug
-//    can never post, react, or modify. Sending stays on the explicit composer path in slack-content.js.
+//  - Only the ALLOWED read methods and the two ALLOWED_WRITES below are callable; the wrapper refuses
+//    anything else, so a bug can never post, react, delete, or touch message content. The only writes are
+//    conversations.close / conversations.open -- hiding or restoring a DM or group DM in your own sidebar,
+//    the mirror of a Bento archive/unarchive. They move no message and leave no trace in a conversation; a
+//    CHANNEL is never closed (that would be /leave), and setConversationOpen refuses one. Sending stays on
+//    the explicit composer path in slack-content.js.
 //  - Calls are SAME-ORIGIN to app.slack.com with credentials:'include', so the session cookie rides
 //    along exactly as it does for the page's own API calls. Rate-limited to stay within Slack's tiers.
 //
 // This file backfills Slack history read-only: it validates the above plumbing (token present, endpoint
-// reachable, write methods refused), then completes channel threads (conversations.replies) and DM /
-// group-DM history (conversations.history) within the sync window. It reports counts only -- never the
-// token or any message content -- to /api/diag.
+// reachable, forbidden writes refused), then completes channel threads (conversations.replies) and DM /
+// group-DM history (conversations.history) within the sync window, and mirrors a DM/group-DM archive by
+// closing/opening the conversation. It reports counts only -- never the token or any message content.
 
 (function () {
   "use strict";
   // Once per Bento copy, like slack-content.js: the one an extension reload left behind can't reach the worker.
   if (window.BentoSlackApi && window.BentoSlackApi.startedWith === window.Bento) return;
 
-  // The ONLY methods the wrapper will call. Everything else -- every write -- is refused.
+  // The ONLY read methods the wrapper will call. Everything else -- bar the two writes below -- is refused.
   var ALLOWED = {
     "conversations.list": 1,
     "conversations.history": 1,
@@ -36,6 +40,13 @@
     "team.info": 1,
     "auth.test": 1,
     "usergroups.list": 1
+  };
+  // The ONLY writes permitted: close/open a DM or group DM in the sidebar, mirroring a Bento archive. No
+  // message is sent or changed. Kept apart from ALLOWED so the read-only guarantee above is still exact, and
+  // so the probe's "a write is refused" check (chat.postMessage) still holds for everything but these two.
+  var ALLOWED_WRITES = {
+    "conversations.close": 1,
+    "conversations.open": 1
   };
   var RATE_MS = 1300; // Tier-3 is ~50/min; ~1.3s between calls keeps us under it with margin.
 
@@ -92,7 +103,8 @@
   // ``token`` stays local to the caller and this function; it is placed only in the request body to
   // app.slack.com, never anywhere else.
   async function request(method, token, params) {
-    if (!Object.prototype.hasOwnProperty.call(ALLOWED, method)) {
+    if (!Object.prototype.hasOwnProperty.call(ALLOWED, method)
+      && !Object.prototype.hasOwnProperty.call(ALLOWED_WRITES, method)) {
       throw new Error("Bento: refused non-allowlisted Slack method " + method);
     }
     if (!token) throw new Error("Bento: no Slack token");
@@ -465,6 +477,38 @@
       await channelMeta(Object.create(null), null, cid, teams[i].token, false, null);
     }
     return _known[cid] ? _known[cid].type : "";
+  }
+
+  // Mirror a Bento archive/unarchive of a DM or group DM: close it in Slack's sidebar (conversations.close) or
+  // restore it (conversations.open). conversations.info is asked first -- it names the type AUTHORITATIVELY and
+  // identifies the workspace token that can act on the conversation. A CHANNEL is refused outright: in a channel
+  // /close would mean /leave, which Bento never does, so a channel's archive is left Bento-local. Returns
+  // { ok:true, type } once Slack has confirmed the write, else { ok:false, reason } -- "channel" (refused, not a
+  // failure), "unsettled"/"not-found"/"no-token" (Slack never named it), so the caller never retries a refusal
+  // but can wait out a tab that hasn't settled. The token stays local to this function, as everywhere here.
+  async function setConversationOpen(cid, open) {
+    var active = readConfig().lastActiveTeamId;
+    var teams = allTeams().filter(function (t) { return !!t.token; })
+      .sort(function (a, b) { return (b.id === active) - (a.id === active); });
+    if (!teams.length) return { ok: false, reason: "no-token" };
+    var reached = false;
+    for (var i = 0; i < teams.length; i++) {
+      var info;
+      try {
+        info = await call("conversations.info", teams[i].token, { channel: cid });
+      } catch (e) {
+        if (e && e.refused) continue; // Slack said no for this token: not this workspace's conversation
+        throw e; // a transport hiccup, not Slack's answer: let the caller hold and try again
+      }
+      reached = true;
+      var type = slackChannelType(info && info.channel, cid);
+      if (type === "channel") return { ok: false, reason: "channel" }; // a channel is NEVER closed
+      if (type !== "dm" && type !== "mpim") return { ok: false, reason: "unsettled" };
+      _known[cid] = { type: type, chip: type === "dm" ? "DM" : "Group DM" };
+      await call(open ? "conversations.open" : "conversations.close", teams[i].token, { channel: cid });
+      return { ok: true, type: type };
+    }
+    return { ok: false, reason: reached ? "unsettled" : "not-found" };
   }
 
   // The Slack API carries reactions on a message as [{name, count, users}]. Map to Bento's
@@ -1337,6 +1381,7 @@
     // What this page has settled about a conversation: its { type, chip }, or null when it hasn't yet.
     known: function (cid) { return _known[cid] || null; },
     settleType: settleType,
+    setConversationOpen: setConversationOpen,
     // Resolve "<@U…>"/"<@U…|handle>" id-mentions in arbitrary text to "@DisplayName". Returns a
     // Promise<string>; never rejects (unresolved ids fall back to "@<id>").
     resolveMentionsInText: function (text) { return resolveMentions(text, sharedNameOf()); }

@@ -25,9 +25,12 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 ### B3: Archive/unarchive (**write**)
 
-1. Archive a conversation in Bento, then bring it back.
+1. Archive your own self-DM in Bento, then bring it back.
+2. Archive a channel in Bento (read-only check: it must stay Bento-local).
 
-**Pass when:** it leaves the inbox and returns in Bento, and the same change shows in Slack.
+**Pass when:** the DM leaves the inbox and returns in Bento, and in Slack it leaves the sidebar on archive
+(conversations.close) and reappears on unarchive (conversations.open); the channel leaves Bento's inbox but is
+**never left** in Slack (a channel is never closed). Write cases go to your own self-DM only.
 
 ### B4: Label/unlabel (**write**)
 

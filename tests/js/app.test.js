@@ -626,11 +626,10 @@ test("thread card: the who-reacted panel names reactors where the source declare
   assert.equal(emoji(slackRows[0]), ":parrot:");
   assert.equal(who(slackRows[0]), "Alice and Bob");
 
-  // A declaring source whose reaction carries no reactor names (the page didn't expose them) falls back to a
-  // count, never inventing a name (a2878: messages/messenger/linkedin now declare reaction_reactors).
+  // Google Messages does NOT declare reaction_reactors: the panel falls back to a count, never a name.
   const sms = renderMessageCard({ source: "messages", from_name: "Jo", message_id: "messages:c_x", reactions: [
-    { emoji: "\u{1F389}", count: 3 }] }, true, false);
-  assert.equal(who(rows(sms)[0]), "3 people", "a count where the reaction carries no reactor names");
+    { emoji: "\u{1F389}", count: 3, reactors: ["Alice"] }] }, true, false);
+  assert.equal(who(rows(sms)[0]), "3 people", "no reactor names where the source doesn't declare them");
 
   // Your own solo reaction with no reactor list reads "You".
   const mine = renderMessageCard({ source: "messages", from_name: "Jo", message_id: "messages:c_y", reactions: [

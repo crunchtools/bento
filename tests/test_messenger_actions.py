@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Messenger write mirror (a2795): archive / mark-unread queued for the extension, behind a flag.
 
-Modelled on the Messages mirror. Both default OFF, so a Messenger archive/mark-unread stays Bento-local
-like Slack until Scott/Prime turn the mirror on; even then it rides in dry-run (the extension finds and
-label-checks the conversation's row control but does not click) until dry_run is turned off.
+Modelled on the Messages mirror. Both default ENABLED (a2870) so a Messenger archive/mark-unread is queued
+rather than left Bento-local, but ride in dry-run (the extension finds and label-checks the conversation's
+row control but does not click) until dry_run is turned off; disabling the mirror keeps them Bento-local.
 """
 
 from __future__ import annotations
@@ -60,12 +60,18 @@ def _enable(store: Store, *, dry_run: bool = True) -> None:
     store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": dry_run}})
 
 
-def test_messenger_mirror_defaults_off_and_dry_run(store: Store) -> None:
-    # The flag the archive test above relies on: OFF, dry-run ON out of the box, like messages_mirror.
-    assert store.get_settings()["messenger_mirror"] == {"enabled": False, "dry_run": True}
+def _disable(store: Store) -> None:
+    store.update_settings({"messenger_mirror": {"enabled": False, "dry_run": True}})
+
+
+def test_messenger_mirror_defaults_on_and_dry_run(store: Store) -> None:
+    # ENABLED, dry-run ON out of the box (a2870): a mirrored archive is queued-and-probed, not left Bento-local,
+    # and no real click lands until dry_run is turned off.
+    assert store.get_settings()["messenger_mirror"] == {"enabled": True, "dry_run": True}
 
 
 def test_archive_stays_bento_local_when_the_mirror_is_off(store: Store) -> None:
+    _disable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     summary = store.perform_action("archive", f"messenger:{_CID}")
     assert summary is not None
@@ -367,6 +373,7 @@ def test_delete_chat_queues_messenger_only_and_leaves_the_inbox_locally(store: S
 
 
 def test_delete_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    _disable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     assert store.perform_action("delete", f"messenger:{_CID}")["state"] == "local"
     assert MESSENGER_ACCOUNT not in store.accounts_with_pending_actions()
@@ -486,6 +493,7 @@ def test_a_failed_messenger_mirror_action_surfaces_in_the_failures_feed(store: S
 
 
 def test_react_stays_local_when_the_mirror_is_off(store: Store) -> None:
+    _disable(store)
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     summary = store.queue_messenger_react(f"messenger:{_CID}", f"M{_CID}_m1", "❤")
     assert summary is not None
