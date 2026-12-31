@@ -16,6 +16,7 @@ importScripts("drivers.js");
 const BENTO_URL = "http://127.0.0.1:8765";
 const INGEST_PATH = "/api/ingest";
 const DIAG_PATH = "/api/diag";
+const SOURCES_HEALTH_PATH = "/api/sources/health";
 // A tab that never answers BENTO_WHOAMI is left out rather than holding up a drain or a read.
 const WHOAMI_TIMEOUT_MS = 5000;
 // A liveness ping must answer fast or not at all: a stale content script never replies, so the ping
@@ -493,12 +494,18 @@ async function postFolders(account, tabId, reads) {
     checked: Object.keys(looked.folders || {}).length, sought: ghosts.length, gone: (sought.gone || []).length });
 }
 
-function workerDiag(type, fields) {
-  bentoFetch(DIAG_PATH, {
+// Fire-and-forget a version-tagged POST whose failure must never derail the caller (diags, health):
+// the refusal is logged by path, nothing is retried, nothing throws.
+function bentoPostBestEffort(path, body) {
+  return bentoFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(Object.assign({ type: type }, fields))
-  }).catch((err) => console.warn("Bento: worker diag failed", err));
+    body: JSON.stringify(body)
+  }).catch((err) => console.warn("Bento: " + path.split("?")[0] + " post failed", err));
+}
+
+function workerDiag(type, fields) {
+  bentoPostBestEffort(DIAG_PATH, Object.assign({ type: type }, fields));
 }
 
 // Read every open account's inbox once. ``full`` also lets Bento take mail out of its inbox.
@@ -2437,10 +2444,22 @@ async function tendTabs(platform, wake) {
   }
   for (const [accountUrl, tabs] of groups) {
     const key = "bentoWakeTries_" + platform + accountUrl;
+    const duplicates = Math.max(0, tabs.length - 1); // extra tabs on the same account, beyond the kept one
     try {
       const { [key]: tries = 0 } = await chrome.storage.session.get(key);
       const awake = tabs.filter((tab) => !isAsleep(tab));
-      if (awake.length) {
+      let tab_state;
+      let resp = null; // the ping reply, when one was sent -- carries the account and the sign-in proxy
+      if (!awake.length) {
+        // Every tab on this account is discarded. Load one again (up to the policy's tries), unless this
+        // pass isn't waking, or a driver that can't reload frozen has already spent them.
+        if (wake && !(tries > allowed && !policy.reloadFrozen)) {
+          await chrome.storage.session.set({ [key]: tries + 1 });
+          const reloaded = tries < allowed && await reloadStopped(platform, tabs[0].id, isAsleep);
+          tabDiag(platform, { asleep: tabs.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
+        }
+        tab_state = "asleep";
+      } else {
         const running = awake.filter((tab) => !tab.frozen);
         const usable = running.length ? running : awake;
         const kept = usable.find((tab) => tab.autoDiscardable === false);
@@ -2450,23 +2469,35 @@ async function tendTabs(platform, wake) {
           await chrome.tabs.update(id, { autoDiscardable: false });
           tabDiag(platform, { kept: 1, awake: awake.length, frozen: awake.length - running.length });
         }
-        if (!running.length && !wake) continue;
-        if (running.length || !ping || (await messageTab(id, { type: ping }, PING_TIMEOUT_MS)).resp) {
-          if (tries) await chrome.storage.session.remove(key);
-          continue;
+        if (!running.length && !wake) {
+          tab_state = "frozen"; // every awake tab is frozen and this pass isn't waking them
+        } else {
+          resp = running.length || !ping ? null : (await messageTab(id, { type: ping }, PING_TIMEOUT_MS)).resp;
+          if (running.length || !ping || resp) {
+            if (tries) await chrome.storage.session.remove(key);
+            // Healthy: a running tab, or a frozen one that still answered. A source with no ping
+            // (Google Messages) reads as "frozen" when nothing runs -- the report shows that, where
+            // the old log counted it healthy.
+            tab_state = running.length || resp ? "awake" : "frozen";
+          } else {
+            let reloaded = false;
+            if (policy.reloadFrozen) {
+              await chrome.storage.session.set({ [key]: tries + 1 });
+              reloaded = tries < allowed && await onSlackTab(() => reloadStopped(platform, id, isFrozenUnseen));
+            }
+            tabDiag(platform, { silent: 1, frozen: awake.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
+            tab_state = "silent";
+          }
         }
-        let reloaded = false;
-        if (policy.reloadFrozen) {
-          await chrome.storage.session.set({ [key]: tries + 1 });
-          reloaded = tries < allowed && await onSlackTab(() => reloadStopped(platform, id, isFrozenUnseen));
-        }
-        tabDiag(platform, { silent: 1, frozen: awake.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
-        continue;
       }
-      if (!wake || (tries > allowed && !policy.reloadFrozen)) continue; // after the last try it has said so already
-      await chrome.storage.session.set({ [key]: tries + 1 });
-      const reloaded = tries < allowed && await reloadStopped(platform, tabs[0].id, isAsleep);
-      tabDiag(platform, { asleep: tabs.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
+      // One health row per (driver, url_key) group (spec 003 S7): tab state, whether it answers, whether
+      // the ping saw a session, and how many duplicate tabs share the account. Best-effort and
+      // version-gated; its failure must never derail the sweep, and it carries no message content (P1/P2).
+      bentoPostBestEffort(SOURCES_HEALTH_PATH, {
+        driver: platform, url_key: accountUrl, account: (resp && resp.account) || "",
+        tab_state: tab_state, answering: tab_state === "awake",
+        signed_in: driver.signedIn ? driver.signedIn(resp) : "", duplicates: duplicates,
+      });
     } catch (err) {
       tabDiag(platform, { failed: 1, error: String(err) }); // a tab closed in the meantime, say
     }

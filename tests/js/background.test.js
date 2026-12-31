@@ -1464,7 +1464,7 @@ const TAB_URLS = { gmail: "https://mail.google.com/", slack: "https://app.slack.
 // ``stays`` keeps a reloaded tab as it was; ``clicked`` wakes a tab between the look and the reload, and
 // ``turnedTo`` puts it in front of Scott then. ``silent``: a frozen tab doesn't answer.
 function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
-  const log = { reloads: [], updates: [], diags: [], slack: [], running: [], asked: [], told: [], timers: [], created: 0 };
+  const log = { reloads: [], updates: [], diags: [], health: [], slack: [], running: [], asked: [], told: [], timers: [], created: 0 };
   const noop = () => undefined;
   const listener = { addListener: noop };
   const session = {};
@@ -1511,6 +1511,7 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo } = {}) {
   const fetch = async (_url, opts) => {
     const body = opts && opts.body ? JSON.parse(opts.body) : {};
     if (body.type === "tab-awake") log.diags.push(body);
+    if (String(_url).includes("/api/sources/health")) log.health.push(body);
     return { status: 200, ok: true, json: async () => ({}) };
   };
   // Only the wait for a loaded Slack page is held back, to be run by hand.
@@ -1594,6 +1595,67 @@ test("Slack tabs that are all frozen and don't answer: one is loaded again where
   assert.deepEqual(log.diags.map((d) => [d.tabs_slack, d.silent, d.frozen, d.reloaded]), [[1, 1, 2, 1]]);
   await worker.tendTabs("slack", true); // running again
   assert.equal(log.reloads.length, 1);
+});
+
+// ---- source-health reports (spec 003 S7) ----------------------------------------------------
+
+const healthRow = (log, driver) => log.health.find((h) => h.driver === driver) || {};
+
+test("tendTabs reports a running tab as awake, with no duplicates (a2848 S7)", async () => {
+  const { worker, log } = tabWorker([{ id: 1, on: "gmail", url: TAB_URLS.gmail }]);
+  await tendAll(worker);
+  await settle();
+  const row = healthRow(log, "gmail");
+  assert.deepEqual([row.tab_state, row.answering, row.duplicates], ["awake", true, 0]);
+});
+
+test("tendTabs reports an all-discarded account as asleep (a2848 S7)", async () => {
+  const { worker, log } = tabWorker([{ id: 1, on: "slack", url: TAB_URLS.slack, discarded: true, status: "unloaded" }]);
+  await worker.tendTabs("slack", true);
+  await settle();
+  assert.deepEqual([healthRow(log, "slack").tab_state, healthRow(log, "slack").answering], ["asleep", false]);
+});
+
+test("tendTabs reports a frozen Google Messages tab as frozen, where the old log called it healthy (a2848 S7)", async () => {
+  const { worker, log } = tabWorker([frozenTab(1, "messages", { url: TAB_URLS.messages })]);
+  await worker.tendTabs("messages", true);
+  await settle();
+  assert.deepEqual([healthRow(log, "messages").tab_state, healthRow(log, "messages").answering], ["frozen", false]);
+});
+
+test("tendTabs reports a frozen tab that will not answer as silent (a2848 S7)", async () => {
+  const { worker, log } = tabWorker([frozenTab(1, "slack", { url: TAB_URLS.slack })], { silent: true });
+  await worker.tendTabs("slack", true);
+  await settle();
+  assert.deepEqual([healthRow(log, "slack").tab_state, healthRow(log, "slack").answering], ["silent", false]);
+});
+
+test("tendTabs carries signed_in and the account from the gmail ping reply; a driver with no proxy reports '' (a2848 S7)", async () => {
+  for (const [session, expected] of [[true, "yes"], [false, "no"]]) {
+    const { worker, log } = tabWorker([frozenTab(1, "gmail", { url: TAB_URLS.gmail })]);
+    worker.chrome.tabs.sendMessage = (_id, message, cb) => {
+      if (!cb) return;
+      if (message.type === "BENTO_WHOAMI") cb({ account: "you@example.com", session });
+      else cb({ ok: true });
+    };
+    await worker.tendTabs("gmail", true);
+    await settle();
+    const row = healthRow(log, "gmail");
+    assert.deepEqual([row.tab_state, row.signed_in, row.account], ["awake", expected, "you@example.com"], String(session));
+  }
+  // Slack declares no sign-in proxy yet (driver.signedIn === null), so it reports '' (unknown).
+  const { worker, log } = tabWorker([{ id: 1, on: "slack", url: TAB_URLS.slack }]);
+  await worker.tendTabs("slack", true);
+  await settle();
+  assert.equal(healthRow(log, "slack").signed_in, "");
+});
+
+test("tendTabs counts duplicate tabs on one account (a2848 S7)", async () => {
+  const { worker, log } = tabWorker([
+    { id: 1, on: "gmail", url: TAB_URLS.gmail }, { id: 2, on: "gmail", url: TAB_URLS.gmail }]);
+  await worker.tendTabs("gmail", true);
+  await settle();
+  assert.equal(healthRow(log, "gmail").duplicates, 1);
 });
 
 test("a frozen Slack tab is left alone when it answers, when another runs, or when a page has only just loaded (a2829)", async () => {
