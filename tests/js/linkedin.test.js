@@ -12,6 +12,7 @@ const assert = require("node:assert/strict");
 
 const {
   hash,
+  mediaId,
   convIdFromHref,
   threadIdFromUrn,
   memberIdFromUrn,
@@ -140,6 +141,15 @@ test("hash: stable, differs by input, short base36, NEVER contains a colon", () 
   assert.match(hash("hello"), /^[0-9a-z]+$/);
   for (const s of ["", "a", "::::", "a:b:c", "2-abc123==", "\x1f\x1f"]) {
     assert.ok(!hash(s).includes(":"), `hash(${JSON.stringify(s)}) contained a colon`);
+  }
+});
+
+test("mediaId: stable, differs by message and index, 'P'-prefixed and NEVER contains a colon (a2850 S14)", () => {
+  assert.equal(mediaId("M1:abc", 0), mediaId("M1:abc", 0)); // stable, so a re-walk re-derives the same id
+  assert.notEqual(mediaId("M1:abc", 0), mediaId("M1:abc", 1)); // the index distinguishes two images on one message
+  assert.notEqual(mediaId("M1:abc", 0), mediaId("M2:abc", 0)); // and the message id distinguishes two messages
+  for (const id of ["M1:abc", "", "a:b:c", "2-x=="]) {
+    assert.match(mediaId(id, 0), /^P[0-9a-z]+$/); // "P" prefix, colon-free: /api/media keys split at the first colon
   }
 });
 
