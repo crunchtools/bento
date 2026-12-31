@@ -60,6 +60,11 @@ def _enable(store: Store, *, dry_run: bool = True) -> None:
     store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": dry_run}})
 
 
+def test_messenger_mirror_defaults_off_and_dry_run(store: Store) -> None:
+    # The flag the archive test above relies on: OFF, dry-run ON out of the box, like messages_mirror.
+    assert store.get_settings()["messenger_mirror"] == {"enabled": False, "dry_run": True}
+
+
 def test_archive_stays_bento_local_when_the_mirror_is_off(store: Store) -> None:
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1")])
     summary = store.perform_action("archive", f"messenger:{_CID}")

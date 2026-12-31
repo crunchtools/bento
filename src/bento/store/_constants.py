@@ -169,6 +169,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # begin only once dry_run is off. It never sends a text, never opens/reloads/focuses a tab, and never
     # clicks a control off the allow-list.
     "messages_mirror": {"enabled": False, "dry_run": True},
+    # Messenger archive/read mirror: same native-mirror contract as messages_mirror (OFF, dry-run ON),
+    # so turning it on first PROBES each control it would click in the open Messenger tab before any
+    # real click. Per-platform behaviour is read from the descriptor's mirror_actions, never a name.
+    "messenger_mirror": {"enabled": False, "dry_run": True},
     # The Bento-wide default MCP memory server for newsletter nuggets (see newsletter.py): {side,
     # url|url_env, credential_file|credential_file_env, *_tool, default_tags, context_query}. Empty =
     # none. An account uses it only when the server's side matches the account's (personal/work).

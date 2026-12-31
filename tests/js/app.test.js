@@ -1060,3 +1060,55 @@ test("a text waiting in Bento gives way only to a new line of its own in the con
   const reloaded = { body: "ok", state: "failed" };
   assert.deepEqual(textSendsToShow([reloaded], [...there, line("3", "ok")]), [reloaded], "a failed one stays until he deals with it");
 });
+
+// --- Source-health control policy + mirror toggle helpers (a2849 S9a) ---
+const { sourceControlReason, openStateLabel, mirrorToggleSetting, mirrorTristate, mirrorSelection } = require("../../web/static/app.js");
+
+// Descriptors as GET /api/sources serves them (recovery fields drive the policy, never a source name).
+const DESC_MESSAGES = { id: "messages", label: "Messages", recovery: { wake_tries: 0, reattach_only: true, open_tab: false, open_cap: 0 }, mirror_setting: "messages_mirror", mirror_actions: ["archive", "read"] };
+const DESC_GMAIL = { id: "gmail", label: "Gmail", recovery: { wake_tries: 1, reattach_only: false, open_tab: true, open_cap: 5 }, mirror_setting: "gmail_label_mirror", mirror_actions: [] };
+const DESC_MESSENGER = { id: "messenger", label: "Messenger", recovery: { wake_tries: 3, reattach_only: false, open_tab: true, open_cap: 5 }, mirror_setting: "messenger_mirror", mirror_actions: ["archive", "read"] };
+const DESC_SLACK = { id: "slack", label: "Slack", recovery: { wake_tries: 3, reattach_only: false, open_tab: true, open_cap: 5 }, mirror_setting: null, mirror_actions: [] };
+
+test("sourceControlReason: Messages forbids wake/open_tab/close_duplicates; read_now/reattach always allowed", () => {
+  // read_now and reattach are never forbidden, on any source.
+  for (const d of [DESC_MESSAGES, DESC_GMAIL, DESC_MESSENGER]) {
+    assert.equal(sourceControlReason("read_now", d, "https://x/"), "");
+    assert.equal(sourceControlReason("reattach", d, "https://x/"), "");
+  }
+  // Google Messages is reattach-only, never reloaded, never opened — all three greyed with a reason.
+  assert.match(sourceControlReason("wake", DESC_MESSAGES, "https://messages.google.com/web/"), /never reloaded/);
+  assert.match(sourceControlReason("close_duplicates", DESC_MESSAGES, "https://messages.google.com/web/"), /second tab/);
+  assert.match(sourceControlReason("open_tab", DESC_MESSAGES, "https://messages.google.com/web/"), /never opened/);
+  // A normal source (Gmail) allows wake / close_duplicates / open_tab once it has a URL.
+  assert.equal(sourceControlReason("wake", DESC_GMAIL, "https://mail.google.com/mail/u/0/"), "");
+  assert.equal(sourceControlReason("close_duplicates", DESC_GMAIL, "https://mail.google.com/mail/u/0/"), "");
+  assert.equal(sourceControlReason("open_tab", DESC_GMAIL, "https://mail.google.com/mail/u/0/"), "");
+  // open_tab is refused until the account has learned its URL, whatever the source.
+  assert.match(sourceControlReason("open_tab", DESC_GMAIL, ""), /learning its URL/);
+});
+
+test("openStateLabel: plain words with 'attempt N of M' from the descriptor's open_cap", () => {
+  assert.equal(openStateLabel("idle", 0, 5), "");
+  assert.equal(openStateLabel("", 0, 5), "");
+  assert.equal(openStateLabel("gave_up", 5, 5), "gave up, click to open (attempt 5 of 5)");
+  assert.equal(openStateLabel("waiting", 2, 5), "waiting to open (attempt 2 of 5)");
+  assert.equal(openStateLabel("waiting", 2, 0), "waiting to open"); // no cap to count against
+});
+
+test("mirrorToggleSetting: renders for Messages/Messenger, not Gmail (no actions) or Slack (no setting)", () => {
+  assert.equal(mirrorToggleSetting(DESC_MESSAGES), "messages_mirror");
+  assert.equal(mirrorToggleSetting(DESC_MESSENGER), "messenger_mirror");
+  assert.equal(mirrorToggleSetting(DESC_GMAIL), ""); // has a setting but no mirror_actions
+  assert.equal(mirrorToggleSetting(DESC_SLACK), ""); // no mirror_setting at all
+});
+
+test("mirrorTristate/mirrorSelection: Off/Dry run/On round-trip", () => {
+  assert.deepEqual(mirrorTristate("off"), { enabled: false, dry_run: true });
+  assert.deepEqual(mirrorTristate("dry"), { enabled: true, dry_run: true });
+  assert.deepEqual(mirrorTristate("on"), { enabled: true, dry_run: false });
+  assert.equal(mirrorSelection({ enabled: false, dry_run: true }), "off");
+  assert.equal(mirrorSelection({ enabled: true, dry_run: true }), "dry");
+  assert.equal(mirrorSelection({ enabled: true, dry_run: false }), "on");
+  assert.equal(mirrorSelection(null), "off");
+});

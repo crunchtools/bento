@@ -148,6 +148,10 @@ class SourceDescriptor:
             "recovery": asdict(self.recovery),
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
+            # The native-mirror flag and its mirrored actions, so the web account detail renders the
+            # per-driver mirror toggle from the declaration, never a source name (spec 003, S9a/D2).
+            "mirror_setting": self.mirror_setting,
+            "mirror_actions": list(self.mirror_actions),
         }
 
 

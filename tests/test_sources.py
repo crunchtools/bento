@@ -220,3 +220,12 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
     messages = next(r for r in rows if r["id"] == "messages")
     assert messages["recovery"]["reattach_only"] is True
+    # S9a/D2: the per-driver mirror toggle reads mirror_setting + mirror_actions from the descriptor.
+    # Messenger has both (a toggle renders); Gmail has a setting but no actions (its own @-label block);
+    # Slack declares no mirror at all.
+    messenger = next(r for r in rows if r["id"] == "messenger")
+    assert messenger["mirror_setting"] == "messenger_mirror"
+    assert "archive" in messenger["mirror_actions"]
+    assert gmail["mirror_setting"] == "gmail_label_mirror"
+    assert gmail["mirror_actions"] == []
+    assert next(r for r in rows if r["id"] == "slack")["mirror_setting"] is None

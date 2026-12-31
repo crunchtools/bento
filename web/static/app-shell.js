@@ -681,11 +681,19 @@
   // to the post-refresh path (an actual /api/sync POST the browser didn't answer); the periodic poll
   // only distinguishes connected ("Last synced …") from not connected ("No browser connected …").
   async function refreshSyncStatus() {
+    // " · N source(s) quiet" when any source has gone quiet, so a gone-quiet source shows from the
+    // inbox without opening Settings. Non-fatal: a failed source-health fetch recovers to no marker.
+    const report = await getJSON("/api/sources/health").catch(function (err) {
+      console.warn("Bento: source-health poll failed", err);
+      return null;
+    });
+    const quiet = ((report && report.health) || []).filter(function (row) { return row && row.quiet; }).length;
+    const quietMarker = quiet ? " · " + quiet + " source" + (quiet === 1 ? "" : "s") + " quiet" : "";
     try {
       const status = await getJSON("/api/status");
       setSyncStatus(
         (status.connected ? "Last synced " : "No browser connected — last synced ") +
-          lastSyncedLabel(status.last_sync)
+          lastSyncedLabel(status.last_sync) + quietMarker
       );
     } catch (err) {
       // /api/status is unreachable. loadThreads already raised the danger alert for the same outage;

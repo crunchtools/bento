@@ -61,3 +61,18 @@ def test_from_dict_parses_server_table() -> None:
 
 def test_empty_table_yields_default_server() -> None:
     assert Config.from_dict({}).server == ServerConfig()
+
+
+def test_messenger_mirror_default_is_off_and_dry_run() -> None:
+    # Same native-mirror contract as messages_mirror: OFF, dry-run ON (S9a/D1).
+    from bento.store import DEFAULT_SETTINGS
+
+    assert DEFAULT_SETTINGS["messenger_mirror"] == {"enabled": False, "dry_run": True}
+
+
+def test_validate_settings_partial_accepts_and_rejects_messenger_mirror() -> None:
+    from bento.webserver._helpers import _validate_settings_partial
+
+    assert _validate_settings_partial({"messenger_mirror": {"enabled": True, "dry_run": False}}) is None
+    assert _validate_settings_partial({"messenger_mirror": "on"}) is not None  # not a dict
+    assert _validate_settings_partial({"messenger_mirror": {"enabled": "yes"}}) is not None  # not a boolean
