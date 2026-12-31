@@ -936,9 +936,11 @@ function bentoMsgrBackfill(env, maxConvs) {
 // has no control for the verb. dry-run stops at the menu item, so a destructive or outbound click only ever
 // fires for real. Pure: the regexes ARE the safety.
 function bentoMsgrActionControl(action) {
-  // ``already`` = "Unarchive chat": the item shown in place of "Archive chat" once the chat is archived, so a
-  // re-sent archive of an already-archived chat reports done, and awaitArchived reads it as the done signal (a2884).
-  if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0, already: /^\s*unarchive chat\s*$/i };
+  // No ``already`` here on purpose: an archive is done ONLY after "Archive chat" is found and clicked. Giving it an
+  // ``already`` let openRowMenu report done with NO click whenever it read an "Unarchive chat" menu -- including a
+  // stale or wrong-row menu -- which false-reported archives as done without touching Messenger (a2884, Prime live).
+  // The archived state is read instead by awaitArchived, with its own "Unarchive chat" probe, only AFTER a click.
+  if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
   // One item that toggles: "Mark as read" on an unread chat, "Mark as unread" on a read one (live DOM).
   if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1, already: /^\s*mark as read\s*$/i };
   if (action === "read") return { label: /^\s*mark as read\s*$/i, exclude: null, code: 7, already: /^\s*mark as unread\s*$/i };
@@ -2809,15 +2811,14 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
 
   // A row that will not surface. For an ARCHIVE a missing row is NEVER proof of done -- the row may be virtualized
-  // out of the rendered window, or the archive may never have taken -- so confirm at the source: a row on
-  // /archived/ means it IS archived (idempotent done), otherwise hold and retry (a2884, Prime live-QE). For a
-  // delete whose confirm was already pressed, the chat leaving the whole list, read to its end, is still the signal.
+  // out of the rendered window, or the archive may never have taken -- so hold and retry: a later pass surfaces the
+  // row (or the chat is genuinely gone). Never navigate to /archived/ to confirm mid-apply: that reloads the tab and
+  // kills this action's reply, which stranded the archives of rows below the window as "no response" (a2884, Prime
+  // live). For a delete whose confirm was already pressed, the chat leaving the whole list is still the signal.
   function missingRow(act, mark) {
+    if (act.action === "archive") return Promise.resolve(3);
+    if (mark !== "clicked") return Promise.resolve(3);
     var cid = act.messenger_thread_id;
-    if (act.action === "archive") {
-      return waitArchivedRow(cid).then(function (found) { return found.row ? 0 : 3; });
-    }
-    if (mark !== "clicked") return 3;
     return bentoMsgrListWalk(chatListEnv(), LIST_WALK_MAX_STEPS).then(function (walk) {
       if (!walk.complete || walk.convs.some(function (c) { return c.cid === cid; })) return 3;
       return deleteDone(act.id);
@@ -2830,16 +2831,19 @@ function bentoMsgrReactionItem(menu, emoji) {
   // the menu, read, still offers "Archive chat"; a row whose menu can never be read is a hold (3), never a false
   // done. A chat that is back UNREAD was archived and then written in: also 0, since re-archiving would hide it.
   function awaitArchived(cid, wasUnread) {
+    // The row's own archive word: an archived chat's menu offers "Unarchive chat" where a live one offers "Archive
+    // chat". Probe for "Unarchive chat" with "Archive chat" as the ``already`` word, so one menu read decides either
+    // way at once (openRowMenu returns the item for archived, the "already" marker for not; never clicks).
+    var archivedWord = { label: /^\s*unarchive chat\s*$/i, exclude: /^\s*delete chat\s*$/i, already: /^\s*archive chat\s*$/i };
     return new Promise(function (resolve) {
       var tries = 0, readOnce = false;
       (function check() {
         var a = convAnchor(cid);
-        // Read the row's archive word off its menu: "Unarchive chat" (archived) vs "Archive chat"; null when the
-        // row recycled out or the menu wouldn't open. openRowMenu returns no item (code 0) on the "already" word.
         var probe = a && a.closest('[role="row"]')
-          ? openRowMenu(a, cid, bentoMsgrActionControl("archive"), clickControl).then(function (menu) {
-            closeMenu();
-            return menu.code !== 0 ? null : !menu.item;
+          ? openRowMenu(a, cid, archivedWord, clickControl).then(function (menu) {
+            closeMenu(); // only reading the word; never actuate
+            if (menu.code !== 0) return null; // the menu could not be read for this row
+            return !!menu.item; // the item is "Unarchive chat" (archived); the "already" marker is "Archive chat" (not)
           })
           : Promise.resolve(null);
         probe.then(function (archived) {
