@@ -347,7 +347,7 @@ function bentoPendingToShow(pending, serverMessages) {
 // Wording shared by every failed send (text box, chat bubble, Drafts list, toast): one that may already have
 // gone out reads "Check first", never "Not sent"/"Couldn't send", so Retry never looks safe (a2828). Pure.
 function bentoSendTrouble(maybeSent, why) {
-  const reason = String(why || "").replace(/; not sent$/, "") || (maybeSent ? "it may already have been sent" : "");
+  const reason = String(why || "").replace(/; not sent$/, "").replace(/^(Not sent: )+/, "") || (maybeSent ? "it may already have been sent" : "");
   return (maybeSent ? "Check first" : "Not sent") + (reason ? ": " + reason : "");
 }
 

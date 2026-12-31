@@ -373,7 +373,10 @@ function bentoIsCopy(held, shown) {
 // Why a compose must not be sent, or "": ``shown`` is what Gmail has on it, {to, cc, bcc, subject}, each null
 // when it couldn't be read. It has to be exactly who and what Bento shows, and nobody in Bcc. Pure, node-tested.
 function bentoSendProblem(draft, shown) {
-  if (!shown.to || !shown.cc || !shown.bcc) return "Not sent: Bento couldn't read who Gmail would send this to";
+  var unread = ["to", "cc", "bcc"].filter(function (name) { return !shown[name]; });
+  if (unread.length) return "Not sent: Bento couldn't read who is in " + unread.map(function (name) {
+    return name.charAt(0).toUpperCase() + name.slice(1);
+  }).join(", ") + " in Gmail";
   var same = bentoSamePeople(bentoRecipients(draft.to), shown.to) && bentoSamePeople(bentoRecipients(draft.cc), shown.cc);
   if (!same || shown.bcc.length) return "Not sent: the recipients in Gmail aren't the ones Bento shows";
   return shown.subject !== null && bentoSameText(draft.subject, shown.subject) ? ""
@@ -2267,13 +2270,23 @@ var BENTO_ACTION_LABELS = {
       }
       return clear().then(function (cleared) {
         return cleared && wanted.reduce(function (chain, address) {
-          return chain.then(function () {
+          return chain.then(function (ok) {
+            if (!ok) return false;
             focusOn(input);
             setInputValue(input, address);
             pressKey(input, "Enter", 13);
-            return waitFor(function () { return bentoHasAddress(shownIn(compose, name) || [], address); }, 3000);
+            function took() { return bentoHasAddress(shownIn(compose, name) || [], address); }
+            // A hidden tab can let Enter go by with the address still typed; Gmail also takes one when the box
+            // loses focus.
+            return waitFor(took, 3000).then(function (done) {
+              if (done) return true;
+              onlyUnseen();
+              input.dispatchEvent(new FocusEvent("blur"));
+              input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+              return waitFor(took, 3000);
+            });
           });
-        }, Promise.resolve()).then(function () { return true; });
+        }, Promise.resolve(true)).then(function (ok) { return ok || "typed"; });
       });
     });
   }
@@ -2283,8 +2296,10 @@ var BENTO_ACTION_LABELS = {
   // whose subject is changed, so a subject that already matches is left alone.
   function fillCompose(draft, compose, bodyEl) {
     return setRecipients(compose, "to", bentoRecipients(draft.to)).then(function (toOk) {
+      if (toOk === "typed") return "Gmail didn't take an address typed in To";
       if (!toOk) return "To field not found or not editable (fields: " + fieldLabels(compose) + ")";
       return setRecipients(compose, "cc", bentoRecipients(draft.cc)).then(function (ccOk) {
+        if (ccOk === "typed") return "Gmail didn't take an address typed in Cc";
         if (!ccOk) return "Cc field not found or not editable (fields: " + fieldLabels(compose) + ")";
         var subject = q(compose, SUBJECT_FIELD);
         if (!subject) return "Subject field not found";
