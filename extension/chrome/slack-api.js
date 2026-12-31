@@ -351,21 +351,15 @@
   }
 
   // ---- Slack conversation typing, grouping & naming -------------------------------------------
-  // "dm" (1:1), "mpim" (group DM), or "channel" (public/private). Slack's flags win; absent them, the
-  // channel-id prefix decides: D… = DM, G… = legacy group DM, C… = channel.
+  // "dm" (1:1), "mpim" (group DM), "channel" (public/private), or "" when what is known doesn't settle it.
+  // The id settles only a DM (D…): on Enterprise Grid a group DM's id is C-prefixed like a channel's, and an
+  // old private channel's is G-prefixed like a group DM's. Nor does a bare is_channel/is_group/is_private
+  // flag: Grid sets it on group DMs too. A group DM's name is "mpdm-a--b--c-1"; any other name is a channel's.
   function slackChannelType(chan, cid) {
-    if (chan) {
-      if (chan.is_im) return "dm";
-      if (chan.is_mpim) return "mpim";
-      // On Enterprise Grid a group DM's id is C-prefixed (like a channel), but its name is the
-      // canonical "mpdm-a--b--c-1" -- catch that before the is_channel flag, which Grid also sets.
-      if ((chan.name || "").indexOf("mpdm-") === 0) return "mpim";
-      if (chan.is_channel || chan.is_group || chan.is_private) return "channel";
-    }
-    var id = String(cid || (chan && chan.id) || "");
-    if (id.charAt(0) === "D") return "dm";
-    if (id.charAt(0) === "G") return "mpim";
-    return "channel";
+    var name = (chan && chan.name) || "";
+    if ((chan && chan.is_im) || String(cid || (chan && chan.id) || "").charAt(0) === "D") return "dm";
+    if ((chan && chan.is_mpim) || name.indexOf("mpdm-") === 0) return "mpim";
+    return name ? "channel" : "";
   }
 
   // Bento thread grouping id by conversation type (Scott's spec):
@@ -407,56 +401,43 @@
     return "";
   }
 
-  // Conversation id -> "dm" | "mpim" | "channel", as last settled by channelMeta in this page.
-  var _knownTypes = Object.create(null);
+  // Conversation id -> { type, chip }, as last settled by channelMeta in this page.
+  var _known = Object.create(null);
 
   // Resolve a channel's {type, chip} once and cache it. ``chip`` is the conversation DESCRIPTOR shown
   // on the row: "#channel" for a channel, "DM" for a 1:1, "Group DM" for an mpim. The row's title and
-  // participants carry the actual names, so the chip needs no name lookup (sync, no extra API calls).
+  // participants carry the actual names, so the chip needs no name lookup. ``type`` is "" when neither the
+  // object nor conversations.info settles it: such a conversation's messages are not filed at all, since a
+  // group DM taken for a channel splits into a thread per message.
   async function channelMeta(cache, chan, cid, token, dmContext, run) {
     var id = String(cid || (chan && chan.id) || "");
-    if (cache[id] !== undefined) return cache[id];
+    var type = slackChannelType(chan, id);
+    // One that stayed unsettled is looked at again only when there is something new to go by.
+    if (cache[id] !== undefined && (cache[id].type || !(type || dmContext))) return cache[id];
     var resolved = chan;
-    var source;
-    // A dm/mpim SIGNAL on the object (is_im, is_mpim, or the Grid "mpdm-" name) settles the type, and a
-    // channel's real (non-mpdm) name lets us build the chip with no call. A BARE is_channel/is_group/
-    // is_private flag does NOT settle it: on Enterprise Grid a group DM (mpim) also carries is_channel
-    // and a C-prefixed id, and its only distinguishing mark is the "mpdm-" name, which the search-match
-    // object often omits. So we never trust is_channel alone to mean "channel" -- absent a dm/mpim signal
-    // or a name, we fall through to the authoritative conversations.info lookup. (The old gate skipped it
-    // whenever ANY flag was set, so a Grid mpim with only is_channel was typed "channel" and split into
-    // per-ts threads.)
-    var dmSignal = !!chan && (chan.is_im || chan.is_mpim || (chan.name || "").indexOf("mpdm-") === 0);
-    var haveName = !!(chan && chan.name);
-    if (dmSignal || haveName) {
-      source = "flags";
-    } else if (id && token) {
+    var source = "flags";
+    if (!type && id && token) {
       try {
         var info = await call("conversations.info", token, { channel: id });
         if (info && info.channel) { resolved = info.channel; source = "conversations.info"; }
         else { source = "conversations.info-empty"; }
       } catch (e) {
-        void e; // fall back to the id-prefix heuristic / dm-context backstop; call() logs the failure
+        void e; // the dm-context backstop may still settle it; the run's tally counts the failure
         source = "conversations.info-error";
       }
-    } else {
-      source = "id-prefix";
+      type = slackChannelType(resolved, id);
     }
-    var type = slackChannelType(resolved, id);
     // A DM/group-DM context (a "to:me" search match, or completion of a conversation already typed
-    // dm/mpim) can NEVER be a channel -- "to:me" matches only DMs and group DMs. So if typing still lands
-    // on "channel" (Grid hid the mpim signal AND conversations.info was refused or nameless), it is a
-    // group DM, not a channel. This is the backstop that guarantees an mpim never falls back to "channel"
-    // and never splits into per-ts channel threads.
-    if (dmContext && type === "channel") { type = "mpim"; source = source + "+dm-context"; }
-    var chip;
+    // dm/mpim) can NEVER be a channel -- "to:me" matches only DMs and group DMs. So what isn't a DM here is
+    // a group DM, even when Grid hid the mpim signal AND conversations.info was refused or nameless.
+    if (dmContext && type !== "dm" && type !== "mpim") { type = "mpim"; source = source + "+dm-context"; }
+    var chip = "";
     if (type === "dm") {
       chip = "DM";
     } else if (type === "mpim") {
       chip = "Group DM";
-    } else {
-      var cn = (resolved && resolved.name) || "";
-      chip = cn ? "#" + cn : "#channel";
+    } else if (type) {
+      chip = "#" + resolved.name;
     }
     // name/peer feed the "to" line: a Grid group DM's "mpdm-" name lists its members' handles, and a
     // 1:1 DM's ``user`` is the other party (Grid refuses conversations.members for our token).
@@ -466,12 +447,24 @@
       peer: (resolved && resolved.user) || ""
     };
     // Remembered beyond this run for the DOM scrape, which can't tell a Grid group DM from a channel.
-    _knownTypes[id] = type;
+    if (type) _known[id] = { type: type, chip: chip };
     // Once per conversation (the cache gates this body): the type assigned and where it came from. This
     // is how a misclassified group DM shows on live.
-    bump(run, "type_" + type);
+    bump(run, "type_" + (type || "unsettled"));
     bump(run, "typed_by_" + source);
     return cache[id];
+  }
+
+  // Ask Slack what kind of conversation the page has open, for the DOM scrape. Resolves to its type, or ""
+  // when Slack won't say. The active workspace is asked first: the others don't know its conversations.
+  async function settleType(cid) {
+    var active = readConfig().lastActiveTeamId;
+    var teams = allTeams().filter(function (t) { return !!t.token; })
+      .sort(function (a, b) { return (b.id === active) - (a.id === active); });
+    for (var i = 0; i < teams.length && !_known[cid]; i++) {
+      await channelMeta(Object.create(null), null, cid, teams[i].token, false, null);
+    }
+    return _known[cid] ? _known[cid].type : "";
   }
 
   // The Slack API carries reactions on a message as [{name, count, users}]. Map to Bento's
@@ -825,6 +818,7 @@
         var chan = m.channel || null;
         var cid = (chan && chan.id) || "";
         var meta = await channelMeta(metaCache, chan, cid, token, dmContext, run);
+        if (!meta.type) { bump(run, "unfiled"); continue; } // it stays in ``seen``: unfiled is not gone
         var text = await resolveMentions(m.text || "", nameOf);
         // Resolve the sender name the SAME way as the conversations.history/replies paths (users.info
         // via nameOf), so a message that arrives by both search and history carries one name.
@@ -1163,6 +1157,7 @@
   // Read back what Bento sent to one conversation. ``sent.root`` is a channel thread's first message.
   async function readSent(sent, accountId, accountName, token, uid, kit, run) {
     var meta = await channelMeta(kit.meta, null, sent.cid, token, !sent.root, run);
+    if (!meta.type) { bump(run, "unfiled"); return; } // it stays listed for the next light read
     var answer = sent.root
       ? await call("conversations.replies", token, { channel: sent.cid, ts: sent.root, limit: 200,
         oldest: Math.floor((Date.now() - SENT_REPLIES_MS) / 1000) })
@@ -1281,8 +1276,9 @@
     probe: probe, dryRun: dryRun, backfill: backfill, freshen: freshen, call: call, allTeams: allTeams,
     // Whether a read is under way in this page, which taking the page elsewhere would cut off.
     reading: function () { return !!(_running || _light); },
-    // The conversation type the backfill settled for an id, or "" when it hasn't met it.
-    knownType: function (cid) { return _knownTypes[cid] || ""; },
+    // What this page has settled about a conversation: its { type, chip }, or null when it hasn't yet.
+    known: function (cid) { return _known[cid] || null; },
+    settleType: settleType,
     // Resolve "<@U…>"/"<@U…|handle>" id-mentions in arbitrary text to "@DisplayName". Returns a
     // Promise<string>; never rejects (unresolved ids fall back to "@<id>").
     resolveMentionsInText: function (text) { return resolveMentions(text, sharedNameOf()); }

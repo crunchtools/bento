@@ -74,6 +74,32 @@ function bentoSlackRowUnread(row) {
   return /unread|new item|mention/i.test(row.getAttribute("aria-label") || "");
 }
 
+// The conversation a permalink is in, and the root ts of its thread; "" for either when it doesn't say.
+function bentoSlackLinkPlace(link) {
+  return {
+    cid: (String(link).match(/\/archives\/([A-Z0-9]+)\//) || [])[1] || "",
+    root: (String(link).match(/[?&]thread_ts=(\d+\.\d+)/) || [])[1] || ""
+  };
+}
+
+// One message's permalink, which records the conversation it is in: a channel thread's Bento id is only its root
+// ts, so without this a reply to it has nowhere to go. ``href`` is the link on the message's time, taken when it
+// is THIS message's (its ts, dot removed: one that quotes another carries that one's link too). Failing that, it
+// is built the same way for the ``open`` conversation, { domain, cid }. ``paneRoot`` is the root ts of the thread
+// pane the message is in, or "". "" when nothing says which conversation it is.
+function bentoSlackPermalink(href, ts, open, paneRoot) {
+  var id = String(ts).replace(".", "");
+  var own = String(href || "").match(/^https:\/\/[a-z0-9.-]+\.slack\.com\/archives\/[A-Z0-9]+\/p(\d+)(?:\?[^#]*)?$/);
+  var link = own && own[1] === id ? href : "";
+  if (!link) {
+    if (!open.domain || !/^[CDG][A-Z0-9]+$/.test(open.cid)) return "";
+    link = "https://" + open.domain + ".slack.com/archives/" + open.cid + "/p" + id;
+  }
+  var place = bentoSlackLinkPlace(link);
+  if (!paneRoot || paneRoot === ts || place.root) return link;
+  return link + (link.indexOf("?") < 0 ? "?" : "&") + "thread_ts=" + paneRoot + "&cid=" + place.cid;
+}
+
 (function () {
   "use strict";
 
@@ -306,13 +332,24 @@ function bentoSlackRowUnread(row) {
     return m ? m[1] : "";
   }
 
-  // "dm" (D…), "mpim" (G…, legacy group DM), "channel" (C…), or "" when the id prefix is unknown.
-  function conversationType(cid) {
-    var id = String(cid || "");
-    if (id.charAt(0) === "D") return "dm";
-    if (id.charAt(0) === "G") return "mpim";
-    if (id.charAt(0) === "C") return "channel";
-    return "";
+  // What is known of a conversation: { type, chip }. Its id alone settles only a DM (D…): on Enterprise Grid
+  // a group DM's id starts with C like a channel's. For any other the API's answer is needed, and until that
+  // is in the type is "" and its messages are left alone: a group DM read as a channel splits into a thread
+  // per message. The answer brings another scrape.
+  var SETTLE_AGAIN_MS = 300000; // how long before Slack is asked again about one it wouldn't settle
+  var askedAt = Object.create(null); // conversation id -> when
+  function conversationKind(cid) {
+    if (cid.charAt(0) === "D") return { type: "dm", chip: "DM" };
+    var api = window.BentoSlackApi;
+    var known = api && api.known(cid);
+    if (known) return known;
+    if (api && /^[CG][A-Z0-9]+$/.test(cid) && !(Date.now() - askedAt[cid] < SETTLE_AGAIN_MS)) {
+      askedAt[cid] = Date.now();
+      api.settleType(cid).then(function (type) {
+        if (type) Bento.syncNow();
+      }).catch(function (err) { console.warn("Bento: could not settle a Slack conversation's type", err); });
+    }
+    return { type: "", chip: "" };
   }
 
   // The logged-in user's display name, best-effort, for marking his OWN messages "self" so the server
@@ -426,29 +463,15 @@ function bentoSlackRowUnread(row) {
       text(q(document, ".p-classic_nav__model__title__name")) ||
       (document.title || "").replace(/\s*\|.*$/, "").trim();
 
-    // The open conversation's id and type drive BOTH the subject and the grouping, matching the
-    // Slack web-API backfill (slack-api.js): a DM/group DM is one conversation bucketed per day, a
-    // channel thread stays grouped by its root, a standalone channel message stands alone.
+    // The conversation's id and type drive BOTH the chip and the grouping, matching the Slack web-API
+    // backfill (slack-api.js): a DM/group DM is one conversation, a channel thread stays grouped by its
+    // root, a standalone channel message stands alone.
     var convId = conversationId();
-    // The API's answer wins where the backfill has met this conversation: on Enterprise Grid a group DM's
-    // id starts with C like a channel's, and read as one it would split into a thread per message.
-    var api = window.BentoSlackApi;
-    var convType = (api && api.knownType && api.knownType(convId)) || conversationType(convId);
+    var open = { domain: (workspaceFromConfig() || {}).domain || "", cid: convId };
     // A DM with yourself: every line in it is Scott's own, addressed to "me". Computed once per scrape
     // from the conversation title so every row of a self-DM carries the self signal, not just the one
     // row whose sender name the DOM happened to render (grouped follow-ons omit it). See the helper.
-    var selfDmTo = bentoSlackSelfDmTo(convType, channelName, loggedInUserName());
-    // Conversation chip (the row descriptor, matching slack-api.js): "#channel" for a channel, "DM"
-    // for a 1:1, "Group DM" for an mpim. The row TITLE comes from the thread's root message text
-    // (server-side), so the per-message subject stays the message's own first line.
-    var convChip = "";
-    if (convType === "channel") {
-      convChip = channelName ? "#" + channelName : "#channel";
-    } else if (convType === "dm") {
-      convChip = "DM";
-    } else if (convType === "mpim") {
-      convChip = "Group DM";
-    }
+    var openSelfDmTo = bentoSlackSelfDmTo(convId.charAt(0) === "D" ? "dm" : "", channelName, loggedInUserName());
 
     // If the thread pane is open, its root plus replies are rendered as their
     // own message containers. The root's ts is the thread-parent ts: group every
@@ -491,21 +514,22 @@ function bentoSlackRowUnread(row) {
         if (!tsStr) continue;
         var tsNum = parseTs(tsStr);
 
+        // The conversation this message is in, which its own link says: beside the open one, a thread pane
+        // or Slack's Threads view shows messages from others.
+        var paneRoot = (threadPane && threadPane.contains(box) && threadRootTs) || "";
+        var permalink = bentoSlackPermalink(attr(q(box, "a.c-timestamp[href]"), "href"), tsStr, open, paneRoot);
+        var place = bentoSlackLinkPlace(permalink);
+        var cid = place.cid || convId;
+        var kind = conversationKind(cid);
+        if (!kind.type) continue; // not filed on a guess: it is collected once Slack has said what it is
+        var selfDmTo = cid === convId ? openSelfDmTo : "";
+
         // Grouping (source_thread_id), matching slack-api.js:
-        //  - DM / group DM: ONE conversation per channel -> the convId alone, so the whole window's
+        //  - DM / group DM: ONE conversation per channel -> its id alone, so the whole window's
         //    back-and-forth collapses into a single row (like Gmail, one thread per person).
-        //  - channel thread (pane open): the pane root ts, so replies collapse onto the root.
+        //  - channel thread: its root ts, so replies collapse onto the root.
         //  - standalone channel message: its own ts.
-        //  - unknown conversation type (no usable id): fall back to the old pane-root-or-own-ts.
-        var inThread = !!(threadPane && threadPane.contains(box));
-        var threadId;
-        if ((convType === "dm" || convType === "mpim") && convId) {
-          threadId = convId;
-        } else if (convType === "channel") {
-          threadId = (inThread && threadRootTs) || tsStr || null;
-        } else {
-          threadId = (inThread && threadRootTs) || tsStr || null;
-        }
+        var threadId = kind.type === "channel" ? paneRoot || place.root || tsStr : cid;
 
         var snippet = toSnippet(bodyText);
         var msg = {
@@ -524,8 +548,9 @@ function bentoSlackRowUnread(row) {
           to: selfDmTo,
           // Subject = this message's own first line (the ROW title is the thread root's, server-side).
           subject: firstLineOf(bodyText) || channelName || snippet,
-          // Conversation descriptor chip ("#channel" / "DM" / "Group DM"); "" when type unknown.
-          chip: convChip,
+          // Conversation descriptor chip ("#channel" / "DM" / "Group DM"), as slack-api.js names it.
+          chip: kind.chip,
+          permalink: permalink,
           date: once(
             text(q(box, ".c-timestamp__label")) ||
               text(q(box, ".c-timestamp"))
@@ -1032,5 +1057,7 @@ if (typeof module !== "undefined" && module.exports) {
     wantsThread: bentoSlackWantsThread,
     textLanded: bentoSlackTextLanded,
     stageError: bentoSlackStageError,
+    permalink: bentoSlackPermalink,
+    linkPlace: bentoSlackLinkPlace,
   };
 }
