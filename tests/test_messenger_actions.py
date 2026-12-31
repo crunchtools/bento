@@ -203,6 +203,67 @@ def _unread(store: Store) -> int:
     return int(row[0])
 
 
+def _list_row(words: str, *, unread: bool = True, cid: str = _CID) -> IngestMessage:
+    # The conversation's ONE list/summary row ("L"), as the Chats-list scrape sends it: its preview line and the
+    # site's own unread flag for the whole chat. Not a real bubble.
+    return IngestMessage(
+        source="messenger",
+        source_message_id=f"L{cid}",
+        source_thread_id=cid,
+        from_name="Tom",
+        from_address="",
+        to="weekend crew",
+        chip="Group DM",
+        subject=words,
+        snippet=words,
+        body_text=words,
+        unread=unread,
+        ts=_PAST_TS,
+    )
+
+
+def test_opening_a_chat_whose_only_unread_row_is_the_summary_stays_read_across_scrapes(store: Store) -> None:
+    # a2873: a group chat whose bubbles are all read but whose list SUMMARY row ("L") is unread. Opening it marks the
+    # chat read in Bento AND mirrors the read to Messenger; but Messenger keeps the chat bold on its own Chats list,
+    # so the next scrape re-sends the L row unread. The landed Bento read must still hold that L row read.
+    _enable(store)
+    tid = f"messenger:{_CID}"
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=False), _list_row("see you then", unread=True)])
+    assert _unread(store) == 1  # the L summary row is the one lit row
+
+    queued = store.perform_action("read", tid)  # opening the chat
+    assert queued is not None
+    assert queued["state"] == "queued"  # the L row was unread, so the read mirrors to Messenger
+    assert _unread(store) == 0
+    store.complete_action(queued["id"], ok=True)  # Messenger applied the mark-read
+
+    # Messenger still shows the chat unread on its Chats list (its summary stays bold), so a scrape re-sends the L
+    # row unread with the SAME preview. Without the fix this re-lights the thread's one remaining unread row.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_list_row("see you then", unread=True)])
+    assert _unread(store) == 0
+
+    # A genuinely newer line (a changed preview) does re-light it -- the read only held the line it was made on.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_list_row("one more thing", unread=True)])
+    assert _unread(store) == 1
+
+
+def test_marking_the_summary_row_unread_again_is_not_overridden_by_the_read_survival(store: Store) -> None:
+    # The a2873 survival holds a READ; a later explicit "mark unread" must win, not be forced back to read.
+    _enable(store)
+    tid = f"messenger:{_CID}"
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=False), _list_row("see you then", unread=True)])
+    read = store.perform_action("read", tid)
+    store.complete_action(read["id"], ok=True)
+    assert _unread(store) == 0
+
+    unread = store.perform_action("unread", tid)  # Scott marks it unread again
+    assert unread is not None
+    assert _unread(store) == 1
+    # A scrape with the same preview must not drag it back to read: the latest mark is now 'unread'.
+    store.upsert_messages(MESSENGER_ACCOUNT, [_list_row("see you then", unread=True)])
+    assert _unread(store) == 1
+
+
 def test_read_and_unread_both_reach_messenger_and_only_the_latest_goes_out(store: Store) -> None:
     _enable(store)
     tid = f"messenger:{_CID}"
