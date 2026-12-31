@@ -5,7 +5,23 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine } = require("../../web/static/app.js");
+const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, _setSources } = require("../../web/static/app.js");
+
+// The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
+// reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
+// controls read are kept: per-action tier, each n/a reason, and the spam-is-e2ee-only runtime flag. The
+// app-shell fetch does this in the browser; under node the tests load it by hand before anything renders.
+const EDIT = "editing or unsending a sent message isn't supported";
+const SENDATT = "sending attachments isn't supported yet";
+const MUTE = "muting a conversation isn't an action here";
+const BENTO_SOURCES_FIXTURE = {
+  gmail: { id: "gmail", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "n/a", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { react: "Gmail has no emoji reactions", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  slack: { id: "slack", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "bento", unarchive: "bento", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "n/a", spam: "n/a", delete: "n/a", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { open_attachments: "Slack attachments aren't shown yet", spam: "Slack has no report-spam", delete: "a Slack message can't be deleted at the source", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  messages: { id: "messages", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "bento", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Google Messages has no report-spam", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  messenger: { id: "messenger", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "Messenger has no labels or folders", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: true },
+  linkedin: { id: "linkedin", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "n/a", reply: "native", react: "native", open_attachments: "n/a", spam: "n/a", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "LinkedIn has no labels or folders", new_message: "open the conversation in LinkedIn first, then reply", open_attachments: "LinkedIn attachments aren't shown yet", spam: "LinkedIn's own Report/Block is the path", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+};
+_setSources(BENTO_SOURCES_FIXTURE);
 
 test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknown are not", () => {
   assert.equal(isChatSource("slack"), true);
@@ -86,34 +102,53 @@ test("trashNote: says texts are archived in Google Messages, only when they will
   assert.equal(trashNote("archive", texts, true), "");
 });
 
-test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ a reason otherwise", () => {
-  // Messenger e2ee: live, behind a confirm before the outbound report.
+test("capability: tier and n/a reason come from the declaration, fail closed on a miss (S10/D1)", () => {
+  // The tier is read from the declaration; a non-n/a action carries no reason.
+  assert.deepEqual(capability("gmail", "spam"), { tier: "native", reason: "" });
+  assert.deepEqual(capability("slack", "label"), { tier: "bento", reason: "" });
+  // An n/a action carries the plugin's own one-line reason.
+  assert.deepEqual(capability("messenger", "label"), { tier: "n/a", reason: "Messenger has no labels or folders" });
+  assert.deepEqual(capability("linkedin", "spam"), { tier: "n/a", reason: "LinkedIn's own Report/Block is the path" });
+  // Fail closed: an unknown source, an unknown action, or a source not in the loaded map -> n/a, no reason.
+  assert.deepEqual(capability("nope", "spam"), { tier: "n/a", reason: "" });
+  assert.deepEqual(capability("gmail", "teleport"), { tier: "n/a", reason: "" });
+});
+
+test("capability: declarations that never loaded fail closed (every control greys)", () => {
+  _setSources(null);
+  try {
+    assert.deepEqual(capability("gmail", "spam"), { tier: "n/a", reason: "" });
+    assert.deepEqual(reportSpamControl("gmail", false), { active: false, reason: "" });
+  } finally {
+    _setSources(BENTO_SOURCES_FIXTURE); // restore for the rest of the file
+  }
+});
+
+test("reportSpamControl: Gmail live (no confirm); Messenger e2ee live w/ confirm; greyed w/ the declared reason otherwise", () => {
+  // Messenger (declared spam_requires_e2ee) on an e2ee chat: live, behind a confirm before the outbound report.
   const enc = reportSpamControl("messenger", true);
   assert.equal(enc.active, true);
   assert.equal(enc.verb, "spam");
   assert.ok(enc.confirm.length > 0);
-  // Messenger non-e2ee: greyed with the encrypted-only reason, never hidden.
+  // Messenger non-e2ee: greyed with the encrypted-only RUNTIME reason (not a declared n/a reason), never hidden.
   const plain = reportSpamControl("messenger", false);
   assert.equal(plain.active, false);
   assert.ok(/encrypted/i.test(plain.reason));
-  // Slack cannot report spam at all, and Google Messages has its own way: greyed, each with its reason.
-  for (const [src, why] of [["slack", /Gmail/], ["messages", /in Google Messages/]]) {
+  // Slack and Google Messages declare spam n/a: greyed, each with the plugin's own reason.
+  for (const [src, why] of [["slack", /Slack has no report-spam/], ["messages", /Google Messages has no report-spam/]]) {
     const c = reportSpamControl(src, true);
     assert.equal(c.active, false);
     assert.match(c.reason, why);
   }
-  // LinkedIn is greyed too, but with its OWN reason (LinkedIn has its own Report / Block) -- it must NOT
-  // fall through to the live Gmail spam path (it has no e2ee flag, so a bare source check decides it).
+  // LinkedIn declares spam n/a with its OWN reason -- it must NOT fall through to the live Gmail spam path.
   const li = reportSpamControl("linkedin", true);
   assert.equal(li.active, false);
-  assert.ok(/LinkedIn/i.test(li.reason) && /Report/i.test(li.reason));
-  // Gmail (and any mail source): a normal, live spam report with no extra confirm.
-  for (const src of ["gmail", "", undefined]) {
-    const c = reportSpamControl(src, false);
-    assert.equal(c.active, true);
-    assert.equal(c.verb, "spam");
-    assert.equal(c.confirm, "");
-  }
+  assert.match(li.reason, /LinkedIn's own Report\/Block/);
+  // Gmail: a normal, live spam report with no extra confirm (native, not e2ee-gated).
+  const g = reportSpamControl("gmail", false);
+  assert.equal(g.active, true);
+  assert.equal(g.verb, "spam");
+  assert.equal(g.confirm, "");
 });
 
 test("messengerThreadUrl: e2ee vs plain messenger.com link; empty for any other source", () => {
@@ -361,6 +396,7 @@ global.window = { print() {}, open() {}, addEventListener() {} };
 global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
+global.bentoCapability = capability;          // real declaration lookup the toolbar/cards read (S10/D2)
 global.bentoControlReason = controlReason;
 global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoMirrorOn = mirrorOn;
@@ -631,12 +667,12 @@ test("thread toolbar (Messenger e2ee): Report spam is a real, enabled action", (
   assert.ok(spam && !spam.disabled, "Report spam is enabled for an e2ee Messenger chat");
 });
 
-test("thread toolbar (Slack): Report spam is greyed with the Gmail-only reason", () => {
+test("thread toolbar (Slack): Report spam is greyed with the declared Slack reason", () => {
   global.currentThread = { thread_id: "slack:c1", source: "slack", account: "", messages: [{ source: "slack" }] };
   const spams = allButtons(messageToolbar()).filter(
-    (b) => b.getAttribute("aria-label") === "Report spam — only Gmail mail can be reported as spam"
+    (b) => b.getAttribute("aria-label") === "Report spam — Slack has no report-spam"
   );
-  assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the Gmail-only reason on both paths");
+  assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the declared Slack reason on both paths");
 });
 
 test("thread toolbar (LinkedIn): Open in LinkedIn is a real link-out; Report spam is greyed with the LinkedIn reason", () => {
@@ -647,7 +683,7 @@ test("thread toolbar (LinkedIn): Open in LinkedIn is a real link-out; Report spa
   assert.ok(openLi && !openLi.disabled, "Open in LinkedIn is an enabled link-out for a LinkedIn thread");
   // Report spam is greyed (LinkedIn has its own Report / Block), never live, on both the inline and overflow paths.
   const spams = allButtons(toolbar).filter(
-    (b) => b.getAttribute("aria-label") === "Report spam — report it in LinkedIn, with its own Report / Block"
+    (b) => b.getAttribute("aria-label") === "Report spam — LinkedIn's own Report/Block is the path"
   );
   assert.ok(spams.length >= 2 && spams.every((b) => b.disabled), "greyed with the LinkedIn Report/Block reason on both paths");
   // Labels and Move to are greyed with the LinkedIn no-labels reason.
@@ -660,7 +696,7 @@ test("thread toolbar (LinkedIn): Open in LinkedIn is a real link-out; Report spa
 test("thread toolbar (Google Messages): what can't be done is greyed, and says why", () => {
   global.currentThread = { thread_id: "messages:c1", source: "messages", account: "", messages: [{ source: "messages" }] };
   const spam = allButtons(messageToolbar()).filter((b) => (b.getAttribute("aria-label") || "").startsWith("Report spam — "));
-  assert.ok(spam.length >= 2 && spam.every((b) => b.disabled && /report it in Google Messages/.test(b.getAttribute("aria-label"))));
+  assert.ok(spam.length >= 2 && spam.every((b) => b.disabled && /Google Messages has no report-spam/.test(b.getAttribute("aria-label"))));
   // Bento's own labels work on a text, so these stay.
   for (const label of ["Move to", "Labels"]) assert.ok(!buttonNamed(messageToolbar(), label).disabled, label);
 });

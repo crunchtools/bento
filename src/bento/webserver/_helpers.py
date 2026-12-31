@@ -20,8 +20,8 @@ from bento.newsletter import (
     memory_server_for,
     validate_memory_server,
 )
+from bento.sources import SOURCES
 from bento.store import (
-    ACCOUNT_URL_SPECS,
     Account,
     LabelRow,
     StoredMessage,
@@ -394,7 +394,7 @@ def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> d
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
     """One detected account for the Accounts API and the nav."""
-    url_spec = ACCOUNT_URL_SPECS.get(account.kind, {})
+    descriptor = SOURCES.get(account.kind)
     return {
         "id": account.id,
         "kind": account.kind,
@@ -403,8 +403,8 @@ def _account_json(account: Account, settings: dict[str, object]) -> dict[str, ob
         # stored URL must match and an example of one are shown in Settings next to the field.
         "driver": account.kind,
         "url": account.url,
-        "url_pattern": url_spec.get("pattern", ""),
-        "url_example": url_spec.get("example", ""),
+        "url_pattern": descriptor.url_pattern if descriptor else "",
+        "url_example": descriptor.url_example if descriptor else "",
         "address": account.address,
         "display_name": account.display_name,
         "color": account.color,
