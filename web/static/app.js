@@ -51,15 +51,6 @@ function bentoIsChatSource(sourceOrKind) {
   return sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger" || sourceOrKind === "linkedin";
 }
 
-// Whether Bento can send into a source. The capability split in the thread view: Gmail and Slack take a
-// reply/draft, and Facebook Messenger and LinkedIn take a reply too (typed into their own composer via the
-// open tab, the same sends channel as Slack). Only Google Messages has its own message box under the
-// conversation (app-texts.js) instead of the editor, so it alone cannot send through here. Everything
-// presentational is identical regardless.
-function bentoSourceCanSend(sourceOrKind) {
-  return sourceOrKind !== "messages";
-}
-
 // Whether what is done to a chat of this source in Bento goes out to the site too. Google Messages also has a dry run.
 function bentoMirrorOn(source, settings) {
   const mirror = (settings || {})[source + "_mirror"];
@@ -434,19 +425,30 @@ function bentoSelfInitial(source, letter, identityName, address) {
   return (basis.replace(/^[^A-Za-z0-9]+/, "").charAt(0) || "?").toUpperCase();
 }
 
-// Resolve a LinkedIn compose's To name to the conversation it must go INTO. A name is NOT an identity on
-// LinkedIn (many people share one), so a new message may only land in an EXISTING conversation: an unknown
-// name, or an ambiguous one (a shared name the recipients list returned with an empty thread_id), is refused
-// with a "why" and the editor stays open -- never a guessed thread (a2820). Matched returns its thread_id.
-// Pure and DOM-free so tests can cover it.
-function bentoLinkedinComposeTarget(name, recipients) {
+// Resolve a picker compose's To name to the conversation it must go INTO, for any source whose new message
+// is picked rather than typed (``requires_picker``, spec 003 §4.3, S10/D3). A name resolves when exactly one
+// known conversation carries it: returns that thread_id. Otherwise, a source whose service can start a brand
+// new chat from a typed name (``allowNew`` = descriptor.picker_new_from_search, Messenger) sends an empty
+// thread_id and the extension runs the service's own New-message search; every other picker source (Slack,
+// Google Messages, LinkedIn) is refused with a "why" and the editor stays open, since a name there is not an
+// identity (no match) or is shared across people (a collapsed entry with no thread_id). Pure, DOM-free.
+function bentoPickerTarget(name, recipients, allowNew) {
   const want = String(name || "").trim().toLowerCase();
-  const match = (recipients || []).find(function (r) { return String(r && r.name || "").toLowerCase() === want; });
-  if (!match) return { error: "Pick someone you already have a LinkedIn conversation with." };
-  if (!match.thread_id) {
-    return { error: "More than one LinkedIn conversation has that name. Open the right one and write there." };
+  // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
+  if (!want) return { error: "Type who you want to message." };
+  // One pass, stopping at the second match: the compose calls this on every keystroke, so don't allocate a
+  // filtered array or keep scanning once a name is already ambiguous.
+  const list = recipients || [];
+  let one = null;
+  let count = 0;
+  for (let i = 0; i < list.length && count < 2; i++) {
+    if (String(list[i] && list[i].name || "").toLowerCase() === want) { one = list[i]; count += 1; }
   }
-  return { thread_id: match.thread_id };
+  if (count !== 1) one = null;
+  if (one && one.thread_id) return { thread_id: one.thread_id };
+  if (allowNew) return { thread_id: "" }; // a typed new name: the service's own New-message search finds them
+  if (!count) return { error: "Pick someone you already have a conversation with." };
+  return { error: "More than one conversation has that name. Open the right one and write there." };
 }
 
 // The avatar initial's text colour for a #rrggbb background, picked so it stays readable: compare the
@@ -476,7 +478,6 @@ if (typeof module !== "undefined" && module.exports) {
     capability: bentoCapability,
     // Tests load the declarations by hand (there is no app-shell fetch under node).
     _setSources: function (map) { BENTO_SOURCES = map || {}; },
-    sourceCanSend: bentoSourceCanSend,
     controlReason: bentoControlReason,
     sourceControlReason: bentoSourceControlReason,
     openStateLabel: bentoOpenStateLabel,
@@ -491,7 +492,7 @@ if (typeof module !== "undefined" && module.exports) {
     messengerThreadUrl: bentoMessengerThreadUrl,
     detailOwnMessages: bentoDetailOwnMessages,
     linkedinThreadUrl: bentoLinkedinThreadUrl,
-    linkedinComposeTarget: bentoLinkedinComposeTarget,
+    pickerTarget: bentoPickerTarget,
     viewTabForPaint: bentoViewTabForPaint,
     isMediaPlaceholder: bentoIsMediaPlaceholder,
     pendingToShow: bentoPendingToShow,

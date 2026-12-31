@@ -7,22 +7,36 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { linkedinComposeTarget } = require("../../web/static/app.js");
+const { capability, pickerTarget, isChatSource, _setSources } = require("../../web/static/app.js");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-compose.js"), "utf8");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// The source declarations the compose code reads (GET /api/sources): requires_picker drives the To-picker,
+// picker_new_from_search allows a typed new name (Messenger), new_message gates the From-ladder. "readonly" is
+// a synthetic source with no way to originate, to exercise the greyed-From branch (spec 003 §4.3, S10/D3).
+const FIXTURE = {
+  gmail: { id: "gmail", label: "Gmail", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
+  slack: { id: "slack", label: "Slack", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
+  messages: { id: "messages", label: "Google Messages", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
+  messenger: { id: "messenger", label: "Messenger", requires_picker: true, picker_new_from_search: true, capabilities: { new_message: "native", reply: "native" }, reasons: {} },
+  linkedin: { id: "linkedin", label: "LinkedIn", requires_picker: true, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "native" }, reasons: { new_message: "open the conversation in LinkedIn first, then reply" } },
+  readonly: { id: "readonly", label: "Read-only", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "n/a" }, reasons: { new_message: "this source can't start a message" } },
+};
+_setSources(FIXTURE);
+const pageGlobals = { BENTO_SOURCES: FIXTURE, bentoCapability: capability, bentoPickerTarget: pickerTarget, bentoIsChatSource: isChatSource };
 
 /** The editor with a new message open; `ask(url)` answers each GET, `pick(kind)` changes From. */
 function editor(ask) {
   const list = { textContent: "", names: [], appendChild(opt) { this.names.push(opt.value); } };
   Object.defineProperty(list, "textContent", { set() { this.names = []; } });
   const toasts = [];
-  const page = vm.createContext({
+  const page = vm.createContext(Object.assign({
     showToast: (text) => toasts.push(text),
     console: { warn: () => null }, setTimeout: () => 0, clearTimeout: () => null, getJSON: ask,
     editorFrom: { value: "" },
     document: { getElementById: (id) => (id === "editor-to-list" ? list : null), createElement: () => ({}) },
-  });
+  }, pageGlobals));
   vm.runInContext(SOURCE, page);
   vm.runInContext(`const fillForReal = fillEditorFields; fillEditorFields = scheduleEditorSave = function () {}; currentDraft = { id: 1, kind: "compose" };
     accountKindByAddress = { fb: "messenger", li: "linkedin", mail: "gmail" };`, page);
@@ -31,7 +45,7 @@ function editor(ask) {
     list,
     toasts,
     pick(address) { page.editorFrom.value = address; return vm.runInContext("onEditorFromChange()", page); },
-    target: () => ({ ...vm.runInContext("messengerRecipients", page)[0] }),
+    target: () => ({ ...vm.runInContext("pickerRecipients", page)[0] }),
     close: () => vm.runInContext("currentDraft = null", page),
   };
 }
@@ -49,6 +63,17 @@ test("compose: changing From to another chat account swaps the names, both ways"
   await page.pick("fb");
   assert.equal(page.target().thread_id, "messenger:9");
   assert.deepEqual(page.list.names, ["Ned Porter"]);
+});
+
+test("compose: the recipients lookup is scoped by the encoded source AND account of the chosen From (S10/D3)", async () => {
+  // The picker names must belong to the account the message is sent from, so the GET must carry both the
+  // source and the account -- a missing or wrong account would load another account's conversations.
+  const urls = [];
+  const page = editor((url) => { urls.push(url); return byUrl(url); });
+  await page.pick("fb"); // the Messenger account "fb"
+  assert.ok(urls.includes("/api/recipients?source=messenger&account=fb"), "scoped to Messenger/fb: " + urls.join(" | "));
+  await page.pick("li"); // the LinkedIn account "li"
+  assert.ok(urls.includes("/api/recipients?source=linkedin&account=li"), "re-scoped to LinkedIn/li on From change: " + urls.join(" | "));
 });
 
 test("compose: a slow answer for the account just left never replaces the current one's names", async () => {
@@ -80,8 +105,7 @@ test("compose (LinkedIn): the names are read again at Send, so a second person o
   const page = editor(() => Promise.resolve({ recipients: [{ name: "Ned Porter", thread_id: two ? "" : "linkedin:2-abc" }] }));
   const patched = [];
   Object.assign(page.page, {
-    editorTo: { value: "Ned Porter" }, editorSend: {}, bentoSourceCanSend: () => true,
-    bentoLinkedinComposeTarget: linkedinComposeTarget,
+    editorTo: { value: "Ned Porter" }, editorSend: {},
     postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); },
   });
   await page.pick("li");
@@ -89,8 +113,71 @@ test("compose (LinkedIn): the names are read again at Send, so a second person o
   assert.deepEqual(patched, ["linkedin:2-abc"]);
   two = true;
   await vm.runInContext("sendEditor()", page.page);
-  assert.equal(patched.length, 1);
-  assert.match(page.toasts.pop(), /More than one LinkedIn conversation/);
+  assert.equal(patched.length, 1); // a strict (not search) picker refuses the now-ambiguous name
+  assert.match(page.toasts.pop(), /More than one conversation/);
+});
+
+test("compose (Messenger): a typed new name sends an empty thread_id for the service's own search (S10/D3)", async () => {
+  // Messenger has picker_new_from_search: a name with no known conversation is not refused -- the send goes out
+  // with an empty thread_id and the extension runs Messenger's own New-message search.
+  const page = editor(() => Promise.resolve({ recipients: [{ name: "Ned Porter", thread_id: "messenger:9" }] }));
+  const patched = [];
+  Object.assign(page.page, {
+    editorTo: { value: "Someone New" }, editorSend: {},
+    postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); },
+  });
+  await page.pick("fb");
+  await vm.runInContext("sendEditor()", page.page);
+  assert.deepEqual(patched, [""]); // unknown name on a search picker -> empty thread_id, no refusal
+  page.page.editorTo.value = "Ned Porter";
+  await vm.runInContext("sendEditor()", page.page);
+  assert.deepEqual(patched, ["", "messenger:9"]); // a known name still resolves to its conversation
+});
+
+test("compose (Slack): a strict picker keeps Send disabled until the To resolves to one conversation (S10/D3)", async () => {
+  // The real fillEditorFields + updatePickerSendState decide Send-disabled from the picked recipient.
+  const page = editor(() => Promise.resolve({ recipients: [{ name: "Ned Porter", thread_id: "slack:C9" }] }));
+  const send = { disabled: false, title: "", querySelector: () => ({ textContent: "" }) };
+  const field = () => ({ value: "", closest: () => ({}), setAttribute: () => null, removeAttribute: () => null });
+  Object.assign(page.page, {
+    editorTo: Object.assign(field(), { value: "" }), editorCc: field(), editorSubject: field(), editorBody: field(),
+    editorStatus: {}, editorSend: send, EDITOR_TITLES: {},
+  });
+  page.page.document.getElementById = (id) => (id === "editor-to-list" ? page.list : { textContent: "" });
+  vm.runInContext("fillEditorFields = fillForReal; editorFrom.value = 'slk'; accountKindByAddress.slk = 'slack';", page.page);
+  await page.pick("slk"); // loads the Slack recipients and fills the fields
+  vm.runInContext("fillEditorFields(currentDraft);", page.page);
+  assert.equal(send.disabled, true, "no recipient picked yet -> Send disabled");
+  page.page.editorTo.value = "Ned Porter";
+  vm.runInContext("updatePickerSendState();", page.page);
+  assert.equal(send.disabled, false, "exactly one known conversation -> Send enabled");
+  page.page.editorTo.value = "Nobody";
+  vm.runInContext("updatePickerSendState();", page.page);
+  assert.equal(send.disabled, true, "an unknown name on a strict picker -> Send stays disabled");
+});
+
+test("compose From-ladder: offers every source that can originate, greys one that can't with its reason (S10/D3)", async () => {
+  const options = [];
+  const page = vm.createContext(Object.assign({
+    showToast: () => null, console: { warn: () => null },
+    getJSON: () => Promise.resolve({ accounts: [
+      { address: "me@example.com", kind: "gmail", enabled: true },
+      { address: "slack", kind: "slack", enabled: true },
+      { address: "messages", kind: "messages", enabled: true },
+      { address: "ro", kind: "readonly", enabled: true },
+    ] }),
+    editorFrom: { textContent: "", appendChild: (o) => options.push(o) },
+    document: { createElement: () => ({ value: "", textContent: "", disabled: false, selected: false }) },
+  }, pageGlobals));
+  vm.runInContext(SOURCE, page);
+  await vm.runInContext("populateEditorFrom('me@example.com')", page);
+  const byKind = {};
+  options.forEach((o) => { byKind[o.value] = o; });
+  // Gmail (new_message native) and the picker sources (Slack, Google Messages) are all offered, not greyed.
+  for (const addr of ["me@example.com", "slack", "messages"]) assert.equal(byKind[addr].disabled, false, addr);
+  // A source that can neither take a new message nor pick an existing conversation is greyed with its reason.
+  assert.equal(byKind.ro.disabled, true);
+  assert.match(byKind.ro.textContent, /this source can't start a message/);
 });
 
 /** The editor with ``draft`` open and its real fields. ``answer(method, url, body)`` is the server's word on each

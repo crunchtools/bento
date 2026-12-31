@@ -74,4 +74,5 @@ MESSAGES = SourceDescriptor(
     ),
     send_retry_hint="no report from the extension; check Google Messages before retrying",
     requires_picker=True,  # a new text picks a known conversation (no typed identity)
+    picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
 )

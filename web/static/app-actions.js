@@ -381,10 +381,11 @@
     return !!(th && (bentoIsChatSource(th.source) || (th.chip != null && th.chip !== "")));
   }
 
-  // Whether Bento can send into the shortcut's target: Gmail and Slack yes, a read-only text no.
+  // Whether the shortcut's target source can take a reply/send at all, from its declaration (spec 003 §4.3,
+  // S10/D3). A Google Messages reply is handled earlier (its own box), so this gates the editor-reply path.
   function targetCanSend() {
     const th = currentThread || cursorThread();
-    return !!th && bentoSourceCanSend(th.source);
+    return !!th && bentoCapability(th.source, "reply").tier !== "n/a";
   }
 
   // The threads a shortcut acts on: the open thread, else the ticked set, else the cursor row.

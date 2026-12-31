@@ -58,4 +58,5 @@ MESSENGER = SourceDescriptor(
     has_trash=False,  # Messenger has no Trash; "Delete chat" is its destructive verb
     spam_requires_e2ee=True,  # report spam only on an encrypted chat
     requires_picker=True,  # a new message picks a known conversation (no typed identity)
+    picker_new_from_search=True,  # but Messenger's own search can start a brand-new chat from a typed name
 )

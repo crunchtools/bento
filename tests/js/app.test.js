@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, sourceCanSend, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, linkedinComposeTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, _setSources } = require("../../web/static/app.js");
+const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, _setSources } = require("../../web/static/app.js");
 
 // The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
@@ -15,11 +15,11 @@ const EDIT = "editing or unsending a sent message isn't supported";
 const SENDATT = "sending attachments isn't supported yet";
 const MUTE = "muting a conversation isn't an action here";
 const BENTO_SOURCES_FIXTURE = {
-  gmail: { id: "gmail", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-  slack: { id: "slack", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "bento", unarchive: "bento", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "n/a", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Slack has no report-spam", delete: "a Slack message can't be deleted at the source", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-  messages: { id: "messages", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "bento", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Google Messages has no report-spam", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
-  messenger: { id: "messenger", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "Messenger has no labels or folders", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: true },
-  linkedin: { id: "linkedin", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "n/a", reply: "native", react: "native", open_attachments: "n/a", spam: "n/a", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "LinkedIn has no labels or folders", new_message: "open the conversation in LinkedIn first, then reply", open_attachments: "LinkedIn attachments aren't shown yet", spam: "LinkedIn's own Report/Block is the path", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  gmail: { id: "gmail", label: "Gmail", requires_picker: false, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  slack: { id: "slack", label: "Slack", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "bento", unarchive: "bento", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "n/a", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Slack has no report-spam", delete: "a Slack message can't be deleted at the source", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  messages: { id: "messages", label: "Google Messages", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "bento", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Google Messages has no report-spam", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  messenger: { id: "messenger", label: "Messenger", requires_picker: true, picker_new_from_search: true, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "Messenger has no labels or folders", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: true },
+  linkedin: { id: "linkedin", label: "LinkedIn", requires_picker: true, picker_new_from_search: false, capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "n/a", reply: "native", react: "native", open_attachments: "n/a", spam: "n/a", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "LinkedIn has no labels or folders", new_message: "open the conversation in LinkedIn first, then reply", open_attachments: "LinkedIn attachments aren't shown yet", spam: "LinkedIn's own Report/Block is the path", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
 };
 _setSources(BENTO_SOURCES_FIXTURE);
 
@@ -31,14 +31,6 @@ test("isChatSource: Slack, Messages and Messenger are chat; Gmail and the unknow
   assert.equal(isChatSource(""), false);
   assert.equal(isChatSource(undefined), false);
   assert.equal(isChatSource("Slack"), false); // exact token only
-});
-
-test("sourceCanSend: Gmail, Slack, Messenger and LinkedIn can send; only Messages is read-only", () => {
-  assert.equal(sourceCanSend("gmail"), true);
-  assert.equal(sourceCanSend("slack"), true); // Slack posts a reply into the thread
-  assert.equal(sourceCanSend("messenger"), true); // Messenger replies via its Lexical composer
-  assert.equal(sourceCanSend("linkedin"), true); // LinkedIn replies via its own composer (a2820)
-  assert.equal(sourceCanSend("messages"), false); // Google Messages alone stays read-only in Bento
 });
 
 test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, confirmed); else trash", () => {
@@ -68,18 +60,28 @@ test("deleteControl: Messenger w/ the mirror on deletes the chat (irreversible, 
   assert.match(li.confirm, /Delete chat with Ned Porter in LinkedIn\. This can't be undone\./);
 });
 
-test("linkedinComposeTarget: a new LinkedIn message may only go into an existing conversation (a2820)", () => {
+test("pickerTarget: a picker compose resolves to one existing conversation, or stays open with a why (S10/D3)", () => {
   const recs = [
-    { name: "Ned Porter", thread_id: "linkedin:2-aaa" },
+    { name: "Ned Porter", thread_id: "example:2-aaa" },
     { name: "John Smith", thread_id: "" }, // a shared name the recipients list collapsed to no thread
   ];
-  // A matched, unambiguous name resolves to its thread.
-  assert.deepEqual(linkedinComposeTarget("Ned Porter", recs), { thread_id: "linkedin:2-aaa" });
-  assert.deepEqual(linkedinComposeTarget("  ned porter ", recs), { thread_id: "linkedin:2-aaa" }); // trim + case
-  // An unknown name is refused (no guessing a new thread), editor stays open.
-  assert.match(linkedinComposeTarget("Nobody", recs).error, /Pick someone you already have a LinkedIn conversation/);
-  // A shared name (present but with no thread_id) is refused with the "open the right one" why.
-  assert.match(linkedinComposeTarget("John Smith", recs).error, /More than one LinkedIn conversation/);
+  // A matched, unambiguous name resolves to its thread (trim + case-insensitive).
+  assert.deepEqual(pickerTarget("Ned Porter", recs, false), { thread_id: "example:2-aaa" });
+  assert.deepEqual(pickerTarget("  ned porter ", recs, false), { thread_id: "example:2-aaa" });
+  // A strict picker (allowNew=false: Slack, Google Messages, LinkedIn) refuses an unknown or shared name.
+  assert.match(pickerTarget("Nobody", recs, false).error, /Pick someone you already have a conversation with/);
+  assert.match(pickerTarget("John Smith", recs, false).error, /More than one conversation/);
+  // A search picker (allowNew=true: Messenger) sends an empty thread_id for an unknown name -- the service's
+  // own New-message search starts the chat -- but still resolves a known name to its thread.
+  assert.deepEqual(pickerTarget("Nobody", recs, true), { thread_id: "" });
+  assert.deepEqual(pickerTarget("Ned Porter", recs, true), { thread_id: "example:2-aaa" });
+  // An empty or whitespace-only To is refused on BOTH picker kinds, so Send stays disabled and no compose goes
+  // out without a recipient -- even a search picker needs a typed name before its New-message search can run.
+  for (const allowNew of [false, true]) {
+    assert.match(pickerTarget("", recs, allowNew).error, /Type who you want to message/);
+    assert.match(pickerTarget("   ", recs, allowNew).error, /Type who you want to message/);
+    assert.match(pickerTarget(null, recs, allowNew).error, /Type who you want to message/);
+  }
 });
 
 test("failedSends: a failed LinkedIn reply is restored to its thread like a Messenger one (a2820)", () => {
@@ -398,7 +400,6 @@ global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; ret
 global.bentoIsChatSource = isChatSource;      // real predicate under test
 global.bentoCapability = capability;          // real declaration lookup the toolbar/cards read (S10/D2)
 global.bentoControlReason = controlReason;
-global.bentoSourceCanSend = sourceCanSend;    // real predicate under test
 global.bentoMirrorOn = mirrorOn;
 global.bentoDeleteControl = deleteControl;    // real control under test (toolbar Delete)
 global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)

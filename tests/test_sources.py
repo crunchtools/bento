@@ -213,6 +213,11 @@ def test_new_message_and_picker_declarations() -> None:
     assert SOURCES["gmail"].requires_picker is False
     # LinkedIn still can't start a brand-new conversation.
     assert SOURCES["linkedin"].capabilities["new_message"] == "n/a"
+    # S10/D3: only Messenger's own search can start a brand-new chat from a typed name; the other pickers
+    # (Slack, Google Messages, LinkedIn) resolve to an existing conversation only.
+    assert SOURCES["messenger"].picker_new_from_search is True
+    for sid in ("gmail", "slack", "messages", "linkedin"):
+        assert SOURCES[sid].picker_new_from_search is False, sid
 
 
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:
@@ -233,6 +238,9 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     assert gmail["recovery"]["open_tab"] is True
     assert "health_cadence_s" in gmail
     assert gmail["requires_picker"] is False  # the web picker (S10) reads this per source
+    # S10/D3: the From-ladder and picker read picker_new_from_search per source (Messenger alone can search).
+    assert gmail["picker_new_from_search"] is False
+    assert next(r for r in rows if r["id"] == "messenger")["picker_new_from_search"] is True
     # The endpoint carries declaration only -- no account URL or content.
     assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
     messages = next(r for r in rows if r["id"] == "messages")
