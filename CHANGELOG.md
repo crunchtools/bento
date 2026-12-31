@@ -7,6 +7,25 @@ user's side (constitution R1).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
+### Added
+
+- A new message to Slack or Google Messages now opens a recipient picker over the conversations Bento already knows, so the message goes into an existing conversation instead of hitting the old dead-end; Send stays disabled until the chosen name resolves to exactly one conversation. Messenger additionally lets a typed new name start a fresh chat through its own search. The compose From-ladder, the picker, and which names it offers are all driven by the source declaration (requires_picker / picker_new_from_search / the capability table), and the last source-name branches have been removed from the web's control logic — a test now guards that every capability decision reads the declaration, never a source name.
+- Bento's reader can react to a Gmail message again. Because Gmail takes any single emoji rather than a fixed set, the React button on a Gmail message opens a small emoji input — type one emoji and it's sent — instead of the six quick reactions the chat sources offer. A non-emoji is refused before it's sent. Sources now declare their reaction set, so the reader picks the right control from the declaration rather than a source name.
+- Images shared in a Slack conversation now show inline in Bento's reader, the way Gmail, Messages and Messenger attachments already do. When Bento reads an open Slack conversation it captures the file-block images it drew, stores them in Bento's own media store, and serves them from there — so the reader never reaches Slack's servers for them. Emoji and avatars are left out; only a message's actual attachments are captured. Message text and image bytes are never written to any log.
+- Searching Bento for an exact phrase now reaches Gmail's own history for matches older than Bento's stored window, not just what it already holds. The worker hands each searchable account's driver the phrase; Gmail runs its own quoted-phrase search in the tab you already have open and returns the hits, which Bento files under a search view without duplicating messages it already has. A common phrase is capped so it can't pull a large slice of the account, and a capped result is marked so the reader knows there may be more; a search that fails is told apart from one that simply found nothing. Chat sources that have no web search are untouched. The phrase is Scott's own and is never logged.
+- The source health panel in Settings now shows whether each connected service is signed in, not just Gmail. Slack reports signed-in from whether its workspace token is present, Messenger from whether a login form is showing, and LinkedIn from whether the tab has been bounced to a login or checkpoint page. Where a source can't tell — or, like Google Messages, has no safe way to be probed without disturbing its single pairing — it reads "unknown" rather than guessing.
+
+### Changed
+
+- Settings → Accounts now shows the last-known accounts instantly from this device's cache instead of waiting on the server, and loads the account list and the extension status in parallel rather than one after the other. On a phone, where the two round-trips — not the server — were what made the screen take seconds, this turns a multi-second blank wait into an immediate list that refreshes in place when the live data lands.
+- Manual QA: B7 is now React (add, change), and removing a reaction is no longer part of it. A new Platform exceptions section lists approved platform limits; the first is Gmail B7, where a reaction can only be changed inside Bento's undo window. A new Enhanced case, E11, covers adding a second reaction.
+
+### Fixed
+
+- The browser extension now shares Bento's own version, so deploying a new build always marks an installed copy outdated and it self-reloads — no visit to chrome://extensions. A change that forgot to bump the extension manifest used to leave every installed copy silently stale. Settings' "Reload extension" button stays as a manual fallback.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
