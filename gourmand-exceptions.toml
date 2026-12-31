@@ -1869,6 +1869,20 @@ justification = "Exported, unit-tested order of preference for guessing which se
 classification = "by_design"
 
 [[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiReactorsFrom"
+justification = "Exported, unit-tested pure parser that turns a reaction pill's accessible label into the reactor display names (handling the '<emoji> <names>' and '<names> reacted with <emoji>' shapes, commas, and a joining and/&). The many label shapes are driven directly in tests/js/linkedin.test.js; keeping the parser a named seam out of readPill's object literal is testability, not an extraction to dodge a length warning (a2878). Parallels the reactor-label parsers in messenger-content.js and messages-content.js."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/messages-content.js"
+pattern = "bentoMsgReactors"
+justification = "Exported, unit-tested pure parser that turns a reaction badge's accessible label into the reactor display names, with the emoji as the boundary between count and names and the client's reaction vocabulary stripped. The label shapes are driven directly in tests/js/messages.test.js; keeping the parser a named seam out of scrapeReactions' map callback is testability (and avoids the complexity/return gates inlining it would breach), not evasion (a2878). Parallels the reactor-label parsers in linkedin-content.js and messenger-content.js."
+classification = "by_design"
+
+[[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/actions.py"
 pattern = "apply_gmail_user_labels"

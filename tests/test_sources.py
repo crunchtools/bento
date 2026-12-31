@@ -255,12 +255,11 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     # sources carry their quick set in the web and declare no any-emoji input.
     assert gmail["reaction_set"] == "any"
     assert next(r for r in rows if r["id"] == "slack")["reaction_set"] is None
-    # a2875: the reader reads reaction_reactors per source to decide whether to name who reacted on hover.
-    # Only Slack and Gmail carry reactor identities in structured data; the chat sources don't (yet).
-    assert gmail["reaction_reactors"] is True
-    assert next(r for r in rows if r["id"] == "slack")["reaction_reactors"] is True
-    for sid in ("messages", "messenger", "linkedin"):
-        assert next(r for r in rows if r["id"] == sid)["reaction_reactors"] is False
+    # a2875/a2878: the reader reads reaction_reactors per source to decide whether to name who reacted on hover.
+    # Gmail and Slack carry reactor identities in structured data; a2878 adds the chat sources, which read the
+    # reactor names from each page's own reaction UI (read-only).
+    for sid in ("gmail", "slack", "messages", "messenger", "linkedin"):
+        assert next(r for r in rows if r["id"] == sid)["reaction_reactors"] is True
     # The endpoint carries declaration only -- no account URL or content.
     assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
     messages = next(r for r in rows if r["id"] == "messages")

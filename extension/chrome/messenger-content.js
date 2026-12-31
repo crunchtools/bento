@@ -977,18 +977,55 @@ function bentoMsgrActionControl(action) {
 // one of exactly these strings or it will never match an item.
 var MESSENGER_REACTIONS = ["❤", "😆", "😮", "😢", "😡", "👍"];
 
-// Parse a Messenger reaction badge's accessible text into the stored reactions JSON ("[{emoji,count}]").
+// The display names an inline reaction label exposes for ``emoji``, read-only (a2878 reactor capture). Messenger
+// renders a reactor's name right on the badge/pill aria-label/title -- "Pat Lee reacted with 👍", or a group
+// summary "Pat Lee, Sam Ng reacted with 👍", or "👍 reaction from Pat Lee" -- so the names are there without ever
+// opening the Reactions sheet (which we NEVER do). Only a label that itself names THIS emoji contributes, so a
+// second reaction's reactors never bleed onto the first. Names are split on comma/"and"/"&", the "a participant"
+// stand-in is dropped, blanks squeezed, order preserved and de-duplicated. "" count/"1 reaction" pills carry no
+// name and yield nothing. Pure, for node tests.
+function bentoMsgrReactorNames(emoji, labels) {
+  var names = [];
+  function add(chunk) {
+    String(chunk || "").split(/\s*(?:,|\band\b|&)\s*/i).forEach(function (part) {
+      // Drop any of the six reaction glyphs and surrounding punctuation that rode along with the name text.
+      var name = part;
+      for (var i = 0; i < MESSENGER_REACTIONS.length; i++) name = name.split(MESSENGER_REACTIONS[i]).join(" ");
+      name = name.replace(/[❤️]/g, " ").replace(/\s+/g, " ").trim();
+      if (name && !bentoMsgrIsPlaceholderName(name) && names.indexOf(name) === -1) names.push(name);
+    });
+  }
+  (labels || []).forEach(function (raw) {
+    var label = String(raw || "");
+    if (label.indexOf(emoji) === -1) return; // only a label naming THIS emoji lends its names to it
+    var m = /^([\s\S]*?)\breacted with\b/i.exec(label); // "<names> reacted with <emoji>"
+    if (m && m[1].trim()) { add(m[1]); return; }
+    m = /\breactions?\s+from\b([\s\S]*)$/i.exec(label); // "<emoji> reaction from <names>"
+    if (m) { add(m[1]); return; }
+  });
+  return names;
+}
+
+// Parse a Messenger reaction badge's accessible text into the stored reactions JSON ("[{emoji,count,reactors?}]").
 // Message reactions are drawn from the six quick reactions, so scan for those exact emoji rather than a
 // general emoji regex -- robust, and no false positive from a body that merely contains an emoji. The inline
 // badge does not reliably expose a per-emoji count, so each defaults to 1 (the reader shows a count only when
-// >1). "" when the badge names no known reaction (a2795 live-QE #18). Pure.
-function bentoMsgrParseReactions(raw) {
+// >1). ``labels`` (the per-node aria-label/title strings the read gathered) lets each reaction also carry the
+// reactor display names the inline DOM already exposes (a2878), omitting ``reactors`` when none are named. The
+// emoji text stays in the returned string, so the react-verify path's indexOf still finds it. "" when the badge
+// names no known reaction (a2795 live-QE #18). Pure.
+function bentoMsgrParseReactions(raw, labels) {
   var s = String(raw || "");
   // MESSENGER_REACTIONS has no repeats, so filtering it yields the distinct reactions present, in the known
   // order -- each defaulted to count 1 (the inline badge has no reliable per-emoji count).
   var found = MESSENGER_REACTIONS
     .filter(function (e) { return s.indexOf(e) !== -1; })
-    .map(function (e) { return { emoji: e, count: 1 }; });
+    .map(function (e) {
+      var obj = { emoji: e, count: 1 };
+      var reactors = bentoMsgrReactorNames(e, labels);
+      if (reactors.length) obj.reactors = reactors;
+      return obj;
+    });
   return found.length ? JSON.stringify(found) : "";
 }
 
@@ -1397,14 +1434,19 @@ function bentoMsgrReactionItem(menu, emoji) {
   function articleReactions(art) {
     if (!art || !art.querySelectorAll) return "";
     var raw = "";
-    var labeled = art.querySelectorAll('[aria-label*="react" i]');
-    for (var i = 0; i < labeled.length; i++) raw += " " + (attr(labeled[i], "aria-label") || "");
+    var labels = []; // the per-node accessible strings, kept apart so a reactor name ties to its own emoji (a2878)
+    var labeled = art.querySelectorAll('[aria-label*="react" i], [title*="react" i]');
+    for (var i = 0; i < labeled.length; i++) {
+      var lab = attr(labeled[i], "aria-label") || attr(labeled[i], "title") || "";
+      raw += " " + lab;
+      if (lab) labels.push(lab);
+    }
     var imgs = art.querySelectorAll("img[alt]");
     for (var k = 0; k < imgs.length; k++) {
       var alt = attr(imgs[k], "alt") || "";
       if (MESSENGER_REACTIONS.indexOf(alt) !== -1) raw += " " + alt;
     }
-    return bentoMsgrParseReactions(raw);
+    return bentoMsgrParseReactions(raw, labels);
   }
 
   // Whether an outgoing bubble is still sending (see bentoMsgrIsPending): gathers its id, aria-busy and the

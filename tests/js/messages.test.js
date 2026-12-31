@@ -18,6 +18,7 @@ const {
   ariaWhen,
   ariaSender,
   ariaOutgoing,
+  reactors,
   isTimeLabel,
   isSelfConversation,
   removalFloor,
@@ -680,6 +681,19 @@ test("ariaSender / ariaOutgoing: read the sender name and whether it is Scott's 
   assert.equal(ariaSender("no colon here"), "");
   assert.equal(ariaOutgoing("You said: ok. Sent on December 24, 2026 at 5:03 AM."), true);
   assert.equal(ariaOutgoing("Alice said: hey. Received on December 23, 2026 at 2:34 PM."), false);
+});
+
+test("reactors: reactor names out of a reaction badge's label, read-only, nobody invented (a2878)", () => {
+  // The emoji is the boundary between the count and the names; the client's reaction words are stripped.
+  assert.deepEqual(reactors("Reacted with 👍 by Kim Lee and Sam Ray", "👍"), ["Kim Lee", "Sam Ray"]);
+  assert.deepEqual(reactors("👍 2 · Kim Lee, Sam Ray", "👍"), ["Kim Lee", "Sam Ray"]);
+  // The heart's variation selector is dropped, as elsewhere.
+  assert.deepEqual(reactors("❤️ Kim Lee", "❤"), ["Kim Lee"]);
+  // A duplicate is kept once, in order.
+  assert.deepEqual(reactors("👍 Kim Lee and Kim Lee", "👍"), ["Kim Lee"]);
+  // A bare count badge names nobody, and empty in is empty out.
+  assert.deepEqual(reactors("👍 2", "👍"), []);
+  assert.deepEqual(reactors("", "👍"), []);
 });
 
 test("isTimeLabel: true for any time/date label, false for real text", () => {

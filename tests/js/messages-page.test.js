@@ -84,7 +84,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   const sent = []; // {cid, id, words} for each text the page sent
   const bubbles = () => (convs.find((c) => c.cid === page.drawn) || { ids: [] }).ids.map((id) => {
     if (id.startsWith("photo")) return Object.assign(node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-IMAGE-MESSAGE-PART" }] }));
-    const drawBadge = (leaving) => Object.assign(node({}, { "[data-e2e-reaction-emoji]": [node({}, null, "👍")] }, "👍 2"),
+    const drawBadge = (leaving, aria) => Object.assign(node(aria ? { "aria-label": aria } : {}, { "[data-e2e-reaction-emoji]": [node({}, null, "👍")] }, "👍 2"),
       { closest: (sel) => (sel === ".leaving" && leaving ? {} : null) });
     // A picture message nobody has downloaded: a button, no words, and a label that gives its time.
     if (id.startsWith("mms")) return node({ "msg-id": id, "is-outgoing": "false" }, { "*": [{ tagName: "MWS-AWAITING-DOWNLOAD-PART" }],
@@ -103,7 +103,10 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
         get "[data-e2e-reply-to-message-button]"() { return drawn({ click: () => { if (!page.noQuotes) page.quoting = id; } }); },
         "[data-e2e-message-rcs]": [node({ "data-e2e-message-rcs": String(!id.startsWith("sms")) })],
         "[data-e2e-animated-emoji]": animated ? [node({})] : [],
-        "mws-text-message-part": [words], "[data-e2e-reaction]": id.endsWith("+") ? [drawBadge(true), drawBadge(false)] : id.endsWith("-") ? [drawBadge(true)] : [], img: Array(id.startsWith("two") ? 2 : 1).fill(node({ src: "https://example.com/face.png" })) });
+        // a2878: a reaction whose badge aria-label names who reacted ("*"); a2889: a reply whose quoted
+        // message the client draws inside the bubble ("reply"). Both are read-only DOM the page already shows.
+        "[data-e2e-quoted-message], mws-quoted-message": id.startsWith("reply") ? [node({}, null, "the original line being replied to")] : [],
+        "mws-text-message-part": [words], "[data-e2e-reaction]": id.endsWith("+") ? [drawBadge(true), drawBadge(false)] : id.endsWith("-") ? [drawBadge(true)] : id.endsWith("*") ? [drawBadge(false, "Reacted with 👍 by Kim Lee and Sam Ray")] : [], img: Array(id.startsWith("two") ? 2 : 1).fill(node({ src: "https://example.com/face.png" })) });
   });
   const outgoing = () => sent.filter((m) => m.cid === page.drawn).map(drawSent);
   const drawSent = (m) => (
@@ -889,6 +892,35 @@ test("a photo with no words is stored as Photo at the time of the text above it,
   await covered.run(1000);
   const after = covered.batches.find((m) => m.source_message_id[0] === "M");
   assert.deepEqual([[...after.reactions], after.reactions_read], [[], true]);
+});
+
+test("a2878: a reaction whose badge names who reacted carries those reactor names, read-only", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m1*"] }]);
+  page.sync();
+  await page.run(1000);
+  const text = page.batches.find((m) => m.source_message_id[0] === "M");
+  // The badge's aria-label ("Reacted with 👍 by Kim Lee and Sam Ray") is read as-is; nothing is clicked.
+  assert.deepEqual(JSON.parse(JSON.stringify(text.reactions)), [{ emoji: "👍", count: 2, reactors: ["Kim Lee", "Sam Ray"] }]);
+  // A badge with no names stays a bare {emoji, count}: reactors is omitted, not an empty array.
+  const bare = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["bare+"] }]);
+  bare.sync();
+  await bare.run(1000);
+  const reacted = bare.batches.find((m) => m.reactions && m.reactions.length);
+  assert.deepEqual(JSON.parse(JSON.stringify(reacted.reactions)), [{ emoji: "👍", count: 2 }]);
+});
+
+test("a2889: a reply bubble carries the quoted message it answers as reply_to, read-only", async () => {
+  const page = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["reply1"] }]);
+  page.sync();
+  await page.run(1000);
+  const text = page.batches.find((m) => m.source_message_id[0] === "M");
+  assert.equal(text.body_text, "hi reply1");
+  assert.equal(text.reply_to, "the original line being replied to");
+  // A plain bubble is not a reply: reply_to is omitted entirely, and nothing on the page was pressed.
+  const plain = await openPage([{ cid: "a", name: "Alex", last: "hi", ids: ["m1"] }]);
+  plain.sync();
+  await plain.run(1000);
+  assert.equal("reply_to" in plain.batches.find((m) => m.source_message_id[0] === "M"), false);
 });
 
 test("a picture message nobody has downloaded shows as one at its own time, and every batch says which still wait", async () => {

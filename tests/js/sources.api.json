@@ -82,7 +82,7 @@
     "personal": true,
     "picker_new_from_search": true,
     "picker_people_search": true,
-    "reaction_reactors": false,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -137,7 +137,7 @@
     "personal": true,
     "picker_new_from_search": false,
     "picker_people_search": false,
-    "reaction_reactors": false,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",
@@ -196,7 +196,7 @@
     "personal": true,
     "picker_new_from_search": true,
     "picker_people_search": false,
-    "reaction_reactors": false,
+    "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {
       "edit_unsend": "editing or unsending a sent message isn't supported",

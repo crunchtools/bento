@@ -81,4 +81,7 @@ LINKEDIN = SourceDescriptor(
     requires_picker=True,  # a name is not an identity: composing picks a conversation or a person
     picker_new_from_search=True,  # LinkedIn's people search can start a conversation with someone new (a2869)
     picker_people_search=True,  # ... but only with the person Scott picks from it
+    # A LinkedIn reaction pill names its reactors in the rendered DOM; the content script reads those names
+    # read-only, so the reader can show who reacted on hover/long-press (a2878).
+    reaction_reactors=True,
 )

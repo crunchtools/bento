@@ -260,6 +260,29 @@ function bentoMsgAriaOutgoing(label) {
   return /^you said:/i.test((label || "").replace(/\s+/g, " ").trim());
 }
 
+// reactors (a2878): the display names out of a reaction badge's accessible label, WHERE the client names
+// who reacted ("Reacted with 👍 by Kim Lee and Sam Ray", "👍 2 · Kim, Sam", …). The emoji itself is a
+// boundary, so it is passed in and split out. The count and the client's reaction vocabulary ("reacted",
+// "with", "by", "people", "you", …) are stripped, what is left splits on commas / "and" / "&" / "·" /
+// newlines, and each name is trimmed and de-duplicated with order preserved. Returns [] when the label
+// exposes no names (a bare "👍 2") -- the caller then omits ``reactors`` entirely. Read-only; pure.
+function bentoMsgReactors(label, emoji) {
+  var s = String(label || "");
+  if (emoji) s = s.split(emoji).join("\n"); // the emoji glyph delimits the names from the count
+  s = s.replace(/️/g, ""); // the heart's variation selector, as elsewhere
+  var seen = Object.create(null);
+  var names = [];
+  s.split(/\s*(?:[,;:·&\n]|\band\b)\s*/i).forEach(function (tok) {
+    var name = tok
+      .replace(/^\s*\d+\s*/, "") // a leading count ("2 people …")
+      .replace(/\b(?:reacted|reactions?|react|with|from|by|people|person|others?|you)\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (name && !seen[name]) { seen[name] = true; names.push(name); }
+  });
+  return names;
+}
+
 // Whether a string is ONLY a time/date label and so is NEVER real message content: a relative label
 // (weekday/clock/"Mon D"/numeric date/yesterday), "now"/"just now", or a full absolute datetime. Reading
 // a per-message timestamp AS the body made the phantom bubbles whose whole text is a date (a2801). Mirrors
@@ -1040,8 +1063,23 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       return !badge.closest(".leaving");
     }).map(function (badge) {
       var emoji = text(q(badge, "[data-e2e-reaction-emoji]"));
-      return { emoji: emoji.replace(/\ufe0f/g, ""), count: parseInt(text(badge).replace(emoji, ""), 10) || 1 };
+      var reaction = { emoji: emoji.replace(/\ufe0f/g, ""), count: parseInt(text(badge).replace(emoji, ""), 10) || 1 };
+      // reactors (a2878): names out of the badge's own accessible label, WHERE the client exposes them.
+      // Read-only -- never opens the picker or the reactors sheet; omitted when no names are drawn.
+      var who = bentoMsgReactors(attr(badge, "aria-label") || attr(badge, "title") || "", emoji);
+      if (who.length) reaction.reactors = who;
+      return reaction;
     }).filter(function (reaction) { return reaction.emoji; });
+  }
+
+  // reply-to (a2889): the quoted message the client renders above a reply, inside the same wrapper -- a
+  // nested quoted-message subtree (data-e2e, the file's style) that the compose reply header
+  // ([data-e2e-reply-header], read elsewhere at the composer) is NOT, so this reads only a drawn reply, not
+  // an outgoing one being typed. Returns a trimmed one-line snippet of the quoted text, or "" when the
+  // bubble is not a reply. Read-only: it reads the rendered quote, it never opens or presses anything.
+  function scrapeReplyTo(w) {
+    var quote = q(w, "[data-e2e-quoted-message], mws-quoted-message");
+    return quote ? bentoMsgFirstLineOf(text(quote)) : "";
   }
 
   // A bubble's words. Emoji alone are drawn as an animation, with the words only in the bubble's label.
@@ -1155,6 +1193,8 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         if (row) {
           if (row.ts && place) row.ts += place / 1000;
           row.reactions = scrapeReactions(w);
+          var replyTo = scrapeReplyTo(w); // a2889: the quoted message this reply answers, "" when not a reply
+          if (replyTo) row.reply_to = replyTo;
           row.sms = attr(q(w, "[data-e2e-message-rcs]"), "data-e2e-message-rcs") === "false"; // it can't be quoted
           row.reactions_read = true; // none drawn means none left, so Bento drops one that was taken back
         }
@@ -2494,6 +2534,7 @@ if (typeof module !== "undefined" && module.exports) {
     ariaWhen: bentoMsgAriaWhen,
     ariaSender: bentoMsgAriaSender,
     ariaOutgoing: bentoMsgAriaOutgoing,
+    reactors: bentoMsgReactors,
     isTimeLabel: bentoMsgIsTimeLabel,
     isSelfConversation: bentoMsgIsSelfConversation,
     removalFloor: bentoMsgRemovalFloor,

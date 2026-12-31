@@ -19,6 +19,7 @@ const {
   msToSeconds,
   toSnippet,
   firstLineOf,
+  reactorsFrom,
   walk,
   memberNameMap,
   keyPaths,
@@ -462,6 +463,20 @@ test("parseMessages: reactions as LinkedIn lists them, whose they are, and silen
     [{ emoji: "👍", count: 2, mine: true }, { emoji: "👏", count: 1 }]);
   assert.equal(of([]), "");
   assert.equal(of(undefined), undefined);
+});
+
+test("reactorsFrom: reactor names out of a pill's accessible label, read-only, nobody invented (a2878)", () => {
+  // "<emoji> <names>" and "<names> reacted with <emoji>" shapes, commas and a joining "and"/"&".
+  assert.deepEqual(reactorsFrom("👍 Ann Lee, Bob Ng"), ["Ann Lee", "Bob Ng"]);
+  assert.deepEqual(reactorsFrom("Ann Lee and Bob Ng reacted with 👍"), ["Ann Lee", "Bob Ng"]);
+  assert.deepEqual(reactorsFrom("Ann Lee & Bob Ng"), ["Ann Lee", "Bob Ng"]);
+  // A heart with its variation selector is stripped the same as a bare glyph.
+  assert.deepEqual(reactorsFrom("❤️ Ann Lee"), ["Ann Lee"]);
+  // A duplicate name is kept once, in order.
+  assert.deepEqual(reactorsFrom("Ann Lee, Ann Lee, Bob Ng"), ["Ann Lee", "Bob Ng"]);
+  // A bare count pill names nobody, and empty in is empty out.
+  assert.deepEqual(reactorsFrom("👍 2"), []);
+  assert.deepEqual(reactorsFrom(""), []);
 });
 
 test("postUrl: the post's own address from whatever names it, and nothing else", () => {

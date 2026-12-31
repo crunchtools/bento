@@ -76,4 +76,7 @@ MESSAGES = SourceDescriptor(
     send_retry_hint="no report from the extension; check Google Messages before retrying",
     requires_picker=True,  # a new text picks a known conversation (no typed identity)
     picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
+    # A Google Messages reaction badge names its reactors in the rendered DOM; the content script reads those
+    # names read-only, so the reader can show who reacted on hover/long-press (a2878).
+    reaction_reactors=True,
 )

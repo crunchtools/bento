@@ -60,4 +60,8 @@ MESSENGER = SourceDescriptor(
     spam_requires_e2ee=True,  # report spam only on an encrypted chat
     requires_picker=True,  # a new message picks a known conversation (no typed identity)
     picker_new_from_search=True,  # but Messenger's own search can start a brand-new chat from a typed name
+    # Messenger's own Reactions detail names each reactor beside their emoji; the content script reads those
+    # names from the rendered reaction UI, read-only (never opening it in a way that reacts), so the reader
+    # can show who reacted on hover/long-press (a2878).
+    reaction_reactors=True,
 )

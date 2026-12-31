@@ -95,7 +95,7 @@ async function openPage(quirks = {}) {
   };
   if (quirks.unknown) delete convs[quirks.unknown].conversationParticipants;
   const page = { threads, convs, now: START, timers: [], sent: [], diags: [], truths: [], places: [], store: {}, listeners: [], heard: [], opened: [],
-    archived: {}, muted: {}, deleted: [], drafts: 0, focused: false, reactions: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
+    archived: {}, muted: {}, deleted: [], drafts: 0, focused: false, reactions: {}, reactors: {}, touch: () => undefined, rowText: {}, slow: {}, unlisted: {}, long: {}, lookback: 0, online: true };
   const location = { pathname: "/messaging/thread/2-ann==/", host: "www.linkedin.com", hostname: "www.linkedin.com", origin: "https://www.linkedin.com" };
   const at_ = () => location.pathname.split("/")[3] || "";
   const later = (ms, fn) => page.timers.push({ at: page.now + ms, fn });
@@ -146,9 +146,17 @@ async function openPage(quirks = {}) {
     if (m.avatar) { const img = el("img"); img.src = m.avatar; item.add(el("a.msg-s-event-listitem__link", {}, [img])); }
     const li = el("li", {}, [item]);
     const toggle = (emoji) => () => { if (quirks.undone) later(3000, () => { page.reactions[id] = ""; }); if (!quirks.noReact) page.reactions[id] = page.reactions[id] === emoji ? "" : emoji; };
-    if (his) {
+    // Others' reaction seeded for a read-only test (a2878): { emoji, names, mine? }. The pill names the
+    // reactors in the button's accessible name, exactly as LinkedIn draws it; nothing here is clicked.
+    const seeded = page.reactors[id];
+    if (his || seeded) {
+      const emoji = his || seeded.emoji;
+      const names = (seeded && seeded.names) || [];
+      const mineCls = (his || (seeded && seeded.mine)) ? ".x__pill--viewer-reacted" : "";
+      const label = names.length ? emoji + " " + names.join(", ") : "";
       li.add(el("ul.msg-reactions-reaction-summary-presenter__container", {}, [
-        el("li.x__pill-container", {}, [el("button.x__pill.x__pill--viewer-reacted", {}, [his + " 1"], { click: toggle(his) })])]));
+        el("li.x__pill-container", {}, [el("button.x__pill" + mineCls, label ? { "aria-label": label } : {},
+          [emoji + " " + (names.length || 1)], { click: toggle(emoji) })])]));
     }
     if (page.hovered === id) {
       li.add(el("button", {}, ["👏"], { click: toggle("👏") }));
@@ -722,6 +730,30 @@ test("a second reaction from the keyboard goes on the message it is for, not the
   assert.equal((await page.run(act("react", { source_message_id: page.smid("2-ann==", "Hello there"), emoji: "👍" }))).ok, true);
   assert.equal((await page.run(act("react", { source_message_id: page.smid("2-ann==", "Hi Ann"), emoji: "😂" }))).ok, true);
   assert.deepEqual([page.reactions[hello], page.reactions[hi], page.wrong], ["👍", "😂", undefined]);
+});
+
+test("a reaction pill that names its reactors stores the names, read-only (a2878)", async () => {
+  const page = await openPage();
+  const urn = page.threads["2-ann=="][0].entityUrn; // Ann's "Hello there", with a 👍 from two people
+  page.reactors[urn] = { emoji: "👍", names: ["Ann Archer", "Bob Baker"] };
+  page.emit("messages", { data: { elements: page.threads["2-ann=="] } }); // a fresh scrape reads the drawn pill
+  await page.pass(2000);
+  const smid = page.smid("2-ann==", "Hello there");
+  const pill = JSON.parse(page.sent.filter((r) => r.source_message_id === smid).pop().reactions || "[]")[0];
+  assert.deepEqual([pill.emoji.replace("️", ""), pill.count, pill.reactors], ["👍", 2, ["Ann Archer", "Bob Baker"]]);
+  assert.equal(pill.mine, undefined); // others' reaction: not his, and the pill was never clicked
+  assert.deepEqual([page.reactions[urn], page.wrong], [undefined, undefined]); // nothing reacted or actuated
+});
+
+test("a reaction pill that exposes no names stores no reactors (a2878)", async () => {
+  const page = await openPage();
+  const urn = page.threads["2-ann=="][0].entityUrn;
+  page.reactors[urn] = { emoji: "😂", names: [] }; // a pill with just a count, nobody named
+  page.emit("messages", { data: { elements: page.threads["2-ann=="] } });
+  await page.pass(2000);
+  const smid = page.smid("2-ann==", "Hello there");
+  const pill = JSON.parse(page.sent.filter((r) => r.source_message_id === smid).pop().reactions || "[]")[0];
+  assert.deepEqual([pill.emoji.replace("️", ""), pill.reactors], ["😂", undefined]);
 });
 
 test("a reaction LinkedIn doesn't show, or doesn't offer, is reported as failed", async () => {

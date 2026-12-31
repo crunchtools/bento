@@ -517,6 +517,25 @@ function bentoLiReactionsOf(node) {
   return out.length ? JSON.stringify(out) : "";
 }
 
+// The reactor display names a DOM reaction pill's accessible name/title exposes, read-only (a2878). LinkedIn
+// writes them as "👍 Ann Lee, Bob Ng" or "Ann Lee and Bob Ng reacted with 👍"; strip the emoji and the
+// "reacted with" clause, split on commas and a joining "and"/"&", drop a bare count, de-dupe keeping order.
+// [] when the label names nobody (e.g. a plain "👍 2"), so the row carries reactors only where they show.
+function bentoLiReactorsFrom(label) {
+  if (!label) return [];
+  var s = String(label)
+    .replace(/\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic}|\p{Emoji_Modifier})*/gu, " ")
+    .replace(/\breacted with\b/gi, " ");
+  var seen = Object.create(null), out = [];
+  s.split(/,|\s+&\s+|\s+and\s+/i).forEach(function (part) {
+    var name = part.trim();
+    if (!name || /^\d+$/.test(name) || seen[name]) return;
+    seen[name] = true;
+    out.push(name);
+  });
+  return out;
+}
+
 // One message node as a plain record, or null for a bare reference to a message (no time, or nothing in it).
 function bentoLiMessageRecord(node, selfId, nameMap) {
   if (!bentoLiIsMessageNode(node)) return null;
@@ -1172,11 +1191,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   function readPill(li) {
     var words = Bento.text(li);
     var mine = '[class*="__pill--viewer-reacted"]';
+    var button = Bento.q(li, "button") || li;
     return {
       emoji: (words.match(/\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*/u) || [""])[0],
       count: parseInt((words.match(/\d+/) || ["1"])[0], 10),
       mine: li.matches(mine) || !!Bento.q(li, mine),
-      button: Bento.q(li, "button") || li
+      // Who reacted, read-only (a2878): the pill's accessible name/title lists the reactors (e.g.
+      // "\uD83D\uDC4D Ann Lee, Bob Ng" or "Ann Lee and Bob Ng reacted with \uD83D\uDC4D"). [] when it names nobody.
+      reactors: bentoLiReactorsFrom(Bento.attr(button, "aria-label") || Bento.attr(button, "title") || Bento.attr(li, "title")),
+      button: button
     };
   }
 
@@ -1228,7 +1251,11 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       var before = record.reactions;
       if (b.reactions.length || before) {
         record.reactions = b.reactions.length ? JSON.stringify(b.reactions.map(function (r) {
-          return r.mine ? { emoji: r.emoji, count: r.count, mine: true } : { emoji: r.emoji, count: r.count };
+          // Shape {emoji, count, mine?, reactors?}; reactors are the names the pill exposed, read-only (a2878).
+          var out = { emoji: r.emoji, count: r.count };
+          if (r.mine) out.mine = true;
+          if (r.reactors && r.reactors.length) out.reactors = r.reactors;
+          return out;
         })) : "";
       }
       if (record.reactions === before && !news) return;
@@ -1463,6 +1490,7 @@ if (typeof module !== "undefined" && module.exports) {
     msToSeconds: bentoLiMsToSeconds,
     toSnippet: bentoLiToSnippet,
     firstLineOf: bentoLiFirstLineOf,
+    reactorsFrom: bentoLiReactorsFrom,
     walk: bentoLiWalk,
     memberNameMap: bentoLiMemberNameMap,
     keyPaths: bentoLiKeyPaths,

@@ -998,6 +998,35 @@ test("a reaction added while the chat is open is sent, and so is its removal, bu
   assert.deepEqual(await look(), [[]]);
 });
 
+test("reactions: who reacted is read from the inline label, read-only, one emoji at a time (a2878)", async () => {
+  const [thumb, heart, laugh] = ["\u{1F44D}", "❤", "\u{1F606}"];
+  const label = (words) => new Node("div", { "aria-label": words });
+  const page = openPage({ open: { cid: "42", name: "Pat Lee", bubbles: [
+    // One reactor named outright.
+    { id: "mid.r1", from: "Pat Lee", text: "lunch?", parts: [label("Sam Rivera reacted with " + thumb)] },
+    // A group summary listing several, split on comma and "and".
+    { id: "mid.r2", from: "Pat Lee", text: "on my way", parts: [label("Jordan Blake, Alex Mercer and Robin Shaw reacted with " + heart)] },
+    // The other phrasing, on an outgoing bubble, and its own title (not just aria-label).
+    { id: "mid.r3", from: "You", text: "nice", parts: [new Node("div", { title: laugh + " reaction from Lee Park" })] },
+    // Two reactions on one bubble: each name ties to its own emoji, never bleeds onto the other.
+    { id: "mid.r4", from: "Pat Lee", text: "deal", parts: [label("Sam Rivera reacted with " + thumb), label("Lee Park reacted with " + heart)] },
+    // A plain count pill names nobody: reactors is omitted, emoji still kept.
+    { id: "mid.r5", from: "Pat Lee", text: "ok", parts: [label(thumb + " 1 reaction")] },
+  ] } });
+  await page.run(5000);
+  const byText = {};
+  page.batched.filter((m) => m.source_message_id.startsWith("M")).forEach((m) => { byText[m.body_text] = JSON.parse(m.reactions || "[]"); });
+  assert.deepEqual(byText["lunch?"], [{ emoji: thumb, count: 1, reactors: ["Sam Rivera"] }]);
+  assert.deepEqual(byText["on my way"], [{ emoji: heart, count: 1, reactors: ["Jordan Blake", "Alex Mercer", "Robin Shaw"] }]);
+  assert.deepEqual(byText["nice"], [{ emoji: laugh, count: 1, reactors: ["Lee Park"] }]);
+  // Stored in MESSENGER_REACTIONS order (heart before thumb), each with only its own reactor.
+  assert.deepEqual(byText["deal"], [{ emoji: heart, count: 1, reactors: ["Lee Park"] }, { emoji: thumb, count: 1, reactors: ["Sam Rivera"] }]);
+  assert.deepEqual(byText["ok"], [{ emoji: thumb, count: 1 }]); // a bare count pill names no one
+  // Read-only: no reaction label was ever clicked and no reactions menu was opened.
+  page.body.querySelectorAll('[aria-label*="react" i], [title*="react" i]').forEach((n) => assert.ok(!n.heard.includes("click")));
+  assert.equal(page.body.querySelector('[role="menu"]'), null);
+});
+
 test("a chat is a group when its row shows two faces, not a face and an emoji", async () => {
   const page = openPage({ dress: (body) => {
     const cells = body.querySelectorAll('[role="gridcell"]');
