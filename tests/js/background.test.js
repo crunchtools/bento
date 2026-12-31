@@ -57,8 +57,9 @@ function loadWorker(tabs, replies) {
   // The chrome.* calls this test does not observe: listeners, alarms, storage, reloads.
   const noop = () => undefined;
   const listener = { addListener: noop };
+  const onMessageHandlers = []; // captured so a test can dispatch a runtime message (e.g. BENTO_ACCOUNT_STATE)
   const chrome = {
-    runtime: { onMessage: listener, onInstalled: listener, lastError: undefined, reload: noop },
+    runtime: { onMessage: { addListener: (fn) => onMessageHandlers.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop },
     alarms: { get: noop, create: noop, onAlarm: listener },
     action: { onClicked: listener },
     storage: { local: { get: noop, set: () => Promise.resolve() } },
@@ -80,13 +81,26 @@ function loadWorker(tabs, replies) {
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, {
     filename: "background.js",
   });
+  context.__onMessage = onMessageHandlers;
   return context;
+}
+
+// Dispatch a runtime message to the worker's own onMessage listeners and resolve with the first sendResponse,
+// awaiting the async handlers (those that return true) -- the same contract chrome.runtime.sendMessage gives a
+// content script.
+function sendToWorker(worker, message) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const sendResponse = (reply) => { if (!settled) { settled = true; resolve(reply); } };
+    const async = worker.__onMessage.some((fn) => fn(message, {}, sendResponse) === true);
+    if (!async && !settled) resolve(undefined);
+  });
 }
 
 // Fill the worker's /api/accounts cache for a test (the URL-keyed matching reads it), then leave bentoFetch
 // answering nothing else. Gmail's /mail/u/N mailboxes under one documentation host.
-const U0 = "https://mail.google.com/mail/u/0/";
-const U1 = "https://mail.google.com/mail/u/1/";
+const U0 = "https://mail.example.test/mail/u/0/";
+const U1 = "https://mail.example.test/mail/u/1/";
 async function setAccounts(worker, accounts) {
   worker.bentoFetch = async (path) => path.startsWith("/api/accounts")
     ? { ok: true, json: async () => ({ accounts: accounts }) }
@@ -201,34 +215,52 @@ test("tabsByAccount: a second tab at the url signed in as another account is fla
 });
 
 test("openSlackTabs: prefers the tab at the account's learned url (a2848 S5)", async () => {
-  const S0 = "https://app.slack.com/client/T0TEAM/";
+  const S0 = "https://slack.example.test/client/T0TEAM/";
   const worker = loadWorker([
-    { id: 30, url: "https://app.slack.com/client/T0TEAM/C0AAA" },
-    { id: 31, url: "https://app.slack.com/client/T0OTHER/C0BBB" },
+    { id: 30, url: "https://slack.example.test/client/T0TEAM/C0AAA" },
+    { id: 31, url: "https://slack.example.test/client/T0OTHER/C0BBB" },
   ], {});
   await setAccounts(worker, [{ address: "T0TEAM", driver: "slack", url: S0, enabled: true }]);
   const tabs = await worker.openSlackTabs("T0TEAM");
   assert.deepEqual(tabs.map((t) => t.id), [30]);
 });
 
+test("openSlackTabs: a learned url with no matching tab drives nothing, never another workspace (a2848 S5)", async () => {
+  const S0 = "https://slack.example.test/client/T0TEAM/";
+  const worker = loadWorker([{ id: 40, url: "https://slack.example.test/client/T0OTHER/C0BBB" }], {});
+  await setAccounts(worker, [{ address: "T0TEAM", driver: "slack", url: S0, enabled: true }]);
+  const tabs = await worker.openSlackTabs("T0TEAM");
+  assert.deepEqual(tabs.map((t) => t.id), []); // the only live tab is another workspace's -> not offered
+});
+
 test("openSlackTabs: with no learned url, matches the workspace id in the address (a2848 S5)", async () => {
   const worker = loadWorker([
-    { id: 32, url: "https://app.slack.com/client/T0TEAM/C0AAA" },
-    { id: 33, url: "https://app.slack.com/client/T0OTHER/C0BBB" },
+    { id: 32, url: "https://slack.example.test/client/T0TEAM/C0AAA" },
+    { id: 33, url: "https://slack.example.test/client/T0OTHER/C0BBB" },
   ], {});
   await setAccounts(worker, [{ address: "T0TEAM", driver: "slack", url: "", enabled: true }]);
   const tabs = await worker.openSlackTabs("T0TEAM");
   assert.deepEqual(tabs.map((t) => t.id), [32]);
 });
 
-test("openSlackTabs: falls back to every live tab when nothing matches (a2848 S5)", async () => {
+test("openSlackTabs: a known workspace with no matching tab drives nothing, never another workspace (a2848 S5)", async () => {
   const worker = loadWorker([
-    { id: 34, url: "https://app.slack.com/client/T0TEAM/C0AAA" },
-    { id: 35, url: "https://app.slack.com/client/T0OTHER/C0BBB" },
+    { id: 34, url: "https://slack.example.test/client/T0TEAM/C0AAA" },
+    { id: 35, url: "https://slack.example.test/client/T0OTHER/C0BBB" },
   ], {});
   await setAccounts(worker, [{ address: "T0NONE", driver: "slack", url: "", enabled: true }]);
   const tabs = await worker.openSlackTabs("T0NONE");
-  assert.deepEqual(tabs.map((t) => t.id).sort((a, b) => a - b), [34, 35]);
+  assert.deepEqual(tabs.map((t) => t.id), []); // no tab for this workspace -> none, not everyone's
+});
+
+test("openSlackTabs: with no account to scope by, every live tab is offered (a2848 S5)", async () => {
+  const worker = loadWorker([
+    { id: 36, url: "https://slack.example.test/client/T0TEAM/C0AAA" },
+    { id: 37, url: "https://slack.example.test/client/T0OTHER/C0BBB" },
+  ], {});
+  await setAccounts(worker, []);
+  const tabs = await worker.openSlackTabs("");
+  assert.deepEqual(tabs.map((t) => t.id).sort((a, b) => a - b), [36, 37]); // nothing to scope -> all live
 });
 
 test("refreshAccountsCache: a rejected fetch reports failure and keeps the prior cache (a2848 S5)", async () => {
@@ -246,6 +278,29 @@ test("refreshAccountsCache: a malformed reply reports failure and keeps the prio
   worker.bentoFetch = async () => ({ ok: true, json: async () => ({ oops: true }) });
   assert.equal(await worker.refreshAccountsCache(), false);
   assert.equal(worker.cachedAccounts()[0].address, "a@example.com"); // reachable-but-garbled != accounts gone
+});
+
+test("BENTO_ACCOUNT_STATE: an enabled account answers On (a2848 S5)", async () => {
+  const worker = loadWorker([], {});
+  worker.bentoFetch = async (p) => (p.startsWith("/api/accounts")
+    ? { ok: true, json: async () => ({ accounts: [{ address: "a@example.com", driver: "gmail", url: U0, enabled: true }] }) }
+    : { ok: true, json: async () => ({}) });
+  assert.equal(await sendToWorker(worker, { type: "BENTO_ACCOUNT_STATE", account: "a@example.com" }), "On");
+});
+
+test("BENTO_ACCOUNT_STATE: a disabled or unknown account answers Off (a2848 S5)", async () => {
+  const worker = loadWorker([], {});
+  worker.bentoFetch = async (p) => (p.startsWith("/api/accounts")
+    ? { ok: true, json: async () => ({ accounts: [{ address: "a@example.com", driver: "gmail", url: U0, enabled: false }] }) }
+    : { ok: true, json: async () => ({}) });
+  assert.equal(await sendToWorker(worker, { type: "BENTO_ACCOUNT_STATE", account: "a@example.com" }), "Off"); // disabled
+  assert.equal(await sendToWorker(worker, { type: "BENTO_ACCOUNT_STATE", account: "nobody@example.com" }), "Off"); // not listed
+});
+
+test("BENTO_ACCOUNT_STATE: a failed cache refresh answers BentoDown (a2848 S5)", async () => {
+  const worker = loadWorker([], {});
+  worker.bentoFetch = async () => { throw new Error("offline"); };
+  assert.equal(await sendToWorker(worker, { type: "BENTO_ACCOUNT_STATE", account: "a@example.com" }), "BentoDown");
 });
 
 test("tabsByAccount: tabs that don't answer are counted in the log, with how many are frozen", async () => {

@@ -315,7 +315,7 @@ async function tabsByAccount(driver) {
   if (driver.account === "fixed") {
     return new Map(live.length ? [[driver.fixedAccount, live[0].id]] : []);
   }
-  const platform = Object.keys(BENTO_DRIVERS).find((id) => BENTO_DRIVERS[id].match === driver.match) || "";
+  const platform = driver.id;
   // Ask each live tab who it is and where it reduces to, once; count the ones that stay quiet for the log.
   const quiet = new Set(live);
   const replies = await Promise.all(live.map((tab) => new Promise((resolve) => {
@@ -331,6 +331,14 @@ async function tabsByAccount(driver) {
       quietFrozen: [...quiet].filter((tab) => tab.frozen).length });
   }
   const byAccount = new Map();
+  // Group the replies by the account url each tab reduces to, in one pass, so the per-account matching below
+  // is a map lookup rather than a full scan of every reply (O(accounts + tabs), not O(accounts * tabs)).
+  const repliesByUrl = new Map();
+  for (const reply of replies) {
+    const key = driver.accountUrlOf(reply.tab.url || "");
+    if (!repliesByUrl.has(key)) repliesByUrl.set(key, []);
+    repliesByUrl.get(key).push(reply);
+  }
   // The learned urls for this driver, and the accounts keyed by them: a url-keyed account is driven ONLY through
   // a tab at its own url, and a tab sitting at any learned url is url-keyed territory -- neither takes part in the
   // identity fallback below, or a tab at account A's url that pings as B would be handed to B (wrong-tab drains).
@@ -342,7 +350,7 @@ async function tabsByAccount(driver) {
   // Accounts with a learned url: matched by url, then identity-checked so a wrong account at that url is caught.
   for (const acc of cachedAccounts()) {
     if (acc.driver !== platform || !acc.url) continue;
-    const here = replies.filter(({ tab }) => driver.accountUrlOf(tab.url || "") === acc.url);
+    const here = repliesByUrl.get(acc.url) || [];
     const picker = bentoTabPicker();
     let mismatch = false;
     for (const { tab, resp } of here) {
@@ -1505,9 +1513,12 @@ function navigateTab(tabId, url, timeoutMs) {
   });
 }
 
-// The Slack tabs that could be driven: those the account syncs from, else every loaded one. An account is
-// matched by its learned url (accountUrlOf) once known; before that, by the workspace id in the address (a
-// standalone workspace's id IS the account id). A sleeping tab has no page to answer, so it is never offered.
+// The Slack tabs that could be driven for an account: those it syncs from, matched by its learned url
+// (accountUrlOf) once known, else by the workspace id in the address (a standalone workspace's id IS the
+// account id). A sleeping tab has no page to answer, so it is never offered. A tab that POSITIVELY belongs to
+// another workspace is never returned -- driving it would cross the account boundary. The fallback, when no tab
+// matches exactly, is the tabs that aren't another workspace's (an ambiguous or still-loading tab with no
+// /client/<id> yet); with no account at all to scope by, every live tab is fair game.
 async function openSlackTabs(account) {
   const driver = BENTO_DRIVERS.slack;
   const cached = cachedAccounts().find((a) => a.address === account);
@@ -1516,10 +1527,18 @@ async function openSlackTabs(account) {
     chrome.tabs.query({ url: SLACK_MATCH }, (tabs) => resolve(chrome.runtime.lastError ? [] : tabs || []));
   });
   const live = found.filter((tab) => !isAsleep(tab));
-  const mine = live.filter((tab) => url
+  // This account's workspace id, whether ``account`` is the bare id or its /client/<id> URL. Keep out any tab
+  // whose address names a DIFFERENT workspace; an address that names none (loading, or not a /client/ page)
+  // stays in as an ambiguous fallback, so a still-loading tab is never dropped.
+  const acctWs = slackWorkspaceOf(account) || account;
+  const scoped = live.filter((tab) => {
+    const ws = slackWorkspaceOf(tab.url);
+    return !(ws && acctWs && ws !== acctWs);
+  });
+  const mine = scoped.filter((tab) => url
     ? driver.accountUrlOf(tab.url) === url
     : (account && slackWorkspaceOf(tab.url) === account));
-  return mine.length ? mine : live;
+  return mine.length ? mine : scoped;
 }
 
 // Every Slack tab with what it says about conversation ``cid`` (``look``, null when it doesn't answer),
