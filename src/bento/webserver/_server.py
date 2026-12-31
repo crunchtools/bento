@@ -38,6 +38,10 @@ if TYPE_CHECKING:
 class _BentoHTTPServer(ThreadingHTTPServer):
     """A threaded HTTP server that carries the BentoApp its handlers read from."""
 
+    # HTTP/2 brings a browser's requests all at once. Past the default queue of 5, a connection is
+    # dropped and retried a second later.
+    request_queue_size = 128
+
     def __init__(self, server_address: tuple[str, int], app: BentoApp) -> None:
         self.app = app
         super().__init__(server_address, _RequestHandler)
