@@ -8,7 +8,13 @@ it to Bento-local. Open-attachments reads ``n/a``; S14 flips it to native.
 
 from __future__ import annotations
 
-from ._contract import NO_EDIT_UNSEND, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+from ._contract import (
+    NO_EDIT_UNSEND,
+    NO_SEND_ATTACHMENTS,
+    Recovery,
+    SourceDescriptor,
+    existing_thread_id,
+)
 
 LINKEDIN = SourceDescriptor(
     id="linkedin",
@@ -58,4 +64,13 @@ LINKEDIN = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "mute", "unmute", "delete"),
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),
+    # A LinkedIn send must name an existing conversation: a typed name is not an identity
+    # there (many people share one), so Bento never opens a new thread from a name (today's
+    # guard, a2820, unchanged).
+    send_refusal=lambda row: (
+        None
+        if existing_thread_id(str(row["thread_id"]), "linkedin")
+        else "a LinkedIn message must go into an existing conversation"
+    ),
+    send_retry_hint="no report from the extension; check LinkedIn before retrying",
 )

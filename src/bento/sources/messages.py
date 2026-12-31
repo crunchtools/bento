@@ -8,7 +8,14 @@ native via the recipient picker.
 
 from __future__ import annotations
 
-from ._contract import NO_EDIT_UNSEND, NO_MUTE, NO_SEND_ATTACHMENTS, Recovery, SourceDescriptor
+from ._contract import (
+    NO_EDIT_UNSEND,
+    NO_MUTE,
+    NO_SEND_ATTACHMENTS,
+    Recovery,
+    SourceDescriptor,
+    existing_thread_id,
+)
 
 MESSAGES = SourceDescriptor(
     id="messages",
@@ -57,4 +64,14 @@ MESSAGES = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "read", "unread", "trash"),
     archive_is_local=True,
     opposites=(("archive", "trash", "unarchive"), ("read", "unread")),
+    # New in S3: the server makes the check the extension already makes
+    # (E/messages-content.js:2155), and at least as strictly -- a text must name a locatable
+    # conversation (a non-empty "messages:" id, never a derived one), the same discipline as the
+    # LinkedIn guard, so a send never lands in whichever chat the tab has open.
+    send_refusal=lambda row: (
+        None
+        if existing_thread_id(str(row["thread_id"]), "messages")
+        else "a text must go into an existing conversation: open it in Bento and reply"
+    ),
+    send_retry_hint="no report from the extension; check Google Messages before retrying",
 )

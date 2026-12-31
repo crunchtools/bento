@@ -10,6 +10,8 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from bento.sources import SOURCES
+
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
 from ._rows import failure_counts
 from .gmail_drafts import copied_words
@@ -246,15 +248,15 @@ class DraftsMixin(_Base):
             stored = str(row["send_token"])
             if not stored or not token or not secrets.compare_digest(stored, token):
                 return {"refused": "missing or invalid send token"}
-            # A LinkedIn send must name an existing conversation: a name is not an identity there (many people
-            # share one), so Bento never opens a NEW LinkedIn thread from a name, nor sends one into another
-            # service's thread. The web refuses this too; this is the single send path (a2820).
-            if str(row["source"]) == "linkedin" and self._linkedin_thread_id(str(row["thread_id"])) is None:
-                return {"refused": "a LinkedIn message must go into an existing conversation"}
-            # A Slack send must name its conversation or thread: with none, the extension has nothing to check the
-            # open page against and would post into whatever Slack has open. A new Slack message has no picker.
-            if str(row["source"]) == "slack" and not str(row["slack_channel"] or ""):
-                return {"refused": "a Slack message must go into an existing conversation: open it in Bento and reply"}
+            # Each source's send guard, declared in its descriptor and run here on the single
+            # send path: LinkedIn and Slack must name an existing conversation, and (new in S3)
+            # a Google Messages send must name one too -- the server making the check the
+            # extension already makes. Same strings, same refusals; no guard is loosened (A2/A4).
+            descriptor = SOURCES.get(str(row["source"]))
+            guard = descriptor.send_refusal if descriptor is not None else None
+            refusal = guard(row) if guard is not None else None
+            if refusal:
+                return {"refused": refusal}
             self._conn.execute(
                 "UPDATE drafts SET state = 'queued', send_token = '', result = '', updated_at = ? WHERE id = ?",
                 (now, draft_id),
@@ -351,8 +353,8 @@ class DraftsMixin(_Base):
                 " WHERE state = 'sending' AND updated_at < ?",
                 (
                     now,
-                    "no report from the extension; check Google Messages before retrying",
-                    "no report from the extension; check LinkedIn before retrying",
+                    SOURCES["messages"].send_retry_hint,
+                    SOURCES["linkedin"].send_retry_hint,
                     "no report from the extension; check whether it was sent before retrying",
                     cutoff,
                 ),

@@ -2923,7 +2923,10 @@ def test_unreported_send_fails_back_to_a_draft(store: Store) -> None:
 def test_an_unreported_text_says_to_check_google_messages(store: Store) -> None:
     from bento.store import SEND_REPORT_TIMEOUT
 
-    draft_id = store.create_draft(account="messages", source="messages", kind="reply", body="hi")["id"]
+    # A Messages reply names its conversation (prefix "messages:"); S3's server guard requires it.
+    draft_id = store.create_draft(
+        account="messages", source="messages", kind="reply", thread_id="messages:conv1", body="hi"
+    )["id"]
     token = store.arm_draft(draft_id)
     assert token is not None
     store.send_draft(draft_id, token)
