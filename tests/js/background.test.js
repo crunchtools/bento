@@ -1111,6 +1111,32 @@ test("drainSearches runs a Gmail account's phrase search in its tab and ingests 
   assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], ["scott@example.com", 2, true]);
 });
 
+test("drainSearches runs a Slack workspace's phrase search in its tab and ingests the hits (a2848 S19)", async () => {
+  // Slack uses a different tab resolver and a URL-shaped account than Gmail, so cover its route too.
+  const account = "https://app.slack.com/client/T0ACME/";
+  const worker = loadWorker([{ id: 9, url: account + "C123" }], {});
+  const posted = [];
+  const reports = [];
+  worker.chrome.tabs.sendMessage = (_id, message, cb) => {
+    if (message.type === "BENTO_SEARCH") return cb({ rows: [{ source_message_id: "s1" }] });
+    return cb && cb();
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: [account] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "budget" }] }) };
+    if (path.startsWith("/api/ingest")) { posted.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    if (path.startsWith("/api/search/report")) { reports.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(
+    [posted[0].account, posted[0].source, posted[0].view, posted[0].messages.length],
+    [account, "slack", "search", 1] // the Slack tab ran it; ingested under the search view with the slack source
+  );
+  assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], [account, 1, true]);
+});
+
 test("drainSearches reports a source that cannot search, touching no tab and ingesting nothing (a2848 S19)", async () => {
   const worker = loadWorker([], {});
   const reports = [];
