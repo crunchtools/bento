@@ -663,6 +663,13 @@
     if (!searchMode) {
       const viewKey = bentoCache.listKey(selection);
       if (heldNewRows.length && viewKey !== heldNewView) { heldNewRows = []; renderNewPill(); }
+      // The rows parked behind the pill aren't in allThreads, so patchThreadList can't reach them: reconcile
+      // them against this delta directly (drop tombstoned/moved-out, swap in fresh upserts, dedupe) before
+      // patching the visible list, so a tapped pill never re-inserts a dead thread or a stale copy.
+      if (heldNewRows.length) {
+        heldNewRows = bentoCache.reconcileHeld(heldNewRows, delta, selection);
+        renderNewPill();
+      }
       const res = bentoCache.patchThreadList(allThreads, delta, selection);
       if (res.changed) {
         // The delta was asked for a moment ago; an action settled since isn't in it.
@@ -676,7 +683,11 @@
           allThreads = withUnsettledActions(res.list.filter(function (r) {
             return !held.has(String(r.thread_id));
           }), Date.now() - 3000);
-          res.inserted.forEach(function (r) { heldNewRows.push(r); });
+          // Dedupe: a thread already parked (and just reconciled above to its fresh copy) isn't held again.
+          const alreadyHeld = new Set(heldNewRows.map(function (r) { return String(r.thread_id); }));
+          res.inserted.forEach(function (r) {
+            if (!alreadyHeld.has(String(r.thread_id))) heldNewRows.push(r);
+          });
           heldNewView = viewKey;
           renderNewPill();
           applyCurrentView();

@@ -331,6 +331,121 @@ test("patchThreadList: an update to an existing row stays in place even with a s
   assert.equal(res.list[0].snippet, "new");
 });
 
+test("patchThreadList: an update that moves a row OUT of the view drops it (a2848)", () => {
+  // The thread carried label 42; the delta refreshes it without that label -> it no longer belongs to
+  // the label-42 view and is removed, not left behind as a stale row (Gatehouse HIGH).
+  const sel = { kind: "label", account: "you@example.com", id: 42 };
+  const list = [
+    { thread_id: "a", timestamp: "2026-02-01T00:00:00+00:00", account: "you@example.com", in_inbox: true, label_ids: [42] },
+    { thread_id: "b", timestamp: "2026-01-01T00:00:00+00:00", account: "you@example.com", in_inbox: true, label_ids: [42] },
+  ];
+  const fresh = { thread_id: "a", timestamp: "2026-02-02T00:00:00+00:00", account: "you@example.com", in_inbox: true, label_ids: [7] };
+  const res = cache.patchThreadList(list, { threads: [fresh] }, sel);
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["b"]); // 'a' fell out of the label view
+  assert.deepEqual(res.inserted, []);
+});
+
+test("patchThreadList: an update that stays in the view is replaced in place, not dropped (a2848)", () => {
+  const sel = { kind: "folder", account: "you@example.com", folder: "inbox" };
+  const list = [{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00", account: "you@example.com", in_inbox: true }];
+  const fresh = { thread_id: "a", timestamp: "2026-03-01T00:00:00+00:00", account: "you@example.com", in_inbox: true, snippet: "x" };
+  const res = cache.patchThreadList(list, { threads: [fresh] }, sel);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["a"]);
+  assert.equal(res.list[0].snippet, "x");
+});
+
+test("patchThreadList: with no selection, an updated row is kept in place even if it would not match (a2848)", () => {
+  // Without a known view the membership test can't run, so the in-place replace is preserved.
+  const list = [{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00", in_inbox: true }];
+  const fresh = { thread_id: "a", timestamp: "2026-03-01T00:00:00+00:00", in_inbox: false, snippet: "y" };
+  const res = cache.patchThreadList(list, { threads: [fresh] });
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["a"]);
+  assert.equal(res.list[0].snippet, "y");
+});
+
+test("patchThreadList: a partial updated row (no membership fields) is kept in place, not dropped (a2848)", () => {
+  // A bare upsert that doesn't carry in_inbox/labels can't be judged out of the view, so it keeps its
+  // place exactly as before -- only a membership-bearing row that fails the view test is dropped.
+  const sel = { kind: "allinboxes" };
+  const list = [{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00", in_inbox: true }];
+  const fresh = { thread_id: "a", timestamp: "2026-03-01T00:00:00+00:00", subject: "bare" };
+  const res = cache.patchThreadList(list, { threads: [fresh] }, sel);
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["a"]);
+  assert.equal(res.list[0].subject, "bare");
+});
+
+test("patchThreadList: an empty poll returns the very same list reference, no walk (a2848)", () => {
+  const list = [{ thread_id: "a", timestamp: "2026-01-01T00:00:00+00:00", in_inbox: true }];
+  const res = cache.patchThreadList(list, { threads: [] }, { kind: "allinboxes" });
+  assert.equal(res.changed, false);
+  assert.equal(res.list, list);  // same reference back -> no per-view allocation on an empty poll
+  assert.deepEqual(res.inserted, []);
+});
+
+test("patchThreadList: several new rows are merged newest-first in one pass (a2848)", () => {
+  const list = [
+    { thread_id: "m", timestamp: "2026-02-15T00:00:00+00:00", in_inbox: true },
+    { thread_id: "o", timestamp: "2026-01-10T00:00:00+00:00", in_inbox: true },
+  ];
+  const fresh = [
+    { thread_id: "n", timestamp: "2026-02-01T00:00:00+00:00", in_inbox: true, account: "you@example.com" },
+    { thread_id: "z", timestamp: "2026-03-01T00:00:00+00:00", in_inbox: true, account: "you@example.com" },
+    { thread_id: "p", timestamp: "2026-01-05T00:00:00+00:00", in_inbox: true, account: "you@example.com" },
+  ];
+  const res = cache.patchThreadList(list, { threads: fresh }, { kind: "allinboxes" });
+  assert.deepEqual(res.list.map((r) => r.thread_id), ["z", "m", "n", "o", "p"]); // fully ordered by timestamp
+  assert.deepEqual(res.inserted.map((r) => r.thread_id).sort(), ["n", "p", "z"]);
+});
+
+// reconcileHeld — rows parked behind the "N new" pill (issue #121 step 5, a2848)
+
+test("reconcileHeld: drops a held row the delta tombstones (a2848)", () => {
+  const held = [
+    { thread_id: "x", in_inbox: true, timestamp: "2026-02-01T00:00:00+00:00" },
+    { thread_id: "y", in_inbox: true, timestamp: "2026-01-01T00:00:00+00:00" },
+  ];
+  const out = cache.reconcileHeld(held, { tombstones: { threads: ["x"] } }, { kind: "allinboxes" });
+  assert.deepEqual(out.map((r) => r.thread_id), ["y"]); // the tombstoned held row is gone, not re-inserted
+});
+
+test("reconcileHeld: swaps a held row for its fresher upsert (a2848)", () => {
+  const held = [{ thread_id: "x", in_inbox: true, subject: "old", timestamp: "2026-02-01T00:00:00+00:00" }];
+  const fresh = { thread_id: "x", in_inbox: true, subject: "new", timestamp: "2026-02-02T00:00:00+00:00" };
+  const out = cache.reconcileHeld(held, { threads: [fresh] }, { kind: "allinboxes" });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].subject, "new");
+});
+
+test("reconcileHeld: drops a held row an upsert moves out of the view (a2848)", () => {
+  const sel = { kind: "label", account: "you@example.com", id: 42 };
+  const held = [{ thread_id: "x", in_inbox: true, account: "you@example.com", label_ids: [42], timestamp: "2026-02-01T00:00:00+00:00" }];
+  const fresh = { thread_id: "x", in_inbox: true, account: "you@example.com", label_ids: [7], timestamp: "2026-02-02T00:00:00+00:00" };
+  const out = cache.reconcileHeld(held, { threads: [fresh] }, sel);
+  assert.deepEqual(out, []); // lost its label -> no longer belongs to this label view
+});
+
+test("reconcileHeld: dedupes by thread_id, keeping held order (a2848)", () => {
+  const held = [
+    { thread_id: "x", in_inbox: true, timestamp: "2026-02-01T00:00:00+00:00" },
+    { thread_id: "y", in_inbox: true, timestamp: "2026-01-20T00:00:00+00:00" },
+    { thread_id: "x", in_inbox: true, timestamp: "2026-02-01T00:00:00+00:00" },
+  ];
+  const out = cache.reconcileHeld(held, {}, { kind: "allinboxes" });
+  assert.deepEqual(out.map((r) => r.thread_id), ["x", "y"]);
+});
+
+test("reconcileHeld: an empty held set is returned untouched (a2848)", () => {
+  assert.deepEqual(cache.reconcileHeld([], { threads: [{ thread_id: "z" }] }, { kind: "allinboxes" }), []);
+});
+
+test("mergeByTimestamp: ties place the new row ahead of an equal existing one (a2848)", () => {
+  const list = [{ thread_id: "a", timestamp: "2026-02-01T00:00:00+00:00" }];
+  const merged = cache.mergeByTimestamp(list, [{ thread_id: "b", timestamp: "2026-02-01T00:00:00+00:00" }]);
+  assert.deepEqual(merged.map((r) => r.thread_id), ["b", "a"]);
+  assert.equal(cache.mergeByTimestamp(list, []), list); // no new rows -> same reference, no copy
+});
+
 // nextCursor
 
 test("nextCursor: delta.cursor present is returned", () => {

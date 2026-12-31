@@ -2661,6 +2661,34 @@ def test_sync_delta_rows_carry_view_membership(app: BentoApp) -> None:
     assert "snoozed_until" in row
 
 
+def test_sync_delta_row_keeps_every_pre_membership_key(app: BentoApp) -> None:
+    # #121 step 5 only ADDS the view-membership fields to a thread row; every key the row carried
+    # before stays present and unchanged, so the existing list UI and offline cache are untouched.
+    tid = _inbox_thread(app, "T1")
+    (row,) = _sync(app)["threads"]
+    pre_membership = {
+        "thread_id": tid,
+        "source": "gmail",
+        "account": "you@example.com",
+        "from_name": "Alice",
+        "from_address": "a@example.com",
+        "subject": "Hi",
+        "snoozed_until": "",
+        "unread": False,
+        "starred": False,
+        "participants": ["Alice"],
+        "reactions": [],
+        "request": "",
+        "e2ee": False,
+        "labels": [],
+        "categories": [],
+    }
+    assert {k: row[k] for k in pre_membership} == pre_membership
+    # The display-only keys are present too (values depend on ingest shaping, so assert presence only).
+    for key in ("title", "chip", "date", "snippet", "message_count", "last_received", "timestamp", "avatar_url"):
+        assert key in row, key
+
+
 def _post(app: BentoApp, path: str, payload: dict) -> dict:
     r = app.handle("POST", path, None, json.dumps(payload).encode())
     assert r.status == 200, (path, r.status, r.body)
