@@ -157,15 +157,10 @@ function bentoLiFailures(tried, now) {
     return Bento.bgTick(ms);
   }
 
-  // Resolves what ``look`` finds, asking every STEP_MS, or null after ``ms``.
+  // Resolve what ``look`` finds, asking every STEP_MS, or null after ``ms``: the one poll both LinkedIn scripts
+  // share, provided by linkedin-content.js on the BentoLinkedin bus (a2865), so there is a single copy of it.
   function until(ms, look) {
-    var deadline = Date.now() + ms;
-    return (function ask() {
-      var found = look();
-      if (found) return Promise.resolve(found);
-      if (Date.now() >= deadline) return Promise.resolve(null);
-      return wait(STEP_MS).then(ask);
-    })();
+    return page.until(ms, look);
   }
 
   function drawn(el) {

@@ -144,6 +144,47 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     page.arrive = () => sent.push({ cid: page.at, id: "out" + sent.length, words });
     if (!page.stuckSending) later(600, page.arrive);
   };
+  // --- Platform phrase search (a2865): the client's OWN search field, its per-message results, and the clear
+  // control that returns the list. The script only types the field and reads the results; the test fills
+  // page.search.results with the "older history" the field would surface. ``typed`` keeps the last non-empty query
+  // that reached the box, for the quoting assertions.
+  page.search = { query: "", typed: "", resultsFor: null, results: [], cleared: 0 };
+  const searchInput = {
+    value: "", tagName: "INPUT",
+    focus: () => { document.activeElement = searchInput; },
+    contains: () => false,
+    getAttribute: (n) => (n === "aria-label" ? "Search messages" : null),
+    // Only the script's "input" event reaches this box; the client then runs the query live.
+    dispatchEvent: (e) => {
+      void e;
+      page.search.query = searchInput.value;
+      if (searchInput.value) page.search.typed = searchInput.value;
+      later(50, () => { page.search.resultsFor = searchInput.value; changed(); });
+      return true;
+    },
+  };
+  page.searchBox = searchInput;
+  const clearControl = { click: () => { searchInput.value = ""; page.search.resultsFor = ""; page.search.cleared += 1; } };
+  // Results show only once the client has run the current (non-empty) query.
+  const resultShown = () => page.search.resultsFor !== null && page.search.resultsFor === searchInput.value &&
+    !!searchInput.value && searchInput.value !== '""';
+  const resultNode = (r) => {
+    const link = node({ href: "/web/conversations/" + r.cid, "data-e2e-conversation": r.cid });
+    const when = r.absWhen || "December 29, 2026 at 2:34 PM";
+    const label = (r.outgoing ? "You" : (r.sender || r.name)) + " said: " + r.body + ". " +
+      (r.outgoing ? "Sent" : "Received") + " on " + when + ".";
+    return node({ "msg-id": r.id, "is-outgoing": String(!!r.outgoing) }, {
+      "a[href]": [link],
+      "[data-e2e-conversation-name]": [node({}, null, r.name)],
+      "mws-search-message-snippet,.text-msg-content": [node({}, null, r.body)],
+      "mws-text-message-part": [node({ "aria-label": label }, null, r.body)],
+      "mws-absolute-timestamp": [node({}, null, when)],
+      "mws-group-avatar": r.group ? [node({})] : [],
+      "[data-e2e-message-outgoing]": r.outgoing ? [node({ "data-e2e-message-outgoing": "true" })] : [],
+      "[data-e2e-message-id]": [node({ "data-e2e-message-id": r.id })],
+      "[msg-id]": [node({ "msg-id": r.id })],
+    });
+  };
   const document = Object.assign(node({}, {}), {
     execCommand: (what, _ui, words) => {
       const at = document.activeElement;
@@ -172,6 +213,11 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
       if (sel === "[data-e2e-close-reply-mode-button]") return page.quoting ? [{ click: () => { page.quoting = ""; } }] : [];
       if (sel === "button[data-e2e-message-reaction]") return page.picks.slice();
       if (sel === "button[data-e2e-send-text-button]") return [button, { offsetParent: null, disabled: false, click: () => assert.fail("the hidden Send button") }];
+      if (sel.includes("search-input") || sel.includes("search-box")) return [searchInput];
+      if (sel.includes("search-message-result") || sel.includes("search-result")) return resultShown() ? page.search.results.map(resultNode) : [];
+      if (sel.includes("no-results")) return (resultShown() && !page.search.results.length) ? [node({})] : [];
+      if (sel.includes("search-clear") || sel.includes("close-search")) return resultShown() ? [clearControl] : [];
+      if (sel.includes("open-search") || sel.includes("search-button")) return []; // the field is already present
       return sel.startsWith("mws-message-wrapper") ? (page.earlier || []).map(drawSent).concat(bubbles(), outgoing()) : [];
     },
     querySelector: (sel) => document.querySelectorAll(sel)[0] || null,
@@ -264,6 +310,7 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
     page.listeners.forEach((fn) => fn({ type: "BENTO_SHOW_MESSAGES", conversation }, null, resolve));
   });
   page.react = (react) => ask({ type: "BENTO_REACT_MESSAGES", react });
+  page.searchFor = (query) => ask({ type: "BENTO_SEARCH", query });
   page.later = later;
   // Hand the page a message without letting its clock run; the answer is on what this returns, once there is one.
   page.tell = (message) => {
@@ -1167,4 +1214,63 @@ test("a reaction is dropped when another conversation comes on screen before it 
   page.openPicker = (id) => { open(id); page.at = "b"; };
   assert.equal((await page.react({ thread_id: "messages:a", source_message_id: bubble("a", "a1"), emoji: "👍" })).ok, false);
   assert.deepEqual(page.his, {});
+});
+
+// --- a2865: platform phrase search drives Google Messages' OWN search box, read-only ---
+
+test("a Google Messages platform search with an empty phrase answers empty and never touches the page", async () => {
+  const page = await openPage(CONVS());
+  const r = await page.searchFor('  ""  ');
+  assert.deepEqual([r.rows.length, r.truncated], [0, false]);
+  assert.deepEqual([page.search.typed, page.clicked], ["", []]); // nothing was typed, nothing opened
+});
+
+test("a Google Messages platform search strips embedded quotes and searches the exact phrase", async () => {
+  const page = await openPage(CONVS());
+  page.search.results = [{ cid: "a", name: "Alex", sender: "Alex", body: "say hi now, old friend", id: "old1" }];
+  const r = await page.searchFor('say "hi" now');
+  assert.equal(page.search.typed, '"say hi now"'); // one clean pair of quotes, none embedded
+  assert.deepEqual([...r.rows].map((row) => row.source_message_id), [bubble("a", "old1")]);
+});
+
+test("a Google Messages platform search returns the matching older messages as ingest rows", async () => {
+  const page = await openPage(CONVS());
+  page.search.results = [
+    { cid: "a", name: "Alex", sender: "Alex", body: "the old thing we discussed", id: "hist1" },
+    { cid: "b", name: "Sam", outgoing: true, body: "yes the old thing", id: "hist2" },
+  ];
+  const r = await page.searchFor("old thing");
+  assert.deepEqual([...r.rows].map((row) => [row.source, row.source_thread_id, row.source_message_id, row.body_text, row.from_name]), [
+    ["messages", "a", bubble("a", "hist1"), "the old thing we discussed", "Alex"],
+    ["messages", "b", bubble("b", "hist2"), "yes the old thing", "me"],
+  ]);
+  assert.deepEqual([r.truncated, r.error], [false, ""]);
+  assert.ok([...r.rows].every((row) => typeof row.ts === "number"), "each row carries the exact time from its label");
+});
+
+test("a Google Messages platform search that fills the cap flags its result as truncated", async () => {
+  const page = await openPage(CONVS());
+  page.search.results = Array.from({ length: 60 }, (_, i) => ({ cid: "a", name: "Alex", sender: "Alex", body: "hit " + i, id: "h" + i }));
+  const r = await page.searchFor("hit");
+  assert.deepEqual([r.rows.length, r.truncated], [50, true]);
+});
+
+test("after a Google Messages search the field is cleared and the prior view is restored", async () => {
+  const page = await openPage(CONVS());
+  page.search.results = [{ cid: "a", name: "Alex", sender: "Alex", body: "old thing", id: "h1" }];
+  assert.equal(page.at, "a"); // a conversation was open before the search
+  await page.searchFor("old thing");
+  assert.equal(page.searchBox.value, ""); // the search box is emptied
+  assert.ok(page.search.cleared >= 1, "the client's own clear control was pressed");
+  assert.deepEqual([page.at, page.clicked], ["a", []]); // same conversation, nothing opened
+});
+
+test("a Google Messages search touches no send, react, menu, or conversation control", async () => {
+  const page = Object.assign(await openPage(CONVS()), { rowControls: "menu" });
+  page.search.results = [{ cid: "b", name: "Sam", outgoing: true, body: "old thing here", id: "h9" }];
+  const r = await page.searchFor("old thing");
+  assert.equal(r.rows.length, 1);
+  // nothing was opened, archived, marked, reacted, or sent (the page's Send/Download would assert.fail if pressed)
+  assert.deepEqual([page.clicked, page.acted, page.outcomes, Object.keys(page.his)], [[], undefined, [], []]);
+  assert.equal(page.at, "a"); // never left the conversation it was in
 });

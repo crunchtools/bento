@@ -811,6 +811,47 @@ function bentoLiMessageRow(msg, counterparts, group, chip) {
   });
 }
 
+// A phrase platform search (S19) is capped so a common phrase can't pull a huge slice of the account, mirroring
+// Gmail's GMAIL_SEARCH_MAX. When the hits fill to the cap the result rides back "truncated", the same as Gmail.
+var LINKEDIN_SEARCH_MAX = 100;
+
+// Whether a stored message's shown text contains the phrase. Compared WITHOUT spaces and case, like the rest of
+// this file (bentoLiLetters): a line break in a bubble can come back as no character at all, and LinkedIn's own
+// search is case-insensitive. An empty phrase matches nothing (the handler already answers that synchronously).
+function bentoLiTextMatches(body, phrase) {
+  var needle = bentoLiLetters(phrase);
+  return !!needle && bentoLiLetters(body).indexOf(needle) >= 0;
+}
+
+// The hits for a phrase search, as ingest rows. Every stored message whose SHOWN text contains the phrase is built
+// through the normal row-builder (bentoLiMessageRow), using its conversation's counterparts/group/chip, so a search
+// row is shaped EXACTLY as the ordinary scrape's -- the server dedups them against the window Bento already holds.
+// A message whose conversation isn't known is skipped: its counterparts are unknown, so a row would read as a note
+// to himself. Capped at ``cap`` with ``truncated`` set once the cap is reached (as Gmail, a full slice may be only
+// part of the matches). ``records`` are expected already carrying senderName/outgoing and twin marks, as the scrape
+// sets them, so an id is stable across a scrape and a search. Pure and node-testable.
+function bentoLiSearchHits(records, phrase, convById, cap) {
+  var rows = [];
+  var truncated = false;
+  var limit = cap || LINKEDIN_SEARCH_MAX;
+  var map = convById || {};
+  var list = Array.isArray(records) ? records : [];
+  for (var i = 0; i < list.length; i++) {
+    var record = list[i];
+    if (!bentoLiTextMatches(bentoLiShownText(record), phrase)) continue;
+    var conv = map[record.cid];
+    if (!conv) continue;
+    var row = bentoLiMessageRow(record, conv.counterparts, conv.group, bentoLiChip(conv));
+    if (!row) continue;
+    rows.push(row);
+    if (rows.length >= limit) {
+      truncated = true;
+      break;
+    }
+  }
+  return { rows: rows, truncated: truncated };
+}
+
 // The content-free "linkedin-scrape" diagnostic: counts and flags only, never a name, message text or URN.
 // ``observed`` counts the payloads of each kind heard so far; ``newerRows`` the conversations whose latest line
 // only the drawn list told, so a realtime stream that stops being heard shows. ``postsNamed`` of the shared ``posts``
@@ -1239,6 +1280,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     openConvId: openConvId,
     conversations: conversations,
     listRows: listRows,
+    // The shared bgTick-paced poll: resolve what ``look`` finds, asking every ~400ms, or null after ``ms``.
+    // linkedin-actions.js drives its mutations through this same helper so the two files keep one poll (a2865).
+    until: liUntil,
     // LinkedIn's Messaging window floats over the page with a list and chats of its own, under the same class names.
     floating: function (el) {
       var around = el.closest('[class*="msg-overlay"]');
@@ -1272,6 +1316,106 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       skipped: liPhotosSkipped,
     });
   }
+
+  // ---- Platform phrase search (S19) --------------------------------------------------------------------------
+  // Bento can reach LinkedIn messaging's OWN history -- messages older than this tab has already observed -- by
+  // driving the page's own search box, READ-ONLY, exactly as the Gmail source runs Gmail's own list query. Typing
+  // the phrase makes LinkedIn fetch its search query; that response flows back through the same voyager observer as
+  // every other read (linkedin-graphql.js classifies it by the "messengerConversations"/"messengerMessages" in its
+  // URL), so the matching messages land in the store above with no extra request of our own. The handler then scrapes
+  // the matches into ingest rows through the normal row-builder, and clears the search to leave the tab as found.
+  var SEARCH_WAIT_MS = 8 * 1000; // how long to wait for the page's own search results to be observed
+  var SEARCH_SETTLE_MS = 600; // let a late result page land before scraping
+
+  function liWait(ms) {
+    return Bento.bgTick(ms);
+  }
+
+  // Resolves what ``look`` finds, asking every STEP, or null after ``ms``.
+  function liUntil(ms, look) {
+    var deadline = Date.now() + ms;
+    return (function ask() {
+      var found = look();
+      if (found) return Promise.resolve(found);
+      if (Date.now() >= deadline) return Promise.resolve(null);
+      return liWait(400).then(ask);
+    })();
+  }
+
+  // LinkedIn messaging's own search box, drawn in this tab and not in its floating Messaging window. PENDING LIVE QE:
+  // the exact aria-label/class is unconfirmed; the live page shows "Search messages" on the input, matched here on the
+  // aria-label, placeholder, or the msg-search typeahead class, as the other selectors in this source are documented.
+  function searchBox() {
+    var boxes = Array.prototype.filter.call(
+      document.querySelectorAll('input[aria-label*="Search messages"], input[placeholder*="Search messages"], input.msg-search-form__typeahead-input'),
+      function (el) { return el.offsetParent !== null && !window.BentoLinkedin.floating(el); }
+    );
+    return boxes.length ? boxes[0] : null;
+  }
+
+  // Type the exact phrase into the search box and let the page search. A search box is a plain <input>, so its value
+  // is set and the page's own typeahead is told, then Enter in case it searches on submit. Nothing else is pressed.
+  function typeSearch(box, phrase) {
+    box.focus();
+    if ("value" in box) box.value = phrase;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+  }
+
+  // Clear the search so the conversation list comes back: the tab is left as it was found. READ-ONLY -- only the
+  // search box is touched, never a conversation, a message, or any send/react/menu control.
+  function clearSearch(box) {
+    if (!box) return;
+    if ("value" in box) box.value = "";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true }));
+    if (box.blur) box.blur();
+  }
+
+  // Drive the page's own search for ``phrase`` and scrape the matches into ingest rows, then restore the view.
+  function liSearch(phrase) {
+    var box = searchBox();
+    if (!box) return Promise.resolve({ rows: [], truncated: false, error: "no search box" });
+    var baseline = observed.messages + observed.conversations;
+    typeSearch(box, phrase);
+    // Wait for the page's own search response to be observed (its messages/conversations land through the observer
+    // above). On a timeout we still scrape -- a genuine no-match looks the same from here, so it is not an error.
+    return liUntil(SEARCH_WAIT_MS, function () {
+      return observed.messages + observed.conversations > baseline;
+    }).then(function () {
+      return liWait(SEARCH_SETTLE_MS);
+    }).then(function () {
+      var records = Array.from(messages.values());
+      records.forEach(function (record) {
+        record.senderName = names[record.senderId] || record.senderName;
+        record.outgoing = !!selfId && record.senderId === selfId;
+      });
+      bentoLiMarkTwins(records); // so a search row's id matches the scrape's for the same message
+      var convById = Object.create(null);
+      conversations().forEach(function (c) { convById[c.id] = c; });
+      var hits = bentoLiSearchHits(records, phrase, convById, LINKEDIN_SEARCH_MAX);
+      clearSearch(box); // leave the tab as found
+      return { rows: hits.rows, truncated: hits.truncated, error: "" };
+    });
+  }
+
+  // BENTO_SEARCH: Scott's exact phrase, reached through LinkedIn messaging's own search (the driver declares
+  // search:{message:"BENTO_SEARCH"}). Strip embedded quotes so the phrase can't break the search, and trim; an empty
+  // phrase is answered synchronously with nothing. A failure replies rows:[] with a short error -- NEVER the phrase --
+  // so a failed search is told apart from a genuine no-match, and the worker is never left waiting out its timeout.
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_SEARCH") return undefined;
+    var phrase = (message.query || "").replace(/"/g, "").trim();
+    if (!phrase) {
+      sendResponse({ rows: [], truncated: false });
+      return undefined; // sync reply: nothing to search
+    }
+    liSearch(phrase).then(sendResponse, function (err) {
+      console.warn("Bento: LinkedIn search stopped", err && err.name); // the error, never the phrase
+      sendResponse({ rows: [], truncated: false, error: "search failed" }); // always answer, or the worker waits forever
+    });
+    return true; // async response
+  });
 
   Bento.start("linkedin", scrapeLinkedin, enrichLinkedin);
 })();
@@ -1307,6 +1451,8 @@ if (typeof module !== "undefined" && module.exports) {
     inboxIds: bentoLiInboxIds,
     placeNews: bentoLiPlaceNews,
     messageRow: bentoLiMessageRow,
+    textMatches: bentoLiTextMatches,
+    searchHits: bentoLiSearchHits,
     row: bentoLiRow,
     scrapeDiag: bentoLiScrapeDiag,
     labelFits: bentoLiLabelFits,
