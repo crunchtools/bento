@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """LinkedIn, declared. Exactly today's behaviour at ``ac72135`` (plan §4).
 
-New message is ``n/a`` by settled decision (a2820): LinkedIn has no identity for a typed
-name, so a conversation is started in LinkedIn first. Label is Bento-local (``bento``, S12):
-LinkedIn has no native labels, so a label lives only in Bento. Open-attachments is native:
+New message is ``native`` via the recipient picker (a2866), the same level as Slack and Google
+Messages: Bento starts a message into a LinkedIn conversation it already knows. A typed name
+cannot start a brand-new conversation (``picker_new_from_search`` False) -- LinkedIn has no
+identity for a typed name (many people share one, and its search offers strangers first), so
+new-from-search is a separate item that needs its own live QA. Label is Bento-local (``bento``,
+S12): LinkedIn has no native labels, so a label lives only in Bento. Open-attachments is native:
 S14 captures the images drawn in an open conversation to /api/media.
 """
 
@@ -33,7 +36,7 @@ LINKEDIN = SourceDescriptor(
         "archive": "native",  # live, no toggle
         "unarchive": "native",
         "label": "bento",  # Bento-local only; LinkedIn has no native labels (S12)
-        "new_message": "n/a",
+        "new_message": "native",  # via the recipient picker: resolves to one known conversation (a2866)
         "reply": "native",
         "react": "native",
         "open_attachments": "native",  # images in the open conversation, captured to /api/media (S14)
@@ -45,7 +48,6 @@ LINKEDIN = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "new_message": "open the conversation in LinkedIn first, then reply",
         "spam": "LinkedIn's own Report/Block is the path",
         "edit_unsend": NO_EDIT_UNSEND,
         "send_attachments": NO_SEND_ATTACHMENTS,
@@ -64,8 +66,10 @@ LINKEDIN = SourceDescriptor(
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),
     # A LinkedIn send must name an existing conversation: a typed name is not an identity
-    # there (many people share one), so Bento never opens a new thread from a name (today's
-    # guard, a2820, unchanged).
+    # there (many people share one), so Bento's picker starts a message only into a conversation
+    # it already knows (new_message native, picker_new_from_search False; a2866). Opening a
+    # brand-new thread from a typed name stays out until the new-from-search item, so this guard
+    # (a2820) is unchanged: an empty or non-LinkedIn thread id is still refused.
     send_refusal=lambda row: (
         None
         if existing_thread_id(str(row["thread_id"]), "linkedin")
@@ -77,4 +81,5 @@ LINKEDIN = SourceDescriptor(
     reports_spam=False,  # LinkedIn's own Report / Block is the path, not a Bento spam report
     delete_requires_confirm=True,  # "Delete chat" is irreversible, so it needs the explicit confirm
     requires_picker=True,  # composing picks an existing conversation (a name is not an identity)
+    picker_new_from_search=False,  # existing conversations only; a typed name cannot start one (a2866)
 )
