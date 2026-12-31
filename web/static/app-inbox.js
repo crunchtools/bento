@@ -52,14 +52,16 @@
 
     // An empty inbox view (All inboxes, or an account's Inbox) most likely means "no mail
     // pulled yet": nudge the extension. Labels and the other folders are just empty.
-    const needsExtension =
+    // Only when no account has ever been connected: an emptied inbox with accounts is inbox zero.
+    const inboxView =
       selection.kind === "allinboxes" ||
       (selection.kind === "folder" && selection.folder === "inbox");
+    const needsExtension = inboxView && !((nav && nav.accounts) || []).length;
 
     const titleWrap = el("div", "pf-v6-c-empty-state__title");
     titleWrap.appendChild(
       el("h2", "pf-v6-c-empty-state__title-text",
-        needsExtension ? "Your inbox is empty" : (currentTitle() + " is empty"))
+        needsExtension ? "Your inbox is empty" : inboxView ? "Inbox zero. Nothing left to file." : (currentTitle() + " is empty"))
     );
     content.appendChild(titleWrap);
 
