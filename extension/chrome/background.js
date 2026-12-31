@@ -269,38 +269,116 @@ chrome.runtime.onMessage.addListener(function (message) {
 // An account with no open Gmail tab simply waits until one is open. (Only when Chrome has put every
 // Gmail tab to sleep is one of them loaded again, see tendTabs.)
 
-// Each signed-in account's open Gmail tab, as a Map of account -> tabId. A tab that doesn't answer in time is left
-// out, and its account isn't read, so the log says how many there were and how many of them Chrome has frozen.
-function openGmailTabs() {
-  return new Promise((resolve) => {
-    chrome.tabs.query({ url: GMAIL_MATCH }, (tabs) => {
-      const picker = bentoTabPicker();
-      const live = (tabs || []).filter((tab) => !tab.discarded);
-      const quiet = new Set(live);
-      let left = live.length;
-      let settled = false;
-      const settle = () => {
-        if (settled) return;
-        settled = true;
-        if (quiet.size) {
-          workerDiag("gmail-tabs", { tabs: live.length, tabsQuiet: quiet.size, quietFrozen: [...quiet].filter((tab) => tab.frozen).length });
-        }
-        resolve(picker.byAccount);
-      };
-      if (!left) { settle(); return; }
-      setTimeout(settle, WHOAMI_TIMEOUT_MS);
-      live.forEach((tab) => {
-        chrome.tabs.sendMessage(tab.id, { type: "BENTO_WHOAMI" }, (resp) => {
-          if (!chrome.runtime.lastError) {
-            picker.offer(resp, tab.id);
-            if (resp) quiet.delete(tab);
-          }
-          left -= 1;
-          if (!left) settle();
-        });
-      });
-    });
+// --- Account cache and URL-keyed tab matching -------------------------------------------------
+//
+// The worker keeps the approved accounts from /api/accounts so it can tie a tab to an account by the page URL
+// that account syncs from, without a fetch on every drain. Refreshed on the 5-minute alarm and whenever a
+// content script asks BENTO_ACCOUNT_STATE.
+let bentoAccounts = [];
+
+// The approved accounts the worker last read (each with its address, enabled flag, driver and learned url).
+function cachedAccounts() { return bentoAccounts; }
+
+// Re-read the approved accounts; true when it updated, false when Bento couldn't be reached (so a caller can
+// still tell "off" from "can't say").
+async function refreshAccountsCache() {
+  try {
+    const res = await bentoFetch("/api/accounts");
+    const listed = await res.json();
+    // A malformed body is "can't say", not "no accounts": keep the prior cache and report failure, the same as an
+    // unreachable Bento, so a caller never reads a reachable-but-garbled reply as every account having gone away.
+    if (!listed || !Array.isArray(listed.accounts)) return false;
+    bentoAccounts = listed.accounts;
+    return true;
+  } catch (err) {
+    console.warn("Bento: could not read the accounts", err);
+    return false;
+  }
+}
+
+// url_keys where a tab is signed in as a DIFFERENT account than the one that syncs from that url (Gmail's /u/N
+// can follow sign-in order). Such a tab is not used for the stored account; the health report reads this to say
+// "signed in as another account at this URL". Rebuilt as tabsByAccount matches each driver.
+let bentoOtherUrlKeys = new Set();
+function signedInOther(urlKey) { return bentoOtherUrlKeys.has(urlKey); }
+
+// Each of this driver's accounts mapped to the open tab to drive it through, as account -> tabId. A tab belongs
+// to the account whose learned url equals the tab's accountUrlOf key; an account whose url is '' (not learned
+// yet) falls back to the identity ping, whose reply names it. A tab at an account's url that pings as another
+// account is left out and its url_key flagged (signedInOther). tabpick.js breaks a tie (a live session wins).
+// A fixed-account driver (Messages/Messenger/LinkedIn) has one account at a constant url.
+async function tabsByAccount(driver) {
+  const found = await new Promise((resolve) => {
+    chrome.tabs.query({ url: driver.match }, (tabs) => resolve(chrome.runtime.lastError ? [] : tabs || []));
   });
+  const live = found.filter((tab) => !isAsleep(tab));
+  if (driver.account === "fixed") {
+    return new Map(live.length ? [[driver.fixedAccount, live[0].id]] : []);
+  }
+  const platform = driver.id;
+  // Ask each live tab who it is and where it reduces to, once; count the ones that stay quiet for the log.
+  const quiet = new Set(live);
+  const replies = await Promise.all(live.map((tab) => new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ tab: tab, resp: null }), WHOAMI_TIMEOUT_MS);
+    chrome.tabs.sendMessage(tab.id, { type: driver.ping }, (resp) => {
+      clearTimeout(timer);
+      if (!chrome.runtime.lastError && resp) quiet.delete(tab);
+      resolve({ tab: tab, resp: chrome.runtime.lastError ? null : resp });
+    });
+  })));
+  if (quiet.size) {
+    workerDiag(platform + "-tabs", { tabs: live.length, tabsQuiet: quiet.size,
+      quietFrozen: [...quiet].filter((tab) => tab.frozen).length });
+  }
+  const byAccount = new Map();
+  // Group the replies by the account url each tab reduces to, in one pass, so the per-account matching below
+  // is a map lookup rather than a full scan of every reply (O(accounts + tabs), not O(accounts * tabs)).
+  const repliesByUrl = new Map();
+  for (const reply of replies) {
+    const key = driver.accountUrlOf(reply.tab.url || "");
+    if (!repliesByUrl.has(key)) repliesByUrl.set(key, []);
+    repliesByUrl.get(key).push(reply);
+  }
+  // The learned urls for this driver, and the accounts keyed by them: a url-keyed account is driven ONLY through
+  // a tab at its own url, and a tab sitting at any learned url is url-keyed territory -- neither takes part in the
+  // identity fallback below, or a tab at account A's url that pings as B would be handed to B (wrong-tab drains).
+  const learnedUrls = new Set();
+  const urlKeyedAccounts = new Set();
+  for (const acc of cachedAccounts()) {
+    if (acc.driver === platform && acc.url) { learnedUrls.add(acc.url); urlKeyedAccounts.add(acc.address); }
+  }
+  // Accounts with a learned url: matched by url, then identity-checked so a wrong account at that url is caught.
+  for (const acc of cachedAccounts()) {
+    if (acc.driver !== platform || !acc.url) continue;
+    const here = repliesByUrl.get(acc.url) || [];
+    const picker = bentoTabPicker();
+    let mismatch = false;
+    for (const { tab, resp } of here) {
+      if (!resp || !resp.account) continue;
+      if (resp.account === acc.address) picker.offer(resp, tab.id);
+      else mismatch = true;
+    }
+    const chosen = picker.byAccount.get(acc.address);
+    if (chosen !== undefined) byAccount.set(acc.address, chosen);
+    // Flag the url whenever ANY tab there answers as another account, independent of whether a matching tab was
+    // also found -- two tabs at one url (one right, one wrong) must still surface the wrong one to the health row.
+    if (mismatch) bentoOtherUrlKeys.add(acc.url);
+    else bentoOtherUrlKeys.delete(acc.url);
+  }
+  // Everything else -- an account whose url isn't learned, or isn't in the cache -- by identity, as before.
+  // Skip tabs that sit at a learned url (those belong to a url-keyed account) and accounts that have a learned
+  // url (they resolve only through their own url), so identity never routes a url-keyed account to a foreign tab.
+  const fallback = bentoTabPicker();
+  for (const { tab, resp } of replies) {
+    if (!resp || !resp.account) continue;
+    if (learnedUrls.has(driver.accountUrlOf(tab.url || ""))) continue;
+    if (urlKeyedAccounts.has(resp.account)) continue;
+    if (!byAccount.has(resp.account)) fallback.offer(resp, tab.id);
+  }
+  for (const [account, tabId] of fallback.byAccount) {
+    if (!byAccount.has(account)) byAccount.set(account, tabId);
+  }
+  return byAccount;
 }
 
 // The one Messages account (matches messages-content.js MESSAGES_ACCOUNT and the server's account id).
@@ -310,6 +388,13 @@ const MESSAGES_ACCOUNT = "messages";
 const MESSENGER_ACCOUNT = "messenger";
 // The one LinkedIn account (matches linkedin-content.js LINKEDIN_ACCOUNT and the server's account id).
 const LINKEDIN_ACCOUNT = "linkedin";
+
+// Whether an account id belongs to the address driver (Gmail): the driver table owns the gmail-vs-rest split
+// now, so the drains ask it instead of testing the id for an "@".
+function isAddressAccount(account) {
+  const id = bentoDriverIdForAccount(account);
+  return !!id && BENTO_DRIVERS[id].account === "address";
+}
 
 // What ``start(done)`` hands to done, or ``otherwise`` when it hasn't within ``ms``: a stuck tab never holds the queue.
 function within(ms, otherwise, start) {
@@ -521,7 +606,7 @@ async function syncInboxes(full) {
     await chrome.storage.session.set(full ? { bentoLastSweep: now, bentoLastQuickSweep: now }
       : { bentoLastQuickSweep: now });
     const cutoffMs = await sweepCutoffMs();
-    const tabs = await openGmailTabs();
+    const tabs = await tabsByAccount(BENTO_DRIVERS.gmail);
     for (const [account, tabId] of tabs) {
       const read = await readListInTab(tabId, "BENTO_READ_INBOX", cutoffMs);
       const inboxDiag = { account: account, full: full, ok: read.ok === true, error: read.error || "",
@@ -1078,9 +1163,9 @@ async function drainActionsOnce() {
     // Gmail accounts drain in their own signed-in Gmail tabs; the Messages and Messenger accounts drain in
     // the tab Scott already has open (their own apply path), and so does LinkedIn. A skipped account's actions stay queued (held), never fetched, so a
     // closed tab never fails them (the hold contract).
-    const gmailAccounts = accounts.filter((a) => a.indexOf("@") >= 0);
+    const gmailAccounts = accounts.filter(isAddressAccount);
     if (gmailAccounts.length) {
-      const tabs = await openGmailTabs();
+      const tabs = await tabsByAccount(BENTO_DRIVERS.gmail);
       workerDiag("action-drain", { step: "tabs", count: tabs.size });
       for (const address of gmailAccounts) {
         const tabId = tabs.get(address);
@@ -1103,7 +1188,7 @@ async function drainActionsOnce() {
     if (accounts.includes(LINKEDIN_ACCOUNT)) await drainLinkedinActions();
     // What is left is a Slack workspace. Last, because each mark waits on Slack loading a conversation.
     const chatAccounts = [MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT];
-    for (const address of accounts.filter((a) => a.indexOf("@") < 0 && !chatAccounts.includes(a))) {
+    for (const address of accounts.filter((a) => !isAddressAccount(a) && !chatAccounts.includes(a))) {
       await drainSlackActions(address);
     }
   } catch (err) {
@@ -1120,7 +1205,7 @@ async function drainActionsOnce() {
 // Account -> search tab, per driver. It reads the open-tab maps, so it lives here, not in the pure
 // drivers.js table; a new searchable driver is a table entry, not a runSearch edit. S17 folds it in.
 const SEARCH_ACCOUNT_TABS = {
-  gmail: async (account) => (await openGmailTabs()).get(account),
+  gmail: async (account) => (await tabsByAccount(BENTO_DRIVERS.gmail)).get(account),
   slack: async (account) => { const tabs = await openSlackTabs(account); return tabs.length ? tabs[0].id : undefined; },
 };
 
@@ -1296,7 +1381,7 @@ async function drainBodiesOnce() {
   }
   if (!accounts.length) return;
   try {
-    const tabs = await openGmailTabs();
+    const tabs = await tabsByAccount(BENTO_DRIVERS.gmail);
     for (const address of accounts) {
       const tabId = tabs.get(address);
       if (tabId === undefined) continue;
@@ -1428,16 +1513,32 @@ function navigateTab(tabId, url, timeoutMs) {
   });
 }
 
-// The Slack tabs that could be driven: those in ``account``'s workspace, else every loaded one. A
-// sleeping tab has no page to answer, so it is never offered.
-function openSlackTabs(account) {
-  return new Promise((resolve) => {
-    chrome.tabs.query({ url: SLACK_MATCH }, (tabs) => {
-      const live = chrome.runtime.lastError ? [] : (tabs || []).filter((tab) => !isAsleep(tab));
-      const inWorkspace = live.filter((tab) => account && slackWorkspaceOf(tab.url) === account);
-      resolve(inWorkspace.length ? inWorkspace : live);
-    });
+// The Slack tabs that could be driven for an account: those it syncs from, matched by its learned url
+// (accountUrlOf) once known, else by the workspace id in the address (a standalone workspace's id IS the
+// account id). A sleeping tab has no page to answer, so it is never offered. A tab that POSITIVELY belongs to
+// another workspace is never returned -- driving it would cross the account boundary. The fallback, when no tab
+// matches exactly, is the tabs that aren't another workspace's (an ambiguous or still-loading tab with no
+// /client/<id> yet); with no account at all to scope by, every live tab is fair game.
+async function openSlackTabs(account) {
+  const driver = BENTO_DRIVERS.slack;
+  const cached = cachedAccounts().find((a) => a.address === account);
+  const url = (cached && cached.url) || "";
+  const found = await new Promise((resolve) => {
+    chrome.tabs.query({ url: SLACK_MATCH }, (tabs) => resolve(chrome.runtime.lastError ? [] : tabs || []));
   });
+  const live = found.filter((tab) => !isAsleep(tab));
+  // This account's workspace id, whether ``account`` is the bare id or its /client/<id> URL. Keep out any tab
+  // whose address names a DIFFERENT workspace; an address that names none (loading, or not a /client/ page)
+  // stays in as an ambiguous fallback, so a still-loading tab is never dropped.
+  const acctWs = slackWorkspaceOf(account) || account;
+  const scoped = live.filter((tab) => {
+    const ws = slackWorkspaceOf(tab.url);
+    return !(ws && acctWs && ws !== acctWs);
+  });
+  const mine = scoped.filter((tab) => url
+    ? driver.accountUrlOf(tab.url) === url
+    : (account && slackWorkspaceOf(tab.url) === account));
+  return mine.length ? mine : scoped;
 }
 
 // Every Slack tab with what it says about conversation ``cid`` (``look``, null when it doesn't answer),
@@ -1805,15 +1906,15 @@ async function sendGmailInTab(tabId, draft) {
 // The Messages history walk checks before opening anything, so that switch stops it.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (!message || message.type !== "BENTO_ACCOUNT_STATE") return undefined;
-  bentoFetch("/api/accounts").then((res) => res.json()).then(
-    (listed) => {
-      // ``accounts`` holds only approved accounts (one awaiting approval is listed under ``pending``).
-      const found = listed.accounts.find((account) => account.address === message.account);
-      sendResponse(found && found.enabled ? "On" : "Off");
+  // Refresh the shared cache here too, so a content script's check keeps the worker's tab matching current.
+  refreshAccountsCache().then((ok) => {
+    if (!ok) {
+      sendResponse("BentoDown");
+      return;
     }
-  ).catch((err) => {
-    console.warn("Bento: could not read the account switch", err);
-    sendResponse("BentoDown");
+    // The cache holds only approved accounts (one awaiting approval is listed under ``pending``).
+    const found = cachedAccounts().find((account) => account.address === message.account);
+    sendResponse(found && found.enabled ? "On" : "Off");
   });
   return true;
 });
@@ -2090,8 +2191,8 @@ async function drainSendsOnce() {
   let sweepAfterGmailSend = false;
   try {
     // Gmail accounts are addresses: each sends only through its own open tab.
-    const gmailTabs = accounts.some((account) => account.indexOf("@") >= 0) ? await openGmailTabs() : new Map();
-    accounts = accounts.filter((account) => account.indexOf("@") < 0 || gmailTabs.has(account));
+    const gmailTabs = accounts.some(isAddressAccount) ? await tabsByAccount(BENTO_DRIVERS.gmail) : new Map();
+    accounts = accounts.filter((account) => !isAddressAccount(account) || gmailTabs.has(account));
     for (const address of accounts) {
       let sends = [];
       try {
@@ -2162,7 +2263,7 @@ async function drainGmailDrafts() {
       return res.ok ? (await res.json())[key] || [] : [];
     };
     const accounts = await list(GMAIL_DRAFTS_ACCOUNTS_PATH, "accounts");
-    const tabs = accounts.length ? await openGmailTabs() : new Map();
+    const tabs = accounts.length ? await tabsByAccount(BENTO_DRIVERS.gmail) : new Map();
     const drafts = [];
     for (const account of accounts.filter((a) => tabs.has(a))) {
       drafts.push(...await list(GMAIL_DRAFTS_PENDING_PATH + "?account=" + encodeURIComponent(account), "drafts"));
@@ -2682,6 +2783,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
   }
   if (alarm && alarm.name === ALARM_NAME) {
     checkServedVersion();
+    refreshAccountsCache(); // keep the account cache (urls, enabled) current for URL-keyed tab matching
     Object.keys(BENTO_DRIVERS).forEach((platform) => tendTabs(platform, true)); // one awake tab per platform
     requestScrape(false);
     maybeQuickSweepOnAlarm();   // 5-min add-only freshness pass

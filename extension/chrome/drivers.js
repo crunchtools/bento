@@ -54,6 +54,7 @@ const bentoSignedInProxy = (resp) => (!resp || resp.signedIn == null ? "" : (res
 
 const BENTO_DRIVERS = {
   gmail: {
+    id: "gmail",
     match: "https://mail.google.com/*",
     scripts: ["common.js", "content.js"],
     ping: "BENTO_WHOAMI",
@@ -67,6 +68,7 @@ const BENTO_DRIVERS = {
     search: { message: "BENTO_SEARCH" },
   },
   slack: {
+    id: "slack",
     match: "https://app.slack.com/*",
     scripts: ["common.js", "slack-content.js", "slack-api.js"],
     ping: "BENTO_SLACK_LOOK",
@@ -80,6 +82,7 @@ const BENTO_DRIVERS = {
     search: { message: "BENTO_SEARCH" },
   },
   messages: {
+    id: "messages",
     match: "https://messages.google.com/*",
     scripts: ["common.js", "messages-content.js"],
     ping: null,
@@ -92,6 +95,7 @@ const BENTO_DRIVERS = {
     search: null,
   },
   messenger: {
+    id: "messenger",
     match: "https://www.messenger.com/*",
     scripts: ["common.js", "messenger-content.js"],
     ping: "BENTO_MSGR_PROBE",
@@ -105,6 +109,7 @@ const BENTO_DRIVERS = {
     search: null,
   },
   linkedin: {
+    id: "linkedin",
     match: "https://www.linkedin.com/messaging/*",
     scripts: ["common.js", "linkedin-content.js", "linkedin-actions.js"],
     ping: "BENTO_LI_LOOK",
