@@ -460,16 +460,22 @@ test("an image drawn in a LinkedIn bubble is captured to media; the sender avata
     }));
     return Promise.resolve();
   };
-  // A new message in the open conversation with an attachment image AND a sender avatar, both on the CDN.
-  page.threads["2-ann=="].push(message("2-ann==", "a3", "ann", "Look at this", page.now, { images: [CDN + "one.png"], avatar: CDN + "face.png" }));
+  // A new message with a CDN attachment image, a sender avatar, AND an image off LinkedIn's CDN (an inline
+  // tracker, say): only the first is capturable, the avatar is excluded by the profile-link selector, and the
+  // off-CDN image is rejected by Bento.photoSrc and counted as skipped.
+  page.threads["2-ann=="].push(message("2-ann==", "a3", "ann", "Look at this", page.now,
+    { images: [CDN + "one.png", "https://tracker.example.com/pixel.png"], avatar: CDN + "face.png" }));
   page.emit("messages", { data: { elements: page.threads["2-ann=="] } });
   await page.pass(2000);
   const row = page.rows("2-ann==", "M").find((r) => r.body_text === "Look at this");
   assert.ok(row, "the image message was sent");
   assert.equal(page.enrichOpts.diagType, "linkedin-photos");
   assert.ok(page.enrichOpts.cdn.test(CDN + "x.png"));
-  // Only the attachment reached the capture refs -- the avatar in the profile-link block was left out.
+  assert.ok(!page.enrichOpts.cdn.test("https://tracker.example.com/pixel.png")); // the CDN gate rejects off-CDN origins
+  // Only the CDN attachment reached the capture refs: the avatar was excluded and the off-CDN image rejected,
+  // and the off-CDN rejection was counted as skipped for the diag.
   assert.equal(page.enrichOpts.refs[row.source_message_id].length, 1);
+  assert.ok(page.enrichOpts.skipped >= 1, "the off-CDN image is counted as skipped");
   assert.deepEqual(row.photos, [{ id: liMediaId(row.source_message_id, 0), mime: "image/png", data: "QUJD" }]);
   assert.ok(!row.photos[0].id.includes(":")); // a media id must be colon-free (/api/media keys split at the first colon)
 });
