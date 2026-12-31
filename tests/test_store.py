@@ -1026,6 +1026,124 @@ def test_migrate_rehomes_split_grid_group_dm(tmp_path: Path) -> None:
         s2.close()
 
 
+def _slack_row(ts: str, thread: str, chip: str, cid: str = "", **kw: str) -> IngestMessage:
+    link = f"https://x.slack.com/archives/{cid}/p{ts.replace('.', '')}" if cid else ""
+    return IngestMessage(
+        from_name="Alex Rivera",
+        subject="hi",
+        source="slack",
+        source_message_id=ts,
+        source_thread_id=thread,
+        chip=chip,
+        permalink=link,
+        **kw,
+    )
+
+
+_SPLIT = ("1797365940.996679", "1797365941.100000")  # a group DM's messages, each filed as a channel's
+_CHANNEL_POST = "1797365942.000100"
+_UNLINKED = "1797365943.000100"
+
+
+def _split_group(s: Store) -> None:
+    """What an extension that took a group DM for a channel left, beside a real channel's post and one with no
+    permalink to say where it is from."""
+    s.upsert_messages("", [_slack_row(ts, ts, "#example", "C0GROUP1") for ts in _SPLIT])
+    s.upsert_messages("", [_slack_row(_CHANNEL_POST, _CHANNEL_POST, "#example", "C0CHAN77")])
+    s.upsert_messages("", [_slack_row(_UNLINKED, _UNLINKED, "#example")])
+
+
+def _slack_threads(s: Store) -> dict[str, tuple[str, str, str]]:
+    rows = s._conn.execute("SELECT message_id, thread_id, chip, to_line FROM messages WHERE source = 'slack'")
+    return {
+        r["message_id"].removeprefix("slack:"): (r["thread_id"].removeprefix("slack:"), r["chip"], r["to_line"])
+        for r in rows
+    }
+
+
+def test_split_group_dm_folds_once_slack_says_it_is_one(tmp_path: Path) -> None:
+    """a2842: messages filed as a channel's come home when their conversation arrives as a group DM, on every
+    device; a real channel's post, and one that doesn't say where it is from, are left alone."""
+    s = Store(str(tmp_path / "bento.db"))
+    try:
+        _split_group(s)
+        before = _slack_threads(s)
+        s.upsert_messages("", [_slack_row("1797365950.000100", "C0OTHER1", "Group DM", "C0OTHER1", to="me")])
+        assert {ts: before[ts] for ts in before} == {ts: _slack_threads(s)[ts] for ts in before}  # another group's
+        cursor = datetime.now(UTC).isoformat()
+        s.upsert_messages("", [_slack_row("1797365951.000100", "C0GROUP1", "Group DM", "C0GROUP1", to="me")])
+        after = _slack_threads(s)
+        assert {after[ts] for ts in _SPLIT} == {("C0GROUP1", "Group DM", "")}
+        assert after[_CHANNEL_POST] == before[_CHANNEL_POST]
+        assert after[_UNLINKED] == before[_UNLINKED]
+        gone = s._conn.execute("SELECT thread_id FROM thread_tombstones WHERE deleted_at > ?", (cursor,))
+        assert {r["thread_id"] for r in gone} == {f"slack:{ts}" for ts in _SPLIT}
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize(
+    ("archived_at", "inbox"),
+    [
+        ("", {_SPLIT[0]: 1, _SPLIT[1]: 1}),  # an active group: its strays stay in the inbox
+        ("2026-12-15T20:19:00.996679+00:00", {_SPLIT[0]: 0, _SPLIT[1]: 1}),  # between the two strays
+        ("2099-01-01T00:00:00+00:00", {_SPLIT[0]: 0, _SPLIT[1]: 0}),
+    ],
+)
+def test_split_group_dm_folds_at_start_and_takes_the_groups_state(
+    tmp_path: Path, archived_at: str, inbox: dict[str, int]
+) -> None:
+    """a2842: strays already beside their group are folded when Bento starts. They read as the group does, and
+    only the ones from before it was archived leave the inbox. A second start moves nothing."""
+    db = tmp_path / "bento.db"
+    s = Store(str(db))
+    try:
+        s.upsert_messages("", [_slack_row("1797365951.000100", "C0GROUP1", "Group DM", "C0GROUP1", to="me")])
+        _split_group(s)
+        s._conn.execute("UPDATE messages SET in_inbox = 1, unread = 1 WHERE thread_id LIKE 'slack:1%'")
+        for ts, when in zip(_SPLIT, ("2026-12-15T20:19:00", "2026-12-15T20:19:01.1"), strict=True):
+            s._conn.execute("UPDATE messages SET ts_utc = ? WHERE message_id = ?", (f"{when}+00:00", f"slack:{ts}"))
+        s._conn.execute(
+            "UPDATE messages SET in_inbox = 0, unread = 0, archived_at = ? WHERE thread_id = 'slack:C0GROUP1'",
+            (archived_at,),
+        )
+        s._conn.commit()
+    finally:
+        s.close()
+    s = Store(str(db))
+    try:
+        for ts, expected in inbox.items():
+            row = s._conn.execute(
+                "SELECT thread_id, in_inbox, unread, archived_at FROM messages WHERE message_id = ?", (f"slack:{ts}",)
+            ).fetchone()
+            assert tuple(row) == ("slack:C0GROUP1", expected, 0, "" if expected else archived_at)
+        kept = s._conn.execute("SELECT in_inbox, unread FROM messages WHERE thread_id = ?", (f"slack:{_CHANNEL_POST}",))
+        assert tuple(kept.fetchone()) == (1, 1)
+        with s._tx():
+            assert s._fold_split_slack_groups_locked() == 0
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("chip", ["Group DM", "#mpdm-alex--sam--me-1"])
+def test_split_group_dm_named_by_its_own_chip_folds_with_no_group_there(tmp_path: Path, chip: str) -> None:
+    """a2842: with no thread for the group yet, a stray's own chip can still say it is one. A channel's can't."""
+    db = tmp_path / "bento.db"
+    s = Store(str(db))
+    try:
+        s.upsert_messages("", [_slack_row(ts, ts, chip, "C0GROUP1") for ts in _SPLIT])
+        s.upsert_messages("", [_slack_row(_CHANNEL_POST, _CHANNEL_POST, "#example", "C0CHAN77")])
+    finally:
+        s.close()
+    s = Store(str(db))
+    try:
+        after = _slack_threads(s)
+        assert {after[ts][:2] for ts in _SPLIT} == {("C0GROUP1", "Group DM")}
+        assert after[_CHANNEL_POST][:2] == (_CHANNEL_POST, "#example")
+    finally:
+        s.close()
+
+
 # --- Multi-message Gmail thread: each message stored with its OWN source --------------------
 #
 # The live case (crunchtools/bento#31): a 3-message conversation where each reply quotes the one

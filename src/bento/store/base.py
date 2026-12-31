@@ -19,7 +19,7 @@ from bento import store
 from ._constants import _BODILESS_INDEX, _UNSUMMARISED_INDEX
 from ._lock import StoreLock
 from ._search import _slack_cid_from_permalink
-from ._search_index import ensure_rows, forget_deleted
+from ._search_index import ensure_rows, forget_deleted, index_message
 from .history import HistoryConnection
 
 log = logging.getLogger("bento.store")
@@ -89,6 +89,10 @@ class StoreBase(_Base):
         # message's id). Runs after the resync so expected_count is set and short threads are visible;
         # the backfill then fills each. Idempotent and self-limiting.
         self.ensure_first_message_rows()
+        # Fold the messages of a Slack group DM that were filed as channel threads back into it. Before the
+        # recipient lines below, so theirs name the group and not a channel.
+        with self._tx():
+            self._fold_split_slack_groups_locked()
         # Fill the recipient ('to') line on chat rows stored before the collectors recorded one --
         # Slack channel posts (shown by their #chip), group DMs whose members were unresolved, and
         # older Messages/Messenger/LinkedIn rows -- so the reader names who each message went to instead of
@@ -290,31 +294,6 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE label_sources ADD COLUMN gmail_label_id TEXT")
         if "gmail_id_tried_at" not in label_source_cols:
             self._conn.execute("ALTER TABLE label_sources ADD COLUMN gmail_id_tried_at TEXT NOT NULL DEFAULT ''")
-        # #27 heal: an older extension (<= 0.3.77) misclassified Enterprise-Grid group DMs (mpim, whose
-        # id is C-prefixed like a channel) as channels, so each message landed under its own ts
-        # (thread_id 'slack:<ts>') instead of folding under the one conversation, and carried the mpim's
-        # raw 'mpdm-…' name as its chip. Re-home each such split row to 'slack:<cid>' (from its permalink)
-        # and restore the 'Group DM' chip. Idempotent: a re-homed row's thread_id no longer contains a
-        # dot, so it is not matched again. A '.' in a Slack thread_id only ever comes from a ts; a cid
-        # has none, so the LIKE cannot touch a correctly-grouped row.
-        split_rows = self._conn.execute(
-            "SELECT message_id, thread_id, permalink FROM messages"
-            " WHERE source = 'slack' AND thread_id LIKE 'slack:%.%'"
-            " AND (chip LIKE '#mpdm-%' OR chip = 'Group DM')"
-        ).fetchall()
-        rehomed = 0
-        for row in split_rows:
-            cid = _slack_cid_from_permalink(str(row["permalink"]))
-            if not cid or f"slack:{cid}" == str(row["thread_id"]):
-                continue
-            self._conn.execute(
-                "UPDATE messages SET thread_id = ?, chip = 'Group DM' WHERE message_id = ?",
-                (f"slack:{cid}", row["message_id"]),
-            )
-            rehomed += 1
-        if rehomed:
-            log.info("store: re-homed %d split Slack group-DM message(s) to their conversation", rehomed)
-
         draft_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(drafts)")}
         if "reply_to_message_id" not in draft_cols:
             # The bubble a Messenger reply targets, so the extension drives Messenger's own Reply on it
@@ -345,6 +324,60 @@ class StoreBase(_Base):
         # The summariser asks every few seconds and nearly always finds nothing. Holds only the rows still waiting.
         self._conn.execute(_UNSUMMARISED_INDEX)
         self._conn.execute(_BODILESS_INDEX)
+
+    def _fold_split_slack_groups_locked(self) -> int:
+        """Move every message of a Slack group DM that was filed under its own ts into the group's one thread.
+        On Enterprise Grid a group DM's id is C-prefixed like a channel's, and an extension that took it for one
+        gave each message a thread of its own (#27, a2842).
+
+        A message's permalink says which conversation it is in. That one is a group DM when Bento already holds a
+        'Group DM' thread keyed by its id, which only Slack's own answer makes, or when the message's own chip
+        says so (the group's raw 'mpdm-…' name, or 'Group DM'). A '#name' chip proves nothing either way, so a
+        message that has only that is left alone: it may be a real channel thread.
+
+        A folded message takes the group's read state, and goes away with it if it was archived since. Idempotent.
+        Returns how many were moved. The caller holds the
+        write."""
+        # A ts starts with a digit and a conversation id with a letter, so the ranges are the ts-keyed threads and
+        # the C… to G… ones. ``g`` is the group the permalink names (…/archives/<id>/p…), when Bento holds it.
+        strays = self._conn.execute(
+            "SELECT m.message_id, m.thread_id, m.account, m.permalink, g.unread, g.archived_at FROM messages m"
+            " LEFT JOIN (SELECT thread_id, MAX(unread) AS unread, MAX(archived_at) AS archived_at FROM messages"
+            "  WHERE thread_id >= 'slack:C' AND thread_id < 'slack:H' AND chip = 'Group DM' GROUP BY thread_id) g"
+            " ON g.thread_id = 'slack:' || substr(m.permalink, instr(m.permalink, '/archives/') + 10,"
+            "  instr(substr(m.permalink, instr(m.permalink, '/archives/') + 10), '/') - 1)"
+            " WHERE m.thread_id >= 'slack:0' AND m.thread_id < 'slack::' AND m.permalink LIKE '%/archives/%/%'"
+            " AND (g.thread_id IS NOT NULL OR m.chip = 'Group DM' OR m.chip LIKE '#mpdm-%')"
+        ).fetchall()
+        touched: dict[str, str] = {}
+        for row in strays:
+            message_id = str(row["message_id"])
+            target = f"slack:{_slack_cid_from_permalink(str(row['permalink']))}"
+            self._conn.because("migration")
+            self._conn.execute(
+                "UPDATE messages SET thread_id = ?, chip = 'Group DM',"
+                " to_line = CASE WHEN to_line LIKE '#%' THEN '' ELSE to_line END WHERE message_id = ?",
+                (target, message_id),
+            )
+            if row["unread"] is not None:  # the group is there already
+                self._conn.execute(
+                    "UPDATE messages SET unread = ? WHERE message_id = ?", (int(row["unread"]), message_id)
+                )
+                # Never archived is '', which no time is before.
+                self._conn.execute(
+                    "UPDATE messages SET in_inbox = 0, archived_at = ?"
+                    " WHERE message_id = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) <= ?",
+                    (str(row["archived_at"]), message_id, str(row["archived_at"])),
+                )
+            if self._fts:
+                index_message(self._conn, message_id)
+            touched[str(row["thread_id"])] = touched[target] = str(row["account"])
+        # Every device hears of both: the threads that lost a message, and the group that gained it.
+        for thread_id, account in touched.items():
+            self._mark_thread_departed_locked(thread_id, account)
+        if strays:
+            log.info("store: folded %d split Slack group-DM message(s) into their conversation", len(strays))
+        return len(strays)
 
     def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is

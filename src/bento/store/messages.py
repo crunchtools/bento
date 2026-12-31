@@ -788,6 +788,9 @@ class MessagesMixin(_Base):
             # A thread that just received a message is alive again: drop any tombstone so the feed stops
             # reporting it gone (a re-homed message resurrecting its target, or a re-ingest after a repair).
             self._conn.executemany("DELETE FROM thread_tombstones WHERE thread_id = ?", [(t,) for t in threads])
+            # Slack has just said this C… or G… id is a group DM: any of its messages filed as a channel's come home.
+            if any(tid.startswith(("slack:C", "slack:G")) for tid in threads):
+                self._fold_split_slack_groups_locked()
             self._wake_snoozes_locked(threads)
         return stored, threads, new_count
 

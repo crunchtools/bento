@@ -229,13 +229,58 @@ test("backfill: one diagnostic line per account, counts only -- no id, name, tex
   assert.doesNotMatch(JSON.stringify(diags), /D0ABC123|U0ALEX|Alex|secret/);
 });
 
-test("knownType: remembers a Grid group DM whose id looks like a channel's", async () => {
-  const slack = loadApi(Object.assign({}, healthy, {
-    "search.messages": () => ({ messages: { paging: { pages: 1 }, matches: [Object.assign({}, DM_MATCH,
-      { channel: { id: "C0GROUP1", is_channel: true, name: "mpdm-alex--me-1" } })] } }) }));
-  assert.equal(slack.api.knownType("C0GROUP1"), "");
+// Searches where only ``query`` (its first word) finds a message, in a conversation given as ``channel``.
+const foundBy = (query, channel) => ({ "search.messages": (p) => ({ messages: { paging: { pages: 1 },
+  matches: p.query.startsWith(query) ? [Object.assign({}, DM_MATCH, { channel })] : [] } }) });
+const refuse = () => { throw new Error("restricted_action"); };
+
+test("known: remembers a Grid group DM whose id looks like a channel's", async () => {
+  const slack = loadApi(Object.assign({}, healthy, foundBy("to:me", { id: "C0GROUP1", is_channel: true, name: "mpdm-alex--me-1" })));
+  assert.equal(slack.api.known("C0GROUP1"), null);
   await slack.api.backfill();
-  assert.equal(slack.api.knownType("C0GROUP1"), "mpim");
+  assert.deepEqual(plain(slack.api.known("C0GROUP1")), { type: "mpim", chip: "Group DM" });
+});
+
+test("backfill: a conversation Slack won't say the kind of is not filed as a channel, nor taken out of the inbox (a2842)", async () => {
+  for (const [id, info] of [["C0GROUP1", refuse], ["C0GROUP1", () => ({ channel: { is_channel: true } })], ["G0OLDPRIV", refuse]]) {
+    const slack = loadApi(Object.assign({}, healthy, foundBy("from:me", { id, is_channel: true }), { "conversations.info": info }));
+    await slack.api.backfill();
+    assert.deepEqual(slack.rows(), []);
+    assert.equal(slack.api.known(id), null);
+    assert.deepEqual(slack.truth()[0].ids, [DM_MATCH.ts]);
+    const diag = slack.diags().find((d) => d.slack_backfill);
+    assert.deepEqual([diag.unfiled, diag.type_unsettled], [1, 1]);
+  }
+});
+
+test("light read: one left unsettled is filed as a group DM once 'to:me' finds it (a2842)", async () => {
+  let query = "from:me";
+  const slack = loadApi(Object.assign({}, healthy, { "conversations.info": refuse,
+    "search.messages": (p) => foundBy(query, { id: "C0GROUP1", is_channel: true })["search.messages"](p) }));
+  await slack.api.freshen();
+  assert.deepEqual(slack.rows(), []);
+  query = "to:me";
+  await slack.api.freshen();
+  assert.deepEqual(slack.rows().map((r) => [r.source_thread_id, r.chip]), [["C0GROUP1", "Group DM"]]);
+});
+
+test("light read: a send to a conversation of no known kind stays listed for the next one (a2842)", async () => {
+  const slack = loadApi(Object.assign({}, healthy, { "conversations.info": refuse }));
+  noteSent(slack, { account: "T0TEAM01", cid: "C0GROUP1", root: "1735240000.000200", at: slack.browser.clock.now });
+  await slack.api.freshen();
+  assert.ok(!slack.calls.includes("conversations.replies"));
+  assert.equal(Object.keys(slack.browser.stored).filter((key) => key.startsWith("bentoSlackSent")).length, 1);
+});
+
+test("settleType: Slack's own answer, asked once and remembered; no answer is no type (a2842)", async () => {
+  const kinds = { C0GROUP1: { is_mpim: true, is_channel: true }, G0OLDPRIV: { is_private: true, name: "old-private" }, C0CHAN99: { name: "general" } };
+  const slack = loadApi(Object.assign({}, healthy, { "conversations.info": (p) => (kinds[p.channel] ? { channel: kinds[p.channel] } : refuse()) }));
+  const types = [];
+  for (const cid of [...Object.keys(kinds), "C0GROUP1", "C0NOBODY"]) types.push(await slack.api.settleType(cid));
+  assert.deepEqual(types, ["mpim", "channel", "channel", "mpim", ""]);
+  assert.equal(slack.calls.length, 4);
+  assert.equal(slack.api.known("C0CHAN99").chip, "#general");
+  assert.equal(slack.api.known("C0NOBODY"), null);
 });
 
 test("backfill: reactions carry whose they are, one pill per emoji whatever the skin tone", async () => {

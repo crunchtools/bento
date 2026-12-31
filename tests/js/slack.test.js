@@ -15,6 +15,8 @@ const {
   wantsThread,
   textLanded,
   stageError,
+  permalink,
+  linkPlace,
 } = require("../../extension/chrome/slack-content.js");
 
 test("selfDmTo: a self-DM titled '<name> (you)' addresses the line to me", () => {
@@ -227,13 +229,14 @@ function slackPage(opts) {
   const location = { pathname: "/client/E0GRID01/" + o.conv, host: "app.slack.com" };
   const window = {
     innerWidth: o.unshown ? 0 : 1280, innerHeight: o.unshown ? 0 : 800,
-    localStorage: { getItem: () => JSON.stringify({ lastActiveTeamId: "T0TEAM01", teams: { T0TEAM01: { name: "Example" } } }) },
+    localStorage: { getItem: () => JSON.stringify({ lastActiveTeamId: "T0TEAM01", teams: { T0TEAM01: { name: "Example", domain: "example" } } }) },
     Bento: {
       MAX_ROWS: 200,
       q: (r, sel) => (r ? r.querySelector(sel) : null),
       attr: (el, name) => (el && el.getAttribute(name)) || "",
       text: (el) => (el ? el.textContent.trim() : ""),
       start: (_source, scrape) => { started = scrape; },
+      syncNow: () => { page.synced += 1; },
     },
     BentoSlackApi: o.api,
     addEventListener: (type, fn) => { windowListeners[type] = fn; },
@@ -250,7 +253,7 @@ function slackPage(opts) {
   vm.runInContext(SOURCE, vm.createContext({ window, document, location, chrome, console, Date: o.Date || Date, MutationObserver, MouseEvent: FakeMouseEvent,
     Event: FakeMouseEvent, HTMLInputElement: FakeInput }));
   const page = {
-    main, pane, sent, observers, location, openThread, relayed, root, document, use: (e) => windowListeners.keydown(e),
+    synced: 0, main, pane, sent, observers, location, openThread, relayed, root, document, use: (e) => windowListeners.keydown(e),
     mutate: (fn) => { fn(); [...observers].forEach((ob) => ob.fn()); },
     tell: (message) => { let reply; listeners.forEach((fn) => fn(message, {}, (r) => { reply = r; })); return reply; },
     listen: (message, respond) => listeners.forEach((fn) => fn(message, {}, respond)),
@@ -553,15 +556,90 @@ test("sidebar: no channel list on the page is an incomplete read, so no dot is c
   assert.deepEqual(unreadPost(page), { type: "BENTO_SLACK_UNREAD", rows: [], complete: false });
 });
 
-test("scrape: a Grid group DM the backfill has typed stays ONE conversation, not a thread per message", () => {
-  const api = { knownType: (cid) => (cid === CHAN ? "mpim" : "") };
-  const message = () => new Node({ "data-qa": "message_container", "data-ts": ROOT }, [
-    new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }), new Node({ "data-qa": "message_text", text: "hi" })]);
-  const known = slackPage({ api, sidebar: message() }).scrape().messages[0];
-  assert.equal(known.source_thread_id, CHAN);
-  assert.equal(known.chip, "Group DM");
-  const unknown = slackPage({ sidebar: message() }).scrape().messages[0];
-  assert.equal(unknown.source_thread_id, ROOT); // an ordinary channel message still stands alone
+// One message as Slack draws it; ``href`` is the link on its time.
+const drawn = (ts, href) => new Node({ "data-qa": "message_container", "data-ts": ts }, [
+  new Node({ "data-qa": "message_sender_name", text: "Alex Rivera" }), new Node({ "data-qa": "message_text", text: "hi" }),
+].concat(href ? [new Node({ tag: "a", class: "c-timestamp", href })] : []));
+const REPLY = "1735249999.000300";
+const linkTo = (cid, ts, query) => "https://example.slack.com/archives/" + cid + "/p" + ts.replace(".", "") + (query || "");
+const GROUP_KIND = { type: "mpim", chip: "Group DM" };
+const CHANNEL_KIND = { type: "channel", chip: "#general" };
+// Slack's web API as the page sees it: ``kinds`` is what is settled, ``answers`` what asking would settle.
+function fakeApi(kinds, answers) {
+  const asked = [];
+  return { asked, known: (cid) => kinds[cid] || null,
+    settleType: async (cid) => {
+      asked.push(cid);
+      await null; // Slack never answers within the same scrape
+      if (answers && answers[cid]) kinds[cid] = answers[cid];
+      return kinds[cid] ? kinds[cid].type : "";
+    } };
+}
+const filed = (page) => plain(page.scrape().messages).map((m) => [m.source_thread_id, m.chip, m.permalink]);
+
+test("scrape: a Grid group DM is ONE conversation, a channel's message stands alone (a2842)", () => {
+  assert.deepEqual(filed(slackPage({ api: fakeApi({ [CHAN]: GROUP_KIND }), sidebar: drawn(ROOT) })),
+    [[CHAN, "Group DM", linkTo(CHAN, ROOT)]]);
+  assert.deepEqual(filed(slackPage({ api: fakeApi({ [CHAN]: CHANNEL_KIND }), sidebar: drawn(ROOT) })),
+    [[ROOT, "#general", linkTo(CHAN, ROOT)]]);
+});
+
+test("scrape: on a fresh page nothing is filed by its id alone; Slack is asked once, and the answer files it (a2842)", async () => {
+  for (const conv of [CHAN, "G0OLDPRIV"]) {
+    const api = fakeApi({}, { [conv]: GROUP_KIND });
+    const page = slackPage({ conv, api, sidebar: new Node({}, [drawn(ROOT), drawn(REPLY)]) });
+    assert.deepEqual(filed(page), []);
+    assert.deepEqual(filed(page), []);
+    assert.deepEqual(api.asked, [conv]);
+    await new Promise(setImmediate);
+    assert.equal(page.synced, 1);
+    assert.deepEqual(filed(page).map(([thread]) => thread), [conv, conv]);
+  }
+});
+
+test("scrape: a conversation Slack won't settle stays unfiled, and is asked about again only later (a2842)", async () => {
+  const clock = { now: 1000000 };
+  const api = fakeApi({});
+  const page = slackPage({ api, sidebar: drawn(ROOT), Date: { now: () => clock.now } });
+  const scrapeAt = async (ms) => {
+    clock.now = 1000000 + ms;
+    assert.deepEqual(filed(page), []);
+    await new Promise(setImmediate);
+    return api.asked.length;
+  };
+  assert.deepEqual([await scrapeAt(0), await scrapeAt(60000), await scrapeAt(300000)], [1, 1, 2]);
+  assert.equal(page.synced, 0);
+  assert.deepEqual(filed(slackPage({ sidebar: drawn(ROOT) })), []); // nor before slack-api.js is there to ask
+});
+
+test("scrape: a thread's reply records its channel and its root, so a reply from Bento has somewhere to go (a2842)", () => {
+  const page = slackPage({ api: fakeApi({ [CHAN]: CHANNEL_KIND }), threadRoot: ROOT });
+  page.root.querySelector('[data-qa="threads_flexpane"]').append(drawn(REPLY));
+  assert.deepEqual(filed(page), [[ROOT, "#general", linkTo(CHAN, REPLY, "?thread_ts=" + ROOT + "&cid=" + CHAN)]]);
+});
+
+test("scrape: a message from another conversation is filed where its own link says, not under the open one (a2842)", () => {
+  const api = fakeApi({ [CHAN]: CHANNEL_KIND, C0GROUP1: GROUP_KIND, C0OTHER1: { type: "channel", chip: "#other" } });
+  const inOther = linkTo("C0OTHER1", REPLY, "?thread_ts=" + ROOT + "&cid=C0OTHER1");
+  const boxes = () => new Node({}, [drawn(ROOT, linkTo("C0GROUP1", ROOT)), drawn(REPLY, inOther)]);
+  const expected = [["C0GROUP1", "Group DM", linkTo("C0GROUP1", ROOT)], [ROOT, "#other", inOther]];
+  assert.deepEqual(filed(slackPage({ api, sidebar: boxes() })), expected);
+  assert.deepEqual(filed(slackPage({ api, conv: "threads", sidebar: boxes() })), expected); // Slack's Threads view
+  assert.deepEqual(filed(slackPage({ api, conv: "threads", sidebar: drawn(ROOT) })), []); // no link: nobody knows whose it is
+});
+
+test("permalink: only this message's own Slack link counts, and says its conversation and thread (a2842)", () => {
+  const own = linkTo(CHAN, REPLY, "?thread_ts=" + ROOT + "&cid=" + CHAN);
+  const nowhere = { domain: "example", cid: "threads" };
+  assert.equal(permalink(own, REPLY, nowhere, ROOT), own);
+  assert.deepEqual(linkPlace(own), { cid: CHAN, root: ROOT });
+  assert.deepEqual(linkPlace(linkTo(CHAN, ROOT)), { cid: CHAN, root: "" });
+  assert.deepEqual(linkPlace(""), { cid: "", root: "" });
+  for (const href of ["", linkTo(CHAN, ROOT), "javascript:alert(1)", "https://example.com/archives/" + CHAN + "/p1735249999000300"]) {
+    assert.equal(permalink(href, REPLY, nowhere, ""), "", href);
+    assert.equal(permalink(href, REPLY, { domain: "", cid: CHAN }, ""), "", href);
+    assert.equal(permalink(href, REPLY, { domain: "example", cid: CHAN }, ROOT), own, href);
+  }
 });
 
 test("sidebar: the open conversation's row counts only when unread, as Slack always draws it read", () => {
