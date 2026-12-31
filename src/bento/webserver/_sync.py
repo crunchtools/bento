@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from ._helpers import (
     _inbox_membership,
     _json,
     _json_object_body,
+    _prune_controls,
     _raw_source_labels,
     _resolve_chat_removal_floor,
     _str_param,
@@ -77,8 +79,10 @@ class SyncMixin(_Base):
         open_messages = self._messages_open_requested
         self._messages_open_requested = ""
         # One-shot source controls the web UI parked (S9b): the content script relays each to the worker.
-        controls = self._pending_controls
-        self._pending_controls = []
+        # Drop any past their TTL (a client enqueued them while the extension was away), then clear.
+        live = _prune_controls(self._pending_controls, time.monotonic())
+        self._pending_controls = {}
+        controls = [{k: v for k, v in c.items() if k != "parked_at"} for c in live.values()]
         return _json(
             200,
             {

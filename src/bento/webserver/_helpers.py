@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.parser import HeaderParser
 from email.utils import getaddresses
-from typing import TypedDict
+from typing import TypedDict, cast
 from urllib.parse import unquote
 
 from bento.newsletter import (
@@ -35,6 +35,17 @@ from ._constants import (
     _SYSTEM_FOLDER_VIEW_LABELS,
     GZIP_MIN_BYTES,
 )
+
+#: A parked source control the extension never collects (it is disconnected or has stopped polling)
+#: is dropped after this many seconds, so repeated control requests cannot grow the queue without end.
+_CONTROL_TTL_SECONDS = 120.0
+
+
+def _prune_controls(controls: dict[str, dict[str, object]], now: float) -> dict[str, dict[str, object]]:
+    """The pending controls still within their TTL (``now`` is a monotonic clock). Keyed by account,
+    so the queue holds at most one control per account and is bounded regardless of how many a
+    disconnected client enqueues."""
+    return {acct: c for acct, c in controls.items() if now - cast(float, c["parked_at"]) <= _CONTROL_TTL_SECONDS}
 
 
 def _version_tuple(s: str) -> tuple[int, ...]:

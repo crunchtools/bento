@@ -11,12 +11,13 @@ phrase -- never message content, and never a conversation URL (spec 003 §5).
 from __future__ import annotations
 
 import re
+import time
 from typing import TYPE_CHECKING, cast
 
 from bento.sources import SOURCES, all_sources
 from bento.store import Account, SourceHealthReport
 
-from ._helpers import Response, _json, _json_object_body
+from ._helpers import Response, _json, _json_object_body, _prune_controls
 
 if TYPE_CHECKING:
     from ._protocol import AppProtocol
@@ -175,9 +176,18 @@ class SourcesMixin(_Base):
         refusal = _control_refusal(action, account)
         if refusal is not None:
             return _json(409, {"error": refusal}, origin)
-        self._pending_controls.append(
-            {"account": account.address, "driver": account.kind, "url_key": account.url, "action": action}
-        )
+        # Keyed by account and pruned here, so one account's controls never pile up and a client that
+        # keeps pressing while the extension is away cannot grow the queue: the newest control wins.
+        now = time.monotonic()
+        pending = _prune_controls(self._pending_controls, now)
+        pending[account.address] = {
+            "account": account.address,
+            "driver": account.kind,
+            "url_key": account.url,
+            "action": action,
+            "parked_at": now,
+        }
+        self._pending_controls = pending
         if action == "open_tab":
             self._store.reset_source_open(account.kind, account.url)
         return _json(200, {"ok": True}, origin)

@@ -5,6 +5,7 @@ methods, and the ``/api/sources/health`` endpoints. No live service, no message 
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -377,3 +378,38 @@ def test_unknown_control_and_unknown_account(app: BentoApp) -> None:
     assert _control(app, account_id, "do_a_barrel_roll").status == 400
     assert _control(app, 999999, "read_now").status == 404
     assert _control(app, "not-a-number", "read_now").status == 404
+
+
+def test_newest_control_per_account_replaces_the_old(app: BentoApp) -> None:
+    # One account holds one pending control: a later control replaces the earlier, so the queue
+    # cannot grow and the extension always sees the newest intent.
+    _approve_gmail(app._store, "you@example.com")
+    account_id = app._store.get_account("you@example.com").id
+    _control(app, account_id, "read_now")
+    _control(app, account_id, "reattach")
+    assert len(app._pending_controls) == 1
+    controls = _wait(app)["control"]
+    assert [c["action"] for c in controls] == ["reattach"]
+
+
+def test_queue_is_bounded_while_the_extension_is_away(app: BentoApp) -> None:
+    # A client that keeps pressing while nothing drains the queue cannot grow it without end: one
+    # entry per account, so distinct accounts add up but repeats for one account do not.
+    _approve_gmail(app._store, "a@example.com")
+    _approve_gmail(app._store, "b@example.com")
+    a_id = app._store.get_account("a@example.com").id
+    for _ in range(50):
+        _control(app, a_id, "read_now")
+    assert len(app._pending_controls) == 1
+    _control(app, app._store.get_account("b@example.com").id, "read_now")
+    assert len(app._pending_controls) == 2
+
+
+def test_a_control_past_its_ttl_is_dropped(app: BentoApp) -> None:
+    # A control the extension never collected ages out: an old parked_at is pruned, not handed over.
+    _approve_gmail(app._store, "you@example.com")
+    account_id = app._store.get_account("you@example.com").id
+    _control(app, account_id, "read_now")
+    app._pending_controls["you@example.com"]["parked_at"] = time.monotonic() - 10_000
+    assert _wait(app)["control"] == []
+    assert app._pending_controls == {}

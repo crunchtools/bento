@@ -86,7 +86,9 @@ class AppBase(_Base):
         # on demand, instead of waiting for the alarm or a toolbar click.
         self._sweep_requested = None
         self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
-        self._pending_controls: list[dict[str, object]] = []  # one-shot controls for the extension (S9b)
+        # One-shot controls for the extension (S9b), keyed by account so the queue stays bounded: at
+        # most one pending control per account, each dropped after a TTL if never collected.
+        self._pending_controls: dict[str, dict[str, object]] = {}
         # {version: last_seen_iso} for every extension build that has called in, so Settings can
         # show stale copies still polling and the gate can refuse them.
         self._ext_versions_seen = {}

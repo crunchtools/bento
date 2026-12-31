@@ -51,7 +51,7 @@ class _AppState:
     _drain_on_connect: bool
     _sweep_requested: dict[str, object] | None
     _messages_open_requested: str
-    _pending_controls: list[dict[str, object]]
+    _pending_controls: dict[str, dict[str, object]]
     _ext_versions_seen: dict[str, str]
     _ext_current_version: str
     _ext_current_checkin: str | None
