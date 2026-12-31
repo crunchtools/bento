@@ -1,2 +1,0 @@
-Added
-Images shared in a Slack conversation now show inline in Bento's reader, the way Gmail, Messages and Messenger attachments already do. When Bento reads an open Slack conversation it captures the file-block images it drew, stores them in Bento's own media store, and serves them from there — so the reader never reaches Slack's servers for them. Emoji and avatars are left out; only a message's actual attachments are captured. Message text and image bytes are never written to any log.

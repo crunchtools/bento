@@ -1,2 +1,0 @@
-Changed
-Settings → Accounts now shows the last-known accounts instantly from this device's cache instead of waiting on the server, and loads the account list and the extension status in parallel rather than one after the other. On a phone, where the two round-trips — not the server — were what made the screen take seconds, this turns a multi-second blank wait into an immediate list that refreshes in place when the live data lands.

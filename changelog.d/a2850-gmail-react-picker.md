@@ -1,2 +1,0 @@
-Added
-Bento's reader can react to a Gmail message again. Because Gmail takes any single emoji rather than a fixed set, the React button on a Gmail message opens a small emoji input — type one emoji and it's sent — instead of the six quick reactions the chat sources offer. A non-emoji is refused before it's sent. Sources now declare their reaction set, so the reader picks the right control from the declaration rather than a source name.
