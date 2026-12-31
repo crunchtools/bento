@@ -246,6 +246,7 @@ class AppBase(_Base):
             "/api/accounts": self._api_accounts,
             "/api/labels": self._api_labels,
             "/api/settings": self._api_settings,
+            "/api/sources": self._api_sources,
         }
         route = exact.get(path)
         if route is not None:

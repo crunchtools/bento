@@ -25,11 +25,16 @@ from email.utils import format_datetime, formataddr, parseaddr, parsedate_to_dat
 from html import unescape
 from html.parser import HTMLParser
 
+from bento.sources import DEFAULT_SOURCE as _DEFAULT_SOURCE
+from bento.sources import KNOWN_SOURCES as _KNOWN_SOURCES
+
 log = logging.getLogger("bento.eml")
 
-#: The sources a message can come from; the inbox marks each item by its source.
-KNOWN_SOURCES = ("gmail", "slack", "messages", "messenger", "linkedin")
-DEFAULT_SOURCE = "gmail"
+#: The sources a message can come from; the inbox marks each item by its source. The registry
+#: (``bento.sources``) owns these now; bound here as module globals so eml stays the import hub
+#: its existing callers use (``from bento.eml import KNOWN_SOURCES``).
+KNOWN_SOURCES = _KNOWN_SOURCES
+DEFAULT_SOURCE = _DEFAULT_SOURCE
 
 #: The only image MIME types Bento accepts and serves for message photos. Passive raster formats only:
 #: SVG (image/svg+xml) can carry active script and would be stored same-origin XSS when the media

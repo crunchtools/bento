@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The source registry (S1): every descriptor covers the catalogue, ids and URL hosts
+match the extension manifest, the registry is fail-closed, and GET /api/sources serves
+the five built-ins. No live service, no store content."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from bento.eml import DEFAULT_SOURCE, KNOWN_SOURCES
+from bento.sources import (
+    CATALOGUE,
+    SOURCES,
+    SourceDescriptor,
+    all_sources,
+    capability,
+    register,
+)
+from bento.sources._contract import Recovery
+from bento.store import Store
+from bento.webserver import BentoApp
+
+_REPO = Path(__file__).resolve().parent.parent
+_MANIFEST = _REPO / "extension" / "chrome" / "manifest.json"
+
+
+def test_known_sources_unchanged() -> None:
+    # S1 must not change the five sources Bento ships.
+    assert KNOWN_SOURCES == ("gmail", "slack", "messages", "messenger", "linkedin")
+    assert DEFAULT_SOURCE == "gmail"
+    assert tuple(d.id for d in all_sources()) == KNOWN_SOURCES
+
+
+def test_every_descriptor_covers_every_action() -> None:
+    for d in all_sources():
+        assert set(d.capabilities) == set(CATALOGUE), f"{d.id} capabilities != catalogue"
+        for action, tier in d.capabilities.items():
+            assert tier in ("native", "bento", "n/a")
+            if tier == "n/a":
+                assert d.reasons.get(action), f"{d.id}: n/a {action} needs a reason"
+
+
+def test_url_pattern_hosts_match_manifest() -> None:
+    manifest = json.loads(_MANIFEST.read_text(encoding="utf-8"))
+    hosts = {
+        re.sub(r"^https://", "", p).split("/")[0] for p in manifest["host_permissions"] if p.startswith("https://")
+    }
+    for d in all_sources():
+        host = re.sub(r"^https://", "", d.url_example).split("/")[0]
+        assert host in hosts, f"{d.id} host {host} not in manifest host_permissions"
+        # The stored URL example must satisfy the descriptor's own pattern.
+        assert re.match(d.url_pattern, d.url_example), f"{d.id} example fails its pattern"
+
+
+def test_fixed_and_multi_account_flags() -> None:
+    by_id = {d.id: d for d in all_sources()}
+    assert by_id["gmail"].multi_account and by_id["slack"].multi_account
+    for sid in ("messages", "messenger", "linkedin"):
+        assert not by_id[sid].multi_account
+        assert by_id[sid].fixed_account == sid
+    # Texts and chats are personal by design; Gmail and Slack default to Vertex.
+    assert not by_id["gmail"].personal and not by_id["slack"].personal
+    for sid in ("messages", "messenger", "linkedin"):
+        assert by_id[sid].personal
+
+
+def test_messages_recovery_is_reattach_only() -> None:
+    # The hard rule: Google Messages is never reloaded or opened (spec §4.1).
+    r = SOURCES["messages"].recovery
+    assert r.wake_tries == 0
+    assert r.reattach_only is True
+    assert r.open_tab is False
+    assert r.open_cap == 0
+
+
+def test_capability_is_fail_closed() -> None:
+    assert capability("gmail", "read") == "native"
+    assert capability("slack", "archive") == "bento"
+    assert capability("gmail", "react") == "n/a"
+    # Unknown source or action is n/a, never native.
+    assert capability("nope", "read") == "n/a"
+    assert capability("gmail", "teleport") == "n/a"
+
+
+def test_register_refuses_duplicate_id() -> None:
+    with pytest.raises(ValueError, match="already registered"):
+        register(SOURCES["gmail"])
+
+
+def test_register_and_capability_for_a_sixth_source() -> None:
+    sixth = SourceDescriptor(
+        id="_fake",
+        label="Fake",
+        url_pattern=r"^https://fake\.example\.com/$",
+        url_example="https://fake.example.com/",
+        multi_account=False,
+        fixed_account="_fake",
+        personal=True,
+        default_lookback_days=14,
+        capabilities=dict.fromkeys(CATALOGUE, "n/a"),
+        reasons=dict.fromkeys(CATALOGUE, "test source"),
+        recovery=Recovery(0, False, True, False, 0, 0),
+        health_cadence_s=600,
+    )
+    try:
+        register(sixth)
+        assert capability("_fake", "read") == "n/a"
+        assert SOURCES["_fake"] is sixth
+    finally:
+        SOURCES.pop("_fake", None)
+
+
+def test_descriptor_rejects_missing_action() -> None:
+    caps = {a: "n/a" for a in CATALOGUE if a != "read"}
+    with pytest.raises(ValueError, match="missing"):
+        SourceDescriptor(
+            id="_bad",
+            label="Bad",
+            url_pattern=r"^x$",
+            url_example="x",
+            multi_account=False,
+            fixed_account=None,
+            personal=False,
+            default_lookback_days=None,
+            capabilities=caps,
+            reasons=dict.fromkeys(caps, "r"),
+            recovery=Recovery(0, False, True, False, 0, 0),
+            health_cadence_s=600,
+        )
+
+
+def test_api_sources_returns_the_five(tmp_path: Path) -> None:
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<html><body>Bento</body></html>", encoding="utf-8")
+    (web / "app.js").write_text("// bento", encoding="utf-8")
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+    app = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="9.9.9")
+    data = json.loads(app.handle("GET", "/api/sources", None, b"").body)
+    rows = data["sources"]
+    assert [r["id"] for r in rows] == list(KNOWN_SOURCES)
+    gmail = rows[0]
+    assert gmail["label"] == "Gmail"
+    assert gmail["capabilities"]["read"] == "native"
+    assert gmail["recovery"]["open_tab"] is True
+    assert "health_cadence_s" in gmail
+    # The endpoint carries declaration only -- no account URL or content.
+    assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
+    messages = next(r for r in rows if r["id"] == "messages")
+    assert messages["recovery"]["reattach_only"] is True
