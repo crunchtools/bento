@@ -349,6 +349,13 @@ classification = "by_design"
 [[exceptions]]
 check = "EV001-lint_suppression"
 path = "src/bento/store/inbox.py"
+pattern = "restore_inbox_from_view"
+justification = "restore_inbox_from_view: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/inbox.py"
 pattern = "sync_cursor"
 justification = "sync_cursor: ruff-required suppression(s) — a fixed SQL fragment with every value bound as a ? parameter. The underlying rule is satisfied by design; the noqa documents why."
 classification = "by_design"
@@ -526,6 +533,13 @@ check = "DB002-unsafe_sql_construction"
 path = "src/bento/store/inbox.py"
 pattern = "set_inbox_truth"
 justification = "set_inbox_truth: the SQL is a fixed fragment; column names are hardcoded and every value is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
+classification = "by_design"
+
+[[exceptions]]
+check = "DB002-unsafe_sql_construction"
+path = "src/bento/store/inbox.py"
+pattern = "restore_inbox_from_view"
+justification = "restore_inbox_from_view: the SQL is a fixed fragment; column names are hardcoded and every value (account, the thread ids, floor) is bound as a ? parameter (see the S608 noqa), so there is no injection surface."
 classification = "by_design"
 
 [[exceptions]]

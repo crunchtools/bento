@@ -1639,6 +1639,106 @@ def test_gmail_truth_does_not_resurrect_while_an_archive_is_in_flight(store: Sto
     assert in_inbox == 0
 
 
+# --- Gmail's search index lags its Inbox label view: the Inbox VIEW is a second, add-only truth (a2862) ----
+
+_OTHER_THREAD_HEX = "beef1234beef1234"
+
+
+def _membership(store: Store, message_id: str) -> tuple[int, str]:
+    """(in_inbox, inbox_reason) for one stored message."""
+    row = store._conn.execute(
+        "SELECT in_inbox, inbox_reason FROM messages WHERE message_id = ?", (message_id,)
+    ).fetchone()
+    return (int(row["in_inbox"]), str(row["inbox_reason"]))
+
+
+def _gmail_other_thread(mid: str) -> IngestMessage:
+    """A second Gmail thread, so a search pass can list other mail while omitting the thread under test."""
+    return IngestMessage(source="gmail", source_message_id=mid, source_thread_id=_OTHER_THREAD_HEX, eml=_EML_MSG1)
+
+
+def test_inbox_view_restores_a_thread_the_in_inbox_search_omits(store: Store) -> None:
+    # Scott archived in Bento; Gmail answered 200 but never actually archived, and a later full in:inbox
+    # SEARCH never lists the thread (Gmail's search index lags its own Inbox label view, a2862). So
+    # set_inbox_truth can't bring it back -- its id is never in the seen set. But Gmail's Inbox VIEW still
+    # renders the thread, which is Gmail's own word that it is in the inbox: restore it from there.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")
+    [act] = store.pending_actions("worker@example.com")
+    store.complete_action(act["id"], ok=True)
+    _age_bento_archive(store)
+
+    # A full search pass that lists only OTHER mail leaves the stranded thread out: its id is not seen,
+    # so the archive guard in set_inbox_truth never fires for it.
+    store.upsert_messages("worker@example.com", [_gmail_other_thread("m9")])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m9"}, floor="2000-01-01", remove=True)
+    assert _membership(store, "gmail:m1") == (0, "user:archive")
+
+    # Gmail's Inbox VIEW lists the thread: that IS Gmail's inbox, so bring it back.
+    restored = store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, "2000-01-01")
+    assert restored == 1
+    assert _membership(store, "gmail:m1") == (1, "inbox-view")
+
+
+def test_inbox_view_restore_leaves_a_fresh_archive_alone(store: Store) -> None:
+    # The Inbox VIEW scrape may have been read before Scott's archive reached Gmail, so within the lag
+    # window -- and while the archive is still on its way -- the view must not undo it.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")  # user:archive, fresh, action in flight
+    assert store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, "2000-01-01") == 0
+    assert _membership(store, "gmail:m1")[0] == 0
+
+
+def test_search_sweep_keeps_a_thread_the_inbox_view_vouched_for(store: Store) -> None:
+    # Once the Inbox VIEW has restored a thread the search omits, the next full in:inbox SEARCH pass --
+    # which still omits it -- must NOT sweep it back out: the search is not the whole inbox (a2862).
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    # A blind-spotting search had dropped it (inbox_reason 'inbox-truth', out of the inbox).
+    store._conn.execute("UPDATE messages SET in_inbox = 0, inbox_reason = 'inbox-truth' WHERE message_id = 'gmail:m1'")
+    store._conn.commit()
+    store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, "2000-01-01")
+    assert _membership(store, "gmail:m1") == (1, "inbox-view")
+
+    store.upsert_messages("worker@example.com", [_gmail_other_thread("m9")])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m9"}, floor="2000-01-01", remove=True)
+    assert _membership(store, "gmail:m1")[0] == 1  # the recent view vouch protected it from the search
+
+
+def test_an_aged_inbox_view_vouch_no_longer_blocks_the_search(store: Store) -> None:
+    # A thread the Inbox VIEW stops showing (Scott really archived it) keeps its last vouch only so long:
+    # once that is stale, a full in:inbox SEARCH that omits it may finally sweep it out, so Bento does not
+    # show archived mail forever (a2862).
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store._conn.execute("UPDATE messages SET in_inbox = 0, inbox_reason = 'inbox-truth' WHERE message_id = 'gmail:m1'")
+    store._conn.commit()
+    store.restore_inbox_from_view("worker@example.com", "gmail", {f"gmail:{_THREAD_HEX}"}, "2000-01-01")
+    store._conn.execute(
+        "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason = 'inbox-view'"
+    )
+    store._conn.commit()
+
+    store.upsert_messages("worker@example.com", [_gmail_other_thread("m9")])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m9"}, floor="2000-01-01", remove=True)
+    assert _membership(store, "gmail:m1")[0] == 0
+
+
+def test_a_gmail_archive_is_not_done_until_gmail_confirms_it(store: Store) -> None:
+    # Regression (a2862): queuing an archive must NOT mark it done. It stays queued, Bento hiding the
+    # thread locally, until the extension reports Gmail actually applied it (complete_action ok=True).
+    # The stuck thread began with an archive the old code marked done in under a second, unconfirmed.
+    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
+    store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", f"gmail:{_THREAD_HEX}")
+    [(action_id, state)] = store._conn.execute("SELECT id, state FROM actions").fetchall()
+    assert state == "queued"  # queued, never done on its own
+    assert _membership(store, "gmail:m1")[0] == 0  # hidden locally, pending Gmail's word
+
+    confirmed = store.complete_action(action_id, ok=True)
+    assert confirmed is not None and confirmed["state"] == "done"  # done ONLY once Gmail confirms
+
+
 def _messenger_inbox_row(
     store: Store, cid: str, *, unread: bool = False, ts: datetime | None = None, account: str = "me"
 ) -> None:

@@ -83,6 +83,13 @@ def _fold_messenger_participants(names: Iterable[str], conv: str) -> tuple[str, 
 #: drops the OLDEST rather than an arbitrary set if it ever bites.
 _MESSENGER_RECIPIENTS_HARD_CAP = 5000
 
+#: How long a thread Gmail's Inbox VIEW vouched for (inbox_reason 'inbox-view') is kept safe from the
+#: in:inbox SEARCH sweep's removal arm. Gmail's search index can lag its own Inbox label view, so a thread
+#: the view shows but the search omits must not be dropped by the search alone (a2862). Comfortably longer
+#: than the inbox sweep interval so a continuously-shown thread never flaps; a thread genuinely archived in
+#: Gmail stops being re-vouched by the view, ages past this, and the search may then remove it.
+_INBOX_VIEW_VOUCH = timedelta(hours=6)
+
 
 def _messenger_title_and_participants(rows: Sequence[Any]) -> tuple[str, tuple[str, ...]]:
     """A Messenger thread's (conversation name, participants). The name is the header/conversation name
@@ -493,6 +500,15 @@ class InboxMixin(_Base):
             # A thread Scott just moved back to the inbox stays there while that change is on its way,
             # as this read may predate it.
             returning = json.dumps(sorted(self._mid_change_locked("unarchive")))
+            # A thread Gmail's Inbox VIEW vouched for recently (inbox_reason 'inbox-view') is NOT swept
+            # out by the in:inbox SEARCH: Gmail's search index can lag its own label view, so the search
+            # is not the whole inbox and must not drop a thread the view still shows (a2862). Gmail only;
+            # the other sources have no such view and keep the old behaviour untouched.
+            vouch_clause = ""
+            vouch_params: list[object] = []
+            if source == "gmail":
+                vouch_clause = " AND NOT (inbox_reason = 'inbox-view' AND inbox_changed_at >= ?)"
+                vouch_params = [(datetime.now(UTC) - _INBOX_VIEW_VOUCH).isoformat()]
             removed = 0
             if remove:
                 removed = self._conn.execute(
@@ -505,8 +521,9 @@ class InboxMixin(_Base):
                     # saw it (Slack's "to:me" union never matches a self-DM), so it must never be swept
                     # out. Scott still archives it the normal way (that sets in_inbox=0 directly). (a2813)
                     f" AND NOT {_CHAT_SELF_ROW}"
-                    " AND thread_id NOT IN (SELECT value FROM json_each(?))",
-                    [now, account, source, floor, returning],
+                    + vouch_clause
+                    + " AND thread_id NOT IN (SELECT value FROM json_each(?))",
+                    [now, account, source, floor, *vouch_params, returning],
                 ).rowcount
             # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels
             # (@Action/@Waiting/@Read/@FYI, his inbox-only rule) and every inbox category (the tabs,
@@ -528,6 +545,56 @@ class InboxMixin(_Base):
             )
             self._conn.execute("DELETE FROM _inbox_truth")
         return (added, removed)
+
+    def restore_inbox_from_view(self, account: str, source: str, thread_ids: set[str], floor: str | None) -> int:
+        """Gmail's own Inbox VIEW (a confirmed #inbox / #category render Scott is looking at) lists these
+        threads, so they ARE in Gmail's inbox -- even when the in:inbox SEARCH page-through that feeds
+        set_inbox_truth omits them, which Gmail's search index does when it lags its own label view (seen
+        live: Gmail's Inbox showed a thread that an `in:inbox` search would not return, leaving a thread
+        Bento had archived but Gmail never actually archived stranded out of Bento's inbox for good, a2862).
+
+        ADD-ONLY and GMAIL-ONLY: bring back a stored row whose thread the view lists and that Bento has out
+        of the inbox, UNLESS Scott's own archive/trash is fresh or still on its way -- the same lag and
+        in-flight guard set_inbox_truth's add arm uses, so a view read that predates his archive can never
+        undo it. A thread still shown keeps its 'inbox-view' vouch fresh so the SEARCH sweep's removal arm
+        leaves it be (see set_inbox_truth). It NEVER removes: a rendered view is not a complete paged read,
+        so it can only vouch for what it shows -- removal stays the search's job. ``floor`` bounds it to the
+        sync window, as the truth passes are; a non-Gmail source, an empty thread set, or no floor is a
+        no-op. Returns the count restored."""
+        if source != "gmail" or not thread_ids or not floor:
+            return 0
+        threads = sorted(thread_ids)
+        placeholders = ",".join("?" for _ in threads)
+        # Refresh a still-shown vouch only once it is half-stale, so a continuously-shown thread stays safe
+        # from the search's removal arm without bumping inbox_changed_at (and re-sending the thread down the
+        # change feed) on every scrape.
+        refresh_before = (datetime.now(UTC) - _INBOX_VIEW_VOUCH / 2).isoformat()
+        with self._tx() as now:
+            self._conn.because("inbox view")
+            leaving = json.dumps(sorted(self._mid_change_locked("archive", "trash", "spam")))
+            self._conn.execute(
+                "UPDATE messages SET inbox_changed_at = ?"  # noqa: S608 -- fixed fragments, bound values
+                " WHERE account = ? AND source = 'gmail' AND in_inbox = 1 AND inbox_reason = 'inbox-view'"
+                f" AND thread_id IN ({placeholders}) AND inbox_changed_at < ?",
+                [now, account, *threads, refresh_before],
+            )
+            return self._conn.execute(
+                "UPDATE messages SET in_inbox = 1,"  # noqa: S608 -- fixed fragments, bound values
+                " inbox_reason = 'inbox-view', inbox_changed_at = ?"
+                " WHERE account = ? AND source = 'gmail' AND in_inbox = 0"
+                f" AND thread_id IN ({placeholders})"
+                " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?"
+                # Only ever revive a row the inbox lost to a decision the view can now correct: Scott's own
+                # archive/trash that Gmail may never have applied, or a search pass that dropped it. NEVER a
+                # brand-new or never-placed row (inbox-scrape/self-*/''): new mail still defaults OUT and
+                # waits for the in:inbox truth, so a stale render can't push fresh mail into the inbox.
+                " AND inbox_reason IN ('user:archive', 'user:trash', 'inbox-truth')"
+                # Don't fight Scott's own archive/trash while it is fresh or still on its way to Gmail.
+                " AND (inbox_reason NOT LIKE 'user:%'"
+                " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
+                " AND thread_id NOT IN (SELECT value FROM json_each(?))",
+                [now, account, *threads, floor, leaving],
+            ).rowcount
 
     def set_linkedin_places(self, account: str, places: dict[str, str]) -> tuple[int, int]:
         """Follow where LinkedIn keeps each conversation: ``places`` is {thread_id: "inbox" or "away"} for those
