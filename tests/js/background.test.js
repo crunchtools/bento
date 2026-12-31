@@ -1117,8 +1117,9 @@ test("drainSearches runs a Slack workspace's phrase search in its tab and ingest
   const worker = loadWorker([{ id: 9, url: account + "C123" }], {});
   const posted = [];
   const reports = [];
-  worker.chrome.tabs.sendMessage = (_id, message, cb) => {
-    if (message.type === "BENTO_SEARCH") return cb({ rows: [{ source_message_id: "s1" }] });
+  let searchedTab;
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_SEARCH") { searchedTab = id; return cb({ rows: [{ source_message_id: "s1" }] }); }
     return cb && cb();
   };
   worker.bentoFetch = async (path, opts) => {
@@ -1134,6 +1135,7 @@ test("drainSearches runs a Slack workspace's phrase search in its tab and ingest
     [posted[0].account, posted[0].source, posted[0].view, posted[0].messages.length],
     [account, "slack", "search", 1] // the Slack tab ran it; ingested under the search view with the slack source
   );
+  assert.equal(searchedTab, 9); // the search went to the Slack tab, not some other
   assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], [account, 1, true]);
 });
 
