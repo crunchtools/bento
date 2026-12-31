@@ -46,6 +46,7 @@ GMAIL = SourceDescriptor(
         open_backoff_s=5 * 60,
     ),
     health_cadence_s=30 * 60,
+    has_search=True,  # Gmail's own list query serves the platform phrase search
     mirror_setting="gmail_label_mirror",
     mirror_actions=(),  # Gmail queues by a locatable thread id, not a mirror-action set
     archive_is_local=False,

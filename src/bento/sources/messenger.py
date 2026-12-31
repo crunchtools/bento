@@ -50,6 +50,7 @@ MESSENGER = SourceDescriptor(
         open_backoff_s=5 * 60,
     ),
     health_cadence_s=30 * 60,
+    has_search=True,  # Messenger's own search UI serves the platform phrase search
     mirror_setting="messenger_mirror",
     mirror_actions=("archive", "unarchive", "read", "unread", "mute", "unmute", "delete", "spam"),
     archive_is_local=True,

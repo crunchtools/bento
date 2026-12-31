@@ -482,6 +482,9 @@
       accountTabs = {};
       accountAi = {};
       const known = (acctPayload && acctPayload.accounts) || [];
+      // Cache the enabled, approved accounts (with their source kind) for the platform phrase search, so
+      // runSearch picks the searchable ones off the descriptors without a second /api/accounts fetch (a2871).
+      enabledAccounts = known.filter(function (a) { return a && a.enabled && a.address && a.kind; });
       // Until the sidebar's own load lands, its accounts stand in, so a thread opened first has the right colours.
       if (!nav.accounts.length) {
         nav.accounts = known.filter(function (a) { return a && a.enabled; })

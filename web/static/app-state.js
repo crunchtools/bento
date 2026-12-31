@@ -108,6 +108,13 @@
   let searchMode = false;
   let searchResults = [];
   let searchQuery = "";
+  // Platform phrase search (a2871): the enabled accounts (with their source kind) cached from
+  // /api/accounts so runSearch can pick the searchable ones without re-fetching; and the per-source
+  // "searching…" strip model + its end-state meta, kept here so re-rendering the search view (threads
+  // re-fetched as older hits merge) repaints the strip in place instead of losing it.
+  let enabledAccounts = [];
+  let searchStripRows = [];
+  let searchStripMeta = { done: false, atDeadline: false };
   // Sync/refresh UI state: the last freshness line (now carried on the toolbar ⟳), whether a sync is
   // in flight (so the ⟳ spins), and a ref to the current toolbar ⟳ (rebuilt each render).
   let lastSyncText = "";

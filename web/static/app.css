@@ -965,6 +965,37 @@ body { margin: 0; }
 }
 .bento-search-header__clear:hover { color: var(--pf-t--global--text--color--regular, #151515); }
 
+/* Platform phrase-search status strip (a2871): one row per source under the search header, each spinning
+ * while that source searches its own history and settling to a done/couldn't-reach marker as it reports. */
+.bento-search-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  padding: 0.35rem 0.75rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  background: var(--pf-t--global--background--color--secondary--default, #f5f5f5);
+  font-size: 0.8rem;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-search-strip__row { display: inline-flex; align-items: center; gap: 0.35rem; }
+.bento-search-strip__row .bento-spinner { width: 0.8em; height: 0.8em; border-width: 2px; }
+.bento-search-strip__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  display: inline-block;
+  background: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+.bento-search-strip__row--done { color: var(--pf-t--global--text--color--regular, #151515); }
+.bento-search-strip__row--done .bento-search-strip__dot {
+  background: var(--pf-t--global--color--status--success--default, #3d7317);
+}
+.bento-search-strip__row--unreachable { font-style: italic; }
+.bento-search-strip__end {
+  flex-basis: 100%;
+  color: var(--pf-t--global--text--color--subtle, #6a6e73);
+}
+
 /* Keyboard cursor: the j/k-highlighted row. */
 .bento-thread.is-cursor {
   box-shadow: inset 3px 0 0 0 var(--pf-t--global--color--brand--default, #0066cc);

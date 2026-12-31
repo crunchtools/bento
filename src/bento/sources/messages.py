@@ -59,6 +59,7 @@ MESSAGES = SourceDescriptor(
         open_backoff_s=0,
     ),
     health_cadence_s=10 * 60,  # a one-minute look alarm keeps it fresh; quiet sooner
+    has_search=True,  # Google Messages' own search UI serves the platform phrase search
     mirror_setting="messages_mirror",
     mirror_actions=("archive", "unarchive", "read", "unread", "trash"),
     archive_is_local=True,

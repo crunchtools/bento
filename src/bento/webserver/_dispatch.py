@@ -87,6 +87,10 @@ class AppBase(_Base):
         self._sweep_requested = None
         # In-memory pending phrase searches per account; transient like the sweep (a restart drops them).
         self._search_requested: dict[str, set[str]] = {}
+        # In-memory per-query search progress, so the web UI can show per-source status and a clear end
+        # state: query -> {account: {"state": queued|running|done, "found": int}}. Transient like the park
+        # above (a restart drops it; the UI falls back to re-polling the stored search). Never logged.
+        self._search_status: dict[str, dict[str, dict[str, object]]] = {}
         self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
         # One-shot controls for the extension (S9b), keyed by account so the queue stays bounded: at
         # most one pending control per account, each dropped after a TTL if never collected.
@@ -228,6 +232,7 @@ class AppBase(_Base):
             "/api/actions/pending-accounts": self._actions_pending_accounts,
             "/api/search/pending": lambda: self._search_pending(query),
             "/api/search/pending-accounts": self._search_pending_accounts,
+            "/api/search/status": lambda: self._search_status_view(query),
             "/api/actions/failures": lambda: self._actions_failures(query),
             "/api/label-mirror/recent": lambda: self._label_mirror_recent(query),
             "/api/messages-mirror/recent": lambda: self._messages_mirror_recent(query),

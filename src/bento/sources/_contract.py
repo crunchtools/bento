@@ -112,6 +112,11 @@ class SourceDescriptor:
     spam_requires_e2ee: bool = False
     #: and whether a delete-at-source is irreversible, so it needs the toolbar's explicit confirm.
     delete_requires_confirm: bool = False
+    #: True when the source has a web history search Bento can drive -- Gmail and Slack reach their own
+    #: server search, the chat sources drive the site's own search UI in the open tab. The web UI reads this
+    #: off the declaration to decide whether to submit a platform phrase search for the account, never a
+    #: source name; a source without one declares it False and no search is submitted for it (B9, a2871).
+    has_search: bool = False
     #: True when a new message's recipient is chosen from the conversations Bento already knows
     #: (a picker), not typed free-text -- because a typed name is not an identity on the source.
     #: The one compose path reads this instead of naming chat sources; a send then goes where a
@@ -159,6 +164,9 @@ class SourceDescriptor:
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
             "picker_new_from_search": self.picker_new_from_search,
+            # True where the source has a web history search Bento can drive; the web UI submits a platform
+            # phrase search for the account off this flag, never a source name (B9 user-facing, a2871).
+            "search": self.has_search,
             # "any" where the react control offers a free single-emoji input (Gmail) rather than a fixed
             # quick set; the web branches the picker off this, never a source name (re-enable Gmail react).
             "reaction_set": self.reaction_set,

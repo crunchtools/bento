@@ -265,3 +265,8 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     assert gmail["mirror_setting"] == "gmail_label_mirror"
     assert gmail["mirror_actions"] == []
     assert next(r for r in rows if r["id"] == "slack")["mirror_setting"] is None
+    # B9 (a2871): every source that can reach a web history search declares it, so the web UI submits a
+    # platform phrase search for the account off the flag, never a source name. All five search today.
+    for row in rows:
+        assert row["search"] is True, row["id"]
+    assert all(SOURCES[sid].has_search is True for sid in KNOWN_SOURCES)
