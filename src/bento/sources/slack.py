@@ -28,7 +28,7 @@ SLACK = SourceDescriptor(
         "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",
         "react": "native",
-        "open_attachments": "n/a",
+        "open_attachments": "native",  # images in the open conversation, captured to /api/media (S14)
         "spam": "n/a",
         "delete": "n/a",
         "mute": "n/a",
@@ -37,7 +37,6 @@ SLACK = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "open_attachments": "Slack attachments aren't shown yet",
         "spam": "Slack has no report-spam",
         "delete": "a Slack message can't be deleted at the source",
         "mute": NO_MUTE,
