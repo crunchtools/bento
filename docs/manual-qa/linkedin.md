@@ -1,202 +1,130 @@
 # Manual QA: LinkedIn
 
-25 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
-
-Cases marked **write** send something or change something in the account.
+The LinkedIn scripts for the Basic and Enhanced QA cases. The bar, how a run is
+done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README](README.md) first.
 
 ## Before you start
 
-- Send only to yourself, or to the one test contact the owner names for the run. Every write case runs there.
-- Never run fast automation in a LinkedIn tab the owner is using. Use a spare tab.
-- LI-25 (delete) can't be undone. Run it last.
+- Every write case goes to your own LinkedIn conversation only.
+- Delete (E4) and Report spam (E9) can't be undone — get the owner's OK, and run them last.
+- Reload the Bento extension so Chrome runs the build under test, and note both versions.
 
-## Core (weight 5): every day, data at stake
+## Basic
 
-### LI-01: Conversation list ingested
-**Action:** read
+### B1: A new message arrives
 
-1. Open linkedin.com/messaging in Chrome with Bento running.
-2. Compare Bento's LinkedIn conversations with LinkedIn's list.
+1. Have a new message arrive in a conversation (send yourself one).
 
-**Pass when:** Every recent conversation appears in Bento once, with the right person or group name, newest first.
+**Pass when:** within a minute it appears once in Bento's inbox under the right conversation, unread, with the right sender and time, matching LinkedIn.
 
-### LI-02: A new message arrives
-**Action:** read
+### B2: Read/unread (**write**)
 
-1. Message yourself from the LinkedIn app, or have the named test contact message you.
-2. Watch Bento without opening the conversation.
+1. Mark a conversation read in Bento, then mark it unread again.
 
-**Pass when:** Within a minute the conversation jumps to the top of Bento with the right time, shows unread, and the message is in the thread when you open it.
+**Pass when:** each change shows in Bento at once and in LinkedIn within seconds.
 
-### LI-03: Send in an existing conversation (**write**)
-**Action:** reply
+### B3: Archive/unarchive (**write**)
 
-1. Open your conversation with yourself (or the named test contact) in Bento.
-2. Type a message and press Send.
+1. Archive a conversation in Bento, then bring it back.
 
-**Pass when:** It posts once in that LinkedIn conversation, and Bento's Sending bubble turns into the real message.
+**Pass when:** it leaves the inbox and returns in Bento, and the same change shows in LinkedIn.
 
-### LI-04: New message from scratch (**write**)
-**Action:** new_message
+### B4: Label/unlabel (**write**)
 
-1. Press Compose in Bento and choose LinkedIn.
-2. Pick yourself or the named test contact, write a message, and Send.
+1. Add a label to a conversation in Bento, then remove it (Bento's own labels where LinkedIn has none).
 
-**Pass when:** LinkedIn sends it once to that person; Bento shows it in that conversation, not as an email draft. Cc and Subject are hidden.
+**Pass when:** the label appears then clears in Bento; where LinkedIn has labels, the change shows there too.
 
-### LI-05: No misfiles or duplicates
-**Action:** read
+### B5: New message from scratch (**write**)
 
-1. Switch between several LinkedIn conversations for 30 minutes while messages come in.
-2. Compare a few conversations in Bento with LinkedIn.
+1. Start a new message in Bento, pick a conversation you already have, write a body, and send.
 
-**Pass when:** Every message sits in its own conversation, once. Nothing from one person shows up in another's thread.
+**Pass when:** it sends to exactly that conversation and arrives once in Bento and in LinkedIn.
 
-### LI-06: Unread matches LinkedIn
-**Action:** read
+### B6: Reply, Reply all, and Forward (**write**)
 
-1. Leave a new message unread, check Bento.
-2. Read it on LinkedIn, wait a minute, check Bento again.
+1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).
+2. Reply all: on Gmail use Reply all; on a chat platform send a normal message into the conversation, which already reaches everyone.
+3. Forward a message to another conversation.
 
-**Pass when:** Bento shows it unread, then read once you've read it on LinkedIn.
+**Pass when:** each send lands once in the right conversation in Bento and in LinkedIn, carrying the original content where forwarded.
 
-## Important (weight 3)
+### B7: React (add, change, remove) (**write**)
 
-### LI-07: Reply to a message (**write**)
-**Action:** reply
+1. React to a message in Bento, change it to a different emoji, then remove it.
 
-1. In Bento, reply in your self-conversation.
+**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in LinkedIn within seconds.
 
-**Pass when:** It posts once in the right conversation; if LinkedIn has no quoted reply, Bento's Reply sends a plain message and says so.
+### B8: Open an attachment (**write**)
 
-### LI-08: React to a message (**write**)
-**Action:** react
+1. Send yourself a message with an attachment, and open it in Bento.
 
-1. React to a message in your self-conversation from Bento.
+**Pass when:** Bento shows the attachment by name and opens or downloads it; LinkedIn shows the same attachment.
 
-**Pass when:** The reaction shows on that message on LinkedIn within seconds; if LinkedIn doesn't support it there, the control is greyed out with the reason.
+### B9: Search for a phrase
 
-### LI-09: Remove a reaction (**write**)
-**Action:** react
+1. Search Bento for an exact multi-word phrase from a LinkedIn message older than Bento's stored window (14-90 days).
 
-1. Remove the reaction you just added, from Bento.
+**Pass when:** Bento passes the phrase to LinkedIn, brings that older message back, and you can open it and reply.
 
-**Pass when:** It disappears in Bento at once and on LinkedIn within seconds.
+### B10: Open in the platform
 
-### LI-10: Group conversations and senders
-**Action:** read
+1. On a conversation in Bento, use Open in LinkedIn.
 
-1. Open a group conversation in Bento.
+**Pass when:** LinkedIn opens that exact conversation, in the right account.
 
-**Pass when:** Each message shows the person who sent it, matching LinkedIn, never the group name.
+## Enhanced
 
-### LI-11: Sponsored messages and InMail handled honestly
-**Action:** read
+### E1: Send an attachment (**write**)
 
-1. Find a Sponsored message and an InMail in LinkedIn.
-2. Look for them in Bento.
+1. Compose or reply in Bento, attach a file, and send to yourself.
 
-**Pass when:** Sponsored messages are labelled as such and kept out of the main inbox; InMail shows with its label, and neither poses as a personal DM.
+**Pass when:** the message arrives with the attachment in Bento and in LinkedIn; or Bento greys attachment-send with a reason where LinkedIn can't.
 
-### LI-12: Archive (**write**)
-**Action:** archive
+### E2: Star/unstar (Gmail) (**write**)
 
-1. Archive your self-conversation from Bento.
-2. Then send yourself a new message.
+1. Star a conversation in Bento, then unstar it.
 
-**Pass when:** It moves to Archived on LinkedIn; the new message brings it back to the inbox in both.
+**Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### LI-13: Mark as unread (**write**)
-**Action:** mark_unread
+### E3: Save a draft (Gmail) (**write**)
 
-1. Mark your self-conversation unread from Bento.
+1. Start a reply or message in Bento, leave without sending, and come back to it.
 
-**Pass when:** LinkedIn shows it unread within a minute; reading it clears it in both.
+**Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### LI-14: List complete, ordered, real times
-**Action:** read
+### E4: Delete (**write**)
 
-1. Compare Bento's LinkedIn list with LinkedIn's, newest first.
+1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
-**Pass when:** Every recent conversation appears once, in LinkedIn's order, with LinkedIn's times; no batch shares one placeholder time.
+**Pass when:** Bento asks first; after you confirm it is gone in Bento and in LinkedIn (to Trash where LinkedIn has one); or Bento greys Delete with a reason where LinkedIn can't.
 
-### LI-15: Never-opened conversations show their history
-**Action:** read
+### E5: Unsend (**write**)
 
-1. Find a conversation you haven't opened since Bento started.
-2. Open it in Bento.
+1. Send yourself a message, then unsend it from Bento.
 
-**Pass when:** It shows its real recent history with per-message senders, not just the one-line preview.
+**Pass when:** the message is withdrawn in Bento and in LinkedIn; or Bento greys Unsend with a reason where LinkedIn can't.
 
-### LI-16: A failed send says so (**write**)
-**Action:** reply
+### E6: Edit a sent message (**write**)
 
-1. Send to yourself while LinkedIn can't take it (for example, with the LinkedIn tab closed long enough to time out).
+1. Send yourself a message, then edit its text from Bento.
 
-**Pass when:** Bento marks the message Not sent with Retry, Edit and Dismiss; nothing claims it sent.
+**Pass when:** the edited text shows in Bento and in LinkedIn; or Bento greys Edit with a reason where LinkedIn can't.
 
-### LI-17: Survives an extension reload
-**Action:** read
+### E7: Mute (**write**)
 
-1. Reload the Bento extension, then keep using Bento and LinkedIn.
+1. Mute a conversation in Bento, then unmute it.
 
-**Pass when:** New messages keep arriving, sends work, and nothing is duplicated.
+**Pass when:** the muted state shows in Bento and in LinkedIn; or Bento greys Mute with a reason where LinkedIn can't.
 
-## Edge cases (weight 1)
+### E8: Snooze (**write**)
 
-### LI-18: Older history
-**Action:** read
+1. Snooze a conversation in Bento for a short time and let it return.
 
-1. In a long conversation in Bento, scroll up past the loaded messages.
+**Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-**Pass when:** Older messages load in order, with no gaps or repeats.
+### E9: Report spam (**write**)
 
-### LI-19: Open in LinkedIn
-**Action:** none
+1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
-1. In a Bento thread, use Open in LinkedIn.
-
-**Pass when:** LinkedIn opens on that exact conversation.
-
-### LI-20: Controls are honest
-**Action:** none
-
-1. Hover every toolbar button on a LinkedIn thread.
-
-**Pass when:** Every control either works or is greyed out with a reason LinkedIn has no such thing (labels, mute where unsupported).
-
-### LI-21: Focused and Other inbox
-**Action:** read
-
-1. Compare a conversation in LinkedIn's Other tab with Bento.
-
-**Pass when:** Bento keeps the Focused/Other split visible (a chip or view) and doesn't drop Other conversations.
-
-### LI-22: Attachments, links and posts shown honestly
-**Action:** open_attachments
-
-1. Open a conversation with a shared post, a file and a link.
-
-**Pass when:** Each shows as a clear placeholder with its name in the right place; nothing broken or blank.
-
-### LI-23: Connection requests and system notes
-**Action:** read
-
-1. Open a conversation that starts with a connection note or a LinkedIn system line.
-
-**Pass when:** They show as what they are, never as a message from a person and never as unread noise.
-
-### LI-24: Names and text never logged
-**Action:** none
-
-1. After a session, read Bento's server log and the extension's diagnostics.
-
-**Pass when:** No message text or names appear anywhere; diagnostics are counts and codes only.
-
-### LI-25: Delete a conversation (**write**)
-**Action:** delete
-
-1. Get the owner's OK for this run first; without it, mark the case n/a. Use a throwaway conversation.
-2. Delete it from Bento.
-
-**Pass when:** Bento asks first; after you confirm, it's gone from LinkedIn.
+**Pass when:** LinkedIn records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where LinkedIn can't.

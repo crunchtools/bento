@@ -74,7 +74,7 @@ the page drives its own control → report. No source name on the path.
 | `W/app-settings.js`, `app-settings-detail.js` (edit) | Sources health panel; driver + URL + pattern on the account detail; controls | D2 |
 | `W/app.js`, `app-compose.js`, `app-thread.js`, `app-inbox.js` (edit) | Capability lookups replace source-name tests | D3 |
 | `docs/manual-qa/*.md`, `README.md`, `docs/adding-a-source.md` (new) | Action tags, scoring formula, how to add a source | D1, D2 |
-| `tests/test_sources.py`, `tests/test_source_health.py`, `tests/test_manual_qa_tags.py`, `tests/js/drivers.test.js`, `tests/js/health.test.js` (new) + edits to existing suites | No live calls; fakes for tabs, pages, store | C7 |
+| `tests/test_sources.py`, `tests/test_source_health.py`, `tests/test_manual_qa_docs.py`, `tests/js/drivers.test.js`, `tests/js/health.test.js` (new) + edits to existing suites | No live calls; fakes for tabs, pages, store | C7 |
 
 ## 3. Data and interfaces
 
@@ -386,11 +386,28 @@ DOM harnesses in `tests/js/*-page.test.js`; a fake `chrome` for
 | UI reflects declarations, no source-name tests | `tests/js/app.test.js`: `bentoCapability` cases; a grep test that `W/app*.js` no longer contains `=== "messenger"`-style source literals in control logic (allow-list for display strings) |
 | Server refuses `n/a`, applies `bento` | existing `tests/test_messenger_actions.py`, `test_undo.py`, `test_drafts.py` unchanged and green after S11 and S15; `tests/test_sources.py`: every descriptor covers every catalogue action |
 | Bento-local labels on Messenger/LinkedIn | `tests/test_labels.py`: apply/remove on a `messenger:` thread; nav counts |
-| QA tags and scoring | `tests/test_manual_qa_tags.py`: every case has one `Action:` from the catalogue; every `native`/`bento` cell has a case or is in the test's named-gap list; README states the formula |
+| Manual QA docs well-formed | `tests/test_manual_qa_docs.py`: each platform file carries exactly `B1`–`B10` and `E1`–`E9` and no other cases; `FRAMEWORK.md` states the Basic 10/10 bar; `conventions.md` points at `FRAMEWORK.md` |
+| Property checks (§6.1) | the eight invariants below, each an automated test rather than a manual QA case |
 | Sixth source with no core change | `tests/test_sources.py::test_register_fake_source`, `tests/js/drivers.test.js` with an added entry; the PR diff touches only `tests/` and `docs/` |
 | Send guards intact | `tests/test_drafts.py`: the Slack, LinkedIn and new Messages refusals, same strings |
 | New message via picker resolves to one conversation | `tests/test_webserver.py`: `/api/recipients` lists known conversations only; a Slack/Messages compose without a resolved `thread_id` is 400; `tests/js/compose.test.js`: Send disabled with zero or several matches, enabled with one |
 | Slack/LinkedIn attachments shown, nothing logged | `tests/js/slack.test.js`, `tests/js/linkedin-page.test.js`: a fixture with a file yields a `photos`/media ref through `enrichPhotos`; diag carries counts only |
+
+### 6.1 Property checks (automated, not manual cases)
+
+The invariants a manual run used to assert by hand are automated tests, so every
+build enforces them and a QA run is left to the click-and-see cases:
+
+| Property | Test |
+|---|---|
+| No misfiles or duplicates | `tests/js/dedup.test.js`: `rowSignature`/`seenKey` keep each message in one conversation; a cross-conversation fixture never collides |
+| Message text never logged | `tests/test_source_health.py`, `tests/js/drivers.test.js`: `last_error` and diags carry fixed phrases and counts only |
+| Controls are honest | `tests/test_webserver.py`: every control either acts or returns 409 with the descriptor's reason; none silently no-ops |
+| A failed send says so | `tests/js/background.test.js`: a send the tab can't complete resolves to `not_sent` with retry, never a Sending that spins forever |
+| Pairing never broken | `tests/test_undo.py`, `tests/test_messenger_actions.py`: an action and its opposite round-trip (the mirror set stays paired) |
+| Survives reload | `tests/js/background.test.js`: after a simulated extension reload, `tendTabs` resumes and nothing re-ingests |
+| List complete and ordered | `tests/js/*-page.test.js`: the scraped conversation list is complete, newest-first, with real times — no batch shares one placeholder |
+| Undo honours the 5-second delay | `tests/test_undo.py`: a sent action holds for the five-second window and cancels cleanly within it |
 
 ## 7. Risks and alternatives
 
@@ -595,34 +612,55 @@ Phase C, last.
   `S/sources/messenger.py`, `S/sources/linkedin.py` (`label: bento`; the UI
   follows from S10), `S/store/labels.py` if any source filter exists in nav
   counts, `tests/test_labels.py`. **S**
-- **S13 — QA tags and scoring.** *Files:*
-  `docs/manual-qa/{gmail,slack,messages,messenger,linkedin}.md` (one `Action:`
-  line per case from the map below), `docs/manual-qa/README.md` (Basic % /
-  Enhanced % = passed ÷ (passed + failed) over cases whose action the driver
-  declares `native` or `bento`; `n/a` cells excluded; the weighted score stays),
-  `tests/test_manual_qa_tags.py`. *Done when:* every case tagged; every declared
-  cell has a case or is in the test's named-gap list. **M** (docs)
-
-  Case → action map (LinkedIn from titles; verify while tagging):
-  read GL-01; GM-01, 04, 05, 11, 12; SL-01, 05, 06, 10, 11, 12, 14; MS-01, 07,
-  08, 10, 12, 15; LI-01, 02, 05, 10, 14 · mark read/unread GL-11, GM-15, SL-17,
-  MS-13, LI-13 · archive GL-05, GM-14, SL-21, MS-14, LI-12; unarchive GL-24 ·
-  label GL-13 · new message GL-03, GM-03, SL-04, MS-03, LI-04 · reply GL-02,
-  GM-02, GM-08, SL-02, SL-03, MS-02, MS-04, LI-03, LI-07 · react GM-09, GM-10,
-  SL-08, SL-09, MS-05, MS-06, MS-11, LI-08, LI-09 · open attachments GL-18,
-  GM-24, SL-22, LI-22 · spam GL-21, MS-25 · delete GL-10, GM-25, MS-24, LI-25 ·
-  snooze GL-20. Gaps the test will name at first: unarchive on four drivers,
-  label on four, mark unread separately from read, Messenger attachments, mute
-  everywhere.
+- **S13 — Manual QA to Basic and Enhanced** (docs; lane D, no code). *Files:*
+  `docs/manual-qa/{gmail,slack,messages,messenger,linkedin}.md` rebuilt to the ten
+  Basic (`B1`–`B10`) and nine Enhanced (`E1`–`E9`) cases — one short click-and-see
+  script each, identical across all five files with only the platform's observable
+  result differing; `docs/manual-qa/FRAMEWORK.md` (new; the single source for the
+  cases, the unified-path rule, how a run is driven through Claude in Chrome, how a
+  run is recorded under `docs/manual-qa/runs/YYYY-MM-DD-<platform>.md`, and the
+  Basic %/Enhanced % scoring with Basic supported only at 10 of 10);
+  `docs/manual-qa/README.md` (index pointing at `FRAMEWORK.md`);
+  `.specify/memory/conventions.md` (a "Manual QA: Basic and Enhanced" section
+  pointing at `FRAMEWORK.md`). All other cases deleted. *Done when:* every platform
+  file carries exactly `B1`–`B10` and `E1`–`E9`; the bar and scoring live in
+  `FRAMEWORK.md`. **M** (docs)
+- **S13-test — Manual QA conformance** (lane D). *Files:*
+  `tests/test_manual_qa_docs.py`. *Done when:* each platform file has exactly the
+  nineteen case ids `B1`–`B10` and `E1`–`E9` and no others; `FRAMEWORK.md` states
+  the 10/10 Basic bar; `conventions.md` points at `FRAMEWORK.md`. **S** Waits: S13.
 - **S14 — Attachment capture on Slack and LinkedIn** (settled: build; one PR each).
   Slack: file blocks from `E/slack-content.js:458-592` / `E/slack-api.js:510-511`
   through `Bento.enrichPhotos` (`E/common.js:142-177`) with a Slack CDN `cdn`
   regex, served by `/api/media`. LinkedIn: the drawn attachment `<img>`s in
   `E/linkedin-content.js:441-459` the same way. Each **M**.
 
+*The Basic gaps — the three Basic cases no driver fully covers yet. Each names its
+lane and its waits so no seat idles.*
+
+- **S19 — Platform phrase search (B9).** Reach the platform for messages older
+  than Bento's stored window and bring the match back into the thread. *Split so
+  lanes don't collide:* **S19-wkr** (lane B) owns the worker and driver plumbing —
+  a search request routed to the account's driver and its results merged into the
+  store without duplicating what Bento already holds; **S19-content** (lane D) owns
+  the per-driver content-script query against each platform's own search. *Files:*
+  B — `E/background.js`, `E/drivers.js`, the server search route,
+  `tests/js/background.test.js`; D — `E/{content,slack-content,messages-content,
+  messenger-content,linkedin-content}.js`, `tests/js/*-page.test.js`. **M** each.
+  Waits: S19-wkr on S7; S19-content on S19-wkr **and** S4b-ext.
+- **S20 — Forward and quote-reply on the chat platforms (B6)** (lane D). A reply
+  that targets one message (quote-reply; a thread reply on Slack) and a forward to
+  another conversation, on Slack, Messages, Messenger and LinkedIn. *Files:*
+  `E/{slack,messages,messenger,linkedin}-content.js`, `E/linkedin-actions.js`,
+  `tests/js/*-page.test.js`. **M** Waits: S2 (the `BENTO_BATCH` forward block in
+  B's `E/background.js`) **and** S4b-ext.
+- **S21 — Gmail reactions (B7)** (lane D). Add react / change / remove on Gmail to
+  match the other drivers. *Files:* `E/content.js`, `tests/js/*-page.test.js`.
+  **S** Waits: S4b-ext.
+
 ---
 
-**Launch cut.** Everything above this line — S1 through S14, S3b included — is
+**Launch cut.** Everything above this line — S1 through S21, S3b included — is
 the launch. It is what makes Bento trustworthy (no wrong send, no misfiled
 message, stale shown) and 100 % Basic on all five platforms. Phase C below is
 the decoupling that lets a sixth source land without touching the core; it ships
@@ -664,7 +702,9 @@ after launch.
 
 **Parallelism.** S1 ∥ S2. S3 after S1; S3b after S3. S4a → S4b → S5; S6 after
 S4b. S7 after S1+S2; S8 ∥ S9a after S7; S9b after S4a, S5 and S7. S10 and S11
-after S1; S12 after S10+S11; S13 after S1; S14 after S7. Launch after S14. S15
+after S1; S12 after S10+S11; S13 after S1; S13-test after S13; S14 after S7.
+S19-wkr after S7; S19-content after S19-wkr and S4b-ext; S20 after S2 and
+S4b-ext; S21 after S4b-ext. Launch after S14, S19-content, S20 and S21. S15
 after S11; S16 any time; S17a/b after S2 and S5; S18 last.
 
 ### 8.1 Parallel schedule — four lanes
@@ -679,11 +719,11 @@ lane and has no dependencies.
 | Lane | Owns | Order (waits on) |
 |---|---|---|
 | **A — contract, sends, actions** (server) | `S/sources/*`, `S/store/drafts.py`, `S/store/actions.py`, `S/store/labels.py`, `S/webserver/_threads.py`; first editor of `W/app.js`, `W/app-compose.js` | **S1** → S3 → S3b → S11 → S12 (waits S10 in C) → *launch* → S15 → S18 (waits every other lane done) |
-| **B — worker and tabs** (extension) | `E/background.js`, `E/drivers.js`, `E/tabpick.js`, `E/slack-api.js`; `tests/js/background.test.js`, `drivers.test.js`, `tabpick.test.js` | **S2** → S7-ext (waits S7-srv in C) → S5 (waits S4a in C, S4b-ext in D) → S6 (waits S5; S4a and S7-srv in C for the `_migrate` order) → S9b-ext (waits S9b-srv in C) → *launch* → S17a → S17b |
+| **B — worker and tabs** (extension) | `E/background.js`, `E/drivers.js`, `E/tabpick.js`, `E/slack-api.js`; `tests/js/background.test.js`, `drivers.test.js`, `tabpick.test.js` | **S2** → S7-ext (waits S7-srv in C) → S5 (waits S4a in C, S4b-ext in D) → S6 (waits S5; S4a and S7-srv in C for the `_migrate` order) → S9b-ext (waits S9b-srv in C) → S19-wkr (B9 search plumbing; waits S7-srv in C) → *launch* → S17a → S17b |
 | **C — accounts, health, Settings** (server + web) | `S/store/_schema.py`, `S/store/base.py`, `S/store/accounts.py`, `S/store/health.py`, `S/webserver/_sources.py`, `_settings.py`, `_helpers.py`, `S/store/_constants.py`; `W/app-settings*.js`, `W/app-shell.js`; second editor of `W/app.js`, `W/app-compose.js` | **S4a** → S4b-ui → S7-srv (waits S1 in A) → S9b-srv → S9a → S10 (waits S1 and S3b in A) → *launch* |
-| **D — drivers and QA** (content scripts + docs) | `E/content.js`, `E/slack-content.js`, `E/messages-content.js`, `E/messenger-content.js`, `E/linkedin-content.js`, `E/linkedin-actions.js`, `E/common.js`; `tests/js/*-page.test.js`; `docs/manual-qa/*` | **S13-docs** (tag the 124 cases; no code) → S4b-ext (waits S2 in B, S4a in C) → S8 → S14 (waits S1 in A; Slack then LinkedIn) → S13-test (waits S1 in A, S12 in A, S14) → *launch* → S16 |
+| **D — drivers and QA** (content scripts + docs) | `E/content.js`, `E/slack-content.js`, `E/messages-content.js`, `E/messenger-content.js`, `E/linkedin-content.js`, `E/linkedin-actions.js`, `E/common.js`; `tests/js/*-page.test.js`; `docs/manual-qa/*` | **S13** (rebuild the five files to `B1`–`B10` + `E1`–`E9`, add `FRAMEWORK.md`; no code) → S4b-ext (waits S2 in B, S4a in C) → S21 (Gmail reactions; waits S4b-ext) → S20 (forward and quote-reply; waits S2 in B, S4b-ext) → S8 → S14 (waits S1 in A; Slack then LinkedIn) → S19-content (waits S19-wkr in B, S4b-ext) → S13-test (waits S13) → *launch* → S16 |
 
-**Wave 1 (start now, no waits):** A S1, B S2, C S4a, D S13-docs.
+**Wave 1 (start now, no waits):** A S1, B S2, C S4a, D S13.
 **Wave 2 (as soon as wave 1 merges):** A S3; B S7-ext once S7-srv is up, else
 start the `tendTabs` post against the §3.4 shape and merge after; C S4b-ui then
 S7-srv; D S4b-ext.
@@ -710,8 +750,12 @@ S7-srv; D S4b-ext.
 - S1 (A) → S14 (D): S14 flips `open_attachments` to `native` in
   `S/sources/slack.py` and `linkedin.py` (one line each; D's only edit in A's
   files, after A's S3b has merged so the files are quiet).
-- S1, S12 (A) and S14 (D) → S13-test (D): the conformance test reads the final
-  declarations.
+- S13 (D) → S13-test (D): the conformance test reads the rebuilt platform files,
+  so it waits only on the docs, not on any code step.
+- S2 (B) → S20 (D): forward reuses the `BENTO_BATCH` forward block in B's
+  `E/background.js`; S4b-ext (D) → S20, S21 (D): both follow D's own content-script
+  refactor. S19-wkr (B) → S19-content (D): the content query answers the worker's
+  search request, so B's half merges first.
 - S10 (C) → S12 (A): the UI must read `label` from the declaration before A
   flips Messenger/LinkedIn to `bento`, or the grey-out and the server disagree
   for a release.

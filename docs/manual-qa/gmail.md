@@ -1,197 +1,130 @@
 # Manual QA: Gmail
 
-25 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
-
-Cases marked **write** send something or change something in the account.
+The Gmail scripts for the Basic and Enhanced QA cases. The bar, how a run is
+done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README](README.md) first.
 
 ## Before you start
 
-- Send only to yourself. Every write case uses mail you sent yourself, except GL-21, which uses a mail that is already junk.
-- GL-08 also needs a second address you own.
-- Cover both accounts, work and personal, and note which one each verdict came from. Write "work" or "personal", never the address.
-- Delete moves mail to Trash. Never empty Trash.
+- Every write case goes to your own Gmail conversation only.
+- Delete (E4) and Report spam (E9) can't be undone — get the owner's OK, and run them last.
+- Reload the Bento extension so Chrome runs the build under test, and note both versions.
 
-## Core (weight 5): every day, data at stake
+## Basic
 
-### GL-01: New mail arrives in the right account (**write**)
-**Action:** read
+### B1: A new message arrives
 
-1. Send yourself one mail to the work account and one to the personal account.
-2. Watch Bento's inbox.
+1. Have a new message arrive in a conversation (send yourself one).
 
-**Pass when:** Within a minute each appears once, under its own account, unread, with the right sender and time.
+**Pass when:** within a minute it appears once in Bento's inbox under the right conversation, unread, with the right sender and time, matching Gmail.
 
-### GL-02: Reply (**write**)
-**Action:** reply
+### B2: Read/unread (**write**)
 
-1. Open a mail you sent yourself in Bento.
-2. Reply, write a body, and Send.
+1. Mark a conversation read in Bento, then mark it unread again.
 
-**Pass when:** Gmail sends one reply in that thread with the whole body; no 'body did not land in the compose' error.
+**Pass when:** each change shows in Bento at once and in Gmail within seconds.
 
-### GL-03: Compose a new mail to yourself (**write**)
-**Action:** new_message
+### B3: Archive/unarchive (**write**)
 
-1. Press Compose, pick an account, address it to yourself, write a subject and body, Send.
+1. Archive a conversation in Bento, then bring it back.
 
-**Pass when:** It arrives once in that account's inbox from the right sender, with the subject and body intact.
+**Pass when:** it leaves the inbox and returns in Bento, and the same change shows in Gmail.
 
-### GL-04: No misfiles across accounts
-**Action:** read
+### B4: Label/unlabel (**write**)
 
-1. Use both accounts for 30 minutes.
-2. Compare several threads in Bento with Gmail.
+1. Add a label to a conversation in Bento, then remove it (Bento's own labels where Gmail has none).
 
-**Pass when:** Every mail sits in its own account and thread, once. Nothing from the work account shows under personal or the reverse.
+**Pass when:** the label appears then clears in Bento; where Gmail has labels, the change shows there too.
 
-### GL-05: Archive (**write**)
-**Action:** archive
+### B5: New message from scratch (**write**)
 
-1. Archive a mail you sent yourself, from Bento.
+1. Start a new message in Bento, pick a conversation you already have, write a body, and send.
 
-**Pass when:** It leaves the inbox in Gmail and Bento within a minute and is findable in All Mail.
+**Pass when:** it sends to exactly that conversation and arrives once in Bento and in Gmail.
 
-### GL-06: Unread counts match
-**Action:** read
+### B6: Reply, Reply all, and Forward (**write**)
 
-1. Compare each account's unread count in Bento with Gmail's.
+1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).
+2. Reply all: on Gmail use Reply all; on a chat platform send a normal message into the conversation, which already reaches everyone.
+3. Forward a message to another conversation.
 
-**Pass when:** The counts match within a minute of any change.
+**Pass when:** each send lands once in the right conversation in Bento and in Gmail, carrying the original content where forwarded.
 
-### GL-07: A failed send says so and keeps the draft (**write**)
-**Action:** reply
+### B7: React (add, change, remove) (**write**)
 
-1. Send to yourself while Gmail can't take it (for example, with the account's Gmail tab closed long enough to time out).
+1. React to a message in Bento, change it to a different emoji, then remove it.
 
-**Pass when:** Bento marks it Not sent with Retry, Edit and Dismiss, and the draft is still there to resume; nothing claims it sent.
+**Pass when:** the reaction appears, changes, then clears on that message in Bento at once and in Gmail within seconds.
 
-## Important (weight 3)
+### B8: Open an attachment (**write**)
 
-### GL-08: Reply all (**write**)
-**Action:** reply
+1. Send yourself a message with an attachment, and open it in Bento.
 
-1. On a mail to you and one other address you own, use Reply all.
+**Pass when:** Bento shows the attachment by name and opens or downloads it; Gmail shows the same attachment.
 
-**Pass when:** Every original recipient is on the reply, the thread stays the same, and it sends once.
+### B9: Search for a phrase
 
-### GL-09: Forward (**write**)
-**Action:** reply
+1. Search Bento for an exact multi-word phrase from a Gmail message older than Bento's stored window (14-90 days).
 
-1. Forward a mail you sent yourself, to yourself.
+**Pass when:** Bento passes the phrase to Gmail, brings that older message back, and you can open it and reply.
 
-**Pass when:** It arrives as a forward with the original quoted and any attachments carried.
+### B10: Open in the platform
 
-### GL-10: Delete to Trash (**write**)
-**Action:** delete
+1. On a conversation in Bento, use Open in Gmail.
 
-1. Delete a self-sent mail from Bento.
+**Pass when:** Gmail opens that exact conversation, in the right account.
 
-**Pass when:** It moves to Trash in Gmail and Bento; nothing is permanently deleted.
+## Enhanced
 
-### GL-11: Mark read and unread (**write**)
-**Action:** mark_read
+### E1: Send an attachment (**write**)
 
-1. Mark a self-sent thread unread from Bento, then read.
+1. Compose or reply in Bento, attach a file, and send to yourself.
 
-**Pass when:** Gmail shows it unread, then read, within a minute each.
+**Pass when:** the message arrives with the attachment in Bento and in Gmail; or Bento greys attachment-send with a reason where Gmail can't.
 
-### GL-12: Star and unstar (**write**)
-**Action:** label
+### E2: Star/unstar (Gmail) (**write**)
 
-1. Star a self-sent thread from Bento, then unstar it.
+1. Star a conversation in Bento, then unstar it.
 
-**Pass when:** The star appears and clears in Gmail within a minute.
+**Pass when:** the star appears then clears in Bento and the platform; where the platform has no stars, Bento greys it with a reason.
 
-### GL-13: Apply and remove a label (**write**)
-**Action:** label
+### E3: Save a draft (Gmail) (**write**)
 
-1. Add a label to a self-sent thread from Bento, then remove it.
+1. Start a reply or message in Bento, leave without sending, and come back to it.
 
-**Pass when:** Gmail shows the label, then drops it; the thread stays in place otherwise.
+**Pass when:** the draft is saved and resumes with its text; where the platform has no drafts, Bento greys it with a reason.
 
-### GL-14: Threads grouped right
-**Action:** read
+### E4: Delete (**write**)
 
-1. Open a long thread with replies from several people.
+1. Get the owner's OK first. Delete a throwaway conversation or message in Bento.
 
-**Pass when:** All replies sit in one thread in order, matching Gmail's conversation view; unrelated mails with the same subject aren't merged.
+**Pass when:** Bento asks first; after you confirm it is gone in Bento and in Gmail (to Trash where Gmail has one); or Bento greys Delete with a reason where Gmail can't.
 
-### GL-15: Drafts save and resume (**write**)
-**Action:** reply
+### E5: Unsend (**write**)
 
-1. Start a reply in Bento to a mail you sent yourself, close it, reopen it from Drafts.
-2. Discard the draft when you're done.
+1. Send yourself a message, then unsend it from Bento.
 
-**Pass when:** The draft comes back with its body, recipients and thread, and Gmail shows the same draft.
+**Pass when:** the message is withdrawn in Bento and in Gmail; or Bento greys Unsend with a reason where Gmail can't.
 
-### GL-16: Survives an extension reload
-**Action:** read
+### E6: Edit a sent message (**write**)
 
-1. Reload the Bento extension, then keep using Bento and Gmail.
+1. Send yourself a message, then edit its text from Bento.
 
-**Pass when:** New mail keeps arriving, sends work, and nothing is duplicated.
+**Pass when:** the edited text shows in Bento and in Gmail; or Bento greys Edit with a reason where Gmail can't.
 
-### GL-17: Search
-**Action:** read
+### E7: Mute (**write**)
 
-1. Search Bento for a sender and a subject word you know exist.
+1. Mute a conversation in Bento, then unmute it.
 
-**Pass when:** The matching threads come back from the right accounts.
+**Pass when:** the muted state shows in Bento and in Gmail; or Bento greys Mute with a reason where Gmail can't.
 
-## Edge cases (weight 1)
+### E8: Snooze (**write**)
 
-### GL-18: Attachments shown
-**Action:** open_attachments
+1. Snooze a conversation in Bento for a short time and let it return.
 
-1. Open a mail with a PDF and an image.
+**Pass when:** it leaves the inbox and comes back when due in Bento (Bento-local on most platforms, native on Gmail).
 
-**Pass when:** Each attachment shows with its name and opens or downloads correctly.
+### E9: Report spam (**write**)
 
-### GL-19: Open in Gmail
-**Action:** none
+1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
-1. In a Bento thread, use Open in Gmail.
-
-**Pass when:** Gmail opens on that exact thread in the right account.
-
-### GL-20: Snooze (**write**)
-**Action:** snooze
-
-1. Snooze a self-sent mail for a short time from Bento.
-
-**Pass when:** It leaves the inbox and returns when due, in both Bento and Gmail.
-
-### GL-21: Report spam (**write**)
-**Action:** spam
-
-1. Pick a mail that is plainly junk and mark it as spam from Bento.
-
-**Pass when:** It moves to Spam in Gmail and Bento's Spam view, and leaves the inbox.
-
-### GL-22: Categories and tabs
-**Action:** read
-
-1. Compare Bento's Primary, Promotions and Updates with Gmail's tabs.
-
-**Pass when:** Each mail sits in the same tab as in Gmail.
-
-### GL-23: Controls are honest
-**Action:** none
-
-1. Hover every toolbar button on a Gmail thread.
-
-**Pass when:** Every control works; anything not wired (for example Add to tasks) is greyed out with a reason.
-
-### GL-24: Undo after archive or delete (**write**)
-**Action:** unarchive
-
-1. Archive a self-sent mail from Bento and press Undo on the toast.
-
-**Pass when:** It returns to the inbox in Gmail and Bento.
-
-### GL-25: Message text and addresses never logged
-**Action:** none
-
-1. After a session, read Bento's server log and the extension's diagnostics.
-
-**Pass when:** No message text or email addresses appear anywhere; diagnostics are counts and codes only.
+**Pass when:** Gmail records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Gmail can't.
