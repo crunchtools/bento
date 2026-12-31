@@ -1500,3 +1500,54 @@ test("flow 19: a unified Starred under All inboxes lists starred threads across 
     page.locator("li.bento-thread").filter({ hasText: starredSubject }),
   ).toHaveCount(1);
 });
+
+// Platform phrase search (a2871): searching a phrase submits a per-account search to every source that can
+// search its own web history, shows a per-source "searching…" status, and folds an older hit in once that
+// source reports. The test plays the extension worker: it ingests the older Slack hit and reports every
+// submitted account done, so the strip settles and the merged hit appears. LAST, because the ingest adds a
+// conversation; it is dated by its own id and found only by a UNIQUE token, so it never disturbs the counts
+// above. Keyed on source-UNIQUE text ("Slack"), never a shared chip, per the seed-ripple gotcha.
+test("flow 25: an exact-phrase search runs on each source and merges an older hit when it reports", async ({ page }) => {
+  const PHRASE = "Zebraphrase"; // not in the seed -> the stored search starts empty, so the merge is unmistakable
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const api = (path, body) => page.evaluate(([to, data]) => fetch(to, data && {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  }).then((res) => res.json()), [path, body]);
+  const status = () => page.evaluate((q) => fetch("/api/search/status?q=" + encodeURIComponent(q))
+    .then((r) => r.json()), PHRASE);
+
+  await openList(page);
+  await page.fill("#search-input", PHRASE);
+  await page.press("#search-input", "Enter");
+
+  // The per-source strip shows Slack (a source whose history Bento can search) spinning. Descriptor label,
+  // not a source name; a shared chip like "DM" would collide with other seeded rows, so key on "Slack".
+  await expect(page.locator(".bento-search-strip__row--running", { hasText: "Searching Slack" })).toHaveCount(1);
+  // Nothing older yet: the stored search found no match for the unique phrase.
+  await expect(page.locator("li.bento-thread")).toHaveCount(0);
+
+  // Play the worker. Ingest Slack's older hit first (independent of the park), then report every submitted
+  // account done. A report for an account the server never saw queued is ignored, and the app fires its
+  // per-account POSTs together, so this reports each account as it shows up and loops until the server
+  // calls the whole phrase done -- robust to a submission that lands a beat late (and to the seed's count).
+  const ingest = await page.request.post("/api/ingest?v=" + v, { data: { account: "slack", source: "slack", messages: [{
+    source_message_id: "1700000000.000100", source_thread_id: "DZEBRA", from_name: "Robin", from_address: "", to: "Robin",
+    subject: PHRASE + " — found deep in Slack history", body_text: PHRASE + " older match", chip: "DM",
+    ts: 1_700_000_000 }] } });
+  expect((await ingest.json()).stored).toBe(1);
+  await expect.poll(async () => {
+    const s = await status();
+    for (const a of s.accounts) {
+      if (a.state !== "done") {
+        await api("/api/search/report?v=" + v, { account: a.account, query: PHRASE, found: a.account === "slack" ? 1 : 0, done: true });
+      }
+    }
+    return s.accounts.length > 0 && (await status()).done;
+  }).toBe(true);
+
+  // The poll re-fetches the stored search, so the older Slack hit merges into the list; and the Slack strip
+  // row settles to done with its one hit. Both prove the fold-in + the clear end state.
+  await expect(page.locator("li.bento-thread", { hasText: PHRASE })).toHaveCount(1, { timeout: 30_000 });
+  await expect(page.locator(".bento-search-strip__row--done", { hasText: "Slack · 1 found" })).toHaveCount(1, { timeout: 30_000 });
+  await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0);
+});

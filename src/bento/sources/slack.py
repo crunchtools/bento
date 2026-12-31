@@ -52,6 +52,7 @@ SLACK = SourceDescriptor(
         open_backoff_s=5 * 60,
     ),
     health_cadence_s=30 * 60,
+    has_search=True,  # Slack's own search.messages serves the platform phrase search
     mirror_setting=None,
     mirror_actions=(),  # read/unread queue inline when they changed something
     archive_is_local=True,

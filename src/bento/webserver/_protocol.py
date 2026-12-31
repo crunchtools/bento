@@ -52,6 +52,7 @@ class _AppState:
     _drain_on_connect: bool
     _sweep_requested: dict[str, object] | None
     _search_requested: dict[str, set[str]]
+    _search_status: dict[str, dict[str, dict[str, object]]]
     _messages_open_requested: str
     _pending_controls: dict[str, dict[str, object]]
     _ext_versions_seen: dict[str, str]
@@ -278,6 +279,8 @@ class _AppMethods(Protocol):
     def _search_pending_accounts(self) -> Response: ...
 
     def _search_report(self, origin: str | None, body: bytes) -> Response: ...
+
+    def _search_status_view(self, query: dict[str, list[str]]) -> Response: ...
 
     def _actions_report(self, origin: str | None, body: bytes) -> Response: ...
 

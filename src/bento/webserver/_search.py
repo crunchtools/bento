@@ -36,6 +36,10 @@ _MAX_QUERY_LEN = 256
 _MAX_PENDING_PER_ACCOUNT = 50
 _MAX_PENDING_ACCOUNTS = 1000
 
+#: Bound the transient per-query progress map, oldest query evicted first. The web UI polls the status
+#: of its current query only, so a handful is plenty; a restart drops it and the UI re-polls.
+_MAX_STATUS_QUERIES = 100
+
 
 class SearchMixin(_Base):
     """Source-nameless phrase search: submit into the in-memory park, hand out to the worker, report."""
@@ -69,8 +73,31 @@ class SearchMixin(_Base):
         if query not in bucket and over:
             return _json(200, {"queued": False}, origin)
         self._search_requested.setdefault(account, set()).add(query)
+        self._note_search(query, account, "queued")
         self._sync.poke()
         return _json(200, {"queued": True}, origin)
+
+    def _note_search(self, query: str, account: str, state: str, found: int = 0) -> None:
+        """Record where this account's search of ``query`` stands, for the status view. ``queued`` on
+        submit, ``running`` when handed to the worker, ``done`` on the worker's report. Bounded: the
+        oldest query is evicted once the map is full (it is transient progress, not a store)."""
+        bucket = self._search_status.setdefault(query, {})
+        was_present = account in bucket
+        bucket[account] = {"state": state, "found": found}
+        if not was_present:
+            while len(self._search_status) > _MAX_STATUS_QUERIES:
+                self._search_status.pop(next(iter(self._search_status)))
+
+    def _mark_search(self, query: str, account: str, state: str, found: int | None = None) -> None:
+        """Advance an account already tracked for ``query`` to ``state`` (and record ``found``), or do
+        nothing when it is untracked -- a report whose submit the server never saw (e.g. before a
+        restart) must not conjure a status row."""
+        bucket = self._search_status.get(query)
+        if not bucket or account not in bucket:
+            return
+        bucket[account]["state"] = state
+        if found is not None:
+            bucket[account]["found"] = found
 
     def _search_pending_accounts(self) -> Response:
         """GET /api/search/pending-accounts: the accounts with a pending phrase search, so the
@@ -85,10 +112,34 @@ class SearchMixin(_Base):
         if not account:
             return _json(400, {"error": "account is required"})
         queries = self._search_requested.pop(account, set())
+        for q in queries:
+            self._mark_search(q, account, "running")
         return _json(200, {"searches": [{"query": q} for q in sorted(queries)]})
 
     def _search_report(self, origin: str | None, body: bytes) -> Response:
-        """POST /api/search/report: ``{account, query, found, done}`` -- an acknowledgement only. The
-        results are ingested separately via /api/ingest, so there is nothing to persist or log here."""
+        """POST /api/search/report: ``{account, query, found, done}``. The results are ingested
+        separately via /api/ingest, so nothing is persisted or logged here; a ``done`` report only
+        advances the in-memory status so the web UI can show this source finished and how many it found."""
         parsed = _json_object_body(body, origin)
-        return parsed if isinstance(parsed, Response) else _json(200, {"ok": True}, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        account = parsed.get("account")
+        query = parsed.get("query")
+        found = parsed.get("found")
+        if parsed.get("done") and isinstance(account, str) and isinstance(query, str):
+            count = found if isinstance(found, int) and not isinstance(found, bool) else 0
+            self._mark_search(query, account, "done", count)
+        return _json(200, {"ok": True}, origin)
+
+    def _search_status_view(self, query: dict[str, list[str]]) -> Response:
+        """GET /api/search/status?q=PHRASE: how each account's platform search of this exact phrase stands,
+        so the web UI shows a per-source "searching…" state and a clear end. ``done`` is true once every
+        account submitted for the phrase has reported (and trivially when none was, so the UI stops waiting)."""
+        q = _str_param(query, "q", "")
+        bucket = self._search_status.get(q, {})
+        accounts = [
+            {"account": account, "state": status["state"], "found": status["found"]}
+            for account, status in sorted(bucket.items())
+        ]
+        done = all(status["state"] == "done" for status in bucket.values())
+        return _json(200, {"accounts": accounts, "done": done})

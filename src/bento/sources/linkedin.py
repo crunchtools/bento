@@ -61,6 +61,7 @@ LINKEDIN = SourceDescriptor(
         open_backoff_s=5 * 60,
     ),
     health_cadence_s=30 * 60,
+    has_search=True,  # LinkedIn messaging's own search UI serves the platform phrase search
     mirror_setting=None,  # LinkedIn's native mirror is always live, no flag
     mirror_actions=("archive", "unarchive", "mute", "unmute", "delete"),
     archive_is_local=True,

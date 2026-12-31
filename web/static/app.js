@@ -47,6 +47,112 @@ function bentoReactionSet(source) {
   return (descriptor && descriptor.reaction_set) || "";
 }
 
+// --- Platform phrase search (a2871) -------------------------------------------
+// When Scott searches an exact phrase, the stored-mail hits show at once (/api/threads?q=), and in
+// parallel Bento asks every account whose SOURCE can search its own web history to run the same phrase
+// and fold older hits in as each reports. The "which accounts" and "how it is labelled" decisions are
+// descriptor-driven -- never a source name -- so a new searchable source lights up with no app change.
+
+// The enabled, approved accounts whose source declares a web history search Bento can drive
+// (``descriptor.search``). Pure; fails closed when the declarations never loaded (no descriptor ->
+// not searchable), so an offline app simply submits no platform search and keeps stored-hit search.
+function bentoSearchableAccounts(accounts, sources) {
+  const map = sources || {};
+  return (accounts || []).filter(function (a) {
+    if (!a || !a.enabled || !a.address || !a.kind) return false;
+    const descriptor = map[a.kind];
+    return !!(descriptor && descriptor.search);
+  });
+}
+
+// The per-source "searching…" strip model from a /api/search/status payload. ONE row per SOURCE (its
+// descriptor label), deduped across accounts of the same kind -- two Slack accounts show one "Slack"
+// row -- in the order the submitted set first names each kind. The ``submitted`` set fixes the row set
+// and its labels up front, so a source that never reports still has a row to settle at the deadline.
+// State folds the per-account states: "running" while any account is queued/running (or not yet in the
+// status payload), "done" once every account of that kind reported done, and "unreachable" once the
+// deadline passed without that -- a source stuck spinning is settled, not left forever. ``found`` sums
+// the hits each kind's accounts reported, so the end state can tell "older matches merged" from none.
+function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline) {
+  const map = sources || {};
+  const byAccount = {};
+  (((statusPayload || {}).accounts) || []).forEach(function (s) {
+    if (s && s.account) byAccount[s.account] = s;
+  });
+  const order = [];
+  const groups = {};
+  (submitted || []).forEach(function (a) {
+    if (!a || !a.kind) return;
+    if (!groups[a.kind]) { groups[a.kind] = []; order.push(a.kind); }
+    groups[a.kind].push(a);
+  });
+  return order.map(function (kind) {
+    const descriptor = map[kind] || {};
+    let allDone = true;
+    let found = 0;
+    groups[kind].forEach(function (a) {
+      const st = byAccount[a.address];
+      if (st) {
+        found += (typeof st.found === "number" ? st.found : 0);
+        if (st.state !== "done") allDone = false;
+      } else {
+        allDone = false; // not yet reported into the status payload -> still working
+      }
+    });
+    const state = allDone ? "done" : (atDeadline ? "unreachable" : "running");
+    return { kind: kind, label: descriptor.label || kind, state: state, found: found };
+  });
+}
+
+// Drive one platform search to completion, DOM-free so tests can cover the loop with injected deps. It
+// polls the status, re-fetches the stored threads each tick (so newly-ingested platform hits merge via
+// /api/threads?q=), repaints the strip, and STOPS on ``status.done``, on the deadline, or the moment a
+// newer search / clearSearch wins -- caught by ``currentSeq() !== seq`` so a stale loop never touches a
+// fresh view. ``opts`` injects: query, submitted, sources, seq, currentSeq, getStatus, refreshThreads,
+// renderStrip, sleep, now, intervalMs, deadlineMs. Returns once the loop settles.
+async function bentoRunPlatformSearch(opts) {
+  const start = opts.now();
+  // Park a platform search per account and WAIT for the submits to land before the first status poll, so a
+  // status read can't beat them, see an empty bucket, and stop on done:true before any source reports. Never
+  // HANG on a stalled submit, though: race the submits against submitWaitMs, so one request that never settles
+  // still lets the loop start and reach its own deadline (gatehouse r5111536126). A seq change while submitting
+  // abandons the search -- a stale loop must not poll a fresh view.
+  if (opts.submit) {
+    await Promise.race([
+      Promise.all((opts.submitted || []).map(opts.submit)),
+      opts.sleep(opts.submitWaitMs),
+    ]);
+    if (opts.currentSeq() !== opts.seq) return;
+  }
+  // Hits already folded into the list. We re-fetch /api/threads ONLY when this grows -- i.e. a source
+  // reported new older hits -- not every tick. That keeps the merge to when there is something to merge,
+  // so a phrase that turns up no platform hits fires no extra list fetch at all.
+  let mergedFound = 0;
+  // Paint the all-"searching" strip at once, before the first status round-trip, so the feedback is
+  // immediate the moment the searches are submitted.
+  opts.renderStrip(bentoSearchStripRows(opts.submitted, null, opts.sources, false), { done: false, atDeadline: false });
+  while (true) {
+    if (opts.currentSeq() !== opts.seq) return; // a newer search / clearSearch won -> abandon this loop
+    let status = null;
+    // A failed status REQUEST is not the same as a source that hasn't reported: warn so the strip settling to
+    // "couldn't reach" can be told from the status endpoint being down, then poll on (gatehouse r5111441312).
+    try { status = await opts.getStatus(opts.query); } catch (e) { console.warn("Bento: search status poll failed", e && e.name); status = null; }
+    if (opts.currentSeq() !== opts.seq) return;
+    const atDeadline = (opts.now() - start) >= opts.deadlineMs;
+    const rows = bentoSearchStripRows(opts.submitted, status, opts.sources, atDeadline);
+    const totalFound = rows.reduce(function (n, r) { return n + (r.found || 0); }, 0);
+    if (totalFound > mergedFound) {
+      mergedFound = totalFound;
+      await opts.refreshThreads(); // a source reported new older hits -> fold them in
+      if (opts.currentSeq() !== opts.seq) return;
+    }
+    const done = !!(status && status.done);
+    opts.renderStrip(rows, { done: done, atDeadline: atDeadline });
+    if (done || atDeadline) return;
+    await opts.sleep(opts.intervalMs);
+  }
+}
+
 // Whether a typed value is one emoji, mirroring the server's is_single_emoji (emoji.py) so the free input
 // rejects what the server would. A default-presentation emoji stands alone (✅, 😀, 🎉); a text-default
 // symbol counts only when it carries VS16 (➡️, ☀️), so bare arrows and symbols (→, ☀) fail. The server
@@ -507,6 +613,9 @@ if (typeof module !== "undefined" && module.exports) {
     capability: bentoCapability,
     reactionSet: bentoReactionSet,
     isSingleEmoji: bentoIsSingleEmoji,
+    searchableAccounts: bentoSearchableAccounts,
+    searchStripRows: bentoSearchStripRows,
+    runPlatformSearch: bentoRunPlatformSearch,
     // Tests load the declarations by hand (there is no app-shell fetch under node).
     _setSources: function (map) { BENTO_SOURCES = map || {}; },
     controlReason: bentoControlReason,

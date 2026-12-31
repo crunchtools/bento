@@ -26,6 +26,11 @@
 
 var MESSAGES_SNIPPET_LEN = 200;
 
+// A platform phrase search caps its read of Google Messages' own search results well below a full history so a
+// common phrase can't pull a huge slice; when the results fill to the cap "truncated" rides back so the worker
+// can tell Scott the hits are capped, not all of them. Mirrors content.js's GMAIL_SEARCH_MAX (a2865).
+var MESSAGES_SEARCH_MAX = 50;
+
 // The one fixed Messages account. The page does not expose Scott's own number (T1), and the pairing
 // session is never an identity, so every text files under this single account. Kept in step with
 // src/bento/models.py MESSAGES_ACCOUNT, which routes it to the personal summary provider, fail-closed.
@@ -1665,6 +1670,142 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
 
   Bento.start("messages", scrapeMessages, enrichPhotos);
 
+  // --- Platform phrase search (a2865): drive Google Messages' OWN search field in THIS already-open tab for
+  // Scott's EXACT phrase, read the results into message ingest rows for the "search" view (OLDER than the scrape
+  // holds; the server dedups), then clear the field and leave the tab as it began. READ-ONLY and to the letter
+  // of #46: it only focuses/types the search box and reads results -- it never opens a conversation, sends,
+  // reacts, archives, marks read/unread, reloads, or opens a second tab. A failure still answers (empty, with a
+  // short reason, NEVER the phrase) so the worker never waits out its timeout.
+
+  // The search-UI hooks. GUESSES at Google Messages' own search DOM, pending live QE (a2865), named like every
+  // other selector in this file: the control that reveals the field, the field itself, the per-message result
+  // rows, the result snippet, the no-results note, and the clear/close controls that return the list. Each is
+  // only READ from or typed into -- never actuated as a send/react/menu control.
+  var MESSAGES_SEARCH_OPEN_SEL = "[data-e2e-search-button],[data-e2e-open-search]"; // reveals the field when hidden
+  var MESSAGES_SEARCH_INPUT_SEL = "[data-e2e-search-box] input,[data-e2e-search-input],input[aria-label*='search' i]";
+  var MESSAGES_SEARCH_RESULT_SEL = "mws-search-message-result,[data-e2e-search-message-result]";
+  var MESSAGES_SEARCH_SNIPPET_SEL = "mws-search-message-snippet,.text-msg-content";
+  var MESSAGES_SEARCH_EMPTY_SEL = "[data-e2e-search-no-results],[data-e2e-no-results]";
+  var MESSAGES_SEARCH_CLEAR_SEL = "[data-e2e-search-clear],[aria-label*='clear search' i]";
+  var MESSAGES_SEARCH_CLOSE_SEL = "[data-e2e-close-search],[aria-label*='close search' i]";
+  var SEARCH_RESULTS_MS = 8 * 1000;  // the search has drawn its results (or its no-results note) by now
+  var SEARCH_SETTLE_MS = 400;        // a beat for the last live result to land before reading
+
+  // Put ``value`` into the search field: a plain <input> takes it on .value; a contenteditable field takes it
+  // through the page's own edit commands, only while this box really has the focus. Dispatches "input" so the
+  // client runs the query. Never presses Enter or any control.
+  function fillSearch(input, value) {
+    try { input.focus(); } catch (e) { void e; }
+    if ("value" in input) {
+      input.value = value;
+    } else if (takeFocus(input)) {
+      document.execCommand("selectAll", false, null);
+      document.execCommand("insertText", false, value);
+    }
+    try { input.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) { void e; }
+  }
+
+  // One message ingest row per drawn search result, built with bentoMsgMessageRow -- the SAME builder the
+  // open-conversation scrape uses -- so a searched-up older message is shaped exactly like a scraped one
+  // (source/source_message_id/source_thread_id/from/snippet/body_text/ts). Each result's conversation, direction,
+  // sender and exact time are READ from the result's own DOM, never guessed; a row the builder rejects (no text)
+  // is dropped. Capped at MESSAGES_SEARCH_MAX so a common phrase can't pull a huge slice of history; truncated
+  // when the rows fill the cap. A result that throws is counted out by bentoMsgCollect, never fatal. The phrase
+  // itself is never read back off the page -- only the results' own fields.
+  function scrapeSearchResults(nowDate) {
+    var items = document.querySelectorAll(MESSAGES_SEARCH_RESULT_SEL);
+    var rows = [];
+    bentoMsgCollect(items.length, function (i) {
+      if (rows.length >= MESSAGES_SEARCH_MAX) return null;
+      var item = items[i];
+      var a = q(item, "a[href]");
+      var cid = a ? bentoMsgConvIdFromHref(attr(a, "href")) : attr(item, "data-e2e-conversation");
+      var idEl = attr(item, "msg-id") ? item : q(item, "[data-e2e-message-id]") || q(item, "[msg-id]");
+      var rawId = (idEl && (attr(idEl, "msg-id") || attr(idEl, "data-e2e-message-id"))) || "";
+      var part = q(item, "mws-text-message-part");
+      var ariaLabel = (part && attr(part, "aria-label")) || attr(item, "aria-label") || "";
+      var outAttr = (attr(item, "is-outgoing") ||
+        attr(q(item, "[data-e2e-message-outgoing]"), "data-e2e-message-outgoing") || "").toLowerCase();
+      var outgoing = outAttr === "true" || bentoMsgAriaOutgoing(ariaLabel);
+      return bentoMsgMessageRow({
+        cid: cid,
+        body: text(q(item, MESSAGES_SEARCH_SNIPPET_SEL) || part),
+        outgoing: outgoing,
+        group: !!q(item, "mws-group-avatar"),
+        convName: itemName(item),
+        sender: outgoing ? "" : bentoMsgAriaSender(ariaLabel),
+        rawId: rawId,
+        index: i,
+        // the exact absolute time from the result's aria-label, else its rendered timestamp label
+        whenText: bentoMsgAriaWhen(ariaLabel) || whenText(item)
+      }, nowDate);
+    }, function (row) { rows.push(row); });
+    return { rows: rows, truncated: rows.length >= MESSAGES_SEARCH_MAX };
+  }
+
+  // Put the tab back as it was before the search: empty the search field so the live results clear and the
+  // conversation list returns, press the client's own clear/close control, and send Escape the way a user leaves
+  // search. READ-ONLY and best-effort -- it clears only the search box; it opens nothing, sends nothing, and never
+  // reloads. Resolves once the field is empty (or gone), so a search never leaves the tab mid-query.
+  function restoreSearch() {
+    var input = q(document, MESSAGES_SEARCH_INPUT_SEL);
+    // Press the client's OWN clear/close control first, while it is still shown (it hides once the box empties),
+    // then empty the field ourselves so the list returns either way.
+    var clear = q(document, MESSAGES_SEARCH_CLEAR_SEL) || q(document, MESSAGES_SEARCH_CLOSE_SEL);
+    if (clear) { try { clear.click(); } catch (e) { void e; } }
+    if (input) fillSearch(input, "");
+    pressEscape(); // dismiss the search overlay the way a user does; harmless when none is open
+    return waitFor(function () {
+      var box = q(document, MESSAGES_SEARCH_INPUT_SEL);
+      return !box || !("value" in box ? String(box.value || "") : text(box));
+    }, APPLY_ONE_TIMEOUT_MS);
+  }
+
+  // Drive the whole read-only search and ALWAYS restore the tab afterwards, whether the read finished or threw.
+  // ``query`` is the quoted exact-match string. Resolves { rows, truncated, error }.
+  function searchMessages(query) {
+    if (!q(document, MESSAGES_SEARCH_INPUT_SEL)) {
+      var opener = q(document, MESSAGES_SEARCH_OPEN_SEL);
+      if (opener) { try { opener.click(); } catch (e) { void e; } } // reveal the field; opens no conversation
+    }
+    var done = waitFor(function () { return q(document, MESSAGES_SEARCH_INPUT_SEL); }, APPLY_ONE_TIMEOUT_MS).then(function (input) {
+      if (!input) return { rows: [], truncated: false, error: "no search box" };
+      fillSearch(input, query);
+      // Wait for the client to draw its results (or its no-results note) for this query, then a beat for the last
+      // one to settle, then read what is drawn.
+      return waitFor(function () {
+        return q(document, MESSAGES_SEARCH_RESULT_SEL) || q(document, MESSAGES_SEARCH_EMPTY_SEL);
+      }, SEARCH_RESULTS_MS).then(function () {
+        return wait(SEARCH_SETTLE_MS).then(function () {
+          var out = scrapeSearchResults(new Date());
+          return { rows: out.rows, truncated: out.truncated, error: "" };
+        });
+      });
+    });
+    return done.then(
+      function (out) { return restoreSearch().then(function () { return out; }, function () { return out; }); },
+      function (err) { return restoreSearch().then(function () { throw err; }, function () { throw err; }); }
+    );
+  }
+
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_SEARCH") return undefined;
+    // Scott's EXACT phrase, embedded quotes stripped and wrapped once (so `say "hi" now` searches the single
+    // phrase "say hi now"), driven through Google Messages' own search box. An empty phrase gets a synchronous
+    // empty answer that never touches the page. Mirrors content.js's Gmail search quoting.
+    var phrase = String(message.query || "").replace(/"/g, "").trim();
+    if (!phrase) { try { sendResponse({ rows: [], truncated: false }); } catch (e) { void e; } return undefined; }
+    var query = '"' + phrase + '"';
+    searchMessages(query).then(function (r) {
+      try { sendResponse({ rows: r.rows, truncated: r.truncated, error: r.error || "" }); } catch (e) { void e; }
+    }, function (err) {
+      // the diagnostic, NEVER the phrase; still answer empty so the worker never hangs
+      console.warn("Bento: Google Messages search failed:", (err && err.code) || err);
+      try { sendResponse({ rows: [], truncated: false, error: String((err && err.code) || "search failed") }); } catch (e) { void e; }
+    });
+    return true; // async response
+  });
+
   // --- The history walk's page side (see bentoMsgWalkHistory) ---
   var WALK_OPEN_MS = 10 * 1000;        // give up on a conversation that hasn't opened by now
   var WALK_OLDER_MS = 10 * 1000;       // at the top of a window being drawn, no older page by now means there is none
@@ -2369,6 +2510,7 @@ if (typeof module !== "undefined" && module.exports) {
     provenConv: bentoMsgProvenConv,
     walkHistory: bentoMsgWalkHistory,
     places: bentoMsgPlaces,
-    MESSAGES_ACCOUNT: MESSAGES_ACCOUNT
+    MESSAGES_ACCOUNT: MESSAGES_ACCOUNT,
+    MESSAGES_SEARCH_MAX: MESSAGES_SEARCH_MAX
   };
 }

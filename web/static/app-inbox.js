@@ -568,6 +568,9 @@
     inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
     const seq = ++loadSeq;
     const requestedAt = Date.now();
+    // A fresh search drops any prior strip; the platform search below fills it once it has a submit set.
+    searchStripRows = [];
+    searchStripMeta = { done: false, atDeadline: false };
     try {
       const payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q));
       if (seq !== loadSeq) return;
@@ -578,7 +581,45 @@
       searchResults = [];
       inboxRoot.textContent = "";
       showError("Couldn't run the search.");
+      return; // stored-hit search failed (offline): don't start a platform search on top of the error
     }
+    // In parallel with the stored hits: ask every account whose SOURCE can search its own web history to
+    // run the same phrase, and fold older hits in as each reports. Guarded by `seq`, so a newer search or
+    // clearSearch (both bump loadSeq) stops it. No searchable account -> nothing submitted, stored hits stand.
+    startPlatformSearch(q, seq, requestedAt);
+  }
+
+  // Submit the phrase to each searchable account and drive the poll/merge loop (a2871). Descriptor-driven:
+  // the submit set is bentoSearchableAccounts off the loaded declarations, never a source name.
+  function startPlatformSearch(q, seq, requestedAt) {
+    const submitted = bentoSearchableAccounts(enabledAccounts, BENTO_SOURCES);
+    if (!submitted.length) return; // no source can search its own history here -> stored hits only
+    // bentoRunPlatformSearch submits the searches (waiting, but bounded, so a status read can't beat them and
+    // a stalled submit can't hang) then drives the poll/merge. `queued:false` (the server's bound) is ignored
+    // -- that account just never shows in the status and its source row settles at the deadline.
+    bentoRunPlatformSearch({
+      query: q,
+      submitted: submitted,
+      sources: BENTO_SOURCES,
+      seq: seq,
+      currentSeq: function () { return loadSeq; },
+      submit: function (a) { return postJSON("/api/search", { account: a.address, query: q }).catch(function (e) { void e; }); },
+      submitWaitMs: 5000,
+      getStatus: function (query) { return getJSON("/api/search/status?q=" + encodeURIComponent(query)); },
+      refreshThreads: async function () {
+        // Re-read the stored search so platform hits ingested server-side this tick merge in; the server
+        // owns the row merge, so this is a plain re-fetch, not a client-side splice.
+        let payload = null;
+        try { payload = await getJSON("/api/threads?limit=200&q=" + encodeURIComponent(q)); } catch (e) { void e; return; }
+        if (loadSeq !== seq) return;
+        searchResults = withUnsettledActions((payload && payload.threads) || [], requestedAt);
+      },
+      renderStrip: function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; applyCurrentView(); },
+      sleep: function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); },
+      now: function () { return Date.now(); },
+      intervalMs: 1500,
+      deadlineMs: 90000,
+    });
   }
 
   // Leave search mode and return to the current nav view (allThreads is still loaded).
@@ -588,6 +629,11 @@
     searchQuery = "";
     searchInput.value = "";
     pageIndex = 0;
+    // Bump the load token so any in-flight platform-search poll (and stored fetch) sees seq != loadSeq
+    // and stops the moment search is left (a2871); also drop the strip model.
+    ++loadSeq;
+    searchStripRows = [];
+    searchStripMeta = { done: false, atDeadline: false };
     renderSidebar(); // restore the nav highlight
     applyCurrentView();
   }
@@ -606,6 +652,38 @@
     return header;
   }
 
+  // The per-source "searching…" strip, built from the descriptor-driven model (searchStripRows). A row
+  // spins while its source is queued/running, settles to a done marker with its hit count once the source
+  // reports, and shows a muted "couldn't reach" rather than spinning forever past the deadline. Labels are
+  // descriptor labels, never a source name (a2871). Null when no platform search is in flight.
+  function renderSearchStatusStrip() {
+    if (!searchStripRows.length) return null;
+    const strip = el("div", "bento-search-strip");
+    strip.setAttribute("role", "status");
+    strip.setAttribute("aria-live", "polite");
+    searchStripRows.forEach(function (row) {
+      const r = el("div", "bento-search-strip__row bento-search-strip__row--" + row.state);
+      if (row.state === "running") {
+        r.appendChild(el("span", "bento-spinner"));
+        r.appendChild(el("span", "bento-search-strip__label", "Searching " + row.label + "…"));
+      } else if (row.state === "unreachable") {
+        r.appendChild(el("span", "bento-search-strip__dot"));
+        r.appendChild(el("span", "bento-search-strip__label", "Couldn't reach " + row.label));
+      } else { // done: a settled marker and, when it found older hits, how many it folded in
+        r.appendChild(el("span", "bento-search-strip__dot"));
+        r.appendChild(el("span", "bento-search-strip__label",
+          row.label + (row.found > 0 ? " · " + row.found + " found" : "")));
+      }
+      strip.appendChild(r);
+    });
+    // Clear end state: the platform search settled and added nothing older beyond the stored hits.
+    const totalFound = searchStripRows.reduce(function (n, row) { return n + (row.found || 0); }, 0);
+    if (searchStripMeta.done && totalFound === 0) {
+      strip.appendChild(el("div", "bento-search-strip__end", "No older matches."));
+    }
+    return strip;
+  }
+
   // Render server-search results: no client filter, no category tabs, just the header + paged list.
   function renderSearchView() {
     filteredThreads = searchResults;
@@ -616,6 +694,10 @@
     pageThreads = filteredThreads.slice(start, start + PAGE_SIZE);
     inboxRoot.textContent = "";
     inboxRoot.appendChild(renderSearchHeader(filteredThreads.length));
+    // The platform-search strip sits under the header and survives each merge re-render (it reads the
+    // shared strip model, repainted by the poll), so it shows even while there are no stored hits yet.
+    const strip = renderSearchStatusStrip();
+    if (strip) inboxRoot.appendChild(strip);
     if (filteredThreads.length === 0) {
       inboxRoot.appendChild(el("div", "bento-status", "No mail matches “" + searchQuery + "”."));
       return;
