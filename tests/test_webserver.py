@@ -1782,8 +1782,13 @@ def test_actions_report_retry_holds_a_not_ready_action(app: BentoApp) -> None:
         {"results": [{"id": handed["id"], "ok": False, "retry": True, "error": "Gmail session not ready"}]}
     )
     assert app.handle("POST", "/api/actions/report", None, body.encode()).status == 200
-    [(state,)] = store._conn.execute("SELECT state FROM actions WHERE id = ?", (handed["id"],)).fetchall()
+    [(state, result)] = store._conn.execute(
+        "SELECT state, result FROM actions WHERE id = ?", (handed["id"],)
+    ).fetchall()
     assert state == "queued"
+    # The reason the tab gave is kept even though it isn't in the "waiting: " form (a2888): a held action
+    # must never surface an empty reason.
+    assert result == "Gmail session not ready"
     assert store.failed_actions_since("2000-01-01") == []
 
 

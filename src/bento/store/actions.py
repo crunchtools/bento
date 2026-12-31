@@ -1519,11 +1519,16 @@ class ActionsMixin(_Base):
             except ValueError:
                 aged_out = False
             # Name the tab for the action's own source: the hold handler is shared by every mirror, so a
-            # Messenger (or Messages/Slack) hold must not say "Gmail tab" (a2795 live-QE #12). The source
-            # rides on the thread_id prefix ("messenger:<id>", etc.); plain Gmail thread ids have none.
+            # Messenger (or Messages/Slack/LinkedIn) hold must not say "Gmail tab" (a2795 live-QE #12, a2888).
+            # The source rides on the thread_id prefix ("messenger:<id>", etc.); plain Gmail thread ids have none.
             tid = str(row["thread_id"])
             tab = "Gmail"
-            for prefix, label in (("messenger:", "Messenger"), ("messages:", "Messages"), ("slack:", "Slack")):
+            for prefix, label in (
+                ("messenger:", "Messenger"),
+                ("messages:", "Messages"),
+                ("slack:", "Slack"),
+                ("linkedin:", "LinkedIn"),
+            ):
                 if tid.startswith(prefix):
                     tab = label
                     break

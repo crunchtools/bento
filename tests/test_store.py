@@ -4610,6 +4610,32 @@ def test_linkedin_delete_is_refused_unless_confirmed(store: Store) -> None:
     assert armed is not None and armed["state"] == "queued"
 
 
+def test_a_linkedin_hold_names_the_linkedin_tab_not_the_gmail_tab(store: Store) -> None:
+    # The hold handler is shared by every mirror; a LinkedIn tab-not-ready hold must name the LinkedIn tab,
+    # not say "Gmail tab" (a2888, as for Messenger in a2795 live-QE #12). The source rides on the "linkedin:"
+    # thread-id prefix.
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    store.perform_action("archive", _LI_TID)
+    action_id = next(p for p in store.pending_actions("linkedin") if p["action"] == "archive")["id"]
+    held = store.hold_action_not_ready(action_id)  # no reason given -> the generic one is fabricated
+    assert held is not None and held["state"] == "queued"
+    result = store._conn.execute("SELECT result FROM actions WHERE id = ?", (action_id,)).fetchone()["result"]
+    assert "LinkedIn tab" in result
+    assert "Gmail" not in result
+
+
+def test_a_hold_keeps_the_reason_the_tab_gave_even_without_a_waiting_prefix(store: Store) -> None:
+    # Every held action must carry a reason. LinkedIn (and some Messenger/Messages paths) never used the
+    # "waiting: " form a few sources do, so the reason it reports is kept as-is rather than dropped (a2888).
+    store.upsert_messages("linkedin", [_li_bubble("m1")])
+    store.perform_action("archive", _LI_TID)
+    action_id = next(p for p in store.pending_actions("linkedin") if p["action"] == "archive")["id"]
+    held = store.hold_action_not_ready(action_id, why="the conversation hasn't opened in LinkedIn yet")
+    assert held is not None and held["state"] == "queued"
+    result = store._conn.execute("SELECT result FROM actions WHERE id = ?", (action_id,)).fetchone()["result"]
+    assert result == "the conversation hasn't opened in LinkedIn yet"
+
+
 def test_linkedin_trash_and_spam_are_refused(store: Store) -> None:
     store.upsert_messages("linkedin", [_li_bubble("m1")])
     assert store.perform_action("trash", _LI_TID) is None  # LinkedIn has no Trash

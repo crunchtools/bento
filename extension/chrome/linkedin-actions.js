@@ -21,6 +21,12 @@ var BENTO_LI_MENU = {
   delete: { press: ["delete conversation"], done: [] }
 };
 
+// Every word any conversation menu uses: one of these present means the menu has finished drawing, none means it is
+// still fading in. Lets a half-drawn menu be told apart from one that genuinely lacks the wanted item (a2888).
+var BENTO_LI_MENU_WORDS = Object.keys(BENTO_LI_MENU).reduce(function (all, k) {
+  return all.concat(BENTO_LI_MENU[k].press, BENTO_LI_MENU[k].done);
+}, []);
+
 function bentoLiWords(s) {
   return String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
 }
@@ -140,6 +146,8 @@ function bentoLiFailures(tried, now) {
   var Bento = window.Bento;
   var page = window.BentoLinkedin;
   var STEP_MS = 400;
+  var MENU_SETTLE_MS = 8 * 1000; // how long to let a conversation menu finish drawing before trusting what it offers
+  var MENU_STEADY_POLLS = 2; // unchanged items for this many polls running before a menu counts as finished drawing
   var SEND_CONFIRM_MS = 15 * 1000;
   var SAVE_MS = 5 * 1000; // the page shows a change before it has saved it, and leaving sooner can undo it
   var IDLE_MS = 60 * 1000; // how long after Scott's last touch the tab counts as free
@@ -176,6 +184,7 @@ function bentoLiFailures(tried, now) {
   }
 
   var LIST = ".msg-s-message-list";
+  var SPINMAIL = ".msg-spinmail-thread-presenter"; // how LinkedIn draws an InMail / Sponsored conversation
 
   // Everything that belongs to the chat around a message list: out as far as it goes before taking in the list of
   // conversations or another chat.
@@ -200,7 +209,18 @@ function bentoLiFailures(tried, now) {
       var drawnIn = page.bubbles(chat).map(function (b) { return page.conversationOf(b.urn); }).filter(Boolean);
       return drawnIn.length > 0 && drawnIn.every(function (c) { return c === cid; });
     }).filter(function (chat, i, them) { return them.indexOf(chat) === i; });
-    return panes.length === 1 ? panes[0] : null;
+    if (panes.length > 0) return panes.length === 1 ? panes[0] : null;
+    // No message list matched. An InMail / Sponsored conversation has none, and no event urns, so it can't be known
+    // by its messages: fall back to its one drawn sponsored-mail presenter, widened out to the nearest ancestor that
+    // holds this conversation's own actions button -- while no conversation-list row is in reach, so the control is
+    // this conversation's and never another person's from the list. openConvId() is already this cid (a2888).
+    var spinmail = all(document, SPINMAIL).filter(function (el) { return drawn(el) && !page.floating(el); });
+    if (spinmail.length !== 1) return null;
+    for (var up = spinmail[0]; up; up = up.parentElement) {
+      if (Bento.q(up, "li.msg-conversation-listitem")) return null;
+      if (Bento.q(up, "button.msg-thread-actions__control")) return up;
+    }
+    return null;
   }
 
   function showing(cid) {
@@ -255,6 +275,9 @@ function bentoLiFailures(tried, now) {
   }
 
   var DONE = { ok: true, retry: false, error: "" };
+  // A delete that LinkedIn won't do on this kind (a Sponsored/InMail ad has no "Delete conversation"), done as an
+  // archive instead: it leaves the inbox just the same, which is what was asked, and the note says what happened.
+  var DELETED_BY_ARCHIVE = { ok: true, retry: false, error: "LinkedIn won't delete this conversation, so Bento archived it instead" };
   // Send was pressed and nothing proves what came of it: never tried again by itself.
   var MAYBE_SENT = { ok: false, retry: false, maybe_sent: true, error: "couldn't confirm it was sent; check LinkedIn before trying again" };
 
@@ -487,9 +510,15 @@ function bentoLiFailures(tried, now) {
     var items = function () { return all(pane(cid), ".msg-thread-actions__dropdown-option").filter(drawn); };
     return until(8 * 1000, function () {
       if (items().length) return true;
-      // LinkedIn fills an open menu when its fade-in starts, and Chrome starts none in a background tab. Say it has.
-      var opened = document.hidden && only(cid, button + "[aria-expanded='true']");
-      if (opened) opened.dispatchEvent(new TransitionEvent("transitionstart", { propertyName: "visibility", bubbles: true }));
+      // LinkedIn fills an open menu only once its fade-in's transition starts, and Chrome starts no transition in a
+      // tab that isn't drawing -- a background tab, or a visible but UNFOCUSED one (a2888 live QE). Whenever the menu
+      // is open but still empty, start it ourselves, on the button and on the dropdown content it fades in.
+      var opened = only(cid, button + "[aria-expanded='true']");
+      if (opened) {
+        [opened, Bento.q(pane(cid), ".artdeco-dropdown__content")].forEach(function (el) {
+          if (el) el.dispatchEvent(new TransitionEvent("transitionstart", { propertyName: "visibility", bubbles: true }));
+        });
+      }
       return false;
     }).then(items);
   }
@@ -497,6 +526,33 @@ function bentoLiFailures(tried, now) {
   function closeMenu(cid) {
     var open = only(cid, "button.msg-thread-actions__control[aria-expanded='true']");
     if (open) open.click();
+  }
+
+  // Open the conversation menu and settle on what it offers before acting. Reading it too early is how an Archive
+  // or Delete that IS on the menu got reported "not offered" (a2888 live QE): act the moment the wanted item (or its
+  // done-state) shows; otherwise only conclude it is absent once the menu is drawn (holds a word we know) AND has
+  // stopped changing -- the SAME items by text, not just the same count, for MENU_STEADY_POLLS polls running, so a
+  // menu still drawing or swapping one item in for another is never mistaken for a finished one. It stays open
+  // between tries (menuItems only clicks a closed one), so the page keeps drawing into it.
+  function settleMenu(verb, cid) {
+    var deadline = Date.now() + MENU_SETTLE_MS;
+    var was = null; // the menu's item text, joined, on the previous look
+    var steady = 0; // polls running the items have been unchanged
+    function look() {
+      return menuItems(cid).then(function (items) {
+        var texts = items.map(Bento.text);
+        var choice = bentoLiMenuChoice(verb, texts);
+        var signature = texts.join("\x1f");
+        steady = signature === was ? steady + 1 : 0;
+        was = signature;
+        var known = texts.some(function (t) { return BENTO_LI_MENU_WORDS.indexOf(bentoLiWords(t)) >= 0; });
+        if (choice.index >= 0 || choice.done || (known && steady >= MENU_STEADY_POLLS) || Date.now() > deadline) {
+          return { items: items, texts: texts, choice: choice };
+        }
+        return wait(STEP_MS).then(look);
+      });
+    }
+    return look();
   }
 
   function menu(action) {
@@ -513,8 +569,23 @@ function bentoLiFailures(tried, now) {
         return bentoLiMenuChoice(verb, items.map(Bento.text)).done;
       });
     }
-    return menuItems(cid).then(function (items) {
-      var choice = bentoLiMenuChoice(verb, items.map(Bento.text));
+    return settleMenu(verb, cid).then(function (opened) {
+      var items = opened.items;
+      var texts = opened.texts;
+      var choice = opened.choice;
+      // No "Delete conversation" on this kind (a Sponsored/InMail ad): archive takes it out of the inbox just as the
+      // delete asked, so fall back to it from the same open menu and say so. Neither offered -> nothing can be done,
+      // so fail now (terminal) and let Bento roll back -- never hold it, which would only sit for minutes (a2888).
+      if (verb === "delete" && choice.index < 0 && !choice.done) {
+        var archive = bentoLiMenuChoice("archive", texts);
+        if (archive.done) { closeMenu(cid); page.forget(cid); return DELETED_BY_ARCHIVE; }
+        if (archive.index < 0) { closeMenu(cid); return fail("LinkedIn offers neither delete nor archive on this conversation"); }
+        items[archive.index].click();
+        return until(SEND_CONFIRM_MS, function () { return page.accepted("archive", cid, before); }).then(function (yes) {
+          if (yes) page.forget(cid);
+          return yes ? DELETED_BY_ARCHIVE : fail("LinkedIn didn't confirm archiving it instead; check LinkedIn");
+        });
+      }
       if (choice.done || choice.index < 0) closeMenu(cid);
       // The menu can still offer "Archive" on one that LinkedIn itself says is archived.
       if (choice.done && verb === "unarchive" && archived(cid)) return fail("LinkedIn's menu doesn't offer that on this conversation");

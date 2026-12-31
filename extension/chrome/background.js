@@ -2201,6 +2201,11 @@ async function driveLinkedinTab(job) {
   const again = !job.draft || (lost && !typedDrafts.has(job.draft.id));
   const answer = resp || (again ? { ok: false, retry: true, error: "waiting for the LinkedIn tab to load" }
     : maybeOnLinkedin(job, "no answer from the LinkedIn tab"));
+  // Never report a hold or failure with no words: the server would surface an empty reason and nobody could tell
+  // why the action is stuck (a2888). Any non-success answer that came back without one gets a plain reason.
+  if (!answer.ok && !answer.error) {
+    answer.error = answer.retry ? "waiting for the LinkedIn conversation to be ready" : "LinkedIn didn't say what happened; check LinkedIn";
+  }
   workerDiag("linkedin-job", { kind_send: job.draft ? 1 : 0, moved: moved ? 1 : 0, ok: answer.ok ? 1 : 0, retry: answer.retry ? 1 : 0 });
   // Back to where it was, unless Scott has used it meanwhile. (Archiving moves it on by itself.)
   if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
