@@ -2599,10 +2599,13 @@ async function tendTabs(platform, wake) {
       // One health row per (driver, url_key) group (spec 003 S7): tab state, whether it answers, whether
       // the ping saw a session, and how many duplicate tabs share the account. Best-effort and
       // version-gated; its failure must never derail the sweep, and it carries no message content (P1/P2).
+      // "other" when a tab at this account's URL is signed in as a DIFFERENT account (flagged by
+      // tabsByAccount, which left it out of the drain); otherwise the driver's own yes/no/'' sign-in proxy.
+      const signedIn = signedInOther(accountUrl) ? "other" : (driver.signedIn ? driver.signedIn(resp) : "");
       bentoPostBestEffort(SOURCES_HEALTH_PATH, {
         driver: platform, url_key: accountUrl, account: (resp && resp.account) || "",
         tab_state: tab_state, answering: tab_state === "awake",
-        signed_in: driver.signedIn ? driver.signedIn(resp) : "", duplicates: duplicates,
+        signed_in: signedIn, duplicates: duplicates,
       });
     } catch (err) {
       tabDiag(platform, { failed: 1, error: String(err) }); // a tab closed in the meantime, say

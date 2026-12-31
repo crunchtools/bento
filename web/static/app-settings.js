@@ -682,7 +682,12 @@
     };
     return words[state] || "unknown";
   }
-  function sourceSignInLabel(state) { return state === "yes" ? "yes" : state === "no" ? "no" : "unknown"; }
+  function sourceSignInLabel(state) {
+    if (state === "yes") return "yes";
+    if (state === "no") return "no";
+    if (state === "other") return "another account";
+    return "unknown";
+  }
 
   // POST one control; on 200 a brief ok, on non-200 the server's own {error} (so a 409 shows the policy
   // reason even if the UI were bypassed). fetch directly, not postJSON2, so the error body is read.
