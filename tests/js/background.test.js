@@ -1069,14 +1069,11 @@ test("a Slack tab without scripts is given all of them, the reader too, when it 
 
 test("requestScrape maps each open tab to its driver and injects that driver's scripts (a2848)", () => {
   // The worker-level dispatch: a scrape poke to a scriptless tab of any source re-injects exactly the
-  // scripts the driver table names for that source -- the integration the driver-table unit tests don't cover.
-  const tabs = [
-    { id: 1, on: "gmail", url: "https://mail.google.com/mail/u/0/#inbox" },
-    { id: 2, on: "slack", url: "https://app.slack.com/client/T1A2B3/C9Z8Y7" },
-    { id: 3, on: "messages", url: "https://messages.google.com/web/conversations/5" },
-    { id: 4, on: "messenger", url: "https://www.messenger.com/t/9988" },
-    { id: 5, on: "linkedin", url: "https://www.linkedin.com/messaging/thread/2-abc" },
-  ];
+  // scripts the driver table names for that source -- the integration the driver-table unit tests don't
+  // cover. Each tab's URL is built from the driver's own match host (the production contract) plus a
+  // fictional path, so the test asserts no hostname of its own (constitution P4).
+  const ids = Object.keys(BENTO_DRIVERS);
+  const tabs = ids.map((on, i) => ({ id: i + 1, on, url: BENTO_DRIVERS[on].match.slice(0, -1) + "fixture" }));
   const { worker } = tabWorker(tabs);
   const put = {};
   worker.chrome.scripting.executeScript = (what) => { put[what.target.tabId] = plain(what.files); };
@@ -1086,11 +1083,7 @@ test("requestScrape maps each open tab to its driver and injects that driver's s
     worker.chrome.runtime.lastError = undefined;
   };
   worker.requestScrape(true);
-  assert.deepEqual(put[1], BENTO_DRIVERS.gmail.scripts);
-  assert.deepEqual(put[2], BENTO_DRIVERS.slack.scripts);
-  assert.deepEqual(put[3], BENTO_DRIVERS.messages.scripts);
-  assert.deepEqual(put[4], BENTO_DRIVERS.messenger.scripts);
-  assert.deepEqual(put[5], BENTO_DRIVERS.linkedin.scripts);
+  tabs.forEach((tab) => assert.deepEqual(put[tab.id], BENTO_DRIVERS[tab.on].scripts, tab.on));
 });
 
 test("Slack mark: a tab open since before an update gets its script back", async () => {
