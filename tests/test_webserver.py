@@ -567,6 +567,19 @@ def test_long_poll_returns_a_stable_boot_id(app: BentoApp) -> None:
     assert isinstance(first["boot_id"], str) and len(first["boot_id"]) >= 8
 
 
+def test_reload_extension_control_reaches_the_next_long_poll(app: BentoApp) -> None:
+    # Settings' "Reload extension" arms a one-shot (a2856): the next long-poll tells the extension to
+    # reload -- the content script relays it to the worker, which calls chrome.runtime.reload() -- then
+    # it clears, so a connected copy is told exactly once.
+    assert app.handle("POST", "/api/extension/reload", None, b"{}").status == 200
+    app._drain_on_connect = True
+    first = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert first["reload"] is True
+    app._drain_on_connect = True
+    again = json.loads(app.handle("GET", "/api/sync/wait", "https://mail.google.com", b"").body)
+    assert again["reload"] is False
+
+
 def test_ingest_rejects_bad_json(app: BentoApp) -> None:
     assert app.handle("POST", "/api/ingest", None, b"{not json").status == 400
 
@@ -3349,12 +3362,10 @@ def test_a_slack_message_still_being_sent_is_not_stored(app: BentoApp) -> None:
     assert _post(app, "/api/ingest", batch | {"source": "messages", "messages": [rows[1]]})["stored"] == 1
 
 
-def test_only_the_long_poll_refusal_of_an_old_extension_is_held(
-    app: BentoApp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_only_the_long_poll_refusal_of_an_old_extension_is_held(app: BentoApp, monkeypatch: pytest.MonkeyPatch) -> None:
     # Held posts took all six of Chrome's connections, so the version check that would have updated the
-    # extension waited behind them and Bento collected nothing for eight minutes.
-    (tmp_path / "ext" / "manifest.json").write_text('{"version": "0.7.1"}', encoding="utf-8")
+    # extension waited behind them and Bento collected nothing for eight minutes. The server serves its
+    # own version (the fixture's 9.9.9), so a ?v=0.7.0 copy is outdated and refused.
     held: list[float] = []
     monkeypatch.setattr("bento.webserver._dispatch.time.sleep", held.append)
     for path in ("/api/ingest", "/api/diag", "/api/inbox-truth"):
@@ -3362,6 +3373,39 @@ def test_only_the_long_poll_refusal_of_an_old_extension_is_held(
     assert held == []
     assert app.handle("GET", "/api/sync/wait?v=0.7.0", None, b"").status == 426
     assert held == [webserver.STALE_HOLD_SECONDS]
+
+
+def test_extension_at_a_different_version_is_refused_either_direction(tmp_path: Path) -> None:
+    # Equality gate (a2856): any extension whose version is not exactly the server's own is refused and
+    # self-reloads -- older OR newer -- so a deploy forces the reload even when it LOWERS the number
+    # (the live case: a 0.7.3 copy against a 0.4.x server). An exact match is let through.
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("x", encoding="utf-8")
+    (web / "app.js").write_text("x", encoding="utf-8")
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+    app = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="0.4.0")
+    assert app.handle("POST", "/api/diag?v=0.3.0", None, b"{}").status == 426  # older
+    assert app.handle("POST", "/api/diag?v=0.7.3", None, b"{}").status == 426  # newer -- the live copy
+    assert app.handle("POST", "/api/diag?v=0.4.0", None, b"{}").status != 426  # exact -> allowed
+
+
+def test_a_request_without_a_version_is_not_refused(tmp_path: Path) -> None:
+    # The equality gate (a2856) blocks only a REPORTED version that differs from the server's. A call that
+    # omits ?v= has nothing to compare, so it is let through -- not treated as outdated. This is what keeps
+    # the server's own un-stamped traffic (and any non-extension client) from 426-ing itself.
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("x", encoding="utf-8")
+    (web / "app.js").write_text("x", encoding="utf-8")
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+    app = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="0.4.0")
+    assert app.handle("POST", "/api/diag", None, b"{}").status != 426  # no ?v= at all
+    assert app.handle("POST", "/api/diag?v=", None, b"{}").status != 426  # empty ?v=
 
 
 def test_linkedin_conversation_archived_on_linkedin_leaves_the_inbox(app: BentoApp) -> None:

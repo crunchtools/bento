@@ -41,6 +41,7 @@ class _AppState:
     re-infer a narrower type and clash when composed)."""
 
     _store: Store
+    _version: str
     _web_dir: Path
     _extension_dir: Path
     _mcp_server: McpServer

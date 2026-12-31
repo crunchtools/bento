@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -93,14 +92,12 @@ class ExtensionMixin(_Base):
         )
 
     def _served_ext_version(self) -> str:
-        """The version of the extension this server bundles (from its manifest), so Settings
-        can compare it with the installed one. Unreadable manifest -> empty string."""
-        try:
-            manifest = json.loads((self._extension_dir / "manifest.json").read_text("utf-8"))
-        except (OSError, ValueError):
-            return ""
-        version = manifest.get("version", "") if isinstance(manifest, dict) else ""
-        return version if isinstance(version, str) else ""
+        """The extension version this server serves -- Bento's own running version. The extension
+        shares it: extension/chrome/manifest.json is a [tool.sdlc] version-file, moved with every
+        release, so the bundled manifest and this always agree. The gate and the self-reload compare
+        the installed copy against this, so a deploy -- which bumps the running version -- always
+        outdates a stale copy and reloads it, even if the bundled manifest could not be read (a2856)."""
+        return self._version
 
     def _service_worker(self) -> Response:
         """Serve the service worker so it can control the whole app, offline.
@@ -159,8 +156,9 @@ class ExtensionMixin(_Base):
         return (count, total, newest)
 
     def _api_version(self) -> Response:
-        """The extension version the server is serving (from its bundled manifest). The extension
-        polls this to self-update: when it differs from the running version, it reloads itself."""
+        """The extension version the server is serving -- Bento's own running version, which the
+        shipped extension shares. The extension polls this to self-update: when it differs from the
+        version it is running, it reloads itself."""
         return _json(200, {"version": self._served_ext_version()})
 
     def _extension_reload(self, origin: str | None) -> Response:
