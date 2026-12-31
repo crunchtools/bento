@@ -1852,6 +1852,41 @@ def test_chat_forward_without_a_source_message_is_refused(app: BentoApp) -> None
     assert r.status == 400
 
 
+def test_chat_forward_into_an_unknown_conversation_is_refused(app: BentoApp) -> None:
+    # A forged or stale forward_to names a conversation Bento does not hold. The forward is a compose into a
+    # picked conversation, so it must be refused at create -- a forward draft would otherwise slip past the
+    # send path's picker guard (which only fires for kind="compose") and send into the void (gatehouse #137).
+    _approve_account(app, "slack", "workspace")
+    app._store.update_settings({"sync_window_days": 0})
+    app.handle(
+        "POST",
+        "/api/ingest",
+        None,
+        json.dumps(
+            {
+                "account": "workspace",
+                "source": "slack",
+                "messages": [
+                    {
+                        "source_message_id": "1700000000.000111",
+                        "subject": "hi",
+                        "body_text": "the original words",
+                        "source_thread_id": "D0SRC111",
+                        "ts": 1_700_000_000,
+                    }
+                ],
+            }
+        ).encode(),
+    )
+    r = app.handle(
+        "POST",
+        "/api/drafts",
+        None,
+        json.dumps({"kind": "forward", "thread_id": "slack:D0SRC111", "forward_to": "slack:D0FORGED"}).encode(),
+    )
+    assert r.status == 400
+
+
 def test_messenger_recipients_lists_known_conversations(app: BentoApp) -> None:
     # M03 compose picker: the recipients endpoint lists known Messenger conversations by their OWN name --
     # the other party's from_name, NOT a message preview (subject here is message text, and must not show

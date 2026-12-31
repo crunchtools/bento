@@ -600,6 +600,12 @@ class ThreadsMixin(_Base):
         src = self._store.get_thread(source_thread_id)
         if src is None or not src.messages:
             return _json(400, {"error": "nothing to forward"}, origin)
+        # The forward target is a picked conversation, exactly like a requires_picker compose: a well-formed
+        # but stale or forged forward_to names nothing Bento holds, so refuse at create rather than store a
+        # draft that composes into the void (the send path's picker guard only covers kind="compose"; a
+        # forward draft would otherwise slip past it -- gatehouse #137).
+        if self._store.get_thread(forward_to) is None:
+            return _json(400, {"error": "pick a conversation Bento already knows"}, origin)
         text = src.messages[-1].body_text
         pre = self._draft_prefill("compose", forward_to)
         account = pre.get("account") or (self._store.enabled_account_addresses()[:1] or [""])[0]
