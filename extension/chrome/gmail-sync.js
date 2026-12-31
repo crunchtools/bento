@@ -207,6 +207,9 @@ function draftRequest(req, now) {
           }
         } catch (err) {
           observerStats.inboxFolderErrors = (observerStats.inboxFolderErrors || 0) + 1;
+          // The error KIND only (e.g. "SyntaxError", "TypeError"), so the diag says WHY the capture failed
+          // without an error message that could echo response content into the log.
+          observerStats.inboxFolderErrorKind = (err && err.name) || "Error";
         }
       });
     }
