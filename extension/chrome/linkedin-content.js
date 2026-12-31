@@ -533,6 +533,11 @@ function bentoLiMessageRecord(node, selfId, nameMap) {
     body: words,
     ts: ts,
     ms: at,
+    // Has the send settled at LinkedIn? A just-sent bubble is drawn OPTIMISTICALLY before the server
+    // accepts it: it has no real message urn yet (no "msg_message" entity) and no deliveredAt. Once it
+    // settles it gains both (even an undelivered-but-sent message carries the urn). This flags the
+    // still-sending render so the harvest can skip storing it as a second copy of the sent message (a2874).
+    delivered: node.deliveredAt != null,
     senderId: senderId,
     senderName: (nameMap || {})[senderId] || "",
     outgoing: !!(selfId && senderId && senderId === selfId),
@@ -791,6 +796,13 @@ function bentoLiMessageRow(msg, counterparts, group, chip) {
   if (!msg || !msg.cid) return null;
   var body = bentoLiShownText(msg);
   if (!body) return null;
+  // Skip Scott's own bubble while it is still SENDING: the optimistic render (no settled "msg_message" urn
+  // and no deliveredAt) and the real sent bubble that replaces it carry different timestamps, so they would
+  // store as two rows -- the a2874 duplicate. The web shows a "Sending…" bubble meanwhile (bentoPendingToShow),
+  // reconciled away once the settled bubble is harvested. A delivered or urn-bearing bubble is never skipped,
+  // so a genuinely sent message is never dropped (Messenger does the same: a just-sent bubble has no id yet).
+  var settled = !!(msg.urn && msg.urn.indexOf("msg_message") >= 0);
+  if (msg.outgoing && !settled && !msg.delivered) return null;
   var cps = Array.isArray(counterparts) ? counterparts : [];
   return bentoLiRow({
     cid: msg.cid,
@@ -1215,6 +1227,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       record.senderName = names[record.senderId] || record.senderName;
       record.outgoing = !!selfId && record.senderId === selfId;
       var row = bentoLiMessageRow(record, conv.counterparts, conv.group, bentoLiChip(conv));
+      if (!row) return; // a still-sending own bubble is not stored yet (a2874)
       record.smid = row.source_message_id;
       rows.push(row);
     });
