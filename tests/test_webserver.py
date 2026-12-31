@@ -913,12 +913,14 @@ def test_folders_shape_and_counts(app: BentoApp) -> None:
         "trash",
     ]
     gmail_folders = {f["id"]: f for f in gmail["folders"]}
-    assert gmail_folders["allmail"]["count"] == 2  # both gmail threads, inbox membership aside
+    # Gmail's All Mail carries no badge at all now, Gmail-style (a2882); the list view still shows both.
+    assert gmail_folders["allmail"]["count"] == 0
 
     slack = by_addr["workspace"]
     assert slack["kind"] == "slack"
     slack_folders = {f["id"]: f for f in slack["folders"]}
-    assert slack_folders["allmail"]["count"] == 1
+    # A chat account's Archived badge counts UNREAD conversations only (a2882); the seeded thread is read.
+    assert slack_folders["allmail"]["count"] == 0
 
 
 def test_threads_folder_filter(app: BentoApp) -> None:
@@ -940,8 +942,9 @@ def test_threads_folder_filter(app: BentoApp) -> None:
 
 def test_unified_starred_unions_accounts_and_count_matches_list(app: BentoApp) -> None:
     """A unified Starred under All inboxes lists every enabled account's starred threads, Gmail and
-    chat alike, and its count badge uses the SAME predicate as the list, so the two never disagree
-    (a2864, a2872)."""
+    chat alike (a2864, a2872). Its count BADGE now counts the UNREAD starred conversations, Gmail-style
+    (a2882), so with both starred threads unread the badge equals the full list; a read one drops off
+    the badge but stays in the list."""
     _ingest_mixed(app)
     rows = json.loads(app.handle("GET", "/api/threads?folder=allmail", None, b"").body)["threads"]
     gmail_tid = next(t["thread_id"] for t in rows if t["source"] == "gmail")
@@ -949,12 +952,21 @@ def test_unified_starred_unions_accounts_and_count_matches_list(app: BentoApp) -
     # Star one Gmail and one Slack thread; both must appear in the unified (account-less) Starred view.
     assert app._store.perform_action("star", gmail_tid)
     assert app._store.perform_action("star", slack_tid)
+    # Mark them unread so the unread-only badge counts them (the seeded threads ingest read).
+    assert app._store.perform_action("unread", gmail_tid)
+    assert app._store.perform_action("unread", slack_tid)
     listed = json.loads(app.handle("GET", "/api/threads?folder=starred", None, b"").body)
     assert listed["count"] == 2
     assert {t["source"] for t in listed["threads"]} == {"gmail", "slack"}
-    # The All-inboxes badge equals the list length, computed from the same reserved-label predicate.
+    # The All-inboxes Starred badge counts the unread starred conversations (both, here).
     folders = json.loads(app.handle("GET", "/api/folders", None, b"").body)
     assert folders["all_inboxes"]["starred"] == listed["count"] == 2
+    # Read one again: it stays in the list (2) but drops off the unread-only badge (1) -- a2882.
+    assert app._store.perform_action("read", gmail_tid)
+    listed_after = json.loads(app.handle("GET", "/api/threads?folder=starred", None, b"").body)
+    folders_after = json.loads(app.handle("GET", "/api/folders", None, b"").body)
+    assert listed_after["count"] == 2
+    assert folders_after["all_inboxes"]["starred"] == 1
     # Scoping to one account narrows the list; the unified view is the union of them all.
     gmail_only = json.loads(app.handle("GET", "/api/threads?folder=starred&account=you@example.com", None, b"").body)
     assert gmail_only["count"] == 1

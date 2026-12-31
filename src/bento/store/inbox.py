@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,7 @@ from ._rows import (
     _encode_thread_cursor,
     _name_column,
     _row_to_stored_message,
+    dedupe_display_names,
 )
 from ._search import parse_search_query
 
@@ -124,6 +126,32 @@ def _messenger_name_column(rows: Sequence[Any]) -> tuple[str, ...]:
     return (contact, "me") if contact else participants
 
 
+@dataclass(frozen=True)
+class CountScope:
+    """Which threads a badge/nav count covers. Bundles the optional filters ``count_threads`` applies
+    so the call sites read as one scope, not a run of positional flags -- and so a new filter is a
+    field, not another parameter (keeping ``count_threads`` under ruff's max-args and off the
+    flag-argument smell gourmand flags).
+
+    ``source`` limits to one source; ``inbox_only`` to threads with a message in the inbox (never a
+    snoozed or request thread); ``since`` to the account's sync window; ``accounts`` to those
+    addresses (an EMPTY list means no account qualifies, so the count is 0); ``label_id`` to threads
+    carrying that label; ``unread_only`` to threads with an unread message -- the Gmail-style badge,
+    which counts unread conversations, not all of them (a2882)."""
+
+    source: str | None = None
+    inbox_only: bool = False
+    since: str | None = None
+    accounts: list[str] | None = None
+    label_id: int | None = None
+    unread_only: bool = False
+
+
+#: The all-threads scope: the default for ``count_threads``, shared because a frozen CountScope is
+#: immutable (so it is safe as a default without the function-call-in-default smell).
+_ALL_THREADS = CountScope()
+
+
 class InboxMixin(_Base):
     """Inbox truth and reading: inbox/category/label reconciliation, listing, search, sync, and detail."""
 
@@ -155,47 +183,38 @@ class InboxMixin(_Base):
             row = self._conn.execute("SELECT MAX(received_at) AS t FROM messages").fetchone()
         return row["t"] if row and row["t"] else None
 
-    def count_threads(
-        self,
-        source: str | None = None,
-        inbox_only: bool = False,
-        since: str | None = None,
-        accounts: list[str] | None = None,
-        label_id: int | None = None,
-        unread_only: bool = False,
-    ) -> int:
-        """How many distinct threads the store holds, optionally for one source only, only
-        threads with a message in the inbox, only threads within the ``since`` sync window,
-        only threads belonging to one of ``accounts``, or only threads carrying ``label_id``
-        (for the folder and nav counts). An empty ``accounts`` list means no account qualifies,
-        so the count is 0; a ``label_id`` of None with a reserved-folder lookup that found no
-        label likewise yields 0."""
-        if accounts is not None and not accounts:
+    def count_threads(self, scope: CountScope = _ALL_THREADS) -> int:
+        """How many distinct threads the store holds within ``scope`` (see ``CountScope``): one source,
+        only inbox threads, only the sync window, only some accounts, only one label, and/or only
+        threads with an unread message. An empty ``accounts`` list means no account qualifies, so the
+        count is 0; a ``label_id`` of None from a reserved-folder lookup that found no label likewise
+        yields 0 (the caller passes no scope then)."""
+        if scope.accounts is not None and not scope.accounts:
             return 0
         where: list[str] = []
         params: list[object] = []
-        if source is not None:
+        if scope.source is not None:
             where.append("source = ?")
-            params.append(source)
-        if inbox_only:
+            params.append(scope.source)
+        if scope.inbox_only:
             where.append("thread_id IN (SELECT thread_id FROM messages WHERE in_inbox = 1)")
             where.append(f"thread_id NOT IN {_SNOOZED_NOW}")
             where.append(f"thread_id NOT IN {_REQUEST_THREADS}")  # requests stay out of the counts
-        if since:
+        if scope.since:
             recent = f"{recent_ts()} >= ?"
-            where.append(f"({_ANY_AGE_IN_INBOX} OR {recent})" if inbox_only else recent)
-            params.append(since)
-        if accounts is not None:
-            where.append("account IN (" + ",".join("?" for _ in accounts) + ")")
-            params.extend(accounts)
-        if unread_only:
-            where.append("thread_id IN (SELECT thread_id FROM messages WHERE unread = 1)")
-        if label_id is not None:
+            where.append(f"({_ANY_AGE_IN_INBOX} OR {recent})" if scope.inbox_only else recent)
+            params.append(scope.since)
+        if scope.accounts is not None:
+            where.append("account IN (" + ",".join("?" for _ in scope.accounts) + ")")
+            params.extend(scope.accounts)
+        if scope.label_id is not None:
             where.append(
                 "thread_id IN (SELECT m2.thread_id FROM messages m2"
                 " JOIN message_labels ml ON ml.message_id = m2.message_id WHERE ml.label_id = ?)"
             )
-            params.append(label_id)
+            params.append(scope.label_id)
+        if scope.unread_only:
+            where.append("thread_id IN (SELECT thread_id FROM messages WHERE unread = 1)")
         sql = "SELECT COUNT(DISTINCT thread_id) AS n FROM messages"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -717,14 +736,15 @@ class InboxMixin(_Base):
         LinkedIn itself just named. One archived there leaves the inbox, stamped like an archive in Bento so
         that only a newer message or LinkedIn's own word brings it back; one moved back there returns. A change
         Scott made in Bento wins while it is on its way and for ten minutes after, since what the tab
-        heard may predate it. A Sponsored InMail follows LinkedIn like any other (a2883). Returns (threads put back, threads put away)."""
+        heard may predate it. A Sponsored InMail follows LinkedIn's placement like any other conversation
+        (a2883, undoing a2820's ad force-out). Returns (threads put back, threads put away)."""
         moved = {"inbox": 0, "away": 0}
         now = datetime.now(UTC).isoformat()
         with self._lock:
             self._conn.because("inbox read")
             for thread_id, place in places.items():
                 here = self._conn.execute(
-                    "SELECT MAX(in_inbox) AS inside, MIN(in_inbox) AS whole, MAX(chip = 'Sponsored') AS ad"
+                    "SELECT MAX(in_inbox) AS inside, MIN(in_inbox) AS whole"
                     " FROM messages WHERE thread_id = ? AND account = ? AND source = 'linkedin'",
                     (thread_id, account),
                 ).fetchone()
@@ -1598,15 +1618,18 @@ class InboxMixin(_Base):
         if str(latest["source"]) in ("slack", "messages", "messenger", "linkedin"):
             # Slack: the conversation (channel, or who the DM is with) then its line, so the header
             # says where this is, plus everyone who posted.
+            # Dedupe on the normalised display name, not the exact string (a2886): the same contact
+            # seen under two numbers/scrapes can spell the name with different spacing or case, which
+            # listed a participant twice in a Group DM title.
             participants = tuple(
-                dict.fromkeys(
+                dedupe_display_names(
                     "me" if str(r["from_address"]) == "self" else str(r["from_name"])
                     for r in rows
                     if str(r["from_address"]) == "self" or str(r["from_name"]).strip()
                 )
             )
-            to_names = (n.strip() for n in str(latest["to_line"]).split(","))
-            others = [p for p in dict.fromkeys([*participants, *to_names]) if p and p != "me"]
+            to_names = str(latest["to_line"]).split(",")
+            others = [p for p in dedupe_display_names([*participants, *to_names]) if p != "me"]
             chip = str(latest["chip"])
             if chip == "DM" and others:
                 chip = f"DM with {others[0]}"

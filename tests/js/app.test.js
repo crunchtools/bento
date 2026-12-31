@@ -385,10 +385,13 @@ global.document = {
   documentElement: makeNode("html"),
   body: docBody,
   getElementById: (id) => walkNodes(docBody).find((n) => n.id === id) || null,
+  querySelector: () => null, // app-helpers.js's load-time applyTheme() looks up the theme-color meta
   addEventListener() {},
   removeEventListener() {},
 };
-global.window = { print() {}, open() {}, addEventListener() {} };
+global.window = { print() {}, open() {}, addEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }) };
+global.localStorage = { getItem: () => null, setItem() {} };
 global.el = function (tag, className, text) { const n = makeNode(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
 global.svgIcon = function (name) { const n = makeNode("svg"); n.icon = name; return n; };
 global.bentoIsChatSource = isChatSource;      // real predicate under test
@@ -420,7 +423,28 @@ global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages
 
 global.bentoSendTrouble = sendTrouble; // real helper under test (shared failed-send wording)
 const { textSendsToShow, textSendBubble, queueText } = require("../../web/static/app-texts.js");
+// The shared email-action descriptors (app-helpers.js) the reader toolbar and the list bulk toolbar both
+// draw their icon + wording from, so the real BENTO_ACTIONS is what the reader toolbar renders here (a2885).
+const { BENTO_ACTIONS, BENTO_BULK_ORDER } = require("../../web/static/app-helpers.js");
+global.BENTO_ACTIONS = BENTO_ACTIONS;
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
+
+test("reader toolbar renders the shared BENTO_ACTIONS set (a2885: one source of truth with the list bulk toolbar)", () => {
+  const saved = global.currentThread;
+  global.currentThread = { thread_id: "t1", source: "gmail", account: "", unread: true, messages: [{ source: "gmail" }] };
+  const tb = messageToolbar();
+  global.currentThread = saved;
+  // Every shared bulk action's tooltip must appear in the reader toolbar. Mark read/unread is one toggling
+  // button in the reader (the bulk toolbar shows both), so it's checked separately; the rest match exactly.
+  for (const key of BENTO_BULK_ORDER) {
+    if (key === "read" || key === "unread") continue;
+    assert.ok(buttonNamed(tb, BENTO_ACTIONS[key].label),
+      "reader toolbar missing shared action: " + BENTO_ACTIONS[key].label);
+  }
+  const markBtn = allButtons(tb).find((b) =>
+    /^Mark (read|unread)$/.test(b.getAttribute("aria-label") || b.title || ""));
+  assert.ok(markBtn, "reader toolbar has a Mark read/unread button from the shared set");
+});
 
 test("thread card (Gmail): React opens a free emoji input, not the quick six (a2850/B7)", () => {
   // Gmail takes any single emoji (reaction_set "any"), so the card shows React and its menu is a free emoji

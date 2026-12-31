@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from bento.eml import IngestMessage, list_attachments
-from bento.store import DEFAULT_SETTINGS, SourceLabel, Store, ThreadRow, derive_message_id
+from bento.store import DEFAULT_SETTINGS, CountScope, SourceLabel, Store, ThreadRow, derive_message_id
 
 
 @pytest.fixture
@@ -465,7 +465,7 @@ def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
     assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00-05:00")
     assert store.snoozed_until("gmail:t1") == "2099-01-04T13:00:00+00:00"
     assert store.list_threads(inbox_only=True) == []
-    assert store.count_threads(inbox_only=True) == 0
+    assert store.count_threads(CountScope(inbox_only=True)) == 0
     assert [r.thread_id for r in store.list_snoozed_threads([""])] == ["gmail:t1"]
     store.upsert_messages("", [old])  # a re-sync of old mail doesn't wake it
     assert store.snoozed_until("gmail:t1")
@@ -477,8 +477,23 @@ def test_snooze_hides_from_inbox_until_new_mail(store: Store) -> None:
     assert [r.thread_id for r in store.list_threads(inbox_only=True)] == ["gmail:t1"]
     assert store.snooze_thread("gmail:t1", "2099-01-04T08:00:00+00:00")
     assert store.unsnooze_thread("gmail:t1")
-    assert store.count_threads(inbox_only=True) == 1
+    assert store.count_threads(CountScope(inbox_only=True)) == 1
     assert not store.snooze_thread("gmail:nope", "2099-01-04T08:00:00+00:00")
+
+
+def test_count_snoozed_threads_unread_only_counts_unread(store: Store) -> None:
+    # The Snoozed badge counts UNREAD conversations only (a2882); the Snoozed list still shows all.
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source_message_id="su", source_thread_id="tu", subject="u", ts=1_700_000_000.0, unread=True),
+            IngestMessage(source_message_id="sr", source_thread_id="tr", subject="r", ts=1_700_000_000.0, unread=False),
+        ],
+    )
+    assert store.snooze_thread("gmail:tu", "2099-01-04T08:00:00+00:00")
+    assert store.snooze_thread("gmail:tr", "2099-01-04T08:00:00+00:00")
+    assert store.count_snoozed_threads("") == 2
+    assert store.count_snoozed_threads("", unread_only=True) == 1
 
 
 def test_count_threads_by_source(store: Store) -> None:
@@ -490,9 +505,22 @@ def test_count_threads_by_source(store: Store) -> None:
             IngestMessage(source="slack", source_thread_id="C1", subject="c"),
         ],
     )
-    assert store.count_threads() == 3
-    assert store.count_threads("gmail") == 2
-    assert store.count_threads("slack") == 1
+    assert store.count_threads(CountScope()) == 3
+    assert store.count_threads(CountScope(source="gmail")) == 2
+    assert store.count_threads(CountScope(source="slack")) == 1
+
+
+def test_count_threads_unread_only_counts_only_unread_conversations(store: Store) -> None:
+    # The Gmail-style nav badge counts UNREAD conversations, not every one (a2882).
+    store.upsert_messages(
+        "",
+        [
+            IngestMessage(source="gmail", source_thread_id="T1", subject="unread one", unread=True),
+            IngestMessage(source="gmail", source_thread_id="T2", subject="read one", unread=False),
+        ],
+    )
+    assert store.count_threads(CountScope(source="gmail")) == 2
+    assert store.count_threads(CountScope(source="gmail", unread_only=True)) == 1
 
 
 def test_list_threads_filters_by_source(store: Store) -> None:
@@ -2530,7 +2558,7 @@ def test_folder_count_equals_list_over_every_folder_with_stubs(store: Store) -> 
         store.set_message_labels(message_id, [lid for lid in folders.values() if lid is not None], [])
 
     for name, label_id in folders.items():
-        count = store.count_threads(since=cutoff, accounts=[acct], label_id=label_id)
+        count = store.count_threads(CountScope(since=cutoff, accounts=[acct], label_id=label_id))
         listed = store.list_threads(since=cutoff, accounts=[acct], label_id=label_id)
         assert count == len(listed), f"folder {name}: count {count} != list {len(listed)}"
         # The old-but-stubbed thread must be in neither; only the genuinely recent one survives.
@@ -2538,7 +2566,7 @@ def test_folder_count_equals_list_over_every_folder_with_stubs(store: Store) -> 
         assert all(row.thread_id != "gmail:oldthread" for row in listed)
 
     # The inbox view (inbox_only) is no different: the stub must not float its thread back in.
-    assert store.count_threads(inbox_only=True, since=cutoff, accounts=[acct]) == len(
+    assert store.count_threads(CountScope(inbox_only=True, since=cutoff, accounts=[acct])) == len(
         store.list_threads(inbox_only=True, since=cutoff, accounts=[acct])
     )
 
@@ -2832,6 +2860,23 @@ def test_labels_for_account_flags_bento_only_labels(store: Store) -> None:
     assert flags["Customers/Acme"] is False
     assert flags["Projects/RHEL"] is False
     assert flags["Bento only"] is True
+
+
+def test_labels_for_account_badge_counts_only_unread_conversations(store: Store) -> None:
+    # The nav label badge counts UNREAD conversations, Gmail-style (a2882): the list still shows every
+    # thread carrying the label, but a read one drops off the badge.
+    store.upsert_messages(
+        _RH,
+        [
+            IngestMessage(source="gmail", source_message_id="u1", source_thread_id="TU", subject="u", unread=True),
+            IngestMessage(source="gmail", source_message_id="r1", source_thread_id="TR", subject="r", unread=False),
+        ],
+    )
+    work = store.find_or_create_source_label(SourceLabel("gmail", "WorkLbl", "WorkLbl", "WorkLbl"), _RH).id
+    assert store.set_message_labels("gmail:u1", [work], []) is not None
+    assert store.set_message_labels("gmail:r1", [work], []) is not None
+    counts = {label.path: label.count for label in store.labels_for_account(_RH)}
+    assert counts["WorkLbl"] == 1  # only the unread thread lights the badge
 
 
 def test_tried_and_unresolved_label_is_mirror_pending_and_not_queued(store: Store) -> None:
@@ -3658,7 +3703,7 @@ def test_an_old_conversation_in_the_inbox_shows_on_linkedin_only(store: Store, s
     store._conn.commit()
     want = [old] if shown else []
     assert [t.thread_id for t in store.list_threads(inbox_only=True, since=window, accounts=accounts)] == want
-    assert store.count_threads(inbox_only=True, since=window, accounts=accounts) == len(want)
+    assert store.count_threads(CountScope(inbox_only=True, since=window, accounts=accounts)) == len(want)
     assert store.list_threads(since=window, accounts=accounts) == []
     for reset in (True, False):
         up, tomb, _ = store.sync_delta(_EPOCH, accounts, window=window, upserts_only=reset)
@@ -4834,19 +4879,46 @@ def test_linkedin_preview_row_is_hidden_by_same_snippet_within_the_hour(store: S
 
 
 # item 7 -- chips
-def test_linkedin_chips_show_and_sponsored_stays_out_of_the_inbox(store: Store) -> None:
+def test_linkedin_chips_show_and_sponsored_stays_in_the_inbox(store: Store) -> None:
     for chip in ("DM", "Group DM", "InMail", "Other"):
         store.upsert_messages("linkedin", [_li_list(f"h-{chip}", cid=f"2-{chip}", chip=chip)])
     rows = {r.thread_id: r for r in store.list_threads(inbox_only=False, source="linkedin")}
     assert rows["linkedin:2-InMail"].chip == "InMail"  # the chip rides through to the list/header
     assert rows["linkedin:2-Other"].chip == "Other"
-    # A Sponsored row is forced out of the inbox at ingest, even if it was previously in.
+    # A Sponsored InMail follows LinkedIn's placement like any other and keeps its chip; it is NOT forced
+    # out of the inbox at ingest (a2883, undoing a2820's ad force-out -- LinkedIn shows it in Focused).
     store.upsert_messages("linkedin", [_li_list("hs", cid="2-spon", chip="DM")])
     store._conn.execute("UPDATE messages SET in_inbox = 1 WHERE thread_id = 'linkedin:2-spon'")
     store._conn.commit()
     store.upsert_messages("linkedin", [_li_list("hs", cid="2-spon", chip="Sponsored")])
-    row = store._conn.execute("SELECT in_inbox FROM messages WHERE thread_id = 'linkedin:2-spon'").fetchone()
-    assert int(row["in_inbox"]) == 0
+    row = store._conn.execute("SELECT in_inbox, chip FROM messages WHERE thread_id = 'linkedin:2-spon'").fetchone()
+    assert int(row["in_inbox"]) == 1  # stays in the inbox
+    assert row["chip"] == "Sponsored"  # and keeps the Sponsored chip
+
+
+def test_group_title_dedupes_a_participant_seen_under_two_numbers(store: Store) -> None:
+    # Google Messages can list the same person under two numbers or across two scrapes, spelling the
+    # name with different spacing or case, which doubled the group title -- 'Group DM: Melina Boyce,
+    # Dan Boyce, Dan Boyce, Melina Boyce' (a2886). Dedupe by normalised display name, first form kept.
+    def row(mid: str, who: str, ts: float) -> IngestMessage:
+        return IngestMessage(
+            source="messages", source_message_id=mid, source_thread_id="g1", from_name=who, to="",
+            chip="Group DM", subject="hi", snippet="hi", body_text="hi", ts=ts,
+        )  # fmt: skip
+
+    store.upsert_messages(
+        "messages",
+        [
+            row("m1", "Melina Boyce", 1_700_000_000.0),
+            row("m2", "Dan Boyce", 1_700_000_100.0),
+            row("m3", "Dan  Boyce ", 1_700_000_200.0),  # twin: extra/space differences
+            row("m4", "melina boyce", 1_700_000_300.0),  # twin: different case
+        ],
+    )
+    detail = store.get_thread("messages:g1")
+    assert detail is not None
+    assert detail.participants == ("Melina Boyce", "Dan Boyce")  # each once, first spelling kept
+    assert detail.title.split(" — ")[0] == "Group DM: Melina Boyce, Dan Boyce"
 
 
 @pytest.mark.parametrize("source", ["linkedin", "messenger", "messages"])
@@ -4959,12 +5031,15 @@ def test_linkedin_place_never_undoes_a_fresh_change_made_in_bento(store: Store) 
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
 
 
-def test_linkedin_place_never_puts_an_ad_in_the_inbox(store: Store) -> None:
+def test_linkedin_place_brings_a_sponsored_inmail_back_to_the_inbox(store: Store) -> None:
+    # a2883: a Sponsored InMail that LinkedIn shows in Focused is brought back to Bento's inbox like any
+    # other conversation (a2820 used to pin it out as an ad). This also restores rows an earlier build
+    # forced out: one sitting out-and-archived returns when LinkedIn next places it in the inbox.
     _linkedin_in_inbox(store, chip="Sponsored")
     store._conn.execute("UPDATE messages SET in_inbox = 0, archived_at = '2026-01-01T00:00:00+00:00'")
     store._conn.commit()
-    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)
-    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
 
 
 def test_linkedin_conversation_missing_from_a_partial_list_stays_in_the_inbox(store: Store) -> None:

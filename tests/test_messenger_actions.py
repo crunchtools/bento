@@ -17,7 +17,7 @@ import pytest
 
 from bento.eml import IngestMessage
 from bento.models import MESSENGER_ACCOUNT
-from bento.store import Store
+from bento.store import CountScope, Store
 from bento.webserver import BentoApp
 
 _CID = "7700441122"
@@ -716,7 +716,7 @@ def test_message_requests_stay_out_of_the_inbox_and_counts_but_list_under_reques
     inbox = store.list_threads(inbox_only=True)
     assert [r.thread_id for r in inbox] == ["messenger:100"]  # only the ordinary one
     # Unread counts ignore the request/spam threads even though both are unread.
-    assert store.count_threads(inbox_only=True) == 1
+    assert store.count_threads(CountScope(inbox_only=True)) == 1
     # M22 placement: "You may know" requests list under Requests; spam requests list under Spam (Prime).
     reqs = store.list_threads(source="messenger", view="requests")
     assert [r.thread_id for r in reqs] == ["messenger:200"]

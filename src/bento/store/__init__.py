@@ -114,7 +114,7 @@ from .drafts import DraftsMixin
 from .gmail_drafts import GmailDraftsMixin
 from .health import HealthMixin, SourceHealthReport
 from .history import HistoryMixin
-from .inbox import InboxMixin
+from .inbox import CountScope, InboxMixin
 from .labels import LabelsMixin
 from .media import MediaMixin
 from .messages import MessagesMixin
@@ -201,6 +201,7 @@ __all__ = [
     "Account",
     "AccountsMixin",
     "ActionsMixin",
+    "CountScope",
     "DraftsMixin",
     "HealthMixin",
     "HistoryMixin",

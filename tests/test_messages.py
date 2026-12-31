@@ -20,7 +20,7 @@ import pytest
 from bento import models
 from bento.eml import IngestMessage, parse_eml
 from bento.models import MESSAGES_ACCOUNT
-from bento.store import Store
+from bento.store import CountScope, Store
 from bento.store._constants import ACTION_MAX_RETRIES
 from bento.webserver import BentoApp
 
@@ -97,7 +97,9 @@ def test_two_texts_in_one_conversation_collapse_into_one_thread(store: Store) ->
             _text("m2", subject="sure", from_name="me", from_address="self", ts=_PAST_TS + 60),
         ],
     )
-    assert store.count_threads("messages") == 1  # grouped on the conversation id, not split per message
+    assert (
+        store.count_threads(CountScope(source="messages")) == 1
+    )  # grouped on the conversation id, not split per message
     detail = store.get_thread(f"messages:{_CID}")
     assert detail is not None
     assert len(detail.messages) == 2

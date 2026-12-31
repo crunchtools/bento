@@ -1,0 +1,2 @@
+Fixed
+A LinkedIn Sponsored InMail now appears in Bento's LinkedIn inbox again, with its "Sponsored" chip, and can be archived and labelled like any other conversation. Bento had been forcing every Sponsored row out as an ad, even though LinkedIn itself shows the InMail in Focused; now a Sponsored conversation follows LinkedIn's own placement, and ones that were wrongly hidden come back on the next sync.

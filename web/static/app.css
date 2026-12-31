@@ -1139,6 +1139,13 @@ body { margin: 0; }
   display: flex; align-items: center; justify-content: space-between;
   gap: 0.5rem; padding: 0.25rem 0.75rem;
   border-block-end: 1px solid var(--pf-t--global--border--color--default, #ededed);
+  /* Gmail-style: pin the action toolbar to the top of the scrolling list pane (.bento-list-section is the
+     scroll container) so the bulk actions stay reachable at any scroll depth, incl. the very bottom. The
+     list sits below the masthead in the page grid, so top:0 (no safe-area-inset-top) is the right offset. */
+  position: sticky;
+  top: 0;
+  z-index: var(--pf-t--global--z-index--md, 300);
+  background: var(--pf-t--global--background--color--primary--default, #ffffff);
 }
 .bento-listbar__left, .bento-listbar__right { display: flex; align-items: center; gap: 0.25rem; }
 .bento-listbar__select { display: inline-flex; align-items: center; gap: 0.1rem; }

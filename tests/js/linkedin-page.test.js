@@ -518,7 +518,9 @@ test("an image drawn in a LinkedIn bubble is captured to media; the sender avata
   assert.ok(!row.photos[0].id.includes(":")); // a media id must be colon-free (/api/media keys split at the first colon)
 });
 
-test("ads stay out of the inbox; InMail and Other are labelled; an archived one isn't put back", async () => {
+test("a Sponsored InMail is in the inbox, keeps its chip; InMail and Other too; an archived one isn't put back", async () => {
+  // a2883: LinkedIn shows a Sponsored InMail in Focused, so Bento keeps it in the inbox like any other
+  // conversation (a2820 used to force every 'Sponsored' row out as an ad); it still carries its chip.
   const page = await openPage();
   const extra = (cid, who, more) => conversation(cid, [who], message(cid, cid.slice(2, 5), who, "Hey " + cid, page.now), more);
   Object.assign(PEOPLE, { adv: "Ad Vert", rec: "Rae Cruiter", oth: "Otto Ther", arc: "Archie Ved" });
@@ -527,7 +529,7 @@ test("ads stay out of the inbox; InMail and Other are labelled; an archived one 
   await page.pass(1000);
   assert.deepEqual(["2-adv==", "2-rec==", "2-oth==", "2-ann=="].map((c) => page.last(c, "L").chip), ["Sponsored", "InMail", "Other", "DM"]);
   const inbox = page.truths.pop().join(" ");
-  assert.deepEqual(["2-adv==", "2-arc==", "2-rec==", "2-oth=="].map((c) => inbox.includes(c)), [false, false, true, true]);
+  assert.deepEqual(["2-adv==", "2-arc==", "2-rec==", "2-oth=="].map((c) => inbox.includes(c)), [true, false, true, true]);
 });
 
 test("one archived or moved back on LinkedIn, here or on his phone, is told to Bento, once", async () => {

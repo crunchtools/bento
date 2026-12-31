@@ -24,6 +24,7 @@ from bento.store import (
     CATEGORY_PATH_TOKENS,
     FOLDER_LABEL_PATHS,
     RESERVED_LABEL_PATHS,
+    CountScope,
     LabelRow,
     ThreadDetail,
     ThreadRow,
@@ -837,28 +838,40 @@ class ThreadsMixin(_Base):
     )
 
     def _folder_count(self, folder_id: str, address: str, since: str | None, kind: str = "gmail") -> int:
-        """The count badge for one per-account folder. Gmail Inbox mirrors Gmail's nav number --
-        unread conversations in Primary. Slack has no read state, so its Inbox badge is the count of
-        conversations IN the inbox (the number that means something without unread). All Mail /
-        Archived queries membership; a system folder queries its reserved label (0 until the sweep
-        has backed it). Counts honour the ACCOUNT's own lookback window."""
+        """The count badge for one per-account folder, Gmail's nav rule: UNREAD conversations, hidden
+        at zero (a2882). Gmail Inbox is Primary's unread; a chat Inbox (no per-channel read state for
+        Slack, but DMs/Messages/Messenger/LinkedIn do carry unread) is its inbox threads with an
+        unread message. Gmail's All Mail, Sent and Trash carry no badge at all; a chat account's
+        Archived (the same membership query, relabelled) shows its unread like any folder. Snoozed and
+        every system/label folder show unread too -- except Drafts, which keeps its total, as Gmail
+        does. Counts honour the ACCOUNT's own lookback window."""
         since = self._window_since_for(address)
-        if folder_id == "inbox":
-            if kind in ("slack", "messages", "messenger", "linkedin"):
-                return self._store.count_threads(inbox_only=True, since=since, accounts=[address], unread_only=True)
-            return self._store.count_primary_unread(address, "gmail", since=since)
-        if folder_id in ("allmail", "trash", "sent"):
-            return 0  # Gmail shows no badge on All Mail, Trash or Sent
-
-        if folder_id == "snoozed":
-            return self._store.count_snoozed_threads(address)
-        label_path = FOLDER_LABEL_PATHS.get(folder_id)
-        label_id = self._store.label_id_by_path(label_path) if label_path else None
-        if label_id is None:
+        chat = kind in ("slack", "messages", "messenger", "linkedin")
+        # Gmail's All Mail, Sent and Trash carry no badge at all (a chat account's Archived -- folder_id
+        # 'allmail' too -- does show unread, so it is NOT included here).
+        if folder_id in ("sent", "trash") or (folder_id == "allmail" and not chat):
             return 0
-        # Drafts keeps its total, as Gmail does; every other folder badge counts unread only.
+        if folder_id == "inbox" and not chat:
+            return self._store.count_primary_unread(address, "gmail", since=since)
+        if folder_id == "snoozed":
+            return self._store.count_snoozed_threads(address, unread_only=True)
+        # A system/user folder counts its reserved label; Inbox and Archived ('allmail') count membership,
+        # not a label. An unknown or not-yet-backed label is 0.
+        label_id: int | None = None
+        if folder_id not in ("inbox", "allmail"):
+            label_path = FOLDER_LABEL_PATHS.get(folder_id)
+            label_id = self._store.label_id_by_path(label_path) if label_path else None
+            if label_id is None:
+                return 0
+        # Drafts keeps its total; every other badge counts unread conversations only.
         return self._store.count_threads(
-            since=since, accounts=[address], label_id=label_id, unread_only=folder_id != "drafts"
+            CountScope(
+                inbox_only=folder_id == "inbox",
+                since=since,
+                accounts=[address],
+                label_id=label_id,
+                unread_only=folder_id != "drafts",
+            )
         )
 
     def _api_folders(self) -> Response:
@@ -873,7 +886,9 @@ class ThreadsMixin(_Base):
         # with the rows the view shows (a2864). 0 until the sweep has backed the Starred label.
         starred_label_id = self._store.label_id_by_path(FOLDER_LABEL_PATHS["starred"])
         starred_count = (
-            self._store.count_threads(since=since, accounts=enabled, label_id=starred_label_id, unread_only=True)
+            self._store.count_threads(
+                CountScope(since=since, accounts=enabled, label_id=starred_label_id, unread_only=True)
+            )
             if starred_label_id is not None
             else 0
         )
@@ -911,7 +926,7 @@ class ThreadsMixin(_Base):
                     "id": "allinboxes",
                     "label": "All inboxes",
                     "count": self._store.count_threads(
-                        inbox_only=True, since=since, accounts=enabled, unread_only=True
+                        CountScope(inbox_only=True, since=since, accounts=enabled, unread_only=True)
                     ),
                     # Unified Starred count (the reserved Starred label across every enabled account).
                     "starred": starred_count,

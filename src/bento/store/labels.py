@@ -117,7 +117,7 @@ class LabelsMixin(_Base):
                 -- again for each label (5s on a 1,000-label account); CROSS JOIN keeps the order.
                 WITH counts AS MATERIALIZED (
                     SELECT ml.label_id AS label_id, COUNT(DISTINCT m.thread_id) AS threads,
-                           -- The badge counts unread conversations only, as Gmail's nav does.
+                           -- The badge counts unread conversations only, as Gmail's nav does (a2882).
                            COUNT(DISTINCT CASE WHEN m.unread = 1 THEN m.thread_id END) AS unread_threads
                       FROM message_labels ml CROSS JOIN messages m ON m.message_id = ml.message_id
                      WHERE m.account = ?
@@ -164,6 +164,7 @@ class LabelsMixin(_Base):
             for label in self._labels_query(
                 """
                 SELECT l.id, l.name, l.parent_id, l.color, l.path,
+                       -- The badge counts unread conversations only, as Gmail's nav does (a2882).
                        (SELECT COUNT(DISTINCT m.thread_id)
                           FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
                          WHERE ml.label_id = l.id AND m.unread = 1) AS count

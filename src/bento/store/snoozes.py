@@ -183,14 +183,18 @@ class SnoozesMixin(_Base):
             ).fetchall()
             return self._rows_to_threadrows(rows)
 
-    def count_snoozed_threads(self, account: str) -> int:
-        """How many of ``account``'s threads are snoozed and not yet due (the Snoozed badge)."""
+    def count_snoozed_threads(self, account: str, *, unread_only: bool = False) -> int:
+        """How many of ``account``'s threads are snoozed and not yet due (the Snoozed badge). With
+        ``unread_only`` the badge counts only those carrying an unread message, as Gmail's nav
+        does -- unread conversations, not all of them (a2882)."""
+        unread = " AND thread_id IN (SELECT thread_id FROM messages WHERE unread = 1)" if unread_only else ""
+        # `unread` is a constant SQL fragment, never caller input; account is bound.
+        query = (
+            "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE account = ? AND thread_id IN"  # noqa: S608
+            f" (SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now')){unread}"
+        )
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE account = ? AND thread_id IN"
-                " (SELECT thread_id FROM snoozes WHERE until > strftime('%Y-%m-%dT%H:%M:%S', 'now'))",
-                (account,),
-            ).fetchone()
+            row = self._conn.execute(query, (account,)).fetchone()
         return int(row[0]) if row else 0
 
     def snoozed_until(self, thread_id: str) -> str:

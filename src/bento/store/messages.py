@@ -602,8 +602,8 @@ class MessagesMixin(_Base):
                 if became_self_addressed:
                     in_inbox = 1
                 # A Sponsored LinkedIn row (InMail) follows LinkedIn's own placement like any other
-                # conversation and keeps its chip (a2883; a2820 used to force it out as an ad).
-                sponsored = False
+                # conversation and keeps its 'Sponsored' chip; it is NOT forced out of the inbox (a2883,
+                # which undoes a2820's ad force-out -- LinkedIn itself shows a Sponsored InMail in Focused).
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
@@ -612,8 +612,6 @@ class MessagesMixin(_Base):
                         inbox_reason = "self-note"  # a2813: a new self message
                     elif became_self_addressed:
                         inbox_reason = "self-addressed"  # batch 13: an existing row that just became self-addressed
-                    elif sponsored:
-                        inbox_reason = "sponsored"  # a2820: a LinkedIn ad is never an inbox conversation
                     else:
                         inbox_reason = reason
                     inbox_changed_at = received_at

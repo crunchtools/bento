@@ -1,0 +1,2 @@
+Changed
+The conversation-list toolbar now matches the open-conversation toolbar: the bulk actions on selected conversations use the same icons, in the same order, with the same labels (Archive, Delete, Mark read, Mark unread, Snooze, Move to, Labels), drawn from one shared definition so the two can never drift apart. The list toolbar also stays pinned to the top of the list while you scroll, the way Gmail's does, so the actions are always in reach.

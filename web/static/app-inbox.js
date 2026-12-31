@@ -786,6 +786,30 @@
     return pageThreads.map(function (t) { return t.thread_id; });
   }
 
+  // Bulk "Labels": open the shared label picker across every selected thread, the way the reader toolbar
+  // opens it for one thread (app-thread.js openLabels). Gathers each thread's messages (id + current labels)
+  // so a label applies across whole conversations, mirroring doMoveTo's gather; scopes the picker to one
+  // account when every target shares it. Reuses the existing openLabelPicker bulk path (app-picker.js).
+  async function openBulkLabelPicker(threadIds) {
+    const ids = (threadIds || []).slice();
+    if (!ids.length) return;
+    // Fetch every target's thread in parallel; a thread that can't be loaded is skipped (allSettled), and
+    // if NONE load the toast below is the honest outcome -- no per-iteration catch that only logs.
+    const results = await Promise.allSettled(ids.map(function (id) {
+      return getJSON("/api/threads/" + encodeURIComponent(id));
+    }));
+    let messages = [];
+    const accounts = new Set();
+    results.forEach(function (r) {
+      if (r.status !== "fulfilled" || !r.value) return;
+      messages = messages.concat(r.value.messages || []);
+      if (r.value.account) accounts.add(r.value.account);
+    });
+    if (!messages.length) { showToast("Couldn't load those conversations' labels.", "danger"); return; }
+    openLabelPicker(messages, function () { applyCurrentView(); },
+      { account: accounts.size === 1 ? Array.from(accounts)[0] : "" });
+  }
+
 
   // The Gmail-style toolbar above the list: a select-all checkbox (with dropdown caret),
   // refresh and a ⋮ menu on the left; "1–N of N" with ‹ › paging on the right. The select-all
@@ -829,31 +853,30 @@
     toolbarRefreshEl = refresh; // so setSyncing can spin it and setSyncStatus can retitle it
     left.appendChild(refresh);
 
-    // Selection actions: archive / delete / read / unread / star, acting on every
-    // ticked thread. Hidden until something on the page is selected.
+    // Selection actions, acting on every ticked thread. Same named SVG icons, order and tooltip wording
+    // as the open-conversation toolbar (app-thread.js): both build buttons with cardIcon(svgIcon(...)) off
+    // the shared BENTO_ACTIONS descriptors, so the two toolbars can't drift (a2885). Hidden until a row is ticked.
     const selActions = el("div", "bento-listbar__selactions");
-    function barAction(glyph, label, fn) {
-      const b = el("button", "pf-v6-c-button pf-m-plain pf-m-small");
-      b.type = "button"; b.setAttribute("aria-label", label); b.title = label;
-      b.appendChild(el("span", "bento-icon", glyph));
-      b.addEventListener("click", function () {
+    const bulkHandlers = {
+      archive: function (ids) { doThreadAction("archive", ids); },
+      delete: function (ids) { doThreadAction("trash", ids); },
+      read: function (ids) { doThreadAction("read", ids); },
+      unread: function (ids) { doThreadAction("unread", ids); },
+      snooze: function (ids) { openSnoozePicker(ids); },
+      move: function (ids) { doMoveTo(ids); },
+      label: function (ids) { openBulkLabelPicker(ids); },
+    };
+    function barAction(key) {
+      const spec = BENTO_ACTIONS[key];
+      const fn = bulkHandlers[key];
+      // cardIcon(svgIcon(...)) is the same shared builder the reader toolbar uses (app-thread.js act()),
+      // off the same BENTO_ACTIONS descriptors, so the two toolbars' icons and wording can't drift (a2885).
+      return cardIcon(svgIcon(spec.icon), spec.label, function () {
         const ids = Array.from(selectedIds);
         if (ids.length) fn(ids);
       });
-      return b;
     }
-    selActions.appendChild(barAction("\u{1F5C4}", "Archive selected",
-      function (ids) { doThreadAction("archive", ids); }));
-    selActions.appendChild(barAction("\u{1F4C1}", "Move selected to…",
-      function (ids) { doMoveTo(ids); }));
-    selActions.appendChild(barAction("\u{1F5D1}", "Delete selected",
-      function (ids) { doThreadAction("trash", ids); }));
-    selActions.appendChild(barAction("✉", "Mark selected read",
-      function (ids) { doThreadAction("read", ids); }));
-    selActions.appendChild(barAction("✓", "Mark selected unread",
-      function (ids) { doThreadAction("unread", ids); }));
-    selActions.appendChild(barAction("★", "Star selected",
-      function (ids) { doThreadAction("star", ids, true); }));
+    BENTO_BULK_ORDER.forEach(function (key) { selActions.appendChild(barAction(key)); });
     toolbarSelActions = selActions;
     left.appendChild(selActions);
 

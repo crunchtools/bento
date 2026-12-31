@@ -181,7 +181,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await openList(page);
   const t0 = await total(page);
   await page.locator("li.bento-thread").first().click(); // open a gmail thread
-  const moveBtn = page.locator('button[aria-label="Move to"]');
+  const moveBtn = page.locator('#detail-actionrow button[aria-label="Move to"]');
   await expect(moveBtn).toBeVisible();
   await moveBtn.click();
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
@@ -206,7 +206,7 @@ test("flow 3: Move-to archives a Gmail thread and is present on Slack", async ({
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   // Confirm it is really the Slack conversation that opened, not a leftover Gmail one.
   await expect(page.locator("#detail-view")).toContainText(/ping on the thing|on it, sending/i);
-  const slackMoveBtn = page.locator('button[aria-label="Move to"]');
+  const slackMoveBtn = page.locator('#detail-actionrow button[aria-label="Move to"]');
   await expect(slackMoveBtn).toBeVisible();
 
   // Actually move the Slack conversation, not just confirm the control exists: pick a
@@ -360,7 +360,7 @@ test("flow 6: selecting several rows and bulk-archiving removes them, and one Un
   await cbs.nth(0).click();
   await cbs.nth(1).click();
   await expect(page.locator(".bento-listbar__selactions")).toHaveClass(/is-shown/);
-  await page.click('button[aria-label="Archive selected"]');
+  await page.click('.bento-listbar__selactions button[aria-label="Archive"]');
   await expect.poll(() => total(page), { timeout: 15_000 }).toBe(t0 - 2);
   const undone = page.waitForResponse((r) => r.url().endsWith("/api/actions/undo"));
   await page.locator("#bento-toast").getByText("Undo").click();
@@ -443,7 +443,7 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   // The email toolbar is the same: Archive, Delete and Move to all present (Bento applies them).
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
-  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Move to"]')).toBeVisible();
 });
 
 // a2863 (Scott's call): Settings is ONE Accounts list, each account a self-contained box carrying its own
@@ -537,7 +537,7 @@ test("flow 11: a Slack thread is email-shaped and offers a reply", async ({ page
   // Same email toolbar, plus Slack's link out.
   await expect(page.locator('#detail-actionrow button[aria-label="Archive"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Delete"]')).toBeVisible();
-  await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
+  await expect(page.locator('#detail-actionrow button[aria-label="Move to"]')).toBeVisible();
   await expect(page.locator('#detail-actionrow button[aria-label="Open in Slack"]')).toHaveCount(1);
 });
 
@@ -704,7 +704,7 @@ test("flow 8: Move-to POSTs an archive action, not just a label", async ({ page 
   });
   await openList(page);
   await page.locator("li.bento-thread").first().click();
-  await page.locator('button[aria-label="Move to"]').click();
+  await page.locator('#detail-actionrow button[aria-label="Move to"]').click();
   await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
   await page.locator(".bento-picker__row--move").first().click();
   await expect
@@ -1559,7 +1559,9 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
 // star POST and the unified Starred badge then shows a non-zero count.
 test("flow 20: starring refreshes the sidebar's Starred count from the server (a2875)", async ({ page }) => {
   await openList(page);
-  const top = page.locator("li.bento-thread").filter({ has: page.locator('[aria-label="Star"]') }).first();
+  // The Starred badge counts UNREAD starred conversations (Gmail-style, a2882), so star an UNREAD row or the
+  // badge stays 0. Unread rows carry .is-unread; the seed makes every third gmail thread unread.
+  const top = page.locator("li.bento-thread.is-unread").filter({ has: page.locator('[aria-label="Star"]') }).first();
   const refreshed = page.waitForResponse(
     (r) => new URL(r.url()).pathname === "/api/folders" && r.request().method() === "GET",
     { timeout: 30_000 },
@@ -1627,4 +1629,59 @@ test.describe("reactions on a phone", () => {
     });
     await expect(reactMenu).toBeVisible();
   });
+});
+
+// a2885: the list bulk toolbar is pinned to the top of the scrolling list pane (Gmail-style), so the bulk
+// actions stay reachable at any scroll depth. The crux is that after scrolling the list to the very bottom
+// the toolbar still sits at the top of the pane, not scrolled off with the rows.
+test("flow 27: the list toolbar stays pinned to the top of the list pane when the list is scrolled to the bottom (a2885)", async ({ page }) => {
+  await openList(page);
+  const listbar = page.locator(".bento-listbar");
+  await expect(listbar).toBeVisible();
+  const pane = page.locator(".bento-list-section");
+  // There must be enough rows to actually scroll, or "stays pinned" proves nothing.
+  await pane.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect.poll(() => pane.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  // Scrolled to the bottom, the toolbar is still in the viewport and its top sits at the top of the pane.
+  await expect(listbar).toBeInViewport();
+  const offset = await page.evaluate(() => {
+    const bar = document.querySelector(".bento-listbar").getBoundingClientRect();
+    const p = document.querySelector(".bento-list-section").getBoundingClientRect();
+    return bar.top - p.top;
+  });
+  expect(Math.abs(offset)).toBeLessThanOrEqual(2); // sticky: the bar's top rides the top of the list pane
+});
+
+// a2885: the list bulk toolbar and the open-conversation (reader) toolbar render the SAME action set --
+// same named SVG icons and the same tooltip wording -- because both are built from the shared BENTO_ACTIONS
+// descriptors with cardIcon(svgIcon(...)). Guards against the two drifting (the bulk bar used to use emoji glyphs).
+test("flow 28: the list bulk toolbar matches the reader toolbar's action set, with named SVG icons not emoji (a2885)", async ({ page }) => {
+  await openList(page);
+  // Select a couple of rows to reveal the bulk actions.
+  const cbs = page.locator(".bento-thread__cb");
+  expect(await cbs.count()).toBeGreaterThanOrEqual(2);
+  await cbs.nth(0).click();
+  await cbs.nth(1).click();
+  await expect(page.locator(".bento-listbar__selactions")).toHaveClass(/is-shown/);
+
+  // The bulk actions are the shared set, in the reader's order, each a named SVG icon (not an emoji glyph).
+  const bulkButtons = page.locator(".bento-listbar__selactions button");
+  const bulkLabels = await bulkButtons.evaluateAll((els) => els.map((e) => e.getAttribute("aria-label")));
+  expect(bulkLabels).toEqual(["Archive", "Delete", "Mark read", "Mark unread", "Snooze", "Move to", "Labels"]);
+  expect(await bulkButtons.locator("svg").count()).toBe(bulkLabels.length); // every action is an inline SVG icon
+  // No leftover emoji text content in the bulk buttons.
+  const bulkText = (await bulkButtons.allInnerTexts()).join("").trim();
+  expect(bulkText).toBe("");
+
+  // Open a Gmail thread and read its reader toolbar's actions.
+  await page.locator("li.bento-thread").first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  const readerLabels = await page.locator(".bento-mtoolbar__left button")
+    .evaluateAll((els) => els.map((e) => e.getAttribute("aria-label")));
+  // Every shared bulk action's tooltip appears in the reader toolbar too (read/unread is one toggling button
+  // there, shown as whichever applies), proving both toolbars draw from the one shared action set.
+  for (const label of ["Archive", "Delete", "Snooze", "Move to", "Labels"]) {
+    expect(readerLabels).toContain(label);
+  }
+  expect(readerLabels.some((l) => l === "Mark read" || l === "Mark unread")).toBe(true);
 });

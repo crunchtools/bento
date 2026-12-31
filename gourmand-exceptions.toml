@@ -166,6 +166,13 @@ classification = "by_design"
 # ---- #19 lint wave (Ashigaru a2728): ruff-required suppressions and parametrised SQL ----
 [[exceptions]]
 check = "EV001-lint_suppression"
+path = "src/bento/store/snoozes.py"
+pattern = "count_snoozed_threads"
+justification = "count_snoozed_threads: S608 on a parametrised SQL query — the only variable spliced in (`unread`) is a constant SQL fragment chosen by the bool flag, never caller input, and the account is a bound parameter (a2882). The underlying rule is satisfied by design; the noqa documents why."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
 path = "src/bento/eml.py"
 pattern = "_part_reactions"
 justification = "_part_reactions: ruff-required suppression(s) — inherent complexity, reasoned on the noqa ; branch count inherent to the function, reasoned on the noqa. The underlying rule is satisfied by design; the noqa documents why."

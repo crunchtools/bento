@@ -984,6 +984,8 @@
     left.appendChild(back);
     const tid = currentThread && currentThread.thread_id;
     function act(icon, label, fn, cls, reason) {
+      // cardIcon(svgIcon(...)) is the shared button builder the list bulk toolbar (app-inbox.js) also uses;
+      // both draw their icon + wording from the shared BENTO_ACTIONS descriptors so the two can't drift (a2885).
       const b = cardIcon(svgIcon(icon), label, fn);
       // Capability contract (#10): an inert action (fn == null) is shown greyed with a SPECIFIC reason,
       // never as a live button that silently swallows the click. PatternFly styles [disabled] as greyed,
@@ -1030,7 +1032,7 @@
       || (currentThread.messages || []).map(function (m) { return m && m.chip; }).find(Boolean))) || "";
     const isSlackChannel = threadSource === "slack" && threadChip.charAt(0) === "#";
     // Primary actions: always visible, even on the narrowest phone (Gmail-app style).
-    left.appendChild(act("archive", "Archive", function () {
+    left.appendChild(act(BENTO_ACTIONS.archive.icon, BENTO_ACTIONS.archive.label, function () {
       if (tid) { doThreadAction("archive", [tid]); exitThread(); }
     }));
     // ``appSettings`` is a cross-file global in the browser; guard with typeof so the toolbar also renders
@@ -1039,7 +1041,7 @@
     // The conversation's display name, to name it in the confirm modal ("Delete chat with <name> …").
     const threadTitle = ((currentThread && (currentThread.title || currentThread.subject)) || "").trim();
     const del = bentoDeleteControl(threadSource, bentoMirrorOn(threadSource, settings), threadTitle);
-    left.appendChild(act("delete", del.label, function () {
+    left.appendChild(act(BENTO_ACTIONS.delete.icon, del.label, function () {
       if (!tid) return;
       // A reversible local trash goes straight through; the irreversible Messenger "Delete chat" takes an
       // in-page confirm whose red button arms this one mirror to run live (M24).
@@ -1057,7 +1059,7 @@
     const readVerb = (listRow || currentThread || {}).unread && !isSlackChannel ? "read" : "unread";
     // Mark unread is live on everything except a Slack channel: Slack reports read state only for DMs and
     // group DMs, so a channel's unread can't be driven back (item 6) -- grey it with a reason, never hide it.
-    left.appendChild(act(readVerb, "Mark " + readVerb,
+    left.appendChild(act(BENTO_ACTIONS[readVerb].icon, BENTO_ACTIONS[readVerb].label,
       isSlackChannel ? null : function () {
         if (tid) { doThreadAction(readVerb, [tid]); exitThread(); }
       },
@@ -1085,7 +1087,7 @@
       ...(canUnarchive ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {
         if (tid) { doThreadAction("unarchive", [tid]); exitThread(); }
       } }] : []),
-      { icon: "spam", label: "Report spam", reason: spamCtl.reason,
+      { icon: BENTO_ACTIONS.spam.icon, label: BENTO_ACTIONS.spam.label, reason: spamCtl.reason,
         fn: spamCtl.active ? function () {
           if (!tid) return;
           // Gmail's spam is reversible and goes straight through; the Messenger e2ee report takes the in-page
@@ -1096,12 +1098,12 @@
             onConfirm: function () { doThreadAction("spam", [tid], undefined, { confirmLive: true }); exitThread(); },
           });
         } : null },
-      { icon: "snooze", label: "Snooze", fn: function () { if (tid) openSnoozePicker([tid]); } },
+      { icon: BENTO_ACTIONS.snooze.icon, label: BENTO_ACTIONS.snooze.label, fn: function () { if (tid) openSnoozePicker([tid]); } },
       // Add to tasks is not built yet: greyed with the specific reason, not a bare "not available".
       { icon: "tasks", label: "Add to tasks", fn: null, reason: "Gmail Tasks isn't connected to Bento" },
-      { icon: "move", label: "Move to", reason: orgReason,
+      { icon: BENTO_ACTIONS.move.icon, label: BENTO_ACTIONS.move.label, reason: orgReason,
         fn: orgReason ? null : function () { if (tid) doMoveTo([tid]); } },
-      { icon: "label", label: "Labels", reason: orgReason, fn: orgReason ? null : openLabels }
+      { icon: BENTO_ACTIONS.label.icon, label: BENTO_ACTIONS.label.label, reason: orgReason, fn: orgReason ? null : openLabels }
     ];
     secondary.forEach(function (it) {
       left.appendChild(act(it.icon, it.label, it.fn, "bento-mtoolbar__secondary", it.reason));

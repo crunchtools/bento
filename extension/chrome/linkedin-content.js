@@ -725,8 +725,8 @@ function bentoLiConversationRow(conv) {
   });
 }
 
-// Whether a conversation belongs in Bento's inbox: not one put away on LinkedIn. A Sponsored InMail counts,
-// as LinkedIn shows it in Focused (a2883).
+// Whether a conversation belongs in Bento's inbox: not one put away on LinkedIn. A Sponsored InMail
+// counts, as LinkedIn itself shows it in Focused (a2883; a2820 used to force it out as an ad).
 function bentoLiInInbox(conv) {
   var categories = conv.categories || [];
   return categories.indexOf("ARCHIVE") < 0 && categories.indexOf("SPAM") < 0;

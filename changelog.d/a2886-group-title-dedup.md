@@ -1,0 +1,2 @@
+Fixed
+A group chat's title and participant list no longer repeat a person. The same contact seen under two phone numbers, or across two scrapes, could be spelled slightly differently and so get listed twice (for example "Group DM: Melina Boyce, Dan Boyce, Dan Boyce, Melina Boyce"); names are now matched regardless of spacing or case, so each participant appears once, in the order they were first seen.

@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
@@ -304,10 +305,17 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
     read only to tell whether Scott is in the thread and as the last-ditch fallback."""
     chat_rows = [row for row in rows if _is_chat(row)]
     people: list[str] = []
+    seen: set[str] = set()
 
     def add(name: str) -> None:
         name = name.strip()
-        if name and name != "me" and name not in people:
+        if not name or name == "me":
+            return
+        # Dedupe on the normalised display name (a2886): the same contact under two numbers can spell it
+        # with different spacing/case, which an exact match would list twice.
+        key = _norm_name_key(name)
+        if key not in seen:
+            seen.add(key)
             people.append(name)
 
     for row in chat_rows:
@@ -368,16 +376,48 @@ def _derive_chat_to_line(source: str, chip: str, from_address: str, to_line: str
     return to_line
 
 
+def _norm_name_key(name: str) -> str:
+    """The key a display name is deduped on: trimmed, inner whitespace collapsed to one space, and
+    casefolded. The same person seen under two phone numbers or in two scrapes can carry the name with
+    different spacing or case, so comparing on this key -- while keeping the first form seen -- folds
+    the twins together (a2886)."""
+    return " ".join(name.split()).casefold()
+
+
+def dedupe_display_names(names: Iterable[str]) -> list[str]:
+    """``names`` deduped by display name, first-appearance order kept, the first form of each seen
+    returned. Blanks are dropped. Fixes a group title listing a participant twice because two rows for
+    the one person spelled the name differently ('Group DM: Melina Boyce, Dan Boyce, Dan Boyce,
+    Melina Boyce', a2886). "me" is deduped the same way as any other name."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        name = raw.strip()
+        if not name:
+            continue
+        key = _norm_name_key(name)
+        if key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
 def _thread_other_parties(rows: list[Any]) -> list[str]:
     """The non-"me" participants of a chat thread, first-seen order, deduped: every sender who is not
     Scott, plus every name already written on a row's recipient line (minus "me" and any "#channel"
     chip). Used by the one-off to-line backfill to name an OWN (self) message's recipient, which only
     a whole-thread view reveals."""
     others: list[str] = []
+    seen: set[str] = set()
 
     def add(name: str) -> None:
         name = name.strip()
-        if name and name != "me" and not name.startswith("#") and name not in others:
+        if not name or name == "me" or name.startswith("#"):
+            return
+        # Dedupe on the normalised display name (a2886), so a twin spelling does not list a person twice.
+        key = _norm_name_key(name)
+        if key not in seen:
+            seen.add(key)
             others.append(name)
 
     for row in rows:

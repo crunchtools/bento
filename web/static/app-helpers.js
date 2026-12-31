@@ -346,6 +346,26 @@
     return svg;
   }
 
+  // --- Shared email-action set --------------------------------------------
+  // ONE source of truth for the email action buttons' icon + tooltip wording, so the open-conversation
+  // (reader) toolbar in app-thread.js and the list bulk toolbar in app-inbox.js can't drift in icon,
+  // order or wording (a2885). Both import these: the reader reads BENTO_ACTIONS[key] for each button it
+  // shows, the bulk toolbar renders BENTO_BULK_ORDER in order. Icons are named svgIcon() icons, never emoji.
+  const BENTO_ACTIONS = {
+    archive: { icon: "archive", label: "Archive" },
+    delete:  { icon: "delete",  label: "Delete" },
+    read:    { icon: "read",    label: "Mark read" },
+    unread:  { icon: "unread",  label: "Mark unread" },
+    snooze:  { icon: "snooze",  label: "Snooze" },
+    move:    { icon: "move",    label: "Move to" },
+    label:   { icon: "label",   label: "Labels" },
+    spam:    { icon: "spam",    label: "Report spam" },
+  };
+  // The list bulk toolbar's actions, in the reader toolbar's left-to-right order. Mark read and mark
+  // unread are both shown (a selection can mix states); the reader shows one toggling button instead.
+  // Both toolbars build their buttons with cardIcon(svgIcon(icon), label, fn) off these descriptors.
+  const BENTO_BULK_ORDER = ["archive", "delete", "read", "unread", "snooze", "move", "label"];
+
   // Parse an ISO-8601/RFC date string into a valid Date, or null if it can't be
   // parsed. Never throws.
   function parseDate(value) {
@@ -494,6 +514,6 @@
 
 // Node export for unit tests (the browser ignores this). Exposes the pure date helpers only.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { formatListDate, parseDate, deleteDraft };
+  module.exports = { formatListDate, parseDate, deleteDraft, BENTO_ACTIONS, BENTO_BULK_ORDER };
 }
 
