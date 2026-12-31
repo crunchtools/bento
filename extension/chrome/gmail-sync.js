@@ -49,6 +49,14 @@ function listIsWhole(root) {
   return Array.isArray(root) && root[3] === 0;
 }
 
+// Whether a Gmail URL hash is the inbox: '#inbox' (optionally paged, '#inbox/p2'), or the bare app root
+// (no hash), which opens the inbox too. Used to tell an Inbox-folder (fd) load from any other folder's,
+// so only the real inbox fd is taken for inbox truth. Pure and exported for tests.
+function isInboxHash(hash) {
+  var h = String(hash || "").replace(/^#/, "");
+  return h === "" || h === "inbox" || h.indexOf("inbox/") === 0;
+}
+
 // The labels Gmail's own client puts on a draft it saves. The request below names no others.
 var DRAFT_LABELS = ["^all", "^r", "^r_bt", "^io_im", "^io_imc3"];
 
@@ -98,7 +106,8 @@ function draftRequest(req, now) {
   // The parsers are pure: node:test loads this file for them, and stops before the browser wiring.
   if (typeof module !== "undefined" && module.exports) {
     module.exports = { scanLabelCatalog: scanLabelCatalog, listIsWhole: listIsWhole, draftRequest: draftRequest,
-      parseThreads: parseThreads, parseDrafts: parseDrafts };
+      parseThreads: parseThreads, parseDrafts: parseDrafts, isInboxHash: isInboxHash,
+      inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder };
   }
   if (typeof window === "undefined") return;
   if (window.__bentoGmailSync) return;
@@ -109,7 +118,16 @@ function draftRequest(req, now) {
   var counter = 0;
   var READY_WAIT_MS = 10000;
   var RELOAD_DELAY_MS = 2000;
+  // How long a captured Inbox-folder snapshot stays usable. Past this it is stale -- Gmail may have changed
+  // the folder since -- so it is not re-posted as inbox truth (a2862 gatehouse). Comfortably over a sweep
+  // interval so an active tab's capture is always fresh, short enough that a stale one expires quickly.
+  var INBOX_FOLDER_TTL_MS = 10 * 60 * 1000;
   var staleView = false; // Bento changed mail since this page loaded; reload before Scott reads it
+  // Conversations from Gmail's own last Inbox-folder (fd) load: {threads, whole, at}. The fd request is
+  // the one the Inbox page itself makes, read off the LABEL index -- unlike the in:inbox SEARCH, which
+  // Gmail's search index can lag, hiding a thread the Inbox still shows (a2862). The worker reads this
+  // (gm "inboxFolder") to ADD such a thread back to the inbox truth. null until an inbox fd is seen.
+  var inboxFolder = null;
 
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
@@ -158,6 +176,7 @@ function draftRequest(req, now) {
     // ("__bentoOwn") are skipped. responseText throws for a non-text responseType, so it is guarded.
     if (match && !this.__bentoOwn) {
       var xhr = this;
+      var kind = match[1];
       xhr.addEventListener("load", function () {
         var text;
         try {
@@ -168,8 +187,30 @@ function draftRequest(req, now) {
         observerStats.responses += 1;
         observerStats.bytes += text.length;
         (text.match(/\^x_\d+/g) || []).forEach(function (t) { xIdsSeen[t] = true; });
-        try { Object.assign(labelCatalog, scanLabelCatalog(JSON.parse(text))); } catch (err) { return; }
-        observerStats.pairs = Object.keys(labelCatalog).length;
+        // Parse the response once for the label catalog. A body Bento can't read bails the passive observer
+        // for this cycle, leaving the last good catalog in place -- the next sync stream refreshes it.
+        var root;
+        try {
+          root = JSON.parse(text);
+          Object.assign(labelCatalog, scanLabelCatalog(root));
+          observerStats.pairs = Object.keys(labelCatalog).length;
+        } catch (err) { return; }
+        // When this is Gmail's own Inbox-folder (fd) load, capture its conversations so the worker can add
+        // to the inbox truth any thread the in:inbox search omits (a2862). Its own try, so a capture failure
+        // is COUNTED (observable in the diag, not silently indistinguishable from "no inbox fd this cycle")
+        // and leaves the last good capture in place. rememberNativeIds here, not in the pure capture helper.
+        try {
+          var snap = inboxFolderCapture(kind, location.hash, root, Date.now());
+          if (snap) {
+            snap.threads = rememberNativeIds(snap.threads);
+            inboxFolder = snap;
+          }
+        } catch (err) {
+          observerStats.inboxFolderErrors = (observerStats.inboxFolderErrors || 0) + 1;
+          // The error KIND only (e.g. "SyntaxError", "TypeError"), so the diag says WHY the capture failed
+          // without an error message that could echo response content into the log.
+          observerStats.inboxFolderErrorKind = (err && err.name) || "Error";
+        }
       });
     }
     return origSend.apply(this, arguments);
@@ -293,6 +334,25 @@ function draftRequest(req, now) {
     return out;
   }
 
+  // The Inbox-folder snapshot to keep from one sync response, or null when the response is not an Inbox
+  // folder load (not the fd endpoint, or the page is not on the inbox) and the caller should keep its last
+  // good capture. ``now`` stamps the snapshot so freshInboxFolder can expire it. The fd request is the one
+  // Gmail's Inbox page itself makes, off the LABEL index -- unlike the in:inbox SEARCH, which Gmail's search
+  // index can lag, hiding a thread the Inbox still shows (a2862). Pure (no rememberNativeIds side effect, so
+  // the caller does that) and exported for tests.
+  function inboxFolderCapture(kind, hash, root, now) {
+    if (kind !== "fd" || !isInboxHash(hash)) return null;
+    return { threads: parseThreads(root), whole: listIsWhole(root), at: now };
+  }
+
+  // The captured Inbox folder if it is still fresh enough to act on, else null. A snapshot older than
+  // ``ttlMs`` is stale -- Gmail may have changed the folder since, and re-posting a stale list as add-only
+  // inbox truth would resurrect a thread archived after the capture (a2862 gatehouse) -- so it is not used.
+  // Pure and exported for tests.
+  function freshInboxFolder(snapshot, now, ttlMs) {
+    return snapshot && now - snapshot.at <= ttlMs ? snapshot : null;
+  }
+
   // The affected conversations out of a mutate ("s") response, as a content-free
   // {decimalThreadId: [label,...]} map: each thread's labels are the UNION of its messages' labels
   // (so a label ANY message carries counts present, and a system label like ^i counts gone only when
@@ -375,6 +435,16 @@ function draftRequest(req, now) {
     // or waiting. Lets the worker pick, among several tabs on one account, a tab that can act now.
     session: function () {
       return Promise.resolve({ session: !!session });
+    },
+
+    // The conversations from Gmail's own last Inbox-folder (fd) load -- the Inbox label view, which the
+    // in:inbox search index can lag (a2862). The worker reads this to ADD to the inbox truth any thread
+    // the search omits. {status:0} until an inbox fd load has been seen. This replays nothing: it hands
+    // back what Gmail's own page already fetched, so it never makes a request of its own.
+    inboxFolder: function () {
+      var fresh = freshInboxFolder(inboxFolder, Date.now(), INBOX_FOLDER_TTL_MS);
+      if (!fresh) return Promise.resolve({ status: 0, error: "no fresh inbox folder load seen yet" });
+      return Promise.resolve({ status: 200, whole: fresh.whole, threads: fresh.threads, at: fresh.at });
     },
 
     // The label name -> '^x_N' pairs this tab has seen in Gmail's own sync stream so far, plus the
@@ -529,6 +599,10 @@ function draftRequest(req, now) {
     // the reply to Bento is out. Never while a compose or reply is open.
     refresh: function () {
       staleView = true;
+      // Bento just changed mail, so the last captured Inbox folder predates the change: drop it rather than
+      // re-post a pre-change list that could re-add a thread Bento just archived (a2862). The next inbox fd
+      // load recaptures a current one.
+      inboxFolder = null;
       if (!document.hidden) setTimeout(function () { reloadIfStale(); }, RELOAD_DELAY_MS);
       return Promise.resolve({ refreshed: !document.hidden });
     }

@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts } = require("../../extension/chrome/gmail-sync.js");
+const { scanLabelCatalog, listIsWhole, draftRequest, parseThreads, parseDrafts, isInboxHash, inboxFolderCapture, freshInboxFolder } = require("../../extension/chrome/gmail-sync.js");
 
 test("scanLabelCatalog: reads every catalog row, nested paths and empty labels included", () => {
   const row = (id, name, count) => [id, name, null, null, null, null, count, null];
@@ -103,6 +103,33 @@ test("listIsWhole: only Gmail's own \"no more\" counts, and anything unreadable 
   assert.equal(listIsWhole([0, null, null, 0]), true);
   assert.equal(listIsWhole([0, null, null, 1]), false);
   for (const odd of [[0, null, null], [0, null, null, null], [0, null, null, "0"], {}, null]) assert.equal(listIsWhole(odd), false);
+});
+
+test("isInboxHash: the inbox, paged or at the bare app root -- but no other folder", () => {
+  for (const h of ["#inbox", "inbox", "#inbox/p2", "", undefined, null]) assert.equal(isInboxHash(h), true);
+  for (const h of ["#sent", "#label/Orders", "#category/promotions", "#search/x", "#all", "#spam", "#inboxish"]) {
+    assert.equal(isInboxHash(h), false);
+  }
+});
+
+test("inboxFolderCapture: keeps an inbox fd load, ignores other folders and endpoints", () => {
+  const root = [thread("thread-f:77", "4d", [message("msg-f:77", "4d", ["^i"])])];
+  const snap = inboxFolderCapture("fd", "#inbox", root, 1000);
+  assert.ok(snap);
+  assert.equal(snap.at, 1000);
+  assert.deepEqual(snap.threads.map((t) => t.thread), ["77"]);
+  // Not the inbox, or not the fd endpoint -> no capture, so the caller keeps its last good one.
+  assert.equal(inboxFolderCapture("fd", "#sent", root, 1000), null);
+  assert.equal(inboxFolderCapture("fd", "#label/Orders", root, 1000), null);
+  assert.equal(inboxFolderCapture("bv", "#inbox", root, 1000), null);
+});
+
+test("freshInboxFolder: a snapshot is used while fresh and dropped once stale", () => {
+  const snap = { threads: [], whole: true, at: 1000 };
+  assert.equal(freshInboxFolder(snap, 1000 + 5000, 10000), snap); // within the ttl
+  assert.equal(freshInboxFolder(snap, 1000 + 10000, 10000), snap); // exactly at the ttl (inclusive)
+  assert.equal(freshInboxFolder(snap, 1000 + 10001, 10000), null); // past the ttl -> stale, not used
+  assert.equal(freshInboxFolder(null, 5000, 10000), null); // nothing captured yet
 });
 
 const DRAFT = { draft: "msg-a:r42", thread: "thread-f:77", parent: "msg-f:78", from: "me@example.com", name: "Me", to: ["a@example.com"],

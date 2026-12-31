@@ -3712,3 +3712,89 @@ def test_inbox_view_ingest_restores_a_thread_the_search_index_hid(app: BentoApp)
     assert app.handle("POST", "/api/ingest", None, body).status == 200
     row = store._conn.execute("SELECT in_inbox, inbox_reason FROM messages WHERE message_id = 'gmail:M1'").fetchone()
     assert (row[0], row[1]) == (1, "inbox-view")
+
+
+def _gmail_inbox_scrape(app: BentoApp, thread: str, mid: str) -> None:
+    """Ingest one Gmail message as if scraped from the #inbox view."""
+    body = json.dumps(
+        {
+            "account": "you@example.com",
+            "view": "#inbox",
+            "messages": [
+                {
+                    "from_address": "shop@example.net",
+                    "subject": "Order",
+                    "source_thread_id": thread,
+                    "source_message_id": mid,
+                }
+            ],
+        }
+    ).encode()
+    assert app.handle("POST", "/api/ingest", None, body).status == 200
+
+
+def _post_inbox_truth(app: BentoApp, ids: list[str], *, removals: bool, folder_view: bool):
+    body = json.dumps(
+        {
+            "account": "you@example.com",
+            "source": "gmail",
+            "ids": ids,
+            "complete": True,
+            "removals": removals,
+            "folder_view": folder_view,
+        }
+    ).encode()
+    return app.handle("POST", "/api/inbox-truth", None, body)
+
+
+def _msg_in_inbox(app: BentoApp, message_id: str) -> int:
+    row = app._store._conn.execute("SELECT in_inbox FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+    return int(row[0])
+
+
+def test_folder_view_inbox_truth_is_add_only_by_default(app: BentoApp) -> None:
+    # Gmail's Inbox-folder (fd) read corrects the search index's blind spot, but is add-only until a live QA
+    # pass proves it complete: a folder_view post must NEVER remove, even when it (wrongly) asks to (a2862).
+    store = app._store
+    _gmail_inbox_scrape(app, "T1", "M1")
+    _gmail_inbox_scrape(app, "T2", "M2")
+    store.set_inbox_truth("you@example.com", "gmail", {"M1", "M2"}, floor="2000-01-01", remove=False)
+    assert _msg_in_inbox(app, "gmail:M1") == 1
+    assert _msg_in_inbox(app, "gmail:M2") == 1
+
+    # A folder-view pass that lists only M1 and ASKS to remove must still not drop M2.
+    assert _post_inbox_truth(app, ["M1"], removals=True, folder_view=True).status == 200
+    assert _msg_in_inbox(app, "gmail:M2") == 1
+
+
+def test_folder_view_removals_only_when_the_operator_opts_in(app: BentoApp) -> None:
+    # The setting is the one switch that lets a folder-view read drive removals, once QA has confirmed it.
+    store = app._store
+    store.update_settings({"gmail_folder_view_removals": True})
+    _gmail_inbox_scrape(app, "T1", "M1")
+    _gmail_inbox_scrape(app, "T2", "M2")
+    store.set_inbox_truth("you@example.com", "gmail", {"M1", "M2"}, floor="2000-01-01", remove=False)
+    assert _post_inbox_truth(app, ["M1"], removals=True, folder_view=True).status == 200
+    assert _msg_in_inbox(app, "gmail:M2") == 0  # with the opt-in, the folder read may now remove
+
+
+def test_folder_view_adds_back_a_thread_the_search_dropped(app: BentoApp) -> None:
+    # The whole point (a2862): the in:inbox search never lists the thread, but Gmail's Inbox FOLDER does, so
+    # an add-only folder-view post restores a thread Bento archived that Gmail never actually archived.
+    store = app._store
+    _gmail_inbox_scrape(app, "T1", "M1")
+    store.set_inbox_truth("you@example.com", "gmail", {"M1"}, floor="2000-01-01", remove=False)
+    store.perform_action("archive", "gmail:T1")
+    [(action_id,)] = store._conn.execute("SELECT id FROM actions").fetchall()
+    store.complete_action(action_id, ok=True)
+    store._conn.execute(
+        "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
+    )
+    store._conn.execute(
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+    )
+    store._conn.commit()
+    assert _msg_in_inbox(app, "gmail:M1") == 0
+
+    assert _post_inbox_truth(app, ["M1"], removals=False, folder_view=True).status == 200
+    assert _msg_in_inbox(app, "gmail:M1") == 1

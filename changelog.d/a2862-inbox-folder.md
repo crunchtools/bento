@@ -1,0 +1,2 @@
+Fixed
+Bento's background inbox refresh now also reads Gmail's own Inbox listing (the request the Inbox page itself makes), not only Gmail's search. Gmail's search index can lag its own Inbox view and omit a thread the Inbox still shows, which left such a thread hidden in Bento until someone opened Gmail; the background sweep now catches it on its own. This only ever adds a thread back, never removes one, until the new reading is confirmed safe for removals.

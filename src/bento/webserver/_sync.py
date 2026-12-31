@@ -398,6 +398,14 @@ class SyncMixin(_Base):
         # It only adds new inbox rows (never archives), so it needs neither a complete page-through nor
         # the empty-set guard -- an empty quick pass is simply "no new mail".
         removals = parsed.get("removals") is not False
+        # folder_view marks a read of Gmail's OWN Inbox-folder (fd) listing -- the request the Inbox page
+        # makes -- which corrects the in:inbox SEARCH index's blind spot (a2862). Until a live QA pass
+        # proves that capture complete, it may only ADD threads, never remove: force add-only here (the
+        # server's own gate, so a stale or future extension cannot bypass it) unless the operator has
+        # explicitly trusted folder-view removals in settings. Default is add-only.
+        folder_view = parsed.get("folder_view") is True
+        if folder_view and not self._store.get_settings().get("gmail_folder_view_removals", False):
+            removals = False
         if not account:
             return _json(400, {"error": "account is required"}, origin)
         # Messenger A01: a COMPLETE Chats-list walk posts its whole conversation-id set so the server can

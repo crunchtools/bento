@@ -1753,6 +1753,38 @@ var BENTO_ACTION_LABELS = {
   // matching thread. Returns {ok, error, rows, ids, categories, categoryShapes, complete}: rows for
   // /api/ingest, ids (legacy hex) for the inbox truth, categories ({token: [hex...]}) for the
   // per-category truth, categoryShapes a content-free tally of category-looking label ids seen.
+  // Turn a parsed thread list (gm "list"/"inboxFolder" shape) into the read result the worker posts:
+  // rows for /api/ingest, ids (legacy hex) for the inbox/category truth, messages/folders for the
+  // folder reconcile, reminders, and the per-category sets. Shared by the in:inbox SEARCH read and the
+  // Inbox-folder (fd) read, so both produce exactly the same shape; ``whole`` sets ``complete``.
+  function bentoGmailListResult(threads, whole) {
+    var rows = [];
+    var ids = [];
+    // Each message as {hex, labels} for the per-category truth and the category-shapes diag, both
+    // derived once by bentoInboxCategories.
+    var cells = [];
+    // Each message with its thread and raw labels, so an action can mutate the WHOLE conversation
+    // and confirm the change against every message Gmail currently has (a2821).
+    var messages = [];
+    var reminders = []; // Gmail's snooze reminders: never stored, and taken out if they once were
+    (Array.isArray(threads) ? threads : []).forEach(function (t) {
+      var threadHex = decimalToHex(t.thread);
+      t.messages.forEach(function (m) {
+        var hex = decimalToHex(m.id);
+        if (!hex || !threadHex) return;
+        ids.push(hex);
+        cells.push({ hex: hex, labels: m.labels });
+        messages.push({ thread: threadHex, hex: hex, ts: m.ts, labels: Array.isArray(m.labels) ? m.labels : [] });
+        if (bentoIsReminder(m.labels)) reminders.push(hex);
+        else rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
+      });
+    });
+    var cats = bentoInboxCategories(cells);
+    return { ok: true, error: "", rows: rows, ids: ids, messages: messages, folders: bentoGmailFolders(messages),
+      reminders: reminders, categories: cats.categories,
+      categoryShapes: cats.categoryShapes, complete: whole === true };
+  }
+
   function readGmailList(folderQuery, cutoffMs, count) {
     var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
     var query = folderQuery + (afterSec ? " after:" + afterSec : "");
@@ -1760,33 +1792,10 @@ var BENTO_ACTION_LABELS = {
       if (resp.status !== 200 || !Array.isArray(resp.threads)) {
         return { ok: false, error: resp.error || "Gmail answered " + resp.status };
       }
-      var rows = [];
-      var ids = [];
-      // Each message as {hex, labels} for the per-category truth and the category-shapes diag, both
-      // derived once from this complete read by bentoInboxCategories.
-      var cells = [];
-      // Each message with its thread and raw labels, so an action can mutate the WHOLE conversation
-      // and confirm the change against every message Gmail currently has (a2821).
-      var messages = [];
-      var reminders = []; // Gmail's snooze reminders: never stored, and taken out if they once were
-      resp.threads.forEach(function (t) {
-        var threadHex = decimalToHex(t.thread);
-        t.messages.forEach(function (m) {
-          var hex = decimalToHex(m.id);
-          if (!hex || !threadHex) return;
-          ids.push(hex);
-          cells.push({ hex: hex, labels: m.labels });
-          messages.push({ thread: threadHex, hex: hex, ts: m.ts, labels: Array.isArray(m.labels) ? m.labels : [] });
-          if (bentoIsReminder(m.labels)) reminders.push(hex);
-          else rows.push(gmailRow(t.subject, hex, threadHex, m, m.labels.indexOf("^u") >= 0));
-        });
-      });
-      var cats = bentoInboxCategories(cells);
-      return { ok: true, error: "", rows: rows, ids: ids, messages: messages, folders: bentoGmailFolders(messages),
-        reminders: reminders, categories: cats.categories,
-        categoryShapes: cats.categoryShapes, complete: resp.whole === true };
+      return bentoGmailListResult(resp.threads, resp.whole);
     });
   }
+
 
   // Read this account's Gmail drafts (in:draft) since cutoffMs in one list request, parsed by the
   // draft-tolerant path (msg-a: ids, thread-less compose drafts), to mirror into Bento's read-only
@@ -2472,6 +2481,21 @@ var BENTO_ACTION_LABELS = {
     }
     if (message.type === "BENTO_FIND_GONE") {
       findGone(message.suspects).then(sendResponse, function (err) {
+        sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_READ_INBOX_FOLDER") {
+      // Gmail's own Inbox-folder (fd) listing, captured by gmail-sync.js off the LABEL index -- catches a
+      // thread the in:inbox SEARCH omits when Gmail's search index lags its label view (a2862). Same shape
+      // as an in:inbox read; add-only on the worker/server side. {ok:false} until an inbox fd load is seen.
+      gm("inboxFolder").then(function (resp) {
+        var r = resp.status !== 200 || !Array.isArray(resp.threads)
+          ? { ok: false, error: resp.error || "no inbox folder read" }
+          : bentoGmailListResult(resp.threads, resp.whole);
+        r.account = currentAccountAddress();
+        sendResponse(r);
+      }, function (err) {
         sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
       });
       return true; // async response

@@ -113,6 +113,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # the IMAP-style last-N-days default. Applied to what the list shows (and, later, pruning
     # -- deferred until starred/important mail can be protected from deletion).
     "sync_window_days": 90,
+    # Gmail's search index can lag its own Inbox label view, so the in:inbox SEARCH that feeds the inbox
+    # truth sometimes omits a thread Gmail's Inbox still shows (a2862). The sweep also reads Gmail's OWN
+    # Inbox-folder (fd) listing to catch those, but that capture is add-only until a live QA pass proves
+    # it complete: while this is False a folder-view truth post may only ADD threads, never remove.
+    # Flip to True only once the folder read is confirmed complete and safe to drive removals.
+    "gmail_folder_view_removals": False,
     # The OpenRouter (personal) account allowlist -- the ONLY accounts whose mail may reach
     # OpenRouter. Fail-closed: every other account (@redhat.com, all Slack, unknown/future) is
     # Vertex-only. See models.provider_for, the single routing decision. Empty by default so no
