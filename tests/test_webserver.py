@@ -3392,6 +3392,22 @@ def test_extension_at_a_different_version_is_refused_either_direction(tmp_path: 
     assert app.handle("POST", "/api/diag?v=0.4.0", None, b"{}").status != 426  # exact -> allowed
 
 
+def test_a_request_without_a_version_is_not_refused(tmp_path: Path) -> None:
+    # The equality gate (a2856) blocks only a REPORTED version that differs from the server's. A call that
+    # omits ?v= has nothing to compare, so it is let through -- not treated as outdated. This is what keeps
+    # the server's own un-stamped traffic (and any non-extension client) from 426-ing itself.
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("x", encoding="utf-8")
+    (web / "app.js").write_text("x", encoding="utf-8")
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "manifest.json").write_text("{}", encoding="utf-8")
+    app = BentoApp(Store(":memory:"), web_dir=web, extension_dir=ext, version="0.4.0")
+    assert app.handle("POST", "/api/diag", None, b"{}").status != 426  # no ?v= at all
+    assert app.handle("POST", "/api/diag?v=", None, b"{}").status != 426  # empty ?v=
+
+
 def test_linkedin_conversation_archived_on_linkedin_leaves_the_inbox(app: BentoApp) -> None:
     row = {
         "source": "linkedin", "source_message_id": "Lc1_h", "source_thread_id": "c1", "from_name": "Milo Sandberg",
