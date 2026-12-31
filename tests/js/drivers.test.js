@@ -10,7 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { BENTO_DRIVERS, driverForUrl } = require("../../extension/chrome/drivers.js");
+const { BENTO_DRIVERS, driverForUrl, driverIdForAccount } = require("../../extension/chrome/drivers.js");
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(__dirname, "../../extension/chrome/manifest.json"), "utf8"));
 
 test("the table carries exactly the five sources, each with a match, scripts, account kind and wake policy", () => {
@@ -102,6 +102,22 @@ test("the fixed chat sources reduce any URL to their own messaging page", () => 
   assert.equal(BENTO_DRIVERS.messages.accountUrlOf(""), "https://messages.google.com/web/");
   assert.equal(BENTO_DRIVERS.messenger.accountUrlOf("https://www.messenger.com/t/9988"), "https://www.messenger.com/");
   assert.equal(BENTO_DRIVERS.linkedin.accountUrlOf(""), "https://www.linkedin.com/messaging/");
+});
+
+test("only the sources with a web history search declare a search method (a2848 S19)", () => {
+  assert.deepEqual(BENTO_DRIVERS.gmail.search, { message: "BENTO_SEARCH" });
+  assert.deepEqual(BENTO_DRIVERS.slack.search, { message: "BENTO_SEARCH" });
+  for (const id of ["messages", "messenger", "linkedin"]) {
+    assert.equal(BENTO_DRIVERS[id].search, null, id); // no web message-search today; UI says so from this
+  }
+});
+
+test("driverIdForAccount resolves an account to its driver from the table (a2848 S19)", () => {
+  assert.equal(driverIdForAccount("scott@example.com"), "gmail"); // an @ address -> the address driver
+  assert.equal(driverIdForAccount("T0A1B2C3"), "slack"); // a workspace id -> the url driver
+  assert.equal(driverIdForAccount("messages"), "messages"); // a fixed account by its name
+  assert.equal(driverIdForAccount("messenger"), "messenger");
+  assert.equal(driverIdForAccount("linkedin"), "linkedin");
 });
 
 test("driverForUrl maps a tab URL to its driver, and an unknown URL to null", () => {

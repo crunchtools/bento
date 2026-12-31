@@ -74,6 +74,7 @@ from ._dispatch import AppBase
 from ._extension import ExtensionMixin
 from ._helpers import Response
 from ._media import MediaMixin
+from ._search import SearchMixin
 from ._server import _BentoHTTPServer, _RequestHandler, _tls_context, serve
 from ._settings import SettingsMixin
 from ._sources import SourcesMixin
@@ -84,6 +85,7 @@ from ._threads import ThreadsMixin
 class BentoApp(
     SyncMixin,
     ActionsMixin,
+    SearchMixin,
     ThreadsMixin,
     SettingsMixin,
     SourcesMixin,

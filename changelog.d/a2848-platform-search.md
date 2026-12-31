@@ -1,0 +1,2 @@
+Added
+- Groundwork for searching a service's own history from Bento: a search for an exact phrase can now be submitted for an account, the extension worker runs it in that account's tab through the driver that owns it, and the hits are brought in like any other message. Gmail and Slack can reach their own search; sources with no web search say so. The path names no source — which service can search is a fact the driver declares.

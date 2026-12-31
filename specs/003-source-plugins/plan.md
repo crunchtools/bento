@@ -700,6 +700,59 @@ after launch.
   when:* the diff touches only `tests/` and `docs/` for the new source, and the
   README says how. **M**
 
+### Phase D — platform search (after S2; parallel with Phase C)
+
+A Bento search for an **exact phrase** must reach the service for messages older
+than Bento's 14-to-90-day window and pull the hits in. Whether a source *can*
+search its history is a descriptor fact, not a UI or server branch (Scott's
+unified-path rule, #10 2026-12-31): Gmail and Slack already reach their own
+server search (`gm("list", {query})` rebuilding Gmail's list view,
+`E/gmail-sync.js:461-477`; `search.messages`, `E/slack-api.js:796-852`); Google
+Messages, Messenger and LinkedIn expose no web message-search today, so their
+driver declares search absent and the UI says "search not available here" from
+that fact alone.
+
+- **S19 — Platform search (plumbing).** *Lane B.* *Files:* `E/drivers.js`
+  (a `search` field per driver: `{ message: "BENTO_SEARCH" }` for gmail and
+  slack, `null` for the three chat sources until a page-side search exists),
+  `S/webserver/_search.py` (new mixin), `S/webserver/__init__.py` (add
+  `SearchMixin` to `BentoApp`), `S/webserver/_dispatch.py` (routes),
+  `S/webserver/_protocol.py` (stubs), `E/background.js` (`drainSearches`:
+  route an account's pending search to its driver's page message, ingest the
+  reply as a normal `BENTO_BATCH` with `view: "search"`, then report;
+  `E/drivers.js` also gains `driverIdForAccount`), `tests/js/drivers.test.js`,
+  `tests/js/background.test.js`, `tests/test_webserver.py`. This step is the
+  source-nameless plumbing only; the page-side search per source is S19-ext.
+  *Shape:* web → `POST /api/search {account, query}`
+  → an **in-memory** one-shot park per account on `AppBase` (like `sweep`,
+  `S/webserver/_dispatch.py:86`; no schema change, so lane C's
+  `_schema.py`/`base.py` stay untouched; a search is transient — re-run after a
+  restart) + `self._sync.poke()` → worker `GET /api/search/pending-accounts`,
+  `GET /api/search/pending?account=` → worker reads the account's driver; if
+  `driver.search` is set it sends `{ type, query }` to the tab, else reports the
+  source cannot search → page runs its own search, returns rows → worker POSTs a
+  normal batch (`view: "search"` claims no inbox membership,
+  `S/webserver/_sync.py:189-191`) → `POST /api/search/report {account, query,
+  found, done}` clears the park. No source name on the path. *Done when:* a
+  phrase search on Gmail or Slack reaches the service and its older hits ingest
+  as ordinary messages; an account whose driver has no `search` reports "not
+  available" with no per-source branch in the server or the worker; the endpoint
+  names no source; the worker routing and the server park/report are tested with
+  a fake store and tab. **M**
+- **S19-ext — page-side search.** *Lane D, with lane B on the Slack half.*
+  *Files:* `E/content.js` (a `BENTO_SEARCH` handler mapping the query to
+  `gm("list", {query})` with the phrase and the window's far-edge
+  `after:`/`before:`, replying `{ rows }`); for Slack, `E/slack-content.js`
+  (lane D: dispatch `BENTO_SEARCH`) calling an exact-phrase entry lane B adds to
+  `E/slack-api.js` over the existing `pageSearch` (its own PR, since `pageSearch`
+  today ingests inline for the backfill and must be factored to return rows
+  first); and — only if a web search path is found — `E/messages-content.js`,
+  `E/messenger-content.js`, `E/linkedin-content.js` flip their driver's `search`
+  on when built; `tests/js/*-page.test.js`. Boundary with S19 is the
+  `BENTO_SEARCH` contract (`{ query } → { rows: [IngestMessage-shaped] }`).
+  *Done when:* a Gmail `BENTO_SEARCH` returns the service's hits for the phrase;
+  the chat sources either search or keep `search: null`. **M**
+
 **Parallelism.** S1 ∥ S2. S3 after S1; S3b after S3. S4a → S4b → S5; S6 after
 S4b. S7 after S1+S2; S8 ∥ S9a after S7; S9b after S4a, S5 and S7. S10 and S11
 after S1; S12 after S10+S11; S13 after S1; S13-test after S13; S14 after S7.
@@ -719,7 +772,7 @@ lane and has no dependencies.
 | Lane | Owns | Order (waits on) |
 |---|---|---|
 | **A — contract, sends, actions** (server) | `S/sources/*`, `S/store/drafts.py`, `S/store/actions.py`, `S/store/labels.py`, `S/webserver/_threads.py`; first editor of `W/app.js`, `W/app-compose.js` | **S1** → S3 → S3b → S11 → S12 (waits S10 in C) → *launch* → S15 → S18 (waits every other lane done) |
-| **B — worker and tabs** (extension) | `E/background.js`, `E/drivers.js`, `E/tabpick.js`, `E/slack-api.js`; `tests/js/background.test.js`, `drivers.test.js`, `tabpick.test.js` | **S2** → S7-ext (waits S7-srv in C) → S5 (waits S4a in C, S4b-ext in D) → S6 (waits S5; S4a and S7-srv in C for the `_migrate` order) → S9b-ext (waits S9b-srv in C) → S19-wkr (B9 search plumbing; waits S7-srv in C) → *launch* → S17a → S17b |
+| **B — worker and tabs** (extension) | `E/background.js`, `E/drivers.js`, `E/tabpick.js`, `E/slack-api.js`, `S/webserver/_search.py`; `tests/js/background.test.js`, `drivers.test.js`, `tabpick.test.js` | **S2** → S7-ext (waits S7-srv in C) → S5 (waits S4a in C, S4b-ext in D) → S6 (waits S5; S4a and S7-srv in C for the `_migrate` order) → S9b-ext (waits S9b-srv in C) → S19-wkr (B9 search plumbing; self-contained in-memory park, runs any time after S2) → *launch* → S17a → S17b |
 | **C — accounts, health, Settings** (server + web) | `S/store/_schema.py`, `S/store/base.py`, `S/store/accounts.py`, `S/store/health.py`, `S/webserver/_sources.py`, `_settings.py`, `_helpers.py`, `S/store/_constants.py`; `W/app-settings*.js`, `W/app-shell.js`; second editor of `W/app.js`, `W/app-compose.js` | **S4a** → S4b-ui → S7-srv (waits S1 in A) → S9b-srv → S9a → S10 (waits S1 and S3b in A) → *launch* |
 | **D — drivers and QA** (content scripts + docs) | `E/content.js`, `E/slack-content.js`, `E/messages-content.js`, `E/messenger-content.js`, `E/linkedin-content.js`, `E/linkedin-actions.js`, `E/common.js`; `tests/js/*-page.test.js`; `docs/manual-qa/*` | **S13** (rebuild the five files to `B1`–`B10` + `E1`–`E9`, add `FRAMEWORK.md`; no code) → S4b-ext (waits S2 in B, S4a in C) → S21 (Gmail reactions; waits S4b-ext) → S20 (forward and quote-reply; waits S2 in B, S4b-ext) → S8 → S14 (waits S1 in A; Slack then LinkedIn) → S19-content (waits S19-wkr in B, S4b-ext) → S13-test (waits S13) → *launch* → S16 |
 
@@ -761,6 +814,11 @@ S7-srv; D S4b-ext.
   for a release.
 - Post-launch: S11 (A) → S15 (A); S5, S9b-ext (B) → S17a/b (B); S16 (D) waits on
   nothing; S18 (A) waits on S15, S16, S17b.
+- S2 (B) → S19 (B): the `search` field lives in the driver table. S19 (B) →
+  S19-ext (D): the `BENTO_SEARCH` request/response contract is the boundary;
+  lane B makes no `E/content.js` edit and lane D makes no `E/background.js` or
+  `S/webserver/` edit. S19's server endpoint names no source, so it does not
+  touch `S/sources/*` (lane A) or the store schema (lane C).
 
 **Files two lanes must both touch (and the rule for each)**
 
@@ -771,8 +829,11 @@ S7-srv; D S4b-ext.
 - `S/webserver/_sync.py` `_ingest` — C stamps `last_read_at`/`last_stored_at`
   (S7-srv, `:167-250`, `:338`); D adds the `learn_account_url` call (S4b-ext,
   `:202-203`). Whichever merges second rebases; both are two-line insertions.
-- `S/webserver/_dispatch.py` — A (S1), C (S7-srv, S9b-srv) each add route lines;
-  rebase, no coordination.
+- `S/webserver/_dispatch.py` — A (S1), C (S7-srv, S9b-srv), B (S19 search
+  routes) each add route lines; rebase, no coordination. `S/webserver/__init__.py`
+  likewise gains one mixin per new server file (B's `SearchMixin` for S19).
+- `E/content.js` — D owns it; B's S19 defines the `BENTO_SEARCH` contract but
+  leaves the handler to D's S19-ext.
 - `S/sources/*.py` — A owns. C reads `mirror_setting` (S9a) and D flips two
   cells (S14); both after A's S3b.
 - `W/app.js`, `W/app-compose.js` — A first (S3b), then C (S10). Never

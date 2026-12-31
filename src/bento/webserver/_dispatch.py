@@ -85,6 +85,8 @@ class AppBase(_Base):
         # the web UI's "Resync now" / Connectors -- and a curl from a dev seat -- trigger a sweep
         # on demand, instead of waiting for the alarm or a toolbar click.
         self._sweep_requested = None
+        # In-memory pending phrase searches per account; transient like the sweep (a restart drops them).
+        self._search_requested: dict[str, set[str]] = {}
         self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
         # One-shot controls for the extension (S9b), keyed by account so the queue stays bounded: at
         # most one pending control per account, each dropped after a TTL if never collected.
@@ -219,6 +221,8 @@ class AppBase(_Base):
             "/api/threads": lambda: self._api_threads(query),
             "/api/actions/pending": lambda: self._actions_pending(query),
             "/api/actions/pending-accounts": self._actions_pending_accounts,
+            "/api/search/pending": lambda: self._search_pending(query),
+            "/api/search/pending-accounts": self._search_pending_accounts,
             "/api/actions/failures": lambda: self._actions_failures(query),
             "/api/label-mirror/recent": lambda: self._label_mirror_recent(query),
             "/api/messages-mirror/recent": lambda: self._messages_mirror_recent(query),
@@ -281,6 +285,8 @@ class AppBase(_Base):
             "/api/gmail-folders": self._gmail_folders,
             "/api/actions": self._actions_submit,
             "/api/actions/undo": self._actions_undo,
+            "/api/search": self._search_submit,
+            "/api/search/report": self._search_report,
             "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
             "/api/bodies/report": self._bodies_report,

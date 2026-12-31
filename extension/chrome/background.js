@@ -106,6 +106,12 @@ const ACTIONS_REPORT_PATH = "/api/actions/report";
 const ACTIONS_APPLY_BASE_MS = 30000;
 const ACTIONS_APPLY_PER_ACTION_MS = 5000;
 const NO_TAB_ANSWER = "no response from tab";
+// Platform phrase search: the user asks Bento to search a service's own history for an exact phrase; the
+// worker runs it in the account's tab through the driver's search message and ingests the hits like any batch.
+const SEARCH_PENDING_ACCOUNTS_PATH = "/api/search/pending-accounts";
+const SEARCH_PENDING_PATH = "/api/search/pending";
+const SEARCH_REPORT_PATH = "/api/search/report";
+const SEARCH_TIMEOUT_MS = 60000; // a history search of the service can take a while; one per account at a time
 // Outbound sends: Bento queues a draft only after Scott's token-gated Send.
 const SENDS_PENDING_ACCOUNTS_PATH = "/api/sends/pending-accounts";
 const SENDS_PENDING_PATH = "/api/sends/pending";
@@ -443,17 +449,17 @@ async function postInbox(account, read, full) {
   }
 }
 
-// Hand Bento rows from a read. ``labelTruth``: a full inbox read's rows carry Gmail's labels as the
-// truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a
-// batch as draft mail so the server files it in Drafts rather than Sent (defaults false, so every
-// existing caller is unchanged).
-async function postRows(account, rows, labelTruth, drafts) {
+// Hand Bento rows from a read, in chunks. ``labelTruth``: a full inbox read's rows carry Gmail's labels as
+// the truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a batch
+// as draft mail so the server files it in Drafts rather than Sent. ``source``/``view`` default to a Gmail
+// inbox read, so every existing caller is unchanged; a search read passes its own source and view "search".
+async function postRows(account, rows, labelTruth, drafts, source, view) {
   for (let i = 0; i < rows.length; i += INGEST_CHUNK) {
     await bentoFetch(INGEST_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ account: account, account_name: "", source: "gmail",
-        messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: "", gmail_label_truth: labelTruth,
+      body: JSON.stringify({ account: account, account_name: "", source: source || "gmail",
+        messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: view || "", gmail_label_truth: labelTruth,
         drafts: drafts === true })
     });
   }
@@ -715,20 +721,25 @@ function stampTurns(results, items) {
   return (results || []).map((r) => (turns.has(r.id) ? Object.assign({}, r, { turn: turns.get(r.id) }) : r));
 }
 
-// POST per-action outcomes to the server. Best-effort: a dropped report leaves the actions 'sent' and the
-// next drain re-reports them after the server's reclaim window, so there is nothing to recover here. Shared
-// by the row-menu apply path, the Messenger react path and the sends (their own ``path``; one never reported
-// fails on the server in time, and says so).
-async function reportActionResults(results, path) {
+// A JSON POST whose failure is nothing to recover from: the next drain re-reports after the server's reclaim
+// window. Swallows the error so a dropped report never throws into a drain.
+async function postBestEffort(path, body) {
   try {
-    await bentoFetch(path || ACTIONS_REPORT_PATH, {
+    await bentoFetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ results: results })
+      body: JSON.stringify(body)
     });
   } catch (err) {
     void err;
   }
+}
+
+// POST per-action outcomes to the server. Best-effort (see postBestEffort): a dropped report leaves the
+// actions 'sent' and the next drain re-reports them. Shared by the row-menu apply path, the Messenger react
+// path and the sends (their own ``path``; one never reported fails on the server in time, and says so).
+async function reportActionResults(results, path) {
+  return postBestEffort(path || ACTIONS_REPORT_PATH, { results: results });
 }
 
 // Gmail's reports go one after another, so a hold can never overtake the word that the change worked.
@@ -1086,6 +1097,64 @@ async function drainActionsOnce() {
   } catch (err) {
     console.warn("Bento: action drain failed", err);
   }
+}
+
+// --- Platform phrase search ----------------------------------------------------------------
+// A search Scott runs in Bento for an exact phrase reaches the service itself for messages older than
+// Bento's own window. The worker asks each account's driver to run the search in its tab (Gmail's own list
+// query, Slack's search.messages; the chat sources have no web search and declare `search` null), then
+// ingests the hits as a normal batch. Driver-routed: the only per-source knowledge is drivers.js's `search`.
+async function drainSearches() {
+  return oneAtATime(drainSearchesOnce);
+}
+
+// Cheap when idle: the pending-accounts probe touches no tab unless a search is waiting.
+async function drainSearchesOnce() {
+  let accounts = [];
+  try {
+    const res = await bentoFetch(SEARCH_PENDING_ACCOUNTS_PATH);
+    if (!res.ok) return;
+    const payload = await res.json();
+    accounts = Array.isArray(payload.accounts) ? payload.accounts : [];
+  } catch (err) {
+    return;
+  }
+  if (!accounts.length) return;
+  for (const account of accounts) {
+    let queries = [];
+    try {
+      const res = await bentoFetch(SEARCH_PENDING_PATH + "?account=" + encodeURIComponent(account));
+      if (!res.ok) continue;
+      const payload = await res.json();
+      queries = Array.isArray(payload.searches) ? payload.searches.map((s) => s && s.query).filter(Boolean) : [];
+    } catch (err) {
+      continue;
+    }
+    for (const query of queries) await runSearch(account, query);
+  }
+}
+
+// Run one account's phrase search through its driver and ingest what the page found, like any scraped batch
+// (the "search" view so the hits claim no inbox membership). A source that cannot search, or an account with
+// no tab to run it in, is reported done with nothing found: a search is transient, not held and re-tried like
+// an action -- Scott can simply search again. Only the two sources that can search reach the tab lookup; the
+// chat sources never do (their driver.search is null). S17 folds the tab lookup into one driver-routed call.
+async function runSearch(account, query) {
+  const driverId = bentoDriverIdForAccount(account);
+  const driver = driverId ? BENTO_DRIVERS[driverId] : null;
+  let tabId;
+  if (driver && driver.search) {
+    if (driverId === "gmail") tabId = (await openGmailTabs()).get(account);
+    else if (driverId === "slack") { const tabs = await openSlackTabs(account); tabId = tabs.length ? tabs[0].id : undefined; }
+  }
+  let rows = [];
+  if (tabId !== undefined) {
+    const { resp } = await messageTab(tabId, { type: driver.search.message, query: query }, SEARCH_TIMEOUT_MS);
+    rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
+    if (rows.length) await postRows(account, rows, false, false, driverId, "search");
+  }
+  // The query rides back only to name which search; it is Scott's own phrase, over the loopback, never logged.
+  await postBestEffort(SEARCH_REPORT_PATH, { account: account, query: query, found: rows.length, done: true });
 }
 
 // --- Body backfill (fill real source for messages we only hold a shell for) -------------
@@ -2454,6 +2523,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   // scrape's own drain runs only when the tab had new rows to send.
   drainActions();
   drainSends();
+  drainSearches(); // a search Scott submitted arrives as this same poke-driven refresh
   drainGmailDrafts();
   requestQuickSweep();
   sendResponse({ ok: true });
@@ -2575,6 +2645,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     maybeSlackBackfillOnAlarm(); // 30-min Slack backfill, independent of the Gmail sweep guard
     drainActions();
     drainSends();
+    drainSearches();            // catch a search whose poke-driven refresh was missed
     drainGmailDrafts();
     drainBodies();              // fill real source for messages we only hold a shell for
   }
