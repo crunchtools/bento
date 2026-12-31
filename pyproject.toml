@@ -77,11 +77,11 @@ argv = ["node", "--test", "tests/js/*.test.js"]
 # (the fleet ci.yml is one file, copied unchanged). Image under quay.io/crunchtools
 # (I3); the build is gated and promoted by the image/promote jobs at merge.
 image = "quay.io/crunchtools/bento"
-# Bento is a one-shot CLI (ENTRYPOINT ["bento"]); there is no server to boot, so the
-# boot gate runs the entrypoint and proves it and the packaged venv load. --help
-# parses and exits 0 without reaching the gateway or a model.
+# The one-shot commands: --help parses and exits 0 without reaching the gateway or a model.
 boot = "command"
 boot-command = 'podman run --rm "$IMAGE" draft --help'
+# The server: Bento behind Apache, over HTTP/2 (S6: an image with several services proves it boots).
+contract-test = 'python3 tests/image/contract.py "$IMAGE"'
 
 # The image's entrypoint is a CLI that needs a subcommand: run bare it prints usage
 # and exits 2, which container-smoke reports as a finding. --help exits 0 without the
@@ -103,6 +103,8 @@ ignore = ["TRY003", "PLR2004"]
 # (PLC0415), build wide fixture helpers (PLR0913), use compound asserts (PT018),
 # and spawn subprocesses to drive the app (S603 trusted args, S607 tool on PATH).
 "tests/*" = ["S101", "PLR2004", "PLC0415", "PLR0913", "PT018", "S603", "S607"]
+# The image's launcher starts its own two servers; there is no shell to go through.
+"container/*" = ["S603", "S606", "S607"]
 # The emoji map is DATA: its keys/values are the literal glyphs (ℹ, ➕, ➖, …), so the
 # "ambiguous unicode" check (RUF001) fires on every entry by design. Suppress it file-wide.
 "src/bento/emoji.py" = ["RUF001"]

@@ -185,6 +185,11 @@ Environment=BENTO_TLS_CERT=/etc/bento/tls/fullchain.pem
 Environment=BENTO_TLS_KEY=/run/secrets/bento/tls-privkey.pem
 ```
 
+Apache, inside the container, reads the pair and answers HTTPS on 8443 with HTTP/2. It
+passes requests to Bento on the container's loopback; nothing else on the host changes.
+Check it with `curl --http2 -sS -o /dev/null -w '%{http_version}\n' https://<name>:8765/`,
+which prints `2`.
+
 Both are directory mounts, never file mounts: a file bind pins the old inode after
 a renewal replaces the file.
 
