@@ -2,14 +2,14 @@
 
 Manual QA is a hand-run check of every Bento source driver against the real services. The automated tests use fakes, so they can't tell you that Gmail moved a button or that Slack stopped taking a send. This can.
 
-There is one checklist per driver, 25 cases each (24 for Messenger):
+There is one checklist per driver, 25 cases each:
 
 | Driver | Checklist | Case ids |
 |---|---|---|
 | Gmail | [gmail.md](gmail.md) | `GL-01` to `GL-25` |
 | Slack | [slack.md](slack.md) | `SL-01` to `SL-25` |
 | Google Messages | [messages.md](messages.md) | `GM-01` to `GM-25` |
-| Messenger | [messenger.md](messenger.md) | `MS-01` to `MS-25`, without `MS-21` |
+| Messenger | [messenger.md](messenger.md) | `MS-01` to `MS-26`, without `MS-21` |
 | LinkedIn | [linkedin.md](linkedin.md) | `LI-01` to `LI-25` |
 
 ## Action tags

@@ -1,6 +1,6 @@
 # Manual QA: Messenger
 
-24 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
+25 cases, most important first. Read the [README](README.md) first: it covers when to run this, the safety rules and how to report.
 
 Cases marked **write** send something or change something in the account.
 
@@ -194,3 +194,10 @@ Cases marked **write** send something or change something in the account.
 3. On an unencrypted chat, look at the Report spam control but don't use it.
 
 **Pass when:** Messenger records the report; on unencrypted chats it's greyed out with the reason.
+
+### MS-26: Names and text never logged
+**Action:** trust
+
+1. After a session, read Bento's server log and the extension's diagnostics.
+
+**Pass when:** No message text or names appear anywhere; diagnostics are counts and codes only.
