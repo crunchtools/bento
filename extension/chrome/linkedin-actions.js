@@ -147,6 +147,7 @@ function bentoLiFailures(tried, now) {
   var page = window.BentoLinkedin;
   var STEP_MS = 400;
   var MENU_SETTLE_MS = 8 * 1000; // how long to let a conversation menu finish drawing before trusting what it offers
+  var MENU_STEADY_POLLS = 2; // unchanged items for this many polls running before a menu counts as finished drawing
   var SEND_CONFIRM_MS = 15 * 1000;
   var SAVE_MS = 5 * 1000; // the page shows a change before it has saved it, and leaving sooner can undo it
   var IDLE_MS = 60 * 1000; // how long after Scott's last touch the tab counts as free
@@ -528,21 +529,26 @@ function bentoLiFailures(tried, now) {
   }
 
   // Open the conversation menu and settle on what it offers before acting. Reading it too early is how an Archive
-  // or Delete that IS on the menu got reported "not offered" (a2888 live QE): keep looking until the wanted item
-  // (or its done-state) shows, or the menu holds words we know AND has stopped growing -- a real menu that simply
-  // lacks it. It stays open between tries (menuItems only clicks a closed one), so the page keeps drawing into it.
+  // or Delete that IS on the menu got reported "not offered" (a2888 live QE): act the moment the wanted item (or its
+  // done-state) shows; otherwise only conclude it is absent once the menu is drawn (holds a word we know) AND has
+  // stopped changing -- the SAME items by text, not just the same count, for MENU_STEADY_POLLS polls running, so a
+  // menu still drawing or swapping one item in for another is never mistaken for a finished one. It stays open
+  // between tries (menuItems only clicks a closed one), so the page keeps drawing into it.
   function settleMenu(verb, cid) {
     var deadline = Date.now() + MENU_SETTLE_MS;
-    var seen = -1;
+    var was = null; // the menu's item text, joined, on the previous look
+    var steady = 0; // polls running the items have been unchanged
     function look() {
       return menuItems(cid).then(function (items) {
         var texts = items.map(Bento.text);
         var choice = bentoLiMenuChoice(verb, texts);
+        var signature = texts.join("\x1f");
+        steady = signature === was ? steady + 1 : 0;
+        was = signature;
         var known = texts.some(function (t) { return BENTO_LI_MENU_WORDS.indexOf(bentoLiWords(t)) >= 0; });
-        if (choice.index >= 0 || choice.done || (known && items.length === seen) || Date.now() > deadline) {
+        if (choice.index >= 0 || choice.done || (known && steady >= MENU_STEADY_POLLS) || Date.now() > deadline) {
           return { items: items, texts: texts, choice: choice };
         }
-        seen = items.length;
         return wait(STEP_MS).then(look);
       });
     }

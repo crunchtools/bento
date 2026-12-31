@@ -197,6 +197,8 @@ async function openPage(quirks = {}) {
       "Mark as unread": () => { page.markedUnread = cid; }, [page.muted[cid] ? "Unmute" : "Mute"]: () => { if (!quirks.stuck) page.muted[cid] = !page.muted[cid]; }, "Report / Block": () => assert.fail("pressed Report"),
       "Delete conversation": () => { page.asking = true; } };
     if (quirks.noDelete) delete items["Delete conversation"]; // a kind (a Sponsored ad) whose menu offers no delete
+    if (quirks.noArchive) { delete items.Archive; delete items.Unarchive; } // neither remove-from-inbox control
+    if (quirks.deleteDrawsLate && page.now < (page.menuOpenedAt || 0) + 300) delete items["Delete conversation"]; // drawn a poll late
     if (page.markedUnread === cid) { items["Mark as read"] = null; delete items["Mark as unread"]; }
     return Object.entries(items).map(([words, press]) => el("div.msg-thread-actions__dropdown-option", { role: "button" }, [" " + words + "\n"],
       { click: () => { page.pressed = words; page.menuOpen = false; if (press) press(); } }));
@@ -212,7 +214,7 @@ async function openPage(quirks = {}) {
     // quirks.menuNeedsNudge: visible but unfocused) never starts it on its own and leaves the open menu empty.
     const fill = (e) => { if (e.propertyName === "visibility" && e.bubbles && page.menuOpen) page.menuFilled = true; };
     inside.push(form, el("button.msg-thread-actions__control", { "aria-expanded": String(!!page.menuOpen) }, [],
-      { click: () => { page.menuOpen = !page.menuOpen; page.menuFilled = !page.hidden && !quirks.menuNeedsNudge; }, transitionstart: fill }));
+      { click: () => { page.menuOpen = !page.menuOpen; if (page.menuOpen) page.menuOpenedAt = page.now; page.menuFilled = !page.hidden && !quirks.menuNeedsNudge; }, transitionstart: fill }));
     if (page.menuOpen) inside.push(el("div.artdeco-dropdown__content", {}, page.menuFilled ? menu() : [], { transitionstart: fill }));
     kids.push(el("div.msg-pane", {}, inside));
     // One keyboard for every message: filled on first use, and hidden, not emptied, when it is shut.
@@ -784,6 +786,30 @@ test("a kind whose menu has no Delete is archived instead, and says so (a2888)",
   assert.match(r.error, /archived it instead/);
   assert.equal(page.archived["2-ann=="], true);
   assert.deepEqual(page.deleted, []); // there was no Delete to press, so nothing was deleted
+});
+
+test("Delete drawn a poll late is waited for, not mistaken for a missing one (a2888)", async () => {
+  const page = await openPage({ deleteDrawsLate: true }); // the menu opens without Delete, which draws in one poll later
+  const r = await page.run(act("delete"));
+  assert.equal(r.ok, true); // it waited for Delete to appear rather than settling and falling back to archive
+  assert.deepEqual([page.deleted, page.archived["2-ann=="]], [["2-ann=="], undefined]);
+});
+
+test("a menu offering neither Delete nor Archive fails terminally and removes nothing (a2888)", async () => {
+  const page = await openPage({ noDelete: true, noArchive: true });
+  const r = await page.run(act("delete"));
+  assert.equal(r.ok, false);
+  assert.equal(r.retry, false); // terminal: Bento rolls back rather than holding forever
+  assert.match(r.error, /neither delete nor archive/);
+  assert.deepEqual([page.deleted, page.archived["2-ann=="]], [[], undefined]);
+});
+
+test("an archive fallback LinkedIn never confirms is reported failed, not as a delete (a2888)", async () => {
+  const page = await openPage({ noDelete: true, stuck: true }); // Archive is offered but clicking it changes nothing
+  const r = await page.run(act("delete"));
+  assert.equal(r.ok, false);
+  assert.match(r.error, /didn't confirm archiving/);
+  assert.deepEqual([page.deleted, page.archived["2-ann=="]], [[], undefined]);
 });
 
 test("a visible but unfocused window, its open menu left empty, is nudged so the delete goes through (a2888)", async () => {
