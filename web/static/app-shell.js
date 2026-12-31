@@ -653,6 +653,15 @@
     // second -- and the failure-toast seeds are deferred below so they never gate the inbox or the
     // label picker. loadThreads repaints from cache and then refreshes; delta sync patches live.
     try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
+    // The source declarations, loaded once so every control reads the plugin's capability table instead of a
+    // source name (spec 003 §3.7, S10/D1). Non-fatal: on failure BENTO_SOURCES stays empty and bentoCapability
+    // fails closed (every control greys), rather than crashing the inbox.
+    try {
+      const sourcesDoc = await getJSON("/api/sources");
+      const byId = {};
+      ((sourcesDoc && sourcesDoc.sources) || []).forEach(function (s) { if (s && s.id) byId[s.id] = s; });
+      BENTO_SOURCES = byId;
+    } catch (e) { console.warn("Bento: loading source declarations failed", e); BENTO_SOURCES = {}; }
     await loadLabels();
     await loadThreads(route.view ? route.page : 0);
     // The thread the hash names, after the list so the stepper's "N of M" and prev/next have allThreads to work

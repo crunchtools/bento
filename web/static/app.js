@@ -21,6 +21,24 @@
  * desktop; overlays nest (the picker can open over the detail).
  */
 
+// The source declarations (GET /api/sources), loaded once at startup (app-shell.js init) into this
+// shared global so every control reads the plugin's capability table instead of testing a source name
+// (spec 003 §3.7, S10/D1). A map source id -> descriptor; empty until init fills it, and left empty on a
+// failed load so the helpers below fail closed. Tests set it through the exported ``_setSources``.
+var BENTO_SOURCES = {};
+
+// The tier and n/a reason a source declares for an action, read from the loaded declarations. The one
+// lookup every control reads instead of naming a source (spec 003 §3.7, S10/D1): tier from
+// ``capabilities[action]``, and the one-line "why" from ``reasons[action]`` only when that tier is n/a.
+// An unknown source or action, or declarations that never loaded, -> {tier:"n/a", reason:""}, so a stray
+// name and a failed fetch both fail closed. Pure; tests set BENTO_SOURCES via ``_setSources``.
+function bentoCapability(source, action) {
+  const descriptor = (BENTO_SOURCES || {})[source];
+  const tier = (descriptor && descriptor.capabilities && descriptor.capabilities[action]) || "n/a";
+  const reason = tier === "n/a" ? ((descriptor && descriptor.reasons && descriptor.reasons[action]) || "") : "";
+  return { tier: tier, reason: reason };
+}
+
 // Pure, DOM-free source/kind helpers at module scope (outside the IIFE), exported under the node
 // guard so tests/js can cover them like the extension modules.
 //
@@ -79,28 +97,25 @@ function bentoTrashNote(verb, threadIds, mirrorOn) {
   return "; archives " + (threadIds.length === 1 ? "it" : "them") + " in Google Messages";
 }
 
-// The thread toolbar's "Report spam" control for a source. Gmail reports spam normally (mirrors ^s, drops
-// the inbox) -- live, no confirm. Messenger takes a spam report ONLY on an end-to-end-encrypted chat, so it
-// is live there behind a confirm, and GREYED (never hidden) with a reason on a non-e2ee Messenger chat. Any
-// other chat source (Slack, Messages) is greyed with its own reason. Greying
-// (rather than hiding) keeps the capability visible with its "why" (#10). Pure and DOM-free for tests.
+// The runtime reason a spam report is greyed on a non-encrypted Messenger chat. This is a RUNTIME
+// condition (it turns on the chat's own ``e2ee`` flag, not the source), so it cannot be a declared n/a
+// reason -- the descriptor declares Messenger spam ``native``; only an e2ee chat can actually be reported
+// (spec 003 §4.3). Held here as an allow-listed app string, keyed off the descriptor's spam_requires_e2ee.
+const SPAM_E2EE_REASON = "Messenger only takes spam reports on encrypted chats";
+
+// The thread toolbar's "Report spam" control for a source, driven by the declaration (spec 003 §4.3, S10/D2):
+// a source whose spam tier is n/a is greyed with the plugin's own reason; a ``native`` source reports.
+// Gmail reports straight through (no confirm). A source that only reports on an end-to-end-encrypted chat
+// (Messenger, declared ``spam_requires_e2ee``) is greyed with the e2ee runtime reason off a plain chat, and
+// live behind a confirm on an encrypted one. No source name is tested. Pure and DOM-free for tests.
 function bentoReportSpamControl(source, e2ee, name) {
-  if (source === "messenger") {
+  const cap = bentoCapability(source, "spam");
+  if (cap.tier === "n/a") return { active: false, reason: cap.reason };
+  const descriptor = (BENTO_SOURCES || {})[source] || {};
+  if (descriptor.spam_requires_e2ee) {
+    if (!e2ee) return { active: false, reason: SPAM_E2EE_REASON };
     const who = name || "this chat";
-    return e2ee
-      ? { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." }
-      : { active: false, reason: "Messenger only takes spam reports on encrypted chats" };
-  }
-  if (source === "linkedin") {
-    // LinkedIn has its own Report / Block on a conversation; Bento never drives it, so point there.
-    return { active: false, reason: "report it in LinkedIn, with its own Report / Block" };
-  }
-  if (source === "messages") {
-    // Google Messages has its own Block & report spam; Bento never drives it, so point there.
-    return { active: false, reason: "report it in Google Messages, with its own Block & report spam" };
-  }
-  if (source === "slack") {
-    return { active: false, reason: "only Gmail mail can be reported as spam" };
+    return { active: true, verb: "spam", confirm: "Report " + who + " as spam to Meta. This can't be undone." };
   }
   return { active: true, verb: "spam", confirm: "" }; // Gmail (and any mail source): a normal spam report
 }
@@ -458,6 +473,9 @@ function bentoAvatarTextColor(bg) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     isChatSource: bentoIsChatSource,
+    capability: bentoCapability,
+    // Tests load the declarations by hand (there is no app-shell fetch under node).
+    _setSources: function (map) { BENTO_SOURCES = map || {}; },
     sourceCanSend: bentoSourceCanSend,
     controlReason: bentoControlReason,
     sourceControlReason: bentoSourceControlReason,

@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     -- The exact page this account syncs from, used to match it to a browser tab by URL (spec 003
     -- §4.2). Single-URL drivers (messages/messenger/linkedin) get theirs at creation; gmail and slack
     -- learn it from the first identifying tab, so '' means "not learned yet" and nothing is opened for
-    -- it. Validated against the driver's ACCOUNT_URL_SPECS pattern before it is stored.
+    -- it. Validated against the source descriptor's url_pattern (bento.sources) before it is stored.
     url          TEXT NOT NULL DEFAULT ''
 );
 -- Newsletter digests: the context-aware summary of one newsletter message, cached so it is made

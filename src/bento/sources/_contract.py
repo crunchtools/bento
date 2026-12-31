@@ -148,6 +148,10 @@ class SourceDescriptor:
             "recovery": asdict(self.recovery),
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
+            # A spam report is live only on an encrypted chat (Messenger): a RUNTIME condition the web
+            # can't read from the spam tier (native), so the flag rides along and the UI greys a plain
+            # chat with its own reason, keyed off this, not a source name (spec 003 §4.3, S10/D2).
+            "spam_requires_e2ee": self.spam_requires_e2ee,
             # The native-mirror flag and its mirrored actions, so the web account detail renders the
             # per-driver mirror toggle from the declaration, never a source name (spec 003, S9a/D2).
             "mirror_setting": self.mirror_setting,

@@ -18,10 +18,11 @@ from bento.sources import (
     SourceDescriptor,
     all_sources,
     capability,
+    fixed_account_url,
     register,
 )
 from bento.sources._contract import Recovery, existing_thread_id
-from bento.store import ACCOUNT_URL_SPECS, Store
+from bento.store import Store
 from bento.webserver import BentoApp
 
 _REPO = Path(__file__).resolve().parent.parent
@@ -68,13 +69,19 @@ def test_fixed_and_multi_account_flags() -> None:
         assert by_id[sid].personal
 
 
-def test_account_url_specs_match_descriptors() -> None:
-    # Divergence guard: the store's ACCOUNT_URL_SPECS and the source descriptors must agree on each
-    # source's URL pattern and example. Removed at S10, when ACCOUNT_URL_SPECS is dropped in favour
-    # of the descriptors.
-    for sid, spec in ACCOUNT_URL_SPECS.items():
-        assert spec["pattern"] == SOURCES[sid].url_pattern, f"{sid} url_pattern diverged"
-        assert spec["example"] == SOURCES[sid].url_example, f"{sid} url_example diverged"
+def test_fixed_account_url_from_descriptors() -> None:
+    # The fixed account URL is now derived from the descriptor (S10/D4, replacing ACCOUNT_URL_SPECS):
+    # a single-account source gets its example URL at creation, gmail/slack get '' and learn it later.
+    assert fixed_account_url("messages") == "https://messages.google.com/web/"
+    assert fixed_account_url("messenger") == "https://www.messenger.com/"
+    assert fixed_account_url("linkedin") == "https://www.linkedin.com/messaging/"
+    assert fixed_account_url("gmail") == ""  # multi-account: learns its /mail/u/N/ URL from the first tab
+    assert fixed_account_url("slack") == ""
+    assert fixed_account_url("nope") == ""  # unknown source fails closed to no fixed URL
+    # Every single-account source's fixed URL must match its own url_pattern (so it validates on store).
+    for descriptor in all_sources():
+        if not descriptor.multi_account:
+            assert re.match(descriptor.url_pattern, fixed_account_url(descriptor.id)), descriptor.id
 
 
 def test_messages_recovery_is_reattach_only() -> None:
