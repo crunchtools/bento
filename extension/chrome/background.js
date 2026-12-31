@@ -9,6 +9,7 @@
 // worker stays a lightweight ingest + periodic-sweep coordinator.
 
 importScripts("tabpick.js");
+importScripts("drivers.js");
 
 "use strict";
 
@@ -62,21 +63,23 @@ const HTTP_OK = 200;
 const BADGE_OK_COLOR = "#D9480F";
 const BADGE_ERR_COLOR = "#C92A2A";
 
-const GMAIL_MATCH = "https://mail.google.com/*";
-const SLACK_MATCH = "https://app.slack.com/*";
+// The host match patterns come from the one driver table (drivers.js), so the worker and the manifest
+// cannot drift. Named here too for the many call sites that still query one source's tabs by hand.
+const GMAIL_MATCH = BENTO_DRIVERS.gmail.match;
+const SLACK_MATCH = BENTO_DRIVERS.slack.match;
 // Messages is a DOM source like Slack. It is poked to scrape and reported for tab health, but it is
 // NEVER reloaded, orphan-swept or focused: the Messages web client allows one active web session, so
 // reloading its tab would risk evicting Scott's pairing (issue #46). So MESSAGES_MATCH joins the
 // scrape-poke query only, never refreshOpenTabs or the orphan sweep.
-const MESSAGES_MATCH = "https://messages.google.com/*";
+const MESSAGES_MATCH = BENTO_DRIVERS.messages.match;
 // Messenger is a DOM source like Slack, but strictly READ-ONLY: it is poked to scrape and reloaded
 // on an extension update (so an orphaned old content script is replaced), yet Bento NEVER drives its
 // web client -- no archive, no mark-read, no send -- so it is deliberately absent from drainActions.
 // Unlike Messages there is no pairing to evict (#46), so reloading its tab is safe, like Slack's.
-const MESSENGER_MATCH = "https://www.messenger.com/*";
+const MESSENGER_MATCH = BENTO_DRIVERS.messenger.match;
 // LinkedIn is read from the data its own page loads, and driven for what Scott does in Bento (onLinkedinTab).
 // Like Messenger there is no pairing to evict, so reloading its tab is safe.
-const LINKEDIN_MATCH = "https://www.linkedin.com/messaging/*";
+const LINKEDIN_MATCH = BENTO_DRIVERS.linkedin.match;
 
 const SETTINGS_PATH = "/api/settings";
 const INBOX_TRUTH_PATH = "/api/inbox-truth";
@@ -2118,22 +2121,11 @@ function showBadge(badgeText, color) {
 // through here: each content script holds its own long-poll and scrapes itself.)
 function requestScrape(manual) {
   if (!manual) startLinkedinWalk();
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSAGES_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
+  chrome.tabs.query({ url: Object.values(BENTO_DRIVERS).map((driver) => driver.match) }, function (tabs) {
     for (let i = 0; i < tabs.length; i++) {
       const tab = tabs[i];
-      const url = tab.url || "";
-      let files;
-      if (/app\.slack\.com/.test(url)) {
-        files = ["common.js", "slack-content.js", "slack-api.js"];
-      } else if (/messages\.google\.com/.test(url)) {
-        files = ["common.js", "messages-content.js"];
-      } else if (/messenger\.com/.test(url)) {
-        files = ["common.js", "messenger-content.js"];
-      } else if (/linkedin\.com\/messaging/.test(url)) {
-        files = ["common.js", "linkedin-content.js", "linkedin-actions.js"];
-      } else {
-        files = ["common.js", "content.js"];
-      }
+      const driver = bentoDriverForUrl(tab.url);
+      const files = (driver || BENTO_DRIVERS.gmail).scripts;
       chrome.tabs.sendMessage(
         tab.id,
         { type: "BENTO_SCRAPE_NOW", manual: manual },
@@ -2318,16 +2310,9 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
 // Chrome frees memory by dropping the page out of a tab that hasn't been looked at for a while. Bento reads and
 // acts through those pages, so a platform whose tabs are all asleep brings nothing in until Scott clicks one (a2805).
 
-// Each platform's tabs, and how many tries in a row to load a sleeping one again. Google Messages: none, it can
-// break the phone pairing (#46). Gmail: one, since tabs loading by themselves once got the account locked.
-// ``ping`` is a question its page answers at once and that changes nothing, to tell whether a frozen one still does.
-const BENTO_TABS = {
-  gmail: { match: GMAIL_MATCH, tries: 1, ping: "BENTO_WHOAMI" },
-  slack: { match: SLACK_MATCH, tries: 3, ping: "BENTO_SLACK_LOOK" },
-  messages: { match: MESSAGES_MATCH, tries: 0 },
-  messenger: { match: MESSENGER_MATCH, tries: 3, ping: "BENTO_MSGR_PROBE" },
-  linkedin: { match: LINKEDIN_MATCH, tries: 3, ping: "BENTO_LI_LOOK" },
-};
+// Which tabs to keep awake, how to ping them, and how many tries in a row to load a sleeping one again, all
+// come from the driver table (drivers.js). Google Messages: none, a reload can break the phone pairing (#46).
+// Gmail: one, since tabs loading by themselves once got the account locked.
 const SLACK_LOADED_MS = 15 * 1000; // past slack-api.js's own settling time, and well inside a worker's idle life
 
 // Whether a tab has no page in it: Chrome dropped it, or restored the tab after a restart and hasn't loaded it yet
@@ -2363,15 +2348,17 @@ async function isFrozenUnseen(tab) {
 // a draft, so its tab is loaded again too, once no job is using it; the others are only logged, as words could be lost.
 // Slack's trouble is logged at every alarm. ``wake`` is false when a page has only just loaded: no reason to load another.
 async function tendTabs(platform, wake) {
-  const { match, tries: allowed, ping } = BENTO_TABS[platform];
+  const driver = BENTO_DRIVERS[platform];
+  const { match, ping, wake: policy } = driver;
+  const allowed = policy.tries;
   const groups = new Map();
   for (const tab of await chrome.tabs.query({ url: match })) {
-    const [mailbox] = /\/mail\/u\/\d+(?:\/d\/[^/?#]+)?/.exec(tab.url || "") || [""];
-    if (!groups.has(mailbox)) groups.set(mailbox, []);
-    groups.get(mailbox).push(tab);
+    const accountUrl = driver.accountUrlOf(tab.url || "");
+    if (!groups.has(accountUrl)) groups.set(accountUrl, []);
+    groups.get(accountUrl).push(tab);
   }
-  for (const [mailbox, tabs] of groups) {
-    const key = "bentoWakeTries_" + platform + mailbox;
+  for (const [accountUrl, tabs] of groups) {
+    const key = "bentoWakeTries_" + platform + accountUrl;
     try {
       const { [key]: tries = 0 } = await chrome.storage.session.get(key);
       const awake = tabs.filter((tab) => !isAsleep(tab));
@@ -2380,7 +2367,7 @@ async function tendTabs(platform, wake) {
         const usable = running.length ? running : awake;
         const kept = usable.find((tab) => tab.autoDiscardable === false);
         const { id } = kept || usable[0];
-        if (platform !== "messages") chrome.tabs.sendMessage(id, { type: "BENTO_KEEP_RUNNING" }, () => { void chrome.runtime.lastError; });
+        if (policy.keepRunning) chrome.tabs.sendMessage(id, { type: "BENTO_KEEP_RUNNING" }, () => { void chrome.runtime.lastError; });
         if (!kept) {
           await chrome.tabs.update(id, { autoDiscardable: false });
           tabDiag(platform, { kept: 1, awake: awake.length, frozen: awake.length - running.length });
@@ -2391,14 +2378,14 @@ async function tendTabs(platform, wake) {
           continue;
         }
         let reloaded = false;
-        if (platform === "slack") {
+        if (policy.reloadFrozen) {
           await chrome.storage.session.set({ [key]: tries + 1 });
           reloaded = tries < allowed && await onSlackTab(() => reloadStopped(platform, id, isFrozenUnseen));
         }
         tabDiag(platform, { silent: 1, frozen: awake.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
         continue;
       }
-      if (!wake || (tries > allowed && platform !== "slack")) continue; // after the last try it has said so already
+      if (!wake || (tries > allowed && !policy.reloadFrozen)) continue; // after the last try it has said so already
       await chrome.storage.session.set({ [key]: tries + 1 });
       const reloaded = tries < allowed && await reloadStopped(platform, tabs[0].id, isAsleep);
       tabDiag(platform, { asleep: tabs.length, reloaded: reloaded ? 1 : 0, tries_before: tries });
@@ -2412,7 +2399,7 @@ async function tendTabs(platform, wake) {
 // looking at within a minute, long before the next alarm.
 chrome.runtime.onMessage.addListener(function (message, sender) {
   if (!message || message.type !== "BENTO_PAGE_READY" || !sender.tab) return undefined;
-  const platform = Object.keys(BENTO_TABS).find((name) => String(sender.tab.url).startsWith(BENTO_TABS[name].match.slice(0, -1)));
+  const platform = Object.keys(BENTO_DRIVERS).find((name) => String(sender.tab.url).startsWith(BENTO_DRIVERS[name].match.slice(0, -1)));
   if (platform) tendTabs(platform, false);
   return undefined;
 });
@@ -2537,7 +2524,8 @@ let tabsRefreshed = false;
 function refreshOpenTabs() {
   if (tabsRefreshed) return;
   tabsRefreshed = true;
-  chrome.tabs.query({ url: [GMAIL_MATCH, SLACK_MATCH, MESSENGER_MATCH, LINKEDIN_MATCH] }, function (tabs) {
+  const reloadable = Object.values(BENTO_DRIVERS).filter((driver) => driver.reloadOnUpdate).map((driver) => driver.match);
+  chrome.tabs.query({ url: reloadable }, function (tabs) {
     (tabs || []).forEach(function (tab) {
       if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab
       chrome.tabs.reload(tab.id, function () { void chrome.runtime.lastError; });
@@ -2579,7 +2567,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
   }
   if (alarm && alarm.name === ALARM_NAME) {
     checkServedVersion();
-    Object.keys(BENTO_TABS).forEach((platform) => tendTabs(platform, true)); // one awake tab per platform
+    Object.keys(BENTO_DRIVERS).forEach((platform) => tendTabs(platform, true)); // one awake tab per platform
     requestScrape(false);
     maybeQuickSweepOnAlarm();   // 5-min add-only freshness pass
     maybeSweepOnAlarm();        // 30-min full Gmail pass (with removals)
