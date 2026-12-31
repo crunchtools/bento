@@ -621,7 +621,9 @@ class ThreadsMixin(_Base):
         source = pick("source", "") or derived or (acct.kind if acct is not None else "gmail")
         # A compose whose source picks its recipient from known conversations (requires_picker) must
         # name the resolved conversation; without one it could never be a valid send, so refuse it when
-        # the source was chosen explicitly. Descriptor-driven -- no source names (spec §4.3).
+        # the source was chosen explicitly. An account-kind compose still opens as a scratch draft so the
+        # editor/picker can run (a2807); the send path is what finally refuses an unresolved picker send
+        # (per-source send_refusal), which no draft can bypass. Descriptor-driven -- no names (spec §4.3).
         explicit = parsed.get("source")
         chosen = SOURCES.get(explicit) if isinstance(explicit, str) else None
         if kind == "compose" and not thread_id and chosen is not None and chosen.requires_picker:

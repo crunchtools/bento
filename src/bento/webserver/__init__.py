@@ -33,6 +33,9 @@ Routes:
   POST /api/settings             merge a partial settings object and persist it
   GET  /api/sources              the source descriptors: id, label, URL pattern, capability
                                  tiers and recovery policy -- declaration only, no account data
+  GET  /api/recipients           ?source=&account=&q= -> {"recipients": [{name, thread_id}, ...]}:
+                                 known conversations for a new-message picker on a chat source. An
+                                 unknown source, or one with no picker, returns an empty list
   POST /api/ingest               the browser extension pushes scraped messages here
   POST /api/diag                 the extension posts a privacy-safe diagnostics report (logged)
   GET  /api/messages-mirror/recent  ?account=<addr> (required; 400 if missing) ->
