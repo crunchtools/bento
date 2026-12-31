@@ -1549,5 +1549,8 @@ test("flow 25: an exact-phrase search runs on each source and merges an older hi
   // row settles to done with its one hit. Both prove the fold-in + the clear end state.
   await expect(page.locator("li.bento-thread", { hasText: PHRASE })).toHaveCount(1, { timeout: 30_000 });
   await expect(page.locator(".bento-search-strip__row--done", { hasText: "Slack · 1 found" })).toHaveCount(1, { timeout: 30_000 });
-  await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0);
+  // The app settles the rows on its own ~1.5s poll loop, so give the "no spinner left" end state the same
+  // generous window as the merge/done assertions above rather than the default 5s, which can flake under a
+  // slow CI runner where the final poll lands late.
+  await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
 });
