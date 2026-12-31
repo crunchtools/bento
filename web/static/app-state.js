@@ -96,6 +96,11 @@
   let selection = { kind: "allinboxes" };
 
   let allThreads = []; // threads for the current selection, before client search
+  // Conversations optimistically snoozed (#121 step 9): hidden from the list the moment Scott picks a time,
+  // before the POST confirms. The view filters these out; a confirmed snooze drops the row from allThreads,
+  // a refused one just clears the id here so the row reappears in its canonical place. A Set, so overlapping
+  // snoozes compose without index math.
+  const snoozePendingIds = new Set();
   let loadSeq = 0; // monotonic token: only the latest loadThreads() may touch allThreads/render
   let threadLoadSeq = 0; // monotonic token: only the latest renderThread() may touch currentThread/detail UI
   // Server-side search (Enter in the box): searches ALL stored mail via /api/threads?q=, replacing

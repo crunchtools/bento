@@ -380,27 +380,24 @@
     uiState.lastSnooze = when.toISOString();
     persistUiState();
     const set = new Set(ids);
-    // Local-first (#121 step 9): the row leaves the moment Scott picks a time -- before the POST. Remember
-    // each removed row with its position, so a refusal puts back ONLY these conversations, each where it was,
-    // without swapping the whole list back in -- which would clobber another snooze that overlapped this one.
-    const removed = [];
-    allThreads = allThreads.filter(function (t, i) {
-      if (!set.has(t.thread_id)) return true;
-      removed.push({ row: t, index: i });
-      return false;
-    });
+    // Local-first (#121 step 9): the row leaves the list the moment Scott picks a time -- before the POST.
+    // We hide it through snoozePendingIds (the view filters these out) rather than removing it from
+    // allThreads, so a refusal just clears the id and the row reappears in its canonical place, and
+    // overlapping snoozes never disturb each other's order -- no snapshot, no index math.
+    ids.forEach(function (id) { snoozePendingIds.add(id); });
     applyCurrentView();
     showToast("Snoozed until " + snoozeWhenText(when), "success",
       { label: "Undo", onClick: function () { doUnsnooze(ids); } });
     postJSON("/api/snooze", { thread_ids: ids, until: when.toISOString() }).then(function () {
-      // Leave the open conversation only once the snooze has taken, so a refusal leaves it open, not lost.
+      // Confirmed: drop the rows for good, and leave the open conversation only now, so a refusal keeps it.
+      allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
+      ids.forEach(function (id) { snoozePendingIds.delete(id); });
       if (currentThread && set.has(currentThread.thread_id)) exitThread();
+      applyCurrentView();
       loadFolders();
     }).catch(function (err) {
       console.warn("Bento: snooze failed", err);
-      removed.forEach(function (r) {
-        if (allThreads.indexOf(r.row) < 0) allThreads.splice(Math.min(r.index, allThreads.length), 0, r.row);
-      });
+      ids.forEach(function (id) { snoozePendingIds.delete(id); });
       applyCurrentView();
       loadFolders();
       showToast("Couldn't snooze that conversation.", "danger");
@@ -408,6 +405,8 @@
   }
   function doUnsnooze(ids) {
     closeSnoozePicker();
+    // Undo of a still-pending snooze, or unsnooze of a snoozed one: either way these must no longer be hidden.
+    ids.forEach(function (id) { snoozePendingIds.delete(id); });
     postJSON("/api/snooze", { thread_ids: ids, until: "" }).then(function () {
       if (currentThread && ids.indexOf(currentThread.thread_id) >= 0) exitThread();
       loadFolders();
