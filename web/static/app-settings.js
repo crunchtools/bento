@@ -560,26 +560,45 @@
     return row;
   }
 
-  // Fill Settings → Accounts from /api/accounts: the detected-but-unapproved accounts first, each
-  // with Approve / Dismiss, then the approved list. Fetches extension-info once (best-effort) so
-  // each row can show the last check-in.
+  // Fill Settings → Accounts: the detected-but-unapproved accounts first, each with Approve / Dismiss,
+  // then the approved list; extension-info gives each row its last check-in.
+  //
+  // On a phone it was the two round-trips, not the 37 ms server, that made this screen take seconds (a2857).
+  // So paint the last-known accounts from the per-device cache at once, run both fetches in PARALLEL
+  // (extension-info no longer waits on the accounts listing), and repaint when they land. The cache is the
+  // same localStorage uiState that holds the source declarations (#140) -- synchronous, so the first paint
+  // costs no round-trip.
   async function populateAccounts(container) {
-    let accounts;
-    let pending;
+    const cached = uiState.accounts;
+    if (cached) renderAccountsList(container, cached.accounts || [], cached.pending || [], null);
+    const accountsReq = fetch("/api/accounts", { headers: { Accept: "application/json" } })
+      .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); });
+    const extReq = getJSON("/api/extension-info").catch(function (err) {
+      console.warn("Bento: loading extension info failed", err);
+      return null;
+    });
+    let listing;
     try {
-      const resp = await fetch("/api/accounts", { headers: { Accept: "application/json" } });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      const listing = (await resp.json()) || {};
-      accounts = listing.accounts || [];
-      pending = listing.pending || [];
+      listing = (await accountsReq) || {};
     } catch (err) {
       console.warn("Bento: /api/accounts unavailable", err);
-      container.textContent = "";
-      container.appendChild(el("p", "bento-field__hint", "Couldn't load accounts."));
+      if (!cached) { // a stale cached list beats replacing it with "Couldn't load"; only a cold cache shows the error
+        container.textContent = "";
+        container.appendChild(el("p", "bento-field__hint", "Couldn't load accounts."));
+      }
       return;
     }
-    let extInfo = null;
-    try { extInfo = await getJSON("/api/extension-info"); } catch (err) { console.warn("Bento: loading extension info failed", err); extInfo = null; }
+    const extInfo = await extReq;
+    const accounts = listing.accounts || [];
+    const pending = listing.pending || [];
+    uiState.accounts = { accounts: accounts, pending: pending };
+    persistUiState();
+    renderAccountsList(container, accounts, pending, extInfo);
+  }
+
+  // Paint the accounts list into `container` -- for the instant cached paint and again when the fetches
+  // land (a2857). The approved rows show `extInfo`'s last check-in; the cached paint passes null for it.
+  function renderAccountsList(container, accounts, pending, extInfo) {
     container.textContent = "";
     // A new account stores nothing until approved; a dismissed one never comes back here.
     if (pending.length) {
@@ -762,7 +781,7 @@
 
 // Test-only surface (node), same guard as app-settings-detail.js.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { populateSourceHealth };
+  module.exports = { populateSourceHealth, populateAccounts };
 }
 
   // Build the per-account detail form: editable display name, colour, enabled; a 3-mode Lookback
