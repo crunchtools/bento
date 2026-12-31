@@ -21,6 +21,12 @@ var BENTO_LI_MENU = {
   delete: { press: ["delete conversation"], done: [] }
 };
 
+// Every word any conversation menu uses: one of these present means the menu has finished drawing, none means it is
+// still fading in. Lets a half-drawn menu be told apart from one that genuinely lacks the wanted item (a2888).
+var BENTO_LI_MENU_WORDS = Object.keys(BENTO_LI_MENU).reduce(function (all, k) {
+  return all.concat(BENTO_LI_MENU[k].press, BENTO_LI_MENU[k].done);
+}, []);
+
 function bentoLiWords(s) {
   return String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
 }
@@ -140,6 +146,7 @@ function bentoLiFailures(tried, now) {
   var Bento = window.Bento;
   var page = window.BentoLinkedin;
   var STEP_MS = 400;
+  var MENU_SETTLE_MS = 8 * 1000; // how long to let a conversation menu finish drawing before trusting what it offers
   var SEND_CONFIRM_MS = 15 * 1000;
   var SAVE_MS = 5 * 1000; // the page shows a change before it has saved it, and leaving sooner can undo it
   var IDLE_MS = 60 * 1000; // how long after Scott's last touch the tab counts as free
@@ -255,6 +262,9 @@ function bentoLiFailures(tried, now) {
   }
 
   var DONE = { ok: true, retry: false, error: "" };
+  // A delete that LinkedIn won't do on this kind (a Sponsored/InMail ad has no "Delete conversation"), done as an
+  // archive instead: it leaves the inbox just the same, which is what was asked, and the note says what happened.
+  var DELETED_BY_ARCHIVE = { ok: true, retry: false, error: "LinkedIn won't delete this conversation, so Bento archived it instead" };
   // Send was pressed and nothing proves what came of it: never tried again by itself.
   var MAYBE_SENT = { ok: false, retry: false, maybe_sent: true, error: "couldn't confirm it was sent; check LinkedIn before trying again" };
 
@@ -499,6 +509,28 @@ function bentoLiFailures(tried, now) {
     if (open) open.click();
   }
 
+  // Open the conversation menu and settle on what it offers before acting. Reading it too early is how an Archive
+  // or Delete that IS on the menu got reported "not offered" (a2888 live QE): keep looking until the wanted item
+  // (or its done-state) shows, or the menu holds words we know AND has stopped growing -- a real menu that simply
+  // lacks it. It stays open between tries (menuItems only clicks a closed one), so the page keeps drawing into it.
+  function settleMenu(verb, cid) {
+    var deadline = Date.now() + MENU_SETTLE_MS;
+    var seen = -1;
+    function look() {
+      return menuItems(cid).then(function (items) {
+        var texts = items.map(Bento.text);
+        var choice = bentoLiMenuChoice(verb, texts);
+        var known = texts.some(function (t) { return BENTO_LI_MENU_WORDS.indexOf(bentoLiWords(t)) >= 0; });
+        if (choice.index >= 0 || choice.done || (known && items.length === seen) || Date.now() > deadline) {
+          return { items: items, texts: texts, choice: choice };
+        }
+        seen = items.length;
+        return wait(STEP_MS).then(look);
+      });
+    }
+    return look();
+  }
+
   function menu(action) {
     var cid = bentoLiCidOf(action.thread_id);
     var verb = action.action;
@@ -513,8 +545,23 @@ function bentoLiFailures(tried, now) {
         return bentoLiMenuChoice(verb, items.map(Bento.text)).done;
       });
     }
-    return menuItems(cid).then(function (items) {
-      var choice = bentoLiMenuChoice(verb, items.map(Bento.text));
+    return settleMenu(verb, cid).then(function (opened) {
+      var items = opened.items;
+      var texts = opened.texts;
+      var choice = opened.choice;
+      // No "Delete conversation" on this kind (a Sponsored/InMail ad): archive takes it out of the inbox just as the
+      // delete asked, so fall back to it from the same open menu and say so. Neither offered -> nothing can be done,
+      // so fail now (terminal) and let Bento roll back -- never hold it, which would only sit for minutes (a2888).
+      if (verb === "delete" && choice.index < 0 && !choice.done) {
+        var archive = bentoLiMenuChoice("archive", texts);
+        if (archive.done) { closeMenu(cid); page.forget(cid); return DELETED_BY_ARCHIVE; }
+        if (archive.index < 0) { closeMenu(cid); return fail("LinkedIn offers neither delete nor archive on this conversation"); }
+        items[archive.index].click();
+        return until(SEND_CONFIRM_MS, function () { return page.accepted("archive", cid, before); }).then(function (yes) {
+          if (yes) page.forget(cid);
+          return yes ? DELETED_BY_ARCHIVE : fail("LinkedIn didn't confirm archiving it instead; check LinkedIn");
+        });
+      }
       if (choice.done || choice.index < 0) closeMenu(cid);
       // The menu can still offer "Archive" on one that LinkedIn itself says is archived.
       if (choice.done && verb === "unarchive" && archived(cid)) return fail("LinkedIn's menu doesn't offer that on this conversation");

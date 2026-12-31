@@ -196,6 +196,7 @@ async function openPage(quirks = {}) {
       },
       "Mark as unread": () => { page.markedUnread = cid; }, [page.muted[cid] ? "Unmute" : "Mute"]: () => { if (!quirks.stuck) page.muted[cid] = !page.muted[cid]; }, "Report / Block": () => assert.fail("pressed Report"),
       "Delete conversation": () => { page.asking = true; } };
+    if (quirks.noDelete) delete items["Delete conversation"]; // a kind (a Sponsored ad) whose menu offers no delete
     if (page.markedUnread === cid) { items["Mark as read"] = null; delete items["Mark as unread"]; }
     return Object.entries(items).map(([words, press]) => el("div.msg-thread-actions__dropdown-option", { role: "button" }, [" " + words + "\n"],
       { click: () => { page.pressed = words; page.menuOpen = false; if (press) press(); } }));
@@ -770,6 +771,15 @@ test("delete answers LinkedIn's own question, and cancels one it doesn't know", 
   assert.deepEqual([odd.deleted, odd.asking], [[], false]); // it pressed Cancel
   const unasked = await openPage({ unasked: true }); // the page moved on, and LinkedIn was never asked
   assert.equal((await unasked.run(act("delete"))).ok, false);
+});
+
+test("a kind whose menu has no Delete is archived instead, and says so (a2888)", async () => {
+  const page = await openPage({ noDelete: true });
+  const r = await page.run(act("delete"));
+  assert.equal(r.ok, true); // archive takes it out of the inbox just as the delete asked
+  assert.match(r.error, /archived it instead/);
+  assert.equal(page.archived["2-ann=="], true);
+  assert.deepEqual(page.deleted, []); // there was no Delete to press, so nothing was deleted
 });
 
 test("an archived conversation leaves Bento's inbox list and comes back when it is moved back", async () => {
