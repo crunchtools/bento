@@ -53,16 +53,6 @@ def capability(source_id: str, action: str) -> Tier:
     return descriptor.tier(action)
 
 
-def fixed_account_url(source_id: str) -> str:
-    """The page a single-account source syncs from, fixed when the account is created; ``''`` for a
-    multi-account source (gmail, slack) that learns its URL from the first identifying tab. Reproduces
-    the old ``ACCOUNT_URL_SPECS[...]['fixed']`` exactly from the descriptor (spec 003 §4.2, S10/D4)."""
-    descriptor = SOURCES.get(source_id)
-    if descriptor is None:
-        return ""
-    return "" if descriptor.multi_account else descriptor.url_example
-
-
 def all_sources() -> list[SourceDescriptor]:
     """Every registered descriptor, built-ins first in inbox order."""
     ordered = [SOURCES[s] for s in KNOWN_SOURCES if s in SOURCES]
@@ -82,6 +72,5 @@ __all__ = [
     "Tier",
     "all_sources",
     "capability",
-    "fixed_account_url",
     "register",
 ]

@@ -10,9 +10,8 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from bento.eml import DEFAULT_SOURCE, KNOWN_SOURCES
-from bento.sources import fixed_account_url
 
-from ._constants import _UNSET, ACCOUNT_COLORS, DEFAULT_SETTINGS, SLACK_DEFAULT_LOOKBACK_DAYS
+from ._constants import _UNSET, ACCOUNT_COLORS, ACCOUNT_URL_SPECS, DEFAULT_SETTINGS, SLACK_DEFAULT_LOOKBACK_DAYS
 from ._rows import Account, _deep_merge
 from ._search_index import forget_deleted
 from .history import ACCOUNT_REMOVED
@@ -108,7 +107,7 @@ class AccountsMixin(_Base):
                 SLACK_DEFAULT_LOOKBACK_DAYS if resolved_kind in ("slack", "messages", "messenger", "linkedin") else None
             )
             # Single-URL drivers know their page at once; gmail/slack learn it from the first tab ('').
-            url = fixed_account_url(resolved_kind)
+            url = ACCOUNT_URL_SPECS.get(resolved_kind, {}).get("fixed", "")
             self._conn.execute(
                 "INSERT INTO accounts (kind, address, display_name, color, enabled, lookback_days, status, url)"
                 " VALUES (?,?,?,?,0,?,'pending',?)",

@@ -232,9 +232,8 @@ class StoreBase(_Base):
         if "url" not in account_cols:
             # The page each account syncs from, matched to a tab by URL (spec 003 §4.2). Single-URL
             # drivers are filled at migration; gmail and slack stay '' and learn theirs from the first
-            # identifying tab (learn_account_url). The fixed URLs are kept inline as literals so this
-            # migration is a stable snapshot that does not move with a source descriptor (now the single
-            # source of truth, read live via bento.sources.fixed_account_url at account creation).
+            # identifying tab (learn_account_url). Fixed URLs are the literals from ACCOUNT_URL_SPECS,
+            # kept inline so this migration is a stable snapshot that does not move with the constant.
             self._conn.execute("ALTER TABLE accounts ADD COLUMN url TEXT NOT NULL DEFAULT ''")
             self._conn.execute(
                 "UPDATE accounts SET url = 'https://messages.google.com/web/' WHERE kind = 'messages' AND url = ''"

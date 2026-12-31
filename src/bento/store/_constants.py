@@ -72,6 +72,41 @@ _UNSET: Any = object()
 #: accounts inherit the global default (None).
 SLACK_DEFAULT_LOOKBACK_DAYS: int = 14
 
+#: The page each driver syncs from (spec 003 §3.1, §4.2): the regex a stored account ``url`` must
+#: match, an example shown in Settings, and the ``fixed`` URL a single-URL driver receives at
+#: migration. Gmail and Slack learn their URL from the first identifying tab, so their ``fixed`` is
+#: '' and a work and a personal mailbox on one host become two accounts with two ``/mail/u/N/`` URLs.
+#: The server source descriptors (``S/sources/*``, spec 003 §3.1) expose the same pattern/example
+#: over ``GET /api/sources`` for the extension and other readers; this map is the account layer's
+#: own copy so account URLs can be stored and validated before that registry exists.
+ACCOUNT_URL_SPECS: dict[str, dict[str, str]] = {
+    "gmail": {
+        "pattern": r"^https://mail\.google\.com/mail/u/\d+/",
+        "example": "https://mail.google.com/mail/u/0/",
+        "fixed": "",
+    },
+    "slack": {
+        "pattern": r"^https://app\.slack\.com/client/T[A-Z0-9]+/?$",
+        "example": "https://app.slack.com/client/T0123ABCD/",
+        "fixed": "",
+    },
+    "messages": {
+        "pattern": r"^https://messages\.google\.com/web/",
+        "example": "https://messages.google.com/web/",
+        "fixed": "https://messages.google.com/web/",
+    },
+    "messenger": {
+        "pattern": r"^https://www\.messenger\.com/",
+        "example": "https://www.messenger.com/",
+        "fixed": "https://www.messenger.com/",
+    },
+    "linkedin": {
+        "pattern": r"^https://www\.linkedin\.com/messaging/",
+        "example": "https://www.linkedin.com/messaging/",
+        "fixed": "https://www.linkedin.com/messaging/",
+    },
+}
+
 #: Hex palette for auto-assigning a colour to a newly detected account, round-robin by the
 #: number of accounts already known. Matches the PatternFly label swatch hues the UI uses.
 ACCOUNT_COLORS: tuple[str, ...] = (

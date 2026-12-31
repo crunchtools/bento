@@ -652,21 +652,7 @@
     // them), then the authoritative inbox. /api/folders -- the sidebar, which can take most of a
     // second -- and the failure-toast seeds are deferred below so they never gate the inbox or the
     // label picker. loadThreads repaints from cache and then refreshes; delta sync patches live.
-
-    // Declarations load in parallel with settings and never gate first render (a serial /api/sources
-    // fetch delayed startup -- a2849 #140). Seed from the per-device UI-state cache (instant, correct on
-    // reload), then refresh fire-and-forget beside settings and repaint when it lands.
-    BENTO_SOURCES = uiState.sources || {};
-    const settingsLoad = getJSON("/api/settings");
-    getJSON("/api/sources").then(function (doc) {
-      const byId = {};
-      ((doc && doc.sources) || []).forEach(function (s) { if (s && s.id) byId[s.id] = s; });
-      BENTO_SOURCES = byId;
-      uiState.sources = byId;
-      persistUiState();
-      applyCurrentView();  // capability-gated controls fill in now the declarations are in
-    }).catch(function (e) { console.warn("Bento: loading source declarations failed", e); });
-    try { appSettings = (await settingsLoad) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
+    try { appSettings = (await getJSON("/api/settings")) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadLabels();
     await loadThreads(route.view ? route.page : 0);
     // The thread the hash names, after the list so the stepper's "N of M" and prev/next have allThreads to work

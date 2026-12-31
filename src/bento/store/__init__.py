@@ -47,6 +47,7 @@ from ._constants import (
     _UNSET,
     _VISIBLE_THREAD,
     ACCOUNT_COLORS,
+    ACCOUNT_URL_SPECS,
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
     ACTION_MAX_RETRIES,
@@ -142,6 +143,7 @@ class Store(
 
 __all__ = [
     "ACCOUNT_COLORS",
+    "ACCOUNT_URL_SPECS",
     "ACTION_LABEL_PATHS",
     "ACTION_MAX_ATTEMPTS",
     "ACTION_MAX_RETRIES",

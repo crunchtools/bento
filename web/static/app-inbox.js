@@ -279,7 +279,8 @@
         e.stopPropagation();
         openLabelPickerForThreadRow(thread, e.currentTarget || (e.target && e.target.closest("button")));
       },
-      bentoCapability(thread.source, "label").reason
+      thread.source === "messenger" ? "Messenger has no labels or folders"
+        : thread.source === "linkedin" ? "LinkedIn has no labels or folders" : ""
     );
     actions.appendChild(editBtn);
     end.appendChild(actions);

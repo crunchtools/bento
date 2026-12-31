@@ -636,10 +636,9 @@
       starred ? "Starred" : "Star", function () {
         if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
       }));
-    // React only where the source declares the react action (not n/a); email has no reactions, so the button
-    // is hidden for Gmail (#10, spec 003 §4.3, S10/D2). A Messenger message or a text gets a real picker; a
-    // bubble Bento can't yet react to (a list preview) is greyed with the reason (bentoControlReason, runtime).
-    if (bentoCapability(m.source, "react").tier !== "n/a") {
+    // React only for chat sources; email has no reactions, so the button is hidden for Gmail (#10). A
+    // Messenger message or a text gets a real picker; a source Bento can't react in is greyed with the reason (bentoControlReason).
+    if (bentoIsChatSource(m.source)) {
       const noReact = bentoControlReason(m.source, "react", m.message_id);
       right.appendChild(noReact
         ? greyedIcon("react", "React", noReact)
@@ -949,13 +948,14 @@
     const spamCtl = isSelfChat
       ? { active: false, reason: "Messenger has no spam report for your own self-chat" }
       : rawSpamCtl;
-    // Labels and Move-to apply Bento's Gmail-backed labels/folders; a source whose label action is n/a
-    // (Messenger, LinkedIn) is greyed with the plugin's own reason rather than offering the picker. The reason
-    // is "" for a source that does take labels, so the controls stay live (spec 003 §4.3, S10/D2).
-    const orgReason = bentoCapability(threadSource, "label").reason;
-    // "Move to Inbox" (unarchive) shows only in the Archived view, for a source whose unarchive action is not
-    // n/a (every source today), reading the declaration, never a source list (spec 003 §4.3, S10/D2).
-    const canUnarchive = isArchivedView() && bentoCapability(threadSource, "unarchive").tier !== "n/a";
+    // Labels and Move-to apply Bento's Gmail-backed labels/folders; Messenger and LinkedIn have neither, so
+    // both are greyed with a reason rather than offering the Gmail label picker (a2795 M23a, a2820).
+    const orgReason = threadSource === "messenger" ? "Messenger has no labels or folders"
+      : threadSource === "linkedin" ? "LinkedIn has no labels or folders" : "";
+    // "Move to Inbox" (unarchive) shows only in the Archived view. It puts the thread back in the inbox and, for
+    // Gmail, Messenger and LinkedIn, in the inbox there too.
+    const canUnarchive = isArchivedView()
+      && ["gmail", "slack", "messages", "messenger", "linkedin"].includes(threadSource);
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       ...(canUnarchive ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {

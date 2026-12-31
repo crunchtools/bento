@@ -1450,15 +1450,6 @@ pattern = "renderDetailLabelsBar"
 justification = "redraws the open thread's labels bar; called from the detail render path (same file) and from the routing/label code in another split file. Only looks single-use because the a2773 split moved that caller out; the single-use check is per-file."
 classification = "gourmand_bug"
 
-# -- a2849 S10: the capability lookup every control reads. Multi-use across files; the per-file scan
-#    sees only its one in-file caller --
-[[exceptions]]
-check = "EV010-single_use_helpers"
-path = "web/static/app.js"
-pattern = "bentoCapability"
-justification = "the one declaration lookup (GET /api/sources capability table) every control reads instead of testing a source name (spec 003 §3.7, S10/D1): called from bentoReportSpamControl (same file) and from the label grey-out, Move-to-Inbox and React gating in app-thread.js plus the label-note in app-inbox.js. Only looks single-use because the per-file EV010 scan cannot see the cross-file callers."
-classification = "gourmand_bug"
-
 
 # a2774: the store split introduced a typing-only StoreProtocol whose stubs mirror the real
 # signatures so mypy can check the mixins in isolation.

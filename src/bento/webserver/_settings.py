@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from bento.sources import SOURCES
+from bento.store import ACCOUNT_URL_SPECS
 
 from ._constants import log
 from ._helpers import (
@@ -87,8 +87,7 @@ class SettingsMixin(_Base):
         # checked here and the pattern is returned so the UI can show what a URL must look like.
         new_url = fields.get("url")
         if isinstance(new_url, str) and new_url:
-            descriptor = SOURCES.get(current.kind)
-            pattern = descriptor.url_pattern if descriptor else ""
+            pattern = ACCOUNT_URL_SPECS.get(current.kind, {}).get("pattern", "")
             if not pattern or not re.match(pattern, new_url):
                 return _json(400, {"error": "url does not match the driver's pattern", "url_pattern": pattern}, origin)
         provider = _account_provider(current.address, settings)
