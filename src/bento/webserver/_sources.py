@@ -10,9 +10,10 @@ phrase -- never message content, and never a conversation URL (spec 003 §5).
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, cast
 
-from bento.sources import all_sources
+from bento.sources import SOURCES, all_sources
 from bento.store import SourceHealthReport
 
 from ._helpers import Response, _json, _json_object_body
@@ -29,6 +30,10 @@ _TAB_STATES: frozenset[str] = frozenset({"", "closed", "asleep", "frozen", "abse
 
 #: The sign-in values a report may carry: yes, no, or unknown.
 _SIGNED_IN: frozenset[str] = frozenset({"", "yes", "no"})
+
+#: A plain error phrase is short; cap it so no large or free-form text is stored (spec §5). The
+#: extension builds last_error from fixed phrases -- this only bounds a stale or odd caller.
+_MAX_ERROR_LEN = 200
 
 
 def _health_report(payload: dict[str, object]) -> SourceHealthReport | str:
@@ -51,7 +56,23 @@ def _health_report(payload: dict[str, object]) -> SourceHealthReport | str:
         (isinstance(tab_state, str) and tab_state in _TAB_STATES, "tab_state must be one of the known tab states"),
         (isinstance(signed_in, str) and signed_in in _SIGNED_IN, "signed_in must be 'yes', 'no' or ''"),
         (isinstance(answering, bool), "answering must be a boolean"),
-        (isinstance(duplicates, int) and not isinstance(duplicates, bool), "duplicates must be an integer"),
+        (
+            isinstance(duplicates, int) and not isinstance(duplicates, bool) and duplicates >= 0,
+            "duplicates must be a non-negative integer",
+        ),
+        # A non-empty url_key must be the driver's own account-page URL, not a deeper path, and
+        # last_error is length-bounded -- so no foreign URL or free-form text is stored (spec §5).
+        (
+            not isinstance(url_key, str)
+            or url_key == ""
+            or (
+                isinstance(driver, str)
+                and driver in SOURCES
+                and re.match(SOURCES[driver].url_pattern, url_key) is not None
+            ),
+            "url_key must be the account's page URL, not a deeper path",
+        ),
+        (not isinstance(last_error, str) or len(last_error) <= _MAX_ERROR_LEN, "last_error is too long"),
     )
     for ok, message in checks:
         if not ok:

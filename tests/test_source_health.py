@@ -223,6 +223,9 @@ def test_sources_health_post_is_version_gated_but_get_is_not(app: BentoApp, tmp_
         {"driver": "gmail", "url_key": _GMAIL_URL, "answering": "yes"},  # not a boolean
         {"driver": "gmail", "url_key": _GMAIL_URL, "duplicates": True},  # a bool is not an int here
         {"driver": "gmail", "url_key": _GMAIL_URL, "duplicates": "2"},  # not an int
+        {"driver": "gmail", "url_key": _GMAIL_URL, "duplicates": -1},  # a count is never negative
+        {"driver": "gmail", "url_key": "https://evil.example.com/"},  # not the driver's page host at all
+        {"driver": "gmail", "url_key": _GMAIL_URL, "last_error": "x" * 500},  # free text beyond the cap
     ],
 )
 def test_invalid_report_is_rejected_and_records_nothing(app: BentoApp, bad: dict) -> None:
@@ -238,7 +241,13 @@ def _health_row(app: BentoApp, account: str) -> dict:
 def test_ingest_stamps_read_and_store_on_the_account_health(app: BentoApp) -> None:
     # A completed ingest that lands a row stamps both last_read_at and last_stored_at for the account.
     _approve_gmail(app._store, "you@example.com")
-    msg = {"source": "gmail", "source_message_id": "g1", "subject": "hi", "from_address": "a@b.com", "snippet": "x"}
+    msg = {
+        "source": "gmail",
+        "source_message_id": "g1",
+        "subject": "hi",
+        "from_address": "sender@example.com",
+        "snippet": "x",
+    }
     body = json.dumps({"account": "you@example.com", "messages": [msg]}).encode()
     assert json.loads(app.handle("POST", "/api/ingest", None, body).body)["stored"] >= 1
     row = _health_row(app, "you@example.com")
