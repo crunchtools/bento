@@ -29,8 +29,9 @@ else:
 #: The tab states a report may carry. Constrained so no free text reaches ``tab_state`` (spec §5).
 _TAB_STATES: frozenset[str] = frozenset({"", "closed", "asleep", "frozen", "absent", "silent", "refused", "awake"})
 
-#: The sign-in values a report may carry: yes, no, or unknown.
-_SIGNED_IN: frozenset[str] = frozenset({"", "yes", "no"})
+#: The sign-in values a report may carry: yes, no, unknown, or "other" -- a tab signed in as a different
+#: account than the one that syncs from its URL (Gmail's /u/N can follow sign-in order), so it isn't used.
+_SIGNED_IN: frozenset[str] = frozenset({"", "yes", "no", "other"})
 
 #: The auto-open states a report may carry (spec 003 §3.6); constrained like the other state words.
 _OPEN_STATES: frozenset[str] = frozenset({"", "idle", "waiting", "gave_up"})
@@ -86,7 +87,7 @@ def _health_report(payload: dict[str, object]) -> SourceHealthReport | str:
         (isinstance(account, str), "account must be a string"),
         (isinstance(last_error, str), "last_error must be a string"),
         (isinstance(tab_state, str) and tab_state in _TAB_STATES, "tab_state must be one of the known tab states"),
-        (isinstance(signed_in, str) and signed_in in _SIGNED_IN, "signed_in must be 'yes', 'no' or ''"),
+        (isinstance(signed_in, str) and signed_in in _SIGNED_IN, "signed_in must be 'yes', 'no', 'other' or ''"),
         (isinstance(answering, bool), "answering must be a boolean"),
         (
             isinstance(duplicates, int) and not isinstance(duplicates, bool) and duplicates >= 0,

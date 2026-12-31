@@ -89,6 +89,18 @@ test("source health card shows the acceptance fields in plain words", () => {
   assert.match(text, /the tab stopped answering/); // last error shown when non-empty
 });
 
+test("source health card reads signed_in 'other' as 'another account' (a2848)", () => {
+  recordingFetch();
+  const container = makeNode("div");
+  const health = [{
+    driver: "gmail", account: "you@example.com", url_key: "https://mail.google.com/mail/u/0/",
+    tab_state: "awake", signed_in: "other", last_read_at: "", last_stored_at: "",
+    open_state: "idle", open_attempts: 0, last_error: "", quiet: false, queued: 0, held: 0, failed: 0,
+  }];
+  populateSourceHealth(container, makeNode("div"), { descriptors: DESCRIPTORS, health: health, accounts: ACCOUNTS });
+  assert.match(allText(container), /Signed in: another account/); // the wrong-account tab is called out, not "unknown"
+});
+
 test("Google Messages: open_tab/wake/close_duplicates greyed with a reason and NOT posted; read_now/reattach post", async () => {
   const calls = recordingFetch();
   const container = makeNode("div");

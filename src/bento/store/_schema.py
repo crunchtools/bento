@@ -416,7 +416,7 @@ CREATE TABLE IF NOT EXISTS source_health (
     account        TEXT NOT NULL DEFAULT '',  -- accounts.address once known ('' while learning)
     tab_state      TEXT NOT NULL DEFAULT '',  -- closed|asleep|frozen|absent|silent|refused|awake
     answering      INTEGER NOT NULL DEFAULT 0,
-    signed_in      TEXT NOT NULL DEFAULT '',  -- 'yes'|'no'|'' (unknown)
+    signed_in      TEXT NOT NULL DEFAULT '',  -- 'yes'|'no'|''(unknown)|'other'(wrong account at this URL)
     duplicates     INTEGER NOT NULL DEFAULT 0,
     reported_at    TEXT NOT NULL DEFAULT '',
     last_read_at   TEXT NOT NULL DEFAULT '',  -- a read finished (even if it found nothing)
