@@ -171,6 +171,71 @@ test("a snooze reminder is named, never handed over as mail", async () => {
   assert.deepEqual(inbox.reminders, [REMINDER]);
 });
 
+test("a Gmail platform search returns the phrase's hits as ingest rows (a2850 S19)", async () => {
+  // BENTO_SEARCH runs Gmail's own list query for the EXACT phrase (quoted) and replies { rows }. Only the
+  // thread Gmail matches comes back; the query is the quoted phrase, not an in:folder read.
+  const hit = { thread: "1a2c700000000001", hex: "1a2c700000000011", labels: [], ts: 50 };
+  const miss = { thread: "1a2c700000000002", hex: "1a2c700000000012", labels: [], ts: 60 };
+  const page = gmailPage({ mail: [hit, miss], find: (q, m) => q.includes("old thing") && m.thread === hit.thread });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: "old thing" });
+  assert.deepEqual(r.rows.map((row) => row.source_message_id), [hit.hex]);
+  assert.equal(r.truncated, false); // one hit, well under the cap: the result set is complete
+  // The exact phrase, quoted, reached Gmail, and the read is capped well below a full inbox so a common
+  // phrase can't pull a large slice of the account (gatehouse #142).
+  assert.ok(page.lists.some((l) => l.query === '"old thing"' && l.count === 50));
+});
+
+test("a Gmail platform search strips embedded quotes before quoting the phrase (a2850 S19)", async () => {
+  // A phrase that itself contains quotes must not break out of the quoted query: the handler strips the
+  // embedded quotes, then wraps the result once (gatehouse #142). So `say "hi" now` reaches Gmail as the
+  // single quoted phrase "say hi now", never as a query with stray quotes in it.
+  const hit = { thread: "1a2c700000000003", hex: "1a2c700000000013", labels: [], ts: 70 };
+  const page = gmailPage({ mail: [hit], find: (q, m) => q === '"say hi now"' && m.thread === hit.thread });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: 'say "hi" now' });
+  assert.deepEqual(r.rows.map((row) => row.source_message_id), [hit.hex]);
+  assert.ok(page.lists.some((l) => l.query === '"say hi now"')); // one clean pair of quotes, none embedded
+});
+
+test("a Gmail platform search that fills to the cap flags its result as truncated (a2850 S19)", async () => {
+  // When the read returns GMAIL_SEARCH_MAX rows the matches may be only a slice, so "truncated" rides back
+  // and the worker can tell Scott the results are capped, not all of them (gatehouse #142). Fifty matching
+  // single-message threads fill the cap exactly.
+  const many = Array.from({ length: 50 }, (_, i) => {
+    const n = (i + 1).toString(16).padStart(4, "0");
+    return { thread: "1a2c7000000" + n + "1", hex: "1a2c7000000" + n + "2", labels: [], ts: 50 + i };
+  });
+  const page = gmailPage({ mail: many, find: () => true });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: "common" });
+  assert.equal(r.rows.length, 50);
+  assert.equal(r.truncated, true);
+});
+
+test("a Gmail platform search whose request rejects answers empty WITH an error, not a hang (a2850 S19)", async () => {
+  // gm() rejects only if its executor throws (here postMessage fails for the list kind). The search handler's
+  // rejection path must still answer -- empty, with a diagnostic and never the phrase -- rather than leave the
+  // worker waiting out its timeout (gatehouse #142, matching the react rejection path #135).
+  const page = gmailPage({ mail: conversation("^i"), find: () => true, postThrows: "list" });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: "needle" });
+  assert.deepEqual([r.rows.length, r.truncated], [0, false]);
+  assert.ok(r.error && r.error.indexOf("needle") < 0);
+  assert.equal(page.lists.length, 0); // nothing reached Gmail
+});
+
+test("a Gmail platform search with an empty phrase never touches Gmail (a2850 S19)", async () => {
+  const page = gmailPage({ mail: conversation("^i"), find: () => true });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: '  ""  ' });
+  assert.deepEqual([r.rows.length, page.lists.length], [0, 0]);
+});
+
+test("a Gmail platform search that Gmail fails answers empty WITH an error, not a silent no-match (a2850 S19)", async () => {
+  // readsUntil 0 makes the list request answer 500, so the search fails: it must return [] and a non-empty
+  // error so a failure is told apart from a genuine no-match (gatehouse #142). The phrase is never in it.
+  const page = gmailPage({ mail: conversation("^i"), find: () => true, readsUntil: 0 });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: "needle" });
+  assert.equal(r.rows.length, 0);
+  assert.ok(r.error && r.error.indexOf("needle") < 0);
+});
+
 test("a suspected reminder is confirmed only by Gmail's reminder label", async () => {
   const find = (query, m) => (query.startsWith("label:^t_r ") ? m.labels.includes("^t_r") : !m.labels.includes("^excl"));
   const page = gmailPage({ mail: conversation(""), find });

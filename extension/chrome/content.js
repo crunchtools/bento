@@ -1301,6 +1301,8 @@ var BENTO_ACTION_LABELS = {
   var SESSION_PROBE_MS = 1500;
   // One list request covers the inbox window; a result this full may have more, so it is incomplete.
   var INBOX_LIST_MAX = 249; // the most gmail-sync.js can read and still know whether there is more
+  var GMAIL_SEARCH_MAX = 50; // a platform search caps its read well below a full inbox so a common phrase
+  // can't trigger an excessive Gmail read (S19, gatehouse #142); the server dedups the hits anyway
   var gmSeq = 0;
 
   // Ask gmail-sync.js for one thing; resolves its reply, or {status: 0, error} on timeout.
@@ -1751,10 +1753,10 @@ var BENTO_ACTION_LABELS = {
   // matching thread. Returns {ok, error, rows, ids, categories, categoryShapes, complete}: rows for
   // /api/ingest, ids (legacy hex) for the inbox truth, categories ({token: [hex...]}) for the
   // per-category truth, categoryShapes a content-free tally of category-looking label ids seen.
-  function readGmailList(folderQuery, cutoffMs) {
+  function readGmailList(folderQuery, cutoffMs, count) {
     var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
     var query = folderQuery + (afterSec ? " after:" + afterSec : "");
-    return gm("list", { query: query, count: INBOX_LIST_MAX }).then(function (resp) {
+    return gm("list", { query: query, count: count || INBOX_LIST_MAX }).then(function (resp) {
       if (resp.status !== 200 || !Array.isArray(resp.threads)) {
         return { ok: false, error: resp.error || "Gmail answered " + resp.status };
       }
@@ -2491,6 +2493,25 @@ var BENTO_ACTION_LABELS = {
         sendResponse(r);
       }, function (err) {
         sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever
+      });
+      return true; // async response
+    }
+    if (message.type === "BENTO_SEARCH") {
+      // Platform phrase search (S19): run Gmail's own list query for Scott's EXACT phrase (quoted, embedded
+      // quotes stripped) and hand the matches back as ingest rows for the "search" view; the server dedups
+      // them against the window Bento already holds. The read is capped at GMAIL_SEARCH_MAX so a common phrase
+      // can't pull a large slice of the account, and when it fills to the cap "truncated" rides along so the
+      // worker can say the results are capped, not complete (gatehouse #142). A failure answers empty with an
+      // error -- never the phrase -- so a failed search is told apart from a genuine no-match.
+      var phrase = (message.query || "").replace(/"/g, "").trim();
+      if (!phrase) { sendResponse({ rows: [], truncated: false }); return; } // sync reply: nothing to search
+      readGmailList('"' + phrase + '"', 0, GMAIL_SEARCH_MAX).then(function (r) {
+        if (!r.ok) console.warn("Bento: Gmail search did not complete:", r.error);
+        var rows = r.ok ? r.rows : [];
+        sendResponse({ rows: rows, truncated: rows.length >= GMAIL_SEARCH_MAX, error: r.ok ? "" : (r.error || "search failed") });
+      }, function (err) {
+        console.warn("Bento: Gmail search failed:", err); // the error, never the phrase
+        sendResponse({ rows: [], truncated: false, error: String(err) }); // always answer, or the worker waits forever
       });
       return true; // async response
     }
