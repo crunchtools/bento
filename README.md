@@ -160,11 +160,18 @@ podman run -d --name bento --restart=unless-stopped --memory=512m \
 - **An MCP server** at `POST /mcp` (Streamable-HTTP JSON-RPC). Its read-only
   `list_threads` and `get_thread` tools let an agent read Bento instead of paging Gmail,
   Slack or Messages; `get_thread` returns captured text by default and the raw `.eml` on `raw=true`.
+- **Many tabs at once.** In the container, Apache answers the browser and passes each request to Bento, which
+  listens only inside the container. Over HTTPS the browser uses **HTTP/2**, so every open tab shares one
+  connection; over plain HTTP a browser stops at six connections to one address, across all its tabs. Give the
+  container a certificate to turn HTTPS on: `BENTO_TLS_CERT` and `BENTO_TLS_KEY` name the two files, and it
+  answers on port 8443 (`BENTO_TLS_PORT`) as well as 8765 (`BENTO_PORT`). See `container/`.
 - **Configuration stays on the host** (O1): the store lives in the `/data` volume, and
   `--host`/`--port`/`--db` (or `[server]` in `bento.toml`, or `$BENTO_*`) tune it. A
   direct `bento serve` binds **loopback**; the image sets `BENTO_HOST=0.0.0.0` so the
   container is reachable through its published port, which the example above scopes to
-  `127.0.0.1`. There is no authentication — keep the port local.
+  `127.0.0.1`. In the container Apache holds the address, so set it with `BENTO_HOST` and
+  `BENTO_PORT`: `--host` and `--port` are refused there, and `[server]` `host` and `port`
+  are ignored. There is no authentication — keep the port local.
 
 **Persistence and backup.** The store is the single SQLite file under `/data`. The run
 line above mounts a named volume (`-v bento-data:/data`) so your inbox survives restarts;

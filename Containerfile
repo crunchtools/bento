@@ -31,11 +31,34 @@ RUN uv export --frozen --no-dev --no-emit-project \
 # declared a VOLUME below so a podman run gets a persistent, writable mount point.
 RUN mkdir -p /data && chown 1001:0 /data && chmod 0770 /data
 
+# Apache for the runtime image, which has no dnf: installed into a copy of that image's root,
+# so dnf adds only what is missing there, then those packages' files and the updated package
+# database (which is what a CVE scan reads) are staged for the runtime stage.
+# On the non-FIPS builder because rpm cannot verify Hummingbird's package signatures under
+# the FIPS policy; nothing of the builder itself is copied.
+FROM quay.io/hummingbird/python:3.14-builder@sha256:a387dd40474fd084165773f1a07d671715f995e0897fa9b7e72e0b39cbf794ee AS httpd
+USER 0
+COPY --from=quay.io/hummingbird/python:3.14-fips@sha256:b2c472a1cf65ac498fac98fae917183e564696162e562251a4d15cb11da2feb6 / /rootfs/
+RUN rpm --root /rootfs -qa | sort > /tmp/before \
+ && dnf install -y --installroot=/rootfs --use-host-config --setopt=install_weak_deps=False \
+      --setopt=tsflags=noscripts,nodocs httpd-core mod_http2 mod_ssl \
+ && rpm --root /rootfs -qa | sort | comm -13 /tmp/before - > /tmp/added \
+ && cat /tmp/added \
+ && mkdir /staging \
+ && xargs rpm --root /rootfs -ql < /tmp/added | sort -u | while read -r f; do \
+      if [ -d "/rootfs$f" ] && [ ! -L "/rootfs$f" ]; then mkdir -p "/staging$f"; \
+      elif [ -e "/rootfs$f" ] || [ -L "/rootfs$f" ]; then (cd /rootfs && cp -a --parents ".$f" /staging/); fi; \
+    done \
+ && (cd /rootfs && cp -a --parents ./usr/lib/sysimage/rpm /staging/)
+
 # Runtime stage: distroless, no shell/dnf (Bento makes HTTPS calls to the gateway and
-# nothing else), least privilege per O3. It carries only the prebuilt venv.
+# nothing else), least privilege per O3. It carries the prebuilt venv, and Apache in front
+# of it so browsers get HTTP/2 (container/httpd.conf).
 FROM quay.io/hummingbird/python:3.14-fips@sha256:b2c472a1cf65ac498fac98fae917183e564696162e562251a4d15cb11da2feb6
 WORKDIR /app
+COPY --from=httpd /staging/ /
 COPY --from=build /app/venv /app/venv
+COPY container/entrypoint.py container/httpd.conf /app/container/
 # The inbox server's static assets and the browser extension it hands out. These are
 # data the entrypoint serves (O1), not code in the venv, so they are copied straight
 # from the build context. The default asset paths in bento.serve point here.
@@ -43,11 +66,13 @@ COPY web/static/ /app/web/
 COPY extension/chrome/ /app/extension/chrome/
 COPY --from=build --chown=1001:0 /data /data
 ENV PATH="/app/venv/bin:$PATH"
-# The server defaults to loopback for safety when run directly; inside the container it
-# must listen on all interfaces to be reachable through the published port. Exposure is
-# kept local by scoping that port to host loopback (see the README).
-ENV BENTO_HOST="0.0.0.0"
+# Apache must listen on all interfaces to be reachable through the published port; Bento
+# itself stays on the container's own loopback. Exposure is kept local by scoping that port
+# to host loopback (see the README).
+ENV BENTO_HOST="0.0.0.0" BENTO_PORT="8765" BENTO_TLS_PORT="8443"
 USER 1001
+# Fails the build if an Apache module or a library it needs is missing.
+RUN ["/usr/bin/httpd", "-t", "-f", "/app/container/httpd.conf"]
 VOLUME ["/data"]
 
 LABEL name="bento" \
@@ -60,7 +85,8 @@ LABEL name="bento" \
       org.opencontainers.image.description="Rules-first inbox triage" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
-ENTRYPOINT ["bento"]
+# Runs `bento serve` behind Apache, and every other subcommand as plain `bento`.
+ENTRYPOINT ["/usr/bin/python3", "/app/container/entrypoint.py"]
 # Default to the inbox server, so one `podman run -p 127.0.0.1:8765:8765 <image>` starts
 # Bento. Any other subcommand (draft, run, measure) overrides this.
 CMD ["serve"]
