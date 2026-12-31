@@ -162,6 +162,7 @@ class InboxMixin(_Base):
         since: str | None = None,
         accounts: list[str] | None = None,
         label_id: int | None = None,
+        unread_only: bool = False,
     ) -> int:
         """How many distinct threads the store holds, optionally for one source only, only
         threads with a message in the inbox, only threads within the ``since`` sync window,
@@ -187,6 +188,8 @@ class InboxMixin(_Base):
         if accounts is not None:
             where.append("account IN (" + ",".join("?" for _ in accounts) + ")")
             params.extend(accounts)
+        if unread_only:
+            where.append("thread_id IN (SELECT thread_id FROM messages WHERE unread = 1)")
         if label_id is not None:
             where.append(
                 "thread_id IN (SELECT m2.thread_id FROM messages m2"
@@ -604,7 +607,7 @@ class InboxMixin(_Base):
         LinkedIn itself just named. One archived there leaves the inbox, stamped like an archive in Bento so
         that only a newer message or LinkedIn's own word brings it back; one moved back there returns. A change
         Scott made in Bento wins while it is on its way and for ten minutes after, since what the tab
-        heard may predate it. An ad never enters the inbox. Returns (threads put back, threads put away)."""
+        heard may predate it. A Sponsored InMail follows LinkedIn like any other (a2883). Returns (threads put back, threads put away)."""
         moved = {"inbox": 0, "away": 0}
         now = datetime.now(UTC).isoformat()
         with self._lock:
@@ -616,7 +619,7 @@ class InboxMixin(_Base):
                     (thread_id, account),
                 ).fetchone()
                 settled = (
-                    not here["inside"] if place == "away" else here["inside"] or not here["archived"] or here["ad"]
+                    not here["inside"] if place == "away" else here["inside"] or not here["archived"]
                 )
                 if here["inside"] is None or settled:
                     continue

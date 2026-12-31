@@ -584,9 +584,18 @@
     }
   }
 
+  // A nav click always lands on the list: leave an open conversation first, on every platform, so
+  // clicking Inbox (or any folder or label) from a conversation shows that list.
+  function leaveThreadForNav() {
+    if (detailView.hidden && !hashState().threadId) return;
+    closeThreadPane();
+    history.replaceState(null, "", listHash());
+  }
+
   function selectAllInboxes() {
     selection = { kind: "allinboxes" };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();
@@ -595,6 +604,7 @@
   function selectFolder(account, folder) {
     selection = { kind: "folder", account: account, folder: folder };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();
@@ -605,6 +615,7 @@
     // history (every conversation ever, Gmail + Slack), not the windowed per-account list.
     selection = { kind: "label", account: account, id: id, path: path || "" };
     renderSidebar();
+    leaveThreadForNav();
     searchInput.value = "";
     closeFolderDrawer();
     loadThreads();

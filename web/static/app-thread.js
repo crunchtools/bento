@@ -393,44 +393,85 @@
     return names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
   }
 
-  function renderReactions(m, host) {
+  // Who reacted with what, the panel a tap on a reaction opens (like Messenger's Reactions sheet): one line per
+  // emoji with the people who picked it where the source carries them, else just the count. Text only.
+  function reactionDetails(m, panel) {
     const reactions = (m && m.reactions) || [];
-    if (!reactions.length) return;
-    const offered = bentoControlReason(m.source, "react", m.message_id) ? [] : BENTO_REACTIONS[m.source] || [];
-    // Whether this source carries who reacted, so a pill can name them on hover/long-press \u2014 read off the
-    // source declaration via the shared accessor, never a source name (a2875).
     const showReactors = bentoReactionReactors(m.source);
-    const row = el("div", "bento-msg__reactions");
-    for (let i = 0; i < reactions.length; i++) {
-      const r = reactions[i] || {};
-      if (!r.emoji) continue;
-      // Where Bento can react a pill is clickable: clicking YOUR OWN reaction removes it, clicking anyone
-      // else's adds yours (a2795 C02). Elsewhere, or for an emoji outside the offered six, it is an inert span.
-      const bare = function (e) { return String(e).replace(/\ufe0f/g, ""); };
-      const clickable = offered.some(function (e) { return bare(e) === bare(r.emoji); });
-      const pill = el(clickable ? "button" : "span", "bento-reaction" + (r.mine ? " is-mine" : ""));
-      // Who reacted, where the source carries it: shown on hover (title) and to assistive tech (aria).
+    reactions.forEach(function (r) {
+      if (!r || !r.emoji) return;
       const names = showReactors && Array.isArray(r.reactors)
         ? r.reactors.filter(function (n) { return typeof n === "string" && n; })
         : [];
-      const who = names.length ? reactorList(names) + " reacted" : "";
-      if (who) pill.title = who;
-      if (clickable) {
-        pill.type = "button";
-        const act = (r.mine ? "Remove reaction " : "React ") + String(r.emoji);
-        pill.setAttribute("aria-label", who ? act + " \u2014 " + who : act);
-        const emoji = String(r.emoji);
-        const mine = !!r.mine;
-        pill.addEventListener("click", function (e) { e.stopPropagation(); sendReaction(m, emoji, mine); });
-      } else if (who) {
-        pill.setAttribute("aria-label", who);
-      }
+      const count = parseInt(r.count, 10) || 1;
+      let who = names.length ? reactorList(names) : "";
+      if (!who) who = r.mine && count === 1 ? "You" : count + (count === 1 ? " person" : " people");
+      const line = el("div", "bento-reactdetail__row");
+      line.appendChild(el("span", "bento-reactdetail__emoji", String(r.emoji)));
+      line.appendChild(el("span", "bento-reactdetail__who", who));
+      panel.appendChild(line);
+    });
+  }
+
+  // The reactions on a message, as one cluster tucked over the card's bottom-right corner (Messenger's
+  // placement). A tap or click shows who reacted; adding or changing a reaction is the React menu's job (or a
+  // long press on the message on a phone), never the cluster's. textContent-safe throughout.
+  function renderReactions(m, host) {
+    const reactions = (m && m.reactions) || [];
+    if (!reactions.some(function (r) { return r && r.emoji; })) return;
+    const row = el("div", "bento-msg__reactions");
+    const pill = el("button", "bento-reaction" + (reactions.some(function (r) { return r && r.mine; }) ? " is-mine" : ""));
+    pill.type = "button";
+    let total = 0;
+    reactions.forEach(function (r) {
+      if (!r || !r.emoji) return;
       pill.appendChild(el("span", "bento-reaction__emoji", String(r.emoji)));
-      const count = parseInt(r.count, 10);
-      if (count && count > 1) pill.appendChild(el("span", "bento-reaction__count", String(count)));
-      row.appendChild(pill);
+      total += parseInt(r.count, 10) || 1;
+    });
+    if (total > 1) pill.appendChild(el("span", "bento-reaction__count", String(total)));
+    pill.setAttribute("aria-label", "Show who reacted");
+    pill.setAttribute("aria-expanded", "false");
+    const panel = el("div", "bento-overflow__menu bento-reactdetail");
+    panel.hidden = true;
+    reactionDetails(m, panel);
+    function onDocClick() { close(); }
+    function close() {
+      panel.hidden = true;
+      pill.setAttribute("aria-expanded", "false");
+      document.removeEventListener("click", onDocClick);
     }
-    if (row.childNodes.length) host.appendChild(row);
+    pill.addEventListener("click", function (e) {
+      e.stopPropagation();
+      if (!panel.hidden) { close(); return; }
+      panel.hidden = false;
+      pill.setAttribute("aria-expanded", "true");
+      document.addEventListener("click", onDocClick);
+    });
+    row.appendChild(pill);
+    row.appendChild(panel);
+    host.classList.add("has-reactions");
+    host.appendChild(row);
+  }
+
+  // A long press on a message (touch only) opens its React menu, the phone's way to react (Messenger's
+  // gesture). A move or an early lift cancels it, so scrolling never reacts.
+  function bindLongPressReact(card, picker) {
+    let timer = 0;
+    let fired = false;
+    function cancel() { clearTimeout(timer); timer = 0; }
+    card.addEventListener("touchstart", function (e) {
+      if (e.touches.length !== 1 || e.target.closest("button, a, input, textarea")) return;
+      fired = false;
+      cancel();
+      timer = setTimeout(function () { timer = 0; fired = true; picker.bentoOpen(); }, 500);
+    }, { passive: true });
+    card.addEventListener("touchmove", cancel, { passive: true });
+    card.addEventListener("touchcancel", cancel);
+    card.addEventListener("touchend", function (e) {
+      cancel();
+      if (fired) { e.preventDefault(); fired = false; }
+    });
+    card.addEventListener("contextmenu", function (e) { if (fired || timer) e.preventDefault(); });
   }
 
   // One attachment tile: a link share's card with its picture, a video's still under a play badge, or a labelled placeholder.
@@ -614,11 +655,13 @@
       });
       menu.appendChild(mi);
     });
+    function open() { menu.hidden = false; document.addEventListener("click", onDocClick); }
     btn.addEventListener("click", function (e) {
       e.stopPropagation();
-      if (menu.hidden) { menu.hidden = false; document.addEventListener("click", onDocClick); }
+      if (menu.hidden) open();
       else close();
     });
+    wrap.bentoOpen = function () { if (menu.hidden) setTimeout(open, 0); };
     wrap.appendChild(btn);
     wrap.appendChild(menu);
     return wrap;
@@ -634,6 +677,9 @@
   // One message card. Earlier messages in a multi-message thread start collapsed (a single line:
   // sender · snippet · date) and expand on click; the newest stays open.
   function renderMessageCard(m, expanded, summaryMode) {
+    // Chat messages are short and read as a conversation: show every one in full, never Gmail's
+    // one-line collapsed preview that cuts a long message off.
+    if (m.source && m.source !== "gmail") expanded = true;
     const card = el("div", "bento-msg" + (expanded ? " is-open" : " is-collapsed"));
 
     const head = el("div", "bento-msg__head");
@@ -695,6 +741,7 @@
     head.appendChild(idblock);
 
     const right = el("div", "bento-msg__right");
+    let picker = null;
     right.appendChild(el("span", "bento-msg__time", cardTimeText(m.timestamp, m.date)));
     const starred = !!m.starred;
     right.appendChild(cardIcon(svgIcon(starred ? "star" : "starOutline"),
@@ -707,9 +754,11 @@
     // react to (a list preview) is greyed with its reason (bentoControlReason, runtime).
     if (bentoCapability(m.source, "react").tier !== "n/a" && bentoReactsHere(m.source)) {
       const noReact = bentoControlReason(m.source, "react", m.message_id);
-      right.appendChild(noReact
-        ? greyedIcon("react", "React", noReact)
-        : reactionPicker(m));
+      if (noReact) right.appendChild(greyedIcon("react", "React", noReact));
+      else {
+        picker = reactionPicker(m);
+        right.appendChild(picker);
+      }
     }
     // Reply where the source can send; greyed with the reason where it can't. Messenger and Messages reply to THIS bubble inline
     // (a2795 M04): target the bubble and focus the composer's quote bar; Gmail/Slack open the email editor.
@@ -780,6 +829,7 @@
     // collapsed older bubble -- Messenger shows the pill on every message, and the body (which hides on
     // collapse) was swallowing it (batch 11 #3).
     renderReactions(m, card);
+    if (picker) bindLongPressReact(card, picker);
 
     // Click the head (or preview) to toggle collapse, except on interactive controls.
     function toggleCard() {

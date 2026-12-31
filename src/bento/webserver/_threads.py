@@ -842,17 +842,21 @@ class ThreadsMixin(_Base):
         since = self._window_since_for(address)
         if folder_id == "inbox":
             if kind in ("slack", "messages", "messenger", "linkedin"):
-                return self._store.count_threads(inbox_only=True, since=since, accounts=[address])
+                return self._store.count_threads(inbox_only=True, since=since, accounts=[address], unread_only=True)
             return self._store.count_primary_unread(address, "gmail", since=since)
-        if folder_id == "allmail":
-            return self._store.count_threads(since=since, accounts=[address])
+        if folder_id in ("allmail", "trash", "sent"):
+            return 0  # Gmail shows no badge on All Mail, Trash or Sent
+
         if folder_id == "snoozed":
             return self._store.count_snoozed_threads(address)
         label_path = FOLDER_LABEL_PATHS.get(folder_id)
         label_id = self._store.label_id_by_path(label_path) if label_path else None
         if label_id is None:
             return 0
-        return self._store.count_threads(since=since, accounts=[address], label_id=label_id)
+        # Drafts keeps its total, as Gmail does; every other folder badge counts unread only.
+        return self._store.count_threads(
+            since=since, accounts=[address], label_id=label_id, unread_only=folder_id != "drafts"
+        )
 
     def _api_folders(self) -> Response:
         """The nav, Gmail "All inboxes" style: the All-inboxes view (the union of every enabled
@@ -866,7 +870,7 @@ class ThreadsMixin(_Base):
         # with the rows the view shows (a2864). 0 until the sweep has backed the Starred label.
         starred_label_id = self._store.label_id_by_path(FOLDER_LABEL_PATHS["starred"])
         starred_count = (
-            self._store.count_threads(since=since, accounts=enabled, label_id=starred_label_id)
+            self._store.count_threads(since=since, accounts=enabled, label_id=starred_label_id, unread_only=True)
             if starred_label_id is not None
             else 0
         )
@@ -903,7 +907,9 @@ class ThreadsMixin(_Base):
                 "all_inboxes": {
                     "id": "allinboxes",
                     "label": "All inboxes",
-                    "count": self._store.count_threads(inbox_only=True, since=since, accounts=enabled),
+                    "count": self._store.count_threads(
+                        inbox_only=True, since=since, accounts=enabled, unread_only=True
+                    ),
                     # Unified Starred count (the reserved Starred label across every enabled account).
                     "starred": starred_count,
                     # Unified LABELS section: every label in use by any account, merged by path.

@@ -116,7 +116,9 @@ class LabelsMixin(_Base):
                 -- Counted once for every label. Counting inside the SELECT walked the whole account
                 -- again for each label (5s on a 1,000-label account); CROSS JOIN keeps the order.
                 WITH counts AS MATERIALIZED (
-                    SELECT ml.label_id AS label_id, COUNT(DISTINCT m.thread_id) AS threads
+                    SELECT ml.label_id AS label_id, COUNT(DISTINCT m.thread_id) AS threads,
+                           -- The badge counts unread conversations only, as Gmail's nav does.
+                           COUNT(DISTINCT CASE WHEN m.unread = 1 THEN m.thread_id END) AS unread_threads
                       FROM message_labels ml CROSS JOIN messages m ON m.message_id = ml.message_id
                      WHERE m.account = ?
                      GROUP BY ml.label_id
@@ -127,7 +129,7 @@ class LabelsMixin(_Base):
                        OR id IN (SELECT label_id FROM counts)
                 )
                 SELECT l.id, l.name, l.parent_id, l.color, l.path,
-                       COALESCE((SELECT threads FROM counts WHERE label_id = l.id), 0) AS count,
+                       COALESCE((SELECT unread_threads FROM counts WHERE label_id = l.id), 0) AS count,
                        -- Bento-only here: no Gmail source for this account, so applying it never
                        -- mirrors to Gmail (matches the _queue_relabel_locked mirror criterion).
                        (NOT EXISTS (SELECT 1 FROM label_sources s
@@ -164,7 +166,7 @@ class LabelsMixin(_Base):
                 SELECT l.id, l.name, l.parent_id, l.color, l.path,
                        (SELECT COUNT(DISTINCT m.thread_id)
                           FROM message_labels ml JOIN messages m ON m.message_id = ml.message_id
-                         WHERE ml.label_id = l.id) AS count
+                         WHERE ml.label_id = l.id AND m.unread = 1) AS count
                 FROM labels l
                 WHERE (
                     SELECT COUNT(DISTINCT acct) FROM (

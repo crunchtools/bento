@@ -601,11 +601,9 @@ class MessagesMixin(_Base):
                 )
                 if became_self_addressed:
                     in_inbox = 1
-                # A Sponsored LinkedIn row is an ad, never an inbox conversation: force it out and keep it
-                # out, even if a prior state (or the truth sweep) had it in the inbox (item 7, a2820).
-                sponsored = message.source == "linkedin" and chip == "Sponsored"
-                if sponsored:
-                    in_inbox = 0
+                # A Sponsored LinkedIn row (InMail) follows LinkedIn's own placement like any other
+                # conversation and keeps its chip (a2883; a2820 used to force it out as an ad).
+                sponsored = False
                 # Stamp the reason/time only when membership actually changes (or on a new row);
                 # otherwise keep what's there, so an unrelated re-scrape doesn't reset the audit.
                 prev_inbox = int(existing["in_inbox"]) if existing is not None else None
