@@ -237,21 +237,37 @@ class InboxMixin(_Base):
             )
         return cursor.rowcount
 
-    def reconcile_messenger_inbox(self, account: str, seen_thread_ids: set[str]) -> list[str]:
-        """Drop from Bento's inbox any Messenger thread for this account that a COMPLETE Chats-list walk
-        did not see -- it is archived, a message request, or otherwise no longer in Messenger's own list
-        (a2795 A01). The caller gates this on a walk that finished naturally (reached the bottom, not the
-        step cap) and found about as many conversations as the last complete walk, so an empty or short
-        set never reaches here. ``seen_thread_ids`` are full thread ids (``messenger:<cid>``). Three
-        guards keep a live thread from being swept on a walk that momentarily missed it: never drop a
-        thread that is unread, that took an action in the last ten minutes, or that has a message row
-        from the last ten minutes. Returns the swept thread ids (the caller logs the count and the ids,
-        never message text)."""
+    def reconcile_messenger_inbox(self, account: str, seen_thread_ids: set[str], floor: str | None = None) -> list[str]:
+        """Drop from Bento's inbox any Messenger thread for this account that a Chats-list walk did not see
+        -- it was deleted, archived, or moved to Requests on Messenger's own side, so it is gone at the
+        source (a2795 A01; reason ``gone-at-source``, a2884). ``seen_thread_ids`` are the full thread ids
+        (``messenger:<cid>``) the walk enumerated.
+
+        ``floor`` (an ISO instant, or None) bounds the sweep to what the walk actually covered: with a
+        floor, only a thread whose latest activity is at or after it is eligible -- the walk scrolls the
+        recency-ordered list from the top, so it has drawn every row down to the floor, and a thread newer
+        than the floor it did not see is genuinely gone, while an older one it never scrolled to is left
+        alone. This is what lets a deep walk reach a chat deleted months ago that the shallow top-of-list
+        floor never covered, without a bottom-of-list read. None means the walk reached the list's bottom,
+        so every unseen thread is eligible. Three guards still keep a live thread from being swept on a walk
+        that momentarily missed it: never drop one that is unread, that took an action in the last ten
+        minutes, or that drew a message row in the last ten minutes. Returns the swept thread ids (the
+        caller logs the count and the ids, never message text)."""
         if not seen_thread_ids:
             return []
         seen = sorted(seen_thread_ids)
         placeholders = ",".join("?" for _ in seen)
         cutoff = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+        floor_clause = ""
+        floor_params: list[object] = []
+        if floor:
+            # Only a thread the walk's depth actually reached (latest activity at or above the floor) is
+            # eligible; an older row the walk never scrolled to is never taken for gone (a2884).
+            floor_clause = (
+                " AND m.thread_id IN (SELECT thread_id FROM messages WHERE source = 'messenger'"
+                " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?)"
+            )
+            floor_params = [floor]
         with self._tx() as now:
             victims = [
                 str(r["thread_id"])
@@ -259,14 +275,15 @@ class InboxMixin(_Base):
                     "SELECT DISTINCT thread_id FROM messages m"  # noqa: S608 -- fixed fragments, bound values
                     " WHERE m.account = ? AND m.source = 'messenger' AND m.in_inbox = 1"
                     f" AND m.thread_id NOT IN ({placeholders})"
+                    + floor_clause
                     # keep a thread that is unread, or that drew a new row in the last ten minutes
-                    " AND m.thread_id NOT IN (SELECT thread_id FROM messages"
+                    + " AND m.thread_id NOT IN (SELECT thread_id FROM messages"
                     " WHERE source = 'messenger' AND (unread = 1"
                     " OR COALESCE(NULLIF(ts_utc, ''), received_at) >= ?))"
                     # keep a thread that took an action in the last ten minutes, or has one still on its way
                     " AND m.thread_id NOT IN (SELECT thread_id FROM actions WHERE updated_at >= ?)"
                     " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
-                    [account, *seen, cutoff, cutoff, json.dumps(sorted(self._mid_change_locked()))],
+                    [account, *seen, *floor_params, cutoff, cutoff, json.dumps(sorted(self._mid_change_locked()))],
                 ).fetchall()
             ]
             if not victims:
@@ -275,11 +292,68 @@ class InboxMixin(_Base):
             self._conn.because("inbox read")
             self._conn.execute(
                 "UPDATE messages SET in_inbox = 0,"  # noqa: S608 -- fixed fragment, bound values
-                " inbox_reason = 'messenger-sweep', inbox_changed_at = ?"
+                " inbox_reason = 'gone-at-source', inbox_changed_at = ?"
                 f" WHERE account = ? AND source = 'messenger' AND in_inbox = 1 AND thread_id IN ({vph})",
                 [now, account, *victims],
             )
         return victims
+
+    def bring_back_messenger_places(self, account: str, seen_thread_ids: set[str]) -> list[str]:
+        """Return to Bento's inbox any Messenger chat Bento had archived that is back in Messenger's own
+        Chats list (the ``seen`` set of a list walk): Messenger moves a chat back to Chats when a reply or
+        new activity arrives, so its reappearance is the platform's word that it belongs in the inbox again
+        -- the placement truth LinkedIn's ``set_linkedin_places`` already follows (a2884). The chat's stored
+        activity time is too coarse to trust for this (Messenger renders only a relative age), so presence in
+        the walk is the signal, guarded so neither Scott's own archive nor a Bento-local archive that never
+        reached Messenger (a2893) is undone:
+
+        - only a chat Bento ARCHIVED (``archived_at`` set, and not a message request) is a candidate;
+        - only one whose archive actually REACHED Messenger -- a settled ``done`` archive/delete action --
+          because only then did Messenger ever remove it from Chats, so its being back there means Messenger
+          put it back; a local-only archive (no ``done`` action) never left Chats and is a2893's to replay,
+          not this one's to resurrect;
+        - never one with an archive/unarchive/delete still on its way or done in the last ten minutes (the
+          user-action grace window), so a fresh archive is not fought.
+
+        Returns the thread ids brought back (the caller logs the count, never message text)."""
+        if not seen_thread_ids:
+            return []
+        seen = sorted(seen_thread_ids)
+        placeholders = ",".join("?" for _ in seen)
+        cutoff = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+        with self._tx() as now:
+            back = [
+                str(r["thread_id"])
+                for r in self._conn.execute(
+                    "SELECT DISTINCT thread_id FROM messages m"  # noqa: S608 -- fixed fragments, bound values
+                    " WHERE m.account = ? AND m.source = 'messenger' AND m.in_inbox = 0"
+                    f" AND m.thread_id IN ({placeholders})"
+                    # archived in Bento (not a message request, which is not "archived")
+                    " AND m.thread_id IN (SELECT thread_id FROM messages WHERE source = 'messenger'"
+                    " AND archived_at <> '' AND COALESCE(request, '') = '')"
+                    # whose archive actually reached Messenger -- only then does its being back in Chats prove
+                    # Messenger moved it back, rather than a local-only archive that never left (a2893)
+                    " AND m.thread_id IN (SELECT thread_id FROM actions"
+                    " WHERE action IN ('archive', 'delete') AND state = 'done' AND updated_at < ?)"
+                    # never fight a change Scott just made or that is still on its way
+                    " AND m.thread_id NOT IN (SELECT thread_id FROM actions"
+                    " WHERE action IN ('archive', 'unarchive', 'delete')"
+                    " AND (state IN ('queued', 'sent') OR (state = 'done' AND updated_at >= ?)))"
+                    " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
+                    [account, *seen, cutoff, cutoff, json.dumps(sorted(self._mid_change_locked()))],
+                ).fetchall()
+            ]
+            if not back:
+                return []
+            bph = ",".join("?" for _ in back)
+            self._conn.because("inbox read")
+            self._conn.execute(
+                "UPDATE messages SET in_inbox = 1, archived_at = '',"  # noqa: S608 -- fixed fragment, bound values
+                " inbox_reason = 'messenger:inbox', inbox_changed_at = ?"
+                f" WHERE account = ? AND source = 'messenger' AND thread_id IN ({bph})",
+                [now, account, *back],
+            )
+        return back
 
     def reconcile_messenger_requests(self, account: str, seen: dict[str, str], complete: bool) -> dict[str, object]:
         """Authoritative Messenger message-request reconcile (a2795 M22). ``seen`` maps each conversation's
@@ -336,22 +410,42 @@ class InboxMixin(_Base):
                 (account, high_water, candidate_count, candidate_at),
             )
 
-    def _do_messenger_sweep(self, account: str, seen_thread_ids: set[str], new_bar: int) -> dict[str, object]:
-        """Run the A01 sweep, set the high-water bar to ``new_bar`` and clear the candidate. Returns the outcome."""
-        swept = self.reconcile_messenger_inbox(account, seen_thread_ids)  # takes its own lock; must not nest
+    def _do_messenger_sweep(
+        self, account: str, seen_thread_ids: set[str], new_bar: int, floor: str | None = None, back: int = 0
+    ) -> dict[str, object]:
+        """Run the A01 sweep (floored by ``floor`` when given), set the high-water bar to ``new_bar`` and clear
+        the candidate. ``back`` is how many chats this read already brought back into the inbox. Returns the
+        outcome."""
+        swept = self.reconcile_messenger_inbox(
+            account, seen_thread_ids, floor=floor
+        )  # takes its own lock; must not nest
         self._set_messenger_sweep_state(account, high_water=new_bar, candidate_count=0, candidate_at="")
-        return {"applied": True, "removed": len(swept), "high_water": new_bar, "swept": swept}
+        return {"applied": True, "removed": len(swept), "high_water": new_bar, "swept": swept, "back": back}
 
     def messenger_sweep_if_authoritative(
-        self, account: str, seen_thread_ids: set[str], margin: int = 5, confirm_gap_min: int = 10
+        self,
+        account: str,
+        seen_thread_ids: set[str],
+        floor: str | None = None,
+        margin: int = 5,
+        confirm_gap_min: int = 10,
     ) -> dict[str, object]:
-        """Guarded A01 inbox sweep (walk count = ``len(seen_thread_ids)``). Once a high-water bar exists, refuse
-        any walk below it minus ``margin`` -- a shrunk/stalled/second-tab partial walk must not sweep, which a
-        per-tab counter let slip (A01 guard bug) -- and otherwise sweep and raise the bar. Before any bar
-        exists, do NOT sweep on a single walk: record the first complete walk as a candidate and sweep only
-        when a SECOND complete walk at least ``confirm_gap_min`` minutes later agrees within ``margin``, so a
-        half-rendered first walk is never trusted on its own (A01 first-walk gap). Returns
-        {applied, removed, high_water[, swept][, skipped]}."""
+        """Guarded A01 placement sweep from a Chats-list walk (walk count = ``len(seen_thread_ids)``). First,
+        always and ungated, bring back any archived chat the walk shows is back in Messenger's Chats
+        (``bring_back_messenger_places``) -- an add is safe on any read. Then remove the chats gone at the
+        source, under guards.
+
+        A ``floor`` (the walk's deepest drawn instant) bounds the removal to what the walk covered, so a single
+        honest walk is safe to sweep on at once: only the cross-tab shrink guard applies (refuse a walk below
+        the high-water bar minus ``margin``, so a shrunk/second-tab read can't sweep). This replaces, for a
+        floored walk, the two-walk candidate wait that never let a first walk sweep -- which is why a chat
+        deleted below the recent window was never dropped (a2884).
+
+        Without a floor the removal would drop EVERY unseen thread, so the conservative two-walk gate stays:
+        record the first walk as a candidate and sweep only when a SECOND walk at least ``confirm_gap_min``
+        minutes later agrees within ``margin``, so a mis-claimed-complete first walk never empties the inbox.
+        Returns {applied, removed, high_water, back[, swept][, skipped]}."""
+        back = len(self.bring_back_messenger_places(account, seen_thread_ids))  # takes its own lock; must not nest
         count = len(seen_thread_ids)
         now = datetime.now(UTC)
         with self._lock:
@@ -362,17 +456,27 @@ class InboxMixin(_Base):
         high = int(row["high_water"]) if row else 0
         cand = int(row["candidate_count"]) if row else 0
         cand_at = str(row["candidate_at"]) if row else ""
+        if floor is not None:
+            if high > 0 and count < high - margin:
+                return {"applied": False, "removed": 0, "high_water": high, "skipped": "below high-water", "back": back}
+            return self._do_messenger_sweep(account, seen_thread_ids, max(high, count), floor=floor, back=back)
         if high > 0:
             if count < high - margin:
-                return {"applied": False, "removed": 0, "high_water": high, "skipped": "below high-water"}
-            return self._do_messenger_sweep(account, seen_thread_ids, max(high, count))
+                return {"applied": False, "removed": 0, "high_water": high, "skipped": "below high-water", "back": back}
+            return self._do_messenger_sweep(account, seen_thread_ids, max(high, count), back=back)
         gap_ok = bool(cand_at) and (now - datetime.fromisoformat(cand_at)) >= timedelta(minutes=confirm_gap_min)
         if cand and gap_ok and abs(count - cand) <= margin:
-            return self._do_messenger_sweep(account, seen_thread_ids, max(cand, count))
+            return self._do_messenger_sweep(account, seen_thread_ids, max(cand, count), back=back)
         if not cand or gap_ok:
             # No candidate yet, or a stale candidate that this walk disagrees with -> (re)start the candidate.
             self._set_messenger_sweep_state(account, high_water=0, candidate_count=count, candidate_at=now.isoformat())
-        return {"applied": False, "removed": 0, "high_water": 0, "skipped": "awaiting a second agreeing walk"}
+        return {
+            "applied": False,
+            "removed": 0,
+            "high_water": 0,
+            "skipped": "awaiting a second agreeing walk",
+            "back": back,
+        }
 
     def repush_unapplied(self, account: str, seen_ids: set[str], floor: str) -> tuple[int, int]:
         """Gmail threads Scott archived or trashed in Bento that a complete in:inbox pass still lists

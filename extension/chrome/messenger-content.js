@@ -853,8 +853,6 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
       env.restore(startTop);
       return { convs: convs, steps: steps, restored: true, complete: !!complete };
     }
-    env.harvest();
-    absorb();
     function step() {
       if (env.focused()) return finish(false);
       if (steps >= max || (env.superseded && env.superseded())) return finish(false); // a newer pass took over
@@ -867,7 +865,17 @@ function bentoMsgrListWalk(env, maxSteps, staleMax) {
         return step();
       });
     }
-    return step();
+    function begin() {
+      env.harvest();
+      absorb();
+      return step();
+    }
+    // Start at the newest row so the drawn set is a top-contiguous prefix of the recency-ordered list: then
+    // every conversation NOT drawn is older than the oldest drawn row, which is what makes the walk's removal
+    // floor trustworthy (a2884). Settle once so the top window renders before the first harvest. Guarded, so a
+    // fake env without toTop (the unit tests) walks from wherever it starts, unchanged.
+    if (env.toTop) { env.toTop(); return env.settle().then(begin); }
+    return begin();
   });
 }
 
@@ -928,7 +936,9 @@ function bentoMsgrBackfill(env, maxConvs) {
 // has no control for the verb. dry-run stops at the menu item, so a destructive or outbound click only ever
 // fires for real. Pure: the regexes ARE the safety.
 function bentoMsgrActionControl(action) {
-  if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0 };
+  // ``already`` = "Unarchive chat": the item shown in place of "Archive chat" once the chat is archived, so a
+  // re-sent archive of an already-archived chat reports done, and awaitArchived reads it as the done signal (a2884).
+  if (action === "archive") return { label: /^\s*archive chat\s*$/i, exclude: /unarchive/i, code: 0, already: /^\s*unarchive chat\s*$/i };
   // One item that toggles: "Mark as read" on an unread chat, "Mark as unread" on a read one (live DOM).
   if (action === "unread") return { label: /^\s*mark as unread\s*$/i, exclude: null, code: 1, already: /^\s*mark as read\s*$/i };
   if (action === "read") return { label: /^\s*mark as read\s*$/i, exclude: null, code: 7, already: /^\s*mark as unread\s*$/i };
@@ -1827,6 +1837,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var ARCHIVED_STILL_TICKS = 10;  // a list unchanged for ~2s has finished loading
   var MOVED_GONE_TRIES = 125;     // ~10s (x APPLY_MENU_SETTLE_MS) for an archived or unarchived row to leave its list for good
   var MOVED_SAVED_TRIES = 63;     // Messenger drops the row before saving: leaving the page within ~5s undoes it
+  var ARCHIVE_CONFIRM_TRIES = 15; // re-read a row's menu this many times for its "Archive chat" -> "Unarchive chat" flip (a2884)
   var REQUESTS_READY_TICKS = 40;  // ~8s for /requests/ to route and render (M22)
   var REQUESTS_TAB_TICKS = 600;   // ~120s to read one Requests tab to its end; 61 chats took ~56s in a hidden tab
   var REQUESTS_STILL_TICKS = 5;   // a list that has shown its end for ~1s has been read
@@ -2034,7 +2045,10 @@ function bentoMsgrReactionItem(menu, emoji) {
       for (var j = 0; j < spans.length; j++) {
         if (text(spans[j]) === "Unread message:") { unread = true; break; }
       }
-      out.push({ cid: cid, unread: unread });
+      // whenText + pinned so the walk can compute its deep removal floor (bentoMsgrRemovalFloor): the oldest
+      // drawn row's time bounds the authoritative sweep so it reaches chats deleted below the recent window
+      // without a wrong removal of a virtualised row (a2884). A pin sits out of recency order -> excluded there.
+      out.push({ cid: cid, unread: unread, whenText: whenText(scope), pinned: rowPinned(row, links[i]) });
     }
     return out;
   }
@@ -2059,19 +2073,22 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (superseded) env.superseded = superseded; // stop enumerating if a newer pass has started (M22)
     return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
       backfillCatalog = r.convs;
-      // Authoritative Messenger inbox sweep (a2795 A01): the COMPLETE set of conversation ids a NATURALLY-finished
-      // list walk enumerated. The server drops from the inbox any Messenger thread not in it (archived or moved to
-      // Requests on Messenger's side), under its own guards -- a per-account high-water mark that refuses a walk
-      // below the largest ever accepted minus a margin (so a half-rendered or second-tab partial walk can't empty
-      // the inbox, across tabs and reloads), plus never an unread, recently-active or recently-actioned thread. The
-      // client only sends a walk that reached the bottom on its own and holds at least a floor of chats; the
-      // cross-tab shrink guard lives on the server, which a per-tab counter here could not do.
+      // Authoritative Messenger placement read (a2795 A01, a2884): the conversation ids this walk enumerated.
+      // The server brings back any archived chat now back in Chats, then drops any inbox thread the walk did not
+      // see (gone at the source), under its own guards. ``floor`` is the walk's deepest drawn instant (the oldest
+      // drawn row, rounded up), so the server sweeps only what the walk covered: a deep walk reaches a chat deleted
+      // below the recent window, and a partial walk removes nothing below where it reached. Sent only when the walk
+      // held at least a floor of chats AND either reached the bottom or has a usable floor; without a floor the
+      // server falls back to its conservative two-walk gate.
       var cids = r.convs.map(function (c) { return c.cid; }).filter(Boolean);
-      if (r.complete && r.convs.length >= INBOX_SWEEP_MIN) {
-        chrome.runtime.sendMessage(
-          { type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger", authoritative_threads: cids },
-          function () { void chrome.runtime.lastError; }
-        );
+      var floor = bentoMsgrRemovalFloor(r.convs, new Date());
+      if (r.convs.length >= INBOX_SWEEP_MIN && (r.complete || floor !== null)) {
+        var payload = {
+          type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger",
+          authoritative_threads: cids, complete: r.complete
+        };
+        if (floor !== null) payload.floor = floor;
+        chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
       }
       return r.convs;
     });
@@ -2095,6 +2112,9 @@ function bentoMsgrReactionItem(menu, emoji) {
     // throttled background tab still waits ~900ms of real time, not a clamped minute (a2795 M22).
     env.settle = function () { return bgTick(LIST_WALK_SETTLE_MS); };
     env.visibleConvs = visibleConvs;
+    // Jump to the newest row before the walk, so its drawn set is a top-contiguous prefix and its removal floor
+    // can be trusted (a2884); scrollRowIntoView uses the same reset-to-top before a downward scan.
+    env.toTop = function () { if (el) el.scrollTop = 0; };
     return env;
   }
 
@@ -2788,25 +2808,49 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // A row that will not surface. Normally that is a hold (3), but an archive of a chat that already left the list,
-  // or a delete whose confirm was already pressed, is done -- only if the whole list, read to its end, no longer
-  // holds the chat. Held instead, an archive would hide the chat's next message, or put the chat back on giving up.
+  // A row that will not surface. For an ARCHIVE a missing row is NEVER proof of done -- the row may be virtualized
+  // out of the rendered window, or the archive may never have taken -- so confirm at the source: a row on
+  // /archived/ means it IS archived (idempotent done), otherwise hold and retry (a2884, Prime live-QE). For a
+  // delete whose confirm was already pressed, the chat leaving the whole list, read to its end, is still the signal.
   function missingRow(act, mark) {
-    if (mark !== "clicked" && act.action !== "archive") return 3;
     var cid = act.messenger_thread_id;
+    if (act.action === "archive") {
+      return waitArchivedRow(cid).then(function (found) { return found.row ? 0 : 3; });
+    }
+    if (mark !== "clicked") return 3;
     return bentoMsgrListWalk(chatListEnv(), LIST_WALK_MAX_STEPS).then(function (walk) {
       if (!walk.complete || walk.convs.some(function (c) { return c.cid === cid; })) return 3;
-      return act.action === "archive" ? 0 : deleteDone(act.id);
+      return deleteDone(act.id);
     });
   }
 
-  // Archive was clicked: 0 once the chat has stayed out of the list, else 9. The tab's job isn't over until then, so
-  // nothing of ours loads another page before Messenger has saved. A chat that was read and is back unread was
-  // archived and then written in: also 0, or trying again would hide the new message.
+  // Archive was clicked: 0 once the row's OWN menu shows "Unarchive chat" -- Messenger's own word that the archive
+  // landed, the one signal true both ways (a row leaving the rendered window is not proof, and Messenger keeps an
+  // archived row in the Chats list until a reload, so "row gone" lies both ways; a2884, Prime live-QE). Else 9 once
+  // the menu, read, still offers "Archive chat"; a row whose menu can never be read is a hold (3), never a false
+  // done. A chat that is back UNREAD was archived and then written in: also 0, since re-archiving would hide it.
   function awaitArchived(cid, wasUnread) {
-    return rowMoved(function () { return !listLinks().length || convAnchor(cid); }).then(function (gone) {
-      var back = gone ? null : convAnchor(cid);
-      return gone || (back && !wasUnread && rowUnread(rowOf(back), back)) ? 0 : 9;
+    return new Promise(function (resolve) {
+      var tries = 0, readOnce = false;
+      (function check() {
+        var a = convAnchor(cid);
+        // Read the row's archive word off its menu: "Unarchive chat" (archived) vs "Archive chat"; null when the
+        // row recycled out or the menu wouldn't open. openRowMenu returns no item (code 0) on the "already" word.
+        var probe = a && a.closest('[role="row"]')
+          ? openRowMenu(a, cid, bentoMsgrActionControl("archive"), clickControl).then(function (menu) {
+            closeMenu();
+            return menu.code !== 0 ? null : !menu.item;
+          })
+          : Promise.resolve(null);
+        probe.then(function (archived) {
+          if (archived === true) { resolve(0); return; }
+          if (archived === false) readOnce = true;
+          var back = convAnchor(cid);
+          if (back && !wasUnread && rowUnread(rowOf(back), back)) { resolve(0); return; }
+          if (++tries >= ARCHIVE_CONFIRM_TRIES) { resolve(readOnce ? 9 : 3); return; }
+          bgTick(APPLY_MENU_SETTLE_MS).then(check);
+        });
+      })();
     });
   }
 
