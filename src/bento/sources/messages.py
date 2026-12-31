@@ -33,7 +33,7 @@ MESSAGES = SourceDescriptor(
         "archive": "native",
         "unarchive": "native",
         "label": "bento",  # local only
-        "new_message": "n/a",
+        "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",  # a human presses Send
         "react": "native",
         "open_attachments": "native",  # photos
@@ -45,7 +45,6 @@ MESSAGES = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "new_message": "start a text by opening a conversation and replying",
         "spam": "Google Messages has no report-spam",
         "mute": NO_MUTE,
         "edit_unsend": NO_EDIT_UNSEND,
@@ -74,4 +73,5 @@ MESSAGES = SourceDescriptor(
         else "a text must go into an existing conversation: open it in Bento and reply"
     ),
     send_retry_hint="no report from the extension; check Google Messages before retrying",
+    requires_picker=True,  # a new text picks a known conversation (no typed identity)
 )

@@ -957,6 +957,97 @@ class InboxMixin(_Base):
             out.append({"name": name, "thread_id": "" if counts[key] > 1 else tid})
         return out
 
+    def recipients(self, source: str, account: str = "", q: str = "", limit: int = 2000) -> list[dict[str, object]]:
+        """Known conversations for a compose recipient picker, for any chat source, each at least
+        {name, thread_id} (the picker guesses no thread for an ambiguous name). The picker offers
+        ONLY conversations Bento already knows, so a new message resolves to exactly one existing
+        conversation and a wrong send stays impossible (spec §4.3). Each name is the conversation's
+        OWN name -- never a message body or preview. ``q`` filters names case-insensitively."""
+        if source in ("messenger", "linkedin"):
+            rows = self.messenger_recipients(limit=limit, source=source)
+        elif source == "slack":
+            rows = self._slack_recipients(account=account, limit=limit)
+        elif source == "messages":
+            rows = self._messages_recipients(limit=limit)
+        else:
+            return []
+        if q:
+            needle = q.casefold()
+            rows = [r for r in rows if needle in str(r["name"]).casefold()]
+        return rows
+
+    @staticmethod
+    def _dedup_recipients(cands: list[tuple[str, str]]) -> list[dict[str, object]]:
+        """Each unique name once; a name shared by two or more conversations is offered with
+        thread_id "" so the picker guesses no thread and a new message can't go to the wrong one."""
+        counts: dict[str, int] = {}
+        for name, _tid in cands:
+            counts[name.casefold()] = counts.get(name.casefold(), 0) + 1
+        out: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for name, tid in cands:
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"name": name, "thread_id": "" if counts[key] > 1 else tid})
+        return out
+
+    def _slack_recipients(self, account: str = "", limit: int = 2000) -> list[dict[str, object]]:
+        """Known Slack conversations for the compose picker, each {name, thread_id}. A channel's name
+        is its ``#name`` chip; a DM / group DM's name is its counterparts (the to_line), never self.
+        Only top-level conversations (``slack:<conv>``, no root-ts dot) are offered -- a channel-thread
+        is not a new-message target. Filtered to ``account`` (a workspace) when given (empty = any)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT m.thread_id AS tid, MAX(m.chip) AS chip,"
+                " (SELECT c.to_line FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'slack'"
+                "    AND TRIM(c.to_line) <> '' ORDER BY c.rowid DESC LIMIT 1) AS to_line"
+                " FROM messages m WHERE m.source = 'slack' AND m.thread_id NOT LIKE '%.%'"
+                " AND (? = '' OR m.account = ?)"
+                " GROUP BY m.thread_id"
+                " ORDER BY MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at)) DESC LIMIT ?",
+                (account, account, max(1, min(limit, _MESSENGER_RECIPIENTS_HARD_CAP))),
+            ).fetchall()
+        cands: list[tuple[str, str]] = []
+        for row in rows:
+            chip = str(row["chip"] or "")
+            if chip.startswith("#"):
+                name = chip  # a channel: the chip IS the name
+            else:
+                others = [p.strip() for p in str(row["to_line"] or "").split(",")]
+                name = ", ".join(p for p in others if p and p.casefold() != "me")
+            if not name:
+                continue
+            cands.append((name, str(row["tid"])))
+        return self._dedup_recipients(cands)
+
+    def _messages_recipients(self, limit: int = 2000) -> list[dict[str, object]]:
+        """Known Google Messages conversations for the compose picker, each {name, thread_id}. The name
+        is the conversation's own name from its ``messages:L%`` summary row -- the other party's
+        ``from_name`` when the latest line is incoming, else the ``to_line`` the own row carries --
+        never a message preview."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT m.thread_id AS tid,"
+                " (SELECT l.from_name FROM messages l WHERE l.thread_id = m.thread_id"
+                "    AND l.message_id LIKE 'messages:L%' AND l.from_address <> 'self'"
+                "    AND TRIM(l.from_name) <> '' ORDER BY l.rowid DESC LIMIT 1) AS lname,"
+                " (SELECT c.to_line FROM messages c WHERE c.thread_id = m.thread_id AND c.source = 'messages'"
+                "    AND TRIM(c.to_line) <> '' AND LOWER(TRIM(c.to_line)) <> 'me'"
+                "    ORDER BY c.rowid DESC LIMIT 1) AS conv_name"
+                " FROM messages m WHERE m.source = 'messages' GROUP BY m.thread_id"
+                " ORDER BY MAX(COALESCE(NULLIF(m.ts_utc, ''), m.received_at)) DESC LIMIT ?",
+                (max(1, min(limit, _MESSENGER_RECIPIENTS_HARD_CAP)),),
+            ).fetchall()
+        cands: list[tuple[str, str]] = []
+        for row in rows:
+            name = str(row["lname"] or "").strip() or str(row["conv_name"] or "").strip()
+            if not name or name.casefold() == "me":
+                continue
+            cands.append((name, str(row["tid"])))
+        return self._dedup_recipients(cands)
+
     def _rows_to_threadrows(self, rows: list[sqlite3.Row]) -> list[ThreadRow]:
         """Map rows from ``_THREAD_ROW_SELECT`` to ThreadRows, resolving participants in one query.
         The caller holds the lock (``_participants_for`` reads the connection)."""

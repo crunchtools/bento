@@ -239,7 +239,8 @@ class DraftsMixin(_Base):
         sets state to 'queued'."""
         with self._tx() as now:
             row = self._conn.execute(
-                "SELECT state, send_token, source, thread_id, slack_channel FROM drafts WHERE id = ?", (draft_id,)
+                "SELECT state, send_token, source, thread_id, slack_channel, kind FROM drafts WHERE id = ?",
+                (draft_id,),
             ).fetchone()
             if row is None:
                 return None
@@ -257,6 +258,19 @@ class DraftsMixin(_Base):
             refusal = guard(row) if guard is not None else None
             if refusal:
                 return {"refused": refusal}
+            # A picker-source compose chose its conversation from the ones Bento already holds, so beyond the
+            # descriptor's format guard its thread id must name a real stored conversation: a well-formed but
+            # stale or forged picked id names nothing here, so refuse rather than send into the void or the
+            # wrong conversation (S3b, gatehouse). A reply is already anchored to the thread it answers, and
+            # the empty-id / channel-only cases stay with the descriptor's own guard above.
+            tid = str(row["thread_id"])
+            if descriptor is not None and descriptor.requires_picker and row["kind"] == "compose" and tid:
+                known = self._conn.execute(
+                    "SELECT 1 FROM messages WHERE thread_id = ? AND source = ? LIMIT 1",
+                    (tid, str(row["source"])),
+                ).fetchone()
+                if known is None:
+                    return {"refused": "pick a conversation Bento already knows"}
             self._conn.execute(
                 "UPDATE drafts SET state = 'queued', send_token = '', result = '', updated_at = ? WHERE id = ?",
                 (now, draft_id),

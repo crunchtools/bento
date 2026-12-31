@@ -184,6 +184,20 @@ def test_server_action_gates_by_descriptor() -> None:
     assert SOURCES["linkedin"].delete_requires_confirm is True
 
 
+def test_new_message_and_picker_declarations() -> None:
+    # S3b: new message on Slack and Google Messages becomes native via the picker.
+    assert SOURCES["slack"].capabilities["new_message"] == "native"
+    assert SOURCES["messages"].capabilities["new_message"] == "native"
+    assert "new_message" not in SOURCES["slack"].reasons
+    assert "new_message" not in SOURCES["messages"].reasons
+    # Every chat source picks its recipient from known conversations; Gmail types an address.
+    for sid in ("slack", "messages", "messenger", "linkedin"):
+        assert SOURCES[sid].requires_picker is True, sid
+    assert SOURCES["gmail"].requires_picker is False
+    # LinkedIn still can't start a brand-new conversation.
+    assert SOURCES["linkedin"].capabilities["new_message"] == "n/a"
+
+
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     web = tmp_path / "web"
     web.mkdir()
@@ -201,6 +215,7 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     assert gmail["capabilities"]["read"] == "native"
     assert gmail["recovery"]["open_tab"] is True
     assert "health_cadence_s" in gmail
+    assert gmail["requires_picker"] is False  # the web picker (S10) reads this per source
     # The endpoint carries declaration only -- no account URL or content.
     assert "url_example" in gmail and gmail["url_example"].startswith("https://mail.google.com/")
     messages = next(r for r in rows if r["id"] == "messages")
