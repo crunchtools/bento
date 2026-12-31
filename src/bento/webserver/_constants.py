@@ -57,6 +57,12 @@ _GATED_EXT_PATHS: frozenset[str] = frozenset(
     }
 )
 
+# Paths an outdated extension is refused from (426) ONLY on POST, because the SAME path serves a
+# web-UI GET that carries no version and must not be gated. ``/api/sources/health`` is both: the
+# extension POSTs a health report (gated, like the other extension POSTs) and the web UI GETs the
+# health view (ungated).
+_GATED_EXT_POST_PATHS: frozenset[str] = frozenset({"/api/sources/health"})
+
 #: How many bodyless messages the backfill hands out per poll. With the extension's 5-minute
 #: cadence this is ~12/min, catching up ~3k rows in ~4.5h; the extension backs off on a 429 or an
 #: empty run so the rate self-limits under pushback.

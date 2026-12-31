@@ -242,6 +242,9 @@ class SyncMixin(_Base):
         # by set_inbox_truth(), fed by the confirmed #search/in:inbox page-through (/api/inbox-truth).
         if stored:
             self._sync.note_ingest()
+        # A read of this account's source finished (even storing nothing): record it for source health,
+        # flagging a store when the batch landed at least one row. No-op for an unknown or blank account.
+        self._store.stamp_source_read(account, stored=stored > 0)
         log.info("ingested %d message(s) across %d thread(s)", stored, len(threads))
         # ``new`` is the count of genuinely NEW messages (inserts, not re-scrape updates). The
         # extension triggers its quick freshness sweep only when new > 0, so a foreground tab
@@ -377,6 +380,10 @@ class SyncMixin(_Base):
             guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
             if guard is not None:
                 return guard
+        # The sweep is a read that finished for this account -- even a quick, add-only pass that saw
+        # nothing new (spec §4.1: last_read is stamped for any finished read). Record it for source
+        # health before the no-ids early return below; it never stores message rows, so stored is False.
+        self._store.stamp_source_read(account, stored=False)
         if source == "linkedin":
             self._linkedin_places(account, parsed.get("places"))
         if not ids:
