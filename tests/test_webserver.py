@@ -1077,6 +1077,54 @@ def test_message_labels_apply_and_missing(app: BentoApp) -> None:
     assert missing.status == 404
 
 
+def test_bento_local_labels_on_messenger_and_linkedin(app: BentoApp) -> None:
+    # S12: Messenger and LinkedIn have no native labels, so label/unlabel is Bento-local -- it applies and
+    # counts like any label (never written back to the platform).
+    _approve_account(app, "messenger", "messenger")
+    _approve_account(app, "linkedin", "linkedin")
+    app._store.update_settings({"sync_window_days": 0})
+    _ingest_as_source(
+        app,
+        "messenger",
+        "messenger",
+        [
+            {
+                "source_message_id": "m1",
+                "source_thread_id": "c1",
+                "from_name": "Alice",
+                "subject": "hi",
+                "ts": 1_700_000_000,
+            }
+        ],
+    )
+    _ingest_as_source(
+        app,
+        "linkedin",
+        "linkedin",
+        [
+            {
+                "source_message_id": "l1",
+                "source_thread_id": "c2",
+                "from_name": "Bob",
+                "subject": "yo",
+                "ts": 1_700_000_001,
+            }
+        ],
+    )
+    keep = _create_label(app, "Keep")
+    for mid in ("messenger:m1", "linkedin:l1"):
+        r = app.handle("POST", f"/api/messages/{mid}/labels", None, json.dumps({"add": [keep["id"]]}).encode())
+        assert r.status == 200, mid
+        assert json.loads(r.body)["label_ids"] == [keep["id"]], mid
+    # The Bento label tree counts both chat messages.
+    labels = json.loads(app.handle("GET", "/api/labels", None, b"").body)["labels"]
+    assert next(x for x in labels if x["id"] == keep["id"])["count"] == 2
+    # Unlabel one: it drops back out, Bento-local.
+    app.handle("POST", "/api/messages/messenger:m1/labels", None, json.dumps({"remove": [keep["id"]]}).encode())
+    labels = json.loads(app.handle("GET", "/api/labels", None, b"").body)["labels"]
+    assert next(x for x in labels if x["id"] == keep["id"])["count"] == 1
+
+
 def test_threads_label_filter_and_row_chips(app: BentoApp) -> None:
     _ingest(app, [{"source_message_id": "g1", "subject": "Hi", "source_thread_id": "T1"}])
     _ingest(app, [{"source_message_id": "g2", "subject": "Yo", "source_thread_id": "T2"}])

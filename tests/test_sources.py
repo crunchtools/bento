@@ -174,6 +174,16 @@ def test_send_guards_and_retry_hints_are_declared() -> None:
     assert "LinkedIn" in SOURCES["linkedin"].send_retry_hint
 
 
+def test_labels_are_bento_local_on_chat_sources() -> None:
+    # S12: Messenger and LinkedIn have no native labels, so label is Bento-local (the "bento" tier), not
+    # "n/a" -- the UI reads this to enable the label control. A bento-tier action carries no n/a reason.
+    for sid in ("messenger", "linkedin", "slack"):
+        assert SOURCES[sid].capabilities["label"] == "bento", sid
+        assert "label" not in SOURCES[sid].reasons, sid
+    # Gmail keeps native labels (its own Gmail labels, mirrored).
+    assert SOURCES["gmail"].capabilities["label"] == "native"
+
+
 def test_server_action_gates_by_descriptor() -> None:
     # S11: perform_action's refusals read these fields instead of naming sources.
     for sid in ("gmail", "slack", "messages"):
