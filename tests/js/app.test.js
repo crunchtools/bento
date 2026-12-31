@@ -15,7 +15,7 @@ const EDIT = "editing or unsending a sent message isn't supported";
 const SENDATT = "sending attachments isn't supported yet";
 const MUTE = "muting a conversation isn't an action here";
 const BENTO_SOURCES_FIXTURE = {
-  gmail: { id: "gmail", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "n/a", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { react: "Gmail has no emoji reactions", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
+  gmail: { id: "gmail", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "native", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "n/a", snooze: "native", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
   slack: { id: "slack", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "bento", unarchive: "bento", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "n/a", spam: "n/a", delete: "n/a", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { open_attachments: "Slack attachments aren't shown yet", spam: "Slack has no report-spam", delete: "a Slack message can't be deleted at the source", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
   messages: { id: "messages", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "bento", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "n/a", delete: "bento", mute: "n/a", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { spam: "Google Messages has no report-spam", mute: MUTE, edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: false },
   messenger: { id: "messenger", capabilities: { read: "native", mark_read: "native", mark_unread: "native", archive: "native", unarchive: "native", label: "n/a", new_message: "native", reply: "native", react: "native", open_attachments: "native", spam: "native", delete: "native", mute: "native", snooze: "bento", edit_unsend: "n/a", send_attachments: "n/a" }, reasons: { label: "Messenger has no labels or folders", edit_unsend: EDIT, send_attachments: SENDATT }, spam_requires_e2ee: true },
@@ -424,8 +424,15 @@ global.bentoSendTrouble = sendTrouble; // real helper under test (shared failed-
 const { textSendsToShow, textSendBubble, queueText } = require("../../web/static/app-texts.js");
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
 
-test("thread card: the React button is hidden for a Gmail message (email has no reactions)", () => {
-  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
+test("thread card: the React button is hidden for Gmail -- react is native but there is no web picker (a2850/#140)", () => {
+  // Gmail declares react native (it reacts through its own Add-reaction button via the extension, add-only),
+  // but has no entry in app-thread's BENTO_REACTIONS quick set. The card must hide the button WITHOUT throwing:
+  // #140 briefly gated react on the capability tier alone, so reactionPicker ran for Gmail and BENTO_REACTIONS
+  // ["gmail"].forEach threw, blanking the whole detail view. The gate also needs a quick-emoji set.
+  let card;
+  assert.doesNotThrow(() => {
+    card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com" }, true, false);
+  });
   assert.equal(buttonNamed(card, "React"), undefined);
 });
 

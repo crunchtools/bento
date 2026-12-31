@@ -636,10 +636,11 @@
       starred ? "Starred" : "Star", function () {
         if (currentThread) doThreadAction("star", [currentThread.thread_id], !starred);
       }));
-    // React only where the source declares the react action (not n/a); email has no reactions, so the button
-    // is hidden for Gmail (#10, spec 003 §4.3, S10/D2). A Messenger message or a text gets a real picker; a
-    // bubble Bento can't yet react to (a list preview) is greyed with the reason (bentoControlReason, runtime).
-    if (bentoCapability(m.source, "react").tier !== "n/a") {
+    // React where the source declares the action AND Bento has a quick-emoji set for it: the picker needs
+    // that set, and only the chat sources carry one (Gmail declares react native but reacts through its own
+    // UI, with no Bento picker -- so the button stays hidden for it, as before #10/S10). A bubble Bento
+    // can't yet react to (a list preview) is greyed with its reason (bentoControlReason, runtime).
+    if (bentoCapability(m.source, "react").tier !== "n/a" && BENTO_REACTIONS[m.source]) {
       const noReact = bentoControlReason(m.source, "react", m.message_id);
       right.appendChild(noReact
         ? greyedIcon("react", "React", noReact)
