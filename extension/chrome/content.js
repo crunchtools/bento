@@ -1018,7 +1018,8 @@ var BENTO_ACTION_LABELS = {
   // url-encodes it (%2F = "/", "+" = space), and the visible nav text may show
   // only the leaf, so the href is the source of truth for the full nested path.
   function labelPathFromHref(href) {
-    var m = (href || "").match(/#label\/([^?&]+)/);
+    // A label name may hold a literal "&" (Personal/Friends & Family), so only "?" ends the path.
+    var m = (href || "").match(/#label\/([^?]+)/);
     if (!m) return "";
     var raw = m[1].replace(/\+/g, " ");
     try {
