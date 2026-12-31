@@ -101,6 +101,17 @@ class SourceDescriptor:
     #: What ``accounts_with_pending_sends`` tells Scott when a handed-out send is never
     #: reported: where to check before retrying, phrased per source.
     send_retry_hint: str = "no report from the extension; check whether it was sent before retrying"
+    #: Server action gates, declared so ``perform_action`` names no source (spec §4.3, S11):
+    #: the conversation-menu verbs the source performs at the service (mute/unmute/delete),
+    menu_actions: frozenset[str] = frozenset()
+    #: whether the source has a Trash (so a ``trash`` is meaningful there),
+    has_trash: bool = True
+    #: whether a spam report means anything at the source,
+    reports_spam: bool = True
+    #: whether a spam report is only offered on an end-to-end-encrypted thread (Messenger),
+    spam_requires_e2ee: bool = False
+    #: and whether a delete-at-source is irreversible, so it needs the toolbar's explicit confirm.
+    delete_requires_confirm: bool = False
 
     def __post_init__(self) -> None:
         missing = [a for a in CATALOGUE if a not in self.capabilities]

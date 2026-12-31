@@ -346,19 +346,21 @@ class DraftsMixin(_Base):
         a send handed out longer than SEND_REPORT_TIMEOUT ago with no report fails back to a draft,
         telling Scott where to check before retrying."""
         cutoff = (datetime.now(UTC) - SEND_REPORT_TIMEOUT).isoformat()
+        default_hint = "no report from the extension; check whether it was sent before retrying"
         with self._tx() as now:
-            self._conn.execute(
-                "UPDATE drafts SET state = 'draft', maybe_sent = 1, updated_at = ?,"
-                " result = CASE source WHEN 'messages' THEN ? WHEN 'linkedin' THEN ? ELSE ? END"
-                " WHERE state = 'sending' AND updated_at < ?",
-                (
-                    now,
-                    SOURCES["messages"].send_retry_hint,
-                    SOURCES["linkedin"].send_retry_hint,
-                    "no report from the extension; check whether it was sent before retrying",
-                    cutoff,
-                ),
-            )
+            # Fail each stale send back to a draft with its own source's retry hint, read from the
+            # registry so no source is named here (S11). An unknown source gets the generic hint.
+            stale = self._conn.execute(
+                "SELECT id, source FROM drafts WHERE state = 'sending' AND updated_at < ?",
+                (cutoff,),
+            ).fetchall()
+            for row in stale:
+                descriptor = SOURCES.get(str(row["source"]))
+                hint = descriptor.send_retry_hint if descriptor is not None else default_hint
+                self._conn.execute(
+                    "UPDATE drafts SET state = 'draft', maybe_sent = 1, updated_at = ?, result = ? WHERE id = ?",
+                    (now, hint, row["id"]),
+                )
             rows = self._conn.execute(
                 "SELECT DISTINCT account FROM drafts WHERE state = 'queued' AND account != ''"
             ).fetchall()

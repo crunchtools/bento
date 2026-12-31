@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from bento.emoji import apply_own_reaction
 from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
+from bento.sources import KNOWN_SOURCES, SOURCES
 
 from ._constants import (
     _ACTIONS_IN_FLIGHT,
@@ -305,36 +306,32 @@ class ActionsMixin(_Base):
                 return None
             account = str(rows[0]["account"])
             source = str(rows[0]["source"])
-            # Unsupported-action gates, both resolving to "refuse": mute/unmute and delete-chat exist only
-            # on Messenger's conversation menu, so they have no meaning off Messenger; report-spam is a
-            # general action (Gmail reports spam too) but on Messenger is offered ONLY on an e2ee chat (its
-            # report path exists only there), so a non-e2ee Messenger thread is refused, matching the web's
-            # grey-out. Every other source reports spam normally.
-            # mute/unmute/delete-chat exist on Messenger's AND LinkedIn's conversation menu, nowhere else.
-            if (action in ("mute", "unmute", "delete") and source not in ("messenger", "linkedin")) or (
-                action == "spam" and source == "messenger" and not int(rows[0]["e2ee"])
-            ):
+            # Unsupported-action gates, resolving to "refuse", read from the source's descriptor so no
+            # source is named here (S11, Scott's unified-path rule): mute/unmute/delete-chat exist only on
+            # a source's own conversation menu; a spam report means nothing on some sources and only on an
+            # e2ee thread on others; an irreversible delete needs the toolbar's explicit confirm; and a
+            # 'trash' has no meaning on a source with no Trash. An unknown source (no descriptor) fails closed.
+            descriptor = SOURCES.get(source)
+            menu = descriptor.menu_actions if descriptor is not None else frozenset()
+            if action in ("mute", "unmute", "delete") and action not in menu:
                 return None
-            # Report spam has no LinkedIn mirror: LinkedIn's own Report/Block is its path, so refuse spam here.
-            if action == "spam" and source == "linkedin":
+            if action == "spam":
+                if descriptor is None or not descriptor.reports_spam:
+                    return None
+                if descriptor.spam_requires_e2ee and not int(rows[0]["e2ee"]):
+                    return None
+            if action == "delete" and descriptor is not None:
+                needs_confirm = descriptor.delete_requires_confirm
+                if needs_confirm and not confirm_live:
+                    return None
+            if action == "trash" and (descriptor is None or not descriptor.has_trash):
                 return None
-            # "Delete chat" is IRREVERSIBLE on LinkedIn (no restore), so refuse it unless the web toolbar's
-            # explicit confirm was cleared (confirm_live). Messenger's delete is reversible-ish and not gated.
-            if action == "delete" and source == "linkedin" and not confirm_live:
-                return None
-            # Messenger and LinkedIn have no Trash; their destructive action is "Delete chat" (the delete
-            # verb). A 'trash' has no defined meaning and used to stamp a Trash label onto the conversation's
-            # L-summary row, which then hid the whole thread from the Archived and Trash views -- so refuse
-            # it, like star off a chat (a2795, Prime live-QE).
-            if action == "trash" and source in ("messenger", "linkedin"):
-                return None
-            # Unarchive ("Move to Inbox") undoes a Bento-local archive on the chat sources. Gmail's inbox is its
-            # own label state, so there it is queued like an archive and Gmail puts the thread back; a Gmail
-            # thread Bento can't name in Gmail is refused, since the next inbox sweep would only take it out
-            # again. No other source has an archive to undo.
+            # Unarchive ("Move to Inbox") undoes a Bento-local archive. Gmail's inbox is its own label state,
+            # so there it is queued like an archive and Gmail puts the thread back; a Gmail thread Bento can't
+            # name in Gmail is refused, since the next inbox sweep would only take it out again. (The Gmail
+            # locator moves to the descriptor in S15.)
             if action == "unarchive" and (
-                source not in ("gmail", "slack", "messages", "messenger", "linkedin")
-                or (source == "gmail" and self._gmail_thread_id(thread_id) is None)
+                source not in KNOWN_SOURCES or (source == "gmail" and self._gmail_thread_id(thread_id) is None)
             ):
                 return None
             message_ids = [str(r["message_id"]) for r in rows]
@@ -351,11 +348,11 @@ class ActionsMixin(_Base):
                     "UPDATE messages SET in_inbox = 0, inbox_reason = ?, inbox_changed_at = ? WHERE message_id = ?",
                     [(f"user:{action}", now, mid) for mid in message_ids],
                 )
-                # Slack, Messages, Messenger and LinkedIn archive is applied Bento-local (the extension
-                # mirror, where there is one, rides the queued action separately): stamp archived_at now, and
-                # their inbox-truth keeps the conversation out until a message newer than this arrives (see
-                # set_inbox_truth). Snapshot for rollback.
-                if source in ("slack", "messages", "messenger", "linkedin"):
+                # A source whose archive is Bento-local (archive_is_local, the chat sources) stamps
+                # archived_at now -- the extension mirror, where there is one, rides the queued action
+                # separately -- and its inbox-truth keeps the conversation out until a message newer than
+                # this arrives (see set_inbox_truth). Snapshot for rollback. Descriptor-driven, no source names.
+                if descriptor is not None and descriptor.archive_is_local:
                     undo["archived_at"] = {str(r["message_id"]): str(r["archived_at"] or "") for r in rows}
                     self._conn.executemany(
                         "UPDATE messages SET archived_at = ? WHERE message_id = ?",

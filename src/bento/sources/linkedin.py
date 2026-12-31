@@ -73,4 +73,8 @@ LINKEDIN = SourceDescriptor(
         else "a LinkedIn message must go into an existing conversation"
     ),
     send_retry_hint="no report from the extension; check LinkedIn before retrying",
+    menu_actions=frozenset({"mute", "unmute", "delete"}),  # its conversation menu, nowhere else
+    has_trash=False,  # LinkedIn has no Trash; "Delete chat" is its destructive verb
+    reports_spam=False,  # LinkedIn's own Report / Block is the path, not a Bento spam report
+    delete_requires_confirm=True,  # "Delete chat" is irreversible, so it needs the explicit confirm
 )

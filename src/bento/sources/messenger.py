@@ -55,4 +55,7 @@ MESSENGER = SourceDescriptor(
     mirror_actions=("archive", "unarchive", "read", "unread", "mute", "unmute", "delete", "spam"),
     archive_is_local=True,
     opposites=(("archive", "unarchive"),),
+    menu_actions=frozenset({"mute", "unmute", "delete"}),  # its conversation menu, nowhere else
+    has_trash=False,  # Messenger has no Trash; "Delete chat" is its destructive verb
+    spam_requires_e2ee=True,  # report spam only on an encrypted chat
 )
