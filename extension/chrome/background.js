@@ -1104,6 +1104,14 @@ async function drainActionsOnce() {
 // Bento's own window. The worker asks each account's driver to run the search in its tab (Gmail's own list
 // query, Slack's search.messages; the chat sources have no web search and declare `search` null), then
 // ingests the hits as a normal batch. Driver-routed: the only per-source knowledge is drivers.js's `search`.
+
+// Account -> search tab, per driver. It reads the open-tab maps, so it lives here, not in the pure
+// drivers.js table; a new searchable driver is a table entry, not a runSearch edit. S17 folds it in.
+const SEARCH_ACCOUNT_TABS = {
+  gmail: async (account) => (await openGmailTabs()).get(account),
+  slack: async (account) => { const tabs = await openSlackTabs(account); return tabs.length ? tabs[0].id : undefined; },
+};
+
 async function drainSearches() {
   return oneAtATime(drainSearchesOnce);
 }
@@ -1144,8 +1152,8 @@ async function runSearch(account, query) {
   const driver = driverId ? BENTO_DRIVERS[driverId] : null;
   let tabId;
   if (driver && driver.search) {
-    if (driverId === "gmail") tabId = (await openGmailTabs()).get(account);
-    else if (driverId === "slack") { const tabs = await openSlackTabs(account); tabId = tabs.length ? tabs[0].id : undefined; }
+    const resolveTab = SEARCH_ACCOUNT_TABS[driverId];
+    if (resolveTab) tabId = await resolveTab(account);
   }
   let rows = [];
   if (tabId !== undefined) {

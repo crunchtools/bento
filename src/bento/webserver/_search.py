@@ -13,7 +13,7 @@ addresses only, never the query itself.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ._helpers import (
     Response,
@@ -29,31 +29,45 @@ if TYPE_CHECKING:
 else:
     _Base = object
 
+#: Bounds on the in-memory pending-search park, so a worker that never polls cannot grow it without
+#: limit. The park is transient and a dropped search is simply re-run from the UI, so going over a
+#: bound is refused (``queued: False``) rather than evicting a waiting one.
+_MAX_QUERY_LEN = 256
+_MAX_PENDING_PER_ACCOUNT = 50
+_MAX_PENDING_ACCOUNTS = 1000
+
 
 class SearchMixin(_Base):
     """Source-nameless phrase search: submit into the in-memory park, hand out to the worker, report."""
 
-    def _search_account_query(self, origin: str | None, body: bytes) -> Response | tuple[str, str]:
-        """Parse a search POST body to its ``(account, query)`` strings, or a 400/parse Response. Shared
-        by submit and report so both carry the same non-empty check; the query is never logged (P1/P2)."""
+    def _search_submit(self, origin: str | None, body: bytes) -> Response:
+        """POST /api/search: ``{account, query}`` -> record the exact-phrase search in the in-memory
+        park and wake the worker's long-poll. The query is Scott's phrase, so it is never logged (P1/P2)."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
         account = parsed.get("account")
         query = parsed.get("query")
-        if not isinstance(account, str) or not account.strip():
-            return _json(400, {"error": "account is required"}, origin)
-        if not isinstance(query, str) or not query.strip():
-            return _json(400, {"error": "query is required"}, origin)
-        return account, query
-
-    def _search_submit(self, origin: str | None, body: bytes) -> Response:
-        """POST /api/search: ``{account, query}`` -> record the exact-phrase search in the in-memory
-        park and wake the worker's long-poll."""
-        got = self._search_account_query(origin, body)
-        if isinstance(got, Response):
-            return got
-        account, query = got
+        bad = (
+            "account is required"
+            if not (isinstance(account, str) and account.strip())
+            else "query is required"
+            if not (isinstance(query, str) and query.strip())
+            else "query is too long"
+            if len(query) > _MAX_QUERY_LEN
+            else ""
+        )
+        if bad:
+            return _json(400, {"error": bad}, origin)
+        account, query = cast("str", account), cast("str", query)  # validated non-empty strings above
+        # Keep the park bounded, so a worker that never polls can't grow memory: a new phrase past an
+        # account's cap -- or a brand-new account past the account cap -- is refused, not a waiting one.
+        bucket = self._search_requested.get(account, set())
+        over = len(bucket) >= _MAX_PENDING_PER_ACCOUNT or (
+            account not in self._search_requested and len(self._search_requested) >= _MAX_PENDING_ACCOUNTS
+        )
+        if query not in bucket and over:
+            return _json(200, {"queued": False}, origin)
         self._search_requested.setdefault(account, set()).add(query)
         self._sync.poke()
         return _json(200, {"queued": True}, origin)
@@ -74,10 +88,7 @@ class SearchMixin(_Base):
         return _json(200, {"searches": [{"query": q} for q in sorted(queries)]})
 
     def _search_report(self, origin: str | None, body: bytes) -> Response:
-        """POST /api/search/report: ``{account, query, found, done}`` -- an acknowledgement only; the
-        actual results are ingested separately via /api/ingest, so there is nothing to persist here.
-        Carries the same ``{account, query}`` check as submit; the query is never logged (P1/P2)."""
-        got = self._search_account_query(origin, body)
-        if isinstance(got, Response):
-            return got
-        return _json(200, {"ok": True}, origin)
+        """POST /api/search/report: ``{account, query, found, done}`` -- an acknowledgement only. The
+        results are ingested separately via /api/ingest, so there is nothing to persist or log here."""
+        parsed = _json_object_body(body, origin)
+        return parsed if isinstance(parsed, Response) else _json(200, {"ok": True}, origin)

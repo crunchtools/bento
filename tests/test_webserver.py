@@ -3369,3 +3369,19 @@ def test_search_report_is_accepted(app: BentoApp) -> None:
     r = app.handle("POST", "/api/search/report", None, body)
     assert r.status == 200
     assert json.loads(r.body) == {"ok": True}
+
+
+def test_search_submit_bounds_the_pending_park(app: BentoApp) -> None:
+    # A worker that never polls must not let the park grow without limit: past the per-account cap a new
+    # phrase is refused (queued False) rather than evicting a waiting one, and an over-long query is 400.
+    from bento.webserver._search import _MAX_PENDING_PER_ACCOUNT, _MAX_QUERY_LEN
+
+    def submit(account: str, query: str) -> webserver.Response:
+        return app.handle("POST", "/api/search", None, json.dumps({"account": account, "query": query}).encode())
+
+    for i in range(_MAX_PENDING_PER_ACCOUNT):
+        assert json.loads(submit("a@example.com", f"phrase {i}").body) == {"queued": True}
+    assert json.loads(submit("a@example.com", "one too many").body) == {"queued": False}
+    # A phrase already parked is not a new one, so re-submitting it is still accepted.
+    assert json.loads(submit("a@example.com", "phrase 0").body) == {"queued": True}
+    assert submit("b@example.com", "x" * (_MAX_QUERY_LEN + 1)).status == 400
