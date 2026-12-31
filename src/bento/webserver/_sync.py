@@ -380,6 +380,10 @@ class SyncMixin(_Base):
             guard = self._inbox_truth_full_pass_guard(complete, ids, account, origin)
             if guard is not None:
                 return guard
+        # The sweep is a read that finished for this account -- even a quick, add-only pass that saw
+        # nothing new (spec §4.1: last_read is stamped for any finished read). Record it for source
+        # health before the no-ids early return below; it never stores message rows, so stored is False.
+        self._store.stamp_source_read(account, stored=False)
         if source == "linkedin":
             self._linkedin_places(account, parsed.get("places"))
         if not ids:
@@ -398,9 +402,6 @@ class SyncMixin(_Base):
                 log.info("inbox drift %s: %d re-queued, %d given back to the inbox", account, repushed, restored)
             if repushed:
                 self._sync.poke()
-        # An inbox-truth page-through is a read that finished for this account; record it for source
-        # health. It sets membership, never stores message rows, so stored is False.
-        self._store.stamp_source_read(account, stored=False)
         log.info(
             "inbox-truth %s (%s): +%d into inbox, -%d out, from a %d-id %s sweep",
             account,

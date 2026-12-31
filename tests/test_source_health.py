@@ -196,3 +196,64 @@ def test_view_carries_no_extra_free_text(app: BentoApp) -> None:
         "held",
         "failed",
     }
+
+
+# ---- version gating, validator branches, and sync integration (a2849 S7-srv review) -----------
+
+
+def test_sources_health_post_is_version_gated_but_get_is_not(app: BentoApp, tmp_path: Path) -> None:
+    # The same path serves an extension POST and a web GET: an outdated extension's POST is refused
+    # (426), while the web UI's GET stays available whatever version it carries (or none).
+    (tmp_path / "ext" / "manifest.json").write_text('{"version": "0.7.1"}', encoding="utf-8")
+    assert app.handle("POST", "/api/sources/health?v=0.7.0", None, b"{}").status == 426
+    assert app.handle("GET", "/api/sources/health", None, b"").status == 200
+    assert app.handle("GET", "/api/sources/health?v=0.7.0", None, b"").status == 200
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"driver": "", "url_key": _GMAIL_URL},  # empty driver
+        {"url_key": _GMAIL_URL},  # missing driver
+        {"driver": "gmail", "url_key": 5},  # url_key not a string
+        {"driver": "gmail", "url_key": _GMAIL_URL, "account": 5},  # account not a string
+        {"driver": "gmail", "url_key": _GMAIL_URL, "last_error": 5},  # last_error not a string
+        {"driver": "gmail", "url_key": _GMAIL_URL, "tab_state": "whatever"},  # not a known state word
+        {"driver": "gmail", "url_key": _GMAIL_URL, "signed_in": "maybe"},  # not yes|no|''
+        {"driver": "gmail", "url_key": _GMAIL_URL, "answering": "yes"},  # not a boolean
+        {"driver": "gmail", "url_key": _GMAIL_URL, "duplicates": True},  # a bool is not an int here
+        {"driver": "gmail", "url_key": _GMAIL_URL, "duplicates": "2"},  # not an int
+    ],
+)
+def test_invalid_report_is_rejected_and_records_nothing(app: BentoApp, bad: dict) -> None:
+    assert app.handle("POST", "/api/sources/health", None, json.dumps(bad).encode()).status == 400
+    assert json.loads(app.handle("GET", "/api/sources/health", None, b"").body)["health"] == []
+
+
+def _health_row(app: BentoApp, account: str) -> dict:
+    rows = json.loads(app.handle("GET", "/api/sources/health", None, b"").body)["health"]
+    return next(r for r in rows if r["account"] == account)
+
+
+def test_ingest_stamps_read_and_store_on_the_account_health(app: BentoApp) -> None:
+    # A completed ingest that lands a row stamps both last_read_at and last_stored_at for the account.
+    _approve_gmail(app._store, "you@example.com")
+    msg = {"source": "gmail", "source_message_id": "g1", "subject": "hi", "from_address": "a@b.com", "snippet": "x"}
+    body = json.dumps({"account": "you@example.com", "messages": [msg]}).encode()
+    assert json.loads(app.handle("POST", "/api/ingest", None, body).body)["stored"] >= 1
+    row = _health_row(app, "you@example.com")
+    assert row["last_read_at"]
+    assert row["last_stored_at"]
+
+
+def test_inbox_truth_stamps_a_read_that_stores_nothing(app: BentoApp) -> None:
+    # Inbox-truth is a read that sets membership but never stores rows: last_read_at is stamped,
+    # last_stored_at stays empty.
+    _approve_gmail(app._store, "you@example.com")
+    body = json.dumps(
+        {"account": "you@example.com", "source": "gmail", "ids": [], "places": {}, "removals": False}
+    ).encode()
+    assert app.handle("POST", "/api/inbox-truth", None, body).status == 200
+    row = _health_row(app, "you@example.com")
+    assert row["last_read_at"]
+    assert row["last_stored_at"] == ""
