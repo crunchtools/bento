@@ -70,7 +70,7 @@ class Node {
 
 function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false, stubborn = false, focused = false, sweeps = false,
   storageFails = false, open = null, kept = {}, session = {}, at = "/", archived = ["90"], archivedMs = 0, unarchives = true, archives = true, sentMs = 300, requests = { know: [], spam: [] }, dress = null,
-  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true } = {}) {
+  blindPane = false, paneSettleMs = 0, blindUrl = false, archivedUnarchive = true, below = [] } = {}) {
   const page = { now: 1e12, timers: [], listeners: [], stored: {}, cancelled: 0, pressed: [], diags: [], unread: new Set(), marked: [],
     kept, broken: { get: storageFails }, visits: [], opened: [], sent: [], batched: [], typing: true };
   const later = (ms, fn) => page.gone || page.timers.push({ at: page.now + (ms || 0), fn });
@@ -118,7 +118,7 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     if (archives) { page.archivedChats.add(cid); page.saved.push(cid); }
     if (page.onArchived) page.onArchived(row);
   };
-  ["41", "42", "43"].forEach((cid) => {
+  const chatRow = (cid) => {
     const more = button("", () => {
       more.attrs["aria-expanded"] = "true";
       later(menuMs, () => {
@@ -140,8 +140,25 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
       });
     }, { "aria-label": "More options for Someone", "aria-expanded": "false" });
     const link = new Node("a", { href: "/t/" + cid, "aria-label": "Someone " + cid }, ["Someone"], () => page.open(cid));
-    grid.add(new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [link, more])]));
-  });
+    return new Node("div", { role: "row" }, [new Node("div", { role: "gridcell" }, [link, more])]);
+  };
+  ["41", "42", "43"].forEach((cid) => grid.add(chatRow(cid)));
+  // Virtualization: rows named in ``below`` are NOT drawn until the list is scrolled down past the first window --
+  // Messenger renders only a ~21-row window, so a row below it has no DOM until scrollRowIntoView reaches it (a2884).
+  if (below.length) {
+    grid.clientHeight = 400;
+    grid.scrollHeight = 400 * (below.length + 2);
+    let top = 0;
+    const deep = below.map(chatRow);
+    Object.defineProperty(grid, "scrollTop", {
+      get() { return top; },
+      set(v) {
+        top = v;
+        const want = Math.min(deep.length, Math.floor(v / 400)); // one more deep row surfaces per window scrolled
+        for (let i = 0; i < want; i++) if (!deep[i].parentElement) grid.add(deep[i]);
+      },
+    });
+  }
 
   // The open conversation: its row is the current one, and the pane is named for it.
   const main = body.add(new Node("div", { role: "main" }));
@@ -521,14 +538,39 @@ test("archive: a chat Messenger puts back is a failure, unless it is back with a
   assert.equal((await old.apply({ action: "archive" })).ok, false);
 });
 
-test("archive: a chat gone from the Chats list is done only if it is on /archived/, never just missing (a2884)", async () => {
-  // A chat with no Chats-list row but present on /archived/ IS archived: idempotent done, confirmed at the source.
-  const onArchived = openPage(); // chats 41/42/43; 90 is on /archived/
-  assert.equal((await onArchived.apply({ id: 485, action: "archive", messenger_thread_id: "90" }, 60000)).ok, true);
-  // A chat in neither list can't be confirmed, so it is held -- never a false done because its row was missing.
+test("archive: a row drawn only after the list is scrolled is still found, clicked and confirmed (a2884)", async () => {
+  // Shape (a) from Prime's live report: the row sits below the rendered window. driveRow must scroll it into view,
+  // click Archive and confirm by the flip -- it must NOT give up and navigate to /archived/ (which reloads the tab
+  // and stranded the apply as "no response from tab").
+  const page = openPage({ below: ["77"] }); // 77 has no DOM until the list is scrolled down
+  assert.equal(page.body.querySelector('a[href="/t/77"]'), null, "the deep row starts undrawn");
+  const outcome = await page.apply({ id: 490, action: "archive", messenger_thread_id: "77" }, 60000);
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(page.saved, ["77"]);
+  assert.ok(page.archivedChats.has("77"));
+  assert.deepEqual(page.visits, []); // surfaced by scrolling, never by a page-reloading /archived/ visit
+});
+
+test("archive: a menu showing Unarchive never reports an archive done without a click (a2884)", async () => {
+  // Shape (b) from Prime's live report: openRowMenu reading an "Unarchive chat" menu -- a stale or wrong-row read,
+  // or an already-archived chat -- once let an archive come back result=0 in under a second with no click. With no
+  // ``already`` on the archive control, only finding and clicking "Archive chat" is done; an Unarchive-only menu
+  // is the plain "no such item" failure, and nothing is touched.
+  const page = openPage();
+  page.archivedChats.add("42"); // its row menu now offers "Unarchive chat", not "Archive chat"
+  const outcome = await page.apply({ action: "archive" });
+  assert.equal(outcome.ok, false);
+  assert.deepEqual(page.saved, []); // nothing clicked, nothing archived
+  assert.ok(page.archivedChats.has("42")); // left exactly as it was found
+});
+
+test("archive: a missing row is held and retried, never confirmed by a page-reloading /archived/ visit (a2884)", async () => {
+  // Shape from Prime's live report (archives 978-981): an archive whose row never surfaces must hold and retry --
+  // never navigate to /archived/ to confirm, which reloaded the tab and came back as "no response from tab".
   const nowhere = openPage();
   const held = await nowhere.apply({ id: 486, action: "archive", messenger_thread_id: "nope" }, 60000);
   assert.deepEqual([held.ok, held.retry], [false, true]);
+  assert.deepEqual(nowhere.visits, []); // never navigated away to confirm
   // A non-archive action on a missing row is held as before.
   const unreadable = openPage();
   unreadable.drop("42");

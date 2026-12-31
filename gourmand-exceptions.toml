@@ -1157,6 +1157,20 @@ classification = "by_design"
 
 [[exceptions]]
 check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "messenger_sweep_if_authoritative"
+justification = "messenger_sweep_if_authoritative is the third arm of the same Messenger placement-truth family as reconcile_messenger_inbox and bring_back_messenger_places (a2884): it drives the bring-back and the gone-at-source sweep together behind the high-water/floor guards. It shares the family's seen-ids/cutoff/_tx skeleton, so the detector's 4-function cluster anchor lands on it; the arms move membership in different directions under different guards and merging them reads worse than the mirrored readers."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/inbox.py"
+pattern = "_do_messenger_sweep"
+justification = "_do_messenger_sweep is the fourth member of the Messenger placement-truth cluster (a2884): the private helper messenger_sweep_if_authoritative calls to apply one sweep once the guards pass. It shares the family's seen-ids/cutoff/_tx skeleton the detector reads as duplication; it is deliberate symmetry with reconcile_messenger_inbox/bring_back_messenger_places, not shared logic."
+classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
 path = "extension/chrome/background.js"
 pattern = "findAuthUserFor"
 justification = "findAuthUserFor and its nested tryNext retry share the account-probe shape with sendGmailReplyTab; the detector matched the try-each-tab skeleton, not shared logic -- one finds the signed-in user, the other sends a reply."

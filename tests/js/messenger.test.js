@@ -1190,6 +1190,7 @@ test("actionControl: archive matches 'Archive chat' but never 'Unarchive'", () =
   assert.ok(c.label.test("Archive chat"));
   assert.ok(!c.label.test("Unarchive chat")); // the label regex is anchored, so Unarchive never matches
   assert.ok(c.exclude.test("Unarchive")); // and the exclude is a belt-and-braces guard
+  assert.equal(c.already, undefined); // NO idempotent word: it let openRowMenu report done with no click (a2884)
   assert.equal(c.code, 0); // numeric diag code (diag strings redact to lengths)
 });
 
