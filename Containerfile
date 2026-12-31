@@ -76,7 +76,7 @@ RUN ["/usr/bin/httpd", "-t", "-f", "/app/container/httpd.conf"]
 VOLUME ["/data"]
 
 LABEL name="bento" \
-      version="0.3.0" \
+      version="0.4.0" \
       summary="Rules-first, model-fallback inbox triage" \
       description="Labels a Gmail inbox for one-tap mobile triage: deterministic rules, a recipient gate, and decorrelated model consensus, with code holding the only write pen" \
       maintainer="crunchtools.com" \
