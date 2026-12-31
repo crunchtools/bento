@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Facebook Messenger, declared. Exactly today's behaviour at ``ac72135`` (plan §4).
 
-Label reads ``n/a`` here (Messenger has no labels); S12 flips it to Bento-local. Report
-spam is native only on an end-to-end-encrypted chat; the capability is declared native and
-the server refuses the non-e2ee case per thread, exactly as today.
+Label is Bento-local (``bento``, S12): Messenger has no native labels, so a label lives only
+in Bento and is never written back. Report spam is native only on an end-to-end-encrypted
+chat; the capability is declared native and the server refuses the non-e2ee case per thread.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ MESSENGER = SourceDescriptor(
         "mark_unread": "native",
         "archive": "native",
         "unarchive": "native",
-        "label": "n/a",
+        "label": "bento",  # Bento-local only; Messenger has no native labels (S12)
         "new_message": "native",  # exactly one exact name match
         "reply": "native",
         "react": "native",
@@ -38,7 +38,6 @@ MESSENGER = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "label": "Messenger has no labels or folders",
         "edit_unsend": NO_EDIT_UNSEND,
         "send_attachments": NO_SEND_ATTACHMENTS,
     },

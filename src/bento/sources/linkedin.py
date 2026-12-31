@@ -2,8 +2,9 @@
 """LinkedIn, declared. Exactly today's behaviour at ``ac72135`` (plan §4).
 
 New message is ``n/a`` by settled decision (a2820): LinkedIn has no identity for a typed
-name, so a conversation is started in LinkedIn first. Label reads ``n/a`` here; S12 flips
-it to Bento-local. Open-attachments reads ``n/a``; S14 flips it to native.
+name, so a conversation is started in LinkedIn first. Label is Bento-local (``bento``, S12):
+LinkedIn has no native labels, so a label lives only in Bento. Open-attachments reads
+``n/a``; S14 flips it to native.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ LINKEDIN = SourceDescriptor(
         "mark_unread": "native",
         "archive": "native",  # live, no toggle
         "unarchive": "native",
-        "label": "n/a",
+        "label": "bento",  # Bento-local only; LinkedIn has no native labels (S12)
         "new_message": "n/a",
         "reply": "native",
         "react": "native",
@@ -44,7 +45,6 @@ LINKEDIN = SourceDescriptor(
         "send_attachments": "n/a",
     },
     reasons={
-        "label": "LinkedIn has no labels or folders",
         "new_message": "open the conversation in LinkedIn first, then reply",
         "open_attachments": "LinkedIn attachments aren't shown yet",
         "spam": "LinkedIn's own Report/Block is the path",
