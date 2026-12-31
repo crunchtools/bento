@@ -446,16 +446,26 @@ test("flow 9: Messages is labelled 'Messages' in Settings and opens email-shaped
   await expect(page.locator('button[aria-label="Move to"]')).toBeVisible();
 });
 
-// a2807: Compose offers the Messages account in the From picker, but greyed out with a reason -- you
-// can't send a text from Bento, so it must be unselectable, never a From that only fails on Send
-// (Scott's rule: unsupported is greyed out, never broken).
-test("flow 9b: Compose greys out the read-only Messages account in the From picker", async ({ page }) => {
+// a2849 S10/D3: a new message to Google Messages now goes through a recipient picker (requires_picker), so
+// the Messages account is a selectable From -- no longer greyed "read-only" -- and choosing it turns To into a
+// picker over known conversations. The old "read-only, can't send" greying is gone.
+test("flow 9b: Compose offers the Messages account and opens its recipient picker", async ({ page }) => {
   await openList(page);
   await page.locator("#compose-btn").click();
   await expect.poll(() => hidden(page, "#editor-view")).toBe(false);
-  const readOnlyOpt = page.locator("#editor-from option", { hasText: /read-only, can't send/i });
-  await expect(readOnlyOpt).toHaveCount(1);  // the Messages account is listed...
-  await expect(readOnlyOpt).toBeDisabled();  // ...but greyed out, so a compose can't be sent from it
+  // No From option is greyed "read-only": a text can now be sent into a known conversation via the picker.
+  await expect(page.locator("#editor-from option", { hasText: /read-only, can't send/i })).toHaveCount(0);
+  const messagesOpt = page.locator('#editor-from option[value="messages"]');
+  await expect(messagesOpt).toHaveCount(1);
+  await expect(messagesOpt).toBeEnabled(); // selectable, not greyed
+  // Choosing it switches the editor to a picker compose: the To field is a picker (not hidden), and the
+  // status tells Scott to pick a conversation.
+  await page.locator("#editor-from").selectOption("messages");
+  await expect(page.locator("#editor-to")).toBeVisible();
+  // The To field is wired to the known-conversations datalist and prompts for a pick (the status line is
+  // transient -- the autosave overwrites it with "Saved" -- so assert the stable placeholder instead).
+  await expect(page.locator("#editor-to")).toHaveAttribute("list", "editor-to-list");
+  await expect(page.locator("#editor-to")).toHaveAttribute("placeholder", /pick a conversation/i);
 });
 
 // Slack is a sending source: a Slack thread is presented exactly like a Gmail thread AND offers a

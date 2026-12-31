@@ -117,6 +117,10 @@ class SourceDescriptor:
     #: The one compose path reads this instead of naming chat sources; a send then goes where a
     #: reply would and a wrong recipient stays impossible (spec §4.3).
     requires_picker: bool = False
+    #: True when, within that picker, a typed name can START a genuinely new conversation (Messenger's
+    #: own search finds the person), vs. choosing only an existing conversation (Slack, Google Messages,
+    #: where a typed name is not an identity). The compose picker reads this, never a source name.
+    picker_new_from_search: bool = False
 
     def __post_init__(self) -> None:
         missing = [a for a in CATALOGUE if a not in self.capabilities]
@@ -148,6 +152,7 @@ class SourceDescriptor:
             "recovery": asdict(self.recovery),
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
+            "picker_new_from_search": self.picker_new_from_search,
             # A spam report is live only on an encrypted chat (Messenger): a RUNTIME condition the web
             # can't read from the spam tier (native), so the flag rides along and the UI greys a plain
             # chat with its own reason, keyed off this, not a source name (spec 003 §4.3, S10/D2).

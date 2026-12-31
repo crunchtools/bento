@@ -16,9 +16,9 @@
   // handler also checks this flag so no key acts during the open.
   let editorOpening = false;
   // Account address -> kind (gmail/slack/messages/messenger), so changing the From account on a NEW message
-  // switches the editor's mode and send path (a2795 M03). Known Messenger conversations for the To-picker.
+  // switches the editor's mode and send path (a2795 M03). Known conversations for the To-picker.
   let accountKindByAddress = {};
-  let messengerRecipients = [];
+  let pickerRecipients = [];
 
   const EDITOR_TITLES = {
     reply: "Reply", reply_all: "Reply all", forward: "Forward", compose: "New message",
@@ -34,23 +34,20 @@
     } catch (err) { console.warn("Bento: name lookup failed, using selected address", err); }
     if (!accounts.length && selected) accounts = [{ address: selected }];
     accounts.forEach(function (a) {
-      accountKindByAddress[a.address] = a.kind || "gmail";
+      const kind = a.kind || "gmail";
+      accountKindByAddress[a.address] = kind;
       const opt = document.createElement("option");
       opt.value = a.address;
       const base = a.display_name ? a.display_name + " <" + a.address + ">" : a.address;
-      // Messages is read-only: you can't send from it. Offer it greyed-out with a
-      // reason rather than as a selectable From that would only fail on Send (a2807, Scott's rule:
-      // unsupported is greyed out, never broken).
-      if (a.kind && !bentoSourceCanSend(a.kind)) {
-        opt.textContent = base + " — read-only, can't send";
-        opt.disabled = true;
-      } else if (a.kind === "slack" && a.address !== selected) {
-        // A new Slack message has no way to pick who it goes to, so Slack is offered only for a reply, whose
-        // conversation is already set; the server refuses a Slack send without one too.
-        opt.textContent = base + " — reply in a conversation to send";
-        opt.disabled = true;
-      } else {
+      // An account can start a compose when its plugin takes a new message (native) or picks an existing
+      // conversation (requires_picker, spec 003 §4.3, S10/D3); otherwise it is offered greyed with the plugin's
+      // own reason rather than as a From that would only fail on Send (a2807: unsupported is greyed, never broken).
+      const descriptor = (typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[kind]) || {};
+      if (descriptor.requires_picker || bentoCapability(kind, "new_message").tier === "native") {
         opt.textContent = base;
+      } else {
+        opt.textContent = base + " — " + (bentoCapability(kind, "new_message").reason || "can't start a message here");
+        opt.disabled = true;
       }
       if (a.address === selected) opt.selected = true;
       editorFrom.appendChild(opt);
@@ -63,33 +60,46 @@
     return d && d.kind === "compose" ? (accountKindByAddress[editorFrom.value] || "gmail") : (d && d.source) || "gmail";
   }
 
-  // Load the To-picker's known conversations for a chat compose. Messenger by default; LinkedIn passes
-  // ?source=linkedin (a2820). Both fill the same ``messengerRecipients`` datalist, so the old names are
-  // dropped first and an answer that comes back after another From was picked is ignored: a name must never
-  // resolve to the other service's conversation.
+  // Load the To-picker's known conversations for a picker compose, from the one generic endpoint for any chat
+  // source (GET /api/recipients?source=&account=, spec 003 §3.4/§4.3, S10/D3). The old names are dropped first
+  // and an answer that comes back after another From was picked is ignored, so a name never resolves to the
+  // other source's conversation. Fills the datalist the picker reads.
   let recipientsSource = "";
-  async function loadMessengerRecipients(source) {
+  async function loadRecipients(source, account) {
     recipientsSource = source;
-    messengerRecipients = [];
-    const q = source === "linkedin" ? "?source=linkedin" : "";
+    pickerRecipients = [];
     let found = [];
     try {
-      const res = await getJSON("/api/messenger/recipients" + q);
+      const q = "?source=" + encodeURIComponent(source) + (account ? "&account=" + encodeURIComponent(account) : "");
+      const res = await getJSON("/api/recipients" + q);
       found = (res && res.recipients) || [];
     } catch (err) {
       console.warn("Bento: couldn't load chat recipients", err);
       showToast("Couldn't load who you can message. Reopen the message to try again.", "danger");
     }
     if (recipientsSource !== source) return;
-    messengerRecipients = found;
+    pickerRecipients = found;
     const list = document.getElementById("editor-to-list");
     if (!list) return;
     list.textContent = "";
-    messengerRecipients.forEach(function (r) {
+    pickerRecipients.forEach(function (r) {
       const opt = document.createElement("option");
       opt.value = r.name;
       list.appendChild(opt);
     });
+  }
+
+  // Keep Send disabled until a picker compose's To has resolved to exactly one conversation (or, for a source
+  // whose service can start a new chat from a typed name, until a name is typed): the chosen recipient is what
+  // makes the send safe (spec 003 §4.3, S10/D3). A no-op in any other mode, where Send stays enabled.
+  function updatePickerSendState() {
+    if (!currentDraft) return;
+    const source = editorFieldSource(currentDraft);
+    const descriptor = (typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[source]) || {};
+    if (!(descriptor.requires_picker && currentDraft.kind === "compose")) return;
+    const resolved = bentoPickerTarget(editorTo.value, pickerRecipients, !!descriptor.picker_new_from_search);
+    editorSend.disabled = !!resolved.error;
+    editorSend.title = resolved.error || "";
   }
 
   // The Send button label for a draft: a maybe_sent one warns a resend could arrive twice, and pressing it is
@@ -112,43 +122,40 @@
     editorSubject.value = d.subject || "";
     editorBody.value = d.body || "";
     document.getElementById("editor-title").textContent = EDITOR_TITLES[d.kind] || "New message";
-    // Chat (Slack, Messages, Messenger, LinkedIn) has no email recipient/subject fields. Messenger and
-    // LinkedIn replies use the inline chat composer; Slack still uses this overlay. A NEW Messenger or
-    // LinkedIn message DOES need a recipient, so for those To stays visible as a contact picker (a2795 M03,
-    // a2820) while Cc/Subject stay hidden. A text goes out from its conversation.
+    // Chat sources have no email recipient/subject fields. A NEW message whose source picks its recipient
+    // (requires_picker: Slack, Google Messages, Messenger, LinkedIn) keeps To visible as a picker over known
+    // conversations; a chat reply hides it (its conversation is set). Cc/Subject stay hidden for any chat
+    // (spec 003 §4.3, S10/D3). Descriptor-driven, never a source name.
     const source = editorFieldSource(d);
+    const descriptor = (typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[source]) || {};
     const chat = bentoIsChatSource(source);
-    const chatPickerCompose = (source === "messenger" || source === "linkedin") && d.kind === "compose";
-    editorStatus.textContent = source === "slack"
-      ? "Send posts straight into the Slack conversation."
-      : source === "messenger"
-        ? "Sent through your open Messenger tab."
-        : source === "linkedin"
-          ? "Sent through your open LinkedIn tab."
-          : source === "messages"
-            ? "To send a text, open its conversation."
-            : d.recipients_unread
-              ? "Bento hasn't read who else got this message; check To and Cc."
-              : "";
+    const chatPickerCompose = !!descriptor.requires_picker && d.kind === "compose";
+    editorStatus.textContent = chatPickerCompose
+      ? ("Pick a conversation you already have" + (descriptor.picker_new_from_search ? ", or type a name to start a new chat." : "."))
+      : chat
+        ? ("Sent through your open " + (descriptor.label || "") + " tab.")
+        : d.recipients_unread
+          ? "Bento hasn't read who else got this message; check To and Cc."
+          : "";
     // A draft that may already have gone out warns here and on its Send button, never silently resends (a2828).
     if (d.maybe_sent) editorStatus.textContent = "This may already have been sent — check before sending it again.";
     setEditorSendLabel(d);
     editorTo.closest(".bento-editor__row").hidden = chat && !chatPickerCompose;
     editorCc.closest(".bento-editor__row").hidden = chat;
     editorSubject.closest(".bento-editor__row").hidden = chat;
-    // A Messenger/LinkedIn compose: To is a picker over known conversations (datalist); other modes are free text.
+    // A picker compose: To is a picker over known conversations (datalist); other modes are free text.
     if (chatPickerCompose) {
       editorTo.setAttribute("list", "editor-to-list");
-      editorTo.placeholder = "Who to message";
+      editorTo.placeholder = descriptor.picker_new_from_search ? "Who to message" : "Pick a conversation";
     } else {
       editorTo.removeAttribute("list");
       editorTo.placeholder = "";
     }
-    // Greyed out, not broken: a read-only source (Messages/Messenger) can't send, so the Send button
-    // is disabled with the reason as its tooltip, rather than clickable and then refused (a2807).
-    const canSend = bentoSourceCanSend(source);
-    editorSend.disabled = !canSend;
-    editorSend.title = canSend ? "" : editorStatus.textContent;
+    // The editor only opens for a source that can send, so Send starts enabled; a picker compose then holds Send
+    // disabled until the To resolves to one conversation (updatePickerSendState, spec 003 §4.3, S10/D3).
+    editorSend.disabled = false;
+    editorSend.title = "";
+    if (chatPickerCompose) updatePickerSendState();
   }
 
   // Open the editor on a draft that ``getDraft`` resolves (created fresh, or re-fetched), holding the
@@ -160,7 +167,7 @@
       currentDraft = d;
       await populateEditorFrom(d.account);
       const fs = editorFieldSource(d);
-      if (fs === "messenger" || fs === "linkedin") await loadMessengerRecipients(fs);
+      if (((typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[fs]) || {}).requires_picker) await loadRecipients(fs, d.account);
       fillEditorFields(d);
       openOverlay(editorView, editorPanel);
     } catch (err) {
@@ -193,8 +200,8 @@
   async function onEditorFromChange() {
     if (currentDraft && currentDraft.kind === "compose") {
       currentDraft.source = accountKindByAddress[editorFrom.value] || "gmail";
-      if (currentDraft.source === "messenger" || currentDraft.source === "linkedin") {
-        await loadMessengerRecipients(currentDraft.source);
+      if (((typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[currentDraft.source]) || {}).requires_picker) {
+        await loadRecipients(currentDraft.source, editorFrom.value);
         if (!currentDraft) return; // closed while the names loaded
       }
       fillEditorFields(currentDraft);
@@ -204,6 +211,7 @@
 
   function scheduleEditorSave() {
     if (!currentDraft) return;
+    updatePickerSendState(); // a picker compose's Send tracks the To as it is typed/picked
     editorStatus.textContent = "Saving…";
     if (editorSaveTimer) clearTimeout(editorSaveTimer);
     editorSaveTimer = setTimeout(saveEditor, 700);
@@ -272,40 +280,26 @@
   // THE send action: save, arm a one-time token, then post it to the single send path.
   async function sendEditor() {
     if (!currentDraft) return;
-    // A text goes out from its conversation's own box. Nothing opens the editor for one, so this only ever guards
-    // a stray draft, but refuse it outright.
-    if (!bentoSourceCanSend(currentDraft.source)) {
-      showToast("To send a text, open its conversation.", "danger");
-      return;
-    }
-    if (!editorTo.value.trim() && editorFrom.value && currentDraft.source !== "slack") {
+    const fieldSource = editorFieldSource(currentDraft);
+    const sendDescriptor = (typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[fieldSource]) || {};
+    // A typed recipient is required only where To is free text (Gmail); a picker compose is validated just
+    // below, and a chat reply already carries its conversation.
+    if (!editorTo.value.trim() && editorFrom.value && !bentoIsChatSource(fieldSource)) {
       showToast("Add a recipient first.", "danger");
       return;
     }
-    // Messenger/LinkedIn compose: resolve the To name to an existing conversation so the send goes INTO that
-    // thread. On Messenger a name Bento has never seen, or has more than one conversation for, leaves thread_id
-    // empty and carries the name, and the extension runs Messenger's own New-message search (exact single match
-    // only, else fail safe) (a2795 M03).
-    const fieldSource = editorFieldSource(currentDraft);
-    if ((fieldSource === "messenger" || fieldSource === "linkedin") && currentDraft.kind === "compose") {
-      let threadId;
-      if (fieldSource === "linkedin") {
-        // Asked again now: someone sharing the name may have written since the editor opened.
-        await loadMessengerRecipients("linkedin");
-        if (!currentDraft) return; // closed while the names loaded
-        // A name is NOT an identity on LinkedIn (many share one), so a new message may only go into an
-        // EXISTING conversation: refuse an unknown or ambiguous name (and keep the editor open), rather than
-        // guessing a thread (a2820). The pure decision lives in bentoLinkedinComposeTarget.
-        const target = bentoLinkedinComposeTarget(editorTo.value, messengerRecipients);
-        if (target.error) { showToast(target.error, "danger"); return; }
-        threadId = target.thread_id;
-      } else {
-        const name = editorTo.value.trim().toLowerCase();
-        const named = messengerRecipients.filter(function (r) { return (r.name || "").toLowerCase() === name; });
-        threadId = named.length === 1 ? named[0].thread_id : ""; // else sends empty; the extension runs the search
-      }
+    // A picker compose: resolve the To to the conversation the send goes INTO. The names are re-read now
+    // (someone may have written since the editor opened). A source whose service can start a new chat from a
+    // typed name (picker_new_from_search, Messenger) may send an empty thread_id and let the extension run the
+    // service's own New-message search; every other picker source must resolve to one existing conversation,
+    // else the editor stays open (spec 003 §4.3, S10/D3).
+    if (sendDescriptor.requires_picker && currentDraft.kind === "compose") {
+      await loadRecipients(fieldSource, currentDraft.account);
+      if (!currentDraft) return; // closed while the names loaded
+      const target = bentoPickerTarget(editorTo.value, pickerRecipients, !!sendDescriptor.picker_new_from_search);
+      if (target.error) { showToast(target.error, "danger"); return; }
       try {
-        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: threadId });
+        await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: target.thread_id });
       } catch (err) {
         showToast("Couldn't prepare that message.", "danger");
         return;
@@ -339,7 +333,9 @@
       await postJSON("/api/drafts/" + currentDraft.id + "/send", { token: armed.token });
       watchSend();
       showToast("Send queued — your browser will deliver it.", "success");
-      if (saved.source === "slack" && saved.kind === "reply") showSendingReply(saved);
+      // A chat reply sent through this overlay (Slack today; Messenger/LinkedIn reply via the inline composer,
+      // Messages via its own box) shows an optimistic bubble until the real one comes back (a2805).
+      if (bentoIsChatSource(saved.source) && saved.kind === "reply") showSendingReply(saved);
       closeEditor();
     } catch (err) {
       showToast("Couldn't queue that send.", "danger");

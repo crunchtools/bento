@@ -650,7 +650,7 @@
     // (a2795 M04): target the bubble and focus the composer's quote bar; Gmail/Slack open the email editor.
     const noReply = bentoControlReason(m.source, "reply", m.message_id, m.sms);
     if (noReply) right.appendChild(greyedIcon("reply", "Reply", noReply));
-    else if (bentoSourceCanSend(m.source) || m.source === "messages") {
+    else if (bentoCapability(m.source, "reply").tier !== "n/a") {
       right.appendChild(cardIcon(svgIcon("reply"), "Reply", function () {
         if (!currentThread) return;
         if (m.source === "messenger" || m.source === "messages" || m.source === "linkedin") {
@@ -1184,7 +1184,7 @@
         textArea.input.focus();
         textArea.input.setSelectionRange(typing.from, typing.to);
       }
-    } else if (bentoSourceCanSend(source)) {
+    } else if (bentoCapability(source, "reply").tier !== "n/a") {
       drawPending(source, messages); // a Slack reply on its way
       detailContent.appendChild(bottomReplyPills(source));
     }
