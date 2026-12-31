@@ -1594,6 +1594,25 @@ a.bento-msg__media:hover .bento-msg__media-label { text-decoration: underline; }
 }
 .bento-msg__react .bento-overflow__menu[hidden] { display: none; }
 .bento-msg__react .bento-overflow__item { width: auto; padding: 0.3rem 0.4rem; }
+/* The any-emoji picker (Gmail): a free emoji input + Add, with an inline error under it. The menu lays its
+   row and error out in a column rather than the quick set's emoji row. */
+.bento-msg__react .bento-overflow__menu:has(.bento-react__anyrow) { flex-direction: column; min-width: 10rem; }
+.bento-react__anyrow { display: flex; gap: 0.25rem; align-items: center; }
+.bento-react__anyinput {
+  width: 3rem;
+  text-align: center;
+  font-size: 1.1rem;
+  padding: 0.15rem 0.25rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
+  border-radius: var(--pf-t--global--border--radius--small, 0.25rem);
+}
+.bento-react__anyadd { width: auto; padding: 0.3rem 0.5rem; }
+.bento-react__anyerr {
+  margin-block-start: 0.25rem;
+  font-size: var(--pf-t--global--font--size--body--sm, 0.875rem);
+  color: var(--pf-t--global--color--status--danger--default, #b1380b);
+}
+.bento-react__anyerr[hidden] { display: none; }
 .bento-overflow__item {
   display: flex;
   align-items: center;
