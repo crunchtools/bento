@@ -328,7 +328,7 @@ def seed(db_path: str) -> None:
         },
     )
 
-    # An unread Messenger chat: opening one doesn't mark it read, so its toolbar offers that (a2795). Dated
+    # An unread Messenger chat: opening one now marks it read (a2859), Bento-local unless the mirror is on. Dated
     # old and found by its unique "Unreadchat" token via search, like the channel post above.
     _insert_message(
         st,
