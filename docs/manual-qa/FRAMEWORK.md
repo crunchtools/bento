@@ -28,7 +28,8 @@ scripts.
   platforms. Bento forward: Bento sends a new message to a picked conversation,
   carrying the original's text, the same way on every platform; the platform's
   own forward is not used.
-- **B7 — React (add, change, remove).**
+- **B7 — React (add, change).** React to a message, then change it to a
+  different emoji. Removing a reaction is not part of the case.
 - **B8 — Open an attachment.**
 - **B9 — Search for a phrase,** reaching the platform for messages older than
   Bento's window.
@@ -38,7 +39,7 @@ A platform is **supported at Basic only when all ten Basic cases pass** a manual
 QA run driven through Claude in Chrome. The launch bar is Basic-supported on all
 five platforms, at 10 of 10 each.
 
-### Enhanced (10, in this order)
+### Enhanced (11, in this order)
 
 - **E1 — Send an attachment.**
 - **E2 — Platform forward.** The platform's own forward, keeping what it adds
@@ -53,6 +54,8 @@ five platforms, at 10 of 10 each.
 - **E8 — Mute.**
 - **E9 — Snooze.**
 - **E10 — Report spam.**
+- **E11 — Add a second reaction.** Add a different emoji to a message you have
+  already reacted to, keeping the first.
 
 Enhanced is measured, not required. A platform that doesn't offer an Enhanced
 action leaves that case out rather than failing it (see Scoring).
@@ -129,6 +132,17 @@ From the recorded run, each platform gets two numbers:
 
 The launch bar is **Basic 10/10 on all five platforms**. Enhanced is reported for
 information.
+
+## Platform exceptions
+
+Some platforms don't fully support a Basic case's concept. Bento can't do more
+than the platform allows, so the case passes on what the platform does offer,
+under an exception Scott approves. Each exception is listed here and quoted in
+that platform's script and in every run that uses it. Nothing else is excused.
+
+| Platform | Case | Exception | Approved |
+|---|---|---|---|
+| Gmail | B7 | Gmail can't change a sent reaction. Per Google's help, a reaction can only be taken back through the Undo toast within the Undo Send window (5–30 s). B7's "change" passes when it's done within Bento's undo window, before the reaction is sent. | Scott, 2026-12-31 |
 
 ## Changing the bar
 

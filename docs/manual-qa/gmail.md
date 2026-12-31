@@ -49,14 +49,14 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 **Pass when:** each send lands once in the right conversation in Bento and in Gmail, the forward carrying the original's text as a new message Bento sent.
 
-### B7: React (add, change, remove) (**write**)
+### B7: React (add, change) (**write**)
 
-_Gmail is add-only: the "change, remove" part of this shared step does not apply here — per Google's help, a sent Gmail reaction can only be taken back through the Undo toast, within your Undo Send window (5–30 s); once that window closes there is no change or remove, and Bento offers none (see the limit below)._
+_Exception (FRAMEWORK.md, Platform exceptions): Gmail can't change a sent reaction. Per Google's help, a reaction can only be taken back through the Undo toast within the Undo Send window (5–30 s). Here "change" is done inside Bento's undo window, before the reaction is sent._
 
-1. On a one-to-one message, pick any emoji in Bento and react. Then try to change or remove it.
+1. On a one-to-one test message, pick an emoji in Bento and react. Within Bento's undo window, change it to a different emoji.
 2. Open a group message (more than one recipient) and look at its react control.
 
-**Pass when:** the reaction appears on that message in Bento at once and in Gmail within seconds, with any emoji you pick. Gmail reactions are **add-only**: Bento offers no change or remove once sent (it shows "Gmail can't remove a sent reaction"), which matches Gmail's own web client — per Google's help, the only way to take a reaction back is the Undo toast during the Undo Send window (5–30 s), with no change or remove after. Record that as the limit, not a failure. On the group message Bento greys B7 with "Gmail doesn't allow reactions on this message". Whether add-only clears Gmail's B7 bar is Scott's call; record what you saw either way.
+**Pass when:** only the changed emoji reaches the message, in Bento at once and in Gmail within seconds. After it's sent, Bento offers no change ("Gmail can't remove a sent reaction"). On the group message, Bento greys B7 with "Gmail doesn't allow reactions on this message".
 
 ### B8: Open an attachment (**write**)
 
@@ -137,3 +137,9 @@ _Gmail is add-only: the "change, remove" part of this shared step does not apply
 1. Get the owner's OK first. Report a throwaway conversation as spam from Bento.
 
 **Pass when:** Gmail records the report and the conversation leaves the inbox; or Bento greys Report spam with a reason where Gmail can't.
+
+### E11: Add a second reaction (**write**)
+
+1. React to one of your own test messages in Bento, then add a different emoji to it.
+
+**Pass when:** both reactions show on that message in Bento and in Gmail; or Bento greys a second reaction with a reason where Gmail allows only one.
