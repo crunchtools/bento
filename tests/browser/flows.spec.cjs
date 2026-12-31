@@ -462,18 +462,18 @@ test("flow 9c: each account box shows its live health; Connectors/Source health 
   const gmailRow = page
     .locator("#settings-view .bento-account-row")
     .filter({ has: page.locator(".bento-account-row__title", { hasText: /^Test$/ }) });
-  await expect(gmailRow.locator(".bento-account-health")).toContainText("Signed in: yes");
-  await expect(gmailRow.locator(".bento-account-health")).toContainText("open and awake");
-  await expect(gmailRow.locator(".bento-account-health")).toContainText("Last synced");
+  await expect(gmailRow.locator(".bento-account-health")).toContainText("Working");
+  await expect(gmailRow.locator(".bento-account-health")).toContainText("last synced");
   await expect(gmailRow.locator(".bento-account-health")).not.toContainText("never");
-  // The nudge controls are reachable from the row (descriptor-driven, never a source name).
-  await expect(gmailRow.locator('.bento-account-health__controls button', { hasText: /^Read now$/ })).toHaveCount(1);
+  // A healthy account shows no problem button -- just the quiet "Sync now"; the old five-button row is gone.
+  await expect(gmailRow.locator('.bento-account-health__controls button', { hasText: /^Sync now$/ })).toHaveCount(1);
+  await expect(gmailRow.locator('.bento-account-health__controls button', { hasText: /^Read now$/ })).toHaveCount(0);
 
   // The dialog shows the SAME status at the top, under a "Status" legend.
   await gmailRow.locator(".bento-account-row__open").click();
   await expect.poll(() => hidden(page, "#account-detail-view")).toBe(false);
   await expect(page.locator("#account-detail-form legend", { hasText: /^Status$/ })).toHaveCount(1);
-  await expect(page.locator("#account-detail-form .bento-account-health")).toContainText("Signed in: yes");
+  await expect(page.locator("#account-detail-form .bento-account-health")).toContainText("Working");
   await page.locator("#account-detail-back").click();
   await expect.poll(() => hidden(page, "#account-detail-view")).toBe(true);
   await page.locator("#settings-back").click();

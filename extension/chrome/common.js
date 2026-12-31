@@ -602,6 +602,17 @@ if (typeof module !== "undefined" && module.exports) {
               void chrome.runtime.lastError;
             });
           }
+          // Web-UI source controls parked by the server (Settings' Read now / Wake / Re-attach / Open tab /
+          // Close duplicates): relay each to the worker, which acts on it. Several tabs each hold a poll and
+          // relay the same control; the worker handles it idempotently and the server pruned to the newest.
+          if (data && Array.isArray(data.control)) {
+            data.control.forEach(function (c) {
+              if (!c || !c.action) return;
+              try {
+                chrome.runtime.sendMessage({ type: "BENTO_SOURCE_CONTROL", control: c }, function () { void chrome.runtime.lastError; });
+              } catch (ctlErr) { void ctlErr; }
+            });
+          }
           // Self-update: the server says a newer build is served (or Scott asked). Relay it to the
           // worker (which reloads the extension), then reload THIS page ourselves rather than re-poll
           // into an orphaned death -- the page-driven reload is what brings the worker back when

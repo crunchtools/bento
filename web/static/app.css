@@ -916,6 +916,19 @@ body { margin: 0; }
   gap: 0.35rem;
   margin-block-start: 0.15rem;
 }
+/* The coloured status dot in front of the one-line account status (a2881). */
+.bento-status-dot {
+  display: inline-block;
+  inline-size: 0.6em;
+  block-size: 0.6em;
+  border-radius: 50%;
+  margin-inline-end: 0.5em;
+  vertical-align: middle;
+}
+.bento-status-dot--ok { background: var(--pf-t--global--icon--color--status--success--default, #3e8635); }
+.bento-status-dot--warn { background: var(--pf-t--global--icon--color--status--warning--default, #f0ab00); }
+.bento-status-dot--error { background: var(--pf-t--global--icon--color--status--danger--default, #c9190b); }
+.bento-status-dot--idle { background: #6a6e73; }
 
 /* Inert placeholder fieldset: fields with no backend yet, shown dimmed. */
 .bento-fieldset--inert { opacity: 0.6; }

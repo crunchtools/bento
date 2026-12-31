@@ -679,37 +679,6 @@
   }
 
   // --- Per-account health (folded into the Accounts list, a2863) ------------
-  // The recovery controls, in server action order. Each is greyed by the SAME descriptor-driven policy
-  // the server enforces (bentoSourceControlReason mirrors _control_refusal), so a forbidden control is never
-  // POSTed and shows its reason; the allowed ones POST to /api/sources/<id>/control (spec 003 S9a/D3).
-  const SOURCE_CONTROLS = [
-    ["read_now", "Read now"], ["wake", "Wake"], ["reattach", "Re-attach"],
-    ["open_tab", "Open a tab"], ["close_duplicates", "Close duplicates"],
-  ];
-
-  // A health time as local time, "never" when empty/unparseable.
-  function sourceHealthTime(iso) {
-    if (!iso) return "never";
-    const d = new Date(iso);
-    return isNaN(d.getTime()) ? "never"
-      : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  }
-
-  // Plain words for a tab state / sign-in state, so no raw code reaches the card.
-  function sourceTabStateLabel(state) {
-    const words = {
-      awake: "open and awake", asleep: "asleep", frozen: "frozen", closed: "closed",
-      absent: "no tab open", silent: "open but not answering", refused: "refused to load",
-    };
-    return words[state] || "unknown";
-  }
-  function sourceSignInLabel(state) {
-    if (state === "yes") return "yes";
-    if (state === "no") return "no";
-    if (state === "other") return "another account";
-    return "unknown";
-  }
-
   // POST one control; on 200 a brief ok, on non-200 the server's own {error} (so a 409 shows the policy
   // reason even if the UI were bypassed). fetch directly, not postJSON2, so the error body is read.
   function postSourceControl(accountId, action, statusEl) {
@@ -720,7 +689,7 @@
     }).then(function (resp) {
       // The endpoint always answers JSON: 200 {ok} or 409 {error} (its policy reason).
       return resp.json().then(function (reply) {
-        if (resp.ok) showSettingsStatus(statusEl, "success", "Done.");
+        if (resp.ok) showSettingsStatus(statusEl, "success", "Asked the extension.");
         else showSettingsStatus(statusEl, "danger", (reply && reply.error) || ("Couldn't do that (HTTP " + resp.status + ")."));
       });
     }).catch(function (err) {
@@ -729,56 +698,55 @@
     });
   }
 
-  // One account's live health, folded in from the old Source-health panel (a2863): the acceptance fields
-  // in plain words — signed in, tab state, last sync — then a quiet/error warning, then the recovery
-  // controls (forbidden ones greyed with their reason). `healthRow` is this account's /api/sources/health
-  // row, or null when nothing has reported yet; `descriptor` its /api/sources capabilities (never a source
-  // name). `compact` (the Accounts row) drops the extra waiting/last-stored detail the dialog keeps. The
-  // control greying and open-state wording read the descriptor via the bento* globals, which — unlike the
-  // bare names — actually resolve in the browser's shared script scope.
+  // One account's live health, folded in from the old Source-health panel (a2863): ONE plain status line
+  // with a coloured dot, then the single contextual button for whatever is wrong, then a quiet "Sync now",
+  // then an aria-live status element. All the mapping (tone, line, which fix) lives in the pure
+  // bentoAccountStatus helper so it can be unit-tested DOM-free, leaving this to the rendering. `healthRow` is this
+  // account's /api/sources/health row, or null when nothing has reported yet; `descriptor` its /api/sources
+  // capabilities (never a source name). `compact` (the Accounts row) drops the dialog's extra error detail.
   function accountHealthBlock(account, healthRow, descriptor, opts) {
     const compact = !!(opts && opts.compact);
     const wrap = el("div", "bento-account-health" + (compact ? " bento-account-health--compact" : ""));
     const statusEl = el("div", "bento-settings__status");
     statusEl.setAttribute("aria-live", "polite");
-    if (!healthRow) {
-      wrap.appendChild(el("p", "bento-field__hint", "No status yet — open its tab with the extension on."));
-      wrap.appendChild(statusEl);
-      return wrap;
-    }
+    const status = bentoAccountStatus(account, healthRow, descriptor);
 
-    wrap.appendChild(el("p", "bento-account-health__line",
-      "Signed in: " + sourceSignInLabel(healthRow.signed_in)
-        + " · Tab: " + sourceTabStateLabel(healthRow.tab_state)
-        + " · Last synced " + sourceHealthTime(healthRow.last_read_at)));
-    if (!compact) {
-      wrap.appendChild(el("p", "bento-field__hint",
-        "Last stored " + sourceHealthTime(healthRow.last_stored_at)
-          + " · Waiting: " + (healthRow.queued || 0) + " queued · " + (healthRow.held || 0)
-          + " held · " + (healthRow.failed || 0) + " failed"));
-    }
-    if (healthRow.quiet) wrap.appendChild(el("p", "bento-account-health__quiet", "No sync in a while"));
-    const openLabel = bentoOpenStateLabel(
-      healthRow.open_state, healthRow.open_attempts, descriptor && descriptor.recovery && descriptor.recovery.open_cap);
-    if (openLabel) wrap.appendChild(el("p", "bento-field__hint", openLabel));
-    if (healthRow.last_error) wrap.appendChild(el("p", "bento-account-health__error", healthRow.last_error));
+    const line = el("div", "bento-account-health__line-row");
+    line.appendChild(el("span", "bento-status-dot bento-status-dot--" + status.tone));
+    line.appendChild(el("span", "bento-account-health__line", status.line));
+    wrap.appendChild(line);
 
     const controls = el("div", "bento-account-health__controls");
-    SOURCE_CONTROLS.forEach(function (pair) {
-      const action = pair[0];
+    if (status.fix) {
       const btn = el("button", "pf-v6-c-button pf-m-secondary pf-m-small");
       btn.type = "button";
-      btn.appendChild(el("span", "pf-v6-c-button__text", pair[1]));
-      const reason = bentoSourceControlReason(action, descriptor, healthRow.url_key);
-      if (reason || account.id == null) {
+      btn.appendChild(el("span", "pf-v6-c-button__text", status.fix.label));
+      if (account.id == null) {
         btn.disabled = true;
-        btn.title = reason || "No account known for this source yet";
+        btn.title = "No account known for this source yet";
       } else {
-        btn.addEventListener("click", function () { postSourceControl(account.id, action, statusEl); });
+        btn.addEventListener("click", function () { postSourceControl(account.id, status.fix.action, statusEl); });
       }
       controls.appendChild(btn);
+    }
+    // A quiet full-resync button, always available (distinct from the extension controls above).
+    const syncBtn = el("button", "pf-v6-c-button pf-m-link pf-m-small");
+    syncBtn.type = "button";
+    syncBtn.appendChild(el("span", "pf-v6-c-button__text", "Sync now"));
+    syncBtn.addEventListener("click", function () {
+      syncBtn.disabled = true;
+      postJSON("/api/sweep", { account: account.address, full: true })
+        .then(function () { showSettingsStatus(statusEl, "success", "Syncing…"); })
+        .catch(function (err) { console.warn("Bento: account sync request failed", err); showSettingsStatus(statusEl, "danger", "Couldn't start a sync."); })
+        .finally(function () { syncBtn.disabled = false; });
     });
+    controls.appendChild(syncBtn);
     wrap.appendChild(controls);
+
+    // The dialog (non-compact) still surfaces the raw error detail; the compact row stays to one line.
+    if (!compact && healthRow && healthRow.last_error) {
+      wrap.appendChild(el("p", "bento-account-health__error", healthRow.last_error));
+    }
     wrap.appendChild(statusEl);
     return wrap;
   }

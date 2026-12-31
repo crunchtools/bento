@@ -518,21 +518,9 @@
         );
       });
 
-    // --- Actions: Resync now ---
+    // --- Actions: Delete account (the health block at the top of this dialog carries "Sync now"). ---
     const actSet = el("fieldset", "bento-fieldset");
     actSet.appendChild(el("legend", null, "Actions"));
-    const resyncBtn = el("button", "pf-v6-c-button pf-m-secondary");
-    resyncBtn.type = "button";
-    resyncBtn.appendChild(el("span", "pf-v6-c-button__text", "Resync now"));
-    // Queues a full sweep for this account; the worker runs it on the next long-poll.
-    resyncBtn.addEventListener("click", function () {
-      resyncBtn.disabled = true;
-      postJSON("/api/sweep", { account: account.address, full: true })
-        .then(function () { showSettingsStatus(status, "success", "Sweep queued."); })
-        .catch(function (err) { console.warn("Bento: account resync request failed", err); showSettingsStatus(status, "danger", "Couldn't request a resync."); })
-        .finally(function () { resyncBtn.disabled = false; });
-    });
-    actSet.appendChild(resyncBtn);
 
     // --- Delete account: Bento-only (Gmail and Slack are untouched), behind an inline two-step
     //     confirmation that names what goes. A re-detected address comes back pending. ---

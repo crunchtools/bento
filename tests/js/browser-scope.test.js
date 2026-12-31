@@ -40,7 +40,7 @@ function makeNode(tag) {
 }
 
 // A document/window/storage stub set broad enough for the bundle to LOAD without a top-level throw, so every
-// top-level const (SOURCE_CONTROLS, the shared #id lookups) initialises before any render path is called.
+// top-level const (the shared #id lookups, cached descriptors) initialises before any render path is called.
 function browserStubs() {
   const doc = {
     createElement: (t) => makeNode(t),
@@ -120,7 +120,7 @@ test("the Settings helpers exist ONLY under their bento* names in the browser sc
   }
   // ...only the bento* originals do, so browser code must call THOSE.
   for (const real of ["bentoMirrorToggleSetting", "bentoMirrorSelection", "bentoMirrorTristate",
-    "bentoSourceControlReason", "bentoOpenStateLabel"]) {
+    "bentoSourceControlReason", "bentoOpenStateLabel", "bentoAccountStatus", "bentoSyncedLabel"]) {
     assert.equal(vm.runInContext("typeof " + real, ctx), "function", real + " must exist");
   }
 });
@@ -159,6 +159,6 @@ test("accountHealthBlock renders in the real browser scope without a ReferenceEr
     function txt(n) { let s = n.textContent || ""; (n.children || []).forEach(function (c) { s += " " + txt(c); }); return s; }
     return txt(block);
   })();`, ctx);
-  assert.match(text, /Signed in: yes/);
-  assert.match(text, /asleep/);
+  assert.match(text, /Tab asleep/);
+  assert.match(text, /Wake the tab/);
 });
