@@ -43,6 +43,12 @@ else:
     _Base = object
 
 
+def _str_field(payload: dict[str, object], key: str) -> str:
+    """One string field from an untrusted ingest payload: the value when it is a string, else ""."""
+    value = payload.get(key)
+    return value if isinstance(value, str) else ""
+
+
 class SyncMixin(_Base):
     """Sync delta, long-poll, ingest, and the reconcile/truth endpoints."""
 
@@ -197,10 +203,12 @@ class SyncMixin(_Base):
         # Record the account the moment it's seen, so Settings can offer it for approval. A new
         # account lands pending and stores nothing until Scott approves it. Idempotent. A source may
         # carry a friendlier display name (Slack's workspace name) used only when first created.
-        raw_account_name = payload.get("account_name")
-        account_name = raw_account_name if isinstance(raw_account_name, str) else ""
+        account_name = _str_field(payload, "account_name")
         if account:
             self._store.upsert_account(default_source, account, account_name)
+            # Learn the page this account syncs from, from the first tab that identifies as it (§3.5).
+            # No-ops on a blank URL or one already set (the fixed-URL drivers, or a URL learned before).
+            self._store.learn_account_url(account, _str_field(payload, "account_url"))
             # A disabled, pending or dismissed account stores nothing: detect it (so it shows in
             # Settings to be approved or re-enabled) but drop its batch. Existing mail stays. Log the
             # skip (source only, never the address) so a brand-new source whose account is still pending

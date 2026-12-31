@@ -84,11 +84,22 @@ function bentoConfirmChange(spec, confirm) {
   return { ok: true, error: "" };
 }
 
-// The BENTO_WHOAMI reply: the tab's account, and whether its page script has seen a Gmail session.
+// The account URL this Gmail tab reduces to -- the mailbox (and a popped-out window), carrying no
+// conversation, thread or #view path (constitution P1, P2). Mirrors drivers.js bentoGmailAccountUrl for
+// the page context, since drivers.js runs only in the worker. "" when the href is not a mailbox URL.
+// Pure and exported for node:test.
+function bentoGmailUrlKey(href) {
+  var origin = /^https?:\/\/[^/]+/.exec(href || "");
+  var path = /\/mail\/u\/\d+(?:\/d\/[^/?#]+)?/.exec(href || "");
+  return origin && path ? origin[0] + path[0] + "/" : "";
+}
+
+// The BENTO_WHOAMI reply: the tab's account, the account URL it reduces to (url_key, which the worker
+// matches a tab to an account by, spec 003 §3.5), and whether its page script has seen a Gmail session.
 // A probe that timed out or failed (the page script never loaded) counts as no session, so the
 // worker prefers another tab on the account. Pure and exported for node:test.
-function bentoWhoamiReply(account, state) {
-  return { account: account, session: !!(state && state.session === true) };
+function bentoWhoamiReply(account, state, urlKey) {
+  return { account: account, url_key: urlKey || "", session: !!(state && state.session === true) };
 }
 
 // Gmail's internal web-sync label ids (the ^-prefixed strings in a message's label list, m[10]) that
@@ -1256,6 +1267,8 @@ var BENTO_ACTION_LABELS = {
     // Label catalog rides alongside the rows as a top-level batch field.
     return {
       account: account,
+      // The account URL this tab synced from, so the server can learn it onto the account (§3.5).
+      account_url: bentoGmailUrlKey(location.href),
       messages: currentRows(messages),
       labels: scrapeLabelCatalog(),
       // The view this scrape came from (e.g. "#inbox", "#label/Events"), read from the page's
@@ -2399,8 +2412,9 @@ var BENTO_ACTION_LABELS = {
       // session says whether this tab can act now, so with two tabs on one account the worker uses
       // the live one rather than whichever answered first.
       var account = currentAccountAddress();
+      var urlKey = bentoGmailUrlKey(location.href);
       gm("session", null, SESSION_PROBE_MS).then(function (state) {
-        sendResponse(bentoWhoamiReply(account, state));
+        sendResponse(bentoWhoamiReply(account, state, urlKey));
       });
       return true;
     }
@@ -2513,6 +2527,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     notReadyResults: bentoNotReadyResults,
     whoamiReply: bentoWhoamiReply,
+    gmailUrlKey: bentoGmailUrlKey,
     inboxCategories: bentoInboxCategories,
     groupActions: bentoGroupActions,
     confirmChange: bentoConfirmChange,

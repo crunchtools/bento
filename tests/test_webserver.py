@@ -49,6 +49,28 @@ def _approve_account(app: BentoApp, kind: str, address: str) -> None:
     store.update_account(store.get_account(address).id, status="approved", enabled=True)
 
 
+def test_ingest_learns_the_account_url_once(app: BentoApp) -> None:
+    # A Gmail account starts with no URL (learned, not fixed); the first tab that syncs teaches it,
+    # and a later tab on a different URL never overwrites it (learn_account_url writes only onto '').
+    store = app._store
+    assert store.get_account("you@example.com").url == ""
+
+    def ingest_from(url: str, thread: str) -> int:
+        body = json.dumps(
+            {
+                "account": "you@example.com",
+                "account_url": url,
+                "messages": [{"from_address": "a@example.com", "subject": "Hi", "source_thread_id": thread}],
+            }
+        ).encode()
+        return app.handle("POST", "/api/ingest", None, body).status
+
+    assert ingest_from("https://mail.google.com/mail/u/1/", "T1") == 200
+    assert store.get_account("you@example.com").url == "https://mail.google.com/mail/u/1/"
+    assert ingest_from("https://mail.google.com/mail/u/2/", "T2") == 200
+    assert store.get_account("you@example.com").url == "https://mail.google.com/mail/u/1/"
+
+
 def test_ingest_then_list_and_detail(app: BentoApp) -> None:
     r = _ingest(
         app,

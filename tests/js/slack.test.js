@@ -10,6 +10,7 @@ const assert = require("node:assert/strict");
 
 const {
   selfDmTo,
+  urlKey,
   threadGuard,
   rowUnread,
   wantsThread,
@@ -21,6 +22,15 @@ const {
 
 test("selfDmTo: a self-DM titled '<name> (you)' addresses the line to me", () => {
   assert.equal(selfDmTo("dm", "Jordan Example (you)", "Jordan Example"), "me");
+});
+
+test("urlKey: reduces a Slack tab to its workspace URL, dropping the channel and thread", () => {
+  assert.equal(urlKey("https://app.slack.com/client/T0ABC123/C0DEF456/thread/C0DEF456-1700000000.000100"),
+    "https://app.slack.com/client/T0ABC123/");
+  assert.equal(urlKey("https://app.slack.com/client/T0ABC123"), "https://app.slack.com/client/T0ABC123/");
+  // No workspace in the path yet (the loading shell): the host alone, so nothing deeper is learned.
+  assert.equal(urlKey("https://app.slack.com/"), "https://app.slack.com/");
+  assert.equal(urlKey(""), "");
 });
 
 test("selfDmTo: the '(you)' marker alone is enough, even if the self name read differently", () => {
@@ -749,7 +759,9 @@ test("look: reports the row's state, and busy only while Scott himself is using 
   const sidebar = () => new Node({ class: "p-channel_sidebar__list" }, [sidebarRow(DM, "p-channel_sidebar__channel--unread")]);
   const look = (page, cid) => plain(page.tell({ type: "BENTO_SLACK_LOOK", cid: cid || DM }));
   const page = slackPage({ sidebar: sidebar(), focused: true });
-  assert.deepEqual(look(page), { open: false, unread: true, sized: true, reading: false, busy: false });
+  // url_key is "" here because the harness tab has no workspace URL; bentoSlackUrlKey's reduction is
+  // covered by its own unit test above.
+  assert.deepEqual(look(page), { open: false, unread: true, sized: true, url_key: "", reading: false, busy: false });
   assert.equal(look(page, "D0OTHER99").unread, null);
   page.use({ isTrusted: false }); // Bento's own typing is not use
   assert.equal(look(page).busy, false);

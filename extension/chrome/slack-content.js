@@ -20,6 +20,16 @@ function bentoSlackSelfDmTo(convType, channelName, selfName) {
   return me && raw === me ? "me" : "";
 }
 
+// The account URL this Slack tab reduces to -- the workspace (/client/<T…>), carrying no channel or
+// thread below it (constitution P1, P2). Mirrors drivers.js bentoSlackAccountUrl for the page context,
+// since drivers.js runs only in the worker; it is the url_key the worker matches a tab to an account by
+// (spec 003 §3.5). "" when the href has no host. Pure and exported for node:test.
+function bentoSlackUrlKey(href) {
+  var m = /^(https?:\/\/[^/]+)(\/client\/[A-Za-z0-9]+)?/.exec(href || "");
+  if (!m) return "";
+  return m[1] + (m[2] ? m[2] + "/" : "/");
+}
+
 // The reply guard, pure so it can be unit-tested without a DOM. ``want`` is the draft's slack_channel:
 // a channel-thread ROOT TS ("1735241234.001200") or a CONVERSATION ID (C…/D…/G…). Returns an error
 // string when the open page does NOT match the draft -- so the caller keeps the draft rather than
@@ -587,6 +597,8 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
     return {
       account: teamId || name || "Slack",
       account_name: name || teamId || "Slack",
+      // The account URL this tab synced from, so the server can learn it onto the account (§3.5).
+      account_url: bentoSlackUrlKey(location.href),
       messages: messages
     };
   }
@@ -992,7 +1004,7 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
     if (!message) return;
     if (message.type === "BENTO_SLACK_LOOK") {
       sendResponse({ open: conversationId() === message.cid, unread: sidebarUnread(message.cid),
-        sized: window.innerWidth > 0 && window.innerHeight > 0,
+        sized: window.innerWidth > 0 && window.innerHeight > 0, url_key: bentoSlackUrlKey(location.href),
         reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || inUse() });
       return;
     }
@@ -1052,6 +1064,7 @@ function bentoSlackPermalink(href, ts, open, paneRoot) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     selfDmTo: bentoSlackSelfDmTo,
+    urlKey: bentoSlackUrlKey,
     threadGuard: bentoSlackThreadGuard,
     rowUnread: bentoSlackRowUnread,
     wantsThread: bentoSlackWantsThread,
