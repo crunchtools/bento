@@ -15,6 +15,7 @@ const ids = (list) => list.map((t) => t.thread_id);
 /** app-picker.js loaded in a stub page. `postImpl` decides how the snooze POST resolves. */
 function pickerPage(postImpl) {
   const posts = [];
+  const exits = [];
   const sandbox = {
     allThreads: [{ thread_id: "gmail:a" }, { thread_id: "gmail:b" }, { thread_id: "gmail:c" }],
     currentThread: null,
@@ -22,7 +23,7 @@ function pickerPage(postImpl) {
     persistUiState() {},
     closeSnoozePicker() {},
     applyCurrentView() {},
-    exitThread() {},
+    exitThread() { exits.push(1); },
     loadFolders() {},
     snoozeWhenText() { return "tomorrow"; },
     doUnsnooze() {},
@@ -47,7 +48,7 @@ function pickerPage(postImpl) {
   const ctx = vm.createContext(sandbox);
   vm.runInContext(SOURCE, ctx);
   const when = new Date("2027-01-01T09:00:00Z");
-  return { sandbox, posts, snooze: (list) => vm.runInContext("doSnooze", ctx)(list, when) };
+  return { sandbox, posts, exits, snooze: (list) => vm.runInContext("doSnooze", ctx)(list, when) };
 }
 
 test("snooze is local-first: the row leaves the list before the POST", async () => {
@@ -67,4 +68,22 @@ test("a refused snooze puts the row back where it was", async () => {
   assert.deepEqual(ids(p.sandbox.allThreads), ["gmail:a", "gmail:c"]); // gone optimistically
   await settle();
   assert.deepEqual(ids(p.sandbox.allThreads), ["gmail:a", "gmail:b", "gmail:c"]); // restored, in order
+});
+
+test("snoozing the open conversation leaves it only once the server confirms", async () => {
+  const p = pickerPage();
+  p.sandbox.currentThread = { thread_id: "gmail:b" };
+  p.snooze(["gmail:b"]);
+  assert.equal(p.exits.length, 0); // not exited optimistically -- a refusal would lose the open view
+  await settle();
+  assert.equal(p.exits.length, 1); // left once the snooze took
+});
+
+test("a refused snooze of the open conversation keeps it open", async () => {
+  const p = pickerPage(() => Promise.reject(new Error("server said no")));
+  p.sandbox.currentThread = { thread_id: "gmail:b" };
+  p.snooze(["gmail:b"]);
+  await settle();
+  assert.equal(p.exits.length, 0); // still open, row restored
+  assert.deepEqual(ids(p.sandbox.allThreads), ["gmail:a", "gmail:b", "gmail:c"]);
 });

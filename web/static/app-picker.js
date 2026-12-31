@@ -386,10 +386,11 @@
     const prevThreads = allThreads;
     allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
     applyCurrentView();
-    if (currentThread && set.has(currentThread.thread_id)) exitThread();
     showToast("Snoozed until " + snoozeWhenText(when), "success",
       { label: "Undo", onClick: function () { doUnsnooze(ids); } });
     postJSON("/api/snooze", { thread_ids: ids, until: when.toISOString() }).then(function () {
+      // Leave the open conversation only once the snooze has taken, so a refusal leaves it open, not lost.
+      if (currentThread && set.has(currentThread.thread_id)) exitThread();
       loadFolders();
     }).catch(function (err) {
       console.warn("Bento: snooze failed", err);
