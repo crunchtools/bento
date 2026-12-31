@@ -17,7 +17,7 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
 // do nothing, and ``status`` is how it answers one (0: it can't be reached). Gmail refuses every list request after
 // ``readsUntil``. ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [] }) {
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [], postThrows = "" }) {
   const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [] };
   const messageRow = (m) => {
     const row = new Array(56).fill(null);
@@ -87,14 +87,22 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   const look = (none) => (selector) => { if (/Send|button|Message Body|editable/.test(selector)) page.touched += 1; return none; };
   const document = { hidden: true, addEventListener() {}, querySelector: look(null), querySelectorAll: look([]), title: "" };
   const context = vm.createContext({
-    console, URL, document, XMLHttpRequest: XHR, setTimeout, clearTimeout, BigInt, crypto,
+    console, URL, document, XMLHttpRequest: XHR, clearTimeout, BigInt, crypto,
+    // gm()'s 30 s fallback timer is cleared on reply; unref it so a test that rejects gm (and never replies)
+    // doesn't keep the runner alive for 30 s on a dangling handle.
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; },
     location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", pathname: "/mail/u/0/", hash: "#inbox" },
     addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
     removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
     chrome: { runtime: { lastError: null, sendMessage: (message) => page.told.push(plain(message)), onMessage: { addListener: (fn) => page.listeners.push(fn) } } },
   });
   context.window = context;
-  context.postMessage = (data) => setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
+  context.postMessage = (data) => {
+    // Simulate a window.postMessage failure for one gm-req kind, so gm()'s executor throws and its promise
+    // rejects -- the only way to exercise a rejected gm() request (gatehouse #135).
+    if (postThrows && data && data.bento === "gm-req" && data.kind === postThrows) throw new Error("postMessage failed");
+    setImmediate(() => heard.slice().forEach((fn) => fn({ source: vm.runInContext("window", context), data: plain(data) })));
+  };
   // ``rows`` is the drawn list, [{hex, thread, subject, unread, chips}]; page.scrape() reads it as Bento does.
   const rowNode = (r) => ({
     subject: r.subject,
@@ -553,4 +561,13 @@ test("a Gmail react dry-run reads the TARGET message's affordance, not the whole
   const onSibling = gmailPage({ mail: conversation("^i"), find: () => true, reactable: [M2] });
   const no = await onSibling.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄", dry_run: true } });
   assert.deepEqual([no.ok, onSibling.posts.length], [false, 0]);
+});
+
+test("a rejected Gmail react request answers retryable, not silently dropped (a2850 S21)", async () => {
+  // gm() rejects only if its executor throws (here postMessage fails). The react handler's rejection path must
+  // still answer -- retryably, like a status-0 reply -- rather than leave the sendResponse hanging (#135).
+  const page = gmailPage({ mail: conversation("^i"), find: () => true, postThrows: "react" });
+  const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
+  assert.deepEqual([r.ok, r.retry], [false, true]);
+  assert.equal(page.posts.length, 0); // nothing reached the network
 });

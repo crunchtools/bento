@@ -594,16 +594,28 @@ def _reaction_count(entry: dict[str, object]) -> int:
         return 1
 
 
-#: One emoji grapheme: a base pictograph, optional variation selector / skin-tone modifiers, and any
-#: ZWJ-joined continuations (so 👍, ❤️, 👍🏽 and 👨‍💻 all match). Built from ranges because src/ is read-only
-#: and cannot pull a PyPI emoji package. Conservative: a pair of regional indicators (a flag) or a keycap is
-#: not matched, so those fail closed rather than queue an ambiguous reaction.
-_EMOJI_BASE = "\U0001f000-\U0001faff☀-➿⌀-⏿⬀-⯿←-⇿"
-_EMOJI_MOD = "️︎\U0001f3fb-\U0001f3ff"  # variation selectors + skin-tone modifiers
-_ZWJ = "‍"
-_SINGLE_EMOJI_RE = re.compile(
-    "[" + _EMOJI_BASE + "][" + _EMOJI_MOD + "]*(?:" + _ZWJ + "[" + _EMOJI_BASE + "][" + _EMOJI_MOD + "]*)*"
+#: Two classes of emoji, so a plain arrow or symbol can't pass as a reaction (gatehouse #135):
+#:   * default-presentation emoji (Emoji_Presentation=Yes) -- the supplementary pictograph block and the
+#:     specific BMP code points Unicode renders as emoji by default -- match on their own;
+#:   * text-default symbols that only become emoji with an explicit VS16 (U+FE0F) -- arrows, dingbats,
+#:     technical and misc symbols -- match ONLY when that selector follows, so a bare "→" or "☀" is rejected.
+#: Built from ranges because src/ is read-only and cannot pull a PyPI emoji package. Conservative: a flag
+#: (a pair of regional indicators) or a keycap is not matched, so those fail closed rather than queue an
+#: ambiguous reaction.
+_EMOJI_PRES = (
+    "\U0001f000-\U0001faff"
+    "⌚⌛⏩-⏬⏰⏳◽◾☔☕♈-♓♿⚓⚡"
+    "⚪⚫⚽⚾⛄⛅⛎⛔⛪⛲⛳⛵⛺⛽✅"
+    "✊✋✨❌❎❓-❕❗➕-➗➰➿⬛⬜⭐⭕"
 )
+_EMOJI_TEXT = "←-⇿⌀-⏿☀-➿⬀-⯿"  # text default: emoji only with a VS16
+_SKIN = "\U0001f3fb-\U0001f3ff"  # skin-tone modifiers
+_VS16 = "️"  # the emoji variation selector
+_ZWJ = "‍"
+#: One emoji atom: a default-presentation emoji (optional skin tone, optional VS16), or a text-default symbol
+#: made emoji by a required VS16. A grapheme is one atom plus any ZWJ-joined atoms (👨‍💻).
+_EMOJI_ATOM = "(?:[" + _EMOJI_PRES + "][" + _SKIN + "]?" + _VS16 + "?|[" + _EMOJI_TEXT + "]" + _VS16 + ")"
+_SINGLE_EMOJI_RE = re.compile(_EMOJI_ATOM + "(?:" + _ZWJ + _EMOJI_ATOM + ")*")
 
 
 def is_single_emoji(value: object) -> bool:
