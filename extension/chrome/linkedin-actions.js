@@ -183,6 +183,7 @@ function bentoLiFailures(tried, now) {
   }
 
   var LIST = ".msg-s-message-list";
+  var SPINMAIL = ".msg-spinmail-thread-presenter"; // how LinkedIn draws an InMail / Sponsored conversation
 
   // Everything that belongs to the chat around a message list: out as far as it goes before taking in the list of
   // conversations or another chat.
@@ -207,7 +208,18 @@ function bentoLiFailures(tried, now) {
       var drawnIn = page.bubbles(chat).map(function (b) { return page.conversationOf(b.urn); }).filter(Boolean);
       return drawnIn.length > 0 && drawnIn.every(function (c) { return c === cid; });
     }).filter(function (chat, i, them) { return them.indexOf(chat) === i; });
-    return panes.length === 1 ? panes[0] : null;
+    if (panes.length > 0) return panes.length === 1 ? panes[0] : null;
+    // No message list matched. An InMail / Sponsored conversation has none, and no event urns, so it can't be known
+    // by its messages: fall back to its one drawn sponsored-mail presenter, widened out to the nearest ancestor that
+    // holds this conversation's own actions button -- while no conversation-list row is in reach, so the control is
+    // this conversation's and never another person's from the list. openConvId() is already this cid (a2888).
+    var spinmail = all(document, SPINMAIL).filter(function (el) { return drawn(el) && !page.floating(el); });
+    if (spinmail.length !== 1) return null;
+    for (var up = spinmail[0]; up; up = up.parentElement) {
+      if (Bento.q(up, "li.msg-conversation-listitem")) return null;
+      if (Bento.q(up, "button.msg-thread-actions__control")) return up;
+    }
+    return null;
   }
 
   function showing(cid) {

@@ -206,7 +206,8 @@ async function openPage(quirks = {}) {
     const kids = [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), el("ul", {}, Object.keys(convs).filter((c) => !page.archived[c] && !page.unlisted[c]).map(row))];
     const drawn = page.pane || cid; // the pane can still show the conversation before
     const inside = [];
-    if (drawn && threads[drawn]) inside.push(Object.assign(el("div.msg-s-message-list", {}, drawnOf(drawn).map(bubble)), { scrollHeight: 900, scrollTop: 0, on: { scroll: () => scrolled(drawn, inside.find((e) => "scrollTop" in e).scrollTop) } }));
+    if (drawn && threads[drawn] && quirks.spinmail) inside.push(el("div.msg-spinmail-thread-presenter", {}, [])); // an InMail: no message list, no urns
+    else if (drawn && threads[drawn]) inside.push(Object.assign(el("div.msg-s-message-list", {}, drawnOf(drawn).map(bubble)), { scrollHeight: 900, scrollTop: 0, on: { scroll: () => scrolled(drawn, inside.find((e) => "scrollTop" in e).scrollTop) } }));
     inside.push(form, el("button.msg-thread-actions__control", { "aria-expanded": String(!!page.menuOpen) }, [], { click: () => { page.menuOpen = !page.menuOpen; page.menuFilled = !page.hidden; },
       transitionstart: (e) => { if (e.propertyName === "visibility" && e.bubbles && page.menuOpen) page.menuFilled = true; } }));
     if (page.menuOpen && page.menuFilled) inside.push(...menu());
@@ -780,6 +781,13 @@ test("a kind whose menu has no Delete is archived instead, and says so (a2888)",
   assert.match(r.error, /archived it instead/);
   assert.equal(page.archived["2-ann=="], true);
   assert.deepEqual(page.deleted, []); // there was no Delete to press, so nothing was deleted
+});
+
+test("an InMail drawn with no message list is still recognised as open and deleted (a2888)", async () => {
+  const page = await openPage({ spinmail: true }); // LinkedIn draws it in .msg-spinmail-thread-presenter
+  const r = await page.run(act("delete"));
+  assert.equal(r.ok, true); // showing() now finds the sponsored-mail pane, so the menu is driven
+  assert.deepEqual(page.deleted, ["2-ann=="]);
 });
 
 test("an archived conversation leaves Bento's inbox list and comes back when it is moved back", async () => {
