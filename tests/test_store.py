@@ -4637,3 +4637,76 @@ def test_linkedin_conversation_from_years_ago_that_linkedin_never_archived_comes
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
     assert _linkedin_is_in_inbox(store)
     assert [t.thread_id for t in store.list_threads(inbox_only=True)] == ["linkedin:c1"]
+
+
+# ---- account URL (spec 003 S4a) --------------------------------------------
+
+
+def test_account_url_migration_fills_fixed_and_leaves_gmail_slack_blank(tmp_path: Path) -> None:
+    # An old db whose accounts table predates the url column: opening a Store must ALTER it in and
+    # fill the single-URL drivers, leaving gmail and slack '' to learn their URL from a tab.
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'gmail',"
+        " address TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '',"
+        " color TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1)"
+    )
+    for kind, address in (
+        ("gmail", "you@example.com"),
+        ("slack", "T0123ABCD"),
+        ("messages", "messages"),
+        ("messenger", "messenger"),
+        ("linkedin", "linkedin"),
+    ):
+        conn.execute("INSERT INTO accounts (kind, address) VALUES (?, ?)", (kind, address))
+    conn.commit()
+    conn.close()
+
+    store = Store(path)
+    try:
+        columns = {r["name"] for r in store._conn.execute("PRAGMA table_info(accounts)")}
+        assert "url" in columns  # migrated in
+        urls = {a.kind: a.url for a in store.list_accounts()}
+        assert urls["messages"] == "https://messages.google.com/web/"
+        assert urls["messenger"] == "https://www.messenger.com/"
+        assert urls["linkedin"] == "https://www.linkedin.com/messaging/"
+        assert urls["gmail"] == ""  # learned from the first tab, not at migration
+        assert urls["slack"] == ""
+    finally:
+        store.close()
+    # Idempotent: reopening the same path must not fail on the already-present column.
+    Store(path).close()
+
+
+def test_upsert_account_sets_the_fixed_driver_url(store: Store) -> None:
+    store.upsert_account("messages", "messages")
+    store.upsert_account("gmail", "you@example.com")
+    assert store.get_account("messages").url == "https://messages.google.com/web/"
+    assert store.get_account("you@example.com").url == ""  # gmail learns it later
+
+
+def test_learn_account_url_writes_only_onto_a_blank(store: Store) -> None:
+    store.upsert_account("gmail", "you@example.com")
+    acct = store.get_account("you@example.com")
+    assert store.update_account(acct.id, status="approved", enabled=True) is not None
+
+    assert store.learn_account_url("you@example.com", "https://mail.google.com/mail/u/1/") is True
+    assert store.get_account("you@example.com").url == "https://mail.google.com/mail/u/1/"
+    # A second learn does not overwrite a URL already known.
+    assert store.learn_account_url("you@example.com", "https://mail.google.com/mail/u/9/") is False
+    assert store.get_account("you@example.com").url == "https://mail.google.com/mail/u/1/"
+    # A blank URL, an unknown address, or a fixed-URL account are all no-ops.
+    assert store.learn_account_url("you@example.com", "") is False
+    assert store.learn_account_url("nobody@example.com", "https://mail.google.com/mail/u/0/") is False
+    store.upsert_account("messages", "messages")
+    assert store.learn_account_url("messages", "https://messages.google.com/web/other") is False
+    assert store.get_account("messages").url == "https://messages.google.com/web/"
+
+
+def test_update_account_sets_url(store: Store) -> None:
+    store.upsert_account("gmail", "you@example.com")
+    acct = store.get_account("you@example.com")
+    updated = store.update_account(acct.id, url="https://mail.google.com/mail/u/0/")
+    assert updated is not None
+    assert updated.url == "https://mail.google.com/mail/u/0/"

@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
+
+from bento.store import ACCOUNT_URL_SPECS
 
 from ._constants import log
 from ._helpers import (
@@ -61,7 +64,7 @@ class SettingsMixin(_Base):
             return _json(404, {"error": "no such account"}, origin)
         return _json(200, {"deleted": account_id, "removed": removed}, origin)
 
-    def _account_update(self, raw_id: str, origin: str | None, body: bytes) -> Response:  # noqa: PLR0911 -- _account_update returns a distinct outcome per validation step
+    def _account_update(self, raw_id: str, origin: str | None, body: bytes) -> Response:  # noqa: C901, PLR0911 -- _account_update returns a distinct outcome per validation step
         try:
             account_id = int(raw_id)
         except ValueError:
@@ -79,6 +82,14 @@ class SettingsMixin(_Base):
         current = self._store.update_account(account_id)  # no-op update: fetch the row to read provider
         if current is None:
             return _json(404, {"error": "no such account"}, origin)
+        # A URL must match the account's driver pattern (spec 003 §4.2); '' clears it to unlearned.
+        # The pattern needs the account's kind, which _account_update_fields does not see, so it is
+        # checked here and the pattern is returned so the UI can show what a URL must look like.
+        new_url = fields.get("url")
+        if isinstance(new_url, str) and new_url:
+            pattern = ACCOUNT_URL_SPECS.get(current.kind, {}).get("pattern", "")
+            if not pattern or not re.match(pattern, new_url):
+                return _json(400, {"error": "url does not match the driver's pattern", "url_pattern": pattern}, origin)
         provider = _account_provider(current.address, settings)
         for field_name in ("summarizer_model", "drafter_model"):
             value = fields.get(field_name)

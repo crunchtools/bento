@@ -21,6 +21,7 @@ from bento.newsletter import (
     validate_memory_server,
 )
 from bento.store import (
+    ACCOUNT_URL_SPECS,
     Account,
     LabelRow,
     StoredMessage,
@@ -374,9 +375,17 @@ def _reply_recipients(message: StoredMessage, account: str, everyone: bool) -> d
 
 def _account_json(account: Account, settings: dict[str, object]) -> dict[str, object]:
     """One detected account for the Accounts API and the nav."""
+    url_spec = ACCOUNT_URL_SPECS.get(account.kind, {})
     return {
         "id": account.id,
         "kind": account.kind,
+        # ``driver`` is the public name for ``kind`` (spec 003 §3.3): the registered plugin this
+        # account reads through. ``url`` is the page it syncs from ('' until learned); the pattern a
+        # stored URL must match and an example of one are shown in Settings next to the field.
+        "driver": account.kind,
+        "url": account.url,
+        "url_pattern": url_spec.get("pattern", ""),
+        "url_example": url_spec.get("example", ""),
         "address": account.address,
         "display_name": account.display_name,
         "color": account.color,
@@ -425,9 +434,10 @@ class _AccountUpdateFields(TypedDict, total=False):
     status: str
     memory_server: object
     newsletter_enabled_at: str
+    url: str
 
 
-def _account_update_fields(parsed: dict[str, object]) -> tuple[_AccountUpdateFields, str | None]:  # noqa: C901, PLR0912, PLR0911 -- _account_update_fields validates each account PATCH key independently
+def _account_update_fields(parsed: dict[str, object]) -> tuple[_AccountUpdateFields, str | None]:  # noqa: C901, PLR0912, PLR0911, PLR0915 -- _account_update_fields validates each account PATCH key independently
     """Validate a PATCH /api/accounts body into keyword args for ``Store.update_account``, or
     return an error. Only the keys present are checked and passed through. An unknown key is a 400
     rather than silently ignored, so a client never reads a dropped field as accepted -- in
@@ -443,6 +453,7 @@ def _account_update_fields(parsed: dict[str, object]) -> tuple[_AccountUpdateFie
         "status",
         "memory_server",
         "newsletter_nuggets",
+        "url",
     }
     unknown = [k for k in parsed if k not in writable]
     if unknown:
@@ -480,6 +491,13 @@ def _account_update_fields(parsed: dict[str, object]) -> tuple[_AccountUpdateFie
         if value not in ("", "summary", "original"):
             return {}, "default_tab must be '', 'summary', or 'original'"
         fields["default_tab"] = value
+    if "url" in parsed:
+        value = parsed["url"]
+        # '' clears the URL back to unlearned; a non-empty value must match the driver's pattern, which
+        # needs the account's kind and so is checked in _account_update where the row has been loaded.
+        if not isinstance(value, str):
+            return {}, "url must be a string"
+        fields["url"] = value.strip()
     for model_field in ("summarizer_model", "drafter_model"):
         if model_field in parsed:
             value = parsed[model_field]

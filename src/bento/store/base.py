@@ -229,6 +229,21 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE accounts ADD COLUMN memory_server TEXT")
         if "newsletter_enabled_at" not in account_cols:
             self._conn.execute("ALTER TABLE accounts ADD COLUMN newsletter_enabled_at TEXT NOT NULL DEFAULT ''")
+        if "url" not in account_cols:
+            # The page each account syncs from, matched to a tab by URL (spec 003 §4.2). Single-URL
+            # drivers are filled at migration; gmail and slack stay '' and learn theirs from the first
+            # identifying tab (learn_account_url). Fixed URLs are the literals from ACCOUNT_URL_SPECS,
+            # kept inline so this migration is a stable snapshot that does not move with the constant.
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN url TEXT NOT NULL DEFAULT ''")
+            self._conn.execute(
+                "UPDATE accounts SET url = 'https://messages.google.com/web/' WHERE kind = 'messages' AND url = ''"
+            )
+            self._conn.execute(
+                "UPDATE accounts SET url = 'https://www.messenger.com/' WHERE kind = 'messenger' AND url = ''"
+            )
+            self._conn.execute(
+                "UPDATE accounts SET url = 'https://www.linkedin.com/messaging/' WHERE kind = 'linkedin' AND url = ''"
+            )
         nugget_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(newsletter_nuggets)")}
         nugget_additions = {
             "url": "ALTER TABLE newsletter_nuggets ADD COLUMN url TEXT NOT NULL DEFAULT ''",

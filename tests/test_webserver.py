@@ -3132,3 +3132,41 @@ def test_linkedin_conversation_archived_on_linkedin_leaves_the_inbox(app: BentoA
     assert told([], {"c1": "away"}) == []
     assert told([], ["not a map"]) == []
     assert told([], {"c1": "inbox"}) == ["linkedin:c1"]
+
+
+# ---- account URL (spec 003 S4a) --------------------------------------------
+
+
+def _gmail_account(app: BentoApp) -> dict:
+    data = json.loads(app.handle("GET", "/api/accounts", None, b"").body)
+    return next(a for a in data["accounts"] if a["address"] == "you@example.com")
+
+
+def test_account_json_carries_driver_url_and_pattern(app: BentoApp) -> None:
+    acct = _gmail_account(app)
+    assert acct["driver"] == "gmail"
+    assert acct["url"] == ""  # gmail learns its URL from a tab, not at creation
+    assert acct["url_pattern"].startswith("^https://mail")
+    assert acct["url_example"] == "https://mail.google.com/mail/u/0/"
+
+
+def test_patch_account_url_refuses_a_non_matching_url_with_the_pattern(app: BentoApp) -> None:
+    acct_id = _gmail_account(app)["id"]
+    body = json.dumps({"url": "https://evil.example.com/"}).encode()
+    r = app.handle("PATCH", f"/api/accounts/{acct_id}", None, body)
+    assert r.status == 400
+    assert json.loads(r.body)["url_pattern"].startswith("^https://mail")
+    # The refused value is not stored.
+    assert _gmail_account(app)["url"] == ""
+
+
+def test_patch_account_url_accepts_a_matching_url_and_an_empty_clear(app: BentoApp) -> None:
+    acct_id = _gmail_account(app)["id"]
+    body = json.dumps({"url": "https://mail.google.com/mail/u/0/"}).encode()
+    r = app.handle("PATCH", f"/api/accounts/{acct_id}", None, body)
+    assert r.status == 200
+    assert json.loads(r.body)["url"] == "https://mail.google.com/mail/u/0/"
+    # '' clears it back to unlearned.
+    r2 = app.handle("PATCH", f"/api/accounts/{acct_id}", None, json.dumps({"url": ""}).encode())
+    assert r2.status == 200
+    assert json.loads(r2.body)["url"] == ""
