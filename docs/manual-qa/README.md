@@ -12,6 +12,17 @@ There is one checklist per driver, 25 cases each (24 for Messenger):
 | Messenger | [messenger.md](messenger.md) | `MS-01` to `MS-25`, without `MS-21` |
 | LinkedIn | [linkedin.md](linkedin.md) | `LI-01` to `LI-25` |
 
+## Action tags
+
+Every case carries one `**Action:**` line naming the catalogue action it proves, so a platform's coverage can be scored per tier and a declared capability with no case to prove it is caught.
+
+The catalogue is the capability tiers from the source-plugin contract:
+
+- **Basic:** `read`, `mark_read`, `mark_unread`, `archive`, `unarchive`, `label`, `new_message`, `reply`, `react`, `open_attachments`
+- **Enhanced:** `spam`, `delete`, `mute`, `snooze`, `edit_unsend`, `send_attachments`
+
+A few cases prove no single catalogue action — they check that the source app opens, that controls are greyed honestly, or that nothing private is logged. Those carry `**Action:** none` and are left out of the per-tier score.
+
 ## When it runs
 
 Run all the checklists on every **major or minor** version bump of Bento (0.3 to 0.4, or 0.x to 1.0), against the build being released. It doesn't run on patch releases, and it isn't a nightly job.
@@ -71,6 +82,14 @@ Each case has a weight: core 5, important 3, edge 1.
     score = weight of passed cases / weight of passed and failed cases
 
 Cases marked n/a don't count either way. **Any core failure means the driver isn't done, whatever the score.**
+
+### Basic and Enhanced coverage
+
+On top of the weighted score, each platform gets a **Basic %** and an **Enhanced %** from the action tags:
+
+    tier % = weight of passed cases / weight of passed and failed cases, over cases whose action the driver declares native or bento in that tier
+
+Cases for an action the driver declares n/a are left out, and so are `none`-tagged cases. The weighted score above still stands. The launch bar is **100% Basic on all five platforms**; Enhanced is measured, not required.
 
 ## How to report
 
