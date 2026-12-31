@@ -3260,6 +3260,25 @@ def test_sync_delta_tombstones_archived_and_trashed_threads(store: Store) -> Non
     assert set(tomb) == {archived, trashed}
 
 
+def test_sync_delta_reports_read_and_star_flips(store: Store) -> None:
+    # A flag flip must bump the thread's change instant so another open client re-fetches and sees it.
+    # Before this, read/unread wrote only the flag and star/unstar only the label, so neither advanced
+    # the feed and a second device stayed stale (issue #121, flag flips travel).
+    accounts = ["you@example.com"]
+    tid = _inbox(store, "T1")
+    for action in ("read", "unread", "star", "unstar"):
+        # Back-date the thread so the baseline is strictly before the flip (as the snooze case does),
+        # then the change instant must advance past it for the flip to show on the feed.
+        since = (datetime.now(UTC) - timedelta(seconds=30)).replace(microsecond=0).isoformat()
+        store._conn.execute("UPDATE messages SET inbox_changed_at = ?, ts_utc = ?", (since, since))
+        store._conn.commit()  # close the raw write tx, or perform_action's BEGIN IMMEDIATE collides
+        assert store.sync_delta(since, accounts) == ([], [], since)  # caught up before the flip
+        store.perform_action(action, tid)
+        up, tomb, after = store.sync_delta(since, accounts)
+        assert [t.thread_id for t in up] == [tid] and tomb == []
+        assert after > since
+
+
 def test_sync_delta_reports_a_thread_whose_snooze_ran_out_once(store: Store) -> None:
     accounts = ["you@example.com"]
     tid = _inbox(store, "T1")
