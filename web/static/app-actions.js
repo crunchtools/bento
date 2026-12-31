@@ -345,7 +345,9 @@
     // main refreshed folder counts after star only). saveAction never rejects, so the action count the
     // sidebar shows now follows every archive/trash/read/star, not just stars -- which subsumes a2875's
     // star-only refresh (the Starred badge and folder counts, with no optimistic update, still track).
-    p.saved.then(function () { if (typeof loadFolders === "function") loadFolders(); });
+    // The catch keeps the chain from ever surfacing an unhandled rejection (a2875, gatehouse r5111912213).
+    p.saved.then(function () { if (typeof loadFolders === "function") loadFolders(); })
+      .catch(function (err) { console.warn("Bento: refreshing folder counts failed", err); });
   }
 
   // ---- Keyboard shortcuts (Gmail's set; on by default) ------------------------
