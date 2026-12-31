@@ -41,6 +41,14 @@ test("manifest content_scripts cover every supported source host", () => {
   }
 });
 
+test("manifest asks for the debugger permission the Messages Send click needs (a2877)", () => {
+  const m = manifest();
+  assert.ok(
+    (m.permissions || []).includes("debugger"),
+    `manifest.permissions must include "debugger" for the trusted Google Messages Send click (have: ${(m.permissions || []).join(", ")})`
+  );
+});
+
 test("manifest registers the background service worker", () => {
   const m = manifest();
   assert.ok(m.background, "manifest has no background section");

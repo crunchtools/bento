@@ -2000,15 +2000,72 @@ function bringForward(tabId) {
   });
 }
 
-// Have the open Google Messages tab put a text in the right conversation's box, then bring that tab forward for
-// Scott to press Send: the page takes that press only from a person, so Bento never makes it (a2819). No tab is
-// opened for it (#46). Returns null while it waits for him (the tab reports the outcome later, below), or why it
-// couldn't be prepared. Longer than the tab's own worst case, so a timeout means the tab died on the way.
+// The CDP version Bento speaks when it attaches to click Send (a2877).
+const MESSAGES_DEBUGGER_PROTOCOL = "1.3";
+
+// chrome.debugger, promisified: attach rejects on refusal (DevTools already open, policy, another client), detach
+// never rejects (a best-effort cleanup that must run on every path), and a command rejects on a protocol error.
+function attachDebugger(target) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.attach(target, MESSAGES_DEBUGGER_PROTOCOL, () => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message || "debugger attach failed")); else resolve();
+    });
+  });
+}
+function detachDebugger(target) {
+  return new Promise((resolve) => {
+    chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
+  });
+}
+function debuggerCommand(target, method, params) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand(target, method, params, (result) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message || (method + " failed"))); else resolve(result);
+    });
+  });
+}
+
+// Click the Google Messages Send button with a TRUSTED pointer -- the one thing the page takes only from a real
+// one (a2819/a2877). chrome.debugger attaches to the tab Scott already has open, ONLY for this click, and detaches
+// at once on every path (#46: the tab is never opened, reloaded or focused). Resolves {pressed:true}, or
+// {pressed:false, why} when the click couldn't be delivered -- the tab's own awaitPress still reports what became
+// of the text (sent / maybe_sent), and the caller falls back to Scott's own press.
+async function clickSendInMessages(tabId, point) {
+  if (!point || typeof point.x !== "number" || typeof point.y !== "number") {
+    return { pressed: false, why: "Bento couldn't find the Send button in Google Messages" };
+  }
+  const target = { tabId };
+  try {
+    await attachDebugger(target);
+  } catch (err) {
+    return { pressed: false, why: "Bento couldn't reach Google Messages to press Send (" + err.message + ")" };
+  }
+  try {
+    const at = { x: point.x, y: point.y, button: "left" };
+    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mouseMoved", buttons: 0 }, at));
+    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mousePressed", buttons: 1, clickCount: 1 }, at));
+    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mouseReleased", buttons: 0, clickCount: 1 }, at));
+    return { pressed: true };
+  } catch (err) {
+    return { pressed: false, why: "Google Messages didn't take the Send click (" + err.message + ")" };
+  } finally {
+    await detachDebugger(target); // detach at once, whether the click landed or threw
+  }
+}
+
+// Have the open Google Messages tab put a text in the right conversation's box, then press Send ourselves with a
+// trusted debugger click (a2877): no human, no focus stolen, no tab opened or reloaded (#46). Returns null once the
+// words are in and the click is sent -- the tab reports what became of it later (below), via awaitPress. If Bento
+// can't click it (DevTools open, attach refused), the tab is brought forward so Scott can press it himself, and the
+// same awaitPress reports the outcome -- so there is never a double report. A non-null return is a prepare failure,
+// before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab();
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
-  // The words may be in the box by then, with him free to press Send.
+  // The words may be in the box by then, with the Send button's point to click.
   const unsure = { ok: false, maybe_sent: true, error: "no answer from Google Messages; check it before trying again" };
   const reply = await within(MESSAGES_PREPARE_TIMEOUT_MS, unsure, (done) => {
     chrome.tabs.sendMessage(tabId, { type: "BENTO_PREPARE_MESSAGES", draft: draft }, (answer) => {
@@ -2016,7 +2073,11 @@ async function prepareMessagesDraft(draft) {
     });
   });
   if (!reply.ok) return reply;
-  bringForward(tabId);
+  const clicked = await clickSendInMessages(tabId, reply.send);
+  if (!clicked.pressed) {
+    console.warn("Bento: couldn't click Send in Google Messages, leaving it for Scott", clicked.why);
+    bringForward(tabId); // can't press it ourselves: show him the tab he has, with the text ready
+  }
   return null;
 }
 
