@@ -4116,6 +4116,17 @@ def test_linkedin_send_must_name_an_existing_conversation(store: Store) -> None:
     assert ok is not None and "refused" not in ok and ok["state"] == "queued"
 
 
+def test_slack_send_must_name_its_conversation(store: Store) -> None:
+    # With no conversation or thread on the draft, the extension has nothing to check the open Slack page
+    # against and would post wherever Slack is open, so the single send path refuses it (Dec 31 live QE).
+    draft = store.create_draft(account="E1", source="slack", kind="compose", thread_id="", body="hi")
+    refused = store.send_draft(draft["id"], store.arm_draft(draft["id"]) or "")
+    assert refused is not None and "refused" in refused
+    into = store.create_draft(account="E1", source="slack", kind="reply", thread_id="slack:E1:C1", slack_channel="C1")
+    ok = store.send_draft(into["id"], store.arm_draft(into["id"]) or "")
+    assert ok is not None and "refused" not in ok and ok["state"] == "queued"
+
+
 # item 2 -- react
 def test_linkedin_reactions_set() -> None:
     from bento.models import LINKEDIN_REACTIONS
