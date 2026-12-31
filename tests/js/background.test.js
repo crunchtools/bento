@@ -1086,6 +1086,76 @@ test("requestScrape maps each open tab to its driver and injects that driver's s
   tabs.forEach((tab) => assert.deepEqual(put[tab.id], BENTO_DRIVERS[tab.on].scripts, tab.on));
 });
 
+test("drainSearches runs a Gmail account's phrase search in its tab and ingests the hits (a2848 S19)", async () => {
+  const worker = loadWorker([{ id: 7 }], { 7: { account: "scott@example.com", session: true } });
+  const posted = [];
+  const reports = [];
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_WHOAMI") return cb({ account: "scott@example.com", session: true });
+    if (message.type === "BENTO_SEARCH") return cb({ rows: [{ source_message_id: "m1" }, { source_message_id: "m2" }] });
+    return cb && cb();
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["scott@example.com"] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "quarterly plan" }] }) };
+    if (path.startsWith("/api/ingest")) { posted.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    if (path.startsWith("/api/search/report")) { reports.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(
+    [posted[0].account, posted[0].source, posted[0].view, posted[0].messages.length],
+    ["scott@example.com", "gmail", "search", 2] // ingested as a normal batch, under the search view
+  );
+  assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], ["scott@example.com", 2, true]);
+});
+
+test("drainSearches runs a Slack workspace's phrase search in its tab and ingests the hits (a2848 S19)", async () => {
+  // Slack uses a different tab resolver and a URL-shaped account than Gmail, so cover its route too.
+  const account = "https://app.slack.com/client/T0ACME/";
+  const worker = loadWorker([{ id: 9, url: account + "C123" }], {});
+  const posted = [];
+  const reports = [];
+  let searchedTab;
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_SEARCH") { searchedTab = id; return cb({ rows: [{ source_message_id: "s1" }] }); }
+    return cb && cb();
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: [account] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "budget" }] }) };
+    if (path.startsWith("/api/ingest")) { posted.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    if (path.startsWith("/api/search/report")) { reports.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(
+    [posted[0].account, posted[0].source, posted[0].view, posted[0].messages.length],
+    [account, "slack", "search", 1] // the Slack tab ran it; ingested under the search view with the slack source
+  );
+  assert.equal(searchedTab, 9); // the search went to the Slack tab, not some other
+  assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], [account, 1, true]);
+});
+
+test("drainSearches reports a source that cannot search, touching no tab and ingesting nothing (a2848 S19)", async () => {
+  const worker = loadWorker([], {});
+  const reports = [];
+  let messaged = 0;
+  worker.chrome.tabs.sendMessage = (_id, _message, cb) => { messaged += 1; return cb && cb(); };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["messenger"] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "dinner plans" }] }) };
+    if (path.startsWith("/api/ingest")) return assert.fail("a source with no search must not ingest");
+    if (path.startsWith("/api/search/report")) { reports.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], ["messenger", 0, true]);
+  assert.equal(messaged, 0); // messenger's driver has search:null, so no tab is ever messaged
+});
+
 test("Slack mark: a tab open since before an update gets its script back", async () => {
   const marks = [];
   let looks = 0;

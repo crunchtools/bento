@@ -26,6 +26,11 @@
 // accountUrlOf    reduces a tab URL to the account URL it belongs to, carrying no conversation or thread
 //                 path (constitution P1, P2): Gmail to its mailbox (and popout), Slack to its workspace,
 //                 the fixed chat sources to their one messaging page.
+// search          how a phrase search of the service's own history reaches this source, or null when the
+//                 source has no web message-search: `{ message }` names the content-script message the
+//                 worker sends to the tab to run the search. Gmail and Slack reach their own server search;
+//                 Google Messages, Messenger and LinkedIn have none today, so the UI says "search not
+//                 available here" from `search === null` alone -- never a per-source branch.
 
 // Gmail: the mailbox (/mail/u/N) and, separately, a popped-out window (/mail/u/N/d/<id>) each name their
 // own tab group, exactly as the keep-awake pass has always grouped them; the #view fragment is dropped.
@@ -54,6 +59,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 1, reloadFrozen: false, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
+    search: { message: "BENTO_SEARCH" },
   },
   slack: {
     match: "https://app.slack.com/*",
@@ -65,6 +71,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 3, reloadFrozen: true, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
+    search: { message: "BENTO_SEARCH" },
   },
   messages: {
     match: "https://messages.google.com/*",
@@ -75,6 +82,7 @@ const BENTO_DRIVERS = {
     accountUrlOf: () => "https://messages.google.com/web/",
     wake: { tries: 0, reloadFrozen: false, reattachOnly: true, keepRunning: false, openTab: false },
     reloadOnUpdate: false,
+    search: null,
   },
   messenger: {
     match: "https://www.messenger.com/*",
@@ -86,6 +94,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 3, reloadFrozen: false, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
+    search: null,
   },
   linkedin: {
     match: "https://www.linkedin.com/messaging/*",
@@ -97,6 +106,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 3, reloadFrozen: false, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
+    search: null,
   },
 };
 
@@ -110,6 +120,21 @@ function bentoDriverForUrl(url) {
   return null;
 }
 
+// The driver id an account belongs to, from the table: a fixed-account driver by name, otherwise the
+// "address" driver (Gmail, accounts carry an @) or the "url" driver (Slack, a workspace id). This is the
+// pre-URL-matching resolver; S5 refines address-vs-url to the account's stored URL.
+function bentoDriverIdForAccount(account) {
+  for (const id of Object.keys(BENTO_DRIVERS)) {
+    if (BENTO_DRIVERS[id].fixedAccount === account) return id;
+  }
+  const kind = String(account || "").indexOf("@") >= 0 ? "address" : "url";
+  return Object.keys(BENTO_DRIVERS).find((id) => BENTO_DRIVERS[id].account === kind) || null;
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { BENTO_DRIVERS: BENTO_DRIVERS, driverForUrl: bentoDriverForUrl };
+  module.exports = {
+    BENTO_DRIVERS: BENTO_DRIVERS,
+    driverForUrl: bentoDriverForUrl,
+    driverIdForAccount: bentoDriverIdForAccount,
+  };
 }

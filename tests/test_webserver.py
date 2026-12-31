@@ -3467,3 +3467,55 @@ def test_a_resolved_slack_compose_gets_its_channel_like_a_reply(app: BentoApp) -
     assert r.status == 200
     draft = json.loads(r.body)
     assert draft["slack_channel"] == "D0ALEX"  # set from the resolved thread_id, exactly as a reply
+
+
+# ---- platform search (S19) -------------------------------------------------
+
+
+def test_search_submit_lists_the_account_and_hands_the_query_out_once(app: BentoApp) -> None:
+    # POST a search, and the account shows as pending; GET /pending returns the query and marks it handed
+    # out, so a second GET for that account comes back empty (never run twice).
+    body = json.dumps({"account": "a@example.com", "query": "quarterly plan"}).encode()
+    r = app.handle("POST", "/api/search", None, body)
+    assert r.status == 200
+    assert json.loads(r.body) == {"queued": True}
+
+    accounts = json.loads(app.handle("GET", "/api/search/pending-accounts", None, b"").body)
+    assert accounts == {"accounts": ["a@example.com"]}
+
+    first = json.loads(app.handle("GET", "/api/search/pending?account=a@example.com", None, b"").body)
+    assert first == {"searches": [{"query": "quarterly plan"}]}
+    # Handed out once: a second pull is empty, and the account no longer lists as pending.
+    second = json.loads(app.handle("GET", "/api/search/pending?account=a@example.com", None, b"").body)
+    assert second == {"searches": []}
+    assert json.loads(app.handle("GET", "/api/search/pending-accounts", None, b"").body) == {"accounts": []}
+
+
+def test_search_submit_rejects_empty_query_or_account(app: BentoApp) -> None:
+    blank_query = json.dumps({"account": "a@example.com", "query": "  "}).encode()
+    assert app.handle("POST", "/api/search", None, blank_query).status == 400
+    blank_account = json.dumps({"account": "", "query": "quarterly plan"}).encode()
+    assert app.handle("POST", "/api/search", None, blank_account).status == 400
+
+
+def test_search_report_is_accepted(app: BentoApp) -> None:
+    body = json.dumps({"account": "a@example.com", "query": "quarterly plan", "found": 0, "done": False}).encode()
+    r = app.handle("POST", "/api/search/report", None, body)
+    assert r.status == 200
+    assert json.loads(r.body) == {"ok": True}
+
+
+def test_search_submit_bounds_the_pending_park(app: BentoApp) -> None:
+    # A worker that never polls must not let the park grow without limit: past the per-account cap a new
+    # phrase is refused (queued False) rather than evicting a waiting one, and an over-long query is 400.
+    from bento.webserver._search import _MAX_PENDING_PER_ACCOUNT, _MAX_QUERY_LEN
+
+    def submit(account: str, query: str) -> webserver.Response:
+        return app.handle("POST", "/api/search", None, json.dumps({"account": account, "query": query}).encode())
+
+    for i in range(_MAX_PENDING_PER_ACCOUNT):
+        assert json.loads(submit("a@example.com", f"phrase {i}").body) == {"queued": True}
+    assert json.loads(submit("a@example.com", "one too many").body) == {"queued": False}
+    # A phrase already parked is not a new one, so re-submitting it is still accepted.
+    assert json.loads(submit("a@example.com", "phrase 0").body) == {"queued": True}
+    assert submit("b@example.com", "x" * (_MAX_QUERY_LEN + 1)).status == 400
