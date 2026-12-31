@@ -1553,13 +1553,29 @@ a.bento-msg__media:hover .bento-msg__media-label { text-decoration: underline; }
 }
 .bento-images-bar__text { color: var(--pf-t--global--text--color--subtle, #4d4d4d); }
 
-/* Emoji reaction pills under a message (Slack reactions, Gmail reaction parts). */
+/* The reactions on a message: one cluster hanging off the card's bottom-right corner, over the divider
+   (Messenger's placement). A tap opens who reacted above it. */
+.bento-msg.has-reactions { position: relative; padding-block-end: 1.1rem; }
 .bento-msg__reactions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  margin-block-start: 0.5rem;
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-end: 0.75rem;
+  transform: translateY(50%);
+  z-index: 1;
 }
+.bento-reactdetail.bento-overflow__menu {
+  inset-block-start: auto;
+  inset-block-end: calc(100% + 0.25rem);
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  min-width: 11rem;
+  max-width: min(20rem, 80vw);
+  padding: 0.35rem 0.6rem;
+}
+.bento-reactdetail__row { display: flex; gap: 0.5rem; align-items: baseline; padding-block: 0.2rem; }
+.bento-reactdetail__emoji { font-size: 1.05rem; }
+.bento-reactdetail__who { overflow-wrap: anywhere; }
+.bento-msg { -webkit-touch-callout: none; }
 /* A quoted reply reference above a Messenger reply (a2795 #19). */
 .bento-msg__replyquote {
   margin-block-end: 0.35rem;
@@ -1575,16 +1591,21 @@ a.bento-msg__media:hover .bento-msg__media-label { text-decoration: underline; }
   overflow: hidden;
 }
 .bento-reaction {
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  box-shadow: 0 1px 2px rgba(3, 3, 3, 0.15);
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
   padding: 0.1rem 0.45rem;
   border: 1px solid var(--pf-t--global--border--color--default, #d2d2d2);
   border-radius: 999px;
-  background: var(--pf-t--global--background--color--secondary--default, #f2f2f2);
+  background: var(--pf-t--global--background--color--primary--default, #fff);
   font-size: 0.85rem;
   line-height: 1.4;
 }
+.bento-reaction.is-mine { border-color: var(--pf-t--global--border--color--clicked, #0066cc); }
 .bento-reaction__emoji { font-size: 0.95rem; }
 .bento-reaction__count { color: var(--pf-t--global--text--color--subtle, #6a6e73); font-size: 0.75rem; }
 
