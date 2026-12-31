@@ -102,10 +102,14 @@ def test_a_slack_send_into_a_conversation_queues(store: Store) -> None:
 
 def test_a_linkedin_send_without_a_conversation_is_refused(store: Store) -> None:
     d = store.create_draft(account="", source="linkedin", kind="compose", body="hi")
-    assert _armed_send(store, d) == {"refused": "a LinkedIn message must go into an existing conversation"}
+    assert _armed_send(store, d) == {
+        "refused": "a LinkedIn message must go into an existing conversation, or to a person you picked"
+    }
     # A derived thread is not a real, locatable conversation either.
     derived = store.create_draft(account="", source="linkedin", kind="reply", thread_id="linkedin:derived:x", body="hi")
-    assert _armed_send(store, derived) == {"refused": "a LinkedIn message must go into an existing conversation"}
+    assert _armed_send(store, derived) == {
+        "refused": "a LinkedIn message must go into an existing conversation, or to a person you picked"
+    }
 
 
 def test_a_linkedin_send_into_a_conversation_queues(store: Store) -> None:

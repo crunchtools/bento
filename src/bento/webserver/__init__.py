@@ -46,6 +46,10 @@ Routes:
   GET  /api/recipients           ?source=&account=&q= -> {"recipients": [{name, thread_id}, ...]}:
                                  known conversations for a new-message picker on a chat source. An
                                  unknown source, or one with no picker, returns an empty list
+  POST /api/people               {account, name}: look a name up in the service's own people search,
+                                 for a source that declares picker_people_search
+  GET  /api/people               ?account=&name= -> {done, people: [{name, headline, connected,
+                                 thread_id}, ...], error}: what that search found
   POST /api/ingest               the browser extension pushes scraped messages here
   POST /api/diag                 the extension posts a privacy-safe diagnostics report (logged)
   GET  /api/messages-mirror/recent  ?account=<addr> (required; 400 if missing) ->
@@ -84,6 +88,7 @@ from ._dispatch import AppBase
 from ._extension import ExtensionMixin
 from ._helpers import Response
 from ._media import MediaMixin
+from ._people import PeopleMixin
 from ._search import SearchMixin
 from ._server import _BentoHTTPServer, _RequestHandler, _tls_context, serve
 from ._settings import SettingsMixin
@@ -96,6 +101,7 @@ class BentoApp(
     SyncMixin,
     ActionsMixin,
     SearchMixin,
+    PeopleMixin,
     ThreadsMixin,
     SettingsMixin,
     SourcesMixin,

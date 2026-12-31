@@ -4,6 +4,8 @@
 //   1. Something Scott just did in Bento: send or reply, react, archive, mark, mute, delete. The worker has
 //      already opened the right conversation in this tab; this file proves that, drives the page's OWN controls
 //      as a person would, and answers only with what the page then shows.
+//      Or, for a new message, looked a name up on LinkedIn's New message form, or opened that form on the one person
+//      he picked (a2869).
 //   2. The history walk: while he isn't using the tab, it opens a few conversations he has already read, slowly,
 //      so the page loads their messages and linkedin-content.js can file them. Never an unread one: opening it
 //      would tell the sender it was read. An archived one has no row to open it by, so the worker takes the tab to
@@ -239,8 +241,87 @@ function bentoLiFailures(tried, now) {
     return found.length === 1 ? found[0] : null;
   }
 
+  var BOX = "form.msg-form .msg-form__contenteditable[contenteditable='true']";
   function composer(cid) {
-    return only(cid, "form.msg-form .msg-form__contenteditable[contenteditable='true']");
+    return only(cid, BOX);
+  }
+
+  // ---- The New message form ----------------------------------------------------------------------------------
+  function drawnIn(root, selector) {
+    return all(root, selector).filter(function (el) { return drawn(el) && !page.floating(el); });
+  }
+
+  // LinkedIn's New message form, or null. (Its floating window has one too, never this.)
+  function newForm() {
+    var forms = drawnIn(document, ".msg-compose-container");
+    return forms.length === 1 ? forms[0] : null;
+  }
+
+  // The New message form when it is addressed to this person and nobody else, or null: their id in the page's address,
+  // which is how the worker opened it, and one recipient drawn, under the name Scott picked. Without the drawn one the
+  // form can still show some other conversation, and what is typed there would go to that.
+  function addressedTo(person, name) {
+    var form = newForm();
+    if (!form || !name || new URLSearchParams(location.search).get("recipient") !== person) return null;
+    var picked = all(form, ".msg-connections-typeahead__added-recipients button.artdeco-pill--dismiss");
+    return picked.length === 1 && bentoLiLetters(label(picked[0])) === bentoLiLetters("Remove " + name) ? form : null;
+  }
+
+  // Where a message goes: how to tell it is still that place, its box, the messages drawn there, and the proof that
+  // one was sent. In a conversation, or to a person Scott picked who may have none yet.
+  function conversation(cid) {
+    return {
+      shown: function () { return showing(cid); },
+      box: function () { return composer(cid); },
+      drawn: function () { return bubblesOf(cid); },
+      // LinkedIn's own answer that it created this message here, or his bubble with it.
+      sent: function (letters, before, known) {
+        return page.created.some(function (m) { return m.n > before && m.letters === letters && m.cid === cid; })
+          || ownBubble(cid, letters, known);
+      }
+    };
+  }
+
+  function newMessage(person, name) {
+    return {
+      shown: function () { return !!addressedTo(person, name); },
+      box: function () {
+        var boxes = drawnIn(addressedTo(person, name), BOX);
+        return boxes.length === 1 ? boxes[0] : null;
+      },
+      drawn: function () { return page.bubbles(addressedTo(person, name) || newForm()); },
+      // Its conversation has no id until LinkedIn answers, or moves on to it.
+      sent: function (letters, before, known) {
+        return page.created.some(function (m) { return m.n > before && m.letters === letters; })
+          || (!!page.openConvId() && ownBubble(page.openConvId(), letters, known));
+      }
+    };
+  }
+
+  // Look a name up in LinkedIn's own people search, for Scott to pick from in Bento. Types the name, reads the answer
+  // the page gets, and clears it again: nobody is picked here. Never Enter, which would take the first one offered.
+  function findPeople(name) {
+    function field() {
+      var fields = drawnIn(newForm(), "input.msg-connections-typeahead__search-field");
+      return fields.length === 1 ? fields[0] : null;
+    }
+    function type(into, words) {
+      into.focus();
+      into.value = words;
+      into.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    var before = (page.peopleFound() || { n: 0 }).n;
+    return until(12 * 1000, field).then(function (into) {
+      if (!into) return fail("LinkedIn's New message form didn't open");
+      type(into, name);
+      return until(10 * 1000, function () {
+        var found = page.peopleFound();
+        return found && found.n > before && (!found.keyword || bentoLiLetters(found.keyword) === bentoLiLetters(name)) && found;
+      }).then(function (found) {
+        if (field()) type(field(), "");
+        return found ? { ok: true, retry: false, error: "", people: found.people } : fail("LinkedIn didn't answer the search");
+      });
+    });
   }
 
   // LinkedIn opened something else instead, and doesn't list this conversation: it is no longer there.
@@ -375,34 +456,36 @@ function bentoLiFailures(tried, now) {
     });
   }
 
-  // Send one message Scott wrote in Bento, into the conversation it names. (Never by looking a person up by name:
-  // many people share one, and LinkedIn's search offers strangers first.) A failure BEFORE Send is pressed leaves the box empty and nothing sent.
+  // Send one message Scott wrote in Bento, into the conversation it names or to the person he picked. (Never by looking
+  // a person up by name: many people share one, and LinkedIn's search offers strangers.) A failure BEFORE Send is pressed leaves the box empty and nothing sent.
   // AFTER it, nothing is claimed without proof, and nothing is tried twice: a second try could write someone twice.
   function send(draft) {
     var cid = bentoLiCidOf(draft.thread_id);
     var words = String(draft.body || "").trim();
     var letters = bentoLiLetters(words);
     if (!cid || !letters) return Promise.resolve(fail("there is nothing to send, or no conversation to send it to; not sent"));
+    var person = bentoLiPersonOf(cid);
+    var place = person ? newMessage(person, draft.to) : conversation(cid);
     var pressed = false;
     var ready = draft.reply_to_message_id ? quote(cid, draft.reply_to_message_id) : Promise.resolve("");
     return ready.then(function (trouble) {
       if (trouble) return fail(trouble);
-      return until(8 * 1000, function () { return composer(cid); }).then(function (box) {
+      return until(8 * 1000, place.box).then(function (box) {
         if (!box) return fail("LinkedIn has no message box in this conversation; not sent");
         return tellTyping(draft.id).then(function () {
           // All in one step with the typing: still this conversation, and nobody's words in the box.
-          if (!showing(cid) || composer(cid) !== box) return later("LinkedIn moved to another conversation");
+          if (!place.shown() || place.box() !== box) return later("LinkedIn moved to another conversation");
           if (Bento.text(box)) return later(BOX_IN_USE);
           var typed = typeInto(box, words);
           return wait(2 * STEP_MS).then(function () { return press(box, typed); });
         });
         function press(box, typed) {
           // Looked at again at the last moment: the right conversation, and exactly his words.
-          if (!showing(cid) || bentoLiLetters(Bento.text(box)) !== letters) {
+          if (!place.shown() || bentoLiLetters(Bento.text(box)) !== letters) {
             return fail(takeBack(box, typed) ? "LinkedIn didn't take the text; not sent"
               : "there were other words in LinkedIn's box, and Bento's may still be there too; not sent");
           }
-          var known = bubblesOf(cid).map(function (b) { return b.urn; });
+          var known = place.drawn().map(function (b) { return b.urn; });
           var before = page.createdCount();
           pressed = true;
           return pressSend(box, letters).then(function (went) {
@@ -411,7 +494,7 @@ function bentoLiFailures(tried, now) {
               return fail("LinkedIn's Send button isn't ready; not sent");
             }
             return until(SEND_CONFIRM_MS, function () {
-              return sentProof(cid, letters, before, known);
+              return place.sent(letters, before, known);
             }).then(function (proof) { return proof ? DONE : MAYBE_SENT; });
           });
         }
@@ -433,14 +516,12 @@ function bentoLiFailures(tried, now) {
     });
   }
 
-  // LinkedIn's own answer that it created this message, or his bubble with these words and a real message id
-  // (one still on its way carries a made-up id).
-  function sentProof(cid, letters, before, known) {
-    return page.created.some(function (m) { return m.n > before && m.letters === letters && m.cid === cid; })
-      || bubblesOf(cid).some(function (b) {
-        return b.own && known.indexOf(b.urn) < 0 && /msg_message:\(.+,2-/.test(b.urn)
-          && bentoLiLetters(Bento.text(Bento.q(b.item, ".msg-s-event-listitem__body"))) === letters;
-      });
+  // His bubble with these words and a real message id (one still on its way carries a made-up id), and not drawn before.
+  function ownBubble(cid, letters, known) {
+    return bubblesOf(cid).some(function (b) {
+      return b.own && known.indexOf(b.urn) < 0 && /msg_message:\(.+,2-/.test(b.urn)
+        && bentoLiLetters(Bento.text(Bento.q(b.item, ".msg-s-event-listitem__body"))) === letters;
+    });
   }
 
   // ---- Reactions ---------------------------------------------------------------------------------------------
@@ -630,6 +711,12 @@ function bentoLiFailures(tried, now) {
 
   // ---- What the worker asks ------------------------------------------------------------------------------------
   function run(job, cid) {
+    if (job.people) return findPeople(job.people);
+    if (job.draft && bentoLiPersonOf(cid)) {
+      if (addressedTo(bentoLiPersonOf(cid), job.draft.to)) return send(job.draft);
+      return fail(premiumOnly() ? "LinkedIn only lets you write to your connections without Premium; not sent"
+        : "LinkedIn didn't bring up the person you picked; not sent");
+    }
     if (!showing(cid)) {
       // It never came up, so nothing was done, and not finding it doesn't prove it was archived or deleted before.
       // If it may only be slow, an action is tried again.
@@ -647,9 +734,15 @@ function bentoLiFailures(tried, now) {
     return Promise.resolve(fail("LinkedIn has no such control"));
   }
 
+  // What LinkedIn shows instead of a box for someone Scott isn't connected to.
+  function premiumOnly() {
+    return drawnIn(newForm(), ".msg-premium-upsell-presenter").length > 0;
+  }
+
   // BENTO_LI_LOOK: which conversation is open, and whether the tab is free; ``wanted`` asks a history walk to stop.
   // ``touched`` is whether he has used the tab since it loaded, ``unread`` whether the conversation ``about`` is.
-  // BENTO_LI_RUN: do one job in it. Answers {ok, retry, error}, and ``touched`` when he used the tab meanwhile.
+  // BENTO_LI_RUN: do one job in it, {draft}, {action} or {people: a name to look up}. Answers {ok, retry, error}, with
+  // the ``people`` found, and ``touched`` when he used the tab meanwhile.
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || !Bento.alive()) return undefined;
     if (message.type === "BENTO_LI_LOOK") {
@@ -664,7 +757,7 @@ function bentoLiFailures(tried, now) {
     }
     if (message.type !== "BENTO_LI_RUN") return undefined;
     var job = message.job;
-    var cid = bentoLiCidOf((job.draft || job.action).thread_id);
+    var cid = bentoLiCidOf((job.draft || job.action || {}).thread_id);
     var trouble = busyWith();
     if (trouble) {
       sendResponse({ ok: false, retry: true, error: trouble });
@@ -672,7 +765,11 @@ function bentoLiFailures(tried, now) {
     }
     working = "job";
     var startedAt = Date.now();
-    until(12 * 1000, function () { return showing(cid); })
+    var person = job.draft && bentoLiPersonOf(cid);
+    until(12 * 1000, function () { // for the page to come to where the job is done
+      if (job.people) return !!newForm();
+      return person ? !!addressedTo(person, job.draft.to) || premiumOnly() : showing(cid);
+    })
       .then(function () { return run(job, cid); })
       .catch(function (err) {
         console.warn("Bento: LinkedIn action stopped", err.name);
@@ -904,6 +1001,11 @@ function bentoLiCidOf(threadId) {
   return String(threadId || "").replace(/^linkedin:/, "");
 }
 
+// The profile id when a thread id's "conversation" is a person Scott picked for a new message ("new:<id>"), else "".
+function bentoLiPersonOf(cid) {
+  return (/^new:([\w-]+)$/.exec(cid) || [])[1] || "";
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { menuChoice: bentoLiMenuChoice, sameEmoji: bentoLiSameEmoji, walkPlan: bentoLiWalkPlan, cidOf: bentoLiCidOf };
+  module.exports = { menuChoice: bentoLiMenuChoice, sameEmoji: bentoLiSameEmoji, walkPlan: bentoLiWalkPlan, cidOf: bentoLiCidOf, personOf: bentoLiPersonOf };
 }

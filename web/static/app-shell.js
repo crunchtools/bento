@@ -541,6 +541,7 @@
   // On a NEW message, changing From re-derives the mode (Messenger compose gets a contact picker, M03);
   // onEditorFromChange schedules the save itself, so it replaces the plain save for the From control.
   editorFrom.addEventListener("change", onEditorFromChange);
+  document.getElementById("editor-people-find").addEventListener("click", findPeople);
 
   pickerCreateForm.addEventListener("submit", function (e) {
     e.preventDefault();

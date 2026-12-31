@@ -135,6 +135,9 @@ const NO_TAB_ANSWER = "no response from tab";
 const SEARCH_PENDING_ACCOUNTS_PATH = "/api/search/pending-accounts";
 const SEARCH_PENDING_PATH = "/api/search/pending";
 const SEARCH_REPORT_PATH = "/api/search/report";
+// People search for a new message (LinkedIn): who the service finds for a name Scott typed, for him to pick from.
+const PEOPLE_PENDING_PATH = "/api/people/pending";
+const PEOPLE_REPORT_PATH = "/api/people/report";
 const SEARCH_TIMEOUT_MS = 60000; // a history search of the service can take a while; one per account at a time
 // Outbound sends: Bento queues a draft only after Scott's token-gated Send.
 const SENDS_PENDING_ACCOUNTS_PATH = "/api/sends/pending-accounts";
@@ -2137,6 +2140,8 @@ chrome.runtime.onMessage.addListener(function (message) {
 // to one tab only: if that one falls silent, no other gets it, since a message may already have gone. The tab is
 // taken to the conversation, linkedin-actions.js does the job there, and the tab goes back.
 const LINKEDIN_THREADS = "https://www.linkedin.com/messaging/thread/";
+const LINKEDIN_NEW = LINKEDIN_THREADS + "new/"; // its New message form
+const LINKEDIN_WRITE_TO = "https://www.linkedin.com/messaging/compose/?recipient="; // the same form, addressed to one person
 const LINKEDIN_LOAD_TIMEOUT_MS = 30 * 1000;
 const LINKEDIN_YIELD_MS = 20 * 1000; // how long the history walk may take to give the tab up
 const LINKEDIN_VISIT_MS = 3 * 60 * 1000; // how long a visit to an archived conversation may take before it is told to stop
@@ -2180,7 +2185,7 @@ async function findLinkedinTab(cid) {
   return best || null;
 }
 
-// Do one job, {draft} or {action}, in the LinkedIn tab, one at a time. Resolves {ok, retry, error}.
+// Do one job, {draft}, {action} or {people}, in the LinkedIn tab, one at a time. Resolves {ok, retry, error}.
 let linkedinTurn = Promise.resolve();
 let linkedinWaiting = 0; // jobs that haven't had their turn: a visit to an archived conversation gives way to them
 function onLinkedinTab(job) {
@@ -2203,7 +2208,9 @@ function maybeOnLinkedin(job, why) {
 }
 
 async function driveLinkedinTab(job) {
-  const cid = String((job.draft || job.action).thread_id || "").replace(/^linkedin:/, "");
+  const cid = String((job.draft || job.action || {}).thread_id || "").replace(/^linkedin:/, "");
+  const person = job.draft ? (/^new:([\w-]+)$/.exec(cid) || [])[1] : ""; // someone Scott picked for a new message
+  const form = job.people ? LINKEDIN_NEW : person ? LINKEDIN_WRITE_TO + encodeURIComponent(person) : "";
   const patience = Date.now() + LINKEDIN_YIELD_MS;
   let found = await findLinkedinTab(cid);
   while (found && found.look.busy && Date.now() < patience) {
@@ -2211,11 +2218,11 @@ async function driveLinkedinTab(job) {
     found = await findLinkedinTab(cid);
   }
   if (!found) return { ok: false, retry: true, error: "LinkedIn messaging isn't open in Chrome" };
-  if (!/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
+  if (!form && !/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
   if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
   const tabId = found.tab.id;
-  const moved = found.look.open !== cid;
-  if (moved) await openLinkedinThread(tabId, cid);
+  const moved = !!form || found.look.open !== cid;
+  if (moved) await openLinkedinPage(tabId, form || LINKEDIN_THREADS + cid + "/");
   if (job.draft) typedDrafts.delete(job.draft.id);
   const { resp, lost } = await messageTab(tabId, { type: "BENTO_LI_RUN", job: job }, LINKEDIN_JOB_TIMEOUT_MS);
   // A page load ends the script and loses the answer. An action is tried again, since it first looks whether it is
@@ -2231,13 +2238,14 @@ async function driveLinkedinTab(job) {
   }
   workerDiag("linkedin-job", { kind_send: job.draft ? 1 : 0, moved: moved ? 1 : 0, ok: answer.ok ? 1 : 0, retry: answer.retry ? 1 : 0 });
   // Back to where it was, unless Scott has used it meanwhile. (Archiving moves it on by itself.)
-  if (moved && !answer.touched && (job.action || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
+  // A new message leaves the tab on the conversation it started.
+  if (moved && !answer.touched && (job.action || form || (await tabUrl(tabId)).indexOf(cid) >= 0)) await navigateTab(tabId, found.tab.url, LINKEDIN_LOAD_TIMEOUT_MS);
   return answer;
 }
 
-// Load a conversation in a LinkedIn tab and wait for the script there to answer.
-async function openLinkedinThread(tabId, cid) {
-  const loaded = await navigateTab(tabId, LINKEDIN_THREADS + cid + "/", LINKEDIN_LOAD_TIMEOUT_MS);
+// Load a messaging page in a LinkedIn tab and wait for the script there to answer.
+async function openLinkedinPage(tabId, url) {
+  const loaded = await navigateTab(tabId, url, LINKEDIN_LOAD_TIMEOUT_MS);
   const until = Date.now() + PING_TIMEOUT_MS * 4;
   while (loaded && Date.now() < until && !(await messageTab(tabId, { type: "BENTO_LI_LOOK" }, PING_TIMEOUT_MS)).resp) await sleep(500);
 }
@@ -2258,7 +2266,7 @@ chrome.runtime.onMessage.addListener(function (message, sender) {
     const before = await look();
     if (!before || before.busy || before.front || linkedinWaiting) return;
     const home = await tabUrl(tabId);
-    await openLinkedinThread(tabId, cid);
+    await openLinkedinPage(tabId, LINKEDIN_THREADS + cid + "/");
     await messageTab(tabId, { type: "BENTO_LI_WALK", cid: cid, before: Date.now() + PING_TIMEOUT_MS }, PING_TIMEOUT_MS);
     const late = Date.now() + LINKEDIN_VISIT_MS;
     let now = await look();
@@ -2274,6 +2282,26 @@ chrome.runtime.onMessage.addListener(function (message, sender) {
   }).then(() => { linkedinVisiting = false; });
   return undefined;
 });
+
+// Look up the names Scott typed for a new message, and hand Bento who LinkedIn found. He is waiting for the answer, so
+// a search that can't be done now is answered with the reason, never held. Names go only to Bento and are never logged.
+async function drainPeople() {
+  return oneAtATime(drainPeopleOnce);
+}
+
+async function drainPeopleOnce() {
+  let searches = [];
+  try {
+    const res = await bentoFetch(PEOPLE_PENDING_PATH);
+    if (res.ok) searches = (await res.json()).searches || [];
+  } catch (err) {
+    return; // Bento is down; the next poke or alarm asks again
+  }
+  for (const { account, name } of searches) {
+    const r = account === LINKEDIN_ACCOUNT ? await onLinkedinTab({ people: name }) : { ok: false, error: "this account can't look people up" };
+    await postBestEffort(PEOPLE_REPORT_PATH, { account: account, name: name, people: r.people || [], error: r.ok ? "" : r.error });
+  }
+}
 
 // With no LinkedIn tab open nothing is fetched, so the actions stay queued in Bento until there is one.
 async function drainLinkedinActions() {
@@ -2795,6 +2823,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   drainActions();
   drainSends();
   drainSearches(); // a search Scott submitted arrives as this same poke-driven refresh
+  drainPeople();
   drainGmailDrafts();
   requestQuickSweep();
   sendResponse({ ok: true });
@@ -3034,6 +3063,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     drainActions();
     drainSends();
     drainSearches();            // catch a search whose poke-driven refresh was missed
+    drainPeople();
     drainGmailDrafts();
     drainBodies();              // fill real source for messages we only hold a shell for
   }

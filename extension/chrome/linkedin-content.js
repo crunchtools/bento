@@ -66,7 +66,7 @@ function bentoLiMediaId(sourceMessageId, index) {
 // ONLY to tell which conversation the page currently has open (the one DOM signal this source reads).
 function bentoLiConvIdFromHref(href) {
   var m = (href || "").match(/\/messaging\/thread\/([^/?#]+)/);
-  return m ? m[1].replace(/%3D/gi, "=") : "";
+  return m && m[1] !== "new" ? m[1].replace(/%3D/gi, "=") : ""; // "new" is the New message form
 }
 
 // The thread-id fragment out of a conversation URN. A conversation URN looks like
@@ -863,6 +863,23 @@ function bentoLiSearchHits(records, phrase, convById, cap) {
   return { rows: rows, truncated: truncated };
 }
 
+// The people in one answer of LinkedIn's search on its New message form, as {id, name, headline, connected}, in its
+// order. Group chats and Scott himself are left out. LinkedIn lets him write only to a connection ("Name • 1st");
+// for anyone else it offers Premium instead of a message box.
+function bentoLiParsePeople(json, selfId) {
+  var people = [];
+  bentoLiWalk(json, function (node) {
+    var shown = node.targetEntityViewModel;
+    if (!shown || node.type === "GROUP_THREADS") return;
+    var entity = shown.entity || {};
+    var id = bentoLiMemberIdFromUrn(entity["*profile"] || bentoLiOwnUrn(entity.profile));
+    var title = /^(.*?)(?:\s*\u2022\s*(\S+))?$/.exec(bentoLiTextOf(shown.title).replace(/\s+/g, " ").trim());
+    if (!id || id === selfId || !title[1] || people.some(function (p) { return p.id === id; })) return;
+    people.push({ id: id, name: title[1], headline: bentoLiTextOf(shown.subtitle), connected: title[2] === "1st" });
+  });
+  return people;
+}
+
 // The content-free "linkedin-scrape" diagnostic: counts and flags only, never a name, message text or URN.
 // ``observed`` counts the payloads of each kind heard so far; ``newerRows`` the conversations whose latest line
 // only the drawn list told, so a realtime stream that stops being heard shows. ``postsNamed`` of the shared ``posts``
@@ -992,7 +1009,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var placesTold = Object.create(null); // for bentoLiPlaceNews
   var selfId = "";
   var selfProven = false; // from the page itself, not the best guess
-  var observed = { conversations: 0, messages: 0, mailboxCounts: 0, realtime: 0, created: 0, marked: 0 };
+  var observed = { conversations: 0, messages: 0, mailboxCounts: 0, realtime: 0, created: 0, marked: 0, people: 0 };
+  var peopleFound = null; // {n, keyword, people} of the last people search LinkedIn answered, ``n`` counting them
   var parseFailures = 0;
   var keyDiagSent = false;
 
@@ -1081,11 +1099,13 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     try {
       json = JSON.parse(d.body);
       if (d.kind === "marked") hearChange(json);
+      if (d.kind === "people") peopleFound = { n: observed.people, keyword: json.keyword, people: bentoLiParsePeople(JSON.parse(json.answer), selfId) };
     } catch (err) {
       void err;
       parseFailures++;
       return;
     }
+    if (d.kind === "people") return; // nothing to file: only Bento's new message asks for it
     if (d.kind !== "marked") {
       if (!selfProven) {
         var sure = bentoLiSelfIdFromDistance(json);
@@ -1304,6 +1324,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     bubbles: bubbles,
     created: created,
     createdCount: function () { return createdCount; },
+    peopleFound: function () { return peopleFound; },
     accepted: accepted,
     changeCount: function () { return changeCount; },
     knows: function (cid) { return !!convNodes[cid]; },
@@ -1465,6 +1486,7 @@ if (typeof module !== "undefined" && module.exports) {
     messageRow: bentoLiMessageRow,
     textMatches: bentoLiTextMatches,
     searchHits: bentoLiSearchHits,
+    parsePeople: bentoLiParsePeople,
     row: bentoLiRow,
     scrapeDiag: bentoLiScrapeDiag,
     labelFits: bentoLiLabelFits,

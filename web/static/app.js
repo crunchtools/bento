@@ -640,10 +640,14 @@ function bentoSelfInitial(source, letter, identityName, address) {
 // thread_id and the extension runs the service's own New-message search; every other picker source (Slack,
 // Google Messages, LinkedIn) is refused with a "why" and the editor stays open, since a name there is not an
 // identity (no match) or is shared across people (a collapsed entry with no thread_id). Pure, DOM-free.
-function bentoPickerTarget(name, recipients, allowNew) {
+function bentoPickerTarget(name, recipients, allowNew, picked) {
   const want = String(name || "").trim().toLowerCase();
   // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
   if (!want) return { error: "Type who you want to message." };
+  // Where the search must be answered with a pick (``allowNew`` "pick", LinkedIn, a2869), ``picked`` is the person
+  // Scott chose, {name, thread_id}. It counts only while To still says their name, and then beats a known
+  // conversation of the same name, since he pointed at that person.
+  if (picked && picked.thread_id && picked.name.trim().toLowerCase() === want) return { thread_id: picked.thread_id };
   // One pass, stopping at the second match: the compose calls this on every keystroke, so don't allocate a
   // filtered array or keep scanning once a name is already ambiguous.
   const list = recipients || [];
@@ -654,6 +658,9 @@ function bentoPickerTarget(name, recipients, allowNew) {
   }
   if (count !== 1) one = null;
   if (one && one.thread_id) return { thread_id: one.thread_id };
+  if (allowNew === "pick") {
+    return { error: count ? "More than one conversation has that name. Find them below and pick one." : "Find this person below and pick them." };
+  }
   if (allowNew) return { thread_id: "" }; // a typed new name: the service's own New-message search finds them
   if (!count) return { error: "Pick someone you already have a conversation with." };
   return { error: "More than one conversation has that name. Open the right one and write there." };

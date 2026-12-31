@@ -14,7 +14,8 @@
 //     how a message reaches a conversation nobody has open, and how a read on the phone gets here;
 //   - the answer to the page's own "create message" call: proof that a message was really posted;
 //   - the address and BODY of the page's own "change this conversation" calls, once LinkedIn has accepted them: which
-//     conversation was marked read, archived, moved back or deleted.
+//     conversation was marked read, archived, moved back or deleted;
+//   - the answer to the page's own people search on its New message form, when Bento typed a name there for Scott.
 // It posts that text to the isolated world. Message text and participant names are never logged. Everything
 // is wrapped so it can never throw into the page.
 (function () {
@@ -27,12 +28,13 @@
 
   // Classify a messaging URL. The GraphQL queries go by the queryId query-param present AT RUNTIME (never a hard-coded
   // hash -- the hash churns, the operation name in queryId does not). Returns "conversations" |
-  // "messages" | "mailboxCounts" | "realtime" | "created" | "marked", or "" for any other call (ignored).
+  // "messages" | "mailboxCounts" | "realtime" | "created" | "marked" | "people", or "" for any other call (ignored).
   function kindFor(url) {
     var u = String(url || "");
     if (/\/realtime\/connect\b/.test(u)) return "realtime";
     if (/[Mm]essagingDashMessengerMessages\b.*[?&]action=createMessage\b/.test(u)) return "created";
     if (/[Mm]essagingDashMessengerConversations\b/.test(u)) return "marked";
+    if (/[?&]queryId=voyagerMessagingDashMessagingTypeahead\b/.test(u)) return "people";
     if (u.indexOf(GQL_PATH) < 0) return "";
     if (u.indexOf("messengerConversations") >= 0) return "conversations";
     if (u.indexOf("messengerMessages") >= 0) return "messages";
@@ -49,6 +51,12 @@
     } catch (e) {
       void e;
     }
+  }
+
+  // The answer to one people search, with the name that was searched for: answers can come out of order.
+  function emitPeople(url, body) {
+    var asked = /[(,]keyword:([^,)]*)/.exec(String(url).split("variables=")[1] || "");
+    emit("people", JSON.stringify({ keyword: asked ? decodeURIComponent(asked[1]) : "", answer: body }));
   }
 
   // One accepted change to a conversation. LinkedIn's answer to most is empty, so what was asked is handed on instead.
@@ -101,7 +109,10 @@
                   })();
                   return;
                 }
-                res.clone().text().then(function (txt) { emit(kind, txt); }, function () {});
+                res.clone().text().then(function (txt) {
+                  if (kind === "people") emitPeople(url, txt);
+                  else emit(kind, txt);
+                }, function () {});
               } catch (e) {
                 void e;
               }
@@ -152,6 +163,10 @@
           try {
             if (kind === "realtime" || xhr.status < 200 || xhr.status > 299) return;
             if (kind === "marked") emitChange(xhr.__bentoLiCall[0], xhr.__bentoLiCall[1], body);
+            // The page asks for this one as a blob, which has no responseText.
+            else if (kind === "people" && xhr.responseType === "blob") {
+              xhr.response.text().then(function (txt) { emitPeople(xhr.__bentoLiCall[1], txt); }, function () {});
+            } else if (kind === "people") emitPeople(xhr.__bentoLiCall[1], xhr.responseText || "");
             else emit(kind, xhr.responseText || "");
           } catch (e) {
             void e;

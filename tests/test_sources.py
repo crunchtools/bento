@@ -214,12 +214,14 @@ def test_new_message_and_picker_declarations() -> None:
     for sid in ("slack", "messages", "messenger", "linkedin"):
         assert SOURCES[sid].requires_picker is True, sid
     assert SOURCES["gmail"].requires_picker is False
-    # S10/D3: only Messenger's own search can start a brand-new chat from a typed name; the other pickers
-    # (Slack, Google Messages, LinkedIn) resolve to an existing conversation only -- LinkedIn included, so
-    # a typed name still never opens a new LinkedIn thread (a2866; new-from-search is a later item).
-    assert SOURCES["messenger"].picker_new_from_search is True
-    for sid in ("gmail", "slack", "messages", "linkedin"):
+    # S10/D3: Messenger's and LinkedIn's own search can start a brand-new chat; Slack's and Google Messages'
+    # pickers resolve to an existing conversation only.
+    for sid in ("messenger", "linkedin"):
+        assert SOURCES[sid].picker_new_from_search is True, sid
+    for sid in ("gmail", "slack", "messages"):
         assert SOURCES[sid].picker_new_from_search is False, sid
+    # a2869: on LinkedIn alone a typed name is not enough, the person has to be picked from who it found.
+    assert [sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_people_search] == ["linkedin"]
 
 
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:
@@ -243,11 +245,12 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     # S10/D3: the From-ladder and picker read picker_new_from_search per source (Messenger alone can search).
     assert gmail["picker_new_from_search"] is False
     assert next(r for r in rows if r["id"] == "messenger")["picker_new_from_search"] is True
-    # a2866: LinkedIn reports new_message native (composes via the existing-conversation picker) but
-    # picker_new_from_search False, so the web never offers a typed name that would start a new thread.
+    # a2869: LinkedIn can start a new conversation, but only with a person picked from its people search, so
+    # the web never offers to send to a typed name.
     linkedin_row = next(r for r in rows if r["id"] == "linkedin")
     assert linkedin_row["capabilities"]["new_message"] == "native"
-    assert linkedin_row["picker_new_from_search"] is False
+    assert linkedin_row["picker_new_from_search"] is True
+    assert linkedin_row["picker_people_search"] is True
     # Gmail takes any single emoji, so the web offers a free emoji input, not the quick six; the chat
     # sources carry their quick set in the web and declare no any-emoji input.
     assert gmail["reaction_set"] == "any"

@@ -16,7 +16,7 @@ const GONE = "the page loaded again and ended the script";
 
 // A worker with one LinkedIn tab (or none, or ``tabs``), a queue on the server, and a clock that jumps over every wait.
 // A tab's own ``look`` answers BENTO_LI_LOOK, null when it is silent, and its ``walk`` answers BENTO_LI_WALK.
-function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [] }) {
+function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [], people = [] }) {
   const heard = (m, id) => typing.forEach((fn) => fn(m, { tab: { id } }, noop));
   const log = { walks: [], looks: [], visited: [], jobs: [], reports: [], fetched: [], diags: [] };
   let now = 1e12;
@@ -64,7 +64,8 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     log.fetched.push(at);
     if (init && init.method === "POST") log[at === "diag" ? "diags" : "reports"].push(JSON.parse(init.body));
     const body = /^sends\/pending-accounts/.test(at) ? { accounts: sends.length ? ["linkedin"] : [] } : /^sends\/pending/.test(at) ? { sends }
-      : /^actions\/pending-accounts/.test(at) ? { accounts: actions.length ? ["linkedin"] : [] } : /^actions\/pending/.test(at) ? { actions } : {};
+      : /^actions\/pending-accounts/.test(at) ? { accounts: actions.length ? ["linkedin"] : [] } : /^actions\/pending/.test(at) ? { actions }
+      : /^people\/pending/.test(at) ? { searches: people } : {};
     return { ok: true, status: 200, json: async () => body };
   };
   class FakeDate extends Date { static now() { return now; } }
@@ -72,7 +73,7 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     setTimeout: (fn, ms) => setTimeout(() => { now += ms; fn(); }, ms >= 30000 ? 400 : 1) });
   context.importScripts = (name) => vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
-  return { log, visit: (id, cid) => heard({ type: "BENTO_LI_VISIT", cid }, id), drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), poke: () => context.requestScrape(false) };
+  return { log, visit: (id, cid) => heard({ type: "BENTO_LI_VISIT", cid }, id), drainSends: () => context.drainSends(), drainActions: () => context.drainActions(), drainPeople: () => context.drainPeople(), poke: () => context.requestScrape(false) };
 }
 
 const results = (log) => log.reports.flatMap((r) => r.results).map((r) => ({ ...r }));
@@ -375,4 +376,31 @@ test("a silent tab doesn't keep a job from one that answers", async () => {
   const worker = loadWorker({ tabs: [li(1, { look: () => null }), li(2)], sends: [draft] });
   await worker.drainSends();
   assert.deepEqual(jobTabs(worker), [2]);
+});
+
+test("a new message opens LinkedIn's form on the person picked, by id, and the tab goes back", async () => {
+  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:ACoAdee", to: "Dee Dunn" }] });
+  await worker.drainSends();
+  const form = "https://www.linkedin.com/messaging/compose/?recipient=ACoAdee";
+  assert.deepEqual(worker.log.jobs.map((j) => j.at), [form]);
+  assert.deepEqual(worker.log.visited, [form, THREADS + "2-home==/"]);
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true]]);
+});
+
+test("a person's id that could change the address is refused before anything opens", async () => {
+  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:ACoA&recipient=x", to: "Dee Dunn" }] });
+  await worker.drainSends();
+  assert.deepEqual([worker.log.jobs.length, worker.log.visited.length, results(worker.log)[0].ok], [0, 0, false]);
+});
+
+test("a people search runs on the New message form and is answered either way, never held", async () => {
+  const person = { id: "ACoAdee", name: "Dee Dunn", headline: "Baker", connected: true };
+  const asked = [{ account: "linkedin", name: "Dee Dunn" }];
+  const worker = loadWorker({ people: asked, run: () => ({ ok: true, people: [person] }) });
+  await worker.drainPeople();
+  assert.deepEqual(worker.log.visited, [THREADS + "new/", THREADS + "2-home==/"]);
+  assert.deepEqual(worker.log.reports, [{ ...asked[0], people: [person], error: "" }]);
+  const none = loadWorker({ tab: null, people: asked });
+  await none.drainPeople();
+  assert.deepEqual(none.log.reports, [{ ...asked[0], people: [], error: "LinkedIn messaging isn't open in Chrome" }]);
 });

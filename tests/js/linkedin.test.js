@@ -36,6 +36,7 @@ const {
   postUrl,
   shownText,
   LINKEDIN_ACCOUNT,
+  parsePeople,
 } = require("../../extension/chrome/linkedin-content.js");
 
 // --- synthetic voyager fixtures -----------------------------------------------------------------------
@@ -523,4 +524,14 @@ test("a conversation's place is told once, and again only when LinkedIn moves it
   assert.deepEqual(placeNews(at("ARCHIVE"), told), { "2-a==": "away" });
   assert.deepEqual(placeNews(at(), told), {}, "no categories says nothing");
   assert.deepEqual(placeNews(at("INBOX"), told), { "2-a==": "inbox" });
+});
+
+test("parsePeople: each person once with their own id, groups and himself left out, only a 1st connection marked (a2869)", () => {
+  const hit = (type, id, title, subtitle) => ({ type, targetEntityViewModel: { title: { text: title }, subtitle: subtitle && { text: subtitle }, entity: { "*profile": id && "urn:li:fsd_profile:" + id } } });
+  const json = { data: { data: { found: { elements: [
+    hit("GROUP_THREADS", "", "Dee, Bob, and Owen", "Group Message"), hit("CONNECTIONS", "ACoAdee", "Dee  Dunn • 1st", "Baker"),
+    hit("PEOPLE", "ACoAdee", "Dee Dunn • 1st", "Baker"), hit("PEOPLE", "ACoAx", "Dee • Dunn • 3rd+"), hit("PEOPLE", "ACoAme", "Owen Keller"), hit("PEOPLE", "", "No Id • 1st")] } } } };
+  assert.deepEqual(parsePeople(json, "ACoAme"), [
+    { id: "ACoAdee", name: "Dee Dunn", headline: "Baker", connected: true }, { id: "ACoAx", name: "Dee • Dunn", headline: "", connected: false }]);
+  assert.deepEqual(parsePeople({}, ""), []);
 });

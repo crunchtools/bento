@@ -14,6 +14,7 @@ Nothing here reads the network or the store. A descriptor is pure declaration.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
@@ -57,6 +58,14 @@ def existing_thread_id(thread_id: str, source_id: str) -> str | None:
     if thread_id.startswith(prefix) and not thread_id.startswith(prefix + "derived:"):
         return thread_id[len(prefix) :] or None
     return None
+
+
+def new_person_id(thread_id: str, source_id: str) -> str | None:
+    """The service's own id of the person behind ``<source>:new:<id>``, the thread id a new message carries when
+    Scott picked its recipient from the service's people search and no conversation is known; else ``None``."""
+    prefix = source_id + ":new:"
+    rest = thread_id[len(prefix) :] if thread_id.startswith(prefix) else ""
+    return rest if re.fullmatch(r"[\w-]+", rest, re.ASCII) else None
 
 
 @dataclass(frozen=True)
@@ -126,6 +135,10 @@ class SourceDescriptor:
     #: own search finds the person), vs. choosing only an existing conversation (Slack, Google Messages,
     #: where a typed name is not an identity). The compose picker reads this, never a source name.
     picker_new_from_search: bool = False
+    #: True when that search must be answered with a pick (LinkedIn: many people share a name, and strangers
+    #: come first). The compose editor then shows who the service found, and only the person Scott picked can
+    #: be written to: the draft carries their own id (``new_person_id``), never just a typed name.
+    picker_people_search: bool = False
     #: Which reaction set the web react control offers. ``"any"`` means the source takes any single
     #: emoji (Gmail), so the picker is a free emoji input validated with ``is_single_emoji`` instead
     #: of the quick six. ``None`` (the default) means the source has no any-emoji input: it either
@@ -170,6 +183,7 @@ class SourceDescriptor:
             "health_cadence_s": self.health_cadence_s,
             "requires_picker": self.requires_picker,
             "picker_new_from_search": self.picker_new_from_search,
+            "picker_people_search": self.picker_people_search,
             # True where the source has a web history search Bento can drive; the web UI submits a platform
             # phrase search for the account off this flag, never a source name (B9 user-facing, a2871).
             "search": self.has_search,

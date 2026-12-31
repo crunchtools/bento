@@ -89,6 +89,96 @@
     });
   }
 
+  // --- Someone new, from the service's own people search (a2869) ---------------
+  // Only for a source that declares picker_people_search: many people share a name there, so Scott looks a name up,
+  // sees who carries it, and points at one. That person's own id is what the message is then addressed to.
+  let pickedPerson = null; // {name, thread_id}
+  let peopleAsked = 0; // which search the list is waiting for: a later one, or a closed editor, drops the earlier
+
+  const PEOPLE_POLL_MS = 1000;
+  const PEOPLE_WAIT_MS = 100 * 1000; // the extension may first have to wait for its tab
+
+  // How a name with no known conversation may start a new one: not at all, as typed, or by picking the person.
+  function pickerNew(descriptor) {
+    return descriptor.picker_people_search ? "pick" : !!descriptor.picker_new_from_search;
+  }
+
+  function resetPeople(d, descriptor) {
+    const peopleCompose = !!descriptor.picker_people_search && d.kind === "compose";
+    const isNew = peopleCompose && String(d.thread_id || "").indexOf(d.source + ":new:") === 0;
+    pickedPerson = isNew && d.to ? { name: d.to, thread_id: d.thread_id } : null; // a draft opened again keeps its pick
+    peopleAsked += 1;
+    const box = document.getElementById("editor-people");
+    if (!box) return;
+    box.hidden = !peopleCompose;
+    if (!peopleCompose) return;
+    document.getElementById("editor-people-list").textContent = "";
+    document.getElementById("editor-people-note").textContent = "";
+    const find = document.getElementById("editor-people-find");
+    find.disabled = false;
+    find.querySelector(".pf-v6-c-button__text").textContent = "Find on " + (descriptor.label || "");
+  }
+
+  async function findPeople() {
+    if (!currentDraft) return;
+    const name = editorTo.value.trim();
+    const note = document.getElementById("editor-people-note");
+    const list = document.getElementById("editor-people-list");
+    const find = document.getElementById("editor-people-find");
+    if (!name) { note.textContent = "Type a name first."; return; }
+    const asked = ++peopleAsked;
+    const account = editorFrom.value;
+    list.textContent = "";
+    note.textContent = "Searching…";
+    find.disabled = true;
+    let found = null;
+    try {
+      await postJSON("/api/people", { account: account, name: name });
+      const until = Date.now() + PEOPLE_WAIT_MS;
+      while (asked === peopleAsked && Date.now() < until && !(found && found.done)) {
+        await new Promise(function (resolve) { setTimeout(resolve, PEOPLE_POLL_MS); });
+        if (asked === peopleAsked) found = await getJSON("/api/people?account=" + encodeURIComponent(account) + "&name=" + encodeURIComponent(name));
+      }
+    } catch (err) {
+      console.warn("Bento: people search failed", err && err.name);
+      found = { done: true, people: [], error: "the search didn't go through" };
+    }
+    if (asked !== peopleAsked) return;
+    find.disabled = false;
+    if (!found || !found.done) note.textContent = "No answer. Is the service open in Chrome?";
+    else if (found.error) note.textContent = "Couldn't search: " + found.error + ".";
+    else note.textContent = found.people.length ? "Pick who to message." : "Nobody found by that name.";
+    showPeople((found && found.done && found.people) || []);
+  }
+
+  function showPeople(people) {
+    const list = document.getElementById("editor-people-list");
+    list.textContent = "";
+    people.forEach(function (p) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "bento-editor__person";
+      button.textContent = p.name;
+      const headline = document.createElement("span");
+      headline.className = "bento-editor__person-headline";
+      headline.textContent = p.connected ? p.headline : "Not a connection, so you can't message them. " + p.headline;
+      button.appendChild(headline);
+      button.disabled = !p.connected;
+      button.addEventListener("click", function () { pickPerson(p); });
+      const item = document.createElement("li");
+      item.appendChild(button);
+      list.appendChild(item);
+    });
+  }
+
+  function pickPerson(p) {
+    pickedPerson = { name: p.name, thread_id: p.thread_id };
+    editorTo.value = p.name;
+    document.getElementById("editor-people-list").textContent = "";
+    document.getElementById("editor-people-note").textContent = "To " + p.name + (p.headline ? ", " + p.headline : "");
+    scheduleEditorSave();
+  }
+
   // Keep Send disabled until a picker compose's To has resolved to exactly one conversation (or, for a source
   // whose service can start a new chat from a typed name, until a name is typed): the chosen recipient is what
   // makes the send safe (spec 003 §4.3, S10/D3). A no-op in any other mode, where Send stays enabled.
@@ -97,7 +187,7 @@
     const source = editorFieldSource(currentDraft);
     const descriptor = (typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[source]) || {};
     if (!(descriptor.requires_picker && currentDraft.kind === "compose")) return;
-    const resolved = bentoPickerTarget(editorTo.value, pickerRecipients, !!descriptor.picker_new_from_search);
+    const resolved = bentoPickerTarget(editorTo.value, pickerRecipients, pickerNew(descriptor), pickedPerson);
     editorSend.disabled = !!resolved.error;
     editorSend.title = resolved.error || "";
   }
@@ -131,7 +221,8 @@
     const chat = bentoIsChatSource(source);
     const chatPickerCompose = !!descriptor.requires_picker && d.kind === "compose";
     editorStatus.textContent = chatPickerCompose
-      ? ("Pick a conversation you already have" + (descriptor.picker_new_from_search ? ", or type a name to start a new chat." : "."))
+      ? ("Pick a conversation you already have" + (descriptor.picker_people_search ? ", or type a name and find them on " + descriptor.label + "."
+        : descriptor.picker_new_from_search ? ", or type a name to start a new chat." : "."))
       : chat
         ? ("Sent through your open " + (descriptor.label || "") + " tab.")
         : d.recipients_unread
@@ -155,6 +246,7 @@
     // disabled until the To resolves to one conversation (updatePickerSendState, spec 003 §4.3, S10/D3).
     editorSend.disabled = false;
     editorSend.title = "";
+    resetPeople(d, descriptor);
     if (chatPickerCompose) updatePickerSendState();
   }
 
@@ -296,7 +388,7 @@
     if (sendDescriptor.requires_picker && currentDraft.kind === "compose") {
       await loadRecipients(fieldSource, currentDraft.account);
       if (!currentDraft) return; // closed while the names loaded
-      const target = bentoPickerTarget(editorTo.value, pickerRecipients, !!sendDescriptor.picker_new_from_search);
+      const target = bentoPickerTarget(editorTo.value, pickerRecipients, pickerNew(sendDescriptor), pickedPerson);
       if (target.error) { showToast(target.error, "danger"); return; }
       try {
         await postJSON2("PATCH", "/api/drafts/" + currentDraft.id, { thread_id: target.thread_id });
@@ -396,6 +488,7 @@
   // a Gmail reply's draft goes to Gmail's Drafts too.
   async function closeEditor() {
     const closing = currentDraft;
+    peopleAsked += 1; // nobody is waiting for a people search any more
     const saving = editorSaveTimer ? saveEditor() : null; // reads the fields now, before they are reused
     currentDraft = null;
     closeOverlay(editorView);

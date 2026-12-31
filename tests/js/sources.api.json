@@ -26,6 +26,7 @@
     "multi_account": true,
     "personal": false,
     "picker_new_from_search": false,
+    "picker_people_search": false,
     "reaction_reactors": true,
     "reaction_set": "any",
     "reasons": {
@@ -79,7 +80,8 @@
     "mirror_setting": null,
     "multi_account": false,
     "personal": true,
-    "picker_new_from_search": false,
+    "picker_new_from_search": true,
+    "picker_people_search": true,
     "reaction_reactors": false,
     "reaction_set": null,
     "reasons": {
@@ -134,6 +136,7 @@
     "multi_account": false,
     "personal": true,
     "picker_new_from_search": false,
+    "picker_people_search": false,
     "reaction_reactors": false,
     "reaction_set": null,
     "reasons": {
@@ -192,6 +195,7 @@
     "multi_account": false,
     "personal": true,
     "picker_new_from_search": true,
+    "picker_people_search": false,
     "reaction_reactors": false,
     "reaction_set": null,
     "reasons": {
@@ -239,6 +243,7 @@
     "multi_account": true,
     "personal": false,
     "picker_new_from_search": false,
+    "picker_people_search": false,
     "reaction_reactors": true,
     "reaction_set": null,
     "reasons": {

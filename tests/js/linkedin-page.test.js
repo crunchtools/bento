@@ -109,13 +109,15 @@ async function openPage(quirks = {}) {
   if (quirks.button) form.add(el("button.msg-form__send-button", {}, ["Send"], { click: () => post() }));
   function post() {
     const words = page.box.own;
-    const cid = at_();
+    const to = page.compose;
+    const cid = to ? to.cid || "2-new==" : at_();
     if (!words || quirks.enter === "ignored") return;
     if (!quirks.lateClear) page.box.own = quoteBar.own = "";
     if (quirks.offline) return;
     const id = "s" + ++page.drafts;
     const made = message(cid, id, ME, words, page.now);
-    page.posted = (page.posted || []).concat({ cid, words, quoted: page.quoted });
+    page.posted = (page.posted || []).concat({ cid, words, quoted: page.quoted, ...(to ? { to: to.name } : {}) });
+    if (to) later(300, () => { page.compose = null; Object.assign(location, { pathname: "/messaging/thread/" + cid + "/", search: "" }); });
     if (!quirks.undrawn) (threads[cid] = threads[cid] || []).push(made);
     later(quirks.lateClear || 600, () => { if (quirks.lateClear) page.box.own = quoteBar.own = ""; if (!quirks.silent) emit("created", { value: { ...made, sender: undefined } }); });
   }
@@ -203,8 +205,28 @@ async function openPage(quirks = {}) {
     return Object.entries(items).map(([words, press]) => el("div.msg-thread-actions__dropdown-option", { role: "button" }, [" " + words + "\n"],
       { click: () => { page.pressed = words; page.menuOpen = false; if (press) press(); } }));
   };
+  // The New message form (live, 2026-12-31): who it is to, the search field, and the box, or Premium instead of it.
+  // ``page.compose`` is {name, premium, stray}, ``stray`` a conversation it shows though nobody is picked.
+  const field = el("input.msg-connections-typeahead__search-field", { role: "combobox" }, [], { input: () => {
+    (page.looked = page.looked || []).push(field.value);
+    if (field.value && !quirks.noSearch) later(300, () => search(quirks.otherName || field.value));
+  }, keydown: () => assert.fail("a key pressed in the search field picks whoever is first") });
+  const composeForm = () => el("div.msg-compose-container", {}, [
+    ...(page.compose.premium ? [el("div.msg-premium-upsell-presenter", {}, ["Message with Premium"])] : [
+      el("div.msg-connections-typeahead__added-recipients", {}, [...[].concat(page.compose.name || []).map((n) => el("button.artdeco-pill.artdeco-pill--dismiss", { "aria-label": "Remove " + n }, [n])), field]),
+      ...(page.compose.stray ? [el("div.msg-s-message-list", {}, threads[page.compose.stray].map(bubble))] : []), form])]);
+  function search(name) {
+    const xhr = new window.XMLHttpRequest();
+    xhr.open("GET", "/voyager/api/graphql?includeWebMetadata=true&variables=(keyword:" + encodeURIComponent(name) + ",types:List(CONNECTIONS,GROUP_THREADS,PEOPLE,COWORKERS))&queryId=voyagerMessagingDashMessagingTypeahead.0f");
+    xhr.responseType = "blob";
+    Object.defineProperty(xhr, "responseText", { get: () => { throw new Error("InvalidStateError"); } });
+    xhr.response = new Blob([JSON.stringify({ data: { data: { found: { elements: page.people || [] } } } })]);
+    xhr.send();
+    xhr.load();
+  }
   function body() {
     const cid = at_();
+    if (page.compose) return el("body", {}, [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), composeForm()]);
     const kids = [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), el("ul", {}, Object.keys(convs).filter((c) => !page.archived[c] && !page.unlisted[c]).map(row))];
     const drawn = page.pane || cid; // the pane can still show the conversation before
     const inside = [];
@@ -285,6 +307,7 @@ async function openPage(quirks = {}) {
     });
   }
   page.go = go;
+  page.location = location;
 
   const document = { get hidden() { return !!page.hidden; },
     get body() { return body(); }, documentElement: {}, hasFocus: () => page.focused, get activeElement() { return page.active || null; },
@@ -324,7 +347,7 @@ async function openPage(quirks = {}) {
   };
   class FakeDate extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } }
   const warned = [];
-  const context = vm.createContext(Object.assign(window, { window, chrome, Date: FakeDate, TextDecoder, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
+  const context = vm.createContext(Object.assign(window, { window, chrome, Date: FakeDate, TextDecoder, URLSearchParams, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
     MutationObserver: class { observe() {} disconnect() {} }, fetch: (url) => (/MessengerConversations/.test(url) ? answer() : new Promise(() => undefined)),
     console: { ...console, warn: (...a) => warned.push(a.join(" ")) },
     setTimeout: (fn, ms) => { const t = { at: page.now + (ms || 0), fn }; page.timers.push(t); return t; },
@@ -1351,4 +1374,80 @@ test("the walk doesn't start in front of him, and gives way to something he aske
   page.poke({ type: "BENTO_LI_LOOK", wanted: true });
   await page.pass(15000);
   assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().busy, "");
+});
+
+// ---- A message to someone new (a2869) -----------------------------------------------------------------------
+const found = (type, id, title, headline) => ({ type, targetEntityViewModel: { title: { text: title }, subtitle: { text: headline },
+  entity: id ? { "*profile": "urn:li:fsd_profile:" + id } : { conversation: convUrn("2-grp==") } } });
+const PICKED = { thread_id: "linkedin:new:ACoAdee", to: "Dee Dunn" };
+
+// The page as the worker leaves it for a new message: LinkedIn's form, opened on one person's profile id.
+async function openForm(compose, quirks, id = "ACoAdee") {
+  const page = await openPage(quirks);
+  page.compose = compose;
+  Object.assign(page.location, { pathname: "/messaging/compose/", search: id ? "?recipient=" + id : "" });
+  return page;
+}
+
+test("people search: who LinkedIn finds is handed back in its order, and nobody is picked or written to", async () => {
+  const page = await openForm({}, {}, "");
+  page.people = [found("GROUP_THREADS", "", "Dee, Bob, and Owen", "Group Message"), found("CONNECTIONS", "ACoAdee", "Dee Dunn \u2022 1st", "Baker"),
+    found("PEOPLE", "ACoAother", "Dee Dunn \u2022 3rd+", "Surgeon"), found("PEOPLE", ME, "Owen Keller", "Himself"), found("COWORKERS", "ACoAdee", "Dee Dunn \u2022 1st", "Baker")];
+  const answer = await page.run({ people: "Dee Dunn" });
+  assert.deepEqual(JSON.parse(JSON.stringify(answer)), { ok: true, retry: false, error: "", people: [
+    { id: "ACoAdee", name: "Dee Dunn", headline: "Baker", connected: true }, { id: "ACoAother", name: "Dee Dunn", headline: "Surgeon", connected: false }] });
+  assert.deepEqual(page.looked, ["Dee Dunn", ""]); // typed, then cleared
+  assert.equal(page.posted, undefined);
+});
+
+test("people search: an answer to another name isn't taken for this one, and silence is said", async () => {
+  for (const quirks of [{ otherName: "Dee" }, { noSearch: true }]) {
+    const page = await openForm({}, quirks, "");
+    page.people = [found("CONNECTIONS", "ACoAdee", "Dee Dunn \u2022 1st", "Baker")];
+    const answer = await page.run({ people: "Dee Dunn" });
+    assert.deepEqual([answer.ok, answer.retry, answer.people], [false, false, undefined]);
+    assert.match(answer.error, /didn't answer/);
+  }
+});
+
+test("a new message goes to the person picked, once, and is proven by LinkedIn's answer", async () => {
+  const page = await openForm({ name: "Dee Dunn" });
+  const answer = await page.run(send("", "Hello Dee", PICKED));
+  assert.equal(answer.ok, true, answer.error);
+  assert.deepEqual(page.posted, [{ cid: "2-new==", words: "Hello Dee", quoted: undefined, to: "Dee Dunn" }]);
+  assert.equal(page.typing.length, 1);
+});
+
+test("a new message is never typed unless the form is to that one person, by id and by name", async () => {
+  const wrong = {
+    "nobody picked, with some other conversation under it": [{ stray: "2-bob==" }],
+    "someone else drawn": [{ name: "Dee Dunning" }],
+    "a second recipient": [{ name: ["Dee Dunn", "Bob Baker"] }],
+    "opened on another id": [{ name: "Dee Dunn" }, "ACoAother"],
+  };
+  for (const [why, [compose, id]] of Object.entries(wrong)) {
+    const page = await openForm(compose, {}, id);
+    const answer = await page.run(send("", "Hello Dee", PICKED));
+    assert.deepEqual([answer.ok, answer.retry, page.posted, page.typing, page.box.own], [false, false, undefined, undefined, ""], why);
+    assert.match(answer.error, /didn't bring up the person you picked; not sent/, why);
+  }
+});
+
+test("a new message to someone he isn't connected to says why it can't go", async () => {
+  const page = await openForm({ premium: true });
+  const answer = await page.run(send("", "Hello Dee", PICKED));
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /only lets you write to your connections.*not sent/);
+});
+
+test("a new message nothing proves is reported as maybe sent, never as sent or tried again", async () => {
+  const page = await openForm({ name: "Dee Dunn" }, { offline: true });
+  const answer = await page.run(send("", "Hello Dee", PICKED));
+  assert.deepEqual([answer.ok, answer.retry, answer.maybe_sent], [false, false, true]);
+});
+
+test("the New message form is no conversation: nothing is filed under it", async () => {
+  const page = await openPage();
+  page.location.pathname = "/messaging/thread/new/";
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().open, "");
 });

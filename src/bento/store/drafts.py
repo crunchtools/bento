@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from bento.sources import SOURCES
+from bento.sources._contract import new_person_id
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
 from ._rows import failure_counts
@@ -263,11 +264,24 @@ class DraftsMixin(_Base):
             # well-formed but stale or forged picked id names nothing here, so refuse rather than send into the
             # void or the wrong conversation (S3b, gatehouse). A chat forward is a compose into the picked
             # target, so it is guarded the same way -- and here, not only at create, because a draft is
-            # PATCHable: a forward_to edited to a forged target after create must still be refused at send
-            # (a2850 S20, gatehouse #137). A reply is already anchored to the thread it answers, and the
-            # empty-id / channel-only cases stay with the descriptor's own guard above.
+            # PATCHable (a2850 S20, gatehouse #137). A reply is already anchored to the thread it answers, and
+            # the empty-id / channel-only cases stay with the descriptor's own guard above.
             tid = str(row["thread_id"])
-            if descriptor is not None and descriptor.requires_picker and row["kind"] in ("compose", "forward") and tid:
+            # A person picked from the service's own people search has no conversation here yet: the extension
+            # writes only to the person with that id, shown under the name Scott picked (a2869).
+            picked = (
+                descriptor is not None
+                and descriptor.picker_people_search
+                and row["kind"] == "compose"
+                and new_person_id(tid, descriptor.id) is not None
+            )
+            if (
+                not picked
+                and descriptor is not None
+                and descriptor.requires_picker
+                and row["kind"] in ("compose", "forward")
+                and tid
+            ):
                 known = self._conn.execute(
                     "SELECT 1 FROM messages WHERE thread_id = ? AND source = ? LIMIT 1",
                     (tid, str(row["source"])),

@@ -41,6 +41,10 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 
 **Pass when:** it sends to exactly that conversation and arrives once in Bento and in LinkedIn.
 
+2. Start another, type the name of a connection you have never messaged who agreed to the test, press Find on LinkedIn, pick them by their headline, and send. LinkedIn's search never offers you yourself, so your own conversation can't be used here.
+
+**Pass when:** the list shows people with that name and their headlines, those you aren't connected to can't be picked, and the message arrives once, with that person only.
+
 ### B6: Reply, Reply all, and Bento forward (**write**)
 
 1. Reply (one message, one person): on Gmail use Reply; on a chat platform quote-reply (a thread reply on Slack).

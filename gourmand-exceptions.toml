@@ -1850,6 +1850,13 @@ classification = "by_design"
 [[exceptions]]
 check = "EV010-single_use_helpers"
 path = "extension/chrome/linkedin-content.js"
+pattern = "bentoLiParsePeople"
+justification = "Exported, unit-tested pure parser: the people in an answer of LinkedIn's own people search, each with the profile id a new message is addressed to. Who a message can go to rests on it, so tests/js/linkedin.test.js pins the id, name, headline and connection rule against it directly (a2869)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/linkedin-content.js"
 pattern = "bentoLiSelfIdFromDistance"
 justification = "Exported pure rule: the one participant LinkedIn itself marks as at distance SELF. It is the proof, not the guess, of which sender is Scott, and the caller treats it differently from the heuristics for that reason, so it stays apart from bentoLiResolveSelfId (a2820)."
 classification = "by_design"

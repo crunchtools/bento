@@ -116,6 +116,51 @@ test("compose (LinkedIn): the names are read again at Send, so a second person o
   assert.match(page.toasts.pop(), /More than one conversation/);
 });
 
+test("compose (LinkedIn): a new name never sends as typed, only the person picked, and only while To names them (a2869)", async () => {
+  const page = editor(() => Promise.resolve({ recipients: [] }));
+  const patched = [];
+  Object.assign(page.page, {
+    editorTo: { value: "Dee Dunn" }, editorSend: {},
+    postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); },
+  });
+  const sendIt = () => vm.runInContext("sendEditor()", page.page);
+  await page.pick("li");
+  await sendIt();
+  assert.deepEqual(patched, []);
+  assert.match(page.toasts.pop(), /Find this person below and pick them/);
+  vm.runInContext('pickedPerson = { name: "Dee Dunn", thread_id: "linkedin:new:ACoAdee" }', page.page);
+  await sendIt();
+  assert.deepEqual(patched, ["linkedin:new:ACoAdee"]);
+  page.page.editorTo.value = "Dee Dunning";
+  await sendIt();
+  assert.equal(patched.length, 1);
+});
+
+test("compose (LinkedIn): the people found are listed with their headline, and picking one addresses the message (a2869)", async () => {
+  const people = [{ name: "Dee Dunn", headline: "Baker", connected: true, thread_id: "linkedin:new:ACoAdee" },
+    { name: "Dee Dunn", headline: "Surgeon", connected: false, thread_id: "linkedin:new:ACoAother" }];
+  let asks = 0;
+  const page = editor((url) => Promise.resolve(url.startsWith("/api/people") ? { done: ++asks > 1, people: asks > 1 ? people : [], error: "" } : { recipients: [] }));
+  const el = () => ({ textContent: "", kids: [], disabled: false, on: {}, appendChild(k) { this.kids.push(k); }, addEventListener(t, fn) { this.on[t] = fn; } });
+  const parts = { "editor-people-note": el(), "editor-people-list": el(), "editor-people-find": el() };
+  const list = page.page.document.getElementById("editor-to-list");
+  const posted = [];
+  Object.assign(page.page, { editorTo: { value: " Dee Dunn " }, editorSend: {}, setTimeout: (fn) => setImmediate(fn),
+    postJSON: async (url, body) => { posted.push([url, { ...body }]); return {}; } });
+  Object.assign(page.page.document, { getElementById: (id) => (id === "editor-to-list" ? list : parts[id] || null), createElement: el });
+  await page.pick("li");
+  await vm.runInContext("findPeople()", page.page);
+  assert.deepEqual(posted, [["/api/people", { account: "li", name: "Dee Dunn" }]]);
+  const buttons = parts["editor-people-list"].kids.map((li) => li.kids[0]);
+  assert.deepEqual(buttons.map((b) => [b.textContent, b.kids[0].textContent, b.disabled]),
+    [["Dee Dunn", "Baker", false], ["Dee Dunn", "Not a connection, so you can't message them. Surgeon", true]]);
+  buttons[0].on.click();
+  assert.equal(page.page.editorTo.value, "Dee Dunn");
+  assert.equal(vm.runInContext("pickedPerson.thread_id", page.page), "linkedin:new:ACoAdee");
+  vm.runInContext("updatePickerSendState()", page.page); // what the autosave does, stubbed here
+  assert.equal(page.page.editorSend.disabled, false);
+});
+
 test("compose (Messenger): a typed new name sends an empty thread_id for the service's own search (S10/D3)", async () => {
   // Messenger has picker_new_from_search: a name with no known conversation is not refused -- the send goes out
   // with an empty thread_id and the extension runs Messenger's own New-message search.

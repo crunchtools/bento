@@ -75,3 +75,11 @@ test("EventSource: messages on the realtime stream are handed on, and any other 
   assert.deepEqual(heard.map(([kind, body]) => [kind, body]), [["realtime", '{"urn":"urn:li:msg_conversation:1"}']]);
   assert.equal(new window.EventSource("https://www.linkedin.com/other").on.length, 0);
 });
+
+test("fetch: the page's own people search is handed on with the name it was for", async () => {
+  const { window, heard } = page(new Response('{"b":2}'));
+  await window.fetch(API + "graphql?variables=(keyword:Dee%20O%27Dunn,types:List(CONNECTIONS))&queryId=voyagerMessagingDashMessagingTypeahead.0f");
+  await window.fetch(API + "graphql?variables=(count:20)&queryId=voyagerMessagingDashRecipientSuggestions.0f");
+  await settle();
+  assert.deepEqual(heard.map(([kind, body]) => [kind, JSON.parse(body)]), [["people", { keyword: "Dee O'Dunn", answer: '{"b":2}' }]]);
+});
