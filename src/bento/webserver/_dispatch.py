@@ -328,6 +328,8 @@ class AppBase(_Base):
             return plain_route(origin)
         if path.startswith("/api/messages/") and path.endswith("/labels"):
             return self._message_labels(path, origin, body)
+        if path.startswith("/api/threads/") and path.endswith("/labels"):
+            return self._thread_labels(path, origin, body)
         if path.startswith("/api/threads/") and path.endswith("/summarize"):
             return self._thread_summarize(path, origin)
         if path.startswith("/api/nuggets/"):

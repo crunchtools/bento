@@ -29,6 +29,7 @@ Routes:
   PATCH  /api/accounts/<id>      edit an account, or approve/dismiss a pending one
   DELETE /api/accounts/<id>      delete an account and everything Bento holds for it
   POST /api/messages/<id>/labels apply a manual label change to one message
+  POST /api/threads/<id>/labels  apply a label change to a whole thread in one request
   GET  /api/settings             the stored settings object. The native-mirror keys share one
                                  {enabled, dry_run} contract: ``messages_mirror`` and
                                  ``messenger_mirror`` (both default enabled=false, dry_run=true) and

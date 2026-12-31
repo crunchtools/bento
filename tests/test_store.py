@@ -2754,6 +2754,44 @@ def test_relabel_queued_on_add_and_merged_per_thread(store: Store) -> None:
     assert action["undo"] == {"added_labels": {"Projects/RHEL": ["gmail:m1", "gmail:m3"]}, "removed_labels": {}}
 
 
+def test_set_thread_labels_tags_every_message_in_one_call(store: Store) -> None:
+    # One thread-level call labels every message of the thread and returns each message's ids; it
+    # mirrors to Gmail as the SAME single merged relabel action the per-message loop produced above.
+    ids = _relabel_setup(store)
+    thread_id = f"gmail:{_THREAD_HEX}"
+    result = store.set_thread_labels(thread_id, [ids["Projects/RHEL"]], [])
+    assert result == {"gmail:m1": [ids["Projects/RHEL"]], "gmail:m3": [ids["Projects/RHEL"]]}
+    assert "Projects/RHEL" in _paths_on(store, "gmail:m1")
+    assert "Projects/RHEL" in _paths_on(store, "gmail:m3")
+    [action] = _relabels(store)
+    assert action["state"] == "queued"
+    assert action["undo"] == {"added_labels": {"Projects/RHEL": ["gmail:m1", "gmail:m3"]}, "removed_labels": {}}
+
+
+def test_set_thread_labels_unknown_thread_is_none(store: Store) -> None:
+    _relabel_setup(store)
+    assert store.set_thread_labels("gmail:nosuchthread", [1], []) is None
+    assert _relabels(store) == []  # nothing queued for a thread that does not exist
+
+
+def test_set_thread_labels_strips_triage_across_the_whole_thread(store: Store) -> None:
+    # Scott's rule rides the thread-level call too: filing the thread under a customer label clears
+    # @Action on EVERY message it was on, and queues ONE delabel carrying both messages.
+    _relabel_setup(store)
+    customer_path = "organizations/Customers/Acme"
+    customer = store.find_or_create_source_label(SourceLabel("gmail", customer_path, "Acme", customer_path), _RH)
+    action_label = store.find_or_create_source_label(SourceLabel("gmail", "@Action", "@Action", "@Action"), _RH)
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m1', ?)", (action_label.id,))
+    store._conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('gmail:m3', ?)", (action_label.id,))
+    store._conn.commit()
+    store.set_thread_labels(f"gmail:{_THREAD_HEX}", [customer.id], [])
+    assert "@Action" not in _paths_on(store, "gmail:m1")
+    assert "@Action" not in _paths_on(store, "gmail:m3")
+    delabels = store._conn.execute("SELECT undo FROM actions WHERE action = 'delabel' ORDER BY id").fetchall()
+    assert len(delabels) == 1  # one merged delabel for the whole thread, not one per message
+    assert json.loads(delabels[0]["undo"]) == {"removed_action_labels": {"@Action": ["gmail:m1", "gmail:m3"]}}
+
+
 def test_relabel_queued_on_remove(store: Store) -> None:
     ids = _relabel_setup(store)
     store.set_message_labels("gmail:m1", [ids["Projects/RHEL"]], [])

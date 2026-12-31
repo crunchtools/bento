@@ -4,8 +4,9 @@
 // until it lands, and if the mirror never confirms the page stays frozen until a reload. That was the a2853
 // freeze ("applying a label to a Google Messages thread locks the whole interface for a few seconds"; a
 // Move-to left nothing clickable until reload). The fix: reflect the change locally, close the picker at
-// once, and write in the background. These tests click right after the action with a server that never
-// answers -- the picker must already be closed. Driven in a stub page, like snooze.test.
+// once, and write in the background -- now one request per THREAD (a2887), not one per message. These tests
+// click right after the action with a server that never answers -- the picker must already be closed.
+// Driven in a stub page, like snooze.test.
 "use strict";
 
 const { test } = require("node:test");
@@ -23,19 +24,23 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 // means the modal is gone and the page is clickable again.
 function pickerPage(postImpl) {
   const LABEL = { id: 7, name: "JPMC", path: "organizations/Customers/JPMC" };
-  const msg = { message_id: "m1", labels: [] };
+  // One target thread (seeded from its own labels, as the picker opens from a row) and its list row.
+  const target = { thread_id: "gmail:T1", account: "you@example.com", labels: [] };
+  const row = { thread_id: "gmail:T1", labels: [] };
   const view = { hidden: false };
   const calls = { posts: [], toasts: [], pending: [], loadFolders: 0, loadThreads: 0, loadLabels: 0, applyCurrentView: 0, onApplied: 0 };
   const sandbox = {
     labelPickerView: view,
-    pickerMessages: [msg],
+    pickerTargets: [target],
+    allThreads: [row],
+    currentThread: null,
     labels: [LABEL],
     labelsById: new Map([[7, LABEL]]),
     pickerInitialState: new Map([[7, "off"]]),
     pickerDesiredState: new Map([[7, "on"]]), // one label toggled on -> one "add" change
     labelUndoAdded: new Set(),
     labelUndoName: "",
-    labelUndoSnapshot: [{ id: "m1", labels: [] }],
+    labelUndoSnapshot: [{ thread_id: "gmail:T1", account: "you@example.com", labels: [] }],
     pickerDirty: false,
     searchMode: false,
     pickerStatus: { textContent: "", appendChild() {} },
@@ -59,7 +64,7 @@ function pickerPage(postImpl) {
   };
   const ctx = vm.createContext(sandbox);
   vm.runInContext(SOURCE, ctx);
-  return { sandbox, view, msg, calls, LABEL, ctx };
+  return { sandbox, view, target, row, calls, LABEL, ctx };
 }
 
 test("applying a label closes the modal at once, even if the server never answers", async () => {
@@ -68,13 +73,14 @@ test("applying a label closes the modal at once, even if the server never answer
   vm.runInContext("applyPickerChanges()", p.ctx);
   // Right after the click: the modal is already gone, so the page is clickable -- no awaiting the mirror.
   assert.equal(p.view.hidden, true, "the label picker must close immediately, before the POST resolves");
-  // The label shows on the target at once (optimistic), and the caller was told to refresh its chips.
-  assert.deepEqual(p.msg.labels, [p.LABEL]);
+  // The label shows on the thread and its list row at once (optimistic), and the caller refreshes chips.
+  assert.deepEqual(p.target.labels, [p.LABEL]);
+  assert.deepEqual(p.row.labels, [p.LABEL]);
   assert.equal(p.calls.onApplied, 1);
-  // The undo toast is offered, and the write was fired (in the background).
+  // The undo toast is offered, and the write was fired (in the background) -- one request, to the THREAD.
   assert.equal(p.calls.toasts.length, 1);
   assert.equal(p.calls.posts.length, 1);
-  assert.equal(p.calls.posts[0].url, "/api/messages/m1/labels");
+  assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
   // The body is built inside the vm realm, so compare its values, not the object (cross-realm prototypes).
   assert.equal(p.calls.posts[0].body.add.length, 1);
   assert.equal(p.calls.posts[0].body.add[0], 7);
@@ -84,12 +90,12 @@ test("applying a label closes the modal at once, even if the server never answer
 
 test("once the background write lands, the spine and list reconcile from the server", async () => {
   // The server strips the @-labels when a customer label goes on, returning the resulting label_ids.
-  const p = pickerPage(() => Promise.resolve({ label_ids: [7] }));
+  const p = pickerPage(() => Promise.resolve({ label_ids: [7], message_labels: {} }));
   vm.runInContext("applyPickerChanges()", p.ctx);
   assert.equal(p.view.hidden, true);
   await settle();
   await settle();
-  assert.deepEqual(p.msg.labels, [p.LABEL]); // reconciled from the server's answer
+  assert.deepEqual(p.target.labels, [p.LABEL]); // reconciled from the server's answer
   assert.equal(p.calls.loadFolders, 1); // sidebar counts refreshed once the write lands
   assert.equal(p.calls.loadThreads, 1);
 });
@@ -115,8 +121,9 @@ test("Move to picks a label without waiting on the mirror, then hands off to arc
   assert.equal(handed.length, 1);
   assert.equal(handed[0].name, "JPMC");
   assert.deepEqual([...handed[0].added], [7]); // copy into the test realm (move.added is built in the vm realm)
-  assert.deepEqual(p.msg.labels, [p.LABEL]); // label reflected optimistically
-  assert.equal(p.calls.posts.length, 1); // the write was fired in the background
+  assert.deepEqual(p.target.labels, [p.LABEL]); // label reflected optimistically
+  assert.equal(p.calls.posts.length, 1); // the write was fired in the background, to the thread endpoint
+  assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
   await settle();
   assert.equal(p.view.hidden, true);
 });
