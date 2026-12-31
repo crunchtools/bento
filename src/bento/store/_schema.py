@@ -422,6 +422,13 @@ CREATE TABLE IF NOT EXISTS source_health (
     last_read_at   TEXT NOT NULL DEFAULT '',  -- a read finished (even if it found nothing)
     last_stored_at TEXT NOT NULL DEFAULT '',  -- a batch stored >= 1 row
     last_error     TEXT NOT NULL DEFAULT '',  -- plain words, no content
+    -- Auto-open bookkeeping (spec 003 §3.6): how many times Bento has tried to open this source's
+    -- tab, which open state it is in ('' none yet | idle | waiting | gave_up), and the next open's
+    -- earliest ISO time (or '' when not waiting). The extension folds these into the same per-group
+    -- report that carries tab state; a human's "Open a tab" clears them (reset_source_open).
+    open_attempts  INTEGER NOT NULL DEFAULT 0,
+    open_state     TEXT NOT NULL DEFAULT '',
+    next_open_at   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (driver, url_key)
 );
 """

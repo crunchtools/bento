@@ -314,6 +314,15 @@ class StoreBase(_Base):
             # The bubble a Messenger reply targets, so the extension drives Messenger's own Reply on it
             # (a2795 M04). '' is a plain reply into the thread.
             self._conn.execute("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT NOT NULL DEFAULT ''")
+        health_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(source_health)")}
+        health_additions = {
+            "open_attempts": "ALTER TABLE source_health ADD COLUMN open_attempts INTEGER NOT NULL DEFAULT 0",
+            "open_state": "ALTER TABLE source_health ADD COLUMN open_state TEXT NOT NULL DEFAULT ''",
+            "next_open_at": "ALTER TABLE source_health ADD COLUMN next_open_at TEXT NOT NULL DEFAULT ''",
+        }
+        for column, statement in health_additions.items():
+            if column not in health_cols:
+                self._conn.execute(statement)
         sweep_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(messenger_sweep_state)")}
         if sweep_cols and "candidate_count" not in sweep_cols:
             # The first-walk candidate (a2795 A01 first-walk gap): a db that created the table before these

@@ -38,6 +38,9 @@ class SourceHealthReport:
     signed_in: str = ""
     duplicates: int = 0
     last_error: str = ""
+    open_attempts: int = 0
+    open_state: str = ""
+    next_open_at: str = ""
 
 
 def _age_seconds(ts: str, now: datetime) -> float | None:
@@ -64,12 +67,15 @@ class HealthMixin(_Base):
         with self._tx() as now:
             self._conn.execute(
                 "INSERT INTO source_health"
-                " (driver, url_key, account, tab_state, answering, signed_in, duplicates, reported_at, last_error)"
-                " VALUES (?,?,?,?,?,?,?,?,?)"
+                " (driver, url_key, account, tab_state, answering, signed_in, duplicates, reported_at, last_error,"
+                " open_attempts, open_state, next_open_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(driver, url_key) DO UPDATE SET"
                 " account = excluded.account, tab_state = excluded.tab_state, answering = excluded.answering,"
                 " signed_in = excluded.signed_in, duplicates = excluded.duplicates,"
-                " reported_at = excluded.reported_at, last_error = excluded.last_error",
+                " reported_at = excluded.reported_at, last_error = excluded.last_error,"
+                " open_attempts = excluded.open_attempts, open_state = excluded.open_state,"
+                " next_open_at = excluded.next_open_at",
                 (
                     report.driver,
                     report.url_key,
@@ -80,6 +86,9 @@ class HealthMixin(_Base):
                     int(report.duplicates),
                     now,
                     report.last_error,
+                    int(report.open_attempts),
+                    report.open_state,
+                    report.next_open_at,
                 ),
             )
 
@@ -108,6 +117,16 @@ class HealthMixin(_Base):
                 " last_stored_at = CASE WHEN ? != '' THEN excluded.last_stored_at"
                 " ELSE source_health.last_stored_at END",
                 (driver, url_key, address, now, stored_at, stored_at),
+            )
+
+    def reset_source_open(self, driver: str, url_key: str) -> None:
+        """Clear a source's auto-open backoff -- a human pressed "Open a tab", so a "gave up" source is
+        tried again from idle (spec 003 §3.6). A no-op when no row exists yet."""
+        with self._tx():
+            self._conn.execute(
+                "UPDATE source_health SET open_attempts = 0, open_state = 'idle', next_open_at = ''"
+                " WHERE driver = ? AND url_key = ?",
+                (driver, url_key),
             )
 
     def source_health_view(self) -> list[dict[str, object]]:
