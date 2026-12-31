@@ -379,16 +379,23 @@
     closeSnoozePicker();
     uiState.lastSnooze = when.toISOString();
     persistUiState();
+    const set = new Set(ids);
+    // Local-first (#121 step 9): the row leaves the moment Scott picks a time -- before the POST -- and
+    // comes back exactly where it was if the server refuses. prevThreads keeps the original array (filter
+    // returns a new one), so a failure restores the order without re-sorting.
+    const prevThreads = allThreads;
+    allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
+    applyCurrentView();
+    if (currentThread && set.has(currentThread.thread_id)) exitThread();
+    showToast("Snoozed until " + snoozeWhenText(when), "success",
+      { label: "Undo", onClick: function () { doUnsnooze(ids); } });
     postJSON("/api/snooze", { thread_ids: ids, until: when.toISOString() }).then(function () {
-      const set = new Set(ids);
-      allThreads = allThreads.filter(function (t) { return !set.has(t.thread_id); });
-      applyCurrentView();
-      if (currentThread && set.has(currentThread.thread_id)) exitThread();
       loadFolders();
-      showToast("Snoozed until " + snoozeWhenText(when), "success",
-        { label: "Undo", onClick: function () { doUnsnooze(ids); } });
     }).catch(function (err) {
       console.warn("Bento: snooze failed", err);
+      allThreads = prevThreads;
+      applyCurrentView();
+      loadFolders();
       showToast("Couldn't snooze that conversation.", "danger");
     });
   }
