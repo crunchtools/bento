@@ -134,3 +134,18 @@ test("two failing snoozes restore both rows in their original order", async () =
   await settle();
   assert.deepEqual(p.visible(), ["gmail:a", "gmail:b", "gmail:c", "gmail:d"]);
 });
+
+test("two overlapping bulk snoozes that fail in reverse order restore every row in place", async () => {
+  // Bulk: snooze {b,c} then {a,d}; reject the SECOND request first, then the first. Order is kept regardless.
+  const rejecters = [];
+  const p = pickerPage(() => new Promise(function (_resolve, reject) { rejecters.push(reject); }));
+  p.snooze(["gmail:b", "gmail:c"]);
+  p.snooze(["gmail:a", "gmail:d"]);
+  assert.deepEqual(p.visible(), []); // everything hidden optimistically
+  rejecters[1](new Error("no")); // the {a,d} request fails first
+  await settle();
+  assert.deepEqual(p.visible(), ["gmail:a", "gmail:d"]);
+  rejecters[0](new Error("no")); // then the {b,c} request fails
+  await settle();
+  assert.deepEqual(p.visible(), ["gmail:a", "gmail:b", "gmail:c", "gmail:d"]);
+});
