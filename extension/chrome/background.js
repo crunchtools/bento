@@ -1761,10 +1761,11 @@ const SLACK_HOLDS = { "no open Slack tab": 1, "no answer from the Slack tab": 2,
 // already agrees with a mark, and while Scott is using it (held, and tried again shortly).
 async function actOnSlackTab(action, visit) {
   const reacting = action.action === "react";
+  const archiving = action.action === "archive" || action.action === "unarchive";
   const read = action.action === "read";
-  const conv = reacting ? action.slack_conv_id : slackConversationOf(action.thread_id);
-  const diag = { action: action.id, react: reacting ? 1 : 0, read: read ? 1 : 0, rowKnown: 0, agreed: 0, navIssued: 0,
-    hold: 0, strayed: 0 };
+  const conv = reacting ? action.slack_conv_id : (action.slack_conv_id || slackConversationOf(action.thread_id));
+  const diag = { action: action.id, react: reacting ? 1 : 0, read: read ? 1 : 0, archive: archiving ? 1 : 0,
+    rowKnown: 0, agreed: 0, navIssued: 0, hold: 0, strayed: 0 };
   const finish = (r) => {
     workerDiag("slack-act", Object.assign(diag, r.diag));
     return { id: action.id, ok: r.ok, retry: !!r.retry, error: r.error || "" };
@@ -1782,6 +1783,25 @@ async function actOnSlackTab(action, visit) {
   const unseen = "waiting: open the Slack tab in Chrome once";
   if (inThread && !look.sized) return hold(unseen);
   if (look.busy) return hold("Slack is in use");
+  if (archiving) {
+    // Archive mirror: conversations.close (archive) / conversations.open (unarchive) is a same-origin API write,
+    // so the tab is NOT navigated to the conversation (unlike a read mark or a reaction, which drive the open
+    // conversation's DOM). A channel never reaches here with a conversation id -- its thread id yields "" and its
+    // archive stays Bento-local -- and slack-api.js re-checks the type at the source and refuses to close one.
+    if (!conv) return finish({ ok: true, diag: { skipped: 1 } });
+    const waitMs = SLACK_ACT_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS;
+    const request = { type: "BENTO_SLACK_ARCHIVE", cid: conv, open: action.action === "unarchive",
+      id: action.id, deadline: Date.now() + waitMs };
+    const asked = messageTab(tab.id, request, waitMs);
+    const callOff = setTimeout(() => {
+      chrome.tabs.sendMessage(tab.id, { type: "BENTO_CANCEL_SLACK", job: "act", id: action.id }, () => { void chrome.runtime.lastError; });
+    }, SLACK_ACT_TIMEOUT_MS);
+    const { resp } = await asked;
+    clearTimeout(callOff);
+    if (!resp) return hold("Slack went quiet");
+    if (resp.calledOff) return hold("Slack didn't take it in time");
+    return finish(resp);
+  }
   diag.rowKnown = look.unread === null ? 0 : 1;
   // Slack draws the OPEN conversation as read whatever its real state, so only another one's row counts.
   if (!reacting && !look.open && look.unread === !read) {

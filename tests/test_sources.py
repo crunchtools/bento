@@ -95,7 +95,9 @@ def test_messages_recovery_is_reattach_only() -> None:
 
 def test_capability_is_fail_closed() -> None:
     assert capability("gmail", "read") == "native"
-    assert capability("slack", "archive") == "bento"
+    # Slack archive is native: a DM/group DM closes in Slack (a channel's archive stays Bento-local).
+    assert capability("slack", "archive") == "native"
+    assert capability("slack", "unarchive") == "native"
     assert capability("gmail", "react") == "native"
     # Unknown source or action is n/a, never native.
     assert capability("nope", "read") == "n/a"
@@ -264,13 +266,15 @@ def test_api_sources_returns_the_five(tmp_path: Path) -> None:
     assert messages["recovery"]["reattach_only"] is True
     # S9a/D2: the per-driver mirror toggle reads mirror_setting + mirror_actions from the descriptor.
     # Messenger has both (a toggle renders); Gmail has a setting but no actions (its own @-label block);
-    # Slack declares no mirror at all.
+    # Slack mirrors archive/unarchive but declares no setting, so it goes out live with no toggle (like LinkedIn).
     messenger = next(r for r in rows if r["id"] == "messenger")
     assert messenger["mirror_setting"] == "messenger_mirror"
     assert "archive" in messenger["mirror_actions"]
     assert gmail["mirror_setting"] == "gmail_label_mirror"
     assert gmail["mirror_actions"] == []
-    assert next(r for r in rows if r["id"] == "slack")["mirror_setting"] is None
+    slack = next(r for r in rows if r["id"] == "slack")
+    assert slack["mirror_setting"] is None
+    assert slack["mirror_actions"] == ["archive", "unarchive"]
     # B9 (a2871): every source that can reach a web history search declares it, so the web UI submits a
     # platform phrase search for the account off the flag, never a source name. All five search today.
     for row in rows:

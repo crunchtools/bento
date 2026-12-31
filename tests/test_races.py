@@ -416,6 +416,8 @@ def test_a_new_line_shows_unread_while_a_read_mark_is_on_its_way(store: Store, s
 
 
 def test_a_text_read_only_in_bento_stays_read_until_a_new_one_comes(store: Store) -> None:
+    # messages_mirror is on by default (a2870); disable it so this exercises the Bento-local read path.
+    store.update_settings({"messages_mirror": {"enabled": False, "dry_run": True}})
     store.upsert_messages("messages", [_seen("messages", unread=True), _seen("messages", unread=True, row="M")])
     action = store.perform_action("read", "messages:c1")
     assert action is not None

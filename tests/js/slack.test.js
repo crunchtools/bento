@@ -1048,3 +1048,49 @@ test("search: a thrown search answers empty with an error, never the phrase (a28
   assert.equal(plain(reply).truncated, false);
   assert.ok(!/secret/.test(plain(reply).error)); // the error, never the phrase
 });
+
+// ---- Native archive (a2870): BENTO_SLACK_ARCHIVE closes/opens a DM, never a channel ----------------
+
+const archive = (page, cid, open, id) => new Promise((resolve) =>
+  page.listen({ type: "BENTO_SLACK_ARCHIVE", id: id || 1, cid: cid, open: open }, resolve));
+
+test("BENTO_SLACK_ARCHIVE: a DM close calls setConversationOpen and replies ok", async () => {
+  const calls = [];
+  const page = slackPage({ conv: DM, api: { setConversationOpen: async (cid, open) => { calls.push([cid, open]); return { ok: true, type: "dm" }; } } });
+  const reply = await archive(page, DM, false, 7);
+  assert.equal(reply.ok, true);
+  assert.equal(reply.diag.closed, 1);
+  assert.deepEqual(calls, [[DM, false]]); // close, not open
+});
+
+test("BENTO_SLACK_ARCHIVE: unarchive reopens the conversation", async () => {
+  const calls = [];
+  const page = slackPage({ conv: DM, api: { setConversationOpen: async (cid, open) => { calls.push(open); return { ok: true, type: "dm" }; } } });
+  const reply = await archive(page, DM, true, 8);
+  assert.equal(reply.ok, true);
+  assert.equal(reply.diag.opened, 1);
+  assert.deepEqual(calls, [true]);
+});
+
+test("BENTO_SLACK_ARCHIVE: a channel is refused -> ok, nothing closed (archive stays Bento-local)", async () => {
+  let closed = false;
+  const page = slackPage({ conv: CHAN, api: { setConversationOpen: async () => { closed = true; return { ok: false, reason: "channel" }; } } });
+  const reply = await archive(page, "C0CHAN99", false, 9);
+  assert.equal(reply.ok, true); // the local archive stands; no failure to roll back
+  assert.equal(reply.diag.channel, 1);
+  assert.equal(closed, true); // slack-api.js was asked, and it is where the channel is actually refused
+});
+
+test("BENTO_SLACK_ARCHIVE: an unsettled conversation holds for retry", async () => {
+  const page = slackPage({ conv: DM, api: { setConversationOpen: async () => ({ ok: false, reason: "unsettled" }) } });
+  const reply = await archive(page, DM, false, 10);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.retry, true);
+});
+
+test("BENTO_SLACK_ARCHIVE: no Slack API yet holds for retry rather than failing", async () => {
+  const page = slackPage({ conv: DM, api: null });
+  const reply = await archive(page, DM, false, 11);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.retry, true);
+});
