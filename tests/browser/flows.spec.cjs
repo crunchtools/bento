@@ -1630,8 +1630,6 @@ test.describe("reactions on a phone", () => {
     await expect(reactMenu).toBeVisible();
   });
 });
-<<<<<<< ours
-=======
 
 // a2885: the list bulk toolbar is pinned to the top of the scrolling list pane (Gmail-style), so the bulk
 // actions stay reachable at any scroll depth. The crux is that after scrolling the list to the very bottom
@@ -1697,4 +1695,3 @@ test("flow 29: a folder is never greyed just because its unread badge is zero (a
   // The muted "empty folder" treatment is gone entirely: no folder row is greyed by a zero badge.
   await expect(page.locator(".bento-folder--empty")).toHaveCount(0);
 });
->>>>>>> theirs
