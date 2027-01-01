@@ -55,11 +55,26 @@ log = logging.getLogger("bento.store")
 
 #: A Google Messages list time precise to the minute or hour ("10:17 PM", "5 min", "Now"), not just a day.
 _CLOCK_OR_AGE_RE = re.compile(r":|\b(now|mins?|minutes?|hrs?|hours?)\b", re.IGNORECASE)
+#: A list time that is an age ("5m", "2 hr", "1w"): its unit's first letter, and how many seconds one is.
+_AGE_UNIT_RE = re.compile(r"\d+\s*([mhwy])", re.IGNORECASE)
+_AGE_UNIT_SECONDS = {"m": 60, "h": 3600, "w": 7 * 86400, "y": 366 * 86400}
 #: Messenger's own wording for something Scott sent that has no text, which carries no "You: " for the collector to
 #: read. Matched whole, so a contact's "You sent the wrong file" stays the contact's.
 _MESSENGER_OWN_NOTICE_RE = re.compile(
     r"You sent (?:an?|\d+) (?:photo|video|GIF|sticker|(?:voice|audio) message|attachment|file|link|location)s?\.?"
 )
+
+
+def _list_time_error(label: str) -> int:
+    """How many seconds a Google Messages or Messenger list time can be off, either way: the collector rounds "2h" to
+    the top of an hour and "Mon" to midnight (a2925). A clock time or "now" is good to the minute, anything that isn't
+    an age to the day. A line with no label has the time of the message itself."""
+    if not label.strip():
+        return 0
+    if ":" in label or "now" in label.lower():
+        return 60
+    age = _AGE_UNIT_RE.match(label.strip())
+    return _AGE_UNIT_SECONDS[age.group(1).lower()] if age else 86400
 
 
 def _ts_seconds(value: str) -> float | None:
@@ -466,7 +481,7 @@ class MessagesMixin(_Base):
                 existing = self._conn.execute(
                     "SELECT thread_id, from_name, from_address, to_line, subject, date_raw, snippet,"
                     " body_text, body_html, eml, ts_utc, in_inbox, unread,"
-                    " inbox_reason, inbox_changed_at, reactions, chip, permalink, avatar_url,"
+                    " inbox_reason, inbox_changed_at, archived_at, reactions, chip, permalink, avatar_url,"
                     " expected_count, received_at, photos, request, e2ee, reply_to, media, files"
                     " FROM messages WHERE message_id = ?",
                     (message_id,),
@@ -578,15 +593,30 @@ class MessagesMixin(_Base):
                 # archived until a genuinely new self message re-surfaces it (a2813).
                 self_msg = is_self_addressed(message.source, from_address, account, to_line)
                 row_kind = (message.source_message_id or "")[:1] if message.source in ("messages", "messenger") else ""
+                # A list line that still says what was archived is dated no later than the archive, so nothing below
+                # takes it for news, however its rough time reads by now (a2925).
+                archive = ""
+                if row_kind == "L" and (
+                    existing is None or (str(existing["archived_at"]) and not int(existing["in_inbox"]))
+                ):
+                    archive = self._archive_of_list_line_locked(
+                        thread_id, message.date, (from_address, snippet, ts_utc), afresh=existing is None
+                    )
+                if archive and ts_utc:
+                    ts_utc = min(ts_utc, archive)
                 # In Google Messages and Messenger only the list row ("L…") says a note-to-self is new: it is rewritten
                 # when a new line is said. A bubble ("M…") is that line's stored copy or collected history,
                 # so it never surfaces the thread, or old notes would flood the inbox (a2819). The list's rough
                 # time can't tell a note repeated word for word from the same one, so that surfaces once.
-                surfaces = self_msg and (
-                    row_kind != "M"
-                    if existing is None
-                    else (row_kind == "L" and snippet != str(existing["snippet"]))
-                    or (message.source == "slack" and self._late_self_note_locked(message_id, existing, ts_utc))
+                surfaces = (
+                    self_msg
+                    and not archive
+                    and (
+                        row_kind != "M"
+                        if existing is None
+                        else (row_kind == "L" and snippet != str(existing["snippet"]))
+                        or (message.source == "slack" and self._late_self_note_locked(message_id, existing, ts_utc))
+                    )
                 )
                 # Inbox membership is otherwise NEVER inferred from a scrape's view. Gmail updates the
                 # URL hash before the rendered list catches up, so a system-folder / All-Mail / label
@@ -659,6 +689,8 @@ class MessagesMixin(_Base):
                 row_received_at = received_at
                 if existing is not None and message.source in ("messages", "messenger", "linkedin"):
                     row_received_at = str(existing["received_at"]) or received_at
+                elif archive:
+                    row_received_at = archive  # the line's time when the site shows none (a2925)
                 # Photos (Messages step 3): write each image's bytes to the media table and keep
                 # {id,mime} refs on the row. Preserve-on-empty like every other field -- a re-scrape
                 # that carried no photos (a list row, or the capture failed this time) keeps the refs
@@ -782,7 +814,7 @@ class MessagesMixin(_Base):
                             (thread_id, f"{message.source}:L%", message_id),
                         ).fetchall()
                     ]
-                    if existing is None and SOURCES[message.source].placement.per_thread_places:
+                    if existing is None and (archive or SOURCES[message.source].placement.per_thread_places):
                         self._keep_archived_locked(message_id, thread_id, stale_ids)
                     for stale_id in stale_ids:
                         self._delete_message_rows_locked(stale_id)
@@ -825,9 +857,9 @@ class MessagesMixin(_Base):
         """Keep an archived conversation archived when its list line is stored under a new id, which happens each time
         its words or its time are read differently: without the archive's stamp the line counted as new, and the whole
         chat came back seconds after the archive (a2914). Only a line no newer than the archive takes the stamp, so a
-        new message still brings the chat back. Only for a source that says itself when a conversation is back
-        (LinkedIn): a Messages or Messenger line's time is too coarse to hold a new one to. An action still on its way
-        puts the new line back too, should it be undone or refused. The caller holds the lock."""
+        new message still brings the chat back. A Messages or Messenger line's time is too coarse for that alone, so
+        the caller asks ``_archive_of_list_line_locked`` first and dates the line by it (a2925). An action that can
+        still be undone or refused puts the new line back too. The caller holds the lock."""
         self._conn.execute(
             "UPDATE messages SET (archived_at, inbox_reason, inbox_changed_at) ="
             " (SELECT archived_at, inbox_reason, inbox_changed_at FROM messages"
@@ -838,9 +870,41 @@ class MessagesMixin(_Base):
         )
         self._conn.executemany(
             "UPDATE actions SET undo = replace(undo, ?1, ?2), prior = replace(prior, ?1, ?2)"
-            " WHERE thread_id = ?3 AND state IN ('queued', 'sent')",
+            " WHERE thread_id = ?3 AND state IN ('queued', 'sent', 'local')",
             [(json.dumps(old), json.dumps(message_id), thread_id) for old in replaced],
         )
+
+    def _archive_of_list_line_locked(
+        self, thread_id: str, label: str, line: tuple[str, str, str], *, afresh: bool
+    ) -> str:
+        """When the chat was archived, if its Google Messages or Messenger list line says nothing newer than that, else
+        '' (a2925). These lists date a line only roughly, so a message from before the archive can read as later than
+        it. The line is old when the same side had said the same words by then, at a time this line's may stand for.
+        Other words, or the same ones said again later, are a new message, save in a line stored under a new id whose
+        time is before the archive even at its most wrong: the page was only read differently. A chat in the inbox
+        has no archive to keep. ``label`` is the time the page shows, ``line`` the sender, words and time as they will
+        be stored, ``afresh`` whether the line's id is new. The caller holds the lock."""
+        from_address, snippet, ts_utc = line
+        row = self._conn.execute(
+            "SELECT MAX(archived_at) AS at FROM messages WHERE thread_id = ? HAVING MAX(in_inbox) = 0", (thread_id,)
+        ).fetchone()
+        archive = str(row["at"]) if row is not None else ""
+        archived, said = _ts_seconds(archive), _ts_seconds(ts_utc)
+        if archived is None:
+            return ""
+        earliest = ""
+        if said is not None:
+            error = _list_time_error(label)
+            if afresh and said + error <= archived:
+                return archive
+            # Twice: the stored line's time was as rough as this one's.
+            earliest = datetime.fromtimestamp(said - 2 * error, UTC).isoformat()
+        known = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ? AND archived_at <> '' AND snippet = ?"
+            " AND (from_address = 'self') = ? AND COALESCE(NULLIF(ts_utc, ''), received_at) BETWEEN ? AND archived_at",
+            (thread_id, snippet, from_address == "self", earliest),
+        ).fetchone()
+        return archive if known is not None else ""
 
     def _late_self_note_locked(self, message_id: str, existing: sqlite3.Row, ts_utc: str) -> bool:
         """Whether a stored Slack message, only now known to be Scott's note to himself, is still news. Slack's page

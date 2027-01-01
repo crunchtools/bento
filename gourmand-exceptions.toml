@@ -2106,3 +2106,10 @@ path = "extension/chrome/background.js"
 pattern = "retryLinkedinFiles"
 justification = "Named alarm step, like maybeSweepOnAlarm and the others beside it: it asks again for the LinkedIn files an earlier fetch lost, and does nothing when there are none."
 classification = "by_design"
+
+[[exceptions]]
+check = "CH012-copy_paste_detection"
+path = "src/bento/store/messages.py"
+pattern = "_archive_of_list_line_locked"
+justification = "_archive_of_list_line_locked (is this list line older than the chat's archive?) and _clear_messenger_thread_read_locked (does Messenger show the chat read?) share only the look-up, guard, look-up shape every such question to the store has. They read other columns, compare other things and answer differently; there is no shared logic to take out."
+classification = "by_design"
