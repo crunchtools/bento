@@ -2269,7 +2269,8 @@ var BENTO_ACTION_LABELS = {
         return waitFor(function () { return count() < before; }, 2000).then(function (gone) { return gone ? clear() : false; });
       }
       return clear().then(function (cleared) {
-        return cleared && wanted.reduce(function (chain, address) {
+        if (!cleared) return false;
+        return wanted.reduce(function (chain, address) {
           return chain.then(function (ok) {
             if (!ok) return false;
             focusOn(input);
@@ -2279,11 +2280,12 @@ var BENTO_ACTION_LABELS = {
             // A hidden tab can let Enter go by with the address still typed; Gmail also takes one when the box
             // loses focus.
             return waitFor(took, 3000).then(function (done) {
-              if (done) return true;
+              // A chip with some other address is for the last look before Send to refuse.
+              if (done || !input.value.trim()) return true;
               onlyUnseen();
               input.dispatchEvent(new FocusEvent("blur"));
               input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
-              return waitFor(took, 3000);
+              return waitFor(function () { return took() || !input.value.trim(); }, 3000);
             });
           });
         }, Promise.resolve(true)).then(function (ok) { return ok || "typed"; });

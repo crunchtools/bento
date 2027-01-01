@@ -332,6 +332,10 @@ CREATE TABLE IF NOT EXISTS inbox_brief_group (
     content    TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- Hands out draft ids that are never reused: a deleted draft's id handed to a new one let a stale discard of
+-- the old draft erase the new message (a2897 B5). Only sqlite_sequence's high-water mark matters; rows are
+-- deleted as soon as they are taken.
+CREATE TABLE IF NOT EXISTS draft_ids (id INTEGER PRIMARY KEY AUTOINCREMENT);
 -- Outbound drafts. A draft only ever LEAVES by Scott's Send button: send_draft (the single send
 -- path) requires a one-time token armed by that click, flips state to 'queued', and the extension
 -- sends it in the account's own tab. Code never sends on its own; "Draft with AI" only writes body

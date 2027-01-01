@@ -118,12 +118,15 @@ class DraftsMixin(_Base):
                 if existing is not None:
                     return existing
         with self._tx() as now:
+            taken = self._conn.execute("INSERT INTO draft_ids DEFAULT VALUES").lastrowid
+            self._conn.execute("DELETE FROM draft_ids")
             cur = self._conn.execute(
-                "INSERT INTO drafts (account, source, kind, thread_id, gmail_thread_id,"
+                "INSERT INTO drafts (id, account, source, kind, thread_id, gmail_thread_id,"
                 " slack_channel, slack_conv_id, to_addr, cc_addr, subject, body, reply_to_message_id,"
                 " state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)",
                 (
+                    taken,
                     account,
                     source,
                     kind,

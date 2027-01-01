@@ -133,6 +133,10 @@ class StoreBase(_Base):
         touches a table that already exists, so a column added after a db was created has to
         be ALTERed in. Idempotent: it only adds a column that is absent. The caller holds the
         lock and will commit."""
+        if self._conn.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'draft_ids'").fetchone() is None:
+            # Start above any id a page may still hold for a draft deleted before ids stopped being reused.
+            self._conn.execute("INSERT INTO draft_ids (id) SELECT COALESCE(MAX(id), 0) + 100 FROM drafts")
+            self._conn.execute("DELETE FROM draft_ids")
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")}
         if "ts_utc" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN ts_utc TEXT NOT NULL DEFAULT ''")
