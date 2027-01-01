@@ -129,7 +129,7 @@
   // A nav click (including re-clicking the current view) re-fetches the list; the toolbar ⟳ spins
   // while that fetch is in flight, so a re-click is never silent (a2872). Separate from `syncing`
   // (the heavier /api/sync pull) so the two never clobber each other's spin state. Still set when a search
-  // took over before the list was read: clearSearch then reads it (a3000).
+  // took over before the list was read, and set when the list changes during one: clearSearch then reads it (a3000).
   let listReloading = false;
   let listAskedAt = 0; // when allThreads was asked of the server; 0 for a cached copy, whose age isn't known
   let toolbarRefreshEl = null;

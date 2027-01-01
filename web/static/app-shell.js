@@ -679,7 +679,6 @@
       if (!sec) return;
       newPillEl = el("button", "bento-new-pill");
       newPillEl.type = "button";
-      newPillEl.style.cssText = "position:sticky;top:0;z-index:5;display:block;margin:0 auto;";
       newPillEl.addEventListener("click", flushNewPill);
       sec.insertBefore(newPillEl, sec.firstChild);
     }
@@ -704,43 +703,44 @@
   function onCacheDelta(delta, requestedAt) {
     if (!delta || !bentoCache) return;
     delta = settleUndone(delta);
+    const viewKey = bentoCache.listKey(selection);
+    if (heldNewRows.length && viewKey !== heldNewView) { heldNewRows = []; renderNewPill(); }
+    // The rows parked behind the pill aren't in allThreads, so patchThreadList can't reach them: reconcile
+    // them against this delta directly (drop tombstoned/moved-out, swap in fresh upserts, dedupe) before
+    // patching the visible list, so a tapped pill never re-inserts a dead thread or a stale copy. During a
+    // search too: the next feed won't say again what this one did.
+    if (heldNewRows.length) {
+      heldNewRows = bentoCache.reconcileHeld(heldNewRows, delta, selection);
+      renderNewPill();
+    }
     // The list in front of the reader: drop archived/deleted rows, refresh changed ones in place, and
     // place new conversations for this view -- at the top when the reader is there, else behind the pill.
-    if (!searchMode) {
-      const viewKey = bentoCache.listKey(selection);
-      if (heldNewRows.length && viewKey !== heldNewView) { heldNewRows = []; renderNewPill(); }
-      // The rows parked behind the pill aren't in allThreads, so patchThreadList can't reach them: reconcile
-      // them against this delta directly (drop tombstoned/moved-out, swap in fresh upserts, dedupe) before
-      // patching the visible list, so a tapped pill never re-inserts a dead thread or a stale copy.
-      if (heldNewRows.length) {
-        heldNewRows = bentoCache.reconcileHeld(heldNewRows, delta, selection);
+    // A list asked for after this delta already has all of it, and laying the older rows over it would bring
+    // back a conversation that has left since (a3006).
+    const res = requestedAt < listAskedAt ? { changed: false }
+      : bentoCache.patchThreadList(allThreads, delta, selection);
+    if (res.changed && searchMode) {
+      listReloading = true; // not on screen now: clearSearch reads it again (a3031)
+    } else if (res.changed) {
+      // The delta was asked for a moment ago; an action settled since isn't in it.
+      if (!res.inserted.length || newRowsCanSlideIn()) {
+        allThreads = withUnsettledActions(res.list, Date.now() - 3000);
+        applyCurrentView();
+      } else {
+        // Hold the new rows behind the pill, but apply the delta's updates/tombstones at once so the
+        // rest of the view stays current. res.list has the new rows inserted, so take them back out.
+        const held = new Set(res.inserted.map(function (r) { return String(r.thread_id); }));
+        allThreads = withUnsettledActions(res.list.filter(function (r) {
+          return !held.has(String(r.thread_id));
+        }), Date.now() - 3000);
+        // Dedupe: a thread already parked (and just reconciled above to its fresh copy) isn't held again.
+        const alreadyHeld = new Set(heldNewRows.map(function (r) { return String(r.thread_id); }));
+        res.inserted.forEach(function (r) {
+          if (!alreadyHeld.has(String(r.thread_id))) heldNewRows.push(r);
+        });
+        heldNewView = viewKey;
         renderNewPill();
-      }
-      // A list asked for after this delta already has all of it, and laying the older rows over it would bring
-      // back a conversation that has left since (a3006).
-      const res = requestedAt < listAskedAt ? { changed: false }
-        : bentoCache.patchThreadList(allThreads, delta, selection);
-      if (res.changed) {
-        // The delta was asked for a moment ago; an action settled since isn't in it.
-        if (!res.inserted.length || newRowsCanSlideIn()) {
-          allThreads = withUnsettledActions(res.list, Date.now() - 3000);
-          applyCurrentView();
-        } else {
-          // Hold the new rows behind the pill, but apply the delta's updates/tombstones at once so the
-          // rest of the view stays current. res.list has the new rows inserted, so take them back out.
-          const held = new Set(res.inserted.map(function (r) { return String(r.thread_id); }));
-          allThreads = withUnsettledActions(res.list.filter(function (r) {
-            return !held.has(String(r.thread_id));
-          }), Date.now() - 3000);
-          // Dedupe: a thread already parked (and just reconciled above to its fresh copy) isn't held again.
-          const alreadyHeld = new Set(heldNewRows.map(function (r) { return String(r.thread_id); }));
-          res.inserted.forEach(function (r) {
-            if (!alreadyHeld.has(String(r.thread_id))) heldNewRows.push(r);
-          });
-          heldNewView = viewKey;
-          renderNewPill();
-          applyCurrentView();
-        }
+        applyCurrentView();
       }
     }
     // The open thread (only when the detail pane is actually on screen): close it if

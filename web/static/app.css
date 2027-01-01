@@ -168,6 +168,9 @@ body { margin: 0; }
   --pf-v6-c-page__main-section--PaddingInlineEnd: 0;
   --pf-v6-c-page__main-section--PaddingBlockEnd: 0;
 }
+/* The "N new" pill, at the top of the scrolling list. Its display outranks the UA `[hidden]` rule, so restate that. */
+.bento-new-pill { position: sticky; top: 0; z-index: 5; display: block; margin: 0 auto; }
+.bento-new-pill[hidden] { display: none; }
 
 /* ---- Folder pane (PatternFly sidebar) ----------------------------------- */
 /* Phone-first: the sidebar is an off-canvas drawer, hidden to the inline-start

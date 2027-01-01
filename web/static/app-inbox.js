@@ -711,8 +711,10 @@
     searchStripRows = [];
     searchStripMeta = { done: false, atDeadline: false };
     renderSidebar(); // restore the nav highlight
-    if (listReloading) loadThreads(); // the search came before the list was read
-    else applyCurrentView();
+    if (!listReloading) { applyCurrentView(); return; }
+    // The search came before the list was read, or the list changed meanwhile. What waits behind the pill is in it.
+    if (heldNewRows.length) { heldNewRows = []; renderNewPill(); }
+    loadThreads();
   }
 
   // The "Search results for …" header with a clear (×) button, shown above server-search results.

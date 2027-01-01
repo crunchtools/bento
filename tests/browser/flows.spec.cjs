@@ -319,7 +319,7 @@ test("flow 4: label picker applies on Apply and discards on Esc", async ({ page 
     .toBe(true);
 });
 
-test("flow 4b: labelling from search results keeps the search; from the inbox it reloads the list", async ({ page }) => {
+test("flow 4b: labelling from search results keeps the search, and the inbox is read on leaving it; from the inbox it reloads the list", async ({ page }) => {
   await openList(page);
   const lists = []; // each list the page asks for: the search's words, or null for the inbox
   page.on("request", (r) => {
@@ -349,11 +349,18 @@ test("flow 4b: labelling from search results keeps the search; from the inbox it
   expect(lists).toEqual(["body text"]);
   expect(await rowCount(page)).toBe(found);
 
+  // A change feed says the label moved, which the inbox behind the search doesn't show: leaving reads it, once (a3031).
+  await expect.poll(async () => {
+    await page.evaluate(() => bentoCache.syncNow(onCacheDelta));
+    return page.evaluate(() => listReloading);
+  }).toBe(true);
+  expect(lists).toEqual(["body text"]);
   await page.fill("#search-input", ""); // leaves the search
-  await expect.poll(() => lists.length).toBe(1);
+  await expect.poll(() => lists).toEqual(["body text", null]);
+  await expect.poll(() => page.evaluate(() => listReloading)).toBe(false);
   await expect.poll(() => total(page)).toBeGreaterThan(0);
   await applyLabel();
-  await expect.poll(() => lists).toEqual(["body text", null]);
+  await expect.poll(() => lists).toEqual(["body text", null, null]);
 });
 
 test("flow 5: Summary / Original toggle flips and keeps the body rendered", async ({ page }) => {
@@ -1236,6 +1243,44 @@ test("flow 10a: after an error from the server the list shows what was saved", a
 // again, still has the conversation in the inbox. It must not put it back over the newer list.
 test.describe("late change feed", () => {
   test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+
+  const listed = (page, id) => page.evaluate((x) => allThreads.some((t) => t.thread_id === x), id);
+  const putBack = async (page, id) => {
+    await page.unrouteAll({ behavior: "wait" });
+    await page.evaluate((x) => fetch("/api/actions", { method: "POST",
+      body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+  };
+
+  // Another device archives it, or moves it back.
+  const elsewhere = async (page, action, id) => expect(await page.evaluate(([a, x]) => fetch("/api/actions", {
+    method: "POST", body: JSON.stringify({ action: a, thread_ids: [x] }) }).then((r) => r.ok), [action, id])).toBe(true);
+  // One more poll; false while another is on its way.
+  const poll = (page) => page.evaluate(() => bentoCache.syncNow(onCacheDelta).then((delta) => delta !== null));
+  const waiting = (page) => page.evaluate(() => heldNewRows.map((t) => t.thread_id));
+  // Open the list and name a conversation in it, once the first feed is in: that one only says what is there, not
+  // what has left.
+  const openWithFeed = async (page) => {
+    await openList(page);
+    await expect.poll(() => poll(page)).toBe(true);
+    return page.evaluate(() => {
+      const t = allThreads.find((x) => x.source === "gmail" && x.subject);
+      return { id: t.thread_id, subject: t.subject };
+    });
+  };
+  const archivedElsewhere = async (page, id) => {
+    await elsewhere(page, "archive", id);
+    await expect.poll(async () => { await poll(page); return listed(page, id); }).toBe(false);
+  };
+  // It leaves and comes back while Scott is further down the list, so it waits behind the "N new" pill.
+  const parkBehindPill = async (page, id) => {
+    await archivedElsewhere(page, id);
+    await page.locator(".bento-list-section").evaluate((sec) => { sec.scrollTop = 300; });
+    await elsewhere(page, "unarchive", id);
+    await expect.poll(async () => { await poll(page); return waiting(page); }).toEqual([id]);
+    await expect(page.locator(".bento-new-pill")).toHaveText("1 new");
+    expect(await listed(page, id)).toBe(false);
+  };
+
   test("flow 10c: a change feed older than the list does not bring an archived conversation back", async ({ page }) => {
     let release;
     const held = new Promise((resolve) => { release = resolve; });
@@ -1272,6 +1317,64 @@ test.describe("late change feed", () => {
     await page.unrouteAll({ behavior: "wait" });
     await page.evaluate((x) => fetch("/api/actions", { method: "POST",
       body: JSON.stringify({ action: "unarchive", thread_ids: [x] }) }), id);
+  });
+
+  // Regression (a3031): the pill stayed on screen for good once it had been used.
+  test("flow 10f: pressing the new pill shows what was waiting and takes the pill away", async ({ page }) => {
+    const { id } = await openWithFeed(page);
+    const pill = page.locator(".bento-new-pill");
+    await parkBehindPill(page, id);
+    await expect(pill).toBeVisible();
+    await pill.click();
+    expect(await listed(page, id)).toBe(true);
+    await expect(pill).toBeHidden();
+  });
+
+  // Regression (a3031): the inbox never heard of a feed that landed during a search, and was shown again as it stood
+  // before the search.
+  for (const change of ["leaves", "arrives", "was waiting behind the pill"]) {
+    test(`flow 10g: leaving a search shows the inbox as it is now, when mail ${change}`, async ({ page }) => {
+      const { id } = await openWithFeed(page);
+      const other = await page.evaluate((x) => allThreads.find((t) => t.source === "gmail" && t.thread_id !== x).thread_id, id);
+      if (change === "arrives") await archivedElsewhere(page, id);
+      if (change === "was waiting behind the pill") await parkBehindPill(page, id);
+      await page.fill("#search-input", "running late");
+      await page.press("#search-input", "Enter");
+      await expect(page.locator("li.bento-thread")).toHaveCount(1);
+
+      const [action, moved] = { leaves: ["archive", id], arrives: ["unarchive", id] }[change] || ["archive", other];
+      await elsewhere(page, action, moved);
+      // The device's own copy of the inbox hears of every feed, so it says when this one is in.
+      await expect.poll(async () => {
+        await poll(page);
+        return page.evaluate(async (x) => (await bentoCache.getList(selection)).some((t) => t.thread_id === x), moved);
+      }).toBe(action === "unarchive");
+      await expect(page.locator(".bento-search-header")).toContainText("running late");
+
+      await page.click('button[aria-label="Clear search"]');
+      await expect.poll(() => listed(page, moved)).toBe(action === "unarchive");
+      await expect.poll(() => listed(page, id)).toBe(change !== "leaves");
+      expect(await waiting(page)).toEqual([]);
+      await expect(page.locator(".bento-new-pill").filter({ visible: true })).toHaveCount(0);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      await putBack(page, moved);
+    });
+  }
+
+  // So does what waits behind the pill: a feed during a search can take that away too, and no later one says so again.
+  test("flow 10h: the new pill does not bring back what left while a search was on screen", async ({ page }) => {
+    const { id } = await openWithFeed(page);
+    await parkBehindPill(page, id);
+    await page.fill("#search-input", "running late");
+    await page.press("#search-input", "Enter");
+    await expect(page.locator("li.bento-thread")).toHaveCount(1);
+    await elsewhere(page, "archive", id);
+    await expect.poll(async () => { await poll(page); return waiting(page); }).toEqual([]);
+    await page.click('button[aria-label="Clear search"]');
+    await expect.poll(() => total(page)).toBeGreaterThan(0);
+    expect(await listed(page, id)).toBe(false);
+    await expect(page.locator(".bento-new-pill").filter({ visible: true })).toHaveCount(0);
+    await putBack(page, id);
   });
 });
 
