@@ -334,6 +334,7 @@ every run that uses it. Nothing else is excused.
 | Gmail | B7 | Gmail can't change or remove a sent reaction, so B7 on Gmail tests adding one only: react to the contact's message in Bento; passes when that emoji shows once on the message in Bento at once and in Gmail within seconds. No change step. | Scott, 2027-01-01 |
 | Gmail | B7 | Gmail greys reactions on group messages, so Bento greys React there with the reason. B7 runs on a one-to-one message. | Scott, 2027-01-01 |
 | Gmail | B3 | Gmail files Trash per message: when new mail arrives in a conversation that was in Trash, the new message goes to the inbox and the older one stays in Gmail's Trash. Passes when the conversation is back in Bento's inbox with the new message. | Scott, 2027-01-01 |
+| Slack | B2 | On a self-conversation Slack draws an unread mark only after a page reload. B2 passes when the change shows in Slack after a reload. | Scott (platform limits are exceptions), 2027-01-01 |
 | Slack | B3 | Archiving a Slack channel changes Bento only; Slack has no per-user archive for a channel. Passes when Bento archives and unarchives it. | Scott, 2027-01-01 |
 | Slack, Google Messages, Messenger, LinkedIn | B4 | Those platforms have no labels, so a label lives in Bento only. Passes when Bento adds and removes it and it survives a reload. | Scott, 2027-01-01 |
 | Google Messages, Messenger, LinkedIn | E3 | The platform doesn't show who reacted, so E3 is n/a there. | Scott, 2027-01-01 |
