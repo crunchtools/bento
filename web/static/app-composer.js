@@ -51,8 +51,10 @@
   async function storeUnsent(un) {
     un.dirty = false;
     if (!un.text.trim()) {
-      if (un.draftId) await deleteDraft(un.draftId);
+      if (!un.draftId) return;
+      await deleteDraft(un.draftId);
       un.draftId = 0;
+      loadDrafts();
       return;
     }
     const fields = { body: un.text, reply_to_message_id: un.target ? un.target.smid : "" };
@@ -70,6 +72,7 @@
       un.draftId = draft.id;
       bubbledDrafts.add(draft.id);
       saved = await postJSON2("PATCH", "/api/drafts/" + un.draftId, fields);
+      loadDrafts();
     }
     if (saved.body !== fields.body || saved.reply_to_message_id !== fields.reply_to_message_id) {
       throw new Error("the draft holds something else");
@@ -161,6 +164,18 @@
     if (messageBox) messageBox.input.focus();
   }
 
+  // A key pressed on the page while the open chat's box holds words or a quote is the rest of that message, never a
+  // shortcut: an "e" would archive the chat and a "#" delete it (a2914). Moving the cursor to the box as the key goes
+  // down makes the letter land there. True when the key was for the box.
+  function keyGoesToMessageBox(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || !messageBoxToKeep()) return false;
+    const un = unsentIn(messageBox.tid);
+    if (!un.target && !un.text.trim()) return false;
+    const onButton = e.target && (e.target.tagName === "BUTTON" || e.target.tagName === "A");
+    if (e.key.length === 1 && !(onButton && e.key === " ")) focusMessageBox();
+    return true;
+  }
+
   // Answer one message: say so above the box, and let him type.
   function replyInBox(tid, target) {
     changeUnsent(tid, { target: target });
@@ -237,7 +252,10 @@
     button.type = "button";
     button.title = look.title || "";
     button.appendChild(el("span", "pf-v6-c-button__text", "Send"));
-    button.addEventListener("click", submit);
+    button.addEventListener("click", function () {
+      submit();
+      input.focus(); // he may go on typing, and on the button those letters would be shortcuts (a2914)
+    });
     const row = el("div", look.css + "__row");
     row.appendChild(input);
     row.appendChild(button);

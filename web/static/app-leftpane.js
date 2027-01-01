@@ -326,17 +326,27 @@
     return frag;
   }
 
+  // Read the drafts that need him, for the Drafts row, its count and its list. Two reads can overlap and answer out of
+  // order, so only the last one asked for counts: the other put a count back that was no longer true (a2914).
+  let draftsAsked = 0;
   async function loadDrafts() {
+    const asked = ++draftsAsked;
+    let drafts;
     try {
       const res = await getJSON("/api/drafts");
-      draftsNeeding = (res && res.drafts) || [];
+      drafts = (res && res.drafts) || [];
     } catch (err) {
       // Server unreachable: no Drafts row until the next refresh, like the folders on the same failure.
-      draftsNeeding = [];
+      drafts = [];
       console.warn("Bento: /api/drafts unavailable:", err);
     }
-    renderSidebar();
-    if (!draftsView.hidden) renderDraftsList();
+    if (asked !== draftsAsked) return;
+    const changed = JSON.stringify(drafts) !== JSON.stringify(draftsNeeding);
+    draftsNeeding = drafts;
+    if (changed) { // it is also read every few seconds, and a redraw takes the keyboard off the sidebar
+      renderSidebar();
+      if (!draftsView.hidden) renderDraftsList();
+    }
     if (!currentThread) return;
     restoreUnsent(currentThread.thread_id);
     if (restoreFailedSends(currentThread.thread_id)) renderDetailBody();
@@ -393,7 +403,7 @@
     btn.type = "button";
     btn.addEventListener("click", function () {
       btn.disabled = true;
-      Promise.resolve(act()).then(loadDrafts, function (err) {
+      Promise.resolve(act()).then(loadDrafts).then(function () { btn.disabled = false; }, function (err) {
         console.warn("Bento: draft " + label + " failed", err);
         btn.disabled = false;
         showToast("Couldn't do that.", "danger");

@@ -72,8 +72,8 @@ const ALLOWED = {
     'd.source === "messages" ? "Message" : d.source === "slack"',
   ],
   "app-actions.js": [
-    // (C) widget: a Messages reply/draft is handled in its own box, not the mail editor.
-    'currentThread.source === "messages"', 'if (d.source === "messages" && !bentoIsNewChat(d.thread_id))',
+    // (C) widget: a Messages draft is handled in its own box, not the mail editor.
+    'if (d.source === "messages" && !bentoIsNewChat(d.thread_id))',
   ],
   "app-inbox.js": [
     // (A) display: the row's Delete label (the control itself is bentoCapability-driven).

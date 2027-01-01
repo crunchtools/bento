@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 # The package namespace is the monkeypatch seam for summarize_message (tests patch
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
-from bento.eml import NO_BODY, SAFE_IMAGE_MIME_TYPES, list_attachments
+from bento.eml import NO_BODY, SAFE_IMAGE_MIME_TYPES, html_to_text, list_attachments
 from bento.models import GMAIL_REACTION_SENT
 from bento.newsletter import (
     NewsletterDigester,
@@ -727,12 +727,37 @@ class ThreadsMixin(_Base):
             reply_to_message_id=pick("reply_to_message_id"),
         )
         # Reply all on a message Bento has only the summary of: the editor says the list may be short.
-        return _json(200, {**draft, "recipients_unread": "recipients_unread" in pre}, origin)
+        return _json(200, {**self._with_forwarded(draft), "recipients_unread": "recipients_unread" in pre}, origin)
 
     def _draft_get(self, raw_id: str) -> Response:
         draft_id = self._as_int(raw_id)
         draft = self._store.get_draft(draft_id) if draft_id is not None else None
-        return _json(200, draft) if draft else _json(404, {"error": "no such draft"})
+        return _json(200, self._with_forwarded(draft)) if draft else _json(404, {"error": "no such draft"})
+
+    def _with_forwarded(self, draft: dict[str, object]) -> dict[str, object]:
+        """The draft, and for a mail forward the message it carries as ``forwarded``, for the editor to show (a2914).
+        Gmail's own Forward adds the conversation's latest message under what Scott wrote, so it is only shown and is
+        never part of the draft's body, which would send it twice."""
+        if draft["kind"] != "forward" or draft["source"] != "gmail":
+            return draft
+        detail = self._store.get_thread(str(draft["thread_id"]))
+        if detail is None or not detail.messages:
+            return draft
+        last = detail.messages[-1]
+        body = last.body_text.strip()
+        if body in ("", NO_BODY):
+            body = html_to_text(last.body_html).strip() if last.body_html else ""
+        return {
+            **draft,
+            "forwarded": {
+                "from": f"{last.from_name} <{last.from_address}>" if last.from_name else last.from_address,
+                "date": last.date,
+                "subject": last.subject,
+                "to": last.to,
+                "attachments": last.attachments,
+                "body": body,
+            },
+        }
 
     def _draft_update(self, raw_id: str, origin: str | None, body: bytes) -> Response:
         draft_id = self._as_int(raw_id)

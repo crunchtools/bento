@@ -1837,3 +1837,39 @@ test("flow 30: what he types in a Messenger chat survives messages arriving, a r
   await expect(page.locator("#editor-to")).toBeVisible();
   await page.locator("#editor-discard").click();
 });
+
+// Opening Reply left the keyboard on the page, where "e" archives and "#" deletes (a2914).
+test("flow 31: what he types after Reply lands in the message, and never archives or deletes", async ({ page }) => {
+  const actions = [];
+  page.on("request", (req) => { if (req.method() === "POST" && /\/api\/actions$/.test(req.url())) actions.push(JSON.parse(req.postData()).action); });
+  const harmful = () => actions.filter((a) => a !== "read");
+  await openList(page);
+  await page.locator("li.bento-thread", { hasText: "Subject number" }).first().click();
+  await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+  await page.locator('#detail-view [aria-label="Reply"]').last().click();
+  const body = page.locator("#editor-body");
+  await expect(body).toBeFocused();
+  await page.keyboard.type("see # me");
+  await expect(body).toHaveValue("see # me");
+  await page.locator("#editor-discard").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+
+  await page.locator("#detail-view").getByRole("button", { name: /Forward/ }).last().click();
+  await expect(page.locator("#editor-to")).toBeFocused();
+  await expect(page.locator("#editor-forwarded")).toContainText("Gmail adds this message below yours");
+  await expect(page.locator("#editor-forwarded")).toContainText("From:");
+  await page.locator("#editor-discard").click();
+  await expect.poll(() => hidden(page, "#editor-view")).toBe(true);
+
+  await page.goto("/#thread/" + encodeURIComponent("messenger:7001"));
+  const input = page.locator(".bento-chatcompose__input");
+  await page.getByRole("button", { name: "Reply", exact: true }).first().click();
+  await expect(input).toBeFocused();
+  await input.evaluate((box) => box.blur()); // as a click on the page does
+  await page.keyboard.type("e#e");
+  await expect(input).toHaveValue("e#e");
+  expect(harmful()).toEqual([]);
+  expect(await hidden(page, "#detail-view")).toBe(false);
+  await input.fill("");
+  await page.getByRole("button", { name: "Cancel reply" }).click();
+});

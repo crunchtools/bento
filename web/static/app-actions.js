@@ -457,6 +457,7 @@
     // Never hijack typing (search box, editor, any input/contenteditable).
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT"
         || t.isContentEditable)) return;
+    if (keyGoesToMessageBox(e)) return;
     const intent = window.BentoKeymap.keyToAction(e, { pendingG: pendingG });
     if (!intent) return;
     if (pendingG && intent.type !== "startG") { pendingG = false; if (gTimer) clearTimeout(gTimer); }
@@ -516,9 +517,9 @@
       case "compose": {
         e.preventDefault();
         if (intent.kind === "compose") { openEditor("compose", ""); break; }
-        // Reply (r) goes where the source can send (Gmail, Slack); a read-only text takes none.
+        // Reply (r) goes where the source can send: the editor, or the chat's own box where it has one.
         // Reply all / Forward (a/f) are email-only, so they stay no-ops on any chat thread.
-        if (intent.kind === "reply" && currentThread && currentThread.source === "messages") {
+        if (intent.kind === "reply" && currentThread && UNSENT_BOX_SOURCES.indexOf(currentThread.source) >= 0) {
           focusMessageBox();
           break;
         }
@@ -663,6 +664,7 @@
           onClick: function () { openDraftById(d.id); },
         });
       });
+      loadDrafts(); // a send that went out, or came back, changes what the Drafts row counts
     } catch (err) { console.warn("Bento: send-failure poll failed", err); } finally { sendPollRunning = false; }
   }
 

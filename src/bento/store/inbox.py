@@ -485,10 +485,10 @@ class InboxMixin(_Base):
     ) -> dict[str, object]:
         """Guarded A01 placement sweep from a complete-list walk (walk count = ``len(seen_thread_ids)``), the
         Messenger mechanism generalized off ``SourceDescriptor.placement`` so any source that declares
-        ``authoritative_sweep`` drives it (a2884 Messenger; a2892 LinkedIn). First, always and ungated, bring
-        back any archived chat the walk shows is back in the source's list (``bring_back_places``) -- an add is
-        safe on any read. Then remove the chats gone at the source, under guards. The bring-back and gone
-        ``inbox_reason`` stamps come from the descriptor's ``placement``.
+        ``authoritative_sweep`` drives it (a2884 Messenger; a2892 LinkedIn). First, unless the source names each
+        conversation's place itself (``per_thread_places``), bring back any archived chat the walk shows is back in
+        the source's list (``bring_back_places``). Then remove the chats gone at the source, under guards. The
+        bring-back and gone ``inbox_reason`` stamps come from the descriptor's ``placement``.
 
         A ``complete`` walk reached the list's bottom, so it is authoritative over the WHOLE list: every unseen
         thread is eligible regardless of age (sweep floor None), and a single honest walk sweeps at once. A
@@ -504,8 +504,12 @@ class InboxMixin(_Base):
         SECOND walk at least ``confirm_gap_min`` minutes later agrees within ``margin``, so a mis-claimed read
         never empties the inbox. Returns {applied, removed, high_water, back[, swept][, skipped]}."""
         place = SOURCES[source].placement if source in SOURCES else Placement()
-        back = len(
-            self.bring_back_places(account, source, seen_thread_ids, place.bring_back_reason)
+        # Not where the source names each conversation's place itself (LinkedIn): its list is whatever a tab last heard,
+        # so a tab left open would undo an archive LinkedIn still holds (a2914). ``set_linkedin_places`` does it there.
+        back = (
+            0
+            if place.per_thread_places
+            else len(self.bring_back_places(account, source, seen_thread_ids, place.bring_back_reason))
         )  # takes its own lock; must not nest
         gone_reason = place.gone_reason
         count = len(seen_thread_ids)

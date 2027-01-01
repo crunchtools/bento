@@ -71,14 +71,13 @@ LINKEDIN = SourceDescriptor(
     # list, walked to the floor, drives the authoritative sweep so a conversation LinkedIn no longer lists
     # at all -- deleted at LinkedIn, which ``places`` never mentions -- leaves Bento's inbox (gone-at-source),
     # while places keeps owning the inbox/away moves. It is a DOM list (an ADD is un-floored) with a client
-    # floor, and the sweep's bring-back resurrects only a chat Scott archived in Bento that LinkedIn relisted.
+    # floor. The sweep never brings a chat back here: only ``places`` and a newer message do (a2914).
     placement=Placement(
         complete_list_read=True,
         authoritative_sweep=True,
         per_thread_places=True,
         dom_list=True,
         client_floor=True,
-        bring_back_reason="linkedin:inbox",
         gone_reason="gone-at-source",
     ),
     # A LinkedIn send must name an existing conversation, or the person picked from LinkedIn's people

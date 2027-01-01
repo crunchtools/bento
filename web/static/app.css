@@ -1308,6 +1308,17 @@ body { margin: 0; }
 .bento-editor__person-headline { display: block; font-size: 0.85rem; color: var(--pf-t--global--text--color--subtle, #5f6368); }
 .bento-editor__bodywrap { display: block; }
 .bento-editor__bodywrap textarea { inline-size: 100%; min-block-size: 14rem; resize: vertical; }
+.bento-editor__forwarded {
+  border-inline-start: 3px solid var(--pf-t--global--border--color--default, #c7c7c7);
+  padding-inline-start: 0.75rem;
+  max-block-size: 16rem;
+  overflow-y: auto;
+  font-size: 0.9rem;
+}
+.bento-editor__forwarded[hidden] { display: none; }
+.bento-editor__forwarded p { margin: 0; }
+.bento-editor__forwarded-note { color: var(--pf-t--global--text--color--subtle, #5f6368); }
+.bento-editor__forwarded-body { margin-block-start: 0.6rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .bento-editor__actions {
   display: flex; align-items: center; gap: 0.5rem;
   margin-block-start: 0.25rem; flex-wrap: wrap;

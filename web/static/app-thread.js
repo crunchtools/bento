@@ -1402,7 +1402,7 @@
         renderDetailBody();
       }));
       actions.appendChild(pendingSendAction("Dismiss", function () {
-        discardChatDraft(p.draftId).catch(function (e) { console.warn("Bento: draft discard failed", e); });
+        discardChatDraft(p.draftId).then(loadDrafts).catch(function (e) { console.warn("Bento: draft discard failed", e); });
         removePending(p);
         renderDetailBody();
       }));

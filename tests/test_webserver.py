@@ -2241,6 +2241,39 @@ def test_chat_forward_opens_as_a_new_message_with_the_chosen_text(app: BentoApp)
     assert forward("messenger:M7")[0] == 400  # not in this conversation
 
 
+def test_a_mail_forward_shows_the_message_gmail_will_add(app: BentoApp) -> None:
+    # a2914: the editor was empty, so nothing said what would go. It is shown apart from the body, since Gmail adds it
+    # as it sends and a copy in the body would go twice.
+    lines = [
+        IngestMessage(
+            source_message_id=f"m{n}",
+            source_thread_id="abc123",
+            from_name="Ann",
+            from_address="ann@example.com",
+            to="me@example.com",
+            subject="Plans",
+            body_text=text,
+            ts=1_700_000_000.0 + n,
+        )
+        for n, text in enumerate(("first words", "the latest words"))
+    ]
+    app._store.upsert_messages("me@example.com", lines)
+
+    def drafted(kind: str) -> dict[str, Any]:
+        asked = {"kind": kind, "thread_id": "gmail:abc123"}
+        made = json.loads(app.handle("POST", "/api/drafts", None, json.dumps(asked).encode()).body)
+        again = json.loads(app.handle("GET", f"/api/drafts/{made['id']}", None, b"").body)
+        assert again.get("forwarded") == made.get("forwarded")  # and when it is opened again from Drafts
+        return made
+
+    forward = drafted("forward")
+    assert forward["body"] == ""
+    shown = forward["forwarded"]
+    assert (shown["from"], shown["subject"], shown["to"]) == ("Ann <ann@example.com>", "Plans", "me@example.com")
+    assert shown["body"] == "the latest words"
+    assert "forwarded" not in drafted("reply")
+
+
 def test_chat_forward_without_a_source_message_is_refused(app: BentoApp) -> None:
     _approve_account(app, "slack", "workspace")
     app._store.update_settings({"sync_window_days": 0})

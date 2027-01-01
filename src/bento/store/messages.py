@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from bento.eml import IngestMessage, html_to_text, list_attachments, parse_date_utc, parse_eml
 from bento.emoji import demojize_to_unicode, normalize_reactions, predates_own_reaction, preserve_own_reactions
+from bento.sources import SOURCES
 
 from ._constants import (
     _ACTIONS_IN_FLIGHT,
@@ -781,6 +782,8 @@ class MessagesMixin(_Base):
                             (thread_id, f"{message.source}:L%", message_id),
                         ).fetchall()
                     ]
+                    if existing is None and SOURCES[message.source].placement.per_thread_places:
+                        self._keep_archived_locked(message_id, thread_id, stale_ids)
                     for stale_id in stale_ids:
                         self._delete_message_rows_locked(stale_id)
                 self._collapse_derived_duplicates(message, account, from_address, subject)
@@ -817,6 +820,27 @@ class MessagesMixin(_Base):
             self._wake_snoozes_locked(threads)
             self._untrash_returned_chats_locked()
         return stored, threads, new_count
+
+    def _keep_archived_locked(self, message_id: str, thread_id: str, replaced: list[str]) -> None:
+        """Keep an archived conversation archived when its list line is stored under a new id, which happens each time
+        its words or its time are read differently: without the archive's stamp the line counted as new, and the whole
+        chat came back seconds after the archive (a2914). Only a line no newer than the archive takes the stamp, so a
+        new message still brings the chat back. Only for a source that says itself when a conversation is back
+        (LinkedIn): a Messages or Messenger line's time is too coarse to hold a new one to. An action still on its way
+        puts the new line back too, should it be undone or refused. The caller holds the lock."""
+        self._conn.execute(
+            "UPDATE messages SET (archived_at, inbox_reason, inbox_changed_at) ="
+            " (SELECT archived_at, inbox_reason, inbox_changed_at FROM messages"
+            "  WHERE thread_id = ?1 AND message_id <> ?2 ORDER BY archived_at DESC LIMIT 1)"
+            " WHERE message_id = ?2 AND in_inbox = 0 AND COALESCE(NULLIF(ts_utc, ''), received_at) <="
+            " (SELECT MAX(archived_at) FROM messages WHERE thread_id = ?1 AND message_id <> ?2)",
+            (thread_id, message_id),
+        )
+        self._conn.executemany(
+            "UPDATE actions SET undo = replace(undo, ?1, ?2), prior = replace(prior, ?1, ?2)"
+            " WHERE thread_id = ?3 AND state IN ('queued', 'sent')",
+            [(json.dumps(old), json.dumps(message_id), thread_id) for old in replaced],
+        )
 
     def _late_self_note_locked(self, message_id: str, existing: sqlite3.Row, ts_utc: str) -> bool:
         """Whether a stored Slack message, only now known to be Scott's note to himself, is still news. Slack's page

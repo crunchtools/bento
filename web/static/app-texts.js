@@ -72,7 +72,7 @@
       textSends[tid] = textSends[tid].filter(function (s) { return s !== send; });
       drawTextSends(tid);
       if (!send.id) return;
-      deleteDraft(send.id).catch(function (err) { console.warn("Bento: discarding a text failed", err); });
+      deleteDraft(send.id).then(loadDrafts).catch(function (err) { console.warn("Bento: discarding a text failed", err); });
     }
     action(send.maybe_sent ? "Try again (may arrive twice)" : "Retry", function () { queueText(tid, send); });
     action("Edit", function () {

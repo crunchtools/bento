@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from bento.eml import IngestMessage, list_attachments
-from bento.store import DEFAULT_SETTINGS, CountScope, SourceLabel, Store, ThreadRow, derive_message_id
+from bento.store import DEFAULT_SETTINGS, CountScope, Press, SourceLabel, Store, ThreadRow, derive_message_id
 from bento.store._rows import adds_attachment
 
 
@@ -5460,6 +5460,64 @@ def test_linkedin_place_never_undoes_a_fresh_change_made_in_bento(store: Store) 
     store._conn.execute("UPDATE actions SET updated_at = '2026-01-01T00:00:00+00:00'")
     store._conn.commit()
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+
+
+@pytest.mark.parametrize("has_messages", [True, False])
+def test_linkedin_archive_holds_when_its_list_line_is_stored_afresh(store: Store, has_messages: bool) -> None:
+    # a2914, seen live: five seconds after the archive the same last message came back as a line with a new id and no
+    # archive stamp, and the whole chat was in the inbox again while LinkedIn still had it archived.
+    def line(mid: str, words: str, ts: float) -> None:
+        row = IngestMessage(
+            source="linkedin", source_message_id=mid, source_thread_id="c1", from_name="Milo Sandberg", to="me",
+            chip="DM", subject=words, snippet=words, body_text=words, ts=ts,
+        )  # fmt: skip
+        store.upsert_messages("linkedin", [row])
+        store.set_inbox_truth("linkedin", "linkedin", {mid}, floor="2020-01-01T00:00:00", remove=False)
+
+    _linkedin_in_inbox(store)
+    if has_messages:
+        line("Mc1_h", "hi", 1_700_000_000.0)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    line("Lc1_h2", "hi, read differently", 1_700_000_000.0)
+    line("Lc1_h3", "hi, and differently again", 1_700_000_000.0)
+    assert not _linkedin_is_in_inbox(store)
+    line("Lc1_new", "one more thing", datetime.now(UTC).timestamp() + 1)  # a real new message still brings it back
+    assert _linkedin_is_in_inbox(store)
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_a_linkedin_archive_taken_back_returns_a_chat_whose_list_line_was_replaced(store: Store, refused: bool) -> None:
+    # a2914: the line the archive was made on is gone by then, so the one in its place must come back instead.
+    _linkedin_in_inbox(store)
+    action = store.perform_action("archive", "linkedin:c1", press=Press(hold=timedelta(seconds=0 if refused else 60)))
+    assert action is not None
+    line = IngestMessage(
+        source="linkedin", source_message_id="Lc1_h2", source_thread_id="c1", from_name="Milo Sandberg", to="me",
+        chip="DM", subject="hi!", snippet="hi!", body_text="hi!", ts=1_700_000_000.0,
+    )  # fmt: skip
+    store.upsert_messages("linkedin", [line])
+    assert not _linkedin_is_in_inbox(store)
+    if refused:
+        store._conn.execute("UPDATE actions SET state = 'sent', attempts = 99")
+        store._conn.commit()
+        store.complete_action(int(action["id"]), ok=False, error="LinkedIn's menu doesn't offer that")
+    else:
+        store.undo_actions([int(action["id"])])
+    assert _linkedin_is_in_inbox(store)
+    assert store._conn.execute("SELECT archived_at FROM messages").fetchone()[0] == ""
+
+
+def test_a_linkedin_tab_left_open_never_undoes_an_archive(store: Store) -> None:
+    # a2914: its list still names the conversation long after. Only LinkedIn's own word on the place counts.
+    _linkedin_in_inbox(store)
+    assert store.perform_action("archive", "linkedin:c1") is not None
+    store._conn.execute("UPDATE actions SET state = 'done', updated_at = '2026-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    result = store.sweep_if_authoritative("linkedin", "linkedin", {"linkedin:c1"}, floor="2020-01-01T00:00:00")
+    assert result["back"] == 0
+    assert not _linkedin_is_in_inbox(store)
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    assert _linkedin_is_in_inbox(store)
 
 
 def test_linkedin_place_brings_a_sponsored_inmail_back_to_the_inbox(store: Store) -> None:

@@ -15,7 +15,7 @@ const read = (name) => fs.readFileSync(path.join(__dirname, "../../web/static", 
 const LEFTPANE = read("app-leftpane.js");
 const SOURCE = [
   read("app.js"), read("app-thread.js"), read("app-compose.js"), read("app-composer.js"), read("app-texts.js"),
-  LEFTPANE.slice(LEFTPANE.indexOf("  async function loadDrafts()"), LEFTPANE.indexOf("  // Why a draft is listed")),
+  LEFTPANE.slice(LEFTPANE.indexOf("  let draftsAsked"), LEFTPANE.indexOf("  // Why a draft is listed")),
 ].join("\n");
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise(setImmediate); };
 
@@ -55,7 +55,8 @@ function dom() {
   }
   Object.assign(doc, {
     createElement: (tag) => new Node(tag), createDocumentFragment: () => new Node("#fragment"),
-    getElementById: (id) => (id === "editor-title" ? new Node("h2") : null), addEventListener(type, fn) { this.listeners[type] = fn; }, removeEventListener() {},
+    ids: { "editor-forwarded": new Node("section") },
+    getElementById(id) { return id === "editor-title" ? new Node("h2") : this.ids[id] || null; }, addEventListener(type, fn) { this.listeners[type] = fn; }, removeEventListener() {},
   });
   return { doc, Node };
 }
@@ -319,6 +320,82 @@ test("Forward on a chat message opens a new message with its text, for him to ad
   p.sandbox.postJSON = async (url, body) => { p.asked = [url, { ...body }]; return p.srv.ask("POST", url, body); };
   await p.run(`openEditor("forward", "messenger:9", "messenger:m1")`);
   assert.deepEqual(p.asked, ["/api/drafts", { kind: "forward", thread_id: "messenger:9", message_id: "messenger:m1" }]);
+});
+
+test("the editor opens with the cursor where he types first: the words of a reply, who a new message is for (a2914)", async () => {
+  const at = async (kind, tid, to) => {
+    const p = page();
+    p.sandbox.postJSON = async () => ({ id: 1, kind, source: "gmail", account: "me", thread_id: tid, to, body: "" });
+    await p.run(`openEditor("${kind}", "${tid}")`);
+    return Object.keys(p.sandbox).find((name) => name.startsWith("editor") && p.sandbox[name] === p.doc.activeElement);
+  };
+  assert.equal(await at("reply", "gmail:T1", "ann@example.com"), "editorBody");
+  assert.equal(await at("reply_all", "gmail:T1", ""), "editorBody");
+  assert.equal(await at("forward", "gmail:T1", ""), "editorTo");
+  assert.equal(await at("forward", "gmail:T1", "bob@example.com"), "editorBody");
+  assert.equal(await at("compose", "", ""), "editorTo");
+});
+
+test("a mail Forward shows the message that goes with it, and never puts it in his own words (a2914)", async () => {
+  const p = page();
+  const shown = p.doc.ids["editor-forwarded"];
+  const open = async (draft) => {
+    p.sandbox.postJSON = async () => ({ id: 1, source: "gmail", account: "me", thread_id: "gmail:T1", to: "", body: "", ...draft });
+    await p.run('openEditor("forward", "gmail:T1")');
+  };
+  await open({ kind: "forward", forwarded: { from: "Ann <ann@example.com>", date: "Friday", subject: "Plans", to: "me", attachments: "1 PDF", body: "Lunch?" } });
+  assert.equal(shown.hidden, false);
+  assert.match(shown.textContent, /Gmail adds this message.*From: Ann <ann@example\.com>Date: FridaySubject: PlansTo: meAttached: 1 PDFLunch\?/);
+  assert.equal(p.sandbox.editorBody.value, "");
+  await open({ kind: "forward", forwarded: { from: "Ann", body: "" } });
+  assert.match(shown.textContent, /doesn't have this message's text yet/);
+  await open({ kind: "reply" });
+  assert.deepEqual([shown.hidden, shown.textContent], [true, ""]);
+});
+
+test("a key pressed on the page while a chat reply is under way is for its box, not a shortcut (a2914)", () => {
+  const p = page();
+  const key = (k, more = {}) => {
+    p.doc.activeElement = null;
+    p.sandbox.pressed = { key: k, target: { tagName: "BODY" }, ...more };
+    return [p.run("keyGoesToMessageBox(pressed)"), p.doc.activeElement === p.box()];
+  };
+  p.show("linkedin:2-abc");
+  assert.deepEqual(key("e"), [false, false], "nothing begun: e is Archive");
+  p.run('replyInBox("linkedin:2-abc", { smid: "m1", snippet: "Lunch on Friday?" })');
+  for (const k of ["e", "#"]) assert.deepEqual(key(k), [true, true]);
+  assert.deepEqual(key("Escape"), [true, false]);
+  assert.deepEqual(key(" ", { target: { tagName: "BUTTON" } }), [true, false], "Space still presses the button it is on");
+  assert.deepEqual(key("r", { ctrlKey: true }), [false, false]);
+  p.press("Cancel reply");
+  assert.deepEqual(key("e"), [false, false]);
+  p.type("Half a thought");
+  assert.deepEqual(key("e"), [true, true]);
+  p.press("Send");
+  assert.equal(p.doc.activeElement, p.box(), "and he can go on typing after Send");
+  p.show("gmail:T1");
+  assert.equal(p.run("keyGoesToMessageBox(pressed)"), false);
+});
+
+test("the Drafts count follows the drafts: one typed, one emptied, and an answer that comes late (a2914)", async () => {
+  const p = page();
+  const count = () => p.sandbox.draftsNeeding.length;
+  p.show("messenger:9");
+  p.type("later");
+  await p.tick();
+  assert.equal(count(), 1);
+  p.type("");
+  await p.tick();
+  assert.equal(count(), 0);
+
+  const answers = [];
+  p.sandbox.getJSON = () => new Promise((resolve) => answers.push(resolve));
+  const reads = [p.run("loadDrafts()"), p.run("loadDrafts()")];
+  const draft = (id) => ({ id, thread_id: "", source: "gmail", state: "draft", body: "x" });
+  answers[1]({ drafts: [draft(1)] });
+  answers[0]({ drafts: [draft(1), draft(2)] }); // asked before the second draft was sent, answered after
+  await Promise.all(reads);
+  assert.equal(count(), 1);
 });
 
 // Slack and Gmail are answered in the full editor, which opens over the conversation.

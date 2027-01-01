@@ -273,6 +273,32 @@
     resetPeople(d, descriptor);
     updatePickerSendState();
     setEditorSendLabel(d);
+    paintForwarded(d);
+  }
+
+  // Where he types first: who it goes to while that is open and empty, else the message itself (a2914). Until then the
+  // keyboard was on the editor's frame, and the words of a reply went nowhere.
+  function firstEditorField(d) {
+    const asksWho = d.kind !== "reply" && d.kind !== "reply_all" && !editorTo.closest(".bento-editor__row").hidden;
+    return asksWho && !editorTo.value.trim() ? editorTo : editorBody;
+  }
+
+  // The message a mail Forward carries. Gmail puts it under his words as it sends, so it is shown here to read, never
+  // as text in the box, which would send it twice (a2914). A chat's Forward has its text in the box already.
+  function paintForwarded(d) {
+    const box = document.getElementById("editor-forwarded");
+    if (!box) return;
+    const original = d.kind === "forward" ? d.forwarded : null;
+    box.hidden = !original;
+    box.textContent = "";
+    if (!original) return;
+    box.appendChild(el("p", "bento-editor__forwarded-note", "Gmail adds this message below yours when it sends:"));
+    [["From", original.from], ["Date", original.date], ["Subject", original.subject], ["To", original.to],
+      ["Attached", original.attachments]].forEach(function (line) {
+      if (line[1]) box.appendChild(el("p", "bento-editor__forwarded-line", line[0] + ": " + line[1]));
+    });
+    box.appendChild(el("div", "bento-editor__forwarded-body",
+      original.body || "Bento doesn't have this message's text yet. Gmail still includes it."));
   }
 
   // Open the editor on a draft that ``getDraft`` resolves (created fresh, or re-fetched), holding the
@@ -289,6 +315,7 @@
       if (((typeof BENTO_SOURCES !== "undefined" && BENTO_SOURCES[fs]) || {}).requires_picker) await loadRecipients(fs, d.account);
       fillEditorFields(d);
       openOverlay(editorView, editorPanel);
+      firstEditorField(d).focus();
     } catch (err) {
       showError(errorMessage);
     } finally {
