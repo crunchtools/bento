@@ -572,6 +572,7 @@ test("prepareMessagesDraft: says whether the tab is missing, asleep, or open and
     const reply = await loadMessagesWorker(tabs, {}).prepareMessagesDraft({ id: 1, body: "hi" });
     assert.match(reply.error, why);
     assert.match(reply.error, /not sent$/);
+    assert.doesNotMatch(reply.error, /reload/i); // a reload can end the one paired session (a2943)
   }
 });
 

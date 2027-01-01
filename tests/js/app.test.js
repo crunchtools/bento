@@ -1648,8 +1648,31 @@ test("renderSearchStatusStrip: an unsearched row says why and what to do, and no
     [{ kind: "gmail", label: "Gmail", state: "unasked", found: found || 0, reason: reason }], { done: true, atDeadline: false }));
   assert.deepEqual(said("busy"), ["Couldn't ask Gmail: it was busy. Search again in a minute."]);
   assert.deepEqual(said("no_tab"), ["Couldn't search Gmail: it isn't open in a browser tab. Open it and search again."]);
-  assert.deepEqual(said("no_answer"), ["Couldn't search Gmail: its tab didn't answer. Reload that tab and search again."]);
-  assert.deepEqual(said("failed", 2), ["Couldn't search Gmail: the search didn't work on its page. Reload that tab and search again. · 2 found"]);
+  assert.deepEqual(said("no_answer"), ["Couldn't search Gmail: its tab didn't answer. Click that tab once and search again."]);
+  assert.deepEqual(said("failed", 2), ["Couldn't search Gmail: the search didn't work on its page. Search again in a minute. · 2 found"]);
+});
+
+test("renderSearchStatusStrip: no reason Google Messages wasn't searched tells Scott to reload its tab (a2943)", () => {
+  const render = loadStrip();
+  for (const reason of ["busy", "no_tab", "no_answer", "failed", undefined]) {
+    const [said] = stripTexts(render(
+      [{ kind: "messages", label: "Google Messages", state: "unasked", found: 0, reason: reason }], { done: true, atDeadline: false }));
+    assert.match(said, /Google Messages: /);
+    assert.doesNotMatch(said, /reload|refresh/i);
+  }
+});
+
+test("no text in Bento, its server or its extension says to reload a tab or page (a2943)", () => {
+  // Google Messages allows one paired web session, and a reload can end it. Comments may mention reloads.
+  const root = path.join(__dirname, "..", "..");
+  const files = ["web/static", "extension/chrome", "src/bento"].flatMap((dir) =>
+    fs.readdirSync(path.join(root, dir), { recursive: true }).filter((name) => /\.(js|html|py)$/.test(name)).map((name) => path.join(dir, name)));
+  assert.ok(files.length > 50, "the scan found Bento's files");
+  const advice = /\b(reload|refresh)(ing)? (that|the|its|your|this)( [\w']+){0,3} (tab|page)\b/i;
+  const found = files.flatMap((file) => fs.readFileSync(path.join(root, file), "utf8").split("\n")
+    .map((line) => line.replace(/^\s*(\/\/|\*|\/\*|#).*|\s(\/\/|#) .*/, "")).filter((line) => /["'`>]/.test(line) && advice.test(line))
+    .map((line) => file + ": " + line.trim()));
+  assert.deepEqual(found, []);
 });
 
 test("renderSearchStatusStrip: 'No older matches.' only when every source actually ran (a2923)", () => {

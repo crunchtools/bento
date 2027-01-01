@@ -495,7 +495,7 @@ async function injectMessagesTab(tab) {
 const MESSAGES_TAB_TROUBLE = {
   closed: "isn't open in Chrome",
   asleep: "is asleep in Chrome; click its tab once",
-  absent: "is open, but Bento couldn't start in its tab; reload that tab",
+  absent: "is open, but Bento couldn't start in its tab; try again in a minute",
   silent: "is open, but its tab isn't responding; click it once and try again",
   refused: "is open, but Chrome won't let Bento into its tab; check the extension's site access",
 };
