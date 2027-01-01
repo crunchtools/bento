@@ -287,7 +287,7 @@ and needs Scott's approval (below).
 | Slack | thread reply / message in the conversation | DM and group DM: closed in the sidebar; a channel is never left | Scott names one | owner + test contact | own tabs |
 | Google Messages | quote-reply / message in the conversation | Google Messages archive | Scott names a number never texted | owner + test contact | one tab only, the owner's, never reloaded |
 | Messenger | quote-reply / message in the conversation | Messenger archive | Scott names one | owner + test contact | own tabs |
-| LinkedIn | quote-reply / message in the conversation | LinkedIn archive | Brian Stinson (approved) | owner + test contact | own tabs |
+| LinkedIn | quote-reply / message in the conversation | LinkedIn archive | Brian Stinson (approved). For non-destructive steps (archive/unarchive, read/unread, labels, search, open), use the conversation with Eric Curtin, which has many sends and receives; never send to Eric (Scott, 2027-01-01) | owner + test contact | own tabs |
 
 ## Recording a run
 
