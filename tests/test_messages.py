@@ -1029,6 +1029,28 @@ def test_a_file_appears_once_though_the_list_leaves_out_its_name(
     assert len(_group(store, words, preview, sender=sender, minutes=1).messages) == cards + 1
 
 
+@pytest.mark.parametrize(
+    ("words", "preview", "sender", "cards"),
+    [
+        ("Photo", "Picture", "Pat Roe", 1),  # the live row (a3054)
+        ("Photo", "Pat: Picture", "Pat Roe", 1),
+        ("Voice message", "Audio clip", "Pat Roe", 1),
+        ("Voice message", "Pat: Audio clip", "Pat Roe", 1),
+        ("Video", "Video", "Pat Roe", 1),  # the two agree on these
+        ("Video", "Pat: Video", "Pat Roe", 1),
+        ("Photo", "Pat: Picture", "Lee Roe", 2),  # someone else's picture, not collected yet
+        ("Photo", "Pat: Picture this", "Pat Roe", 2),
+        ("Photo", "Audio clip", "Pat Roe", 2),  # a newer message, not collected yet
+        ("see you at seven", "Picture", "Pat Roe", 2),
+        ("see you at seven", "", "Pat Roe", 2),
+    ],
+)
+def test_a_picture_or_recording_appears_once_though_the_list_calls_it_something_else(
+    store: Store, words: str, preview: str, sender: str, cards: int
+) -> None:
+    assert len(_group(store, words, preview, sender=sender, minutes=1).messages) == cards + 1
+
+
 _REACTED = "\u200b❤️\u200b to “ {} ”"  # as Google Messages lists a reaction
 
 
@@ -1179,6 +1201,15 @@ def test_a_kept_text_gives_way_to_the_real_one(store: Store) -> None:
     store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("a", "dinner at 7?", 0)])
     assert _shown(store) == ["dinner at 7?", "see you"]
     assert [row.message_count for row in store.sync_delta(cursor, [MESSAGES_ACCOUNT])[0]] == [2]  # an open page is told
+
+
+@pytest.mark.parametrize(("line", "words"), [("Lee: Picture", "Photo"), ("Lee: Audio clip", "Voice message")])
+def test_a_kept_picture_or_recording_gives_way_to_the_real_one(store: Store, line: str, words: str) -> None:
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed(line, 20)])
+    store.upsert_messages(MESSAGES_ACCOUNT, [_listed("see you", 2 * _MIN, own=True)])
+    assert _shown(store) == [line, "see you"]
+    store.upsert_messages(MESSAGES_ACCOUNT, [_bubble("a", words, 0)])
+    assert _shown(store) == [words, "see you"]
 
 
 def test_a_text_already_collected_is_not_kept_twice(store: Store) -> None:
