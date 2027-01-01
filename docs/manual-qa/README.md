@@ -6,7 +6,7 @@ released. It doesn't run on patch releases and isn't a nightly job. The version
 that counts is Bento's own, in `pyproject.toml`; the extension's version bumping
 alone doesn't trigger a run.
 
-**[FRAMEWORK.md](FRAMEWORK.md) is the single source** for the bar (10 Basic + 9
+**[FRAMEWORK.md](FRAMEWORK.md) is the single source** for the bar (10 Basic + 12
 Enhanced cases), how a run is done, how it is recorded, and how it is scored. Read
 it first.
 

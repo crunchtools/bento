@@ -144,7 +144,7 @@ Pass when: each change shows in Bento at once and in the platform within seconds
 
 **B3: Archive/unarchive (write)**
 
-1. Archive a conversation in Bento, then bring it back from Archived.
+1. Archive a one-to-one conversation and a group conversation in Bento, then bring each back from Archived.
 
 Pass when: it leaves the inbox for Archived and returns in Bento, and the same
 change shows in the platform.
@@ -164,19 +164,22 @@ platform has labels the change shows there too.
    to on this platform (or have no conversation with in Bento), write a body, and
    send.
 2. Start another to a conversation you already have, and send.
+3. Start one to the test contact and yourself together (a group), and send.
 
 Pass when: each goes to exactly that person or conversation and arrives once in
 Bento and in the platform; the first starts a new conversation.
 
 **B6: Reply, Reply all, and Bento forward (write)**
 
-1. Reply to one message (what Reply means on the platform is in Platform facts).
+In a group conversation with the test contact:
+
+1. Reply to one message the test contact sent (what Reply means on the platform is in Platform facts).
 2. Reply all.
 3. Forward a message to another conversation from Bento's Forward.
 
 Pass when: each send lands once in the right conversation and the right place in
 it (a thread where the platform's Reply is a thread reply), in Bento and in the
-platform; the forward carries the original's text.
+platform; Reply reaches only that person about that message, Reply all reaches everyone; the forward carries the original's text.
 
 **B7: React (add, change) (write)**
 
@@ -227,8 +230,8 @@ who reacted.
 when it shows in Bento and the platform, or Bento greys it with a reason.
 
 **E5: Save a draft (write).** Start a message in Bento, leave, come back. Pass
-when the draft resumes with its text, and nothing the owner typed in the platform
-is overwritten.
+when the draft resumes with its text, shows in the platform's drafts where it has
+them, and nothing the owner typed in the platform is overwritten.
 
 **E6: Delete (write).** With the owner's OK, delete a throwaway conversation in
 Bento. Pass when Bento asks first, it is gone in Bento and the platform, and a
@@ -240,11 +243,12 @@ when it is withdrawn in both, or Bento greys Unsend with a reason.
 **E8: Edit a sent message (write).** Send yourself a message, then edit it from
 Bento. Pass when the new text shows in both, or Bento greys Edit with a reason.
 
-**E9: Mute (write).** Mute, then unmute, a conversation. Pass when it shows in
-both, or Bento greys Mute with a reason.
+**E9: Mute (write).** Mute, then unmute, a conversation. Pass when each state
+shows in both, or Bento greys Mute with a reason.
 
 **E10: Snooze (write).** Snooze a conversation briefly and let it return. Pass when
-it leaves the inbox and comes back when due.
+it leaves the inbox and comes back when due, in Bento and, where the platform
+snoozes natively (Gmail), in the platform.
 
 **E11: Report spam (write).** With the owner's OK, report a throwaway
 conversation. Pass when the platform records it and it leaves the inbox, or Bento
@@ -259,13 +263,13 @@ reason.
 The only per-platform text. Adding a row entry that narrows a case is an exception
 and needs Scott's approval (below).
 
-| Platform | Reply / Reply all | Archive at the source | Test contact (agreed) | Tabs |
-|---|---|---|---|---|
-| Gmail | Reply / Reply all | Gmail archive | Scott names one | own tabs |
-| Slack | thread reply / message in the conversation | DM and group DM: closed in the sidebar; a channel is never left | Scott names one | own tabs |
-| Google Messages | quote-reply / message in the conversation | Google Messages archive | Scott names a number never texted | one tab only, the owner's, never reloaded |
-| Messenger | quote-reply / message in the conversation | Messenger archive | Scott names one | own tabs |
-| LinkedIn | quote-reply / message in the conversation | LinkedIn archive | Brian Stinson (approved) | own tabs |
+| Platform | Reply / Reply all | Archive at the source | Test contact (agreed) | Group for group cases | Tabs |
+|---|---|---|---|---|---|
+| Gmail | Reply / Reply all | Gmail archive | Scott names one | owner + test contact | own tabs |
+| Slack | thread reply / message in the conversation | DM and group DM: closed in the sidebar; a channel is never left | Scott names one | owner + test contact | own tabs |
+| Google Messages | quote-reply / message in the conversation | Google Messages archive | Scott names a number never texted | owner + test contact | one tab only, the owner's, never reloaded |
+| Messenger | quote-reply / message in the conversation | Messenger archive | Scott names one | owner + test contact | own tabs |
+| LinkedIn | quote-reply / message in the conversation | LinkedIn archive | Brian Stinson (approved) | owner + test contact | own tabs |
 
 ## Recording a run
 
@@ -310,6 +314,11 @@ every run that uses it. Nothing else is excused.
 | Platform | Case | Exception | Approved |
 |---|---|---|---|
 | Gmail | B7 | Gmail can't change a sent reaction. Per Google's help, a reaction can only be taken back through the Undo toast within the Undo Send window (5–30 s). B7's "change" passes when it's done within Bento's undo window, before the reaction is sent. | Scott, 2026-12-31 |
+
+Pending Scott's decision, so **not excused** until approved (a run records these
+as fails): Gmail greying reactions on group messages; Slack channel archive staying
+Bento-only; Bento-only labels on Slack, Google Messages, Messenger and LinkedIn;
+E3 n/a on Google Messages, Messenger and LinkedIn.
 
 ## Changing the bar
 
