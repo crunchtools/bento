@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from bento.sources import SOURCES
-from bento.sources._contract import new_person_id, new_phone_number
+from bento.sources._contract import new_people_ids, new_phone_number
 
 from ._constants import _SEND_TOKEN_BYTES, SEND_REPORT_TIMEOUT
 from ._rows import failure_counts
@@ -271,14 +271,14 @@ class DraftsMixin(_Base):
             # PATCHable (a2850 S20, gatehouse #137). A reply is already anchored to the thread it answers, and
             # the empty-id / channel-only cases stay with the descriptor's own guard above.
             tid = str(row["thread_id"])
-            # A person picked from the service's own people search has no conversation here yet: the extension
-            # writes only to the person with that id, shown under the name Scott picked (a2869). Nor has a phone
-            # number he typed: the extension sends only once the service shows that number back (a2911).
+            # People picked from the service's own people search have no conversation here yet: the extension
+            # writes only to the people with those ids, shown under the names Scott picked (a2869, a2937). Nor has
+            # a phone number he typed: the extension sends only once the service shows that number back (a2911).
             picked = (
                 descriptor is not None
                 and row["kind"] == "compose"
                 and (
-                    (descriptor.picker_people_search and new_person_id(tid, descriptor.id) is not None)
+                    (descriptor.picker_people_search and new_people_ids(tid, descriptor.id) is not None)
                     or (descriptor.picker_new_from_number and new_phone_number(tid, descriptor.id) is not None)
                 )
             )

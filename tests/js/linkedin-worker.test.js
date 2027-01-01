@@ -387,10 +387,22 @@ test("a new message opens LinkedIn's form on the person picked, by id, and the t
   assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true]]);
 });
 
-test("a person's id that could change the address is refused before anything opens", async () => {
-  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:ACoA&recipient=x", to: "Dee Dunn" }] });
+test("a message to several people opens LinkedIn's form on all of them at once, as one job (a2937)", async () => {
+  const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:ACoAdee,ACoAbob", to: "Dee Dunn, Bob Baker" }] });
   await worker.drainSends();
-  assert.deepEqual([worker.log.jobs.length, worker.log.visited.length, results(worker.log)[0].ok], [0, 0, false]);
+  const form = worker.log.visited[0];
+  assert.equal(form.split("?")[0], "https://www.linkedin.com/messaging/compose/");
+  assert.deepEqual([...new URL(form).searchParams], [["recipients", "List(urn:li:fsd_profile:ACoAdee,urn:li:fsd_profile:ACoAbob)"]]);
+  assert.deepEqual(worker.log.jobs.map((j) => j.at), [form]);
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true]]);
+});
+
+test("a person's id that could change the address is refused before anything opens", async () => {
+  for (const id of ["ACoA&recipient=x", "ACoAdee,ACoA)&x", "ACoAdee,", ",ACoAdee"]) {
+    const worker = loadWorker({ sends: [{ ...draft, thread_id: "linkedin:new:" + id, to: "Dee Dunn" }] });
+    await worker.drainSends();
+    assert.deepEqual([worker.log.jobs.length, worker.log.visited.length, results(worker.log)[0].ok], [0, 0, false], id);
+  }
 });
 
 test("a people search runs on the New message form and is answered either way, never held", async () => {

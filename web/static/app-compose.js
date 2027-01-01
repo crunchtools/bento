@@ -92,8 +92,10 @@
 
   // --- Someone new, from the service's own people search (a2869) ---------------
   // Only for a source that declares picker_people_search: many people share a name there, so Scott looks a name up,
-  // sees who carries it, and points at one. That person's own id is what the message is then addressed to.
-  let pickedPerson = null; // {name, thread_id}
+  // sees who carries it, and points at one. That person's own id is what the message is then addressed to. Another name
+  // after a comma is looked up the same way, and makes it a group (a2937).
+  let pickedPeople = []; // each {name, thread_id}
+  let nameAsked = ""; // the name in To the people listed were found for
   let peopleAsked = 0; // which search the list is waiting for: a later one, or a closed editor, drops the earlier
 
   const PEOPLE_POLL_MS = 1000;
@@ -101,8 +103,13 @@
 
   function resetPeople(d, descriptor) {
     const peopleCompose = !!descriptor.picker_people_search && d.kind === "compose";
-    const isNew = peopleCompose && String(d.thread_id || "").indexOf(d.source + ":new:") === 0;
-    pickedPerson = isNew && d.to ? { name: d.to, thread_id: d.thread_id } : null; // a draft opened again keeps its pick
+    const start = d.source + ":new:";
+    const isNew = peopleCompose && String(d.thread_id || "").indexOf(start) === 0;
+    // A draft opened again keeps its picks: its names and ids are in the same order. When a comma inside a name leaves it
+    // unclear which is whose, nobody counts as picked.
+    const ids = isNew && d.to ? d.thread_id.slice(start.length).split(",") : [];
+    const names = ids.length === 1 ? [d.to.trim()] : bentoPeopleIn(d.to, []).map(function (part) { return part.name; });
+    pickedPeople = names.length === ids.length ? names.map(function (name, i) { return { name: name, thread_id: start + ids[i] }; }) : [];
     peopleAsked += 1;
     const box = document.getElementById("editor-people");
     if (!box) return;
@@ -117,7 +124,9 @@
 
   async function findPeople() {
     if (!currentDraft) return;
-    const name = editorTo.value.trim();
+    const named = bentoPeopleIn(editorTo.value, pickedPeople);
+    const name = (named.find(function (part) { return !part.person; }) || named[0] || { name: "" }).name;
+    nameAsked = name;
     const note = document.getElementById("editor-people-note");
     const list = document.getElementById("editor-people-list");
     const find = document.getElementById("editor-people-find");
@@ -167,11 +176,27 @@
     });
   }
 
+  // The person takes the place of the name they were found for; everyone else To names stays.
   function pickPerson(p) {
-    pickedPerson = { name: p.name, thread_id: p.thread_id };
-    editorTo.value = p.name;
+    const person = { name: p.name, thread_id: p.thread_id };
+    const named = bentoPeopleIn(editorTo.value, pickedPeople).filter(function (part) {
+      return !part.person || part.person.thread_id !== p.thread_id; // picked again: still once
+    });
+    let at = named.findIndex(function (part) { return !part.person && part.name === nameAsked; });
+    if (at < 0) at = named.findIndex(function (part) { return !part.person; });
+    if (at < 0) at = named.findIndex(function (part) { return part.name === nameAsked; }); // someone else of that name instead
+    if (at < 0) at = named.length;
+    // "Dee Dunn, MBA" typed whole reads as two names; the rest of it goes with the person.
+    const more = p.name.split(",").slice(1).map(function (s) { return s.trim().toLowerCase(); });
+    let taken = 1;
+    while (more.length && named[at + taken] && !named[at + taken].person && named[at + taken].name.toLowerCase() === more.shift()) taken += 1;
+    named.splice(at, taken, { name: p.name, person: person });
+    pickedPeople = named.map(function (part) { return part.person; }).filter(Boolean);
+    editorTo.value = named.map(function (part) { return part.name; }).join(", ");
     document.getElementById("editor-people-list").textContent = "";
-    document.getElementById("editor-people-note").textContent = "To " + p.name + (p.headline ? ", " + p.headline : "");
+    document.getElementById("editor-people-note").textContent = named.length > 1
+      ? "Group: " + pickedPeople.map(function (q) { return q.name; }).join(", ")
+      : "To " + p.name + (p.headline ? ", " + p.headline : "");
     scheduleEditorSave();
   }
 
@@ -179,7 +204,7 @@
   // conversation may start a new one not at all, as typed, or by picking the person.
   function pickerTargetNow(descriptor) {
     const allowNew = descriptor.picker_people_search ? "pick" : !!descriptor.picker_new_from_search;
-    return bentoPickerTarget(editorTo.value, pickerRecipients, allowNew, pickedPerson,
+    return bentoPickerTarget(editorTo.value, pickerRecipients, allowNew, pickedPeople,
       descriptor.picker_new_from_number ? descriptor.id : "");
   }
 
@@ -244,7 +269,7 @@
     const chat = bentoIsChatSource(source);
     const chatPickerCompose = !!descriptor.requires_picker && d.kind === "compose";
     editorStatus.textContent = chatPickerCompose
-      ? ("Pick a conversation you already have" + (descriptor.picker_people_search ? ", or type a name and find them on " + descriptor.label + "."
+      ? ("Pick a conversation you already have" + (descriptor.picker_people_search ? ", or type a name and find them on " + descriptor.label + ". For a group, add more names after a comma."
         : descriptor.picker_new_from_search ? ", or type a name to start a new chat."
           : descriptor.picker_new_from_number ? ", or type a phone number." : "."))
       : chat

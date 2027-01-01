@@ -2243,11 +2243,18 @@ chrome.runtime.onMessage.addListener(function (message) {
 // taken to the conversation, linkedin-actions.js does the job there, and the tab goes back.
 const LINKEDIN_THREADS = "https://www.linkedin.com/messaging/thread/";
 const LINKEDIN_NEW = LINKEDIN_THREADS + "new/"; // its New message form
-const LINKEDIN_WRITE_TO = "https://www.linkedin.com/messaging/compose/?recipient="; // the same form, addressed to one person
+const LINKEDIN_WRITE_TO = "https://www.linkedin.com/messaging/compose/"; // the same form, addressed by its query
 const LINKEDIN_LOAD_TIMEOUT_MS = 30 * 1000;
 const LINKEDIN_YIELD_MS = 20 * 1000; // how long the history walk may take to give the tab up
 const LINKEDIN_VISIT_MS = 3 * 60 * 1000; // how long a visit to an archived conversation may take before it is told to stop
 const LINKEDIN_JOB_TIMEOUT_MS = 90 * 1000; // past linkedin-actions.js's own worst case: then the tab has died
+
+// LinkedIn's New message form addressed to these people, by profile id: one, or several for a group (a2937).
+// linkedin-actions.js checks for this same query before it types.
+function linkedinFormFor(people) {
+  return LINKEDIN_WRITE_TO + (people.length === 1 ? "?recipient=" + encodeURIComponent(people[0])
+    : "?recipients=" + encodeURIComponent("List(" + people.map((id) => "urn:li:fsd_profile:" + id).join(",") + ")"));
+}
 
 // Every LinkedIn tab whose script answers in time, as {tab, look: {open, busy, walking, front}}. One that doesn't
 // (Chrome froze it, or it runs an old script) can't be given anything. Asking changes nothing in the tab.
@@ -2311,8 +2318,8 @@ function maybeOnLinkedin(job, why) {
 
 async function driveLinkedinTab(job) {
   const cid = String((job.draft || job.action || {}).thread_id || "").replace(/^linkedin:/, "");
-  const person = job.draft ? (/^new:([\w-]+)$/.exec(cid) || [])[1] : ""; // someone Scott picked for a new message
-  const form = job.people ? LINKEDIN_NEW : person ? LINKEDIN_WRITE_TO + encodeURIComponent(person) : "";
+  const picked = job.draft ? /^new:([\w-]+(?:,[\w-]+)*)$/.exec(cid) : null; // whom Scott picked for a new message
+  const form = job.people ? LINKEDIN_NEW : picked ? linkedinFormFor(picked[1].split(",")) : "";
   const patience = Date.now() + LINKEDIN_YIELD_MS;
   let found = await findLinkedinTab(cid);
   while (found && found.look.busy && Date.now() < patience) {

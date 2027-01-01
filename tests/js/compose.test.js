@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { capability, pickerTarget, isChatSource, sendLabel, isNewChat, _setSources } = require("../../web/static/app.js");
+const { capability, pickerTarget, peopleIn, isChatSource, sendLabel, isNewChat, _setSources } = require("../../web/static/app.js");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-compose.js"), "utf8");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -23,7 +23,7 @@ const FIXTURE = {
   readonly: { id: "readonly", label: "Read-only", requires_picker: false, picker_new_from_search: false, capabilities: { new_message: "n/a", reply: "n/a" }, reasons: { new_message: "this source can't start a message" } },
 };
 _setSources(FIXTURE);
-const pageGlobals = { BENTO_SOURCES: FIXTURE, bentoCapability: capability, bentoPickerTarget: pickerTarget, bentoIsChatSource: isChatSource,
+const pageGlobals = { BENTO_SOURCES: FIXTURE, bentoCapability: capability, bentoPickerTarget: pickerTarget, bentoPeopleIn: peopleIn, bentoIsChatSource: isChatSource,
   bentoSendLabel: sendLabel, bentoIsNewChat: isNewChat };
 
 /** The editor with a new message open; `ask(url)` answers each GET, `pick(kind)` changes From. */
@@ -129,7 +129,7 @@ test("compose (LinkedIn): a new name never sends as typed, only the person picke
   await sendIt();
   assert.deepEqual(patched, []);
   assert.match(page.toasts.pop(), /Find this person below and pick them/);
-  vm.runInContext('pickedPerson = { name: "Dee Dunn", thread_id: "linkedin:new:ACoAdee" }', page.page);
+  vm.runInContext('pickedPeople = [{ name: "Dee Dunn", thread_id: "linkedin:new:ACoAdee" }]', page.page);
   await sendIt();
   assert.deepEqual(patched, ["linkedin:new:ACoAdee"]);
   page.page.editorTo.value = "Dee Dunning";
@@ -157,9 +157,103 @@ test("compose (LinkedIn): the people found are listed with their headline, and p
     [["Dee Dunn", "Baker", false], ["Dee Dunn", "Not a connection, so you can't message them. Surgeon", true]]);
   buttons[0].on.click();
   assert.equal(page.page.editorTo.value, "Dee Dunn");
-  assert.equal(vm.runInContext("pickedPerson.thread_id", page.page), "linkedin:new:ACoAdee");
+  assert.equal(vm.runInContext("pickedPeople[0].thread_id", page.page), "linkedin:new:ACoAdee");
   vm.runInContext("updatePickerSendState()", page.page); // what the autosave does, stubbed here
   assert.equal(page.page.editorSend.disabled, false);
+});
+
+/** A new LinkedIn message whose people search finds ``directory[name]``; ``find(i)`` presses Find and picks the i-th. */
+async function linkedinTo(directory, known = []) {
+  const searched = [];
+  const page = editor((url) => Promise.resolve(url.startsWith("/api/people")
+    ? { done: true, people: directory[new URL(url, "http://x").searchParams.get("name")] || [], error: "" } : { recipients: known }));
+  const el = () => ({ textContent: "", kids: [], disabled: false, on: {}, appendChild(k) { this.kids.push(k); }, addEventListener(t, fn) { this.on[t] = fn; } });
+  const parts = { "editor-people-note": el(), "editor-people-list": el(), "editor-people-find": el(), "editor-to-why": el() };
+  const list = page.page.document.getElementById("editor-to-list");
+  const patched = [];
+  Object.assign(page.page, { editorTo: { value: "" }, editorSend: { querySelector: () => null }, setTimeout: (fn) => setImmediate(fn),
+    postJSON: async (url, body) => { searched.push(body.name); return {}; },
+    postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); } });
+  Object.assign(page.page.document, { getElementById: (id) => (id === "editor-to-list" ? list : parts[id] || null), createElement: el });
+  await page.pick("li");
+  const look = () => vm.runInContext("updatePickerSendState()", page.page); // what the autosave does, stubbed here
+  return { page: page.page, searched, patched, note: parts["editor-people-note"],
+    to: () => page.page.editorTo.value,
+    type: (to) => { page.page.editorTo.value = to; look(); },
+    off: () => (page.page.editorSend.disabled ? parts["editor-to-why"].textContent : ""),
+    find: async (i) => {
+      parts["editor-people-list"].kids = [];
+      await vm.runInContext("findPeople()", page.page);
+      parts["editor-people-list"].kids[i].kids[0].on.click();
+      look();
+    },
+    send: () => vm.runInContext("sendEditor()", page.page) };
+}
+const found = (name, id) => ({ name, headline: "", connected: true, thread_id: "linkedin:new:" + id });
+
+test("compose (LinkedIn): two people picked are sent one message together, each by their own id (a2937)", async () => {
+  const li = await linkedinTo({ "Dee Dunn": [found("Dee Dunn", "ACoAdee")], bob: [found("Bob Baker", "ACoAbob")] });
+  li.type("Dee Dunn, bob");
+  assert.equal(li.off(), "Find Dee Dunn below and pick them.");
+  await li.find(0);
+  assert.equal(li.off(), "Find bob below and pick them.");
+  await li.send();
+  assert.deepEqual(li.patched, []); // never to one of the two
+  await li.find(0);
+  assert.deepEqual([li.searched, li.to(), li.off(), li.note.textContent], [["Dee Dunn", "bob"], "Dee Dunn, Bob Baker", "", "Group: Dee Dunn, Bob Baker"]);
+  await li.send();
+  assert.deepEqual(li.patched, ["linkedin:new:ACoAdee,ACoAbob"]);
+  li.type("Bob Baker"); // one taken out again
+  await li.send();
+  assert.equal(li.patched.pop(), "linkedin:new:ACoAbob");
+});
+
+test("compose (LinkedIn): a third name nobody picked, or one of two namesakes taken out, holds the send (a2937)", async () => {
+  const li = await linkedinTo({ "Dee Dunn": [found("Dee Dunn", "ACoAdee"), found("Dee Dunn", "ACoAother")] });
+  li.type("Dee Dunn, Dee Dunn");
+  await li.find(0);
+  await li.find(1);
+  assert.equal(li.off(), "");
+  li.type("Dee Dunn, Dee Dunn, Kim");
+  assert.equal(li.off(), "Find Kim below and pick them.");
+  li.type("Dee Dunn"); // which of them is left?
+  assert.match(li.off(), /Find this person below/);
+  await li.find(1);
+  await li.send();
+  assert.deepEqual(li.patched, ["linkedin:new:ACoAother"]);
+});
+
+test("compose (LinkedIn): a comma inside a name, the same person twice, and a second thought (a2937)", async () => {
+  const li = await linkedinTo({ "Dee Dunn": [found("Dee Dunn, MBA", "ACoAdee")], "Dee Dunn, MBA": [found("Dee Dunn", "ACoAother")],
+    Bob: [found("Bob Baker", "ACoAbob")] }, [{ name: "Ann Archer, Cat Cole", thread_id: "linkedin:2-grp==" }]);
+  li.type("Dee Dunn, MBA");
+  await li.find(0);
+  assert.deepEqual([li.to(), li.off()], ["Dee Dunn, MBA", ""]);
+  li.type("Dee Dunn, MBA, Dee Dunn");
+  await li.find(0);
+  assert.equal(li.to(), "Dee Dunn, MBA"); // still once
+  await li.find(0); // looked up again, and someone else picked
+  li.type("Dee Dunn, Bob");
+  await li.find(0);
+  await li.send();
+  li.type("Ann Archer, Cat Cole"); // a group Bento already knows, by its own name
+  await li.send();
+  assert.deepEqual(li.patched, ["linkedin:new:ACoAother,ACoAbob", "linkedin:2-grp=="]);
+});
+
+test("compose (LinkedIn): a group draft opened again keeps its people, unless it can't tell whose id is whose (a2937)", async () => {
+  const li = await linkedinTo({});
+  const reopened = (to, ids = "ACoAdee,ACoAbob") => {
+    li.page.reopened = { kind: "compose", source: "linkedin", to, thread_id: "linkedin:new:" + ids };
+    vm.runInContext("resetPeople(reopened, BENTO_SOURCES.linkedin)", li.page);
+    li.type(to);
+    return li.off();
+  };
+  assert.equal(reopened("Dee Dunn, Bob Baker"), "");
+  await li.send();
+  assert.deepEqual(li.patched, ["linkedin:new:ACoAdee,ACoAbob"]);
+  assert.match(reopened("Dee Dunn, MBA, Bob Baker"), /^Find Dee Dunn below/);
+  assert.equal(reopened(" Dee Dunn, MBA ", "ACoAdee"), ""); // to one person there is nothing to tell apart
 });
 
 test("compose (Messenger): a typed new name sends an empty thread_id for the service's own search (S10/D3)", async () => {

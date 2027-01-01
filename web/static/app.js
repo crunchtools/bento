@@ -745,6 +745,38 @@ function bentoSendLabel(target, maybeSent) {
     (notes.length ? " (" + notes.join(", ") + ")" : "");
 }
 
+// Who a To line names, where a person counts only once picked from the service's people search (LinkedIn): its names in
+// order, each {name, person}, ``person`` the pick {name, thread_id} or null. Names are separated by commas, and a picked
+// one may hold commas itself ("Dee Dunn, MBA"). Two picks of one name, with that name there once: nobody can tell which
+// is meant, so neither counts. Pure, DOM-free.
+function bentoPeopleIn(to, picked) {
+  const text = String(to || "");
+  const same = function (a, b) { return a.toLowerCase() === b.toLowerCase(); };
+  const unused = (picked || []).slice().sort(function (a, b) { return b.name.length - a.name.length; });
+  const parts = [];
+  let at = 0;
+  for (;;) {
+    while (at < text.length && /[\s,]/.test(text[at])) at += 1;
+    if (at >= text.length) break;
+    const i = unused.findIndex(function (p) {
+      return same(text.slice(at, at + p.name.length), p.name) && /^\s*(,|$)/.test(text.slice(at + p.name.length));
+    });
+    const comma = text.indexOf(",", at);
+    const end = i >= 0 ? at + unused[i].name.length : comma < 0 ? text.length : comma;
+    parts.push({ name: text.slice(at, end).trim(), person: i >= 0 ? unused.splice(i, 1)[0] : null });
+    at = end;
+  }
+  parts.forEach(function (part) {
+    if (unused.some(function (p) { return same(p.name, part.name); })) part.person = null;
+  });
+  return parts;
+}
+
+// The thread id of a new message to the people picked: "linkedin:new:<id>", or for a group "linkedin:new:<id>,<id>".
+function bentoNewThreadId(people) {
+  return people.map(function (p, i) { return i ? p.thread_id.split(":new:")[1] : p.thread_id; }).join(",");
+}
+
 // Resolve a picker compose's To name to the conversation it must go INTO, for any source whose new message
 // is picked rather than typed (``requires_picker``, spec 003 §4.3, S10/D3). A name resolves when exactly one
 // known conversation carries it: returns that thread_id. Otherwise, a source whose service can start a brand
@@ -757,10 +789,12 @@ function bentoPickerTarget(name, recipients, allowNew, picked, numbers) {
   const want = String(name || "").trim().toLowerCase();
   // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
   if (!want) return { error: "Type who you want to message." };
-  // Where the search must be answered with a pick (``allowNew`` "pick", LinkedIn, a2869), ``picked`` is the person
-  // Scott chose, {name, thread_id}. It counts only while To still says their name, and then beats a known
-  // conversation of the same name, since he pointed at that person.
-  if (picked && picked.thread_id && picked.name.trim().toLowerCase() === want) return { thread_id: picked.thread_id };
+  // Where the search must be answered with a pick (``allowNew`` "pick", LinkedIn, a2869), ``picked`` is everyone Scott
+  // chose, each {name, thread_id}. They count only while To names them and nobody else, and then beat a known
+  // conversation of the same name, since he pointed at those people. Several make a group (a2937).
+  const named = allowNew === "pick" ? bentoPeopleIn(name, picked) : [];
+  const missing = named.find(function (part) { return !part.person; });
+  if (named.length && !missing) return { thread_id: bentoNewThreadId(named.map(function (part) { return part.person; })) };
   // One pass, stopping at the second match: the compose calls this on every keystroke, so don't allocate a
   // filtered array or keep scanning once a name is already ambiguous.
   const list = recipients || [];
@@ -774,7 +808,8 @@ function bentoPickerTarget(name, recipients, allowNew, picked, numbers) {
   const byNumber = numbers && !count ? bentoNumberTarget(name, recipients, numbers) : null;
   if (byNumber) return byNumber;
   if (allowNew === "pick") {
-    return { error: count ? "More than one conversation has that name. Find them below and pick one." : "Find this person below and pick them." };
+    return { error: count ? "More than one conversation has that name. Find them below and pick one."
+      : named.length > 1 ? "Find " + missing.name + " below and pick them." : "Find this person below and pick them." };
   }
   if (allowNew) return { thread_id: "" }; // a typed new name: the service's own New-message search finds them
   if (!count && numbers) {
@@ -835,6 +870,7 @@ if (typeof module !== "undefined" && module.exports) {
     detailOwnMessages: bentoDetailOwnMessages,
     linkedinThreadUrl: bentoLinkedinThreadUrl,
     pickerTarget: bentoPickerTarget,
+    peopleIn: bentoPeopleIn,
     phoneE164: bentoPhoneE164,
     sendLabel: bentoSendLabel,
     isNewChat: bentoIsNewChat,

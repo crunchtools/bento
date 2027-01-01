@@ -4,9 +4,10 @@
 New message is ``native`` via the recipient picker (a2866): into a LinkedIn conversation Bento already
 knows, or to someone new found with LinkedIn's own people search (a2869). A typed name is never enough
 (many people share one, and the search offers strangers), so Scott picks the person
-(``picker_people_search``) and the draft carries their profile id. Label is Bento-local (``bento``,
-S12): LinkedIn has no native labels, so a label lives only in Bento. Open-attachments is native:
-S14 captures the images drawn in an open conversation to /api/media, and LinkedIn's data names the files (a2924).
+(``picker_people_search``) and the draft carries their profile id, or everyone's for a group (a2937).
+Label is Bento-local (``bento``, S12): LinkedIn has no native labels, so a label lives only in Bento.
+Open-attachments is native: S14 captures the images drawn in an open conversation to /api/media, and
+LinkedIn's data names the files (a2924).
 """
 
 from __future__ import annotations
@@ -81,8 +82,8 @@ LINKEDIN = SourceDescriptor(
         gone_reason="gone-at-source",
     ),
     # A LinkedIn send must name an existing conversation, or the person picked from LinkedIn's people
-    # search (``linkedin:new:<profile id>``, a2869). A typed name is neither, so an empty or
-    # non-LinkedIn thread id is refused (a2820).
+    # search (``linkedin:new:<profile id>``, several with commas for a group; a2869, a2937). A typed name
+    # is neither, so an empty or non-LinkedIn thread id is refused (a2820).
     send_refusal=lambda row: (
         None
         if existing_thread_id(str(row["thread_id"]), "linkedin")

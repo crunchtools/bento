@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bento.sources._contract import new_person_id, new_phone_number
+from bento.sources._contract import new_people_ids, new_person_id, new_phone_number
 from bento.store import Store
 from bento.webserver import BentoApp
 
@@ -81,10 +81,20 @@ def test_the_id_of_a_picked_person() -> None:
         assert new_person_id(other, "linkedin") is None, other
 
 
+def test_the_ids_of_a_picked_group() -> None:
+    assert new_people_ids("linkedin:new:ACoAdee", "linkedin") == ["ACoAdee"]
+    assert new_people_ids("linkedin:new:ACoAdee,ACoA_b-1", "linkedin") == ["ACoAdee", "ACoA_b-1"]
+    for other in ("ACoAdee,", ",ACoAdee", "ACoAdee,ACoAdee", "ACoAdee,a&b", "ACoAdee, ACoAbob", ""):
+        assert new_people_ids(f"linkedin:new:{other}", "linkedin") is None, other
+
+
 @pytest.mark.parametrize(
     ("source", "kind", "thread_id", "queued"),
     [
         ("linkedin", "compose", "linkedin:new:ACoAdee", True),
+        ("linkedin", "compose", "linkedin:new:ACoAdee,ACoAbob", True),
+        ("linkedin", "compose", "linkedin:new:ACoAdee,ACoAdee", False),
+        ("linkedin", "forward", "linkedin:new:ACoAdee,ACoAbob", False),
         ("linkedin", "compose", "linkedin:new:", False),
         ("linkedin", "compose", "linkedin:2-stale==", False),
         ("linkedin", "forward", "linkedin:new:ACoAdee", False),

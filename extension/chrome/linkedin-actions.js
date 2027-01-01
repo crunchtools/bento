@@ -5,7 +5,7 @@
 //      already opened the right conversation in this tab; this file proves that, drives the page's OWN controls
 //      as a person would, and answers only with what the page then shows.
 //      Or, for a new message, looked a name up on LinkedIn's New message form, or opened that form on the one person
-//      he picked (a2869).
+//      he picked (a2869), or on everyone he picked for a group (a2937).
 //   2. The history walk: while he isn't using the tab, it opens a few conversations he has already read, slowly,
 //      so the page loads their messages and linkedin-content.js can file them. Never an unread one: opening it
 //      would tell the sender it was read. An archived one has no row to open it by, so the worker takes the tab to
@@ -258,18 +258,32 @@ function bentoLiFailures(tried, now) {
     return forms.length === 1 ? forms[0] : null;
   }
 
-  // The New message form when it is addressed to this person and nobody else, or null: their id in the page's address,
-  // which is how the worker opened it, and one recipient drawn, under the name Scott picked. Without the drawn one the
-  // form can still show some other conversation, and what is typed there would go to that.
-  function addressedTo(person, name) {
+  // The New message form when it is addressed to these people and nobody else, or null: their ids in the page's address,
+  // which is how the worker opened it (linkedinFormFor), and as many recipients drawn, in any order, under the names
+  // Scott picked ("Dee Dunn, Bob Baker"). Without the drawn ones the form can still show some other conversation, and
+  // what is typed there would go to that.
+  function addressedTo(people, names) {
     var form = newForm();
-    if (!form || !name || new URLSearchParams(location.search).get("recipient") !== person) return null;
-    var picked = all(form, ".msg-connections-typeahead__added-recipients button.artdeco-pill--dismiss");
-    return picked.length === 1 && bentoLiLetters(label(picked[0])) === bentoLiLetters("Remove " + name) ? form : null;
+    var asked = new URLSearchParams(location.search);
+    var opened = people.length === 1 ? asked.get("recipient") === people[0]
+      : asked.get("recipients") === "List(" + people.map(function (id) { return "urn:li:fsd_profile:" + id; }).join(",") + ")";
+    if (!form || !names || !opened) return null;
+    var drawnNames = all(form, ".msg-connections-typeahead__added-recipients button.artdeco-pill--dismiss").map(function (b) {
+      return (/^remove(.+)$/.exec(bentoLiLetters(label(b)).replace(/,/g, "")) || [])[1] || "";
+    }).sort(function (a, b) { return b.length - a.length; });
+    // A name may hold commas itself, so each drawn one is taken out of the list, longest first, until nothing is left.
+    var left = bentoLiLetters(names).replace(/,/g, "");
+    var listed = drawnNames.every(function (name) {
+      var at = left.indexOf(name);
+      if (!name || at < 0) return false;
+      left = left.slice(0, at) + "," + left.slice(at + name.length); // what is either side never reads as one name
+      return true;
+    });
+    return listed && drawnNames.length === people.length && !left.replace(/,/g, "") ? form : null;
   }
 
   // Where a message goes: how to tell it is still that place, its box, the messages drawn there, and the proof that
-  // one was sent. In a conversation, or to a person Scott picked who may have none yet.
+  // one was sent. In a conversation, or to whom Scott picked, who may have none yet.
   function conversation(cid) {
     return {
       shown: function () { return showing(cid); },
@@ -283,14 +297,14 @@ function bentoLiFailures(tried, now) {
     };
   }
 
-  function newMessage(person, name) {
+  function newMessage(people, names) {
     return {
-      shown: function () { return !!addressedTo(person, name); },
+      shown: function () { return !!addressedTo(people, names); },
       box: function () {
-        var boxes = drawnIn(addressedTo(person, name), BOX);
+        var boxes = drawnIn(addressedTo(people, names), BOX);
         return boxes.length === 1 ? boxes[0] : null;
       },
-      drawn: function () { return page.bubbles(addressedTo(person, name) || newForm()); },
+      drawn: function () { return page.bubbles(addressedTo(people, names) || newForm()); },
       // Its conversation has no id until LinkedIn answers, or moves on to it.
       sent: function (letters, before, known) {
         return page.created.some(function (m) { return m.n > before && m.letters === letters; })
@@ -459,16 +473,16 @@ function bentoLiFailures(tried, now) {
     });
   }
 
-  // Send one message Scott wrote in Bento, into the conversation it names or to the person he picked. (Never by looking
-  // a person up by name: many people share one, and LinkedIn's search offers strangers.) A failure BEFORE Send is pressed leaves the box empty and nothing sent.
+  // Send one message Scott wrote in Bento, into the conversation it names or to whom he picked. (Never by looking a
+  // person up by name: many people share one, and LinkedIn's search offers strangers.) A failure BEFORE Send is pressed leaves the box empty and nothing sent.
   // AFTER it, nothing is claimed without proof, and nothing is tried twice: a second try could write someone twice.
   function send(draft) {
     var cid = bentoLiCidOf(draft.thread_id);
     var words = String(draft.body || "").trim();
     var letters = bentoLiLetters(words);
     if (!cid || !letters) return Promise.resolve(fail("there is nothing to send, or no conversation to send it to; not sent"));
-    var person = bentoLiPersonOf(cid);
-    var place = person ? newMessage(person, draft.to) : conversation(cid);
+    var people = bentoLiPeopleOf(cid);
+    var place = people.length ? newMessage(people, draft.to) : conversation(cid);
     var pressed = false;
     var ready = draft.reply_to_message_id ? quote(cid, draft.reply_to_message_id) : Promise.resolve("");
     return ready.then(function (trouble) {
@@ -758,10 +772,11 @@ function bentoLiFailures(tried, now) {
   // ---- What the worker asks ------------------------------------------------------------------------------------
   function run(job, cid) {
     if (job.people) return findPeople(job.people);
-    if (job.draft && bentoLiPersonOf(cid)) {
-      if (addressedTo(bentoLiPersonOf(cid), job.draft.to)) return send(job.draft);
+    var people = job.draft ? bentoLiPeopleOf(cid) : [];
+    if (people.length) {
+      if (addressedTo(people, job.draft.to)) return send(job.draft);
       return fail(premiumOnly() ? "LinkedIn only lets you write to your connections without Premium; not sent"
-        : "LinkedIn didn't bring up the person you picked; not sent");
+        : "LinkedIn didn't bring up the " + (people.length > 1 ? "people" : "person") + " you picked; not sent");
     }
     if (!showing(cid)) {
       // It never came up, so nothing was done, and not finding it doesn't prove it was archived or deleted before.
@@ -808,10 +823,10 @@ function bentoLiFailures(tried, now) {
     }
     working = "job";
     var startedAt = Date.now();
-    var person = job.draft && bentoLiPersonOf(cid);
+    var people = job.draft ? bentoLiPeopleOf(cid) : [];
     until(12 * 1000, function () { // for the page to come to where the job is done
       if (job.people) return !!newForm();
-      return person ? !!addressedTo(person, job.draft.to) || premiumOnly() : showing(cid);
+      return people.length ? !!addressedTo(people, job.draft.to) || premiumOnly() : showing(cid);
     })
       .then(function () { return run(job, cid); })
       .catch(function (err) {
@@ -1044,11 +1059,13 @@ function bentoLiCidOf(threadId) {
   return String(threadId || "").replace(/^linkedin:/, "");
 }
 
-// The profile id when a thread id's "conversation" is a person Scott picked for a new message ("new:<id>"), else "".
-function bentoLiPersonOf(cid) {
-  return (/^new:([\w-]+)$/.exec(cid) || [])[1] || "";
+// The profile ids when a thread id's "conversation" is whom Scott picked for a new message: "new:<id>", or for a group
+// "new:<id>,<id>". Else none.
+function bentoLiPeopleOf(cid) {
+  var picked = /^new:([\w-]+(?:,[\w-]+)*)$/.exec(cid);
+  return picked ? picked[1].split(",") : [];
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { menuChoice: bentoLiMenuChoice, sameEmoji: bentoLiSameEmoji, walkPlan: bentoLiWalkPlan, cidOf: bentoLiCidOf, personOf: bentoLiPersonOf };
+  module.exports = { menuChoice: bentoLiMenuChoice, sameEmoji: bentoLiSameEmoji, walkPlan: bentoLiWalkPlan, cidOf: bentoLiCidOf, peopleOf: bentoLiPeopleOf };
 }

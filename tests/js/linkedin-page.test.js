@@ -1678,6 +1678,43 @@ test("a new message is never typed unless the form is to that one person, by id 
   }
 });
 
+// The form as the worker leaves it for a group: opened on everyone's profile id, in the order Scott named them.
+const GROUP = { thread_id: "linkedin:new:ACoAdee,ACoAbob", to: "Dee Dunn, MBA, Bob Baker" };
+const openedOn = (...ids) => "?recipients=" + encodeURIComponent("List(" + ids.map((id) => "urn:li:fsd_profile:" + id).join(",") + ")");
+async function openGroupForm(compose, search = openedOn("ACoAdee", "ACoAbob")) {
+  const page = await openForm(compose);
+  page.location.search = search;
+  return page;
+}
+
+test("a message to two people picked starts one group, once, in whatever order LinkedIn draws them (a2937)", async () => {
+  for (const name of [["Dee Dunn, MBA", "Bob Baker"], ["Bob Baker", "Dee Dunn, MBA"]]) {
+    const page = await openGroupForm({ name, cid: "2-grp==" });
+    const answer = await page.run(send("", "Hello both", GROUP));
+    assert.equal(answer.ok, true, answer.error);
+    assert.deepEqual(page.posted, [{ cid: "2-grp==", words: "Hello both", quoted: undefined, to: name }]);
+  }
+});
+
+test("a group message is never typed unless the form is to exactly those people, by id and by name (a2937)", async () => {
+  const both = ["Dee Dunn, MBA", "Bob Baker"];
+  const wrong = {
+    "one of them missing": [{ name: "Dee Dunn, MBA" }],
+    "someone else in place of one": [{ name: ["Dee Dunn, MBA", "Bob Barker"] }],
+    "a third person": [{ name: [...both, "Cat Cole"] }],
+    "one of them twice": [{ name: ["Bob Baker", "Bob Baker"] }],
+    "nobody, with some other conversation under it": [{ stray: "2-bob==" }],
+    "opened on another id": [{ name: both }, openedOn("ACoAdee", "ACoAother")],
+    "opened on only one": [{ name: both }, "?recipient=ACoAdee"],
+  };
+  for (const [why, [compose, search]] of Object.entries(wrong)) {
+    const page = await openGroupForm(compose, search);
+    const answer = await page.run(send("", "Hello both", GROUP));
+    assert.deepEqual([answer.ok, answer.retry, page.posted, page.typing, page.box.own], [false, false, undefined, undefined, ""], why);
+    assert.match(answer.error, /didn't bring up the people you picked; not sent/, why);
+  }
+});
+
 test("a new message to someone he isn't connected to says why it can't go", async () => {
   const page = await openForm({ premium: true });
   const answer = await page.run(send("", "Hello Dee", PICKED));

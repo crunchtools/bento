@@ -68,6 +68,16 @@ def new_person_id(thread_id: str, source_id: str) -> str | None:
     return rest if re.fullmatch(r"[\w-]+", rest, re.ASCII) else None
 
 
+def new_people_ids(thread_id: str, source_id: str) -> list[str] | None:
+    """The ids of everyone behind ``<source>:new:<id>,<id>``, the thread id a new message carries when Scott picked
+    its recipients from the service's people search: one person, or several for a group (a2937). ``None`` when any
+    part isn't an id or a person is there twice."""
+    prefix = source_id + ":new:"
+    ids = thread_id[len(prefix) :].split(",") if thread_id.startswith(prefix) else []
+    whole = ids and all(new_person_id(prefix + one, source_id) for one in ids) and len(set(ids)) == len(ids)
+    return ids if whole else None
+
+
 def new_phone_number(thread_id: str, source_id: str) -> str | None:
     """The number behind ``<source>:new:<digits>``, in E.164 form ("+13305550123"): the thread id a new text
     carries when Scott typed a phone number Bento has no conversation for (a2911). ``None`` for anything else,
@@ -181,7 +191,8 @@ class SourceDescriptor:
     picker_new_from_search: bool = False
     #: True when that search must be answered with a pick (LinkedIn: many people share a name, and strangers
     #: come first). The compose editor then shows who the service found, and only the person Scott picked can
-    #: be written to: the draft carries their own id (``new_person_id``), never just a typed name.
+    #: be written to: the draft carries their own id (``new_people_ids``), never just a typed name. Several people
+    #: picked make one group conversation.
     picker_people_search: bool = False
     #: True when a typed phone number can start a new conversation (Google Messages' Start chat, a2911). A typed
     #: name still can't: the draft carries the number itself (``new_phone_number``), and the extension sends only
