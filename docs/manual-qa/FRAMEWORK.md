@@ -315,8 +315,16 @@ nothing else:
 
 **Result** is one word: `pass`, `fail`, `blocked` or `pending`. An approved
 exception is a `pass`, quoted in Evidence. **Build** is the commit that case ran
-on; a run counts toward the goal only when every row shows the header's build.
-A case is never copied from an earlier run: re-run it, or mark it `pending`.
+on. Each row is run, never copied within a run.
+
+**Certification, not per-build (Scott, 2027-01-01).** Every build is gated by the
+automated tests (CI); manual QA is not re-run per build. It certifies a release
+candidate once. A case that passed on an earlier build carries forward to the
+candidate when CI is green on the candidate and no change since that build
+touches that case's path on that platform. On the candidate, re-run only the
+cases that failed before and the cases a change since touched; record them as a
+new run whose other rows carry their earlier build and run file in Evidence.
+There is no full second-seat repeat.
 Enhanced cases, findings and steps go below the table.
 
 Keep private data out of the record: **no message text, names, email addresses,
