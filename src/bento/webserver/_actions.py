@@ -332,11 +332,12 @@ class ActionsMixin(_Base):
     def _wake_for(self, dues: list[str]) -> None:
         """Nudge the extension's parked long-poll for queued actions that may go out at these times ('' for at once),
         so a background tab drains them promptly instead of at the next poll. Those due within the same second share
-        a wake, at the last of them."""
+        a wake, at the last of them. One for at once is an alarm too: a poke that falls between two polls wakes
+        nobody, and the next look at the queue is minutes away (a2908)."""
         now = datetime.now(UTC)
         waits = [(datetime.fromisoformat(due) - now).total_seconds() if due else 0.0 for due in dues]
         if any(wait <= 0 for wait in waits):
-            self._sync.poke()
+            self._sync.poke_in(0.0)
         for wait in {int(wait): wait for wait in sorted(waits) if wait > 0}.values():
             self._sync.poke_in(wait)
 
@@ -377,7 +378,7 @@ class ActionsMixin(_Base):
         if "refused" in summary:
             return _json(409, {"error": summary["refused"]}, origin)
         if summary["state"] == "queued":
-            self._sync.poke()
+            self._wake_for([""])
         return _json(200, {"reacted": summary}, origin)
 
     def _actions_pending(self, query: dict[str, list[str]]) -> Response:
@@ -460,14 +461,13 @@ class ActionsMixin(_Base):
                 summary = self._store.complete_action(raw_id, bool(item.get("ok")), err, gmail_labels, turn=turn)
             if summary is not None:
                 done += 1
-                self._wake_for_slack_reaction(summary)
+                self._wake_for_slack(summary)
         return _json(200, {"recorded": done}, origin)
 
-    def _wake_for_slack_reaction(self, summary: dict[str, Any]) -> None:
-        """Have a Slack reaction that didn't land tried again when it is due: nothing else looks at the queue for
+    def _wake_for_slack(self, summary: dict[str, Any]) -> None:
+        """Have a Slack action that didn't land tried again when it is due: nothing else looks at the queue for
         minutes, and Scott expects it within seconds."""
-        waiting = summary["action"] == "react" and summary["state"] == "queued"
-        if waiting and summary["thread_id"].startswith("slack:"):
+        if summary["state"] == "queued" and summary["thread_id"].startswith("slack:"):
             self._wake_for([summary.get("due", "")])
 
     def _bodies_pending(self, query: dict[str, list[str]]) -> Response:

@@ -468,6 +468,21 @@ function bentoRemoveReaction(reactions, emoji) {
   return out;
 }
 
+// The address that opens a Slack conversation in the browser, or "" for any other source. Slack's own message links
+// (/archives/) stop at a page that tries to launch the desktop app, so this is the web client's: the workspace and
+// the conversation, and for a channel thread the thread beside it, as the extension opens one to reply. The
+// conversation is the thread id for a DM or group DM; for a channel thread that is its first message, and the channel
+// is in the message's link. A conversation stored before its workspace was known keeps the link. Pure.
+function bentoSlackThreadUrl(thread) {
+  if (!thread || thread.source !== "slack") return "";
+  const link = (thread.messages || []).map(function (m) { return (m && m.permalink) || ""; }).find(Boolean) || "";
+  const id = String(thread.thread_id || "").replace(/^slack:/, "");
+  const inThread = /^\d+\.\d+$/.test(id);
+  const conv = inThread ? (/\/archives\/([A-Z0-9]+)/.exec(link) || [])[1] : /^[A-Z0-9]+$/.test(id) ? id : "";
+  if (!conv || !/^[TE][A-Z0-9]+$/.test(thread.account || "")) return link;
+  return "https://app.slack.com/client/" + thread.account + "/" + conv + (inThread ? "/thread/" + conv + "-" + id : "");
+}
+
 // What a conversation says of the actions its site hasn't taken yet (``held``, from /api/actions/failures): one line
 // each, naming the service by ``label``. "" for its reason means nobody has come for it, so no tab is open. Pure.
 const BENTO_HELD_WORDS = { archive: "archiving this", unarchive: "moving this back to the inbox", trash: "deleting this",
@@ -792,6 +807,7 @@ if (typeof module !== "undefined" && module.exports) {
     isAttachmentLine: bentoIsAttachmentLine,
     addReaction: bentoAddReaction,
     heldLines: bentoHeldLines,
+    slackThreadUrl: bentoSlackThreadUrl,
     removeReaction: bentoRemoveReaction,
     reactionIsMine: bentoReactionIsMine,
     selfInitial: bentoSelfInitial,

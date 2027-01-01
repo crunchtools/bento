@@ -34,7 +34,7 @@ const ALLOWED = {
     'sourceOrKind === "slack" || sourceOrKind === "messages" || sourceOrKind === "messenger" || sourceOrKind === "linkedin"',
     // (B) runtime data: the per-source deep-link builders and the Messenger media tiles return source-specific
     // DATA (a URL / attachment list), they do not gate a control.
-    'thread.source !== "messenger"', 'thread.source !== "linkedin"', 'm.source !== "messenger"',
+    'thread.source !== "slack"', 'thread.source !== "messenger"', 'thread.source !== "linkedin"', 'm.source !== "messenger"',
     // (B) runtime: which failed chat-reply drafts to restore (Messenger/LinkedIn reply through the inline composer).
     'd.source === "messenger" || d.source === "linkedin"',
     // (B/C) the Delete control's WORDING/confirm, driven by the mirror's runtime state and irreversibility, not a tier.
@@ -52,7 +52,7 @@ const ALLOWED = {
     // (A) feature: the Gmail-only newsletter unsubscribe toggle.
     'm.source === "gmail" && m.newsletter',
     // (B) runtime: Slack reactions allow several per person (keepsMine); Slack permalink/channel from the thread.
-    'm.source === "slack"', 'currentThread.source === "slack"', 'threadSource === "slack"',
+    'm.source === "slack"', 'threadSource === "slack"',
     // (C) reply-widget: which composer the footer shows, and which bubble a reply targets inline.
     'if (source === "messenger" || source === "linkedin")', '} else if (source === "messages") {',
     'm.source === "messenger" || m.source === "messages" || m.source === "linkedin"',

@@ -5,7 +5,7 @@
 const { test, mock } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, heldLines, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
+const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, heldLines, slackThreadUrl, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
 
 // The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
@@ -406,6 +406,7 @@ global.bentoReportSpamControl = reportSpamControl; // real control under test (t
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
 global.bentoMediaTiles = mediaTiles; // real
 global.bentoIsAttachmentLine = isAttachmentLine; // real
+global.bentoSlackThreadUrl = slackThreadUrl; // real helper under test (toolbar Open in Slack)
 global.bentoLinkedinThreadUrl = linkedinThreadUrl; // real helper under test (toolbar Open in LinkedIn)
 global.bentoAvatarTextColor = avatarTextColor; // real
 global.senderColor = () => "#336699";
@@ -1090,6 +1091,21 @@ test("addReaction: on Slack a pick replaces what Bento can pick, not one he put 
   const his = [{ emoji: "\u{1F440}", count: 1, mine: true }, { emoji: ":party-parrot:", count: 1, mine: true }];
   assert.deepEqual(addReaction(his, "\u2705", ["\u{1F440}", "\u2705"]),
     [{ emoji: ":party-parrot:", count: 1, mine: true }, { emoji: "\u2705", count: 1, mine: true }]);
+});
+
+test("slackThreadUrl: the web client's own address, not a message link that stops at the app launcher (a2908)", () => {
+  const link = "https://example.slack.com/archives/C0CHAN99/p1735241234001200";
+  const slack = (account, id, permalink) => ({ source: "slack", account, thread_id: "slack:" + id, messages: [{ source: "slack", permalink: permalink || "" }] });
+  assert.equal(slackThreadUrl(slack("T0TEAM01", "D0SELF")), "https://app.slack.com/client/T0TEAM01/D0SELF"); // needs no message link
+  assert.equal(slackThreadUrl(slack("E0GRID01", "C0GROUP1", link)), "https://app.slack.com/client/E0GRID01/C0GROUP1");
+  assert.equal(slackThreadUrl(slack("E0GRID01", "1735240000.000100", link)),
+    "https://app.slack.com/client/E0GRID01/C0CHAN99/thread/C0CHAN99-1735240000.000100");
+  // No workspace id, or no conversation to name: the link is all there is.
+  assert.equal(slackThreadUrl(slack("workspace", "D0SELF", link)), link);
+  assert.equal(slackThreadUrl(slack("T0TEAM01", "derived:abc", link)), link);
+  assert.equal(slackThreadUrl(slack("T0TEAM01", "1735240000.000100")), "");
+  assert.equal(slackThreadUrl({ source: "gmail", account: "T0TEAM01", thread_id: "gmail:1", messages: [{ source: "gmail" }] }), "");
+  assert.equal(slackThreadUrl(null), "");
 });
 
 test("heldLines: the open conversation's own, each naming the service, what waits and why", () => {

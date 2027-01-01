@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Files on Slack messages (a2903): a read names them, Bento says which contents it wants, the extension hands
-those over, and the conversation then opens them. Also how a held Slack reaction is retried and shown."""
+those over, and the conversation then opens them. Also how a held Slack reaction or mark is retried and shown."""
 
 from __future__ import annotations
 
 import base64
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -137,3 +138,44 @@ def test_a_held_slack_reaction_is_woken_for_and_shown(app: BentoApp, monkeypatch
     assert woken[0][0] > ""  # when it may go out again, rather than whenever the queue is next looked at
     [held] = get("/api/actions/failures")["held"]
     assert (held["thread_id"], held["emoji"], held["reason"]) == ("slack:D0SELF", "🎉", "Slack went quiet")
+
+
+def test_a_held_slack_mark_is_woken_for_and_shown(app: BentoApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    _read(app)
+    thread = "slack:D0SELF"
+    # He has read it, so marking it unread is a change.
+    app._store.perform_action("read", thread)
+    for done in app._store.pending_actions("T0TEAM01"):
+        app._store.complete_action(done["id"], ok=True)
+    [mark] = _post(app, "/api/actions", {"action": "unread", "thread_ids": [thread]})["actions"]
+    [handed] = app._store.pending_actions("T0TEAM01")
+    woken: list[list[str]] = []
+    monkeypatch.setattr(app, "_wake_for", woken.append)
+    _post(
+        app,
+        "/api/actions/report",
+        {
+            "results": [
+                {
+                    "id": mark["id"],
+                    "turn": handed["turn"],
+                    "ok": False,
+                    "retry": True,
+                    "error": "no answer from the Slack tab",
+                }
+            ]
+        },
+    )
+    [[due]] = woken
+    assert 0 < (datetime.fromisoformat(due) - datetime.now(UTC)).total_seconds() <= 2
+    held = json.loads(app.handle("GET", "/api/actions/failures", None, b"").body)["held"]
+    assert [(h["thread_id"], h["action"], h["reason"]) for h in held] == [
+        (thread, "unread", "no answer from the Slack tab")
+    ]
+
+
+def test_a_reaction_picked_between_two_polls_still_wakes_the_extension(app: BentoApp) -> None:
+    _read(app)
+    press = {"thread_id": "slack:D0SELF", "source_message_id": _TS, "emoji": "🎉"}
+    _post(app, "/api/messenger/react", press)  # no poll is parked at this moment
+    assert app._sync.wait_for_request(timeout=1)

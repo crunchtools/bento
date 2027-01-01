@@ -5,27 +5,29 @@
 // Security (enforced here in code, per the project principle):
 //  - Your Slack token (xoxc), read from the web client's own localStorage, stays in this closure's
 //    memory. It is NEVER sent to Bento, written to storage, or logged -- not even in a diag.
-//  - Only the ALLOWED read methods and the four ALLOWED_WRITES below are callable; the wrapper refuses
+//  - Only the ALLOWED read methods and the five ALLOWED_WRITES below are callable; the wrapper refuses
 //    anything else, so a bug can never post, delete, or touch message content. Two writes are
 //    conversations.close / conversations.open -- hiding or restoring a DM or group DM in your own sidebar,
 //    the mirror of a Bento archive/unarchive. They move no message and leave no trace in a conversation; a
-//    CHANNEL is never closed (that would be /leave), and setConversationOpen refuses one. The other two are
+//    CHANNEL is never closed (that would be /leave), and setConversationOpen refuses one. Two are
 //    reactions.add / reactions.remove, your own emoji on one message, made only by react() for a reaction you
-//    picked in Bento. Sending stays on the explicit composer path in slack-content.js.
+//    picked in Bento. The last is conversations.mark, how far you have read in a conversation, moved only by mark()
+//    for one you marked read or unread in Bento. Sending stays on the explicit composer path in slack-content.js.
 //  - Calls are SAME-ORIGIN to app.slack.com with credentials:'include', so the session cookie rides
 //    along exactly as it does for the page's own API calls. Rate-limited to stay within Slack's tiers.
 //
 // This file backfills Slack history read-only: it validates the above plumbing (token present, endpoint
 // reachable, forbidden writes refused), then completes channel threads (conversations.replies) and DM /
 // group-DM history (conversations.history) within the sync window, and mirrors a DM/group-DM archive by
-// closing/opening the conversation, and puts your reactions on. It reports counts only -- never the token or any message content.
+// closing/opening the conversation, puts your reactions on and marks a DM read or unread. It reports counts only --
+// never the token or any message content.
 
 (function () {
   "use strict";
   // Once per Bento copy, like slack-content.js: the one an extension reload left behind can't reach the worker.
   if (window.BentoSlackApi && window.BentoSlackApi.startedWith === window.Bento) return;
 
-  // The ONLY read methods the wrapper will call. Everything else -- bar the four writes below -- is refused.
+  // The ONLY read methods the wrapper will call. Everything else -- bar the five writes below -- is refused.
   var ALLOWED = {
     "conversations.list": 1,
     "conversations.history": 1,
@@ -44,13 +46,14 @@
     "usergroups.list": 1,
     "drafts.list": 1
   };
-  // The ONLY writes permitted: close/open a DM or group DM in the sidebar, mirroring a Bento archive, and add or
-  // remove your own reaction. No message is sent or changed. Kept apart from ALLOWED so the read-only guarantee
-  // above is still exact, and so the probe's "a write is refused" check (chat.postMessage) still holds for
-  // everything but these.
+  // The ONLY writes permitted: close/open a DM or group DM in the sidebar, mirroring a Bento archive, add or
+  // remove your own reaction, and move your own read mark. No message is sent or changed. Kept apart from ALLOWED so
+  // the read-only guarantee above is still exact, and so the probe's "a write is refused" check (chat.postMessage)
+  // still holds for everything but these.
   var ALLOWED_WRITES = {
     "conversations.close": 1,
     "conversations.open": 1,
+    "conversations.mark": 1,
     "reactions.add": 1,
     "reactions.remove": 1
   };
@@ -73,6 +76,13 @@
       var t = teams[id] || {};
       return { id: id, name: t.name || "", domain: t.domain || "", token: t.token || "" };
     });
+  }
+
+  // Those with a token, the one open in this page first.
+  function signedInTeams() {
+    var active = readConfig().lastActiveTeamId;
+    return allTeams().filter(function (t) { return !!t.token; })
+      .sort(function (a, b) { return (b.id === active) - (a.id === active); });
   }
 
   var CALL_TIMEOUT_MS = 30000; // a request Slack never answers must not leave a read running for good
@@ -486,9 +496,7 @@
   // Ask Slack what kind of conversation the page has open, for the DOM scrape. Resolves to its type, or ""
   // when Slack won't say. The active workspace is asked first: the others don't know its conversations.
   async function settleType(cid) {
-    var active = readConfig().lastActiveTeamId;
-    var teams = allTeams().filter(function (t) { return !!t.token; })
-      .sort(function (a, b) { return (b.id === active) - (a.id === active); });
+    var teams = signedInTeams();
     for (var i = 0; i < teams.length && !_known[cid]; i++) {
       await channelMeta(Object.create(null), null, cid, teams[i].token, false, null);
     }
@@ -502,18 +510,17 @@
   // { ok:true, type } once Slack has confirmed the write, else { ok:false, reason } -- "channel" (refused, not a
   // failure), "unsettled"/"not-found"/"no-token" (Slack never named it), so the caller never retries a refusal
   // but can wait out a tab that hasn't settled. The token stays local to this function, as everywhere here.
-  async function setConversationOpen(cid, open) {
-    var active = readConfig().lastActiveTeamId;
-    var teams = allTeams().filter(function (t) { return !!t.token; })
-      .sort(function (a, b) { return (b.id === active) - (a.id === active); });
+  async function setConversationOpen(cid, open, deadline) {
+    onTime(deadline);
+    var teams = signedInTeams();
     if (!teams.length) return { ok: false, reason: "no-token" };
     var reached = false;
     for (var i = 0; i < teams.length; i++) {
       var info;
       try {
-        info = await call("conversations.info", teams[i].token, { channel: cid });
+        info = await quick("conversations.info", teams[i].token, { channel: cid });
       } catch (e) {
-        if (e && e.refused) continue; // Slack said no for this token: not this workspace's conversation
+        if (e && e.refused && e.code !== "ratelimited") continue; // Slack said no for this token: not this workspace's conversation
         throw e; // a transport hiccup, not Slack's answer: let the caller hold and try again
       }
       reached = true;
@@ -521,7 +528,7 @@
       if (type === "channel") return { ok: false, reason: "channel" }; // a channel is NEVER closed
       if (type !== "dm" && type !== "mpim") return { ok: false, reason: "unsettled" };
       _known[cid] = { type: type, chip: type === "dm" ? "DM" : "Group DM" };
-      await call(open ? "conversations.open" : "conversations.close", teams[i].token, { channel: cid });
+      await quick(open ? "conversations.open" : "conversations.close", teams[i].token, { channel: cid });
       return { ok: true, type: type };
     }
     return { ok: false, reason: reached ? "unsettled" : "not-found" };
@@ -560,24 +567,6 @@
     return known ? false : null;
   }
 
-  // The signed-in workspaces that are ``account``, the open one first. One person can have a user in each of two
-  // workspaces that share a channel, and a reaction must come from the one the conversation is in. An account
-  // filed before its id was known matches none, and then any may be tried.
-  async function teamsOf(account) {
-    var active = readConfig().lastActiveTeamId;
-    var teams = allTeams().filter(function (t) { return !!t.token; })
-      .sort(function (a, b) { return (b.id === active) - (a.id === active); });
-    var mine = [];
-    var unplaced = false;
-    for (var i = 0; i < teams.length; i++) {
-      var acct = teams[i].id === account ? { id: account } : await accountFor(teams[i], quick);
-      if (acct.id === account) mine.push(teams[i]);
-      else if (acct.guess) unplaced = true;
-    }
-    if (!mine.length && unplaced) throw new Error("Slack didn't say which workspace this is");
-    return mine.length ? mine : teams;
-  }
-
   // Take Scott's ``name`` off a message. It can be there with a skin tone, which is another name to Slack.
   async function removeReaction(token, at, name) {
     try {
@@ -605,36 +594,84 @@
   // Slack's ways of saying this workspace doesn't have the conversation, when another of the same account may.
   var NOT_HERE = { channel_not_found: 1, not_in_channel: 1, team_access_not_granted: 1 };
 
-  // Put Scott's reaction on one message, or take it off, and take off those it replaces: ``{ account, cid, ts, name,
-  // remove, replaces }``, emoji by Slack's names. The new one goes on first, so if Slack refuses it he keeps the old
-  // one. Asking twice changes nothing. Rejects when it isn't done, with ``refused`` when Slack said no.
-  async function setReaction(want) {
-    if (Date.now() > want.deadline) throw new Error("Slack was too slow"); // nobody is listening any more
-    var teams = await teamsOf(want.account);
+  // Past its ``deadline`` the worker has stopped listening and will ask again, so nothing more is changed in Slack.
+  function onTime(deadline) {
+    if (Date.now() > deadline) throw new Error("Slack was too slow");
+  }
+
+  // Run ``change(token)`` as the signed-in workspace of ``account`` that has the conversation, the open one first. One
+  // person can have a user in each of two workspaces that share a channel, and a reaction or a read mark must come from
+  // the one the conversation is in. An account filed before its id was known matches none, and then any may be tried.
+  // Rejects when it isn't done, with ``refused`` when Slack said no.
+  async function inWorkspace(account, deadline, change) {
+    onTime(deadline);
+    var teams = signedInTeams();
     if (!teams.length) throw new Error("Slack isn't signed in");
-    var at = { channel: want.cid, timestamp: want.ts };
-    var off = (want.remove ? [want.name] : []).concat(want.replaces || []);
+    var mine = [];
+    var unplaced = false;
     for (var i = 0; i < teams.length; i++) {
+      var acct = teams[i].id === account ? { id: account } : await accountFor(teams[i], quick);
+      if (acct.id === account) mine.push(teams[i]);
+      else if (acct.guess) unplaced = true;
+    }
+    if (!mine.length && unplaced) throw new Error("Slack didn't say which workspace this is");
+    if (!mine.length) mine = teams;
+    for (var j = 0; j < mine.length; j++) {
       try {
-        if (!want.remove) {
-          await quick("reactions.add", teams[i].token, Object.assign({ name: want.name }, at)).catch(function (e) {
-            if (e.code !== "already_reacted") throw e;
-          });
-        }
-        for (var j = 0; j < off.length; j++) await removeReaction(teams[i].token, at, off[j]);
+        onTime(deadline);
+        await change(mine[j].token);
         return;
       } catch (e) {
-        if (!NOT_HERE[e.code] || i === teams.length - 1) throw e;
+        if (!NOT_HERE[e.code] || j === mine.length - 1) throw e;
       }
     }
   }
 
-  // One at a time, in the order they were asked for: a change of mind must never land before what it changes.
-  var _reacting = Promise.resolve();
-  function react(want) {
-    var mine = _reacting.then(function () { return setReaction(want); });
-    _reacting = Promise.allSettled([mine]); // the next goes ahead either way; the asker hears of a failure
-    return mine;
+  // Put Scott's reaction on one message, or take it off, and take off those it replaces: ``{ account, cid, ts, name,
+  // remove, replaces }``, emoji by Slack's names. The new one goes on first, so if Slack refuses it he keeps the old
+  // one. Asking twice changes nothing.
+  function setReaction(want) {
+    var at = { channel: want.cid, timestamp: want.ts };
+    var off = (want.remove ? [want.name] : []).concat(want.replaces || []);
+    return inWorkspace(want.account, want.deadline, async function (token) {
+      if (!want.remove) {
+        await quick("reactions.add", token, Object.assign({ name: want.name }, at)).catch(function (e) {
+          if (e.code !== "already_reacted") throw e;
+        });
+      }
+      for (var j = 0; j < off.length; j++) await removeReaction(token, at, off[j]);
+    });
+  }
+
+  // Mark a DM or group DM read or unread: ``{ account, cid, read }``. Slack keeps how far he has read, so read is up
+  // to the newest message and unread is up to the one before it, as its own Mark unread does. It tells all his
+  // devices, whatever this page has open. Asking twice changes nothing. Slack is then asked where the mark is, when
+  // it says: a page he has the conversation open in may have read it again.
+  function setReadMark(want) {
+    return inWorkspace(want.account, want.deadline, async function (token) {
+      var latest = (await quick("conversations.history", token, { channel: want.cid, limit: 2 })).messages || [];
+      if (!latest.length) return; // nothing said there, so nothing to have read
+      var newest = latest[0].ts;
+      var before = latest[1] ? latest[1].ts : (Math.floor(newest) - 1) + ".000000"; // nothing earlier: any moment before it
+      var upTo = want.read ? newest : before;
+      await quick("conversations.mark", token, { channel: want.cid, ts: upTo });
+      var lastRead = ((await quick("conversations.info", token, { channel: want.cid })).channel || {}).last_read;
+      if (!lastRead || (Number(lastRead) >= Number(newest)) === want.read) return;
+      var unmoved = new Error(want.read ? "Slack still shows it unread" : "Slack still shows it read");
+      unmoved.refused = true;
+      throw unmoved;
+    });
+  }
+
+  // One change at a time, in the order they were asked for: a change of mind must never land before what it changes.
+  var _changing = Promise.resolve();
+  function inOrder(change) {
+    return function () {
+      var asked = arguments;
+      var mine = _changing.then(function () { return change.apply(null, asked); });
+      _changing = Promise.allSettled([mine]); // the next goes ahead either way; the asker hears of a failure
+      return mine;
+    };
   }
 
   // The Slack API carries reactions on a message as [{name, count, users}]. Map to Bento's
@@ -1545,9 +1582,10 @@
     // What this page has settled about a conversation: its { type, chip }, or null when it hasn't yet.
     known: function (cid) { return _known[cid] || null; },
     settleType: settleType,
-    setConversationOpen: setConversationOpen,
+    setConversationOpen: inOrder(setConversationOpen),
     hasDraft: hasDraft,
-    react: react,
+    react: inOrder(setReaction),
+    mark: inOrder(setReadMark),
     // Resolve "<@U…>"/"<@U…|handle>" id-mentions in arbitrary text to "@DisplayName". Returns a
     // Promise<string>; never rejects (unresolved ids fall back to "@<id>").
     resolveMentionsInText: function (text) { return resolveMentions(text, sharedNameOf()); }

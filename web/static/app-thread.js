@@ -1021,12 +1021,7 @@
     }
     // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to
     // and Labels all apply to Slack and Messages too — Bento applies them locally and (for Gmail)
-    // mirrors them out. The only Slack-specific affordance is the web permalink, folded into the
-    // right-hand "Open in …" button below; Messages has no link out.
-    const slackPermalink = currentThread && (currentThread.source === "slack" ||
-      (currentThread.messages || []).some(function (m) { return m && m.source === "slack"; }))
-      ? (currentThread.messages || []).map(function (m) { return m && m.permalink; }).find(Boolean)
-      : null;
+    // mirrors them out.
     // The thread's source decides which actions are real: spam and Open-in-Gmail are Gmail (email) only.
     const threadSource = (currentThread && (currentThread.source
       || (currentThread.messages || []).map(function (m) { return m && m.source; }).find(Boolean))) || "gmail";
@@ -1131,16 +1126,17 @@
       right.appendChild(next);
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
-    // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens its web permalink, Messenger opens
+    // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens the conversation in its web client, Messenger opens
     // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise), LinkedIn
     // opens the conversation on linkedin.com (/messaging/thread/<id>/); Google Messages has no
     // link to give (a second tab can break its pairing), so the extension brings the open one forward.
     const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";
+    const slackUrl = bentoSlackThreadUrl(currentThread);
     const messengerUrl = bentoMessengerThreadUrl(currentThread);
     const linkedinUrl = bentoLinkedinThreadUrl(currentThread);
     right.appendChild(
-      slackPermalink
-        ? act("openNew", "Open in Slack", function () { window.open(slackPermalink, "_blank", "noopener"); },
+      slackUrl
+        ? act("openNew", "Open in Slack", function () { window.open(slackUrl, "_blank", "noopener"); },
           "bento-mtoolbar__secondary")
         : gmailUrl
           ? act("openNew", "Open in Gmail", function () { window.open(gmailUrl, "_blank", "noopener"); },
@@ -1274,13 +1270,18 @@
       });
   }
 
+  // What ``thread``'s site is called, and the actions on it that it hasn't taken yet, a line each.
+  function heldOn(thread) {
+    const descriptor = (BENTO_SOURCES || {})[thread.source];
+    const label = (descriptor && descriptor.label) || "the site";
+    return { label: label, lines: bentoHeldLines(heldActions, thread.thread_id, label) };
+  }
+
   // The actions on the open conversation that its site hasn't taken yet, above the messages so they stay in view.
   function renderHeld() {
     const box = document.getElementById("detail-held");
     if (!box) return;
-    const descriptor = currentThread && (BENTO_SOURCES || {})[currentThread.source];
-    const label = (descriptor && descriptor.label) || "the site";
-    const lines = currentThread ? bentoHeldLines(heldActions, currentThread.thread_id, label) : [];
+    const lines = currentThread ? heldOn(currentThread).lines : [];
     box.textContent = "";
     lines.forEach(function (line) { box.appendChild(el("p", "bento-held__line", line)); });
     box.hidden = !lines.length;

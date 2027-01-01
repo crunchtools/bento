@@ -158,13 +158,11 @@ const SLACK_CANCEL_GRACE_MS = 1500;
 // message: wait this long before returning the tab to where it was. The return itself is capped too.
 const SLACK_SETTLE_MS = 2500;
 const SLACK_RETURN_TIMEOUT_MS = 10000;
-// A read/unread mark once the conversation is open, or a reaction.
+// A change asked of Slack directly: a read mark, an archive or a reaction.
 const SLACK_ACT_TIMEOUT_MS = 15000;
 // A Slack send that had to wait is tried again this soon, not at the next alarm. Under the 30s after which Chrome
 // may stop an idle worker.
 const SLACK_SEND_AGAIN_MS = 20000;
-// How often, a second apart, to look for a conversation just marked unread in the sidebar of a page that has just loaded.
-const SLACK_UNREAD_LOOKS = 10;
 const SENDS_REPORT_PATH = "/api/sends/report";
 
 const BODIES_PENDING_ACCOUNTS_PATH = "/api/bodies/pending-accounts";
@@ -1199,6 +1197,7 @@ chrome.runtime.onMessage.addListener(function (message) {
 // Mirror every account's queued actions into the tabs that can carry them out.
 async function drainActions() {
   oneAtATime(drainSlackReacts);
+  oneAtATime(drainSlackChanges);
   if (underWay.has(drainActionsOnce)) workerDiag("action-drain", { step: "busy" });
   return oneAtATime(drainActionsOnce);
 }
@@ -1243,11 +1242,6 @@ async function drainActionsOnce() {
       await drainMessengerActions(MESSENGER_ACCOUNT);
     }
     if (accounts.includes(LINKEDIN_ACCOUNT)) await drainLinkedinActions();
-    // What is left is a Slack workspace. Last, because each mark waits on Slack loading a conversation.
-    const chatAccounts = [MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT];
-    for (const address of accounts.filter((a) => !isAddressAccount(a) && !chatAccounts.includes(a))) {
-      await drainSlackActions(address);
-    }
   } catch (err) {
     console.warn("Bento: action drain failed", err);
   }
@@ -1703,7 +1697,7 @@ function sendAgainSoon() {
   }, SLACK_SEND_AGAIN_MS);
 }
 
-// Ask for the light read once the Slack tab is free: a send or a mark moving it would cut the read off.
+// Ask for the light read once the Slack tab is free: a send moving it would cut the read off.
 function readSlackLightly(account) {
   return onSlackTab(() => pokeSlack("BENTO_SLACK_LIGHT", account));
 }
@@ -1766,7 +1760,7 @@ async function sendOnSlackTab(draft, visit) {
     { ok: false, error: "Slack send failed: " + (e && e.message ? e.message : String(e)) }));
   let r = await Promise.race([sending, sleep(deadline - Date.now())]);
   if (!r) {
-    chrome.tabs.sendMessage(tab.id, { type: "BENTO_CANCEL_SLACK", job: "send", id: draft.id }, () => { void chrome.runtime.lastError; });
+    chrome.tabs.sendMessage(tab.id, { type: "BENTO_CANCEL_SLACK", id: draft.id }, () => { void chrome.runtime.lastError; });
     r = await Promise.race([sending, sleep(SLACK_CANCEL_GRACE_MS)])
       || { ok: false, maybe_sent: true, error: "Slack send timed out; check Slack before retrying" };
   }
@@ -1782,100 +1776,26 @@ const slackReactionName = (emoji) => SLACK_REACTION_NAMES[String(emoji).replace(
 
 // Why a try was held, as the number the diagnostic carries.
 const SLACK_HOLDS = { "no open Slack tab": 1, "no answer from the Slack tab": 2, "Slack is in use": 3,
-  "no Slack workspace open in the tab": 4, "Slack didn't finish loading": 5, "Slack went quiet": 6,
-  "Slack didn't take it in time": 7, "Slack is being read": 9,
-  "waiting: Slack only shows a conversation as unread once another one is open": 10 }; // "waiting: " is shown to Scott
+  "Slack went quiet": 6, "Slack is being read": 9 };
 
-// Do in Slack one thing done in Bento to a DM or group DM: archive it, or mark it read or unread. A mark needs the
-// conversation open, so the tab is taken there and back. It is left alone when Slack already agrees with the mark,
-// and while Scott is using it (held, and tried again shortly).
-async function actOnSlackTab(action, visit) {
-  const archiving = action.action === "archive" || action.action === "unarchive";
-  const read = action.action === "read";
-  const conv = action.slack_conv_id || slackConversationOf(action.thread_id);
-  const diag = { action: action.id, read: read ? 1 : 0, archive: archiving ? 1 : 0,
-    rowKnown: 0, agreed: 0, navIssued: 0, hold: 0, strayed: 0 };
-  const finish = (r) => {
-    workerDiag("slack-act", Object.assign(diag, r.diag));
-    return { id: action.id, ok: r.ok, retry: !!r.retry, error: r.error || "" };
-  };
-  const hold = (reason) => {
-    diag.hold = SLACK_HOLDS[reason];
-    return finish({ ok: false, retry: true, error: reason });
-  };
-  const ranked = await rankSlackTabs(action.account, conv, false);
-  Object.assign(diag, slackTabCounts(ranked));
-  if (!ranked.length) return hold("no open Slack tab");
-  const { tab, look } = ranked[0];
-  if (!look) return hold("no answer from the Slack tab");
-  if (look.busy) return hold("Slack is in use");
-  if (archiving) {
-    // Archive mirror: conversations.close (archive) / conversations.open (unarchive) is a same-origin API write,
-    // so the tab is NOT navigated to the conversation (unlike a read mark, which drives the open conversation's
-    // DOM). A channel never reaches here with a conversation id -- its thread id yields "" and its
-    // archive stays Bento-local -- and slack-api.js re-checks the type at the source and refuses to close one.
-    if (!conv) return finish({ ok: true, diag: { skipped: 1 } });
-    const waitMs = SLACK_ACT_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS;
-    const request = { type: "BENTO_SLACK_ARCHIVE", cid: conv, open: action.action === "unarchive",
-      id: action.id, deadline: Date.now() + waitMs };
-    const asked = messageTab(tab.id, request, waitMs);
-    const callOff = setTimeout(() => {
-      chrome.tabs.sendMessage(tab.id, { type: "BENTO_CANCEL_SLACK", job: "act", id: action.id }, () => { void chrome.runtime.lastError; });
-    }, SLACK_ACT_TIMEOUT_MS);
-    const { resp } = await asked;
-    clearTimeout(callOff);
-    if (!resp) return hold("Slack went quiet");
-    if (resp.calledOff) return hold("Slack didn't take it in time");
-    return finish(resp);
-  }
-  diag.rowKnown = look.unread === null ? 0 : 1;
-  // Slack draws the OPEN conversation as read whatever its real state, so only another one's row counts.
-  if (!look.open && look.unread === !read) {
-    diag.agreed = 1;
-    return finish({ ok: true });
-  }
-  const priorUrl = tab.url || "";
-  let left = null;
-  const leave = () => left || (left = returnSlackTab(tab.id, conv, priorUrl, true)); // once, whoever asks first
-  if (read || !look.open) {
-    const target = slackDeepLink(slackWorkspaceOf(priorUrl), { slack_conv_id: conv, slack_channel: "" });
-    if (!target) return hold("no Slack workspace open in the tab");
-    if (look.reading) return hold("Slack is being read"); // going elsewhere would cut the read off
-    diag.navIssued = 1;
-    if (!(await navigateTab(tab.id, target, SLACK_SEND_TIMEOUT_MS))) return hold("Slack didn't finish loading");
-    if (!look.open) visit.returning = visit.done.then(leave);
-  }
-  const request = { type: "BENTO_SLACK_MARK", cid: conv, read: read };
-  // The clock is kept here: a page that stops changing never looks at its own. Called off at the deadline, it says how
-  // far it got. Its own deadline, for when that never reaches it, is when this stops listening: nothing is clicked after.
-  const waitMs = SLACK_ACT_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS;
-  const asked = messageTab(tab.id, Object.assign(request, { id: action.id, deadline: Date.now() + waitMs }), waitMs);
-  const callOff = setTimeout(() => {
-    chrome.tabs.sendMessage(tab.id, { type: "BENTO_CANCEL_SLACK", job: "act", id: action.id }, () => { void chrome.runtime.lastError; });
-  }, SLACK_ACT_TIMEOUT_MS);
-  const { resp } = await asked;
-  clearTimeout(callOff);
-  if (resp && !resp.ok && resp.diag && resp.diag.clicked) {
-    // Mark unread was clicked, and Slack doesn't show it: it may draw the conversation it is on as read all the same.
-    // So the tab goes back first, and then the sidebar has the last word.
-    Object.assign(diag, resp.diag);
-    if (visit.returning) await leave();
-    const shown = await slackShowsUnread(tab.id, conv, visit.returning ? SLACK_UNREAD_LOOKS : 1);
-    if (shown.unread === true) return finish({ ok: true, diag: { marked: 1 } });
-    if (shown.open) return hold("waiting: Slack only shows a conversation as unread once another one is open");
-    return finish({ ok: false, error: "Slack didn't show it unread" }); // Bento tries it again, a few times
-  }
-  if (resp && !resp.calledOff) return finish(resp);
-  if (resp) Object.assign(diag, resp.diag);
-  diag.strayed = (await tabUrl(tab.id)).indexOf("/" + conv) === -1 ? 1 : 0; // Slack opened something else
-  if (!resp) return hold("Slack went quiet");
-  return hold("Slack didn't take it in time");
+// What the Slack page is asked for one thing done in Bento, or null for what Bento can't do there.
+function slackChange(action) {
+  const conv = action.slack_conv_id || (/^slack:([A-Z0-9]+)$/.exec(action.thread_id) || [])[1]; // a DM or group DM
+  if (!conv) return null;
+  const want = { account: action.account, cid: conv, deadline: Date.now() + SLACK_ACT_TIMEOUT_MS };
+  const verb = action.action;
+  if (verb === "read" || verb === "unread") return { type: "BENTO_SLACK_MARK", ...want, read: verb === "read" };
+  if (verb === "archive" || verb === "unarchive") return { type: "BENTO_SLACK_ARCHIVE", ...want, open: verb === "unarchive" };
+  const name = verb === "react" ? slackReactionName(action.emoji) : "";
+  return name ? { type: "BENTO_SLACK_REACT", ...want, ts: action.source_message_id, name: name, remove: action.remove === true,
+    replaces: (action.replaces || []).map(slackReactionName).filter(Boolean) } : null;
 }
 
-// Put one reaction on a Slack message, or take it off. Any tab that answers will do, even one being read or used or
-// never shown: Slack is asked directly (slack-api.js), and nothing in the page moves.
-async function reactInSlack(action) {
-  const diag = { action: action.id, react: 1, remove: action.remove ? 1 : 0, replaces: (action.replaces || []).length, hold: 0 };
+// Do in Slack one thing done in Bento: a reaction, or a DM or group DM read, unread, archived or brought back. Any tab
+// that answers will do, even one being read or used, or never shown: Slack is asked directly (slack-api.js), and
+// nothing in the page moves.
+async function changeInSlack(action) {
+  const diag = { action: action.id, verb: action.action, remove: action.remove ? 1 : 0, replaces: (action.replaces || []).length, hold: 0 };
   const finish = (r) => {
     workerDiag("slack-act", diag);
     return { id: action.id, ok: r.ok === true, retry: !!r.retry, error: r.error || "" };
@@ -1884,52 +1804,45 @@ async function reactInSlack(action) {
     diag.hold = SLACK_HOLDS[reason];
     return finish({ retry: true, error: reason });
   };
-  const name = slackReactionName(action.emoji);
-  if (!name) return finish({ error: "Bento can't add that emoji in Slack" });
-  const ranked = await rankSlackTabs(action.account, action.slack_conv_id, false);
+  if (!slackChange(action)) return finish({ error: "Bento can't do that in Slack" });
+  const ranked = await rankSlackTabs(action.account, "", false);
   Object.assign(diag, slackTabCounts(ranked));
   if (!ranked.length) return hold("no open Slack tab");
   if (!ranked[0].look) return hold("no answer from the Slack tab");
-  const { resp } = await messageTab(ranked[0].tab.id, { type: "BENTO_SLACK_REACT", account: action.account,
-    cid: action.slack_conv_id, ts: action.source_message_id, name: name, remove: action.remove === true,
-    replaces: (action.replaces || []).map(slackReactionName).filter(Boolean),
-    deadline: Date.now() + SLACK_ACT_TIMEOUT_MS }, SLACK_ACT_TIMEOUT_MS);
+  const { resp } = await messageTab(ranked[0].tab.id, slackChange(action), SLACK_ACT_TIMEOUT_MS);
   return resp ? finish(resp) : hold("Slack went quiet");
 }
 
-// Slack's reactions, in a line of their own: the rest of the queue can wait minutes on a tab, and these needn't.
-async function drainSlackReacts() {
+// A Slack workspace's account: neither a mailbox nor one of the chat sources that has a fixed name.
+function isSlackAccount(account) {
+  return !isAddressAccount(account) && ![MESSAGES_ACCOUNT, MESSENGER_ACCOUNT, LINKEDIN_ACCOUNT].includes(account);
+}
+
+// What is queued for Slack goes out in lines of its own, reactions in one and the rest in the other: the other
+// services' queue can wait minutes on a tab, and nothing here has to.
+const drainSlackReacts = () => drainSlack((pending) => pending.slack_reacts || [], "only");
+const drainSlackChanges = () => drainSlack((pending) => (pending.accounts || []).filter(isSlackAccount), "none");
+
+async function drainSlack(accountsIn, reacts) {
   let accounts;
   try {
     const res = await bentoFetch(ACTIONS_PENDING_ACCOUNTS_PATH);
     if (!res.ok) return;
-    accounts = (await res.json()).slack_reacts || [];
+    accounts = accountsIn(await res.json());
   } catch (err) {
-    console.warn("Bento: could not ask for the Slack reactions", err);
+    console.warn("Bento: could not ask what is waiting for Slack", err);
     return;
   }
   for (const account of accounts) {
-    if (!(await openSlackTabs(account)).length) continue; // they stay queued in Bento until there is one
-    for (const action of await pendingSlackActions(account, "only")) {
-      const result = await reactInSlack(Object.assign({ account: account }, action));
+    if (!(await openSlackTabs(account)).length) continue; // it stays queued in Bento until there is one
+    for (const action of await pendingSlackActions(account, reacts)) {
+      const result = await changeInSlack(Object.assign({ account: account }, action));
       await reportActionResults(stampTurns([result], [action]));
     }
   }
 }
 
-// What a Slack page says of a conversation, asked until its sidebar shows it unread or ``looks`` have been had: a page
-// that has just loaded takes a moment to draw it.
-async function slackShowsUnread(tabId, conv, looks) {
-  let look = {};
-  for (let i = 0; i < looks; i += 1) {
-    if (i) await sleep(1000);
-    look = (await messageTab(tabId, { type: "BENTO_SLACK_LOOK", cid: conv }, PING_TIMEOUT_MS)).resp || {};
-    if (look.unread === true || look.open) break;
-  }
-  return look;
-}
-
-// Sends and marks drive the one Slack tab, so they take turns, and a turn lasts until the tab is back
+// Sends and light reads use the one Slack tab, so they take turns, and a turn lasts until the tab is back
 // where it was (``visit.returning``): starting sooner would have it pulled out from under the next one.
 // The caller gets its answer without waiting for that. ``visit.done`` settles once the answer is known.
 let slackTurn = Promise.resolve();
@@ -1949,11 +1862,6 @@ async function onSlackTab(job) {
   }
 }
 
-// The conversation id behind a DM or group DM's thread id ("slack:D…"); "" for a channel thread's root ts.
-function slackConversationOf(threadId) {
-  return (String(threadId || "").match(/^slack:([A-Z0-9]+)$/) || [])[1] || "";
-}
-
 // What is queued for one Slack account: its reactions ("only") or all the rest ("none").
 async function pendingSlackActions(address, reacts) {
   try {
@@ -1962,16 +1870,6 @@ async function pendingSlackActions(address, reacts) {
   } catch (err) {
     console.warn("Bento: could not read the Slack actions", err);
     return [];
-  }
-}
-
-// Drain one Slack account's archives and marks. Nothing is fetched without a Slack tab open, so they
-// stay queued in Bento until there is one.
-async function drainSlackActions(address) {
-  if (!(await openSlackTabs(address)).length) return;
-  for (const action of await pendingSlackActions(address, "none")) {
-    const result = await onSlackTab((visit) => actOnSlackTab(Object.assign({ account: address }, action), visit));
-    await reportActionResults(stampTurns([result], [action]));
   }
 }
 

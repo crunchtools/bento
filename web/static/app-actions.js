@@ -565,6 +565,7 @@
   function showHeld(res) {
     heldActions = (res && res.held) || [];
     renderHeld();
+    listRowEls().forEach(function (row, i) { if (pageThreads[i]) drawHeldOnRow(row, pageThreads[i]); });
   }
 
   // A reaction lands within seconds or is held, so look every 3 seconds for a while after one. The latest restarts

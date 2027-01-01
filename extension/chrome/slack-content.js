@@ -440,12 +440,6 @@ function bentoSlackMediaId(sourceMessageId, index) {
     return m ? m[1] : "";
   }
 
-  // One conversation's read state in the sidebar: true (unread), false, or null when it isn't listed.
-  function sidebarUnread(cid) {
-    var row = q(document, '[data-qa-channel-sidebar-channel-id="' + cid + '"]');
-    return row ? bentoSlackRowUnread(row) : null;
-  }
-
   // Read Slack's own sidebar for per-conversation read state (the read-only web API doesn't expose it on
   // Enterprise Grid). Returns { rows: [{cid, unread}], complete }: complete is false when the sidebar
   // can't be found, so the server skips rather than clearing every dot on a missed scrape. Only the
@@ -707,9 +701,8 @@ function bentoSlackMediaId(sourceMessageId, index) {
     return !!(account && ws && name && account !== ws && account !== name && account !== urlWs);
   }
 
-  // The one send in progress in this tab, and the one mark or archive, so the worker can call them off.
+  // The one send in progress in this tab, so the worker can call it off.
   var activeSend = null;
-  var activeAct = null;
 
   // When Scott last typed or clicked in this tab himself, and how often (Bento's own events are not trusted ones).
   var lastUsed = 0;
@@ -930,136 +923,18 @@ function bentoSlackMediaId(sourceMessageId, index) {
     step();
   }
 
-  // Slack draws a message's toolbar only while the pointer is over its content. False when it has none yet.
-  function hoverMessage(message) {
-    var content = q(message, '[data-qa="message_content"]');
-    if (!content) return false;
-    ["mouseover", "mousemove"].forEach(function (type) {
-      content.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
-    });
-    return true;
-  }
-
-  // Run ``advance(finish)`` now and on every change Slack makes to the page, until it calls finish(ok, error), the
-  // worker calls it off (BENTO_CANCEL_SLACK), or ``deadline`` passes. No page timers: Chrome slows them in a hidden
-  // tab, and a page that has gone still would never look at the clock. Once it has answered it does nothing more.
-  function whenPageChanges(id, deadline, diag, respond, advance) {
-    var done = false;
-    var observer = new MutationObserver(function () { step(); });
-    var job = { id: id, cancel: function () { finish(false, "called off", true); } };
-    function finish(ok, error, calledOff) {
-      done = true;
-      observer.disconnect();
-      if (activeAct === job) activeAct = null;
-      respond({ ok: ok, retry: false, error: error, diag: diag, calledOff: calledOff === true });
+  // What the worker may have changed in Slack for something done in Bento. Each goes through Slack's own API
+  // (slack-api.js) and drives nothing in the page, so it waits for neither the tab nor whatever else is using it.
+  var SLACK_CHANGES = {
+    BENTO_SLACK_REACT: function (api, want) { return api.react(want); },
+    BENTO_SLACK_MARK: function (api, want) { return api.mark(want); },
+    BENTO_SLACK_ARCHIVE: function (api, want) {
+      return api.setConversationOpen(want.cid, want.open === true, want.deadline).then(function (r) {
+        // A channel is never closed: Bento's own archive stands, so that is a success with nothing done in Slack.
+        if (!r.ok && r.reason !== "channel") throw new Error("Slack didn't confirm the conversation (" + r.reason + ")");
+      });
     }
-    function step() {
-      if (done) return;
-      if (Date.now() > deadline) { finish(false, "Slack didn't take it in time"); return; }
-      try {
-        advance(finish);
-      } catch (e) {
-        console.warn("Bento: driving Slack failed", e);
-        finish(false, "could not drive Slack's page");
-      }
-    }
-    observer.observe(document.documentElement, {
-      childList: true, subtree: true, attributes: true, attributeFilter: ["class", "data-qa", "aria-pressed"]
-    });
-    activeAct = job;
-    step();
-  }
-
-  // Mark the open conversation ``cid`` read or unread, driven by Slack's DOM changes like a send.
-  // Read: opening it is what marks it, so wait until it is drawn and its sidebar row agrees. Unread: the
-  // newest message's own menu, More actions > Mark unread. That menu also holds Delete, so only the one
-  // control named mark_unread, and labelled so, is ever clicked. The menu closing proves nothing: it is done when
-  // the sidebar shows the conversation unread. Slack may draw the open one as read all the same, so then this says
-  // that it ``clicked``, and the worker looks again from somewhere else.
-  function runSlackMark(id, cid, read, deadline, respond) {
-    var diag = { menuOpened: 0, clicked: 0, marked: 0 };
-    var stage = "open";
-
-    function newestMessage() {
-      var pane = threadPaneEl();
-      var all = document.querySelectorAll('[data-qa="message_container"]');
-      for (var i = all.length - 1; i >= 0; i--) if (!(pane && pane.contains(all[i]))) return all[i];
-      return null;
-    }
-
-    whenPageChanges(id, deadline, diag, respond, function (finish) {
-      if (conversationId() !== cid) return;
-      var newest = newestMessage();
-      if (!newest) return;
-      if (read) {
-        if (sidebarUnread(cid)) return;
-        diag.marked = 1;
-        finish(true, "");
-        return;
-      }
-      var item = document.querySelectorAll('[data-qa="mark_unread"]');
-      if (stage === "clicked") {
-        if (item.length) return; // the menu is still open
-        diag.marked = sidebarUnread(cid) === true ? 1 : 0;
-        finish(diag.marked === 1, diag.marked ? "" : "Slack didn't show it unread");
-        return;
-      }
-      if (stage === "menu") {
-        if (!item.length) return;
-        if (item.length > 1 || !/^mark unread/i.test(text(item[0]))) { finish(false, "Slack's Mark unread control wasn't recognised"); return; }
-        diag.menuOpened = 1;
-        diag.clicked = 1;
-        stage = "clicked";
-        item[0].click();
-        return;
-      }
-      var more = q(newest, '[data-qa="more_message_actions"]');
-      if (more) {
-        if (item.length) return; // a menu that is already open is another message's
-        stage = "menu";
-        more.click();
-        return;
-      }
-      if (stage === "open") {
-        if (hoverMessage(newest)) stage = "hovered";
-      }
-    });
-  }
-
-  // Mirror a Bento archive/unarchive of a DM or group DM by closing/opening the conversation in Slack
-  // (slack-api.js's setConversationOpen -> conversations.close / conversations.open). Nothing in the DOM is
-  // driven and the tab is never navigated -- it is a same-origin API write, confirmed by Slack's own answer.
-  // A CHANNEL is refused in slack-api.js and left Bento-local (reported ok, so Bento's own archive stands and
-  // nothing is closed). ``respond`` is called exactly once with { ok, retry, error, calledOff?, diag }.
-  function runSlackArchive(id, cid, open, respond) {
-    var diag = { opened: 0, closed: 0, channel: 0, unsettled: 0 };
-    var done = false;
-    var cancelled = false;
-    function reply(r) {
-      if (done) return;
-      done = true;
-      activeAct = null;
-      respond(Object.assign({ diag: diag }, r));
-    }
-    activeAct = { id: id, cancel: function () { cancelled = true; reply({ ok: false, retry: true, error: "cancelled", calledOff: true }); } };
-    var api = window.BentoSlackApi;
-    if (!api || typeof api.setConversationOpen !== "function") {
-      reply({ ok: false, retry: true, error: "Slack API not ready" });
-      return;
-    }
-    api.setConversationOpen(cid, open).then(function (r) {
-      if (cancelled) return;
-      if (r && r.ok) { diag[open ? "opened" : "closed"] = 1; reply({ ok: true, error: "" }); return; }
-      // A channel is never closed: the local archive stands, so this is a success with nothing done at Slack.
-      if (r && r.reason === "channel") { diag.channel = 1; reply({ ok: true, error: "" }); return; }
-      diag.unsettled = 1;
-      reply({ ok: false, retry: true, error: "Slack didn't confirm the conversation (" + ((r && r.reason) || "unknown") + ")" });
-    }, function (err) {
-      if (cancelled) return;
-      var refused = !!(err && err.refused); // Slack's own no -- asking again won't change it
-      reply({ ok: false, retry: !refused, error: String((err && err.message) || err) });
-    });
-  }
+  };
 
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message) return;
@@ -1067,7 +942,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
       // For a send: the message box of where it is going (``want``: a conversation, or a thread's root), if open here.
       var going = message.want && !bentoSlackThreadGuard(message.want, currentThreadRootTs(), conversationId())
         ? slackComposer(bentoSlackWantsThread(message.want)) : null;
-      sendResponse({ open: conversationId() === message.cid, unread: sidebarUnread(message.cid),
+      sendResponse({ open: conversationId() === message.cid,
         sized: window.innerWidth > 0 && window.innerHeight > 0, url_key: bentoSlackUrlKey(location.href),
         reading: !!window.BentoSlackApi && window.BentoSlackApi.reading(), busy: !!activeSend || inUse(),
         unsent: !!going && holdsHisWords(going, leftAt(message.want)),
@@ -1076,26 +951,16 @@ function bentoSlackMediaId(sourceMessageId, index) {
           ? window.BentoSlackApi.allTeams().some(function (t) { return !!t.token; }) : null });
       return;
     }
-    if (message.type === "BENTO_SLACK_MARK") {
-      runSlackMark(message.id, message.cid, message.read === true, message.deadline || Infinity, sendResponse);
-      return true; // async response
-    }
-    if (message.type === "BENTO_SLACK_REACT") {
-      // Through Slack's own API (slack-api.js's react). Like an archive it drives nothing in the page, so it waits
-      // for neither the tab nor whatever else is using it.
+    if (Object.prototype.hasOwnProperty.call(SLACK_CHANGES, message.type)) {
       var api = window.BentoSlackApi;
-      if (!api || typeof api.react !== "function") {
+      if (!api) {
         sendResponse({ ok: false, retry: true, error: "Slack is still loading" });
         return;
       }
-      api.react(message).then(function () { sendResponse({ ok: true, error: "" }); }, function (err) {
+      SLACK_CHANGES[message.type](api, message).then(function () { sendResponse({ ok: true, error: "" }); }, function (err) {
         var final = err.refused === true && err.code !== "ratelimited"; // asking again won't change it
         sendResponse({ ok: false, retry: !final, error: String((err && err.message) || err).replace(/^Bento: /, "") });
       });
-      return true; // async response
-    }
-    if (message.type === "BENTO_SLACK_ARCHIVE") {
-      runSlackArchive(message.id, message.cid, message.open === true, sendResponse);
       return true; // async response
     }
     if (message.type === "BENTO_SEARCH") {
@@ -1118,9 +983,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
       return true; // async response
     }
     if (message.type === "BENTO_CANCEL_SLACK") {
-      // A draft and an action can have the same number, so the worker says which of the two it means.
-      var job = { send: activeSend, act: activeAct }[message.job];
-      if (job && job.id === message.id) job.cancel();
+      if (activeSend && activeSend.id === message.id) activeSend.cancel();
       return;
     }
     if (message.type !== "BENTO_SEND_SLACK") return;

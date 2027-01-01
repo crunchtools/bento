@@ -308,7 +308,7 @@ function slackPage(opts) {
       });
       return box;
     },
-    cancel: () => page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 }),
+    cancel: () => page.tell({ type: "BENTO_CANCEL_SLACK", id: 1 }),
   };
   return page;
 }
@@ -345,7 +345,7 @@ test("send: a cancelled send stops watching and can never go out later", () => {
   const page = slackPage();
   const got = page.send({ slack_channel: ROOT });
   assert.equal(page.observers.size, 1);
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  page.tell({ type: "BENTO_CANCEL_SLACK", id: 1 });
   assert.match(got.reply.error, /nothing was sent/);
   assert.equal(page.observers.size, 0);
   page.mutate(() => page.openThread(ROOT));
@@ -355,7 +355,7 @@ test("send: a cancelled send stops watching and can never go out later", () => {
 test("send: a cancel for another draft leaves this one running", () => {
   const page = slackPage();
   const got = page.send({ slack_channel: ROOT });
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 99 });
+  page.tell({ type: "BENTO_CANCEL_SLACK", id: 99 });
   assert.equal(got.reply, null);
   assert.equal(page.observers.size, 1);
 });
@@ -515,7 +515,7 @@ test("send: text that only partly landed is not sent", () => {
   const page = slackPage({ conv: DM, garble: true });
   const got = page.send({ slack_channel: DM });
   page.mutate(() => {});
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  page.tell({ type: "BENTO_CANCEL_SLACK", id: 1 });
   assert.match(got.reply.error, /nothing was sent/);
   assert.deepEqual([page.sent, page.main.editor.ownText], [[], ""]); // nor is the part left behind
 });
@@ -524,7 +524,7 @@ test("send: a cancel before the button is pressed takes Bento's text back out of
   const page = slackPage({ conv: DM, enableButtons: false });
   const got = page.send({ slack_channel: DM });
   assert.equal(page.main.editor.ownText, "hello there");
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  page.tell({ type: "BENTO_CANCEL_SLACK", id: 1 });
   assert.match(got.reply.error, /nothing was sent/);
   assert.equal(got.reply.maybe_sent, undefined);
   assert.equal(page.main.editor.ownText, "");
@@ -654,7 +654,7 @@ test("send: pressed but never cleared is reported as unconfirmed, not sent", () 
   const got = page.send({ slack_channel: DM });
   page.mutate(() => {});
   assert.equal(got.reply, null);
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  page.tell({ type: "BENTO_CANCEL_SLACK", id: 1 });
   assert.match(got.reply.error, /check Slack before retrying/);
   assert.equal(got.reply.maybe_sent, true);
   assert.equal(page.sent.length, 1);
@@ -838,113 +838,19 @@ test("sidebar: the open conversation's row counts only when unread, as Slack alw
   assert.deepEqual(rows("p-channel_sidebar__channel--unread"), [{ cid: "D0AAA", unread: true }]);
 });
 
-// --- marking a conversation read or unread --------------------------------------------------------------
-
-// A message whose toolbar is drawn on hover and whose menu opens on click, as Slack's do.
-function menuMessage(page, clicks, label, onClick) {
-  const content = new Node({ "data-qa": "message_content" });
-  const el = page.root.append(new Node({ "data-qa": "message_container" }, [content]));
-  const item = (qa, text) => {
-    const node = new Node({ "data-qa": qa, text });
-    node.click = () => { clicks.push(qa); menu.remove(); if (onClick) onClick(); };
-    return node;
-  };
-  const menu = new Node({ role: "menu" }, [item("mark_unread", label || "Mark unreadU"), item("delete_message", "Delete message")]);
-  const more = new Node({ "data-qa": "more_message_actions" });
-  more.click = () => page.root.append(menu);
-  content.dispatchEvent = (e) => { if (e.type === "mouseover") el.append(more); };
-  return el;
-}
-const mark = (page, read, deadline) => {
-  const got = { reply: null };
-  page.listen({ type: "BENTO_SLACK_MARK", cid: DM, read, deadline }, (r) => { got.reply = r; });
-  return got;
-};
-
-test("mark unread: the newest message's own Mark unread item is clicked, and only that", () => {
-  const row = sidebarRow(DM);
-  const page = slackPage({ conv: DM, sidebar: row });
-  const clicks = [];
-  menuMessage(page, []); // an older message, never touched
-  menuMessage(page, clicks, "", () => { row.children[0].className += " p-channel_sidebar__channel--unread"; });
-  const got = mark(page, false);
-  for (let i = 0; i < 4; i++) page.mutate(() => {});
-  assert.deepEqual(clicks, ["mark_unread"]);
-  assert.equal(got.reply.ok, true);
-  assert.equal(page.observers.size, 0);
-});
-
-test("mark unread: the menu closing is not proof; only the sidebar showing it unread is (a2829)", () => {
-  for (const sidebar of [sidebarRow(DM), undefined]) { // still drawn read, or not listed
-    const page = slackPage({ conv: DM, sidebar });
-    const clicks = [];
-    menuMessage(page, clicks);
-    const got = mark(page, false);
-    for (let i = 0; i < 4; i++) page.mutate(() => {});
-    assert.deepEqual(clicks, ["mark_unread"]);
-    assert.deepEqual([got.reply.ok, got.reply.diag.clicked, got.reply.diag.marked], [false, 1, 0]);
-  }
-});
-
-test("mark unread: a menu that was already open belongs to another message, and is left alone (a2829)", () => {
-  const page = slackPage({ conv: DM });
-  const [his, clicks] = [[], []];
-  const item = new Node({ "data-qa": "mark_unread", text: "Mark unreadU" });
-  item.click = () => his.push("mark_unread");
-  page.root.append(item);
-  menuMessage(page, clicks);
-  const got = mark(page, false);
-  for (let i = 0; i < 4; i++) page.mutate(() => {});
-  assert.deepEqual([his, clicks, got.reply], [[], [], null]);
-});
-
-test("mark unread: a control that isn't labelled Mark unread is never clicked", () => {
-  const page = slackPage({ conv: DM });
-  const clicks = [];
-  menuMessage(page, clicks, "Delete message");
-  const got = mark(page, false);
-  for (let i = 0; i < 4; i++) page.mutate(() => {});
-  assert.deepEqual(clicks, []);
-  assert.equal(got.reply.ok, false);
-});
-
-test("mark: nothing is touched until the right conversation is open, or after the deadline", () => {
-  const page = slackPage(); // showing CHAN
-  const clicks = [];
-  menuMessage(page, clicks);
-  const waiting = mark(page, false);
-  page.mutate(() => {});
-  assert.equal(waiting.reply, null);
-  const late = slackPage({ conv: DM });
-  menuMessage(late, clicks);
-  assert.equal(mark(late, false, Date.now() - 1).reply.ok, false);
-  assert.deepEqual(clicks, []);
-});
-
-test("mark read: done once the open conversation's row stops being unread", () => {
-  const row = sidebarRow(DM, "p-channel_sidebar__channel--unread");
-  const page = slackPage({ conv: DM, sidebar: row });
-  menuMessage(page, []);
-  const got = mark(page, true);
-  assert.equal(got.reply, null);
-  page.mutate(() => { row.children[0].className = "p-channel_sidebar__channel"; });
-  assert.equal(got.reply.ok, true);
-});
-
-test("look: reports the row's state, and busy only while Scott himself is using the tab", () => {
-  const sidebar = () => new Node({ class: "p-channel_sidebar__list" }, [sidebarRow(DM, "p-channel_sidebar__channel--unread")]);
+test("look: reports whether the conversation is open, and busy only while Scott himself is using the tab", () => {
   const look = (page, cid) => plain(page.tell({ type: "BENTO_SLACK_LOOK", cid: cid || DM }));
-  const page = slackPage({ sidebar: sidebar(), focused: true });
+  const page = slackPage({ focused: true });
   // url_key is "" here because the harness tab has no workspace URL; bentoSlackUrlKey's reduction is
   // covered by its own unit test above.
   // signedIn is null here: no BentoSlackApi in this page, so the token proxy can't tell (a2850 S8).
-  assert.deepEqual(look(page), { open: false, unread: true, sized: true, url_key: "", reading: false, busy: false, unsent: false, signedIn: null });
-  assert.equal(look(page, "D0OTHER99").unread, null);
+  assert.deepEqual(look(page), { open: false, sized: true, url_key: "", reading: false, busy: false, unsent: false, signedIn: null });
+  assert.equal(look(slackPage({ conv: DM })).open, true);
   page.use({ isTrusted: false }); // Bento's own typing is not use
   assert.equal(look(page).busy, false);
   page.use({ isTrusted: true });
   assert.equal(look(page).busy, true);
-  const background = slackPage({ sidebar: sidebar(), focused: false });
+  const background = slackPage({ focused: false });
   background.use({ isTrusted: true });
   assert.equal(look(background).busy, false);
   assert.equal(look(slackPage({ unshown: true })).sized, false);
@@ -958,51 +864,51 @@ test("look: signed-in is true with a workspace token, false without, null when t
   assert.equal(look(slackPage({})).signedIn, null); // no BentoSlackApi at all
 });
 
-// --- reactions ------------------------------------------------------------------------------------------
+// --- what Bento changes in Slack ------------------------------------------------------------------------
 
-const reactThrough = (react) => new Promise((resolve) => {
-  const page = slackPage({ api: { reading: () => false, allTeams: () => [], react } });
-  page.listen({ type: "BENTO_SLACK_REACT", cid: DM, ts: ROOT, name: "tada", replaces: [] }, resolve);
+const changeThrough = (api, message) => new Promise((resolve) => {
+  const page = slackPage({ api: { reading: () => false, allTeams: () => [], ...api } });
+  page.listen({ cid: DM, ...message }, (r) => resolve(plain(r)));
 });
+const reactThrough = (react) => changeThrough({ react }, { type: "BENTO_SLACK_REACT", ts: ROOT, name: "tada", replaces: [] });
 
 test("react: Slack's answer is passed on; only its own no is final", async () => {
   const refuse = (code, refused) => async () => { throw Object.assign(new Error("Bento: Slack reactions.add: " + code), { code, refused }); };
-  assert.deepEqual(plain(await reactThrough(async () => undefined)), { ok: true, error: "" });
-  const final = plain(await reactThrough(refuse("message_not_found", true)));
+  assert.deepEqual(await reactThrough(async () => undefined), { ok: true, error: "" });
+  const final = await reactThrough(refuse("message_not_found", true));
   assert.deepEqual(final, { ok: false, retry: false, error: "Slack reactions.add: message_not_found" });
   assert.equal((await reactThrough(refuse("ratelimited", true))).retry, true);
   assert.equal((await reactThrough(refuse("timed out"))).retry, true);
 });
 
-test("react: waits for a page whose Slack API hasn't loaded", () => {
-  let reply = null;
-  slackPage({}).listen({ type: "BENTO_SLACK_REACT", cid: DM, ts: ROOT, name: "tada" }, (r) => { reply = r; });
-  assert.deepEqual(plain(reply), { ok: false, retry: true, error: "Slack is still loading" });
+test("a change waits for a page whose Slack API hasn't loaded", () => {
+  for (const type of ["BENTO_SLACK_REACT", "BENTO_SLACK_MARK", "BENTO_SLACK_ARCHIVE"]) {
+    let reply = null;
+    slackPage({}).listen({ type, cid: DM }, (r) => { reply = r; });
+    assert.deepEqual(plain(reply), { ok: false, retry: true, error: "Slack is still loading" });
+  }
 });
 
-test("mark: called off, it says how far it got and never clicks again", () => {
-  const page = unshownPage();
-  const replies = [];
-  page.listen({ type: "BENTO_SLACK_MARK", id: 5, cid: DM, read: false }, (r) => replies.push(plain(r)));
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 4 }); // another job's
-  assert.equal(replies.length, 0);
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "act", id: 5 });
-  assert.deepEqual([replies.length, replies[0].ok, replies[0].calledOff, page.observers.size], [1, false, true, 0]);
+test("mark: goes to Slack's API as asked, with nothing in the page touched, even while Scott uses it (a2908)", async () => {
+  const asked = [];
+  const page = slackPage({ conv: DM, focused: true, api: { reading: () => true, mark: async (want) => { asked.push(want.read); } } });
+  page.use({ isTrusted: true });
+  for (const read of [false, true]) {
+    const reply = await new Promise((resolve) => page.listen({ type: "BENTO_SLACK_MARK", cid: DM, read }, resolve));
+    assert.deepEqual(plain(reply), { ok: true, error: "" });
+  }
+  assert.deepEqual(asked, [false, true]);
+  assert.equal(page.observers.size, 0);
 });
-
-// A tab that has never been shown, as read from one (a2805): the conversation is drawn, but the thread pane holds only
-// its frame and body: no list, no message and no composer.
-function unshownPage(opts) {
-  const page = slackPage(Object.assign({ conv: DM, unshown: true }, opts));
-  page.root.append(new Node({ "data-qa": "threads_flexpane" }, [new Node({ "data-qa": "flexpane_body" }, [new Node({})])]));
-  return page;
-}
 
 test("send: a thread reply in a tab never shown types nothing, least of all in the conversation's composer", () => {
-  const page = unshownPage({ conv: CHAN });
+  // As read from such a tab (a2805): the conversation is drawn, but the thread pane holds only its frame and body: no
+  // list, no message and no composer.
+  const page = slackPage({ conv: CHAN, unshown: true });
+  page.root.append(new Node({ "data-qa": "threads_flexpane" }, [new Node({ "data-qa": "flexpane_body" }, [new Node({})])]));
   const got = page.send({ slack_channel: ROOT });
   page.mutate(() => {});
-  page.tell({ type: "BENTO_CANCEL_SLACK", job: "send", id: 1 });
+  page.tell({ type: "BENTO_CANCEL_SLACK", id: 1 });
   assert.deepEqual([got.reply.ok, page.main.editor.ownText, page.sent], [false, "", []]);
   assert.match(got.reply.error, /nothing was sent/);
 });
@@ -1057,46 +963,21 @@ test("search: a thrown search answers empty with an error, never the phrase (a28
 
 // ---- Native archive (a2870): BENTO_SLACK_ARCHIVE closes/opens a DM, never a channel ----------------
 
-const archive = (page, cid, open, id) => new Promise((resolve) =>
-  page.listen({ type: "BENTO_SLACK_ARCHIVE", id: id || 1, cid: cid, open: open }, resolve));
+const archive = (answer, open = false) => changeThrough({ setConversationOpen: answer }, { type: "BENTO_SLACK_ARCHIVE", open });
 
-test("BENTO_SLACK_ARCHIVE: a DM close calls setConversationOpen and replies ok", async () => {
+test("BENTO_SLACK_ARCHIVE: closes a DM, and reopens it on unarchive", async () => {
   const calls = [];
-  const page = slackPage({ conv: DM, api: { setConversationOpen: async (cid, open) => { calls.push([cid, open]); return { ok: true, type: "dm" }; } } });
-  const reply = await archive(page, DM, false, 7);
-  assert.equal(reply.ok, true);
-  assert.equal(reply.diag.closed, 1);
-  assert.deepEqual(calls, [[DM, false]]); // close, not open
-});
-
-test("BENTO_SLACK_ARCHIVE: unarchive reopens the conversation", async () => {
-  const calls = [];
-  const page = slackPage({ conv: DM, api: { setConversationOpen: async (cid, open) => { calls.push(open); return { ok: true, type: "dm" }; } } });
-  const reply = await archive(page, DM, true, 8);
-  assert.equal(reply.ok, true);
-  assert.equal(reply.diag.opened, 1);
-  assert.deepEqual(calls, [true]);
+  for (const open of [false, true]) {
+    assert.equal((await archive(async (cid, to) => { calls.push([cid, to]); return { ok: true, type: "dm" }; }, open)).ok, true);
+  }
+  assert.deepEqual(calls, [[DM, false], [DM, true]]);
 });
 
 test("BENTO_SLACK_ARCHIVE: a channel is refused -> ok, nothing closed (archive stays Bento-local)", async () => {
-  let closed = false;
-  const page = slackPage({ conv: CHAN, api: { setConversationOpen: async () => { closed = true; return { ok: false, reason: "channel" }; } } });
-  const reply = await archive(page, "C0CHAN99", false, 9);
-  assert.equal(reply.ok, true); // the local archive stands; no failure to roll back
-  assert.equal(reply.diag.channel, 1);
-  assert.equal(closed, true); // slack-api.js was asked, and it is where the channel is actually refused
+  assert.deepEqual(await archive(async () => ({ ok: false, reason: "channel" })), { ok: true, error: "" });
 });
 
 test("BENTO_SLACK_ARCHIVE: an unsettled conversation holds for retry", async () => {
-  const page = slackPage({ conv: DM, api: { setConversationOpen: async () => ({ ok: false, reason: "unsettled" }) } });
-  const reply = await archive(page, DM, false, 10);
-  assert.equal(reply.ok, false);
-  assert.equal(reply.retry, true);
-});
-
-test("BENTO_SLACK_ARCHIVE: no Slack API yet holds for retry rather than failing", async () => {
-  const page = slackPage({ conv: DM, api: null });
-  const reply = await archive(page, DM, false, 11);
-  assert.equal(reply.ok, false);
-  assert.equal(reply.retry, true);
+  const reply = await archive(async () => ({ ok: false, reason: "unsettled" }));
+  assert.deepEqual([reply.ok, reply.retry], [false, true]);
 });

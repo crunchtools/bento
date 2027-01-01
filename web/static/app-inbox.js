@@ -167,6 +167,19 @@
     return addAvatarPhoto(av, thread.avatar_url);
   }
 
+  // Say on a conversation's row what its site hasn't taken yet, as well as in the conversation: opening one that waits
+  // to be marked unread reads it (a2908). Only this changes, so the row stays put under his pointer.
+  function drawHeldOnRow(item, thread) {
+    const body = item.querySelector(".bento-thread__body");
+    const old = body.querySelector(".bento-thread__held");
+    if (old) old.remove();
+    const held = heldOn(thread);
+    if (!held.lines.length) return;
+    const waiting = el("span", "bento-thread__chip bento-thread__held", "Waiting for " + held.label);
+    waiting.title = held.lines.join("\n");
+    body.insertBefore(waiting, body.querySelector(".bento-thread__sep"));
+  }
+
   // Build one Gmail-style list row for a thread. Desktop is a single dense line (checkbox,
   // star, account dot, From column, label chips, subject – snippet, right-aligned date that
   // becomes hover actions); the narrow layout switches to the two-line app style via CSS.
@@ -238,6 +251,7 @@
       body.appendChild(el("span", "bento-thread__snippet", snip));
     }
     item.appendChild(body);
+    drawHeldOnRow(item, thread);
 
     // Trailing: date (default) and hover actions (archive/delete/read/snooze + labels).
     const end = el("div", "bento-thread__end");

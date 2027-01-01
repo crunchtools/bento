@@ -707,3 +707,57 @@ test("react: told to slow down, it says so at once instead of waiting", async ()
   await assert.rejects(slack.api.react(WANT), (e) => /slow down/.test(e.message) && !e.refused);
   assert.deepEqual(slack.calls.filter((m) => m === "reactions.add").length, 1);
 });
+
+// ---- Read marks (a2908): Slack's own mark moved, through its own API -------------------------------------
+
+const MARK = { account: "T0TEAM01", cid: "D0ABC123" };
+// Slack keeping one conversation: its messages' times, newest first, and how far he has read.
+function markingSlack(times, more = {}) {
+  const at = { read: "", asked: [] };
+  const slack = loadApi({
+    "conversations.history": (p) => ({ messages: times.slice(0, Number(p.limit)).map((ts) => ({ ts })) }),
+    "conversations.mark": (p) => { at.asked.push([p.channel, p.ts]); at.read = p.ts; },
+    "conversations.info": () => ({ channel: { id: "D0ABC123", is_im: true, last_read: at.read } }),
+    ...more,
+  });
+  return { slack, at };
+}
+
+test("mark: read is up to the newest message, unread up to the one before it (a2908)", async () => {
+  const { slack, at } = markingSlack(["1735241234.001200", "1735241200.000100", "1735241100.000100"]);
+  await slack.api.mark({ ...MARK, read: false });
+  await slack.api.mark({ ...MARK, read: true });
+  assert.deepEqual(at.asked, [["D0ABC123", "1735241200.000100"], ["D0ABC123", "1735241234.001200"]]);
+});
+
+test("mark: a conversation's only message is unread from just before it; an empty one has nothing to mark", async () => {
+  for (const [times, asked] of [[["1735241234.001200"], [["D0ABC123", "1735241233.000000"]]], [[], []]]) {
+    const { slack, at } = markingSlack(times);
+    await slack.api.mark({ ...MARK, read: false });
+    assert.deepEqual(at.asked, asked);
+  }
+});
+
+test("mark: a mark that didn't stay where it was put is not called done; Slack not saying is taken at its word", async () => {
+  const stuck = (read) => markingSlack(["1735241234.001200", "1735241200.000100"],
+    { "conversations.info": () => ({ channel: read ? { last_read: read } : {} }) }).slack.api;
+  await assert.rejects(stuck("1735241234.001200").mark({ ...MARK, read: false }), (e) => e.refused && /still shows it read/.test(e.message));
+  await assert.rejects(stuck("1735241200.000100").mark({ ...MARK, read: true }), (e) => e.refused && /still shows it unread/.test(e.message));
+  await stuck("1735241234.001900").mark({ ...MARK, read: true }); // a newer one read since
+  await stuck("").mark({ ...MARK, read: false });
+});
+
+test("mark: in the middle of a full read it goes at once; past its deadline, or told to slow down, it changes nothing", async () => {
+  const { slack, at } = markingSlack(["1735241234.001200", "1735241200.000100"], { "search.messages": oneMatch, "users.info": healthy["users.info"] });
+  const read = slack.api.backfill();
+  await slack.pass(2000);
+  const began = slack.browser.clock.now;
+  await slack.api.mark({ ...MARK, read: false });
+  assert.ok(slack.browser.clock.now - began < 1000, "waited " + (slack.browser.clock.now - began) + " ms");
+  await read;
+  await assert.rejects(slack.api.mark({ ...MARK, read: true, deadline: 1 }), /too slow/);
+  await assert.rejects(slack.api.setConversationOpen(MARK.cid, false, 1), /too slow/);
+  assert.equal(at.asked.length, 1);
+  const hurried = markingSlack(["1735241234.001200"], { "conversations.mark": () => ({ failed: 429 }) });
+  await assert.rejects(hurried.slack.api.mark({ ...MARK, read: true }), (e) => /slow down/.test(e.message) && !e.refused);
+});
