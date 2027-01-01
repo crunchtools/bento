@@ -4446,6 +4446,39 @@ def test_search_report_reason_reaches_the_status_and_a_new_run_drops_it(app: Ben
     assert run(reason="no_tab") == {"account": "a@example.com", "state": "done", "found": 0}
 
 
+def test_search_report_names_what_could_not_be_checked(app: BentoApp) -> None:
+    # What LinkedIn lists as a match but Bento couldn't check reaches the UI, which links to it. It comes from a
+    # page, so an address that isn't the service's own is dropped, and so is anything else odd (a2968).
+    app._store.upsert_account("linkedin", "linkedin")
+    thread = "https://www.linkedin.com/messaging/thread/2-eve==/"
+
+    def run(unchecked: object, **report: object) -> dict:
+        app.handle("POST", "/api/search", None, json.dumps({"account": "linkedin", "query": "plan"}).encode())
+        app.handle("GET", "/api/search/pending?account=linkedin", None, b"")
+        body = {"account": "linkedin", "query": "plan", "found": 0, "done": True, "unchecked": unchecked, **report}
+        app.handle("POST", "/api/search/report", None, json.dumps(body).encode())
+        return json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)["accounts"][0]
+
+    done = {"account": "linkedin", "state": "done", "found": 0}
+    eve = {"name": "Eve East", "url": thread, "unread": True}
+    assert run([eve]) == {**done, "unchecked": [eve]}
+    odd = [
+        {**eve, "url": "javascript:alert(1)"},
+        {**eve, "url": "https://example.com/messaging/thread/2-eve==/"},
+        {**eve, "url": thread + "x" * 500},
+        {**eve, "name": " "},
+        {"name": 3, "url": thread},
+        "Eve East",
+        None,
+    ]
+    assert run(odd) == done  # and the run before left nothing behind
+    for not_a_list in (None, "Eve East", 3, {"name": "Eve East", "url": thread}):
+        assert run(not_a_list) == done
+    kept = run([{"name": "E" * 500, "url": thread, "unread": "yes"}] * 80)["unchecked"]
+    assert (len(kept), len(kept[0]["name"]), kept[0]["unread"]) == (50, 120, False)
+    assert "unchecked" not in run([eve], asked=False, reason="busy")
+
+
 def test_search_report_non_boolean_asked_is_ignored_and_settles_to_done(app: BentoApp) -> None:
     # Only the strict boolean False means unasked. A truthy/odd ``asked`` (an older or confused client) is
     # ignored and the report settles to "done" with its count exactly as a report without the key would (a2923).

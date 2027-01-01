@@ -1722,6 +1722,21 @@ test("no text in Bento, its server or its extension says to reload a tab or page
   assert.deepEqual(found, []);
 });
 
+test("renderSearchStatusStrip: matches Bento couldn't check are counted and linked, never 'No older matches.' (a2968)", () => {
+  const render = loadStrip();
+  const at = (cid) => "https://www.linkedin.com/messaging/thread/" + cid + "/";
+  const ann = { name: "Ann Lee", url: at("2-ann=="), unread: true };
+  const bob = { name: "Bob Ng", url: at("2-bob=="), unread: false };
+  const strip = (unchecked, found) => render([{ kind: "linkedin", label: "LinkedIn", state: "done", found: found, unchecked: unchecked }], { done: true, atDeadline: false });
+  assert.deepEqual(stripTexts(strip([ann], 0)), ["LinkedIn · 1 not checked",
+    "LinkedIn lists this conversation as a match, but Bento didn't check it: ", "Ann Lee (unread)"]);
+  const two = strip([ann, bob], 3);
+  assert.deepEqual(stripTexts(two), ["LinkedIn · 3 found · 2 not checked",
+    "LinkedIn lists these conversations as matches, but Bento didn't check them: ", "Ann Lee (unread)", ", ", "Bob Ng"]);
+  const links = two.children.at(-1).children.filter((n) => n.tagName === "a");
+  assert.deepEqual(links.map((a) => [a.href, a.rel]), [[ann.url, "noopener noreferrer"], [bob.url, "noopener noreferrer"]]);
+});
+
 test("renderSearchStatusStrip: 'No older matches.' only when every source actually ran (a2923)", () => {
   const render = loadStrip();
   // A source unasked -> Bento doesn't know there are no older matches, so the end line is withheld.

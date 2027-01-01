@@ -207,7 +207,7 @@ async function openPage(quirks = {}) {
   };
   // The search of his messages (live, 2027-01-01). Only Enter coming back up runs it, or with no words ends it; the page
   // then draws a new box, and the phrase is in its address while the results have the list's place. ``page.results`` are
-  // the conversations it finds, each with the message that matched instead of its latest.
+  // the conversations it finds, each with a message that needn't be the one that matched. Opening one searches again.
   page.results = [];
   const drawSearchBox = (words) => {
     const box = el("input.msg-cross-pillar-search-form__search-field", { placeholder: "Search messages" }, [], { keyup: (e) => {
@@ -216,17 +216,21 @@ async function openPage(quirks = {}) {
       if (term === (location.search || "")) return;
       location.search = term;
       drawSearchBox(box.value);
-      if (term && !quirks.noSearch) later(quirks.searchTakes || 300, () => emit("conversations", { data: { messengerConversationsBySearchCriteria: { elements: page.results } } }));
+      if (term && !quirks.noSearch) answerSearch();
     } });
     box.value = words;
     page.searchBox = box;
   };
   drawSearchBox("");
+  const answerSearch = () => later(quirks.searchTakes || 300, () => emit("conversations", { data: { messengerConversationsBySearchCriteria: { elements: page.results } } }));
   const hitRow = (conv) => {
     const { firstName, lastName } = conv.conversationParticipants[1].participantType.member;
     const card = "msg-conversation-card__";
-    return el("li.msg-conversation-listitem", {}, [el("h3." + card + "participant-names", {}, [firstName.text + " " + lastName.text]),
-      el("p." + card + "message-snippet", {}, [conv.messages.elements[0].body.text]), el("time." + card + "time-stamp", {}, ["Mar 3, 2019"])]);
+    const cid = conv.entityUrn.split(",")[1].slice(0, -1);
+    const open = () => { go(cid); if (page.onOpen) page.onOpen(); answerSearch(); };
+    return el("li.msg-conversation-listitem", {}, [el("div.msg-conversation-listitem__link", {}, [el("h3." + card + "participant-names", {}, [firstName.text + " " + lastName.text]),
+      el("p." + card + "message-snippet", {}, [conv.messages.elements[0].body.text]), el("time." + card + "time-stamp", {}, ["Mar 3, 2019"]),
+      ...((page.rowText[cid] || {}).unread ? [el("span." + card + "unread-count", {}, ["1"])] : [])], { click: open })]);
   };
   const menu = () => {
     const cid = at_();
@@ -1760,30 +1764,135 @@ test("the New message form is no conversation: nothing is filed under it", async
 
 // ---- Searching his old messages (a2968) -----------------------------------------------------------------------
 const YEARS = 3 * 365 * 24 * 60; // minutes
-// Ann, whose latest message Bento knows, and someone it has never heard of, both with an old message that matches.
-function oldMatches(page) {
-  PEOPLE.dot = "Dot Dale";
-  const old = (cid, who, i) => conversation(cid, [who], message(cid, "old" + i, who, "the harvest moon plan " + i, START - (YEARS + i) * 60000));
-  page.results = [old("2-ann==", "ann", 1), old("2-dot==", "dot", 2)];
+// One conversation the search finds. As LinkedIn answers, it comes with its latest message, not the one that matches;
+// that one is its first, under ``newer`` others.
+function result(page, cid, name, { newer = 1, words = "the harvest moon plan", ...more } = {}) {
+  const who = cid.replace(/\W/g, "");
+  PEOPLE[who] = name;
+  const at = (i) => START - YEARS * 60000 + i * 60000;
+  page.threads[cid] = [message(cid, who + "0", who, words, at(0))];
+  for (let i = 1; i <= newer; i++) page.threads[cid].push(message(cid, who + i, who, "talk " + i, at(i)));
+  if (newer >= PAGE) page.long[cid] = {};
+  const conv = conversation(cid, [who], page.threads[cid][newer], { createdAt: at(0), categories: ["ARCHIVE"], ...more });
+  page.results.push(conv);
+  return conv;
 }
 const search = (page, query = "harvest moon") => page.poke({ type: "BENTO_SEARCH", query });
-
-test("a search brings back old messages, also from someone Bento has never heard of", async () => {
-  const page = await openPage();
-  oldMatches(page);
+async function searched(page, ms = 110000) {
   const answer = search(page);
-  await page.pass(20000);
-  assert.equal(answer().error, "");
-  assert.deepEqual(Array.from(answer().rows, (r) => [r.source_thread_id, r.from_name, r.body_text]).sort(),
-    [["2-ann==", "Ann Archer", "the harvest moon plan 1"], ["2-dot==", "Dot Dale", "the harvest moon plan 2"]]);
+  await page.pass(ms);
+  return answer();
+}
+const threadsOf = (rows) => Array.from(rows, (r) => r.source_thread_id).sort();
+const leftOut = (answer) => Array.from(answer.unchecked, (c) => [c.name, c.unread]);
+
+test("a search opens the conversations LinkedIn lists and brings back the old messages that match", async () => {
+  const page = await openPage();
+  result(page, "2-dot==", "Dot Dale");
+  result(page, "2-eve==", "Eve East", { newer: 70 }); // four pages up
+  const answer = await searched(page);
+  assert.equal(answer.error, "");
+  assert.deepEqual(Array.from(answer.rows, (r) => [r.source_thread_id, r.from_name, r.body_text]).sort(),
+    [["2-dot==", "Dot Dale", "the harvest moon plan"], ["2-eve==", "Eve East", "the harvest moon plan"]]);
+  assert.deepEqual(leftOut(answer), []);
   assert.equal(page.location.search, ""); // the list is back
-  assert.deepEqual(page.opened, []); // and nothing was opened
+  assert.deepEqual([answer.home, answer.at], ["2-ann==", "2-eve=="]); // for the worker to take the tab back
 });
+
+test("a search never opens an unread result: it is named, with its link, as not checked", async () => {
+  const unread = {
+    "by LinkedIn's data": (page) => result(page, "2-eve==", "Eve East", { read: false, unreadCount: 1 }),
+    "by its row": (page) => { result(page, "2-eve==", "Eve East"); page.rowText["2-eve=="] = { unread: true }; },
+    "written to since": (page) => { result(page, "2-eve==", "Eve East"); page.onOpen = () => Object.assign(page.results[1], { read: false, unreadCount: 1 }); },
+  };
+  for (const [why, add] of Object.entries(unread)) {
+    const page = await openPage();
+    result(page, "2-dot==", "Dot Dale");
+    add(page);
+    const answer = await searched(page);
+    assert.deepEqual(page.opened, ["2-dot=="], why);
+    assert.deepEqual(threadsOf(answer.rows), ["2-dot=="], why);
+    assert.deepEqual(Array.from(answer.unchecked, (c) => [c.name, c.url]), [["Eve East", "https://www.linkedin.com/messaging/thread/2-eve==/"]], why);
+    if (why !== "by its row") assert.equal(answer.unchecked[0].unread, true, why);
+  }
+});
+
+test("two results of one name are both read, but neither is opened when one of them is unread", async () => {
+  const page = await openPage();
+  result(page, "2-sam==", "Sam Same");
+  result(page, "2-sam2==", "Sam Same");
+  assert.deepEqual(threadsOf((await searched(page)).rows), ["2-sam2==", "2-sam=="]);
+
+  const other = await openPage();
+  result(other, "2-sam==", "Sam Same");
+  result(other, "2-sam2==", "Sam Same", { read: false, unreadCount: 1 });
+  const answer = await searched(other);
+  assert.deepEqual(other.opened, []);
+  assert.deepEqual(leftOut(answer), [["Sam Same", false], ["Sam Same", true]]);
+});
+
+test("only ten results are opened, and the rest are counted as not checked", async () => {
+  const page = await openPage();
+  for (let i = 0; i < 12; i++) result(page, "2-p" + i + "==", "Person " + "abcdefghijkl"[i]);
+  const answer = await searched(page);
+  assert.deepEqual([page.opened.length, answer.rows.length, answer.unchecked.length], [10, 10, 2]);
+});
+
+test("a result read to its start without the phrase counts as checked, one too long or stuck doesn't", async () => {
+  const page = await openPage();
+  result(page, "2-dot==", "Dot Dale", { words: "the moon after the harvest" }); // LinkedIn matches the words apart
+  result(page, "2-old==", "Ola Old", { words: "the moon after the harvest", createdAt: START - 2 * YEARS * 60000 }); // its first messages are gone
+  result(page, "2-eve==", "Eve East", { newer: 400 }); // the match is past the pages Bento goes up
+  const answer = await searched(page);
+  assert.equal(answer.rows.length, 0);
+  assert.equal(page.long["2-eve=="].asked, 15);
+  assert.deepEqual(leftOut(answer), [["Eve East", false]]);
+
+  const offline = await openPage();
+  result(offline, "2-eve==", "Eve East", { newer: 40 });
+  offline.long["2-eve=="].stuck = true;
+  offline.online = false;
+  assert.deepEqual(leftOut(await searched(offline)), [["Eve East", false]]);
+});
+
+test("a search opens nothing in a tab he is using or has unsent words in, and says what it left out", async () => {
+  const using = {
+    "in front of him": (page) => { page.focused = true; page.touch(); },
+    "unsent words": (page) => { page.box.own = "Dear Ann"; },
+  };
+  for (const [why, set] of Object.entries(using)) {
+    const page = await openPage();
+    result(page, "2-dot==", "Dot Dale");
+    set(page);
+    const answer = await searched(page);
+    assert.deepEqual(page.opened, [], why);
+    assert.deepEqual([leftOut(answer), answer.home], [[["Dot Dale", false]], ""], why);
+  }
+});
+
+test("a search stops opening results when he comes to the tab or the worker has a job for it", async () => {
+  const come = { "he touched it": (page) => page.touch(), "a job waits": (page) => page.poke({ type: "BENTO_LI_LOOK", wanted: true }) };
+  for (const [why, now] of Object.entries(come)) {
+    const page = await openPage();
+    for (const name of ["Dot Dale", "Eve East", "Fay Fox"]) result(page, "2-" + name.slice(0, 3).toLowerCase() + "==", name);
+    const answer = search(page);
+    while (!page.opened.length) await page.pass(400);
+    assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().walking, true, why); // what makes the worker ask
+    now(page);
+    await page.pass(20000);
+    assert.deepEqual([page.opened.length, answer().rows.length, answer().unchecked.length], [1, 1, 2], why);
+    assert.equal(answer().home, why === "a job waits" ? "2-ann==" : "", why); // his tab is left where he has it
+  }
+});
+
+// Ann, whose latest message Bento knows, listed with an old one.
+const oldOfAnn = (page) => page.results.push(conversation("2-ann==", ["ann"], message("2-ann==", "a0", "ann", "the harvest moon plan", START - YEARS * 60000)));
 
 test("what a search finds never passes for a new message, a recent conversation or one in the inbox", async () => {
   for (const quirks of [{}, { searchTakes: 15000 }]) { // also when the answer comes after Bento gave up on it
     const page = await openPage(quirks);
-    oldMatches(page);
+    oldOfAnn(page);
+    result(page, "2-dot==", "Dot Dale");
     page.sent.length = page.truths.length = page.places.length = 0;
     search(page);
     for (let i = 0; i < 40; i++) { page.poke({ type: "BENTO_SCRAPE_NOW" }); await page.pass(500); }
@@ -1794,7 +1903,7 @@ test("what a search finds never passes for a new message, a recent conversation 
 
 test("a search Scott runs himself in the tab doesn't turn its matches into new messages either", async () => {
   const page = await openPage();
-  oldMatches(page);
+  oldOfAnn(page);
   page.searchBox.value = "harvest moon";
   page.searchBox.dispatchEvent({ type: "keyup", key: "Enter" });
   await page.pass(3000);
@@ -1805,7 +1914,7 @@ test("a search Scott runs himself in the tab doesn't turn its matches into new m
 
 test("a search waits for a walk to give way, holds off other jobs, and says busy behind one that won't end", async () => {
   const page = await openPage();
-  oldMatches(page);
+  result(page, "2-dot==", "Dot Dale");
   startWalk(page);
   await page.pass(1000);
   const answer = search(page);
@@ -1814,7 +1923,7 @@ test("a search waits for a walk to give way, holds off other jobs, and says busy
   while (!page.location.search && page.now < START + 60000) await page.pass(400);
   assert.match(page.poke({ type: "BENTO_LI_LOOK" })().busy, /search is still running/);
   await page.pass(20000);
-  assert.equal(answer().rows.length, 2);
+  assert.equal(answer().rows.length, 1);
   assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().busy, "");
 
   page.self.BentoLinkedin.yieldTab = () => false;

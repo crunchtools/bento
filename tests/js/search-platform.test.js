@@ -116,6 +116,13 @@ function harness(statuses, opts) {
   };
 }
 
+test("searchStripRows: what a source lists but Bento couldn't check rides on its row, and only then (a2968)", () => {
+  const ann = { name: "Ann Lee", url: "https://www.example.com/1", unread: true };
+  const status = { accounts: [{ account: "me@example.com", state: "done", found: 0 }, { account: "slackA", state: "done", found: 1, unchecked: [ann] }], done: true };
+  const rows = searchStripRows([{ address: "slackA", kind: "slack" }, { address: "me@example.com", kind: "gmail" }], status, SOURCES, false, true);
+  assert.deepEqual(rows, [{ kind: "slack", label: "Slack", state: "done", found: 1, unchecked: [ann] }, { kind: "gmail", label: "Gmail", state: "done", found: 0 }]);
+});
+
 test("runPlatformSearch stops the moment the status reports done", async () => {
   const h = harness([
     { accounts: [{ account: "slack", state: "running", found: 0 }], done: false },

@@ -1343,8 +1343,20 @@ async function drainSearchesOnce() {
     } catch (err) {
       continue;
     }
-    for (const query of queries) await runSearch(account, query);
+    const driver = BENTO_DRIVERS[bentoDriverIdForAccount(account)];
+    for (const query of queries) {
+      if (driver && driver.search && driver.search.timeoutMs) slowSearch(account, query);
+      else await runSearch(account, query);
+    }
   }
+}
+
+// A search that may take minutes has a turn of its own, one at a time: the other services don't wait for it (a2968).
+let slowSearchTurn = Promise.resolve();
+function slowSearch(account, query) {
+  slowSearchTurn = slowSearchTurn.then(() => runSearch(account, query)).catch((err) => {
+    console.warn("Bento: search failed", err && err.name); // the error, never the phrase
+  });
 }
 
 // Run one account's phrase search through its driver and ingest what the page found, like any scraped batch
@@ -1360,16 +1372,19 @@ async function runSearch(account, query) {
   let tabId;
   if (driver && driver.search) tabId = await searchTabFor(driverId, account);
   let rows = [];
+  let unchecked = []; // conversations the service lists as matches, with no match to show, as {name, url, unread}
   let reason = driver && driver.search ? "no_tab" : "failed"; // why it wasn't searched; "" once it was
   if (tabId !== undefined) {
     // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
     // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
-    const ask = () => messageTab(tabId, { type: driver.search.message, query: query, account: account }, SEARCH_TIMEOUT_MS);
+    const ask = () => messageTab(tabId, { type: driver.search.message, query: query, account: account }, driver.search.timeoutMs || SEARCH_TIMEOUT_MS);
     // A tab busy with one of Bento's own jobs hasn't searched: ask again, for as long as such a job may take (a2916).
     const until = Date.now() + MESSAGES_ACTION_MS;
     let { resp } = await ask();
     while (resp && resp.error === "busy" && Date.now() < until) ({ resp } = await ask());
     rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
+    unchecked = resp && Array.isArray(resp.unchecked) ? resp.unchecked : [];
+    if (resp && resp.home) bringLinkedinHome(tabId, resp.home, resp.at);
     if (rows.length) await postRows(account, rows, false, false, driverId, "search");
     // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
     if (rows.length) reason = "";
@@ -1381,6 +1396,7 @@ async function runSearch(account, query) {
   // The query rides back only to name which search; it is Scott's own phrase, over the loopback, never logged.
   const report = { account: account, query: query, found: rows.length, done: true };
   if (reason) Object.assign(report, { asked: false, reason: reason }); // a search that ran carries neither key
+  else if (unchecked.length) report.unchecked = unchecked; // so the page doesn't say there are no older matches
   await postBestEffort(SEARCH_REPORT_PATH, report);
 }
 
@@ -2421,6 +2437,19 @@ chrome.runtime.onMessage.addListener(function (message, sender) {
   }).then(() => { linkedinVisiting = false; });
   return undefined;
 });
+
+// Take a tab back to the conversation it was on before a search opened others and left it ``at`` the last. In turn
+// with the jobs, so it never pulls the tab from under one, and not when he has gone elsewhere in it, is using it, or
+// that conversation has a new message, which opening it would mark as read.
+function bringLinkedinHome(tabId, home, at) {
+  linkedinTurn = linkedinTurn.then(async () => {
+    const { resp } = await messageTab(tabId, { type: "BENTO_LI_LOOK", about: home }, PING_TIMEOUT_MS);
+    if (!resp || resp.busy || resp.unread || resp.open !== at || !/^[\w=+-]+$/.test(home)) return;
+    await openLinkedinPage(tabId, LINKEDIN_THREADS + home + "/");
+  }).catch((err) => {
+    console.warn("Bento: LinkedIn tab not taken back", err && err.name);
+  });
+}
 
 // Look up the names Scott typed for a new message, and hand Bento who LinkedIn or Slack found. He is waiting for the answer, so
 // a search that can't be done now is answered with the reason, never held. Names go only to Bento and are never logged.

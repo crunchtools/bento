@@ -13,7 +13,10 @@ addresses only, never the query itself.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, cast
+
+from bento.sources import SOURCES
 
 from ._helpers import (
     Response,
@@ -43,6 +46,30 @@ _MAX_STATUS_QUERIES = 100
 #: Why the worker could not search an account, as the web UI words it. Anything else a report says is
 #: dropped, so no free text from a page reaches the status view.
 _UNASKED_REASONS = frozenset({"busy", "no_tab", "asleep", "no_answer", "failed"})
+
+
+#: Conversations named to the web UI for one account's search; the worker opens ten and lists a page of twenty.
+_MAX_UNCHECKED = 50
+_MAX_NAME_LEN = 120
+_MAX_URL_LEN = 500
+
+
+def _unchecked_of(reported: object, url_pattern: str) -> list[dict[str, str | bool]]:
+    """The conversations a service lists as matches but Bento could not check, as ``{name, url, unread}``.
+
+    They come from a page, so only a named one whose address is the service's own is kept: the UI links to it."""
+    kept: list[dict[str, str | bool]] = []
+    for each in reported if isinstance(reported, list) else []:
+        name, url = (each.get("name"), each.get("url")) if isinstance(each, dict) else (None, None)
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(url, str)
+            and len(url) <= _MAX_URL_LEN
+            and re.match(url_pattern, url)
+        ):
+            kept.append({"name": name.strip()[:_MAX_NAME_LEN], "url": url, "unread": each.get("unread") is True})
+    return kept[:_MAX_UNCHECKED]
 
 
 class SearchMixin(_Base):
@@ -143,7 +170,10 @@ class SearchMixin(_Base):
         ``unasked`` with nothing found, and the UI says so rather than an honest-looking "found nothing"
         (a2923). ``reason``, one of ``_UNASKED_REASONS``, rides along to the status so the UI can say why
         (a2927). A non-boolean ``asked``, or its absence (an older extension never sends it), is ignored and
-        the report settles to ``done`` exactly as before."""
+        the report settles to ``done`` exactly as before.
+
+        ``unchecked`` names the conversations the service lists as matches but the worker could not check, so
+        "nothing found" is not claimed of them (a2968). Scott reads them in the status; they are never logged."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -160,6 +190,11 @@ class SearchMixin(_Base):
             else:
                 count = found if isinstance(found, int) and not isinstance(found, bool) else 0
                 self._mark_search(query, account, "done", count)
+                known, tracked = self._store.get_account(account), self._search_status.get(query, {}).get(account)
+                descriptor = SOURCES.get(known.kind) if known else None
+                unchecked = _unchecked_of(parsed.get("unchecked"), descriptor.url_pattern) if descriptor else []
+                if tracked and unchecked:
+                    tracked["unchecked"] = unchecked
         return _json(200, {"ok": True}, origin)
 
     def _search_status_view(self, query: dict[str, list[str]]) -> Response:

@@ -1,6 +1,6 @@
 // linkedin-actions.js — what Bento does on the LinkedIn page (https://www.linkedin.com/messaging/*).
 //
-// Loads after linkedin-content.js in the same ISOLATED world. Two kinds of thing happen here, and nothing else:
+// Loads after linkedin-content.js in the same ISOLATED world. Three kinds of thing happen here, and nothing else:
 //   1. Something Scott just did in Bento: send or reply, react, archive, mark, mute, delete. The worker has
 //      already opened the right conversation in this tab; this file proves that, drives the page's OWN controls
 //      as a person would, and answers only with what the page then shows.
@@ -10,6 +10,8 @@
 //      so the page loads their messages and linkedin-content.js can file them. Never an unread one: opening it
 //      would tell the sender it was read. An archived one has no row to open it by, so the worker takes the tab to
 //      it, one a pass, and back.
+//   3. Reading what a search found: for a phrase Scott searched in Bento, it opens the conversations LinkedIn lists,
+//      again never an unread one, to reach the old messages that match.
 // No request is ever made or replayed. Controls are matched by their exact words, because Delete and Report sit
 // right beside Archive. Message text is typed and compared here, never logged.
 
@@ -361,6 +363,11 @@ function bentoLiFailures(tried, now) {
     if (document.hasFocus() && Date.now() - lastTouch < IDLE_MS) return "waiting until you're not using the LinkedIn tab";
     if (page.composers().some(Bento.text)) return BOX_IN_USE;
     return "";
+  }
+
+  // Whether the tab is doing something that stops when asked to: the history walk, or reading what a search found.
+  function yields() {
+    return working === "walk" || page.searching();
   }
 
   // For a search: whether no job has the tab. A history walk is asked to stop.
@@ -804,19 +811,20 @@ function bentoLiFailures(tried, now) {
     return drawnIn(newForm(), ".msg-premium-upsell-presenter").length > 0;
   }
 
-  // BENTO_LI_LOOK: which conversation is open, and whether the tab is free; ``wanted`` asks a history walk to stop.
+  // BENTO_LI_LOOK: which conversation is open, and whether the tab is free; ``wanted`` asks a history walk or a search,
+  // either of which is ``walking``, to stop.
   // ``touched`` is whether he has used the tab since it loaded, ``unread`` whether the conversation ``about`` is.
   // BENTO_LI_RUN: do one job in it, {draft}, {action} or {people: a name to look up}. Answers {ok, retry, error}, with
   // the ``people`` found, and ``touched`` when he used the tab meanwhile.
   chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || !Bento.alive()) return undefined;
     if (message.type === "BENTO_LI_LOOK") {
-      if (message.wanted) wanted = working === "walk";
+      if (message.wanted) wanted = yields();
       // Signed in (S8): an authwall / login / checkpoint path means signed-out; the messaging page the content
       // script runs on otherwise means signed-in.
       var liPath = location.pathname || "";
       var liLoggedOut = /\/(authwall|login|checkpoint)(\/|$)/.test(liPath) || liPath.indexOf("/uas/login") === 0;
-      sendResponse({ open: page.openConvId(), busy: busyWith(), walking: working === "walk", front: document.hasFocus(),
+      sendResponse({ open: page.openConvId(), busy: busyWith(), walking: yields(), front: document.hasFocus(),
         touched: lastTouch > 0, unread: !!message.about && isUnread(message.about), signedIn: !liLoggedOut });
       return undefined;
     }
@@ -1050,6 +1058,79 @@ function bentoLiFailures(tried, now) {
       }
     });
   }
+
+  // ---- Reading what a search found (a2968) -------------------------------------------------------------------
+  // LinkedIn's answer names the conversations that match, and only opening one brings the message that does.
+  var RESULTS_MOST = 10; // conversations opened for one search
+  var RESULTS_MS = 90 * 1000; // for all of them; the worker waits a little longer (drivers.js)
+  var RESULT_PAGES = 15; // older pages of one conversation, 20 messages each
+  var RESULT_OPEN_MS = 8 * 1000;
+  var FIRST_PAGE = 20; // messages LinkedIn gives at a time
+  var BEGAN_SLACK_S = 5; // a conversation is started a moment before or after its first message
+
+  // Open the results in LinkedIn's order, each already read, and go up each one to its start. A row has only a
+  // name, so it is clicked only when every result of that name is read: what comes up can then be told by its id.
+  // Resolves {whole: the ids read to their start, home: the conversation to go back to, at: the one left open}, ``home``
+  // only when something was opened and he hasn't used the tab since.
+  page.readResults = function () {
+    var startedAt = Date.now();
+    var home = page.openConvId();
+    var whole = Object.create(null);
+    var opened = Object.create(null);
+    var tried = Object.create(null); // name -> how many of its rows were clicked
+    var inHand = document.hasFocus() && Date.now() - lastTouch < IDLE_MS;
+    wanted = false;
+    var stop = function () {
+      return wanted || inHand || lastTouch > startedAt || !Bento.alive() || Date.now() - startedAt > RESULTS_MS
+        || page.composers().some(Bento.text);
+    };
+    // Go up to the start. It is the start once the first message is as old as the conversation, or nothing older comes.
+    function goUp(conv, pages, empty) {
+      if (!showing(conv.id) || !allKnown(conv.id)) return false;
+      if (conv.began !== null && oldestDrawn(conv.id) <= conv.began + BEGAN_SLACK_S) return true;
+      if (empty > (bubblesOf(conv.id).length < FIRST_PAGE ? 0 : 1)) return navigator.onLine;
+      if (pages >= RESULT_PAGES || stop()) return false;
+      return loadOlder(conv.id).then(function (came) {
+        if (!came) return goUp(conv, pages, empty + 1);
+        return until(HEARD_MS, function () { return !showing(conv.id) || allKnown(conv.id); })
+          .then(function () { return goUp(conv, pages + 1, 0); });
+      });
+    }
+    function next() {
+      if (Object.keys(opened).length >= RESULTS_MOST || stop()) return undefined;
+      var results = page.searchResults(); // as they are now: somebody may have written since the last was opened
+      var seen = Object.create(null);
+      var row = page.listRows(true).filter(function (r) {
+        var name = bentoLiLetters(r.name);
+        seen[name] = (seen[name] || 0) + 1;
+        var named = results.filter(function (c) { return bentoLiLetters(c.name) === name; });
+        return r.link && !r.unread && seen[name] > (tried[name] || 0) && named.length > 0
+          && named.every(function (c) { return !c.unread && !isUnread(c.id); });
+      })[0];
+      if (!row) return undefined;
+      var key = bentoLiLetters(row.name);
+      var held = 0;
+      tried[key] = (tried[key] || 0) + 1;
+      row.link.click();
+      return until(RESULT_OPEN_MS, function () { // for it to come up, with all its messages known to Bento
+        var conv = results.filter(function (c) { return c.id === page.openConvId() && bentoLiLetters(c.name) === key && !opened[c.id]; })[0];
+        var count = conv && showing(conv.id) && allKnown(conv.id) ? bubblesOf(conv.id).length : 0;
+        var steady = count > 0 && count === held;
+        held = count;
+        return steady ? conv : null;
+      }).then(function (conv) {
+        if (!conv) return undefined;
+        opened[conv.id] = true;
+        return Promise.resolve(goUp(conv, 0, 0)).then(function (all) { if (all) whole[conv.id] = true; });
+      }).then(next);
+    }
+    return Promise.resolve().then(next).catch(function (err) {
+      console.warn("Bento: LinkedIn search results not all read", err.name); // what was read still counts
+    }).then(function () {
+      var at = page.openConvId();
+      return { whole: whole, at: at, home: home && at !== home && lastTouch <= startedAt ? home : "" };
+    });
+  };
 
   // Only when the worker says so: it picks one LinkedIn tab every few minutes. Word that comes after ``before``
   // was held up, and another tab has been picked since.

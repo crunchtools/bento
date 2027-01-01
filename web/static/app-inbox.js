@@ -635,7 +635,7 @@
       now: function () { return Date.now(); },
       intervalMs: 1500,
       deadlineMs: 90000,
-      runningMs: 240000, // past the worker's own 2 minutes of asking a busy tab, and the searches ahead of it
+      runningMs: 330000, // past the worker's 2 minutes of asking a busy tab, a last search there, and those ahead of it
     });
   }
 
@@ -680,6 +680,24 @@
     failed: ["search", "the search didn't work on its page. Search again in a minute."],
   };
 
+  // The conversations a source lists as matches but Bento couldn't check, each a link to it there (a2968). Bento never
+  // opens an unread one itself, as that would mark it read; following the link is Scott's own choice.
+  function renderUnchecked(row) {
+    const one = row.unchecked.length === 1;
+    const line = el("div", "bento-search-strip__unchecked", row.label + " lists "
+      + (one ? "this conversation as a match" : "these conversations as matches") + ", but Bento didn't check "
+      + (one ? "it: " : "them: "));
+    row.unchecked.forEach(function (c, i) {
+      const link = el("a", "", c.name + (c.unread ? " (unread)" : ""));
+      link.href = c.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      if (i) line.appendChild(el("span", "", ", "));
+      line.appendChild(link);
+    });
+    return line;
+  }
+
   // The per-source "searching…" strip, built from the descriptor-driven model (searchStripRows). A row
   // spins while its source is queued/running, settles to a done marker with its hit count once the source
   // reports, and shows a muted "couldn't reach" rather than spinning forever past the deadline. Labels are
@@ -706,15 +724,17 @@
       } else { // done: a settled marker and, when it found older hits, how many it folded in
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label",
-          row.label + (row.found > 0 ? " · " + row.found + " found" : "")));
+          row.label + (row.found > 0 ? " · " + row.found + " found" : "")
+          + (row.unchecked ? " · " + row.unchecked.length + " not checked" : "")));
       }
       strip.appendChild(r);
     });
+    searchStripRows.forEach(function (row) { if (row.unchecked) strip.appendChild(renderUnchecked(row)); });
     // Clear end state: the platform search settled and added nothing older beyond the stored hits. Only say
-    // it when EVERY source actually ran and reported done -- with a source unasked or unreachable Bento
+    // it when EVERY source actually ran and reported done -- with a source unasked, unreachable or not all checked Bento
     // can't claim there are no older matches, it simply doesn't know (a2923).
     const totalFound = searchStripRows.reduce(function (n, row) { return n + (row.found || 0); }, 0);
-    const allRan = searchStripRows.every(function (row) { return row.state === "done"; });
+    const allRan = searchStripRows.every(function (row) { return row.state === "done" && !row.unchecked; });
     if (searchStripMeta.done && allRan && totalFound === 0) {
       strip.appendChild(el("div", "bento-search-strip__end", "No older matches."));
     }

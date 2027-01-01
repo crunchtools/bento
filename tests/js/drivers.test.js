@@ -126,7 +126,7 @@ test("every source that can reach a web history search declares the search messa
   // tab (a2865). All route through the one BENTO_SEARCH message; the worker picks the tab by driver, no per-source
   // branch. A source with no web search at all would declare search null and the UI would say so from that alone.
   for (const id of ["gmail", "slack", "messages", "messenger", "linkedin"]) {
-    assert.deepEqual(BENTO_DRIVERS[id].search, { message: "BENTO_SEARCH" }, id);
+    assert.equal(BENTO_DRIVERS[id].search.message, "BENTO_SEARCH", id);
   }
 });
 

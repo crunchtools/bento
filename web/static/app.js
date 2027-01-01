@@ -71,7 +71,8 @@ function bentoSearchableAccounts(accounts, sources) {
 // couldn't be searched (a2923), with the first such account's ``reason`` when it gave one (a2927); "unreachable" once
 // the run is over without any of those -- ``atDeadline``, or the server called the phrase ``phraseDone`` while this
 // source never reported (gatehouse r5111687205). ``found`` sums what every account reported, an unasked source's
-// other accounts included.
+// other accounts included. ``unchecked``, only when there are any, is the conversations the source lists as matches
+// but Bento couldn't check, as {name, url, unread} (a2968).
 function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phraseDone) {
   const map = sources || {};
   const byAccount = {};
@@ -92,10 +93,12 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
     let reason = "";          // why, as the worker reported it
     let anyRunning = false;   // some account still queued/running, or not yet in the payload
     let found = 0;
+    let unchecked = [];
     groups[kind].forEach(function (a) {
       const st = byAccount[a.address];
       if (!st) { allDone = false; anyRunning = true; return; } // not yet reported -> still working
       found += (typeof st.found === "number" ? st.found : 0);
+      unchecked = unchecked.concat(st.unchecked || []);
       if (st.state === "done") return;
       allDone = false;
       if (st.state === "unasked") { anyUnasked = true; reason = reason || st.reason || ""; }
@@ -112,6 +115,7 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
     else state = settled ? "unreachable" : "running";
     const row = { kind: kind, label: descriptor.label || kind, state: state, found: found };
     if (state === "unasked" && reason) row.reason = reason;
+    if (unchecked.length) row.unchecked = unchecked;
     return row;
   });
 }

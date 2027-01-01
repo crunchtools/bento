@@ -227,7 +227,7 @@ test("a LinkedIn search really asks LinkedIn, and asks again for the same phrase
 
 test("a LinkedIn search that LinkedIn answers with nothing is a clean no-match (a2968)", async () => {
   const page = linkedinPage({ hits: [] });
-  assert.deepEqual(await page.search("old thing"), { rows: [], truncated: false, error: "" });
+  assert.deepEqual(await page.search("old thing"), { rows: [], truncated: false, error: "", unchecked: [] });
 });
 
 test("a LinkedIn search that never ran is a failure, not zero results, whatever the tab holds (a2968)", async () => {

@@ -30,7 +30,8 @@
 //                 source has no web message-search: `{ message }` names the content-script message the
 //                 worker sends to the tab to run the search. Gmail and Slack reach their own server search;
 //                 Google Messages, Messenger and LinkedIn each drive the site's own search UI in the open
-//                 tab, read-only, for messages older than Bento's window. A source with no web search at all
+//                 tab, read-only, for messages older than Bento's window. `timeoutMs` is how long the page may take
+//                 when that is longer than usual: LinkedIn opens what it found, and searches in a turn of its own. A source with no web search at all
 //                 declares `search` null, and the UI says "search not available here" from `search === null`
 //                 alone -- never a per-source branch.
 
@@ -122,7 +123,7 @@ const BENTO_DRIVERS = {
     wake: { tries: 3, reloadFrozen: false, reattachOnly: false, keepRunning: true,
             openTab: true, openCap: 5, openBackoffMs: 5 * 60 * 1000 },
     reloadOnUpdate: true,
-    search: { message: "BENTO_SEARCH" },
+    search: { message: "BENTO_SEARCH", timeoutMs: 150 * 1000 },
   },
 };
 

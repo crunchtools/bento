@@ -1294,9 +1294,10 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   }
 
   // The conversation list as drawn. The unread mark's class is a best guess, which bentoLiFollowRows allows for. None
-  // while a search is drawn there: its rows show the message that matched, which would read as a new one.
-  function listRows() {
-    if (searching || onSearch()) return [];
+  // while a search is drawn there: its rows show the message that matched, which would read as a new one. Only
+  // ``found`` asks for those.
+  function listRows(found) {
+    if (!found && (searching || onSearch())) return [];
     var items = Array.prototype.filter.call(document.querySelectorAll("li.msg-conversation-listitem"), function (li) { return !window.BentoLinkedin.floating(li); });
     return items.map(function (li) {
       return {
@@ -1510,6 +1511,22 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     conversations: conversations,
     listRows: listRows,
     searching: function () { return searching; },
+    // The conversations LinkedIn answered a search with, as its last answer has them: {id, name, unread, began}.
+    // ``began`` is when it was started, in seconds. Unread is LinkedIn's own word, which opening one would take away.
+    searchResults: function () {
+      var found = Object.create(null);
+      searchAnswers.forEach(function (json) {
+        var nodes = Object.create(null);
+        bentoLiWalk(json, function (node) { nodes[bentoLiThreadIdFromUrn(bentoLiOwnUrn(node))] = node; }, "messages");
+        bentoLiParseConversations(json, selfId, names).forEach(function (c) {
+          var node = nodes[c.id] || {};
+          found[c.id] = { id: c.id, name: c.name, unread: node.read === false || node.unreadCount > 0, began: bentoLiMsToSeconds(node.createdAt) };
+        });
+      });
+      return Object.keys(found).map(function (id) { return found[id]; });
+    },
+    // Opens those and resolves {whole, home, at}; linkedin-actions.js, which can, puts its own here.
+    readResults: function () { return Promise.resolve({ whole: {} }); },
     // Whether no other job has this tab; linkedin-actions.js, which runs them, puts its own here.
     yieldTab: function () { return true; },
     // The shared bgTick-paced poll: resolve what ``look`` finds, asking every ~400ms, or null after ``ms``.
@@ -1580,8 +1597,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   // Bento can reach LinkedIn messaging's OWN history -- messages older than this tab has already observed -- by
   // driving the page's own search box, READ-ONLY, exactly as the Gmail source runs Gmail's own list query. The answer
   // flows back through the same voyager observer as every other read, with no extra request of our own, but is kept
-  // apart from the conversation list (searchAnswers). The matches are built into ingest rows through the normal
-  // row-builder, and the search is cleared to leave the tab as found.
+  // apart from the conversation list (searchAnswers). It names the conversations that match but rarely holds the
+  // message that does, so those he has read are opened and gone through (readResults in linkedin-actions.js). The
+  // matches are built into ingest rows through the normal row-builder, and the search is cleared.
   var SEARCH_WAIT_MS = 8 * 1000; // how long to wait for the page's own search results to be observed
   var SEARCH_SETTLE_MS = 600; // let a late result page land before scraping
   var SEARCH_CLEAR_MS = 3 * 1000; // for the page to take its results down again
@@ -1678,8 +1696,16 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       }).then(function (answered) {
         if (!answered) return { rows: [], truncated: false, error: "LinkedIn didn't answer the search" };
         return liWait(SEARCH_SETTLE_MS).then(function () {
+          return window.BentoLinkedin.readResults();
+        }).then(function (read) {
           var hits = searchHits(phrase);
-          return { rows: hits.rows, truncated: hits.truncated, error: "" };
+          // What Bento can't answer for: no match to show, and not read back to the start.
+          var unchecked = window.BentoLinkedin.searchResults().filter(function (c) {
+            return !read.whole[c.id] && !hits.rows.some(function (r) { return r.source_thread_id === c.id; });
+          }).map(function (c) {
+            return { name: c.name, url: "https://www.linkedin.com/messaging/thread/" + c.id + "/", unread: c.unread };
+          });
+          return { rows: hits.rows, truncated: hits.truncated, error: "", unchecked: unchecked, home: read.home, at: read.at };
         });
       }).finally(function () {
         searchLateUntil = Date.now() + SEARCH_LATE_MS;
