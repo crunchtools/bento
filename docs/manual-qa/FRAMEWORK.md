@@ -291,18 +291,33 @@ and needs Scott's approval (below).
 
 ## Recording a run
 
-Record each run as one file per platform:
+Every platform records a run in the same shape, so the scoreboard reads them
+all the same way. One file per platform per run:
 
-    docs/manual-qa/runs/YYYY-MM-DD-<platform>.md
+    docs/manual-qa/runs/<platform>-YYYY-MM-DD-runN.md
 
-Head it with the Bento version and commit, the extension version, the date and
-who ran it, then a table — one row per case, in order:
+`<platform>` is one of `gmail`, `slack`, `messenger`, `linkedin`, `messages`.
+The first lines are exactly these, one per line:
 
-| Case | Result | Evidence |
-|---|---|---|
-| B1 | pass | arrived once, unread, right time |
-| B6 | fail | forward landed twice in the target thread |
-| E7 | n/a | platform has no unsend; greyed with reason |
+    - Build: <7-character commit the whole run used>
+    - Extension: <version>
+    - Run by: <seat>
+    - Date: YYYY-MM-DD
+
+Then one table, one row per Basic case in order, with these four columns and
+nothing else:
+
+| Case | Result | Build | Evidence |
+|---|---|---|---|
+| B1 | pass | 90a28f3 | arrived once, unread, right time |
+| B6 | fail | 90a28f3 | forward landed twice in the target thread |
+| B7 | pending | 90a28f3 | not run yet; why |
+
+**Result** is one word: `pass`, `fail`, `blocked` or `pending`. An approved
+exception is a `pass`, quoted in Evidence. **Build** is the commit that case ran
+on; a run counts toward the goal only when every row shows the header's build.
+A case is never copied from an earlier run: re-run it, or mark it `pending`.
+Enhanced cases, findings and steps go below the table.
 
 Keep private data out of the record: **no message text, names, email addresses,
 phone numbers, or thread and workspace ids.** Describe the conversation instead
