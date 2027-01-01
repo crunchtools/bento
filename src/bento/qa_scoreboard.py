@@ -5,8 +5,8 @@ Scott's goal is a recorded 10/10 run of the single script
 newest run file per platform in docs/manual-qa/runs/, prints one row per platform with each
 case's result, and exits 0 only when the goal is met.
 
-    uv run python -m bento.qa_scoreboard          # the board
-    uv run python -m bento.qa_scoreboard --open   # plus every case not yet passing
+    python3 src/bento/qa_scoreboard.py          # the board, from the repo root
+    python3 src/bento/qa_scoreboard.py --open   # plus every case not yet passing
 
 A run file is runs/<platform>-<date>[-<label>].md. Its case table has one row
 per case, ``| B<n> | pass/fail/blocked | note |``, and its header names the
