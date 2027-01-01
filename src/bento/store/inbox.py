@@ -38,7 +38,6 @@ from ._constants import (
     _WOKE_AT,
     _YMK_REQUEST_THREADS,
     ACTION_LABEL_PATHS,
-    ACTION_MAX_ATTEMPTS,
     CATEGORY_LABEL_PATHS,
     CATEGORY_PATHS,
     NON_PRIMARY_CATEGORY_TOKENS,
@@ -58,6 +57,7 @@ from ._rows import (
     sender_names,
 )
 from ._search import parse_search_query
+from .intents import LABELLING, MARKING, PLACING, REMOVING, read_began
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -275,13 +275,15 @@ class InboxMixin(_Base):
             )
         return cursor.rowcount
 
-    def reconcile_inbox_from_walk(
+    def reconcile_inbox_from_walk(  # noqa: PLR0913 -- (account, source) key one read; the rest say what it covered
         self,
         account: str,
         source: str,
         seen_thread_ids: set[str],
         floor: str | None = None,
         gone_reason: str = "gone-at-source",
+        *,
+        observed_at: str | None = None,
     ) -> list[str]:
         """Drop from Bento's inbox any thread of ``source`` for this account that a complete-list walk did not
         see -- it was deleted, archived, or moved aside on the source's own side, so it is gone there (a2795
@@ -296,8 +298,9 @@ class InboxMixin(_Base):
         alone. This is what lets a deep walk reach a chat deleted months ago that the shallow top-of-list
         floor never covered, without a bottom-of-list read. None means the walk reached the list's bottom,
         so every unseen thread is eligible. Three guards still keep a live thread from being swept on a walk
-        that momentarily missed it: never drop one that is unread, that took an action in the last ten
-        minutes, or that drew a message row in the last ten minutes. Returns the swept thread ids (the
+        that momentarily missed it: never drop one that is unread, that Scott moved and this walk, begun at
+        ``observed_at``, can't speak for (see ``intents``), or that drew a message row in the last ten minutes. A
+        chat Scott put away that the walk went past without seeing is confirmed gone. Returns the swept thread ids (the
         caller logs the count and the ids, never message text)."""
         if not seen_thread_ids:
             return []
@@ -314,7 +317,17 @@ class InboxMixin(_Base):
                 " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?)"
             )
             floor_params = [source, floor]
+        began = read_began(observed_at)
         with self._tx() as now:
+            away = [
+                str(r["thread_id"])
+                for r in self._conn.execute(
+                    "SELECT thread_id FROM messages WHERE account = ? AND source = ? AND in_inbox = 0"
+                    " GROUP BY thread_id HAVING MAX(COALESCE(NULLIF(ts_utc, ''), received_at)) >= ?",
+                    (account, source, floor or ""),
+                )
+            ]
+            self._confirm_locked(began, REMOVING, set(away) - seen_thread_ids)
             victims = [
                 str(r["thread_id"])
                 for r in self._conn.execute(
@@ -326,8 +339,7 @@ class InboxMixin(_Base):
                     + " AND m.thread_id NOT IN (SELECT thread_id FROM messages"
                     " WHERE source = ? AND (unread = 1"
                     " OR COALESCE(NULLIF(ts_utc, ''), received_at) >= ?))"
-                    # keep a thread that took an action in the last ten minutes, or has one still on its way
-                    " AND m.thread_id NOT IN (SELECT thread_id FROM actions WHERE updated_at >= ?)"
+                    # keep a thread Scott moved, until a later walk confirms it
                     " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
                     [
                         account,
@@ -336,8 +348,7 @@ class InboxMixin(_Base):
                         *floor_params,
                         source,
                         cutoff,
-                        cutoff,
-                        json.dumps(sorted(self._mid_change_locked())),
+                        json.dumps(sorted(self._held_locked(began, *PLACING))),
                     ],
                 ).fetchall()
             ]
@@ -354,7 +365,12 @@ class InboxMixin(_Base):
         return victims
 
     def bring_back_places(
-        self, account: str, source: str, seen_thread_ids: set[str], bring_back_reason: str
+        self,
+        account: str,
+        source: str,
+        seen_thread_ids: set[str],
+        bring_back_reason: str,
+        observed_at: str | None = None,
     ) -> list[str]:
         """Return to Bento's inbox any chat of ``source`` Bento had archived that is back in the source's own
         list (the ``seen`` set of a list walk): a source moves a chat back to its list when a reply or new
@@ -365,12 +381,12 @@ class InboxMixin(_Base):
         Scott's own archive nor a Bento-local archive that never reached the source (a2893) is undone:
 
         - only a chat Bento ARCHIVED (``archived_at`` set, and not a message request) is a candidate;
-        - only one whose archive actually REACHED the source -- a settled ``done`` archive/delete action --
+        - only one whose archive actually REACHED the source -- an archive/delete action that landed there --
           because only then did the source ever remove it from its list, so its being back there means the
           source put it back; a local-only archive (no ``done`` action) never left the list and is a2893's to
           replay, not this one's to resurrect;
-        - never one with an archive/unarchive/delete still on its way or done in the last ten minutes (the
-          user-action grace window), so a fresh archive is not fought.
+        - never one Scott moved in Bento that this walk, begun at ``observed_at``, can't speak for (see
+          ``intents``), so a fresh archive is not fought.
 
         ``bring_back_reason`` is the ``inbox_reason`` stamped (the descriptor's ``placement.bring_back_reason``).
         Returns the thread ids brought back (the caller logs the count, never message text)."""
@@ -378,8 +394,9 @@ class InboxMixin(_Base):
             return []
         seen = sorted(seen_thread_ids)
         placeholders = ",".join("?" for _ in seen)
-        cutoff = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+        began = read_began(observed_at)
         with self._tx() as now:
+            self._confirm_locked(began, ("unarchive",), seen)
             back = [
                 str(r["thread_id"])
                 for r in self._conn.execute(
@@ -392,13 +409,10 @@ class InboxMixin(_Base):
                     # whose archive actually reached the source -- only then does its being back in the list prove
                     # the source moved it back, rather than a local-only archive that never left (a2893)
                     " AND m.thread_id IN (SELECT thread_id FROM actions"
-                    " WHERE action IN ('archive', 'delete') AND state = 'done' AND updated_at < ?)"
+                    " WHERE action IN ('archive', 'delete') AND landed_at != '' AND landed_at < ?)"
                     # never fight a change Scott just made or that is still on its way
-                    " AND m.thread_id NOT IN (SELECT thread_id FROM actions"
-                    " WHERE action IN ('archive', 'unarchive', 'delete')"
-                    " AND (state IN ('queued', 'sent') OR (state = 'done' AND updated_at >= ?)))"
                     " AND m.thread_id NOT IN (SELECT value FROM json_each(?))",
-                    [account, source, *seen, source, cutoff, cutoff, json.dumps(sorted(self._mid_change_locked()))],
+                    [account, source, *seen, source, began, json.dumps(sorted(self._held_locked(began, *PLACING)))],
                 ).fetchall()
             ]
             if not back:
@@ -478,12 +492,13 @@ class InboxMixin(_Base):
         floor: str | None = None,
         back: int = 0,
         gone_reason: str = "gone-at-source",
+        observed_at: str | None = None,
     ) -> dict[str, object]:
         """Run the A01 sweep (floored by ``floor`` when given), set the high-water bar to ``new_bar`` and clear
         the candidate. ``back`` is how many chats this read already brought back into the inbox. Returns the
         outcome."""
         swept = self.reconcile_inbox_from_walk(
-            account, source, seen_thread_ids, floor=floor, gone_reason=gone_reason
+            account, source, seen_thread_ids, floor=floor, gone_reason=gone_reason, observed_at=observed_at
         )  # takes its own lock; must not nest
         self._set_sweep_state(account, source, high_water=new_bar, candidate_count=0, candidate_at="")
         return {"applied": True, "removed": len(swept), "high_water": new_bar, "swept": swept, "back": back}
@@ -497,6 +512,7 @@ class InboxMixin(_Base):
         complete: bool = False,
         margin: int = 5,
         confirm_gap_min: int = 10,
+        observed_at: str | None = None,
     ) -> dict[str, object]:
         """Guarded A01 placement sweep from a complete-list walk (walk count = ``len(seen_thread_ids)``), the
         Messenger mechanism generalized off ``SourceDescriptor.placement`` so any source that declares
@@ -524,7 +540,11 @@ class InboxMixin(_Base):
         back = (
             0
             if place.per_thread_places
-            else len(self.bring_back_places(account, source, seen_thread_ids, place.bring_back_reason))
+            else len(
+                self.bring_back_places(
+                    account, source, seen_thread_ids, place.bring_back_reason, observed_at=observed_at
+                )
+            )
         )  # takes its own lock; must not nest
         gone_reason = place.gone_reason
         count = len(seen_thread_ids)
@@ -551,17 +571,30 @@ class InboxMixin(_Base):
                 floor=sweep_floor,
                 back=back,
                 gone_reason=gone_reason,
+                observed_at=observed_at,
             )
         if high > 0:
             if count < high - margin:
                 return {"applied": False, "removed": 0, "high_water": high, "skipped": "below high-water", "back": back}
             return self._do_sweep(
-                account, source, seen_thread_ids, max(high, count), back=back, gone_reason=gone_reason
+                account,
+                source,
+                seen_thread_ids,
+                max(high, count),
+                back=back,
+                gone_reason=gone_reason,
+                observed_at=observed_at,
             )
         gap_ok = bool(cand_at) and (now - datetime.fromisoformat(cand_at)) >= timedelta(minutes=confirm_gap_min)
         if cand and gap_ok and abs(count - cand) <= margin:
             return self._do_sweep(
-                account, source, seen_thread_ids, max(cand, count), back=back, gone_reason=gone_reason
+                account,
+                source,
+                seen_thread_ids,
+                max(cand, count),
+                back=back,
+                gone_reason=gone_reason,
+                observed_at=observed_at,
             )
         if not cand or gap_ok:
             # No candidate yet, or a stale candidate that this walk disagrees with -> (re)start the candidate.
@@ -573,67 +606,6 @@ class InboxMixin(_Base):
             "skipped": "awaiting a second agreeing walk",
             "back": back,
         }
-
-    def repush_unapplied(self, account: str, seen_ids: set[str], floor: str) -> tuple[int, int]:
-        """Gmail threads Scott archived or trashed in Bento that a complete in:inbox pass still lists
-        more than ten minutes later: the change never took in Gmail. Queue it again, and once
-        ACTION_MAX_ATTEMPTS of them since his change have not taken, let Gmail win and put the thread
-        back in Bento's inbox. Returns (queued again, put back)."""
-        repushed = restored = 0
-        with self._tx() as now:
-            threads = self._conn.execute(
-                "SELECT thread_id, MAX(inbox_reason) AS reason, MAX(inbox_changed_at) AS changed,"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
-                " GROUP_CONCAT(message_id) AS mids FROM messages"
-                " WHERE account = ? AND source = 'gmail' AND in_inbox = 0"
-                " AND inbox_reason IN ('user:archive', 'user:trash')"
-                " AND inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')"
-                # Newer mail brought this one back: archived again, that mail would leave Gmail's inbox (a2938).
-                " AND thread_id NOT IN (SELECT thread_id FROM messages WHERE in_inbox = 1)"
-                f" AND {recent_ts()} >= ?"
-                " GROUP BY thread_id",
-                (account, floor),
-            ).fetchall()
-            for row in threads:
-                thread_id = str(row["thread_id"])
-                listed = [m for m in str(row["mids"]).split(",") if m in seen_ids]
-                gmail_tid = self._gmail_thread_id(thread_id)
-                if not listed or not gmail_tid:
-                    continue
-                tries = self._conn.execute(
-                    "SELECT COUNT(*) AS n, SUM(state IN ('queued', 'sent')) AS open,"
-                    " MAX(created_at) AS latest FROM actions"
-                    " WHERE thread_id = ? AND action IN ('archive', 'trash') AND created_at >= ?",
-                    (thread_id, str(row["changed"])),
-                ).fetchone()
-                recent = str(tries["latest"] or "") > (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
-                if tries["open"] or recent:
-                    continue
-                if int(tries["n"]) >= ACTION_MAX_ATTEMPTS:
-                    self._conn.because("inbox read")
-                    self._conn.executemany(
-                        "UPDATE messages SET in_inbox = 1, inbox_reason = 'inbox-truth', inbox_changed_at = ?"
-                        " WHERE message_id = ?",
-                        [(now, mid) for mid in listed],
-                    )
-                    restored += 1
-                    continue
-                self._conn.execute(
-                    "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
-                    " undo, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (
-                        "drift",
-                        str(row["reason"]).split(":", 1)[1],
-                        thread_id,
-                        account,
-                        json.dumps([gmail_tid]),
-                        json.dumps({"in_inbox": dict.fromkeys(listed, 1)}),
-                        "queued",
-                        now,
-                        now,
-                    ),
-                )
-                repushed += 1
-        return repushed, restored
 
     def _mail_since_archive_locked(self, message_ids: set[str]) -> set[str]:
         """The Gmail threads whose archive hasn't landed and that hold one of ``message_ids``, which Gmail's inbox
@@ -698,6 +670,7 @@ class InboxMixin(_Base):
         *,
         remove: bool = True,
         unfloored_adds: bool = False,
+        observed_at: str | None = None,
     ) -> tuple[int, int]:
         """Authoritative inbox membership from a #search/in:inbox page-through. Within the window
         ``floor``, the seen ids are inbox mail: set exactly those rows to in_inbox=1. When ``remove``
@@ -718,8 +691,13 @@ class InboxMixin(_Base):
         "to:me" window set. Archiving is Bento-local (``archived_at``): a Slack row is re-added only when
         it was never archived (``archived_at=''``) OR it is newer than the conversation's archive stamp
         -- so a new message brings an archived conversation back (Gmail semantics) but an archived one
-        with no new activity stays out. Gmail keeps the ``inbox_reason`` guard (its archive lives in
-        Gmail, so a ``user:archive`` row must not be re-added by a truth pass)."""
+        with no new activity stays out. Google Messages lists its whole inbox, so there a chat it had archived too
+        and lists again was moved back on the phone, and comes back as well (a3009). Gmail keeps the
+        ``inbox_reason`` guard (its archive lives in Gmail, so a ``user:archive`` row must not be re-added by a
+        truth pass).
+
+        A conversation Scott moved in Bento stays where he put it until a pass begun after the move landed shows the
+        same (see ``intents``). ``observed_at`` is when this one began."""
         if not seen_ids:
             return (0, 0)
         if not floor:
@@ -731,6 +709,7 @@ class InboxMixin(_Base):
         archive_is_local = desc.archive_is_local if desc else False
         place = desc.placement if desc else Placement()
         seen = {f"{source}:{i.split(':', 1)[1]}" if ":" in i else f"{source}:{i}" for i in seen_ids}
+        began = read_began(observed_at)
         with self._tx() as now:
             self._conn.because("inbox read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _inbox_truth (mid TEXT PRIMARY KEY)")
@@ -741,25 +720,35 @@ class InboxMixin(_Base):
             # resurrects the conversation. Gmail: don't resurrect a row the user archived/trashed in Bento
             # (inbox_reason 'user:…') WHILE Bento is still trying to make that archive stick in Gmail.
             if archive_is_local:
-                archive_guard = " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at)"
+                archive_guard = (
+                    " AND (archived_at = '' OR COALESCE(NULLIF(ts_utc, ''), received_at) > archived_at"
+                    " OR thread_id IN (SELECT value FROM json_each(?)))"
+                )
             else:
                 # Gmail: a 'user:%' row is normally kept out so a truth pass never undoes Scott's own
                 # archive. But a confirmed, complete in:inbox pass IS Gmail's inbox truth: once that
-                # archive is older than the lag window and Bento is no longer trying to make it stick, a
+                # archive no longer holds (see ``intents``) and the pass began after it, a
                 # thread Gmail KEEPS listing has beaten Bento's stale archive -- let Gmail win and re-add
                 # it (a2800). ``leaving`` below also stops a message of a just-archived thread Bento had
                 # not seen yet, which arrives as a new row with no 'user:' reason. Mail that reached Gmail
                 # after the archive is not part of it, and comes in at once (``later``, a2938).
-                archive_guard = (
-                    " AND (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%'"
-                    " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
-                )
+                archive_guard = " AND (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%' OR inbox_changed_at < ?)"
             if not archive_is_local:
                 self._cancel_overtaken_archives_locked(sorted(self._mail_since_archive_locked(seen)), now)
             # Only a non-local archive (Gmail) must be made to stick at the source, so only there does an
             # in-flight archive/trash/spam hold a just-archived row out of a truth re-add.
-            leaving = self._mid_change_locked("archive", "trash", "spam") if not archive_is_local else set()
+            held = self._held_locked(began, *PLACING)
+            leaving = {tid for tid, action in held.items() if action in REMOVING and not archive_is_local}
             later = self._mail_since_removal_locked(seen, leaving)
+            shows_removals = remove and (place.dom_list or not archive_is_local)
+            self._confirm_places_locked(began, account, source, floor if shows_removals else "", later)
+            held = self._held_locked(began, *PLACING)
+            # One he moved back since is in the inbox already, unless it left again after that was confirmed: then a
+            # read from before says nothing. His archive of a chat kept in Bento has a guard of its own, above.
+            leaving = {tid for tid, action in held.items() if action == "unarchive" or not archive_is_local}
+            # Messenger's and LinkedIn's moves back are told by their own walks (see ``sweep_if_authoritative``).
+            lists_inbox = place.dom_list and not place.authoritative_sweep
+            moved_back = self._put_away_there_locked(began, source) if lists_inbox else set()
             # A DOM-scraped chat (Messages/Messenger/LinkedIn) posts its WHOLE drawn conversation list as
             # the seen set, so a conversation still listed is in the inbox however old it is -- the age
             # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL
@@ -779,6 +768,7 @@ class InboxMixin(_Base):
                 " OR message_id IN (SELECT value FROM json_each(?)))",
                 [
                     *(now, account, source, *([floor] if add_floored else [])),
+                    json.dumps(sorted(moved_back)) if archive_is_local else began,
                     *(json.dumps(sorted(leaving)), json.dumps(sorted(later))),
                 ],
             ).rowcount
@@ -794,9 +784,6 @@ class InboxMixin(_Base):
                     " WHERE account = ?1 AND source = ?2 AND in_inbox = 1)",
                     (account, source),
                 )
-            # A thread Scott just moved back to the inbox stays there while that change is on its way,
-            # as this read may predate it.
-            returning = json.dumps(sorted(self._mid_change_locked("unarchive")))
             # A thread Gmail's Inbox VIEW vouched for recently (inbox_reason 'inbox-view') is NOT swept
             # out by the in:inbox SEARCH: Gmail's search index can lag its own label view, so the search
             # is not the whole inbox and must not drop a thread the view still shows (a2862). Gmail only;
@@ -820,7 +807,7 @@ class InboxMixin(_Base):
                     f" AND NOT {_CHAT_SELF_ROW}"
                     + vouch_clause
                     + " AND thread_id NOT IN (SELECT value FROM json_each(?))",
-                    [now, account, source, floor, *vouch_params, returning],
+                    [now, account, source, floor, *vouch_params, json.dumps(sorted(held))],
                 ).rowcount
             # Strip inbox-only labels from every non-inbox row, any age: Scott's four action labels
             # (@Action/@Waiting/@Read/@FYI, his inbox-only rule) and every inbox category (the tabs,
@@ -845,6 +832,27 @@ class InboxMixin(_Base):
                 self._untrash_returned_chats_locked()
         return (added, removed)
 
+    def _confirm_places_locked(self, began: str, account: str, source: str, floor: str, later: set[str]) -> None:
+        """Settle what the inbox read in ``_inbox_truth`` confirms: a move back to the inbox by a conversation it
+        lists, and, when ``floor`` says the read was complete down to there, an archive, delete or spam report by one
+        it doesn't. Mail that came in since (``later``) says nothing about those. The caller holds the lock."""
+        listed = {
+            str(row["thread_id"])
+            for row in self._conn.execute(
+                "SELECT DISTINCT thread_id FROM messages WHERE message_id IN (SELECT mid FROM _inbox_truth)"
+                " AND message_id NOT IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(later)),),
+            )
+        }
+        self._confirm_locked(began, ("unarchive",), listed)
+        if floor:
+            covered = self._conn.execute(
+                "SELECT DISTINCT thread_id FROM messages WHERE account = ? AND source = ?"
+                " AND COALESCE(NULLIF(ts_utc, ''), received_at) >= ?",
+                (account, source, floor),
+            )
+            self._confirm_locked(began, REMOVING, {str(row["thread_id"]) for row in covered} - listed)
+
     def restore_inbox_from_view(
         self,
         account: str,
@@ -867,8 +875,9 @@ class InboxMixin(_Base):
         link back to the stored row; the thread-id arm still catches multi-message threads the view lists.
 
         ADD-ONLY and GMAIL-ONLY: bring back a stored row the view lists and that Bento has out of the inbox,
-        UNLESS Scott's own archive/trash is fresh or still on its way -- the same lag and in-flight guard
-        set_inbox_truth's add arm uses, so a view read that predates his archive can never undo it. A thread
+        UNLESS Scott's own archive/trash still holds (see ``intents``), so a view read that predates his archive can
+        never undo it. When a page was drawn isn't known, only when it was looked at, so this read always counts as
+        an unstamped one. A thread
         still shown keeps its 'inbox-view' vouch fresh so the SEARCH sweep's removal arm leaves it be (see
         set_inbox_truth). It NEVER removes: a rendered view is not a complete paged read, so it can only
         vouch for what it shows -- removal stays the search's job. ``floor`` bounds it to the sync window, as
@@ -896,7 +905,9 @@ class InboxMixin(_Base):
         refresh_before = (datetime.now(UTC) - _INBOX_VIEW_VOUCH / 2).isoformat()
         with self._tx() as now:
             self._conn.because("inbox view")
-            leaving = json.dumps(sorted(self._mid_change_locked("archive", "trash", "spam")))
+            began = read_began(None)
+            held = self._held_locked(began, *PLACING)
+            leaving = json.dumps(sorted(held))
             self._conn.execute(
                 "UPDATE messages SET inbox_changed_at = ?"  # noqa: S608 -- fixed fragments, bound values
                 " WHERE account = ? AND source = 'gmail' AND in_inbox = 1 AND inbox_reason = 'inbox-view'"
@@ -918,22 +929,28 @@ class InboxMixin(_Base):
                 " AND inbox_reason IN ('user:archive', 'user:trash', 'inbox-truth')"
                 # Don't fight Scott's own archive/trash while it is fresh or still on its way to Gmail.
                 " AND (inbox_reason NOT LIKE 'user:%'"
-                " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
+                " OR inbox_changed_at < ?)"
                 " AND thread_id NOT IN (SELECT value FROM json_each(?))",
-                [now, account, *match_params, floor, leaving],
+                [now, account, *match_params, floor, began, leaving],
             ).rowcount
 
-    def set_linkedin_places(self, account: str, places: dict[str, str]) -> tuple[int, int]:
+    def set_linkedin_places(
+        self, account: str, places: dict[str, str], observed_at: str | None = None
+    ) -> tuple[int, int]:
         """Follow where LinkedIn keeps each conversation: ``places`` is {thread_id: "inbox" or "away"} for those
         LinkedIn itself just named. One archived there leaves the inbox, stamped like an archive in Bento so
         that only a newer message or LinkedIn's own word brings it back; one moved back there returns. A change
-        Scott made in Bento wins while it is on its way and for ten minutes after, since what the tab
-        heard may predate it. A Sponsored InMail follows LinkedIn's placement like any other conversation
+        Scott made in Bento wins until LinkedIn, in what the tab heard from ``observed_at`` on, says the same (see
+        ``intents``). A Sponsored InMail follows LinkedIn's placement like any other conversation
         (a2883, undoing a2820's ad force-out). Returns (threads put back, threads put away)."""
         moved = {"inbox": 0, "away": 0}
         now = datetime.now(UTC).isoformat()
         with self._lock:
             self._conn.because("inbox read")
+            began = read_began(observed_at)
+            self._confirm_locked(began, REMOVING, {tid for tid, place in places.items() if place == "away"})
+            self._confirm_locked(began, ("unarchive",), {tid for tid, place in places.items() if place == "inbox"})
+            held = self._held_locked(began, *PLACING)
             for thread_id, place in places.items():
                 here = self._conn.execute(
                     "SELECT MAX(in_inbox) AS inside, MIN(in_inbox) AS whole"
@@ -945,13 +962,7 @@ class InboxMixin(_Base):
                 settled = not here["inside"] if place == "away" else bool(here["whole"])
                 if here["inside"] is None or settled:
                     continue
-                his_own = self._conn.execute(
-                    "SELECT 1 FROM actions WHERE thread_id = ? AND action IN ('archive', 'unarchive', 'delete')"
-                    " AND (state IN ('queued', 'sent')"
-                    " OR (state = 'done' AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))",
-                    (thread_id,),
-                ).fetchone()
-                if his_own is not None:
+                if thread_id in held:
                     continue
                 self._conn.execute(
                     "UPDATE messages SET in_inbox = ?, archived_at = ?, inbox_reason = ?, inbox_changed_at = ?"
@@ -969,7 +980,7 @@ class InboxMixin(_Base):
             self._conn.commit()
         return moved["inbox"], moved["away"]
 
-    def set_slack_unread(self, rows: list[tuple[str, bool]]) -> tuple[int, int]:
+    def set_slack_unread(self, rows: list[tuple[str, bool]], observed_at: str | None = None) -> tuple[int, int]:
         """Slack read-state from its own sidebar (the only source that knows it; the read-only web API
         does not expose unread on Enterprise Grid). ``rows`` is each sidebar conversation the scrape saw
         as ``(conversation_id, is_unread)``. For each, set/clear ``unread`` on every message of the
@@ -980,8 +991,9 @@ class InboxMixin(_Base):
         A DM / group DM maps to one thread; a channel's thread rows are keyed by root ts, not the channel
         id, so a channel sidebar entry simply matches nothing. Returns (lit, cleared).
 
-        A mark made in Bento and still on its way to Slack wins: until Slack has it the sidebar is simply
-        out of date, so that thread is skipped rather than flipped back."""
+        A mark made in Bento wins until the sidebar, in a read begun at ``observed_at`` after Slack had it, shows the
+        same (see ``intents``): it can lag Slack's own state by half a minute, and flipped the mark back (a2984). But a
+        message that came in since he read the chat is news that his mark says nothing about."""
         want_by_tid = [(f"slack:{cid}", 1 if is_unread else 0) for cid, is_unread in rows if cid]
         if not want_by_tid:
             return (0, 0)
@@ -993,7 +1005,15 @@ class InboxMixin(_Base):
             self._conn.because("slack sidebar read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _slack_unread (tid TEXT PRIMARY KEY, want INTEGER)")
             self._conn.executemany("INSERT OR REPLACE INTO _slack_unread (tid, want) VALUES (?, ?)", want_by_tid)
-            marked = self._mid_change_locked("read", "unread", landed=False)
+            began = read_began(observed_at)
+            want_by_id = dict(want_by_tid)
+            self._confirm_locked(began, ("unread",), {tid for tid, want in want_by_tid if want})
+            self._confirm_locked(began, ("read",), {tid for tid, want in want_by_tid if not want})
+            marked = {
+                tid
+                for tid, action in self._held_locked(began, *MARKING).items()
+                if tid in want_by_id and not (action == "read" and self._slack_news_since_read_locked(tid))
+            }
             self._conn.execute(
                 "DELETE FROM _slack_unread WHERE tid IN (SELECT value FROM json_each(?))",
                 (json.dumps(sorted(marked)),),
@@ -1008,6 +1028,17 @@ class InboxMixin(_Base):
             ).rowcount
             self._conn.execute("DELETE FROM _slack_unread")
         return (lit, cleared)
+
+    def _slack_news_since_read_locked(self, thread_id: str) -> bool:
+        """Whether someone wrote in this Slack conversation after Scott's latest read mark on it. The caller holds the
+        lock."""
+        row = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ?1 AND from_address != 'self' AND ts_utc >"
+            " (SELECT MAX(created_at) FROM actions WHERE thread_id = ?1 AND action = 'read'"
+            " AND state NOT IN ('undone', 'failed')) LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        return row is not None
 
     def set_category_truth(
         self,
@@ -1054,21 +1085,24 @@ class InboxMixin(_Base):
             self._conn.execute("DELETE FROM _cat_truth")
         return (added, removed)
 
-    def set_label_truth(
+    def set_label_truth(  # noqa: PLR0913 -- (account, source) key one read; the rest say what it covered
         self,
         account: str,
         source: str,
         label_path: str,
         seen_ids: set[str],
         floor: str | None = None,
+        *,
+        observed_at: str | None = None,
     ) -> tuple[int, int]:
         """Authoritative membership of ONE user label from a COMPLETE #search/label:"X" page-through
         (search box confirmed). Within the window ``floor``, link exactly the seen rows to the label
         and unlink every OTHER in-window row of this account from it. Unlike categories this is not
         inbox-bound (a label lives on any mail). Guarded to a GMAIL-SOURCED, non-reserved label so it
         never disturbs reserved folder/category labels or manual Bento-only labels. An empty confirmed
-        set clears the label (a label with no mail in the window). A thread whose labels Bento itself is changing,
-        or just changed, is left alone: a page-through is long, and may have begun before the change (a2828).
+        set clears the label (a label with no mail in the window). A thread whose labels Scott
+        changed in Bento is left alone until Gmail confirms it (see ``intents``): a page-through is long, and may
+        have begun, at ``observed_at``, before the change (a2828). One label can't confirm a change of several.
         Returns (added, removed)."""
         if not floor:
             return (0, 0)
@@ -1088,7 +1122,7 @@ class InboxMixin(_Base):
             self._conn.because("label read")
             self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS _label_truth (mid TEXT PRIMARY KEY)")
             self._conn.execute("DELETE FROM _label_truth")
-            changing = json.dumps(sorted(self._mid_change_locked("relabel", "delabel")))
+            changing = json.dumps(sorted(self._held_locked(read_began(observed_at), *LABELLING)))
             if seen:
                 self._conn.executemany("INSERT OR IGNORE INTO _label_truth (mid) VALUES (?)", [(m,) for m in seen])
             added = self._conn.execute(

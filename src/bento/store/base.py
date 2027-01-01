@@ -68,6 +68,9 @@ class StoreBase(_Base):
         self._lock = StoreLock()
         #: Gmail ids of his own mail a read has shown to be real since Bento started (see note_gmail_shown).
         self._gmail_shown: set[str] = set()
+        # When the read behind each chat's stored list line began, so that one read earlier and heard later is not taken
+        # for news (a2985). Only for the life of the server: reads pass each other by seconds.
+        self._line_read: dict[str, str] = {}
         self._conn = HistoryConnection(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -234,6 +237,14 @@ class StoreBase(_Base):
             self._conn.execute("ALTER TABLE actions ADD COLUMN client_key TEXT NOT NULL DEFAULT ''")
         if "prior" not in action_cols:
             self._conn.execute("ALTER TABLE actions ADD COLUMN prior TEXT NOT NULL DEFAULT ''")
+        if "landed_at" not in action_cols:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN landed_at TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("ALTER TABLE actions ADD COLUMN settled_at TEXT NOT NULL DEFAULT ''")
+            # Those done before this was kept count as confirmed: only a read from before they landed can't undo them.
+            self._conn.execute(
+                "UPDATE actions SET landed_at = updated_at, settled_at = updated_at"
+                " WHERE state = 'done' AND result != 'superseded'"
+            )
         account_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
         if "lookback_days" not in account_cols:
             # Nullable: NULL inherits the global sync_window_days (see the accounts schema note).
@@ -372,6 +383,11 @@ class StoreBase(_Base):
         # cursor). Created here, not in _SCHEMA, because inbox_changed_at is itself added by the
         # migration above -- on a legacy db the _SCHEMA pass runs before the column exists.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_inbox_changed ON messages(inbox_changed_at)")
+        # The few actions still waiting for a read to confirm them, asked for on every ingest. Here for the same reason.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_actions_unsettled ON actions(landed_at)"
+            " WHERE state = 'done' AND settled_at = '' AND landed_at != ''"
+        )
         # The label trees ask, label by label, which accounts have it.
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_label_sources_label ON label_sources(label_id, source, account)"

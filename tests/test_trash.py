@@ -325,8 +325,9 @@ def test_a_messenger_chat_back_in_its_list_leaves_trash(app: BentoApp) -> None:
         if back == "list read":
             _set(
                 app,
-                "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, created_at,"
-                " updated_at) VALUES ('web', 'delete', ?, 'messenger', '[]', '{}', 'done', '2026-12-30', '2026-12-30')",
+                "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids, undo, state, landed_at,"
+                " settled_at, created_at, updated_at) VALUES ('web', 'delete', ?, 'messenger', '[]', '{}', 'done',"
+                " '2026-12-30', '2026-12-30', '2026-12-30', '2026-12-30')",
                 (thread,),
             )
             assert app._store.bring_back_places("messenger", "messenger", {thread}, "messenger:inbox") == [thread]

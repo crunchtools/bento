@@ -1655,34 +1655,34 @@ def test_inbox_read_lagging_a_trash_does_not_bring_the_thread_back(store: Store)
 
 
 def _age_bento_archive(store: Store) -> None:
-    """Push every Bento archive/trash stamp and its action well past the 10-minute lag window, so a
-    complete pass reads them as settled rather than same-change lag."""
+    """Push every Bento archive/trash stamp and its action so far back that Bento no longer waits for Gmail to
+    confirm it, so a complete pass has its say."""
     store._conn.execute(
         "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
     )
     store._conn.execute(
-        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', landed_at = '2026-01-01T00:00:01+00:00'"
     )
     store._conn.commit()
 
 
 def test_stale_bento_archive_yields_to_gmail_inbox_truth(store: Store) -> None:
     # Scott archived in Bento; Gmail accepted it (ok) but kept the thread in the inbox. A confirmed,
-    # complete in:inbox pass that still lists it, once the archive is past the lag window and no
-    # archive action is in flight, is Gmail's truth: let Gmail win and put the thread back (a2800).
+    # complete in:inbox pass that still lists it, once Bento has stopped waiting for Gmail to confirm the
+    # archive, is Gmail's truth: let Gmail win and put the thread back (a2800).
     store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
     store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=False)
     store.perform_action("archive", f"gmail:{_THREAD_HEX}")
     [act] = store.pending_actions("worker@example.com")
     store.complete_action(act["id"], ok=True)
 
-    # Within the lag window the archive is respected: the pass must not resurrect it.
+    # Until then the archive is respected: the pass must not resurrect it.
     added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
     assert added == 0
     [(in_inbox, reason)] = store._conn.execute("SELECT in_inbox, inbox_reason FROM messages").fetchall()
     assert (in_inbox, reason) == (0, "user:archive")
 
-    # Past the window, with the archive settled and nothing in flight, Gmail's listing wins.
+    # Past that, Gmail's listing wins.
     _age_bento_archive(store)
     added, _ = store.set_inbox_truth("worker@example.com", "gmail", {"m1"}, floor="2000-01-01", remove=True)
     assert added == 1
@@ -2084,8 +2084,9 @@ def _messenger_action(
     store: Store, cid: str, *, state: str, updated_at: str, action: str = "archive", account: str = "me"
 ) -> None:
     store._conn.execute(
-        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-        (action, f"messenger:{cid}", account, state, updated_at, updated_at),
+        "INSERT INTO actions (action, thread_id, account, state, landed_at, settled_at, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (action, f"messenger:{cid}", account, state, *[updated_at if state == "done" else ""] * 2, *[updated_at] * 2),
     )
     store._conn.commit()
 
@@ -2506,39 +2507,6 @@ def test_set_drafts_truth_is_a_noop_without_a_floor(store: Store) -> None:
     )
     assert store.set_drafts_truth("you@example.com", "gmail", {"d1"}, floor=None) == (0, 0)
     assert _labelled(store, "Drafts") == []
-
-
-def test_a_trash_gmail_dropped_is_sent_again_then_given_back(store: Store) -> None:
-    # Gmail took the trash (200) but never applied it: complete inbox passes keep listing the thread.
-    # Bento sends it again until ACTION_MAX_ATTEMPTS tries since Casey's change, then lets Gmail win.
-    from bento.store import ACTION_MAX_ATTEMPTS
-
-    def age_everything() -> None:
-        store._conn.execute("UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00'")
-        store._conn.execute("UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00'")
-        store._conn.commit()
-
-    store.upsert_messages("worker@example.com", [_gmail_eml_msg("m1", _EML_MSG1)])
-    [mid] = [r["message_id"] for r in store._conn.execute("SELECT message_id FROM messages")]
-    store.perform_action("trash", f"gmail:{_THREAD_HEX}")
-    [first] = store.pending_actions("worker@example.com")
-    store.complete_action(first["id"], ok=True)
-    # Within ten minutes of his change, Gmail's lag is expected: nothing is re-sent.
-    assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (0, 0)
-    for _ in range(ACTION_MAX_ATTEMPTS - 1):
-        age_everything()
-        assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (1, 0)
-        [again] = store.pending_actions("worker@example.com")
-        assert again["action"] == "trash"
-        # Still open: the next pass does not queue a second copy.
-        assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (0, 0)
-        store.complete_action(again["id"], ok=True)
-    age_everything()
-    assert store.repush_unapplied("worker@example.com", {mid}, "2000-01-01") == (0, 1)
-    [(in_inbox,)] = store._conn.execute("SELECT in_inbox FROM messages").fetchall()
-    assert in_inbox == 1
-    # A thread the pass no longer lists took in Gmail: nothing to do.
-    assert store.repush_unapplied("worker@example.com", set(), "2000-01-01") == (0, 0)
 
 
 def test_action_handed_out_with_no_report_is_queued_again(store: Store) -> None:
@@ -3638,8 +3606,8 @@ def test_gmail_labels_skip_a_thread_with_a_relabel_in_flight(store: Store) -> No
     [action] = store.pending_actions(_RH)
     store.complete_action(action["id"], ok=True)
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 0  # done just now: still guarded
-    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
-    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    long_ago = (datetime.now(UTC) - timedelta(minutes=61)).isoformat()
+    store._conn.execute("UPDATE actions SET landed_at = ? WHERE id = ?", (long_ago, action["id"]))
     store._conn.commit()
     assert store.apply_gmail_user_labels(_RH, {"gmail:m3": []}) == 1
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
@@ -3654,8 +3622,8 @@ def test_a_row_drawn_before_a_label_change_does_not_undo_it(store: Store) -> Non
     store.complete_action(action["id"], ok=True)
     store.sync_message_source_labels("gmail:m3", "gmail", [])  # done just now: still guarded
     assert "Customers/Acme" in _paths_on(store, "gmail:m3")
-    long_ago = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
-    store._conn.execute("UPDATE actions SET updated_at = ? WHERE id = ?", (long_ago, action["id"]))
+    long_ago = (datetime.now(UTC) - timedelta(minutes=61)).isoformat()
+    store._conn.execute("UPDATE actions SET landed_at = ? WHERE id = ?", (long_ago, action["id"]))
     store._conn.commit()
     store.sync_message_source_labels("gmail:m3", "gmail", [])
     assert "Customers/Acme" not in _paths_on(store, "gmail:m3")
@@ -4685,8 +4653,15 @@ def test_a_slack_mark_on_its_way_to_slack_is_not_undone_by_the_sidebar(store: St
     [entry] = store.pending_actions("workspace")
     assert (entry["action"], entry["thread_id"]) == ("unread", "slack:D1")
     assert store.set_slack_unread([("D1", False)]) == (0, 0)  # nor while the extension is at it
+    began = datetime.now(UTC).isoformat()
     store.complete_action(action["id"], ok=True)
-    assert store.set_slack_unread([("D1", False)]) == (0, 1)  # Slack has it: reading it there counts again
+    assert store.set_slack_unread([("D1", False)], observed_at=began) == (0, 0)  # read before Slack had it
+    # Slack's sidebar lags its own state, and flipped the mark back 20 seconds later (a2984).
+    for _ in range(2):
+        assert store.set_slack_unread([("D1", False)], observed_at=datetime.now(UTC).isoformat()) == (0, 0)
+    assert store.set_slack_unread([("D1", True)], observed_at=datetime.now(UTC).isoformat()) == (0, 0)  # confirmed
+    assert store.set_slack_unread([("D1", False)], observed_at=began) == (0, 0)  # a read from before still can't
+    assert store.set_slack_unread([("D1", False)], observed_at=datetime.now(UTC).isoformat()) == (0, 1)  # read there
 
 
 def test_a_slack_read_mark_goes_out_and_the_stale_dot_does_not_come_back(store: Store) -> None:
@@ -5470,12 +5445,12 @@ def test_linkedin_place_never_undoes_a_fresh_change_made_in_bento(store: Store) 
     action = store.perform_action("archive", "linkedin:c1")
     assert action is not None
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # still on its way
-    store._conn.execute("UPDATE actions SET state = 'done'")
-    store._conn.commit()
+    store.complete_action(action["id"], ok=True)
     assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (0, 0)  # only just done
-    store._conn.execute("UPDATE actions SET updated_at = '2026-01-01T00:00:00+00:00'")
-    store._conn.commit()
-    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}) == (1, 0)
+    now = datetime.now(UTC).isoformat
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}, observed_at=now()) == (0, 0)  # lagging
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "away"}, observed_at=now()) == (0, 0)  # confirmed
+    assert store.set_linkedin_places("linkedin", {"linkedin:c1": "inbox"}, observed_at=now()) == (1, 0)
 
 
 @pytest.mark.parametrize("has_messages", [True, False])

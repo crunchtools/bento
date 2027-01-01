@@ -66,6 +66,43 @@ async function bentoFetchNoted(path, opts) {
   return res;
 }
 
+// The causal-ordering stamps the server reads on any post that carries something read from a site (a2985):
+// observed_at, the instant the read STARTED, and sent_at, this browser's clock at the POST. The server ages a
+// read by sent_at - observed_at and only then lets it overwrite a user action, so a laptop/server clock skew
+// can do no harm and a read may never undo an action that came AFTER it. observed_at is set by the content
+// script or the read reply and forwarded here untouched (never re-stamped, so a queued or re-sent batch keeps
+// its first one); sent_at is added HERE, next to where the body is built, because only the worker knows the
+// real POST time. Date.now may be faked in tests.
+const ISO_STAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+function isoStamp(ms) { return new Date(ms).toISOString(); }
+// A forwarded observed_at, or undefined when the message/read carried none, or a value that is not a
+// toISOString() stamp (a content script from before this build, or a malformed value). Undefined drops the
+// field from the JSON body, and the server treats a read with no observed_at as old -- the safe side. We
+// never invent one, because a made-up start time could let a stale read overwrite a newer user action.
+function forwardObserved(value) {
+  return typeof value === "string" && ISO_STAMP_RE.test(value) ? value : undefined;
+}
+// {sent_at, observed_at?} to fold into a post body with Object.assign. observed_at is omitted when it is
+// absent or malformed (see forwardObserved). The OLDEST observed_at is used when a post merges several reads
+// or cached data, so pass that one.
+function causalStamps(observedAt) {
+  const stamps = { sent_at: isoStamp(Date.now()) };
+  const observed = forwardObserved(observedAt);
+  if (observed) stamps.observed_at = observed;
+  return stamps;
+}
+// The oldest of several reads' observed_at stamps, for a post built from more than one read (the merged
+// gmail-folders post). Ignores absent or malformed values; returns undefined when none is a real stamp, so
+// the merged post is forwarded unstamped rather than claiming a start time it can't stand behind.
+function oldestObserved(values) {
+  let oldest;
+  (values || []).forEach(function (value) {
+    const v = forwardObserved(value);
+    if (v && (oldest === undefined || v < oldest)) oldest = v;
+  });
+  return oldest;
+}
+
 // A content script on a site Chrome's Local Network Access shuts out of 127.0.0.1 (LinkedIn) asks the worker to hold
 // its sync long-poll, and its acks, instead: the worker's own fetch is not blocked. Only the two sync paths.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
@@ -253,7 +290,7 @@ chrome.runtime.onMessage.addListener(function (message) {
     headers: { "Content-Type": "application/json" },
     // removals MUST be forwarded: the quick add-only pass sends removals:false, and dropping it made
     // the server treat every quick pass as a full one, demand completeness, and reject it.
-    body: JSON.stringify({
+    body: JSON.stringify(Object.assign({
       account: account,
       // source lets the server key the truth to the right id namespace (gmail:/slack:); defaults to
       // gmail so the Gmail sweep's existing posts are unchanged.
@@ -273,8 +310,12 @@ chrome.runtime.onMessage.addListener(function (message) {
       request_classes:
         message.request_classes && typeof message.request_classes === "object" ? message.request_classes : undefined,
       // Where LinkedIn now keeps the conversations that moved: {id: 'inbox'|'away'}. Forwarded when present.
-      places: message.places && typeof message.places === "object" ? message.places : undefined
-    })
+      places: message.places && typeof message.places === "object" ? message.places : undefined,
+      // view is new for inbox-truth (a2985): "inbox" when the read was of the site's real inbox/chat list,
+      // otherwise what it really was ("search"/"archived"/"requests"/"history"). The content script sets it
+      // from the page state at the read; forwarded as-is, dropped (undefined) when it sent none.
+      view: typeof message.view === "string" ? message.view : undefined
+    }, causalStamps(message.observed_at)))
   }).catch(function (err) {
     console.warn("Bento: inbox-truth relay failed", err);
   });
@@ -290,7 +331,8 @@ chrome.runtime.onMessage.addListener(function (message) {
   bentoFetch(SLACK_UNREAD_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ rows: rows, complete: message.complete === true })
+    body: JSON.stringify(Object.assign({ rows: rows, complete: message.complete === true },
+      causalStamps(message.observed_at)))
   }).catch(function (err) {
     console.warn("Bento: slack-unread relay failed", err);
   });
@@ -624,15 +666,18 @@ function readListInTab(tabId, type, cutoffMs, lookup) {
 // Hand Bento one inbox read: the rows first (so every id exists), then the inbox truth. A quick read
 // only adds to the inbox; a full, complete read also takes out what Gmail no longer has there.
 async function postInbox(account, read, full) {
-  await postRows(account, read.rows, full);
+  // Every post of this one inbox read -- rows, truth, each category -- carries that read's start (a2985).
+  const observedAt = read.observed_at;
+  await postRows(account, read.rows, full, undefined, undefined, undefined, undefined, observedAt);
   // A full, complete read still posts its truth when empty so the server clears an inbox Gmail
   // emptied; a quick read with nothing new has no truth to add.
   if (!read.ids.length && !full) return;
   await bentoFetch(INBOX_TRUTH_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ account: account, source: "gmail", ids: read.ids,
-      complete: full && read.complete === true, removals: full })
+    // view "inbox": the in:inbox search read is the real inbox (a2985).
+    body: JSON.stringify(Object.assign({ account: account, source: "gmail", ids: read.ids,
+      complete: full && read.complete === true, removals: full, view: "inbox" }, causalStamps(observedAt)))
   });
   // A full, complete, non-empty inbox read is authoritative across every category: set each
   // non-primary category's membership from it so new promotional mail lands under Promotions (and
@@ -648,8 +693,8 @@ async function postInbox(account, read, full) {
       return bentoFetch(CATEGORY_TRUTH_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ account: account, source: "gmail", category: token,
-          ids: ids, complete: true })
+        body: JSON.stringify(Object.assign({ account: account, source: "gmail", category: token,
+          ids: ids, complete: true }, causalStamps(observedAt)))
       });
     }));
   }
@@ -662,12 +707,17 @@ async function postInbox(account, read, full) {
 // stay on the confirmed search path. Rows first so every id exists; the folder read is not label truth.
 async function postInboxFolder(account, read) {
   if (!read.ids.length) return;
-  await postRows(account, read.rows, false);
+  // The folder read's start is when Gmail's own page fetched the fd listing (captured passively, so often
+  // older than now) -- the reply carries that capture time as observed_at. view "inbox": the Inbox-folder
+  // read is the real inbox (a2985).
+  const observedAt = read.observed_at;
+  await postRows(account, read.rows, false, undefined, undefined, undefined, undefined, observedAt);
   await bentoFetch(INBOX_TRUTH_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ account: account, source: "gmail", ids: read.ids,
-      complete: read.complete === true, removals: false, folder_view: true })
+    body: JSON.stringify(Object.assign({ account: account, source: "gmail", ids: read.ids,
+      complete: read.complete === true, removals: false, folder_view: true, view: "inbox" },
+      causalStamps(observedAt)))
   });
 }
 
@@ -675,14 +725,16 @@ async function postInboxFolder(account, read) {
 // the truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a batch
 // as draft mail so the server files it in Drafts rather than Sent. ``source``/``view`` default to a Gmail
 // inbox read, so every existing caller is unchanged; a search read passes its own source and view "search".
-async function postRows(account, rows, labelTruth, drafts, source, view, searchQuery) {
+async function postRows(account, rows, labelTruth, drafts, source, view, searchQuery, observedAt) {
   for (let i = 0; i < rows.length; i += INGEST_CHUNK) {
     await bentoFetch(INGEST_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ account: account, account_name: "", source: source || "gmail",
+      // observedAt is the Gmail read's start (its reply carries it); every chunk of the one read shares it,
+      // and sent_at is stamped per POST (a2985).
+      body: JSON.stringify(Object.assign({ account: account, account_name: "", source: source || "gmail",
         messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: view || "", gmail_label_truth: labelTruth,
-        drafts: drafts === true, search_query: searchQuery || "" })
+        drafts: drafts === true, search_query: searchQuery || "" }, causalStamps(observedAt)))
     });
   }
 }
@@ -691,17 +743,19 @@ async function postRows(account, rows, labelTruth, drafts, source, view, searchQ
 // than mail, off the labels every read of this sweep carried. Then look up the few it is unsure of, and the
 // ones that look like a draft Gmail no longer has, and tell it those too. If Bento refuses the first, it stops.
 async function postFolders(account, tabId, reads) {
-  const post = async (fields) => {
+  // This post merges several reads, so observed_at is the OLDEST of the reads it is built from (a2985): the
+  // whole set is only as fresh as its stalest member.
+  const post = async (fields, observedAt) => {
     const res = await bentoFetchNoted(GMAIL_FOLDERS_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign({ account: account }, fields))
+      body: JSON.stringify(Object.assign({ account: account }, fields, causalStamps(observedAt)))
     });
     return res.ok ? res.json() : null;
   };
   const good = reads.filter((r) => r.ok);
   const first = await post({ folders: Object.assign({}, ...good.map((r) => r.folders || {})),
-    reminders: good.flatMap((r) => r.reminders || []) });
+    reminders: good.flatMap((r) => r.reminders || []) }, oldestObserved(good.map((r) => r.observed_at)));
   if (!first) return;
   const check = Array.isArray(first.check) ? first.check : [];
   const suspects = Array.isArray(first.reminders) ? first.reminders : [];
@@ -710,7 +764,8 @@ async function postFolders(account, tabId, reads) {
   const ghosts = Array.isArray(first.ghosts) ? first.ghosts : [];
   const sought = ghosts.length ? await readListInTab(tabId, "BENTO_FIND_GONE", 0, { suspects: ghosts }) : {};
   const second = looked.folders || sought.gone ? await post({ folders: looked.folders || {},
-    reminders: looked.reminders || [], gone: sought.gone || [], here: sought.here || [] }) : null;
+    reminders: looked.reminders || [], gone: sought.gone || [], here: sought.here || [] },
+    oldestObserved([looked.observed_at, sought.observed_at])) : null;
   workerDiag("gmail-folders", { account: account, changed: (first.changed || 0) + ((second && second.changed) || 0),
     checked: Object.keys(looked.folders || {}).length, sought: ghosts.length, gone: (sought.gone || []).length });
 }
@@ -772,7 +827,7 @@ async function syncInboxes(full) {
         const sent = await readListInTab(tabId, "BENTO_READ_SENT", cutoffMs);
         workerDiag("gmail-sent", { account: account, ok: sent.ok === true, error: sent.error || "",
           messages: Array.isArray(sent.rows) ? sent.rows.length : 0 });
-        if (sent.ok) await postRows(account, sent.rows, false);
+        if (sent.ok) await postRows(account, sent.rows, false, undefined, undefined, undefined, undefined, sent.observed_at);
         // Draft mail, mirrored read-only into Bento's Drafts folder (one more list request). The diag
         // is content-free: the parser's id-shape tally is FLATTENED into top-level integer keys
         // ("shape_<prefix>") so the server's /api/diag logger prints the prefixes -- it reduces a
@@ -786,14 +841,14 @@ async function syncInboxes(full) {
         workerDiag("gmail-drafts", draftDiag);
         if (drafts.ok) {
           // drafts=true tells the server this batch is drafts, so it files them in Drafts not Sent.
-          await postRows(account, drafts.rows, false, true);
+          await postRows(account, drafts.rows, false, true, undefined, undefined, undefined, drafts.observed_at);
           // Drafts truth: a complete read is the whole Drafts folder, so the server sets exactly
           // these in and drops what Gmail no longer has (mirrors postInbox's inbox-truth POST).
           await bentoFetch(DRAFTS_TRUTH_PATH, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ account: account, source: "gmail", ids: drafts.ids,
-              complete: drafts.complete === true })
+            body: JSON.stringify(Object.assign({ account: account, source: "gmail", ids: drafts.ids,
+              complete: drafts.complete === true }, causalStamps(drafts.observed_at)))
           });
         }
         await postFolders(account, tabId, [read, sent, drafts,
@@ -1482,6 +1537,9 @@ async function runSearch(account, query) {
     // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
     // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
     const ask = () => messageTab(tabId, { type: driver.search.message, query: query, account: account }, driver.search.timeoutMs || SEARCH_TIMEOUT_MS);
+    // The search read STARTS when we first ask the tab, before the page is driven and scraped: stamp it here
+    // (a2985), not after, and keep it across the busy-retry loop -- a re-ask of the same search is one read.
+    const observedAt = isoStamp(Date.now());
     // A tab busy with one of Bento's own jobs hasn't searched: ask again, for as long as such a job may take (a2916).
     const until = Date.now() + MESSAGES_ACTION_MS;
     let { resp } = await ask();
@@ -1491,7 +1549,7 @@ async function runSearch(account, query) {
     if (resp && resp.home) bringLinkedinHome(tabId, resp.home, resp.at);
     // The phrase rides along so the server records these as hits for it: a deep-body match the platform
     // found but Bento holds only the preview of must still list (a2966). Over the loopback, never logged.
-    if (rows.length) await postRows(account, rows, false, false, driverId, "search", query);
+    if (rows.length) await postRows(account, rows, false, false, driverId, "search", query, observedAt);
     // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
     if (rows.length) reason = "";
     else if (!resp) reason = "no_answer";
@@ -2247,18 +2305,123 @@ function bringForward(tabId) {
   });
 }
 
-// Have the open Google Messages tab put a text in the right conversation's box and press Send there, all in the page
-// itself -- no debugger attach anywhere (a2999; the CTO rule for Bento). Returns null once the words are in and the
-// content script has pressed Send -- the tab reports what became of it later (below), via awaitPress. If the content
-// script can't press it itself (no enabled Send button in reach), it says so and the tab is brought forward so Scott
-// can press it, and the same awaitPress reports the outcome -- so there is never a double report. A non-null return is
-// a prepare failure, before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab
-// died on the way.
+// The CDP version Bento speaks when it attaches to click Send (a2877).
+const MESSAGES_DEBUGGER_PROTOCOL = "1.3";
+
+// chrome.debugger, promisified: attach rejects on refusal (DevTools already open, policy, another client), detach
+// never rejects (a best-effort cleanup that must run on every path), and a command rejects on a protocol error.
+function attachDebugger(target) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.attach(target, MESSAGES_DEBUGGER_PROTOCOL, () => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message || "debugger attach failed")); else resolve();
+    });
+  });
+}
+function detachDebugger(target) {
+  return new Promise((resolve) => {
+    chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
+  });
+}
+function debuggerCommand(target, method, params) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand(target, method, params, (result) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message || (method + " failed"))); else resolve(result);
+    });
+  });
+}
+
+// Click the Google Messages Send button with a TRUSTED pointer -- the one thing the page takes only from a real
+// one (a2819/a2877). chrome.debugger attaches to the tab Scott already has open for this click alone, and detaches
+// at once on every path (#46: the tab is never opened, reloaded or focused). Resolves {pressed:true}, or
+// {pressed:false, why} when the click couldn't be delivered -- the tab's own awaitPress still reports what became
+// of the text (sent / maybe_sent), and the caller falls back to Scott's own press.
+async function clickSendInMessages(tabId, point) {
+  if (!point || typeof point.x !== "number" || typeof point.y !== "number") {
+    return { pressed: false, why: "Bento couldn't find the Send button in Google Messages" };
+  }
+  const target = { tabId };
+  try {
+    await attachDebugger(target);
+  } catch (err) {
+    return { pressed: false, why: "Bento couldn't reach Google Messages to press Send (" + err.message + ")" };
+  }
+  try {
+    const at = { x: point.x, y: point.y, button: "left" };
+    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mouseMoved", buttons: 0 }, at));
+    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mousePressed", buttons: 1, clickCount: 1 }, at));
+    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mouseReleased", buttons: 0, clickCount: 1 }, at));
+    return { pressed: true };
+  } catch (err) {
+    return { pressed: false, why: "Google Messages didn't take the Send click (" + err.message + ")" };
+  } finally {
+    await detachDebugger(target); // detach at once, whether the click landed or threw
+  }
+}
+
+// Chrome draws nothing in a hidden or covered tab, and Google Messages' list then loads no older conversations. Taking
+// a picture of the page makes Chrome draw it, so one is taken every second, and thrown away, while the tab looks for a
+// conversation (a2911). Nothing is opened, reloaded or brought forward (#46). tabId -> {off, over} for the one running.
+const messagesDrawing = new Map();
+const MESSAGES_DRAW_EVERY_MS = 1000;
+const MESSAGES_DRAW_MAX_MS = 40 * 1000; // past the tab's own hunt: then it has gone quiet, and the debugger comes off
+
+// Resolves whether the tab is being drawn now.
+async function startDrawingMessages(tabId) {
+  if (messagesDrawing.has(tabId)) return true;
+  const target = { tabId };
+  const run = { off: false, over: null };
+  messagesDrawing.set(tabId, run);
+  const picture = () => debuggerCommand(target, "Page.captureScreenshot",
+    { format: "jpeg", quality: 1, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } });
+  try {
+    await attachDebugger(target);
+  } catch (err) {
+    console.warn("Bento: couldn't have the Google Messages tab drawn", err.message);
+    messagesDrawing.delete(tabId);
+    return false;
+  }
+  const until = Date.now() + MESSAGES_DRAW_MAX_MS;
+  run.over = (async () => {
+    try {
+      while (!run.off && Date.now() < until) {
+        await within(MESSAGES_DRAW_EVERY_MS * 3, null, (done) => { picture().then(done, () => { run.off = true; done(); }); });
+        if (!run.off) await new Promise((resolve) => setTimeout(resolve, MESSAGES_DRAW_EVERY_MS));
+      }
+    } finally {
+      await detachDebugger(target);
+      messagesDrawing.delete(tabId);
+    }
+  })();
+  return true;
+}
+
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_DRAW_MESSAGES" || !sender.tab) return undefined;
+  const { id } = sender.tab;
+  if (message.on) {
+    startDrawingMessages(id).then(sendResponse);
+    return true;
+  }
+  const run = messagesDrawing.get(id);
+  const lasted = !!run && !run.off; // false when it stopped by itself: what the tab didn't find may be there after all
+  if (run) run.off = true;
+  Promise.resolve(run && run.over).then(() => sendResponse(lasted)); // answered once the debugger is off the tab
+  return true;
+});
+
+// Have the open Google Messages tab put a text in the right conversation's box, then press Send ourselves with a
+// trusted debugger click (a2877): no human, no focus stolen, no tab opened or reloaded (#46). Returns null once the
+// words are in and the click is sent -- the tab reports what became of it later (below), via awaitPress. If Bento
+// can't click it (DevTools open, attach refused), the tab is brought forward so Scott can press it himself, and the
+// same awaitPress reports the outcome -- so there is never a double report. A non-null return is a prepare failure,
+// before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 4 * 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab({ wake: true });
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
-  // The words may be in the box by then, and pressed, or placed with ``pressed`` false when the tab couldn't press.
+  // The words may be in the box by then, with the Send button's point to click.
   const unsure = { ok: false, maybe_sent: true, error: "no answer from Google Messages; check it before trying again" };
   const reply = await within(MESSAGES_PREPARE_TIMEOUT_MS, unsure, (done) => {
     chrome.tabs.sendMessage(tabId, { type: "BENTO_PREPARE_MESSAGES", draft: draft }, (answer) => {
@@ -2266,9 +2429,10 @@ async function prepareMessagesDraft(draft) {
     });
   });
   if (!reply.ok) return reply;
-  if (!reply.pressed) {
-    console.warn("Bento: Google Messages couldn't press Send itself, leaving it for Scott");
-    bringForward(tabId); // couldn't press it in the page: show him the tab he has, with the text ready
+  const clicked = await clickSendInMessages(tabId, reply.send);
+  if (!clicked.pressed) {
+    console.warn("Bento: couldn't click Send in Google Messages, leaving it for Scott", clicked.why);
+    bringForward(tabId); // can't press it ourselves: show him the tab he has, with the text ready
   }
   return null;
 }
@@ -2844,6 +3008,10 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     view: typeof message.view === "string" ? message.view : ""
   };
   if (message.undownloaded) payload.undownloaded = message.undownloaded;
+  // observed_at (when the scrape/walk STARTED, set by the content script) forwarded untouched; sent_at added
+  // here at the POST (a2985). view is left exactly as the content script sent it -- the server compares the
+  // current ingest view values, so they must not move here.
+  Object.assign(payload, causalStamps(message.observed_at));
   bentoFetch(INGEST_PATH, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2863,11 +3031,14 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       // Quiet feedback for automatic syncs: flash the count on the badge.
       const wanted = (result && result.files_wanted) || [];
       const fetched = fetchFiles(payload.source, payload.messages, wanted, sender.tab && sender.tab.id);
+      // The list lines whose read mark Bento set aside, as Scott's own isn't confirmed: the tab sends them again (a2985).
+      const answer = { ok: true, stored: stored };
+      if (result && Array.isArray(result.again) && result.again.length) answer.again = result.again;
       // Google Messages has a file only while its conversation is open, and the history walk moves on at this answer.
       if (payload.source === "messages" && wanted.length) {
-        within(MESSAGES_FILE_HOLD_MS, undefined, (done) => fetched.then(done)).then(() => sendResponse({ ok: true, stored: stored }));
+        within(MESSAGES_FILE_HOLD_MS, undefined, (done) => fetched.then(done)).then(() => sendResponse(answer));
       } else {
-        sendResponse({ ok: true, stored: stored });
+        sendResponse(answer);
       }
       showBadge(String(stored), BADGE_OK_COLOR);
       setTimeout(function () {

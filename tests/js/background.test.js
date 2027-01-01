@@ -480,7 +480,26 @@ function loadMessagesWorker(tabs, answers) {
   const shown = [];
   const reloaded = []; // tab ids reloaded in place (a2976: a discarded Messages tab is woken before it is given up on)
   const updatedListeners = []; // chrome.tabs.onUpdated listeners, so a reload can report the page ready
+  // Every chrome.debugger call, in order ("attach" / method name / "detach"), so a test can prove the attach ->
+  // click -> detach sequence and that detach runs even when a step fails. ``answers.attachError`` / ``commandError``
+  // make attach or the dispatch reject, as Chrome does when it refuses a debuggee or a protocol call fails.
+  const debuggerCalls = [];
   const chrome = {
+    debugger: {
+      attach: (target, _version, cb) => {
+        debuggerCalls.push("attach " + target.tabId);
+        if (answers.attachError) chrome.runtime.lastError = { message: answers.attachError };
+        cb();
+        chrome.runtime.lastError = undefined;
+      },
+      sendCommand: (target, method, params, cb) => {
+        debuggerCalls.push(params.type ? method + " " + params.type + " @" + params.x + "," + params.y : method);
+        if (answers.commandError) chrome.runtime.lastError = { message: answers.commandError };
+        cb({});
+        chrome.runtime.lastError = undefined;
+      },
+      detach: (target, cb) => { debuggerCalls.push("detach " + target.tabId); cb(); },
+    },
     runtime: { onMessage: { addListener: (fn) => heard.push(fn) }, onInstalled: listener, lastError: undefined, reload: noop,
       getManifest: () => ({ content_scripts: [{ matches: ["https://messages.google.com/*"], js: ["messages-content.js"] }] }) },
     // Putting the script back into a tab: only one listed in ``answers.revives`` comes alive.
@@ -536,6 +555,7 @@ function loadMessagesWorker(tabs, answers) {
   context.hear = (message, sender, reply) => heard.forEach((fn) => fn(message, sender || null, reply || noop));
   context.shown = shown;
   context.reloaded = reloaded;
+  context.debuggerCalls = debuggerCalls;
   return context;
 }
 
@@ -585,24 +605,94 @@ test("prepareMessagesDraft: a tab that never responds, or that Chrome keeps Bent
   assert.match((await refused.prepareMessagesDraft({ id: 1, body: "hi" })).error, /won't let Bento into.*not sent$/);
 });
 
-// --- a2999: the content script presses Send in the page; the background attaches no debugger ---
+// --- a2877: the background presses Send itself, over chrome.debugger ---
 
-// A Messages tab that answers the ping and reports the words placed and pressed in the page.
-const PREPARED = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { ok: true, pressed: true });
-// The same, but the page couldn't press Send itself (no enabled Send button in reach).
-const UNPRESSED = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { ok: true, pressed: false });
+test("clickSendInMessages: attaches, clicks the Send point, then detaches -- in that order", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  const r = await worker.clickSendInMessages(1, { x: 10, y: 20 });
+  assert.equal(r.pressed, true);
+  assert.deepEqual(worker.debuggerCalls, [
+    "attach 1",
+    "Input.dispatchMouseEvent mouseMoved @10,20",
+    "Input.dispatchMouseEvent mousePressed @10,20",
+    "Input.dispatchMouseEvent mouseReleased @10,20",
+    "detach 1",
+  ]);
+});
 
-test("prepareMessagesDraft: on a ready box the page presses Send itself and the tab is left where it is", async () => {
+test("clickSendInMessages: no Send point means no attach and no click", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  const r = await worker.clickSendInMessages(1, null);
+  assert.equal(r.pressed, false);
+  assert.match(r.why, /couldn't find the Send button/);
+  assert.deepEqual(worker.debuggerCalls, []);
+});
+
+test("clickSendInMessages: a refused attach never clicks (nothing to detach) and says why", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { attachError: "Another debugger is already attached" });
+  const r = await worker.clickSendInMessages(1, { x: 5, y: 5 });
+  assert.equal(r.pressed, false);
+  assert.match(r.why, /couldn't reach Google Messages/);
+  assert.deepEqual(worker.debuggerCalls, ["attach 1"]); // attach failed, so no dispatch and no detach
+});
+
+test("clickSendInMessages: a dispatch that throws STILL detaches, and reports it didn't press", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { commandError: "Target closed" });
+  const r = await worker.clickSendInMessages(1, { x: 7, y: 9 });
+  assert.equal(r.pressed, false);
+  assert.match(r.why, /didn't take the Send click/);
+  // Attach, the dispatch that threw, then the detach that must run on every path.
+  assert.deepEqual(worker.debuggerCalls, ["attach 1", "Input.dispatchMouseEvent mouseMoved @7,9", "detach 1"]);
+});
+
+// A Messages tab that answers the ping and returns a ready box with the Send point.
+const PREPARED = (m) => (m.type === "BENTO_PING" ? { ok: true, source: "messages" } : { ok: true, send: { x: 42, y: 99 } });
+
+test("prepareMessagesDraft: on a ready box it clicks Send itself and leaves the tab where it is", async () => {
   const worker = loadMessagesWorker([{ id: 1 }], { 1: PREPARED });
   const r = await worker.prepareMessagesDraft({ id: 7, body: "hi", thread_id: "messages:c1" });
   assert.equal(r, null); // waits: the tab's awaitPress reports what became of it
-  assert.equal(worker.shown.includes("tab 1"), false); // no focus stolen when the page pressed it
+  assert.deepEqual(worker.debuggerCalls, [
+    "attach 1",
+    "Input.dispatchMouseEvent mouseMoved @42,99",
+    "Input.dispatchMouseEvent mousePressed @42,99",
+    "Input.dispatchMouseEvent mouseReleased @42,99",
+    "detach 1",
+  ]);
+  assert.equal(worker.shown.includes("tab 1"), false); // no focus stolen when Bento pressed it
 });
 
-test("prepareMessagesDraft: when the page can't press Send itself, it brings the tab forward for Scott", async () => {
-  const worker = loadMessagesWorker([{ id: 1 }], { 1: UNPRESSED });
+test("BENTO_DRAW_MESSAGES: the tab is drawn only until it says so, and the debugger is off before the answer (a2911)", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  const ask = (on) => new Promise((resolve) => worker.hear({ type: "BENTO_DRAW_MESSAGES", on }, { tab: { id: 1 } }, resolve));
+  assert.equal(await ask(true), true);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(await ask(false), true);
+  const calls = worker.debuggerCalls.slice();
+  assert.deepEqual([calls[0], calls.at(-1)], ["attach 1", "detach 1"]);
+  assert.ok(calls.length > 3 && calls.slice(1, -1).every((c) => c === "Page.captureScreenshot"), calls.join());
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(worker.debuggerCalls.slice(), calls, "nothing after it");
+  assert.deepEqual(worker.shown, [], "the tab is never brought forward");
+  const refused = loadMessagesWorker([{ id: 1 }], { attachError: "DevTools is open" });
+  assert.equal(await new Promise((resolve) => refused.hear({ type: "BENTO_DRAW_MESSAGES", on: true }, { tab: { id: 1 } }, resolve)), false);
+});
+
+test("BENTO_DRAW_MESSAGES: a tab that goes quiet doesn't keep the debugger on (a2911)", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], {});
+  await new Promise((resolve) => worker.hear({ type: "BENTO_DRAW_MESSAGES", on: true }, { tab: { id: 1 } }, resolve));
+  vm.runInContext("Date.now = ((now) => () => now() + 60000)(Date.now)", worker); // its time is up
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(worker.debuggerCalls.at(-1), "detach 1");
+  // The tab is told it wasn't drawn to the end, so it never takes what it didn't find for gone (a2916).
+  assert.equal(await new Promise((resolve) => worker.hear({ type: "BENTO_DRAW_MESSAGES", on: false }, { tab: { id: 1 } }, resolve)), false);
+});
+
+test("prepareMessagesDraft: when it can't click (attach refused), it brings the tab forward for Scott", async () => {
+  const worker = loadMessagesWorker([{ id: 1 }], { 1: PREPARED, attachError: "DevTools is open" });
   const r = await worker.prepareMessagesDraft({ id: 7, body: "hi", thread_id: "messages:c1" });
   assert.equal(r, null); // still no second report: the same awaitPress reports the outcome
+  assert.deepEqual(worker.debuggerCalls, ["attach 1"]); // attach failed, no click
   assert.equal(worker.shown.includes("tab 1"), true); // fell back to his own press
 });
 
@@ -798,8 +888,10 @@ function loadListenerWorker(calls) {
       reload: noop,
     },
     alarms: { get: noop, create: noop, onAlarm: { addListener: noop } },
-    action: { onClicked: { addListener: noop } },
-    storage: { local: { get: noop, set: () => Promise.resolve() } },
+    // setBadge*/setTitle: the BENTO_BATCH relay flashes a count on success, so the stub must answer them.
+    action: { onClicked: { addListener: noop }, setBadgeText: noop, setBadgeBackgroundColor: noop, setTitle: noop },
+    storage: { local: { get: noop, set: () => Promise.resolve() },
+      session: { get: () => Promise.resolve({}), set: () => Promise.resolve() } },
     tabs: { query: (filter, cb) => cb([]), sendMessage: noop, reload: noop },
   };
   const fetch = (url, opts) => {
@@ -813,22 +905,31 @@ function loadListenerWorker(calls) {
     vm.runInContext(fs.readFileSync(path.join(EXT, name), "utf8"), context, { filename: name });
   };
   vm.runInContext(fs.readFileSync(path.join(EXT, "background.js"), "utf8"), context, { filename: "background.js" });
-  return { listeners, dispatch: (m) => listeners.forEach((fn) => fn(m)) };
+  // Pass a sender and a no-op sendResponse: fire-and-forget relays ignore them, but BENTO_BATCH answers the tab.
+  return { listeners, context, dispatch: (m) => listeners.forEach((fn) => fn(m, {}, () => {})) };
 }
 
 function slackUnreadCalls(calls) {
   return calls.filter((c) => c.path.endsWith("/api/slack-unread"));
 }
 
+// A toISOString() UTC stamp, the exact shape observed_at/sent_at must take on the wire (a2985).
+const ISO_STAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
 test("BENTO_SLACK_UNREAD relays the sidebar read state to the server as a POST", async () => {
   const calls = [];
   const { dispatch } = loadListenerWorker(calls);
-  dispatch({ type: "BENTO_SLACK_UNREAD", rows: [{ cid: "D0ABC123", unread: true }], complete: true });
+  const observed = "2027-01-01T11:00:00.000Z";
+  dispatch({ type: "BENTO_SLACK_UNREAD", rows: [{ cid: "D0ABC123", unread: true }], complete: true, observed_at: observed });
   await Promise.resolve(); // let the relay's bentoFetch promise settle
   const relay = slackUnreadCalls(calls);
   assert.equal(relay.length, 1);
   assert.equal(relay[0].method, "POST");
-  assert.deepEqual(relay[0].body, { rows: [{ cid: "D0ABC123", unread: true }], complete: true });
+  assert.equal(relay[0].body.rows[0].cid, "D0ABC123");
+  assert.equal(relay[0].body.complete, true);
+  // observed_at forwarded untouched; sent_at added centrally at the POST (a2985).
+  assert.equal(relay[0].body.observed_at, observed);
+  assert.match(relay[0].body.sent_at, ISO_STAMP_RE);
 });
 
 test("BENTO_SLACK_UNREAD forwards complete=false (missed scrape) so the server skips, never clears", async () => {
@@ -839,7 +940,11 @@ test("BENTO_SLACK_UNREAD forwards complete=false (missed scrape) so the server s
   await Promise.resolve();
   const relay = slackUnreadCalls(calls);
   assert.equal(relay.length, 1);
-  assert.deepEqual(relay[0].body, { rows: [], complete: false });
+  assert.deepEqual(relay[0].body.rows, []);
+  assert.equal(relay[0].body.complete, false);
+  // No observed_at was sent, so none is forwarded -- never invented (a2985); sent_at is still added.
+  assert.equal("observed_at" in relay[0].body, false);
+  assert.match(relay[0].body.sent_at, ISO_STAMP_RE);
 });
 
 test("a message of another type never hits the slack-unread endpoint", async () => {
@@ -848,6 +953,94 @@ test("a message of another type never hits the slack-unread endpoint", async () 
   dispatch({ type: "BENTO_SOMETHING_ELSE", rows: [{ cid: "D0ABC123", unread: true }] });
   await Promise.resolve();
   assert.deepEqual(slackUnreadCalls(calls), []);
+});
+
+// --- a2985 causal stamps: the relays forward observed_at + view and add sent_at centrally -------------
+function ingestCalls(calls) { return calls.filter((c) => c.path.endsWith("/api/ingest")); }
+function inboxTruthCalls(calls) { return calls.filter((c) => c.path.endsWith("/api/inbox-truth")); }
+
+test("BENTO_BATCH (ingest) forwards observed_at and leaves view untouched, adding sent_at (a2985)", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  const observed = "2027-01-01T10:00:00.000Z";
+  dispatch({ type: "BENTO_BATCH", source: "slack", messages: [{}], view: "history", observed_at: observed });
+  await Promise.resolve();
+  const body = ingestCalls(calls)[0].body;
+  assert.equal(body.observed_at, observed);           // forwarded untouched
+  assert.equal(body.view, "history");                 // the content script's view is never moved by the relay
+  assert.match(body.sent_at, ISO_STAMP_RE);           // added here, at the POST
+  assert.ok(body.sent_at >= observed);                // the read started no later than it was sent
+});
+
+test("BENTO_BATCH with no observed_at stays unstamped, and a malformed one is dropped, never invented (a2985)", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  dispatch({ type: "BENTO_BATCH", source: "gmail", messages: [{}] });                 // none sent
+  dispatch({ type: "BENTO_BATCH", source: "gmail", messages: [{}], observed_at: "yesterday" }); // malformed
+  await Promise.resolve();
+  const bodies = ingestCalls(calls).map((c) => c.body);
+  assert.equal("observed_at" in bodies[0], false);
+  assert.match(bodies[0].sent_at, ISO_STAMP_RE);
+  assert.equal("observed_at" in bodies[1], false);    // a value that is not a toISOString() stamp is not forwarded
+});
+
+test("a re-sent batch keeps its first observed_at -- the relay never re-stamps it (a2985)", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  const observed = "2027-01-01T09:30:00.000Z";
+  const batch = { type: "BENTO_BATCH", source: "messenger", messages: [{}], view: "", observed_at: observed };
+  dispatch(batch);              // first send
+  await Promise.resolve();
+  dispatch(batch);              // the content script re-sends the same batch after a failure
+  await Promise.resolve();
+  const bodies = ingestCalls(calls).map((c) => c.body);
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].observed_at, observed);
+  assert.equal(bodies[1].observed_at, observed);      // unchanged across the re-send
+});
+
+test("BENTO_INBOX_TRUTH forwards observed_at and view, adds sent_at; missing observed_at stays missing (a2985)", async () => {
+  const calls = [];
+  const { dispatch } = loadListenerWorker(calls);
+  const observed = "2027-01-01T08:00:00.000Z";
+  dispatch({ type: "BENTO_INBOX_TRUTH", account: "me", source: "messenger", ids: ["1"], complete: true,
+    view: "requests", observed_at: observed });
+  dispatch({ type: "BENTO_INBOX_TRUTH", account: "me", source: "linkedin", ids: ["2"], complete: false }); // no stamp
+  await Promise.resolve();
+  const bodies = inboxTruthCalls(calls).map((c) => c.body);
+  assert.equal(bodies[0].observed_at, observed);
+  assert.equal(bodies[0].view, "requests");
+  assert.match(bodies[0].sent_at, ISO_STAMP_RE);
+  assert.equal("observed_at" in bodies[1], false);
+  assert.match(bodies[1].sent_at, ISO_STAMP_RE);
+});
+
+test("a Gmail inbox read posts rows and truth with view inbox, carrying that one read's observed_at (a2985)", async () => {
+  const calls = [];
+  const { context } = loadListenerWorker(calls);
+  const observed = "2027-01-01T07:00:00.000Z";
+  await context.postInbox("me@example.com",
+    { rows: [{}], ids: ["a"], complete: true, observed_at: observed }, true);
+  const ingest = ingestCalls(calls)[0].body;
+  const truth = inboxTruthCalls(calls)[0].body;
+  assert.equal(ingest.observed_at, observed);
+  assert.equal(truth.observed_at, observed);
+  assert.equal(truth.view, "inbox");
+  assert.match(truth.sent_at, ISO_STAMP_RE);
+});
+
+test("the merged gmail-folders post carries the OLDEST read's start, not a later one (a walk stamps its START) (a2985)", async () => {
+  const calls = [];
+  const { context } = loadListenerWorker(calls);
+  const early = "2027-01-01T06:00:00.000Z"; // the inbox read began first -- the walk's start
+  const late = "2027-01-01T06:05:00.000Z";  // a later read in the same sweep
+  await context.postFolders("me@example.com", 1, [
+    { ok: true, folders: { a: [] }, observed_at: late },
+    { ok: true, folders: { b: [] }, observed_at: early },
+  ]);
+  const body = calls.filter((c) => c.path.endsWith("/api/gmail-folders"))[0].body;
+  assert.equal(body.observed_at, early);   // oldest == the start, never the end
+  assert.match(body.sent_at, ISO_STAMP_RE);
 });
 
 test("slackDeepLink: a DM/group DM opens its conversation", () => {
@@ -971,7 +1164,9 @@ test("syncInboxes(false): a quick sweep leaves Slack alone", async () => {
 function loadReadingWorker(last) {
   const worker = loadSweepWorker([]);
   const clock = { now: 1e12, timers: [], reads: [] };
-  worker.Date = { now: () => clock.now };
+  // A real Date whose now() the test drives: the worker builds ISO stamps with new Date(ms) (a2985), so the
+  // fake has to stay constructable, not a bare { now }.
+  worker.Date = class extends Date { static now() { return clock.now; } };
   worker.chrome.storage.session.get = () => Promise.resolve({ bentoLastQuickSweep: 1e12 - last });
   worker.setTimeout = (fn, ms) => { const timer = { fn, at: clock.now + ms }; clock.timers.push(timer); return timer; };
   worker.clearTimeout = (timer) => { clock.timers = clock.timers.filter((t) => t !== timer); };
@@ -1526,7 +1721,9 @@ test("a tab still busy past the retry limit reports asked:false, while a search 
     { 7: { account: "scott@example.com", session: true }, 8: { account: "boss@example.com", session: true } }
   );
   let clock = 0;
-  worker.Date = { now: () => clock }; // drive the worker's wall clock so the busy loop can reach its limit
+  // Drive the worker's wall clock so the busy loop can reach its limit; stays constructable because the worker
+  // stamps observed_at/sent_at with new Date(ms) (a2985).
+  worker.Date = class extends Date { static now() { return clock; } };
   const reports = [];
   let busyAsks = 0;
   worker.chrome.tabs.sendMessage = (id, message, cb) => {

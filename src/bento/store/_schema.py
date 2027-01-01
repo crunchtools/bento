@@ -289,6 +289,10 @@ CREATE TABLE IF NOT EXISTS actions (
     prior         TEXT NOT NULL DEFAULT '',        -- JSON: what Undo goes back to (see _undo_action_locked); '' once
                                                    -- handed out, or when it was never offered
     result        TEXT NOT NULL DEFAULT '',        -- error detail when failed, or why it is waiting
+    landed_at     TEXT NOT NULL DEFAULT '',        -- when the site was reported to have it; '' if it never went there
+    settled_at    TEXT NOT NULL DEFAULT '',        -- when a later read of the site showed it, or Bento stopped
+                                                   -- waiting for one (then it is landed_at); until then the change
+                                                   -- holds (see intents.py)
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );

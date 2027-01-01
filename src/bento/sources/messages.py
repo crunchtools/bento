@@ -36,7 +36,7 @@ MESSAGES = SourceDescriptor(
         "unarchive": "native",
         "label": "bento",  # local only
         "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
-        "reply": "native",  # Bento presses Send itself, with an in-page click (a2999)
+        "reply": "native",  # Bento presses Send itself, with a trusted debugger click (a2877)
         "react": "native",
         "open_attachments": "native",  # photos go to /api/media; files open from Bento's own copy (a2993)
         "spam": "n/a",

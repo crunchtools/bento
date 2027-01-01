@@ -78,7 +78,8 @@ class IngestMessage:
     ts: float | None = None
     #: Whether the source shows this message as unread (Gmail renders unread rows bold). Drives
     #: the bold/weight treatment of a thread in the list. Best-effort from the scrape.
-    unread: bool = False
+    #: None when the scrape didn't say: then a stored message keeps its mark (a2985).
+    unread: bool | None = False
     #: Whether ``from_name`` was resolved authoritatively from the source API (the Slack web-API
     #: backfill resolves it from users.info), as opposed to read off the rendered page. An authoritative
     #: name always wins on ingest; a scraped one only fills an empty name, so the API backfill and the
@@ -189,7 +190,7 @@ class IngestMessage:
             source_message_id=opt("source_message_id"),
             source_thread_id=opt("source_thread_id"),
             ts=number("ts"),
-            unread=bool(raw.get("unread")),
+            unread=bool(raw["unread"]) if raw.get("unread") is not None else None,
             from_name_sourced=bool(raw.get("from_name_sourced")),
             reactions=reactions_field(),
             chip=text("chip"),

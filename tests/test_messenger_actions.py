@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -307,8 +308,13 @@ def test_bento_set_read_is_sticky_until_messenger_has_it(store: Store) -> None:
     store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])
     assert _unread(store) == 0
     store.complete_action(queued["id"], ok=True)
-    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])  # unread again in Messenger since
-    assert _unread(store) == 1
+    store.upsert_messages(MESSENGER_ACCOUNT, [_bubble("m1", unread=True)])  # nor does one that may be as old
+    assert _unread(store) == 0
+    line = replace(_bubble("m1"), source_message_id=f"L{_CID}_x")
+    for unread, words in ((False, "hi"), (True, "hi again")):  # Messenger shows it read, then a new line
+        batch = [replace(line, unread=unread, snippet=words), _bubble("m1", unread=unread)]
+        store.upsert_messages(MESSENGER_ACCOUNT, batch, observed_at=datetime.now(UTC).isoformat())
+        assert _unread(store) == int(unread)
 
 
 def test_a_read_messenger_refuses_comes_back_unread(store: Store) -> None:

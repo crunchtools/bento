@@ -250,6 +250,7 @@ function slackPage(opts) {
     localStorage: { getItem: () => JSON.stringify({ lastActiveTeamId: "T0TEAM01", teams: { T0TEAM01: { name: "Example", domain: "example" } } }) },
     Bento: {
       MAX_ROWS: 200,
+      observedAt: (ms) => new Date(typeof ms === "number" ? ms : Date.now()).toISOString(),
       q: (r, sel) => (r ? r.querySelector(sel) : null),
       attr: (el, name) => (el && el.getAttribute(name)) || "",
       text: (el) => (el ? el.textContent.trim() : ""),
@@ -845,7 +846,16 @@ test("rowUnread: a class on the row or inside it, a mention badge, or the aria-l
   assert.equal(row({ class: "p-channel_sidebar__channel", "aria-label": "general" }), false);
 });
 
-const unreadPost = (page) => plain(page.relayed.find((m) => m.type === "BENTO_SLACK_UNREAD"));
+// The unread post with its observed_at asserted to be a read-start stamp (a2985) and then dropped, so the
+// rest can be compared by value the way these tests always have.
+const unreadPost = (page) => {
+  const post = plain(page.relayed.find((m) => m.type === "BENTO_SLACK_UNREAD"));
+  if (post) {
+    assert.match(post.observed_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    delete post.observed_at;
+  }
+  return post;
+};
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
 test("sidebar: each conversation once with its unread state, from the channel list itself", () => {
@@ -864,6 +874,25 @@ test("sidebar: no channel list on the page is an incomplete read, so no dot is c
   const page = slackPage();
   page.scrape();
   assert.deepEqual(unreadPost(page), { type: "BENTO_SLACK_UNREAD", rows: [], complete: false });
+});
+
+test("sidebar: observed_at is stamped when the read runs, so each read carries its own start (a2985)", () => {
+  // The sidebar unread post carries observed_at set at the moment the read runs -- never a fixed or
+  // post-time value. Reading the same page at two clock times stamps two different starts, proving the
+  // stamp tracks the read, not the build or the send.
+  const clock = { now: 1735700000000 };
+  const sidebar = new Node({}, [
+    new Node({ class: "p-channel_sidebar__list" }, [sidebarRow("D0AAA", "p-channel_sidebar__channel--unread")])]);
+  const page = slackPage({ sidebar, Date: { now: () => clock.now } });
+  page.scrape();
+  const first = plain(page.relayed.find((m) => m.type === "BENTO_SLACK_UNREAD"));
+  assert.equal(first.observed_at, new Date(clock.now).toISOString());
+  clock.now += 5000;
+  page.relayed.length = 0;
+  page.scrape();
+  const second = plain(page.relayed.find((m) => m.type === "BENTO_SLACK_UNREAD"));
+  assert.equal(second.observed_at, new Date(clock.now).toISOString());
+  assert.notEqual(first.observed_at, second.observed_at);
 });
 
 // One message as Slack draws it; ``href`` is the link on its time.

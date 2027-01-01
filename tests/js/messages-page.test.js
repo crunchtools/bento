@@ -271,27 +271,21 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   const boxes = {};
   const boxOf = (cid) => (boxes[cid] ||= Object.assign(node({ get "aria-label"() { return "Type an RCS message to " + convs.find((c) => c.cid === cid).name +
     (page.quoting ? '. This is a reply to your message: "send a message to Kim".' : ""); } }, {}),
-  { focus: () => { if (page.box === boxes[cid]) document.activeElement = boxes[cid]; }, contains: () => false,
-    dispatchEvent: () => true })); // the Enter fall-back presses a key here; the mock box takes no notice of it
+  { focus: () => { if (page.box === boxes[cid]) document.activeElement = boxes[cid]; }, contains: () => false }));
   Object.defineProperty(page, "box", { get: () => boxOf(page.drawn) });
   page.typesHimself = (words) => { page.box.focus(); page.box.textContent = words; };
-  // A Send press, in the page itself (a2999): the box empties, then the words appear, first under a placeholder. It
-  // happens once only -- the Enter fall-back, or his own later press after a fall-back, never sends the same text twice.
-  const doSend = (words = page.box.textContent) => {
-    if (page.sent) return;
-    page.sent = true;
+  const button = { offsetParent: {}, get disabled() { return !page.box.textContent || !!page.unaware; },
+    getBoundingClientRect: () => ({ left: 100, top: 200, width: 40, height: 40 }), // centre (120,220): the point the background clicks
+    click: () => assert.fail("the script pressed Send") };
+  // Scott's own press: the box empties, then his words appear, first under a placeholder.
+  page.press = (words = page.box.textContent) => {
     const quoting = page.quoting;
-    page.pressedQuoting = quoting; // what quote was on the reply when it was pressed (the press clears it)
     page.box.textContent = page.quoting = "";
     if (page.vanishes) return;
     sent.push({ cid: page.at, id: PLACEHOLDER, words, quoting });
     page.arrive = () => sent.push({ cid: page.at, id: "out" + sent.length, words, quoting });
     if (!page.stuckSending) later(600, page.arrive);
   };
-  page.press = doSend; // his own press, in the tests that simulate it when Bento couldn't press in the page
-  const button = { offsetParent: {}, get disabled() { return !page.box.textContent || !!page.unaware; },
-    getBoundingClientRect: () => ({ left: 100, top: 200, width: 40, height: 40 }),
-    click: () => { if (!page.ignorePress) doSend(); } }; // the content script's in-page Send press; ignored when the page drops it
   // --- Platform phrase search (a2865): the client's OWN search field, its per-message results, and the clear
   // control that returns the list. The script only types the field and reads the results; the test fills
   // page.search.results with the "older history" the field would surface. ``typed`` keeps the last non-empty query
@@ -417,10 +411,12 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
           }
           if (m.type === "BENTO_MESSAGES_UNSENT") { page.unsentPushes.push(m.unsent); return; }
           if (m.type === "BENTO_ACCOUNT_STATE") return account === "hung" ? new Promise(() => undefined) : Promise.resolve(account);
+          if (m.type === "BENTO_DRAW_MESSAGES") { page.draws.push(m.on); page.helped = m.on && !page.undrawable; if (page.helped) page.undrawn = undefined; return Promise.resolve(page.helped || !m.on); }
           if (m.type === "BENTO_BG_TICK") { later(m.ms, () => reply({ ok: true })); return; }
           if (m.type === "BENTO_TEXT_OUTCOME") page.outcomes.push([m.id, m.ok, m.error, ...(m.maybe_sent ? ["maybe sent"] : [])]);
           if (m.type === "BENTO_TEXT_OUTCOME") page.textOutcomes.push({ id: m.id, ok: m.ok, error: m.error, hasTurn: "turn" in m, turn: m.turn });
           if (m.diag) page.diags.push(Object.assign(m.diag, { at: page.now }));
+          if (m.type === "BENTO_INBOX_TRUTH") (page.truths ||= []).push(m);
           if (m.type !== "BENTO_BATCH") return;
           const ok = stores();
           if (ok === null) { reply(); return; } // the worker died before answering
@@ -614,6 +610,23 @@ function listed(page) {
   return page.batches.splice(0).filter((m) => m.source_message_id[0] === "L").map((m) => m.source_thread_id + ":" + m.body_text + (m.unread ? "*" : ""));
 }
 
+test("a tab Google switched off says nothing of the list it still draws, and the live one does (a2985)", async () => {
+  const convs = CONVS();
+  const page = await openPage(convs);
+  page.sync();
+  await page.run(1000);
+  const sentBy = async (dialogButton) => {
+    Object.assign(page, { dialogButton, truths: [] });
+    listed(page);
+    page.sync();
+    await page.run(1000);
+    return [listed(page).length, page.truths.length > 0];
+  };
+  convs[1].unread = true;
+  assert.deepEqual(await sentBy("Use here"), [0, false]);
+  assert.deepEqual(await sentBy("Delete"), [1, true], "any other dialog is over the live list");
+});
+
 test("a new text that only changes its list row in place reaches Bento in about a second, opening nothing", async () => {
   for (const background of [false, true]) {
     const convs = CONVS();
@@ -737,25 +750,30 @@ test("a pass that hangs is retired, and never joined by a second one on the same
   assert.deepEqual(page.clicked, []);
 });
 
-// A placed text reports it was pressed Send in the page itself (a2999); no Send point is handed to the background.
-const READY = { ok: true, error: "", pressed: true };
+// A placed text carries the Send button's point (centre of the mock's 100,200,40x40 rect) for the background to click.
+const READY = { ok: true, error: "", send: { x: 120, y: 220 } };
 const UNCONFIRMED = /; check Google Messages before trying again$/;
 
-test("a text is put in the right conversation and pressed, and counts as sent once it shows up there", async () => {
+test("a text is put in the right conversation for him to send, and counts as sent only once it shows up there", async () => {
   const page = await openPage(CONVS());
   assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
-  assert.deepEqual([page.at, page.sent], ["b", true]); // placed and pressed in the page itself
+  assert.deepEqual([page.at, page.box.textContent, page.outcomes], ["b", "on my way", []]);
+  await page.run(60000);
+  assert.deepEqual([page.box.textContent, page.outcomes], ["on my way", []], "it waits for him, touching nothing");
+  page.press();
+  await page.run(500);
+  assert.deepEqual(page.outcomes, [], "a placeholder is no proof");
   await page.run(2000);
-  assert.deepEqual(page.outcomes, [[7, true, ""]]); // confirmed only by its real bubble showing up (not a placeholder)
+  assert.deepEqual(page.outcomes, [[7, true, ""]]);
 });
 
-test("the placed text is pressed Send in the page itself, not handed to the background (a2999)", async () => {
+test("the placed text hands back the Send button's point for the background to click, and the script never clicks it (a2877)", async () => {
   const page = await openPage(CONVS());
   const reply = await page.prepare({ thread_id: "messages:b", body: "on my way" });
-  assert.equal(reply.pressed, true);      // the content script pressed it
-  assert.equal(reply.send, undefined);    // no Send point is handed out any more
-  assert.equal(page.sent, true);          // the one enabled Send button was clicked (the hidden one is never chosen)
-  assert.equal(page.box.textContent, ""); // pressing emptied the box
+  // Centre of the mock Send button's rect; the hidden second button (offsetParent null) is never chosen.
+  assert.deepEqual(reply.send, { x: 120, y: 220 });
+  // page.box.click would assert.fail; reaching here having only placed the words proves the content script never presses.
+  assert.equal(page.box.textContent, "on my way");
 });
 
 test("the draft's turn rides through to its outcome, so a late report names the try it was (a2828)", async () => {
@@ -796,26 +814,19 @@ test("anything short of the right person and the exact words isn't offered to hi
   assert.match((await page.prepare({ thread_id: "messages:gone", body: "hi" })).error, /; not sent$/);
 });
 
-test("a text the page won't confirm sent is not confirmed, says why, and is told once", async () => {
-  // After Bento presses Send in the page, only the bubble appearing proves it went. Each way that falls short is told
-  // once. Words still sitting there untouched prove it never went, so they come back out and it counts as not sent;
-  // anything else may have gone. ``setup`` arranges how the press lands (it happens inside prepare); ``after`` is him
-  // moving on once it is placed.
+test("a text he changes, clears, leaves or never sends is not confirmed, says why, and is told once", async () => {
+  // Only words still there untouched prove he never pressed Send. Those come back out; anything he changed stays.
   const cases = [
-    // the Send button quietly ignored the click: the words stay, and it waits for his own press
-    { setup: (p) => { p.ignorePress = true; }, why: /still waiting for you to press Send in Google Messages; not sent$/, maybe: undefined, left: "" },
-    // pressed and the box emptied, but his phone is stuck and no bubble ever shows
-    { setup: (p) => { p.stuckSending = true; }, why: /was still sending it/, maybe: "maybe sent", left: "" },
-    // pressed and the box emptied, and nothing comes back at all
-    { setup: (p) => { p.vanishes = true; }, why: /didn't show up/, maybe: "maybe sent", left: "" },
-    // pressed, but he moved to another conversation before Bento saw it land
-    { setup: (p) => { p.stuckSending = true; }, after: (p) => p.open("a"), why: /you left that conversation/, maybe: "maybe sent", left: "" },
+    [(page) => { page.box.textContent = "on my way!"; }, /you changed the text/, "maybe sent", "on my way!"],
+    [(page) => { page.box.textContent = ""; }, /didn't show up/, "maybe sent", ""],
+    [(page) => { page.stuckSending = true; page.press(); }, /was still sending it/, "maybe sent", ""],
+    [(page) => page.open("a"), /you left that conversation/, "maybe sent", ""],
+    [() => undefined, /still waiting for you to press Send in Google Messages; not sent$/, undefined, ""],
   ];
-  for (const { setup, after, why, maybe, left } of cases) {
+  for (const [act, why, maybe, left] of cases) {
     const page = await openPage(CONVS());
-    if (setup) setup(page);
-    await page.prepare({ thread_id: "messages:b", body: "on my way" });
-    if (after) after(page);
+    assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
+    act(page);
     await page.run(9 * 60000);
     assert.equal(page.outcomes.length, 1);
     assert.deepEqual(page.outcomes[0].slice(0, 2), [7, false]);
@@ -835,10 +846,11 @@ test("a text of emoji alone counts as sent once it shows up", async () => {
 });
 
 test("the same words sent before, drawn by scrolling up, never count as this text", async () => {
-  const page = await openPage(CONVS());
-  page.vanishes = true; // the press leaves no new bubble; an old, identical one is all that is on the page
+  const convs = CONVS();
+  const page = await openPage(convs);
   assert.deepEqual(await page.prepare({ thread_id: "messages:a", body: "ok" }), READY);
-  page.earlier = [{ cid: "a", id: "old1", words: "ok" }]; // scrolls into view while Bento waits
+  page.earlier = [{ cid: "a", id: "old1", words: "ok" }];
+  page.box.textContent = "";
   await page.run(60000);
   assert.match(page.outcomes[0][2], /didn't show up/);
 });
@@ -852,24 +864,21 @@ test("a text reaches a conversation far down the list, above or below where it s
     page.list.scrollTop = from;
     await page.run(1000);
     assert.deepEqual(await page.prepare({ thread_id: "messages:" + to, body: "on my way" }), READY, to);
-    // Reached, pressed in the page, and nothing was asked of the worker to draw the tab (a2999).
-    assert.deepEqual([page.at, page.clicked, page.sent, page.draws], [to, [to], true, []]);
+    assert.deepEqual([page.at, page.clicked, page.box.textContent, page.draws], [to, [to], "on my way", []]);
+    page.press();
     await page.run(3000);
     assert.deepEqual([page.outcomes, page.list.top], [[[7, true, ""]], from]);
   }
 });
 
-test("a covered window can't be searched for a conversation, so the text is not sent and nothing is opened (a2999)", async () => {
-  // Chrome loads no older conversations in a covered tab, and Bento never forces it to draw any more (no debugger).
-  // So when the one wanted isn't already on screen, the list can't be searched to its end: the text is refused, never
-  // sent to the wrong place, and nothing is opened. This once leaned on the worker's debugger screenshot (a2911).
-  for (const page of [
-    Object.assign(await openPage(MANY()), { windowed: true, covered: true }),
-    Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawable: true }),
-  ]) {
-    assert.match((await page.prepare({ thread_id: "messages:k10", body: "hi" })).error, /couldn't look through all of Google Messages' list; not sent$/);
-    assert.deepEqual([page.clicked, page.at, page.list.top, page.draws, page.sent], [[], "k0", 0, [], undefined]);
-  }
+test("in a covered window the worker has the list drawn while Bento looks, and stops before Send is pressed (a2911)", async () => {
+  const page = Object.assign(await openPage(MANY()), { windowed: true, covered: true });
+  assert.deepEqual(await page.prepare({ thread_id: "messages:k10", body: "on my way" }), READY);
+  assert.deepEqual([page.at, page.draws], ["k10", [true, false]]);
+  // When Chrome won't draw it, the text is not sent, and nothing else was opened.
+  const dark = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawable: true });
+  assert.match((await dark.prepare({ thread_id: "messages:k10", body: "hi" })).error, /couldn't look through all of Google Messages' list; not sent$/);
+  assert.deepEqual([dark.clicked, dark.at, dark.list.top], [[], "k0", 0]);
 });
 
 test("a conversation that isn't in the list at all is looked for to its end, then refused, and the next text goes out (a2911)", async () => {
@@ -879,15 +888,11 @@ test("a conversation that isn't in the list at all is looked for to its end, the
   assert.deepEqual(await page.prepare({ thread_id: "messages:k1", body: "hi" }), READY);
 });
 
-test("a covered, undrawn list can't be searched for a reply, so it is refused rather than sent wrong (a2999)", async () => {
-  // Was: the worker drew the tab so a short, undrawn list could be searched (a2916). With no debugger, a covered tab
-  // that draws nothing is refused instead -- the one safe answer when the conversation can't be proven on screen.
+test("a list too short to scroll until Chrome draws it is drawn and searched for a reply, not given up on (a2916)", async () => {
   for (const undrawn of [0, 2]) { // no rows at all yet, or a few
     const page = Object.assign(await openPage(MANY()), { windowed: true, covered: true, undrawn });
-    const reply = await page.prepare({ kind: "reply", thread_id: "messages:k10", body: "on my way" });
-    assert.equal(reply.ok, false);
-    assert.match(reply.error, /; not sent$/);
-    assert.deepEqual([page.sent, page.draws], [undefined, []]);
+    assert.deepEqual(await page.prepare({ kind: "reply", thread_id: "messages:k10", body: "on my way" }), READY);
+    assert.deepEqual([page.at, page.draws], ["k10", [true, false]]);
   }
 });
 
@@ -896,7 +901,7 @@ const GONE = { kind: "reply", thread_id: "messages:z", body: "on my way", conver
 test("a reply to a conversation Google no longer lists starts it again by its number, read back exactly (a2916)", async () => {
   const page = await withNumber({ name: "(330) 555-0123", unlisted: true });
   assert.deepEqual(await page.prepare(GONE), READY);
-  assert.deepEqual([page.at, page.sent, page.started], ["n", true, 1]);
+  assert.deepEqual([page.at, page.box.textContent, page.started], ["n", "on my way", 1]);
   page.press();
   await page.run(3000);
   assert.deepEqual(page.outcomes, [[7, true, ""]]);
@@ -905,7 +910,7 @@ test("a reply to a conversation Google no longer lists starts it again by its nu
   for (const conv of [{ name: "Kim Lee" }, { name: "You" }]) {
     const named = await withNumber(conv);
     assert.deepEqual(await named.prepare(GONE), READY, conv.name);
-    assert.deepEqual([named.at, named.sent, named.started], ["n", true, 1], conv.name);
+    assert.deepEqual([named.at, named.box.textContent, named.started], ["n", "on my way", 1], conv.name);
   }
   // A DIFFERENT bare number, or a group, for that number: nothing is typed.
   for (const conv of [{ name: "(330) 555-0199" }, { name: "(330) 555-0123", group: true }]) {
@@ -940,7 +945,7 @@ test("a text to a typed number starts the chat in the same tab, and goes once Go
   for (const conv of [{ name: "(330) 555-0123", unlisted: true }, { name: "+1 330-555-0123", ids: ["n1"] }]) {
     const page = await withNumber(conv);
     assert.deepEqual(await page.prepare(NUMBER), READY);
-    assert.deepEqual([page.at, page.sent, page.started], ["n", true, 1]);
+    assert.deepEqual([page.at, page.box.textContent, page.started], ["n", "on my way", 1]);
     page.press();
     await page.run(3000);
     assert.deepEqual(page.outcomes, [[7, true, ""]]);
@@ -954,7 +959,7 @@ test("a text to a number Google shows under a name -- the owner's own, or any sa
   for (const conv of [{ name: "You" }, { name: "Scott McCarty" }, { name: "Kim Lee" }, { name: "Kim Lee", ids: ["n1"] }]) {
     const page = await withNumber(conv);
     assert.deepEqual(await page.prepare(NUMBER), READY, conv.name);
-    assert.deepEqual([page.at, page.sent, page.started], ["n", true, 1], conv.name);
+    assert.deepEqual([page.at, page.box.textContent, page.started], ["n", "on my way", 1], conv.name);
     page.press();
     await page.run(3000);
     assert.deepEqual(page.outcomes, [[7, true, ""]], conv.name);
@@ -1018,42 +1023,38 @@ test("trying a new number again finds its words still in the box and never doubl
   assert.deepEqual([await page.prepare(NUMBER), page.pastes, page.started], [READY, undefined, undefined]);
 });
 
-test("words of his own in the box are never touched, and only one text is in flight at a time", async () => {
+test("words of his own in the box are never touched, and only one text waits at a time", async () => {
   const page = await openPage(CONVS());
   page.box.textContent = "his own draft";
   assert.match((await page.prepare({ thread_id: "messages:b", body: "hi" })).error, /unsent text typed in Google Messages; not sent/);
   assert.deepEqual([page.clicked, page.box.textContent], [[], "his own draft"]);
   page.box.textContent = "";
   page.touch(); // he was just in that tab; pressing Send in Bento is still his wish
-  page.stuckSending = true; // the first text is pressed, but its bubble never comes: it is still in flight
   assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "hi" }), READY);
   assert.match((await page.prepare({ thread_id: "messages:a", body: "second" })).error, /another text is still waiting/);
-  assert.deepEqual([page.at, page.sent], ["b", true]);
+  assert.deepEqual([page.at, page.box.textContent], ["b", "hi"]);
 });
 
 test("trying again puts the words in once more, or finds them still there after a reload, and never doubles them", async () => {
   const page = await openPage(CONVS());
   const text = { thread_id: "messages:b", body: "on my way" };
-  page.ignorePress = true; // the first press is dropped by the page
   await page.prepare(text);
-  await page.run(9 * 60000); // it waits for his own press, then gives up: not sent, words taken back out
-  page.ignorePress = false;
-  assert.deepEqual(await page.prepare(text), READY); // trying again re-places and presses
-  assert.equal(page.pastes, 2); // placed once per try, never doubled
-  await page.run(2000);
-  assert.deepEqual(page.outcomes.map(([, ok]) => ok), [false, true]);
+  await page.run(9 * 60000);
+  assert.deepEqual(await page.prepare(text), READY);
+  assert.deepEqual([page.pastes, page.box.textContent], [2, "on my way"]);
   const reloaded = await openPage(CONVS());
   reloaded.typesHimself("on my way"); // left by a copy of this script that is gone
   assert.deepEqual([await reloaded.prepare({ ...text, thread_id: "messages:a" }), reloaded.pastes], [READY, undefined]);
+  page.press();
+  await page.run(2000);
+  assert.deepEqual(page.outcomes.map(([, ok]) => ok), [false, true]);
 });
 
-test("a page that won't take the paste gets the words typed once instead, then pressed", async () => {
+test("a page that won't take the paste gets the words typed once instead", async () => {
   const page = await openPage(CONVS());
   page.noPaste = true;
   assert.deepEqual(await page.prepare({ thread_id: "messages:a", body: "hello" }), READY);
-  assert.deepEqual([page.pastes, page.sent], [undefined, true]); // typed in, not pasted, then pressed in the page
-  await page.run(2000);
-  assert.deepEqual(page.outcomes, [[7, true, ""]]);
+  assert.equal(page.box.textContent, "hello");
 });
 
 test("a just-sent text is filed once, under its real id, though the page draws a placeholder beside it", async () => {
@@ -1368,7 +1369,8 @@ test("a row whose data attribute differs from its link is still known by its lin
 test("reply: quotes the very text asked for, or offers him nothing to send", async () => {
   const page = await openPage(CONVS());
   const draft = { thread_id: "messages:a", body: "yes", reply_to_message_id: "messages:" + bubble("a", "a1") };
-  assert.deepEqual([await page.prepare(draft), page.pressedQuoting], [READY, "a1"]); // quoted a1, then pressed in the page
+  assert.deepEqual([await page.prepare(draft), page.quoting], [READY, "a1"]);
+  page.press();
   await page.run(2000);
   assert.deepEqual(page.outcomes, [[7, true, ""]]);
   page.noQuotes = true;
@@ -1382,7 +1384,8 @@ test("reply: quotes the very text asked for, or offers him nothing to send", asy
 test("a reply sent from Bento comes back with the quote Google Messages shows on it (a2945)", async () => {
   const page = await openPage(CONVS());
   const draft = { thread_id: "messages:a", body: "yes", reply_to_message_id: "messages:" + bubble("a", "a1") };
-  assert.deepEqual([await page.prepare(draft), page.pressedQuoting], [READY, "a1"]);
+  assert.deepEqual([await page.prepare(draft), page.quoting], [READY, "a1"]);
+  page.press();
   await page.run(2000);
   page.sync();
   await page.run(1000);
@@ -1670,7 +1673,7 @@ test("a text sent while the history is being read is put in only once the readin
   assert.deepEqual(await page.prepare({ thread_id: "messages:d", body: "on my way" }), READY);
   const over = walks(page).find((d) => d.done);
   assert.ok(over && over.at <= page.pastedAt, "the reading ended first");
-  assert.deepEqual([page.at, page.sent], ["d", true]);
+  assert.deepEqual([page.at, page.box.textContent], ["d", "on my way"]);
 });
 
 test("a reading that hangs holds a text for another try, and stops holding it once it is given up on", async () => {
@@ -1701,8 +1704,10 @@ test("words he left behind in another conversation come out when he is next ther
 });
 
 test("a text his phone is slow to send is waited for, not called unsent", async () => {
-  const page = Object.assign(await openPage(CONVS()), { stuckSending: true });
-  await page.prepare({ thread_id: "messages:b", body: "on my way" }); // pressed; the bubble lingers as a placeholder
+  const page = await openPage(CONVS());
+  await page.prepare({ thread_id: "messages:b", body: "on my way" });
+  page.stuckSending = true;
+  page.press();
   await page.run(60000);
   assert.deepEqual(page.outcomes, [], "still drawn as on its way");
   page.arrive();
@@ -1743,9 +1748,7 @@ test("what he types right behind Bento's words, before Bento has looked, is neve
 });
 
 test("words that won't come back out of the box are not called unsent", async () => {
-  // The page dropped the Send press (ignorePress) so the words stay; then they won't delete (stuckWords), so Bento
-  // can't prove the text never went -- it is maybe-sent, not unsent.
-  const page = Object.assign(await openPage(CONVS()), { ignorePress: true, stuckWords: true });
+  const page = Object.assign(await openPage(CONVS()), { stuckWords: true });
   assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "on my way" }), READY);
   await page.run(9 * 60000);
   assert.deepEqual([page.outcomes.length, page.outcomes[0][1], page.outcomes[0][3]], [1, false, "maybe sent"]);
@@ -1773,10 +1776,11 @@ test("a send that breaks half-way never blocks the next one", async () => {
   assert.deepEqual(await page.prepare({ thread_id: "messages:b", body: "hi" }), READY);
 });
 
-test("a page that breaks while a text is in flight is reported once, and the next text gets its turn", async () => {
-  const page = Object.assign(await openPage(CONVS()), { stuckSending: true });
-  await page.prepare({ thread_id: "messages:b", body: "hi" }); // pressed; bubble not shown yet
-  page.broken = "mws-message-wrapper"; // the page falls apart while Bento watches for it to land
+test("a page that breaks while a text waits for his press is reported once, and the next text gets its turn", async () => {
+  const page = await openPage(CONVS());
+  await page.prepare({ thread_id: "messages:b", body: "hi" });
+  page.broken = "mws-message-wrapper";
+  page.press();
   await page.run(5000);
   page.broken = "";
   assert.equal(page.outcomes.length, 1);

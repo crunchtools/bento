@@ -409,7 +409,8 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
         }
         if (m.type === "BENTO_MSGR_BACKFILL_CLAIM") { reply({ granted: sweeps }); return; }
         if (m.diag) page.diags.push(m.diag);
-        if (m.type === "BENTO_INBOX_TRUTH") page.inboxTruth.push({ threads: m.authoritative_threads, complete: m.complete, floored: m.floor !== undefined });
+        if (m.type === "BENTO_INBOX_TRUTH") page.inboxTruth.push({ threads: m.authoritative_threads, complete: m.complete, floored: m.floor !== undefined,
+          observed_at: m.observed_at, view: m.view, postedAt: page.now });
         if (m.request_classes) page.requestsRead.push([{ ...m.request_classes }, m.complete]);
         if (m.type === "BENTO_BATCH") page.batched.push(...m.messages);
         if (reply) reply({ ok: true, stored: (m.messages || []).length });
@@ -925,6 +926,19 @@ test("sweep: a small COMPLETE Chats walk still posts the authoritative inbox tru
   const truth = page.inboxTruth.find((t) => t.complete);
   assert.ok(truth, "a complete small walk posted the authoritative inbox truth");
   assert.deepEqual([...truth.threads].sort(), ["41", "42", "43"]);
+});
+
+test("sweep: the Chats walk stamps observed_at at the walk's START, view 'inbox' (a2985)", async () => {
+  // The scrolling enumeration takes many seconds; its inbox-truth must carry WHEN the walk began, so the
+  // server ages it from the start and a chat the user touched mid-walk is not overwritten by the stale read.
+  const page = openPage({ sweeps: true });
+  await page.run(80000);
+  const truth = page.inboxTruth.find((t) => t.complete);
+  assert.ok(truth, "the complete walk posted its truth");
+  assert.match(truth.observed_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(truth.view, "inbox"); // it scrolls the real Chats grid
+  // observed_at is the START: strictly before the moment the post fired, not re-stamped at the walk's end.
+  assert.ok(new Date(truth.observed_at).getTime() < truth.postedAt, "observed_at is the walk's start, not its end");
 });
 
 test("read and unread: press Messenger's own item, and leave a chat already in that state alone", async () => {

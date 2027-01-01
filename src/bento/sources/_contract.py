@@ -126,7 +126,6 @@ class Placement:
     client_floor: bool = False  # a removal is bounded by a floor the client sends (the chat sources, Slack)
     server_view_membership: bool = False  # ingest infers inbox membership from the rendered view (Gmail)
     server_view_restore: bool = False  # the source's own inbox view can vouch-restore a stranded thread (Gmail)
-    repush_unapplied: bool = False  # a complete read still listing a Bento-archived thread re-queues it (Gmail)
     #: ``inbox_reason`` the authoritative sweep stamps when its walk brings a thread back / sweeps it out.
     #: Meaningful only when ``authoritative_sweep`` is set; the other sources stamp through ``set_inbox_truth``.
     bring_back_reason: str = ""

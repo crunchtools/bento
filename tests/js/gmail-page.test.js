@@ -143,7 +143,8 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   const accountButton = { getAttribute: (name) => (name === "aria-label" ? "Google Account: Me (" + account + ")" : null) };
   context.Bento = {
     bgTick: () => new Promise((resolve) => setTimeout(resolve, 1)),
-    MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
+    MAX_ROWS: 200, observedAt: (ms) => new Date(typeof ms === "number" ? ms : Date.now()).toISOString(),
+    attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
     q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject }
       : account && root === document && /Google Account/.test(selector) ? accountButton : null),
     start(_source, scrape, enrich) { page.scrape = () => plain(scrape().messages); page.enrich = async (rows) => { await enrich(rows); return rows; }; },
@@ -328,6 +329,9 @@ test("a suspected reminder is confirmed only by Gmail's reminder label", async (
   const find = (query, m) => (query.startsWith("label:^t_r ") ? m.labels.includes("^t_r") : !m.labels.includes("^excl"));
   const page = gmailPage({ mail: conversation(""), find });
   const found = await page.ask({ type: "BENTO_READ_MESSAGES", ids: [M1], reminders: [REMINDER, M1] });
+  // The walk carries its own start as observed_at (a2985); check it is a stamp, then drop it for the rest.
+  assert.match(found.observed_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  delete found.observed_at;
   assert.deepEqual(found, { ok: true, folders: { [M1]: [] }, reminders: [REMINDER] });
 });
 
@@ -342,7 +346,10 @@ const byMinute = (query, m) => {
 const filed = (hex, ...labels) => ({ thread: T, hex, labels, ts: filedAt(hex) });
 const findGone = async (gmail, draft = false) => {
   const page = gmailPage({ find: byMinute, ...gmail });
-  return page.ask({ type: "BENTO_FIND_GONE", suspects: [{ id: GHOST, thread: T, draft }] });
+  const r = await page.ask({ type: "BENTO_FIND_GONE", suspects: [{ id: GHOST, thread: T, draft }] });
+  // The walk stamps its start as observed_at (a2985); these cases assert the gone/here outcome, so drop it.
+  delete r.observed_at;
+  return r;
 };
 
 test("a message is gone only when Gmail shows its conversation without it", async () => {

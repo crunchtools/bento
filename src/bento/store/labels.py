@@ -23,6 +23,7 @@ from ._constants import (
     recent_ts,
 )
 from ._rows import LabelRow, SourceLabel, ThreadRow
+from .intents import LABELLING, PLACING, read_began
 
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
@@ -566,7 +567,9 @@ class LabelsMixin(_Base):
             parent_id = leaf_id
         return leaf_id
 
-    def sync_message_source_labels(self, message_id: str, source: str, source_label_ids: list[str]) -> None:
+    def sync_message_source_labels(
+        self, message_id: str, source: str, source_label_ids: list[str], observed_at: str | None = None
+    ) -> None:
         """Set the SOURCE-derived labels for one message: replace only the message's labels
         that are linked to THIS source, leaving manual Bento labels and other sources'
         labels untouched. An empty ``source_label_ids`` clears this source's labels.
@@ -576,14 +579,11 @@ class LabelsMixin(_Base):
         own authoritative sweeps (category-truth and the folder sweep). Without this guard the All-Mail
         label sweep -- which scrapes rows whose chips omit the category -- would wipe category links.
 
-        A thread whose labels Bento itself is changing, or just changed, is left alone: the row may have been drawn
-        before the change (a2821)."""
+        A thread with a label change of Bento's own that this read, begun at ``observed_at``, can't have taken in is
+        left alone (a2821; see ``intents``)."""
         reserved = tuple(RESERVED_LABEL_PATHS)
         reserved_ph = ",".join("?" for _ in reserved)
         with self._tx():
-            row = self._conn.execute("SELECT thread_id FROM messages WHERE message_id = ?", (message_id,)).fetchone()
-            if row is not None and self._thread_mid_change_locked(str(row["thread_id"]), "relabel", "delabel"):
-                return
             have = {
                 int(row["label_id"])
                 for row in self._conn.execute(
@@ -606,8 +606,13 @@ class LabelsMixin(_Base):
                     (source, source_label_id, message_id, *reserved),
                 )
             }
+            began = read_began(observed_at)
             if want == have:
+                self._confirm_labels_locked(began, {message_id})
                 return  # every read lands here for a label nobody touched: write nothing, log nothing
+            row = self._conn.execute("SELECT thread_id FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+            if row is not None and self._thread_held_locked(str(row["thread_id"]), began, *LABELLING):
+                return
             self._conn.because("ingest")
             self._conn.executemany(
                 "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
@@ -619,7 +624,7 @@ class LabelsMixin(_Base):
             )
 
     def set_gmail_folders(
-        self, account: str, folders: dict[str, list[str]], floor: str | None = None
+        self, account: str, folders: dict[str, list[str]], floor: str | None = None, observed_at: str | None = None
     ) -> tuple[int, list[str]]:
         """Put ``account``'s mail in the Spam, Trash and Sent folders Gmail has it in. ``folders`` maps a
         Gmail message id (hex) to the folders its own labels put it in, for every message a full read
@@ -628,21 +633,25 @@ class LabelsMixin(_Base):
         so each folder got the previous one's mail (drafts under Spam, spam under Trash) and nothing
         ever put it right (a2821).
 
-        A thread with an action of Bento's own in flight, or finished in the last 10 minutes, is skipped:
-        Gmail's read may predate it. Mail from the account's own address stays in Sent (see
-        label_own_mail_sent). Returns how many labels changed, and up to GMAIL_FOLDER_CHECK_MAX message
-        ids filed as Sent but written by someone else that this read didn't cover, to look up. Only ones
-        newer than ``floor``, the sync window: the read lists all sent mail in it, so each is settled by
-        one lookup, while older mail from another of Scott's addresses would be asked about forever."""
+        A thread Scott moved in Bento is skipped until Gmail confirms it (see ``intents``): a read begun at
+        ``observed_at`` that has it in Trash or Spam confirms a delete or a spam report. Mail from the account's own
+        address stays in Sent (see label_own_mail_sent). Returns how many labels changed, and up to
+        GMAIL_FOLDER_CHECK_MAX message ids filed as Sent but written by someone else that this read didn't cover, to
+        look up. Only ones newer than ``floor``, the sync window: the read lists all sent mail in it, so each is
+        settled by one lookup, while older mail from another of Scott's addresses would be asked about forever."""
         with self._tx():
             label_ids = {path: self._label_id_locked(path) for path in GMAIL_FOLDER_LABELS}
-            busy = self._mid_change_locked()
             stored = self._conn.execute(
                 "SELECT message_id, thread_id, LOWER(from_address) = LOWER(account) AS own,"  # noqa: S608 -- recent_ts() is a fixed column/prefix fragment; every value is bound as a ? parameter
                 f" {recent_ts()} >= ? AS in_window FROM messages"
                 " WHERE account = ? AND source = 'gmail'",
                 (floor or "", account),
             ).fetchall()
+            began = read_began(observed_at)
+            for path, action in (("Trash", "trash"), ("Spam", "spam")):
+                shown = {str(r["thread_id"]) for r in stored if path in folders.get(str(r["message_id"])[6:], ())}
+                self._confirm_locked(began, (action,), shown)
+            busy = self._held_locked(began, *PLACING)
             changed = 0
             to_check: list[str] = []
             for path, label_id in label_ids.items():

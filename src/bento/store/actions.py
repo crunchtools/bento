@@ -22,9 +22,7 @@ from bento.models import (
 from bento.sources import KNOWN_SOURCES, SOURCES
 
 from ._constants import (
-    _ACTIONS_IN_FLIGHT,
     _GMAIL_USER_LABEL_ID,
-    _THREAD_ACTIONS_IN_FLIGHT,
     ACTION_LABEL_PATHS,
     ACTION_MAX_ATTEMPTS,
     ACTION_MAX_RETRIES,
@@ -38,6 +36,7 @@ from ._constants import (
 )
 from ._rows import _CHAT_SOURCES, _action_retry_backoff, failure_counts, slack_conv_from_permalink
 from .gmail_drafts import new_gmail_id
+from .intents import LABELLING, MARKING, PLACING, read_began, site_can_confirm
 
 #: The error of a try the extension never reported on, and of a Messages mirror probe that clicked nothing.
 _NO_REPORT = "no report from the extension"
@@ -150,26 +149,11 @@ class ActionsMixin(_Base):
 
     #: The actions that decide the same thing about a conversation, whatever its source.
     _MATTERS: tuple[tuple[str, ...], ...] = (
-        ("archive", "unarchive", "trash", "delete", "spam"),
-        ("read", "unread"),
+        PLACING,
+        MARKING,
         ("star", "unstar"),
         ("mute", "unmute"),
     )
-
-    def _mid_change_locked(self, *actions: str, landed: bool = True) -> set[str]:
-        """The threads Bento is changing with one of these ``actions`` (any, when none is named), or did in the last
-        10 minutes. What a site showed may have been read before the change, so everything that stores what a site
-        showed asks here first and leaves these alone; a later read settles them. ``landed`` is false for the chat
-        pages, which redraw at once: when a change is there, what they show counts again. The caller holds the
-        lock."""
-        rows = self._conn.execute(_ACTIONS_IN_FLIGHT, (json.dumps(actions),))
-        return {str(row["thread_id"]) for row in rows if landed or str(row["state"]) != "done"}
-
-    def _thread_mid_change_locked(self, thread_id: str, *actions: str, landed: bool = True) -> bool:
-        """Whether ``_mid_change_locked`` would name this one thread, without going through all the others: for what
-        is asked row by row. The caller holds the lock."""
-        rows = self._conn.execute(_THREAD_ACTIONS_IN_FLIGHT, (json.dumps(actions), thread_id))
-        return any(landed or str(row["state"]) != "done" for row in rows)
 
     def _same_matter_locked(self, action: str, thread_id: str, after: int = 0) -> list[sqlite3.Row]:
         """The actions on the chat that settle the same thing as ``action`` and still count (waiting, on their way or
@@ -1420,14 +1404,16 @@ class ActionsMixin(_Base):
             self._conn.execute("DELETE FROM _drafts_truth")
         return (added, removed)
 
-    def apply_gmail_user_labels(self, account: str, labels_by_message: dict[str, list[str]]) -> int:
+    def apply_gmail_user_labels(
+        self, account: str, labels_by_message: dict[str, list[str]], observed_at: str | None = None
+    ) -> int:
         """Gmail's labels flowing back into Bento. ``labels_by_message`` maps a Gmail message id to
         the user-label ids ('^x_N') Gmail has on it, from a full inbox read. Each id with a known
         mapping for this account (label_sources.gmail_label_id) is a Bento label Gmail owns here: the
         message gains the ones Gmail has and loses the ones it no longer has. A label with no known
         id, a Bento-only label, and system folders/categories are never touched. A thread with a
-        label change of Bento's own still in flight (a relabel or delabel queued, sent, or done in the
-        last 10 minutes) is skipped, since Gmail's read may predate it. While the @-label mirror is off
+        label change of Bento's own that Gmail hasn't confirmed is skipped (see ``intents``); a read begun at
+        ``observed_at`` that shows each message it changed as Bento has it confirms it. While the @-label mirror is off
         or in dry run, the four @-triage labels are left alone too: Gmail still carries the ones Bento's
         filing rule stripped, and that rule wins until Scott turns the mirror live. Queues nothing: this
         is Gmail's truth, not a change to mirror. Returns how many labels were added or removed."""
@@ -1446,14 +1432,16 @@ class ActionsMixin(_Base):
                 if str(row["path"]) not in skipped_paths
             }
             owned = set(mapping.values())
-            in_flight = self._mid_change_locked("relabel", "delabel")
+            began = read_began(observed_at)
             changed = 0
+            differing: dict[str, tuple[str, set[int], set[int]]] = {}
+            agreeing: set[str] = set()
             for message_id, gmail_ids in labels_by_message.items():
                 row = self._conn.execute(
                     "SELECT thread_id FROM messages WHERE message_id = ? AND account = ? AND source = 'gmail'",
                     (message_id, account),
                 ).fetchone()
-                if row is None or str(row["thread_id"]) in in_flight:
+                if row is None:
                     continue
                 want = {mapping[g] for g in gmail_ids if g in mapping}
                 have = owned & {
@@ -1463,6 +1451,13 @@ class ActionsMixin(_Base):
                     )
                 }
                 if want == have:
+                    agreeing.add(message_id)
+                else:
+                    differing[message_id] = (str(row["thread_id"]), want, have)
+            self._confirm_labels_locked(began, agreeing)
+            held = self._held_locked(began, *LABELLING)
+            for message_id, (thread_id, want, have) in differing.items():
+                if thread_id in held:
                     continue
                 self._conn.because("label read")
                 self._conn.executemany(
@@ -1734,11 +1729,16 @@ class ActionsMixin(_Base):
             if state == "failed":
                 self._conn.because(f"rollback of action {action_id}")
                 self._rollback_locked(undo)
+            # What the site hasn't applied, or can't show, leaves no read to wait for.
+            waits = ok and not error and site_can_confirm(str(row["action"]), str(row["thread_id"]))
             # A refusal (or success) clears any transient backoff: the action is acted on now.
             self._conn.execute(
-                "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ? WHERE id = ?",
-                (state, result, attempts, now, action_id),
+                "UPDATE actions SET state = ?, result = ?, attempts = ?, retry_after = '', updated_at = ?,"
+                " landed_at = ?, settled_at = ? WHERE id = ?",
+                (state, result, attempts, now, now if ok else "", now if ok and not waits else "", action_id),
             )
+            if ok:
+                self._settle_replaced_locked(action_id, row, now)
         return {
             "id": action_id,
             "state": state,
@@ -1746,6 +1746,16 @@ class ActionsMixin(_Base):
             "thread_id": str(row["thread_id"]),
             "due": "",
         }
+
+    def _settle_replaced_locked(self, action_id: int, row: sqlite3.Row, now: str) -> None:
+        """Settle the older actions on the same matter now that this one has landed: what the site shows from here on
+        is about this one. The caller holds the lock."""
+        matter = next((verbs for verbs in self._MATTERS if str(row["action"]) in verbs), ())
+        self._conn.execute(
+            "UPDATE actions SET settled_at = ? WHERE thread_id = ? AND id < ? AND state = 'done' AND settled_at = ''"
+            " AND action IN (SELECT value FROM json_each(?))",
+            (now, str(row["thread_id"]), action_id, json.dumps(matter)),
+        )
 
     def hold_action_not_ready(
         self,

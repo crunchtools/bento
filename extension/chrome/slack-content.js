@@ -476,9 +476,12 @@ function bentoSlackMediaId(sourceMessageId, index) {
   // incomplete read is still sent so the server can see (and skip) it. Never throws.
   function sendSlackSidebarUnread() {
     try {
+      // observed_at: when this read STARTED, taken before the sidebar scrape whose state we post, never at
+      // send time (a2985). The sidebar read is a single DOM pass, so its start is right before the scrape.
+      var observedAt = Bento.observedAt(Date.now());
       var s = scrapeSlackSidebar();
       chrome.runtime.sendMessage(
-        { type: "BENTO_SLACK_UNREAD", rows: s.rows, complete: s.complete },
+        { type: "BENTO_SLACK_UNREAD", rows: s.rows, complete: s.complete, observed_at: observedAt },
         function () { void chrome.runtime.lastError; }
       );
     } catch (e) {

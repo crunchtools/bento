@@ -1365,20 +1365,29 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     );
   }
 
-  function postInboxTruth(ids, complete, removals, floor) {
+  function postInboxTruth(ids, complete, removals, floor, observedAt) {
     var payload = {
       type: "BENTO_INBOX_TRUTH",
       account: MESSAGES_ACCOUNT,
       source: "messages",
       ids: ids,
       complete: complete,
-      removals: removals
+      removals: removals,
+      // observed_at: when this list read STARTED (a2985); the worker forwards it and adds sent_at.
+      observed_at: observedAt,
+      // The Google Messages scrape only ever reads the one conversation list, which is the inbox -- there is
+      // no archived/requests list view this script lands on -- so the read's view is always "inbox" (a2985).
+      view: "inbox"
     };
     if (floor !== null && floor !== undefined) payload.floor = floor;
     chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
   }
 
   function scrapeMessages() {
+    // A tab Google switched off draws the list as it was then, so a read of it now would pass for news (a2985).
+    if (switchedOff()) return { account: MESSAGES_ACCOUNT, account_name: MESSAGES_ACCOUNT_NAME, messages: [] };
+    // observed_at: this list read's start, before the first DOM query whose rows go in the posts (a2985).
+    var observedAt = Bento.observedAt(Date.now());
     var messages = [];
     var inboxIds = [];
     var listMeta = [];
@@ -1404,7 +1413,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
       // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
       // oldest drawn rows (which sit at or below the removal floor) ever enter the inbox.
-      postInboxTruth(inboxIds, false, false, null);
+      postInboxTruth(inboxIds, false, false, null, observedAt);
       // (2) Removal pass, only when the drawn list is a trustworthy recency-ordered, fully-drawn top:
       // sweep out conversations NEWER than the floor that are gone from the list (deleted or archived in
       // Messages). The floor is the oldest UNPINNED drawn row rounded up; a null floor means the list
@@ -1412,7 +1421,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       // parseable time) -- skip removal so a virtualised or partly drawn list never archives a
       // conversation that is still there. A pinned conversation is always drawn, so always in inboxIds,
       // so the server never removes it even when the pass fires.
-      if (removal.floor !== null) postInboxTruth(inboxIds, true, true, removal.floor);
+      if (removal.floor !== null) postInboxTruth(inboxIds, true, true, removal.floor, observedAt);
     }
     return {
       account: MESSAGES_ACCOUNT,
@@ -1814,6 +1823,14 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // list is a link holding its latest text, and a text saying "use here" must not make the live tab look dead.
   var MESSAGES_NOTICE_BTN_SEL = "mat-dialog-container mws-dialog button[data-e2e-action-button-confirm]";
   var MESSAGES_USE_HERE_RE = /^use here$/i;
+  // A page this can't be read from counts as live: work as before.
+  function switchedOff() {
+    try {
+      return Array.prototype.some.call(document.querySelectorAll(MESSAGES_NOTICE_BTN_SEL), function (button) {
+        return MESSAGES_USE_HERE_RE.test(attr(button, "aria-label") || text(button));
+      });
+    } catch (e) { void e; return false; }
+  }
 
   // Tell the worker whether this tab holds an unsent text of Scott's, so a decision to revive a sleeping tab can
   // spare his draft: reviving reloads the tab, which throws a half-typed message away, and once Chrome has
@@ -1836,13 +1853,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     // whether the tab holds an unsent text (``unsent``), its check-in report of the flag above. A detection that
     // throws falls back to active:true/unsent:false -- work as before -- and the ping always answers.
     if (message.type === "BENTO_PING") {
-      var active = true;
-      try {
-        active = !Array.prototype.some.call(document.querySelectorAll(MESSAGES_NOTICE_BTN_SEL), function (button) {
-          return MESSAGES_USE_HERE_RE.test(attr(button, "aria-label") || text(button));
-        });
-      } catch (e) { void e; }
-      try { sendResponse({ ok: true, source: MESSAGES_ACCOUNT, active: active, unsent: messagesUnsentNow() }); } catch (e) { void e; }
+      try { sendResponse({ ok: true, source: MESSAGES_ACCOUNT, active: !switchedOff(), unsent: messagesUnsentNow() }); } catch (e) { void e; }
       return true;
     }
     if (message.type !== "BENTO_APPLY_ACTIONS") return undefined;
@@ -2316,16 +2327,28 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
 
-  // Run ``look`` and report {found, drawn}: what it resolved, and whether Chrome was drawing the tab throughout.
-  // Bento never forces the tab to draw (a2999: no debugger attach) -- a covered tab loads no older conversations or
-  // texts, so a "nothing more" result from a look that wasn't drawn the whole way is not to be trusted, and the
-  // caller turns it into "unsure". A tab not drawn at the start wasn't drawn throughout, whatever happened since.
+  // Run ``look`` with Chrome drawing the tab, by the worker's help when it isn't. Resolves {found, drawn}: what it
+  // resolved, and whether the tab was being drawn to the end.
   function whileDrawn(look) {
-    return drawing().then(function (atStart) {
+    var drawn;
+    return drawing().then(function (now) {
+      drawn = now;
+      return drawn ? false : askWorker({ type: "BENTO_DRAW_MESSAGES", on: true });
+    }).then(function (helped) {
+      // Answered only once Chrome's debugger is off the tab again: pressing Send needs it next. A tab nobody drew at
+      // the start wasn't drawn throughout, even if he has brought it forward since.
+      function off() { return helped ? askWorker({ type: "BENTO_DRAW_MESSAGES", on: false }) : drawn ? drawing() : Promise.resolve(false); }
       return look().then(function (found) {
-        return drawing().then(function (atEnd) { return { found: found, drawn: atStart === true && atEnd === true }; });
+        return off().then(function (lasted) { return { found: found, drawn: lasted === true }; });
+      }, function (err) {
+        return off().then(function () { throw err; });
       });
     });
+  }
+
+  // The worker's answer, or undefined when it has gone away.
+  function askWorker(message) {
+    return Promise.resolve(chrome.runtime.sendMessage(message)).catch(function (err) { void err; });
   }
 
   // A list left scrolled down hides the newest conversations from the scrape.
@@ -2574,10 +2597,9 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     if (message && message.type === "BENTO_LOOK_MESSAGES") Bento.syncNow();
   });
 
-  // --- Put a text Scott wrote in Bento into the message box, then press Send, all in the page ---
-  // This content script places the words, presses Send in the page itself, and watches what becomes of them. No
-  // debugger attach anywhere (a2999): the enabled Send button is clicked, and Enter is pressed in the box as a
-  // fall-back, the way the other drivers send. If neither takes, the tab is brought forward for Scott's own press.
+  // --- Put a text Scott wrote in Bento into the message box, then let the background press Send ---
+  // Google Messages takes Send only from a trusted pointer (a2819). This content script places the words and
+  // watches what becomes of them; the background does the one trusted click, over chrome.debugger (a2877).
   var SEND_TAKEN_MS = 3 * 1000;        // how long the page gets to take the words in
   var SEND_CONFIRM_MS = 15 * 1000;     // from the box emptying to the text showing up in the conversation
   var SEND_WAIT_MS = 6 * 60 * 1000;    // how long Bento waits for his press; the server gives up at ten minutes
@@ -2760,27 +2782,16 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return true; // answers once the reaction is confirmed or refused
   });
 
-  // Press Send in the open conversation, in the page's own way (a2999): click the one enabled, visible Send button
-  // (the same one checks() counts and ready() has just proven there is), and if the words are still in the box a
-  // moment later, press Enter in it too (some builds send only on the key). Resolves whether a press was delivered;
-  // awaitPress is what finally says whether it went out. Enter only fires when the click plainly didn't take -- the
-  // words sitting there unchanged -- so it can't send the same text twice.
-  function pressSend(body) {
+  // The one enabled, visible Send button's viewport centre, in CSS pixels, for the background's trusted click
+  // (a2877), or null if it isn't there. The same button checks() counts; ready() has just proven there is one.
+  function sendButtonPoint() {
     var button = Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-send-text-button]"), function (b) {
       return !b.disabled && b.offsetParent !== null;
     })[0];
-    if (!button) return Promise.resolve(false);
-    button.click();
-    return waitFor(function () { return letters(text(composerEl())) !== letters(body); }, SEND_TAKEN_MS).then(function (gone) {
-      if (gone) return true; // the box emptied: the click took
-      var box = composerEl();
-      if (!box || !takeFocus(box)) return true; // pressed the button; leave the rest to awaitPress
-      var enter = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
-      box.dispatchEvent(new KeyboardEvent("keydown", enter));
-      box.dispatchEvent(new KeyboardEvent("keypress", enter));
-      box.dispatchEvent(new KeyboardEvent("keyup", enter));
-      return true;
-    });
+    if (!button || typeof button.getBoundingClientRect !== "function") return null;
+    var r = button.getBoundingClientRect();
+    if (!r || !r.width || !r.height) return null;
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }
 
   // Resolves {ok, error}: ok once the words sit in the right conversation's box, with the Send button's point for
@@ -2932,14 +2943,11 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         : starting ? startWith() : reach();
       return there.then(fill).finally(function () { applying--; });
     }).then(function (reply) {
-      if (!reply.ok) return reply;
-      // Watch first (awaitPress records what is on screen now), then press Send in the page itself. ``pressed`` rides
-      // back so the worker can bring the tab forward for his own press when the page wouldn't take ours.
-      awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
-      return pressSend(body).then(function (pressed) {
-        reply.pressed = pressed;
-        return reply;
-      });
+      if (reply.ok) {
+        reply.send = sendButtonPoint(); // where the background clicks Send: the box is ready and the button enabled
+        awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
+      }
+      return reply;
     }).catch(function (err) {
       return no(err.words || (err.code === "RowNotDrawn" ? "the conversation list keeps moving in Google Messages"
         : "Google Messages didn't respond as expected"));
@@ -2952,8 +2960,8 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
 
-  // The words are in the box and Send is about to be pressed in the page (a2999; a press that won't take falls back to
-  // his own). Watch, touching nothing, and tell Bento once: sent, when the text shows up in the conversation; otherwise
+  // The words are in the box and the background is about to click Send (a2877; a stuck click falls back to his own
+  // press). Watch, touching nothing, and tell Bento once: sent, when the text shows up in the conversation; otherwise
   // why not, with Bento's words taken back out of the box. ``maybe_sent`` goes along whenever it may have gone out:
   // only the words still sitting there untouched prove it didn't.
   // ``turn`` is the send's own, kept from the prepare, so the server can tell this late report from a newer try.

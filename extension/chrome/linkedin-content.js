@@ -1423,9 +1423,13 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   // Add-only inbox-truth: post the conversation ids seen so each appears in Bento's inbox. NEVER a removal
   // pass: the list comes a page at a time, so an id absent from it may simply not have been asked for. One leaves the
   // inbox only by ``places``, when LinkedIn itself says it is archived.
-  function postInboxTruth(ids, places) {
+  function postInboxTruth(ids, places, observedAt) {
     chrome.runtime.sendMessage(
-      { type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin", ids: ids, places: places, complete: false, removals: false },
+      // view "inbox": this reads LinkedIn's own messaging list; a conversation's archived/spam placement
+      // rides in ``places`` rather than being a separate folder the read navigated to (a2985). observed_at is
+      // the read's start; the worker forwards it and adds sent_at.
+      { type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin", ids: ids, places: places,
+        complete: false, removals: false, observed_at: observedAt, view: "inbox" },
       function () { void chrome.runtime.lastError; }
     );
   }
@@ -1436,10 +1440,12 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   // since the walk cannot prove it reached LinkedIn's bottom (``complete`` is always false). It MUST be a SEPARATE
   // message from postInboxTruth: the server returns early on an authoritative_threads post, so this carries NO
   // ids/places or they would skip the id-membership and places passes.
-  function postAuthoritativeThreads(convIds, complete, floor) {
+  function postAuthoritativeThreads(convIds, complete, floor, observedAt) {
     var payload = {
       type: "BENTO_INBOX_TRUTH", account: LINKEDIN_ACCOUNT, source: "linkedin",
-      authoritative_threads: convIds, complete: complete
+      authoritative_threads: convIds, complete: complete,
+      // Same read as postInboxTruth above: the inbox list, stamped with the read's start (a2985).
+      observed_at: observedAt, view: "inbox"
     };
     if (floor !== null) payload.floor = floor;
     chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
@@ -1451,6 +1457,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
 
   // One batch: a row per conversation, and every message still held (common.js sends only what changed).
   function scrapeLinkedin() {
+    // observed_at: this read's start, before we read the page's loaded conversation data (a2985).
+    var observedAt = Bento.observedAt(Date.now());
     liPhotoRefsByUrn = {}; // rebuilt from the open conversation each pass; readBubbles fills it (S14)
     liPhotoRefs = {};
     liPhotosSkipped = 0;
@@ -1485,7 +1493,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     }));
     var inboxIds = bentoLiInboxIds(convs, openConvId());
     var places = bentoLiPlaceNews(convs, placesTold);
-    if (inboxIds.length || Object.keys(places).length) postInboxTruth(inboxIds, places);
+    if (inboxIds.length || Object.keys(places).length) postInboxTruth(inboxIds, places, observedAt);
     // Authoritative placement sweep (a2892), a SEPARATE post from the id-membership one above. The list accrues
     // from observed payloads and this read cannot prove it reached LinkedIn's bottom, so complete is always false
     // and the floor keeps the partial read safe (it sweeps only within the drawn span).
@@ -1493,7 +1501,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     var removalFloor = bentoLiRemovalFloor(convs);
     var sweepComplete = false;
     if (bentoLiShouldSweep(sweepIds, sweepComplete, removalFloor)) {
-      postAuthoritativeThreads(sweepIds, sweepComplete, removalFloor);
+      postAuthoritativeThreads(sweepIds, sweepComplete, removalFloor, observedAt);
     }
     // Re-key this pass's attachment images from event urn to source_message_id (set on each record in the
     // loop above), the shape Bento.enrichPhotos reads; a record with no row this pass simply has no smid. A picture

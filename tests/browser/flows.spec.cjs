@@ -391,6 +391,64 @@ test("flow 6: selecting several rows and bulk-archiving removes them, and one Un
   expect(await total(page)).toBe(t0);
 });
 
+// WCAG contrast of each visible piece of a row, against the background actually painted behind it
+// (every ancestor's background, composited). Returns [{ what, ratio }].
+const rowContrast = (row) =>
+  row.evaluate((li) => {
+    const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 })
+      .getContext("2d", { willReadFrequently: true });
+    const paint = (colors) => {
+      ctx.clearRect(0, 0, 1, 1);
+      for (const c of colors) { ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); }
+      return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+    };
+    const luminance = (rgb) => {
+      const [r, g, b] = rgb.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const parts = li.querySelectorAll(
+      ".bento-thread__names, .bento-thread__count, .bento-thread__subject, .bento-thread__sep, " +
+      ".bento-thread__snippet, .bento-thread__actions .bento-rowaction svg");
+    return Array.from(parts).filter((p) => p.getClientRects().length).map((p) => {
+      const behind = ["#fff"];
+      const layers = [];
+      for (let n = p; n; n = n.parentElement) layers.unshift(getComputedStyle(n).backgroundColor);
+      behind.push(...layers);
+      const [hi, lo] = [luminance(paint([...behind, getComputedStyle(p).color])), luminance(paint(behind))]
+        .sort((a, b) => b - a);
+      return { what: p.getAttribute("class"), ratio: (hi + 0.05) / (lo + 0.05) };
+    });
+  });
+
+for (const theme of ["light", "dark"]) {
+  test(`flow 6c: a ticked row under the pointer is readable in ${theme} mode`, async ({ page }) => {
+    await page.addInitScript((t) => localStorage.setItem("bento-theme", t), theme);
+    await openList(page);
+    expect(await page.evaluate(() => document.documentElement.classList.contains("pf-v6-theme-dark")))
+      .toBe(theme === "dark");
+    for (const state of ["is-unread", "is-read"]) {
+      const row = page.locator(`li.bento-thread.${state}`).first();
+      const plain = await row.evaluate((li) => getComputedStyle(li).backgroundColor);
+      await row.locator(".bento-thread__cb").click();
+      // A background sync can redraw the list, and a fresh row is not :hover until the pointer moves:
+      // point at whichever row is on screen now, and retry until one measurement is of a ticked, hovered row.
+      let parts;
+      await expect(async () => {
+        await row.hover();
+        parts = await rowContrast(row);
+        expect(parts.map((p) => p.what)).toEqual(expect.arrayContaining(
+          ["bento-thread__names", "bento-thread__subject", "bento-svg"].map((c) => expect.stringContaining(c))));
+        const now = await row.evaluate((li) => ({
+          tickedAndHovered: li.matches(".is-selected:hover"), background: getComputedStyle(li).backgroundColor,
+        }));
+        expect(now.tickedAndHovered).toBe(true);
+        expect(now.background, "a ticked row looks different from an unticked one").not.toBe(plain);
+      }).toPass({ timeout: 20_000 });
+      expect(parts.filter((p) => p.ratio < 4.5), `${state} row, below WCAG AA`).toEqual([]);
+    }
+  });
+}
+
 test("flow 6b: the list's More button is greyed and says why", async ({ page }) => {
   await openList(page);
   const more = page.locator(".bento-listbar__left").getByRole("button", { name: /^More/ });

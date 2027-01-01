@@ -150,7 +150,6 @@ def test_a_late_archive_is_not_sent_again_over_new_mail(store: Store) -> None:
     _arrives(store, new)
     _gmail_lists(store, old, new, full=True)
     assert _in_inbox(store) == {new}
-    assert store.repush_unapplied(_ME, {f"gmail:{old}", f"gmail:{new}"}, _FLOOR) == (0, 0)
     assert store.pending_actions(_ME) == []
 
 

@@ -1359,6 +1359,19 @@ function bentoMsgrReactionItem(menu, emoji) {
     return out;
   }
 
+  // What the list column is actually showing at the moment of a read, for the inbox-truth ``view`` (a2985):
+  // "search" when search results have taken the chat list's place, "requests"/"archived" when the tab is
+  // stranded on (or walking) those full-navigation views, else "inbox" -- the real Chats list. Composes the
+  // detectors the rest of the file already uses (searchResultsShown and the /requests//archived/ pathname
+  // checks); it invents no new DOM heuristic. So the server can tell a genuine inbox read from one taken while
+  // the same column was showing something else, and never let the latter overwrite inbox membership.
+  function listViewState() {
+    if (location.pathname.indexOf("/requests") === 0) return "requests";
+    if (location.pathname.indexOf("/archived") === 0) return "archived";
+    if (searchResultsShown()) return "search";
+    return "inbox";
+  }
+
   // The conversation-list ROW element for a link: its nearest role=row/gridcell/listitem ancestor,
   // else the link itself. The row scopes the name, snippet, time, unread and group reads.
   function rowOf(link) {
@@ -1835,14 +1848,18 @@ function bentoMsgrReactionItem(menu, emoji) {
     );
   }
 
-  function postInboxTruth(ids, complete, removals, floor) {
+  function postInboxTruth(ids, complete, removals, floor, observedAt, view) {
     var payload = {
       type: "BENTO_INBOX_TRUTH",
       account: MESSENGER_ACCOUNT,
       source: "messenger",
       ids: ids,
       complete: complete,
-      removals: removals
+      removals: removals,
+      // observed_at: when this scrape read the list (a2985), set by the caller at the scrape's start; view:
+      // what the list column was showing then (listViewState). The worker forwards both and adds sent_at.
+      observed_at: observedAt,
+      view: view
     };
     if (floor !== null && floor !== undefined) payload.floor = floor;
     chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
@@ -1990,6 +2007,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   });
 
   function scrapeMessenger() {
+    // observed_at for this pass's inbox-truth posts: when the scrape STARTED, before the first list read
+    // below, not when it posts (a2985). scrapeMessenger is one synchronous snapshot, so its start is here.
+    var observedAt = Bento.observedAt(Date.now());
+    var view = listViewState();
     var messages = [];
     var inboxIds = [];
     var listMeta = [];
@@ -2048,7 +2069,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       // (1) Add-only membership, always: post the conversation ids seen so each appears in Bento's
       // inbox. This pass NEVER removes, so it can only surface conversations -- it is the sole way the
       // oldest drawn rows (which sit at or below the removal floor) ever enter the inbox.
-      postInboxTruth(inboxIds, false, false, null);
+      postInboxTruth(inboxIds, false, false, null, observedAt, view);
       // (2) Removal pass, only when the drawn list is a trustworthy recency-ordered, fully-drawn top:
       // sweep out conversations NEWER than the floor that are gone from the list (deleted or archived
       // in Messenger). The floor is the oldest UNPINNED drawn row rounded up; a null floor means the
@@ -2057,7 +2078,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       // drawn, so always in inboxIds, so the server never removes it even when the pass fires. And NEVER
       // during a backfill sweep: it scrolls the virtualized list, recycling the newest rows out of the
       // DOM mid-scroll, so a floor taken then would wrongly sweep conversations that are simply off-screen.
-      if (removal.floor !== null && !backfilling) postInboxTruth(inboxIds, true, true, removal.floor);
+      if (removal.floor !== null && !backfilling) postInboxTruth(inboxIds, true, true, removal.floor, observedAt, view);
     }
     return {
       account: MESSENGER_ACCOUNT,
@@ -2398,6 +2419,11 @@ function bentoMsgrReactionItem(menu, emoji) {
     }
     var env = chatListEnv();
     if (superseded) env.superseded = superseded; // stop enumerating if a newer pass has started (M22)
+    // observed_at: the START of this scrolling list walk, before its first row read, not when it posts at the
+    // end (a2985) -- the walk scrolls the virtualized list for many seconds, and the whole enumeration is one
+    // read. view is "inbox": it scrolls the real Chats grid (chatListScroller).
+    var observedAt = Bento.observedAt(Date.now());
+    var view = listViewState();
     return bentoMsgrListWalk(env, LIST_WALK_MAX_STEPS).then(function (r) {
       backfillCatalog = r.convs;
       // Authoritative Messenger placement read (a2795 A01, a2884): the conversation ids this walk enumerated.
@@ -2413,7 +2439,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       if ((r.complete && cids.length) || (r.convs.length >= INBOX_SWEEP_MIN && floor !== null)) {
         var payload = {
           type: "BENTO_INBOX_TRUTH", account: MESSENGER_ACCOUNT, source: "messenger",
-          authoritative_threads: cids, complete: r.complete
+          authoritative_threads: cids, complete: r.complete, observed_at: observedAt, view: view
         };
         if (floor !== null) payload.floor = floor;
         chrome.runtime.sendMessage(payload, function () { void chrome.runtime.lastError; });
@@ -2820,7 +2846,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     fields.host = location.host;
     chrome.runtime.sendMessage({ type: "BENTO_DIAG", diag: fields }, function () { void chrome.runtime.lastError; });
   }
-  function postMessengerRequestsReconcile(classMap, complete) {
+  function postMessengerRequestsReconcile(classMap, complete, observedAt) {
     chrome.runtime.sendMessage(
       {
         type: "BENTO_INBOX_TRUTH",
@@ -2828,6 +2854,10 @@ function bentoMsgrReactionItem(menu, emoji) {
         source: "messenger",
         request_classes: classMap,
         complete: complete,
+        // observed_at: the START of the /requests/ both-tab walk (a2985), passed by the caller; view
+        // "requests" -- this read is the Requests grid, never the inbox, so it must not look like inbox truth.
+        observed_at: observedAt,
+        view: "requests",
       },
       function () { void chrome.runtime.lastError; }
     );
@@ -2876,7 +2906,8 @@ function bentoMsgrReactionItem(menu, emoji) {
       walkRequestTab("you may know", "request", map, stopped).then(function (ok1) {
         return walkRequestTab("spam", "spam", map, stopped).then(function (ok2) {
           var complete = !!(ok1 && ok2);
-          postMessengerRequestsReconcile(map, complete);
+          // observed_at is the walk's start (began), taken before the grid was read, not now (a2985).
+          postMessengerRequestsReconcile(map, complete, Bento.observedAt(began));
           finishWalk({ posted: 1, complete: complete ? 1 : 0, count: Object.keys(map).length },
             !userViewing() && !archivedNavPending()); // an archived-list action is taking the tab somewhere itself
         });

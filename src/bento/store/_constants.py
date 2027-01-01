@@ -166,18 +166,54 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "self_avatar": {"source": "name", "letter": ""},
 }
 
-#: An action still on its way to the site, or that landed in the last 10 minutes: what the site showed may predate it.
-_ACTION_IN_FLIGHT = (
-    "(state IN ('queued', 'sent') OR (state = 'done'"
-    " AND updated_at > strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes')))"
+#: How long an action that landed holds in Bento while no read of the site confirms it (see ``intents``).
+INTENT_BACKSTOP = timedelta(hours=1)
+#: How old a read that doesn't say when it began is taken to be.
+UNSTAMPED_READ_AGE = timedelta(minutes=10)
+#: The actions of the kinds in ?1, a JSON list, that may outrank a read that began at ?2, oldest first, and whether each
+#: ``holds``. One on its way does. One that landed does over a read that began before, and until a later one confirms it
+#: (``settled_at``). One that stayed in Bento does over a read that began before it, and a read mark on a Messages or
+#: Messenger chat until a later read shows the same, so those are all here. A replaced or emptied one never landed
+#: (``landed_at`` is ''). ``seen`` is whether a read has confirmed it: settled any other way, ``settled_at`` is
+#: ``landed_at``.
+_ACTIONS_STANDING = (
+    "SELECT id, thread_id, action, undo, state IN ('queued', 'sent')"
+    " OR (state = 'done' AND landed_at != '' AND (landed_at >= ?2 OR settled_at = ''))"
+    " OR (state = 'local' AND (created_at >= ?2 OR (settled_at = '' AND action IN ('read', 'unread')"
+    " AND (thread_id LIKE 'messages:%' OR thread_id LIKE 'messenger:%')))) AS holds,"
+    " settled_at NOT IN ('', landed_at) AS seen"
+    " FROM actions WHERE action IN (SELECT value FROM json_each(?1)) AND state NOT IN ('undone', 'failed')"
+    " AND result != 'superseded' AND (state IN ('queued', 'sent')"
+    " OR (state = 'done' AND landed_at != '' AND (landed_at >= ?2 OR settled_at = ''))"
+    " OR (state = 'local' AND created_at >= ?2) OR (action IN ('read', 'unread')"
+    " AND (thread_id LIKE 'messages:%' OR thread_id LIKE 'messenger:%'))) ORDER BY id"
 )
-#: Those actions, oldest first, of the kinds in the one parameter: a JSON list, '[]' for any kind.
-_ACTIONS_IN_FLIGHT = (
-    "SELECT thread_id, state, undo FROM actions WHERE (?1 = '[]' OR action IN (SELECT value FROM json_each(?1)))"  # noqa: S608 -- a fixed fragment, bound values
-    f" AND {_ACTION_IN_FLIGHT} ORDER BY id"
+#: The same for one conversation, ?3: cheap enough to ask for every row of a batch.
+_THREAD_ACTIONS_STANDING = _ACTIONS_STANDING.replace("WHERE ", "WHERE thread_id = ?3 AND ", 1)
+#: Settles the landed ``:actions`` on ``:threads`` that a read begun at ``:began`` shows, and the read marks that stayed
+#: in Bento, but for one that a later action on the same ``:matter`` replaced. One Bento no longer waited for counts as
+#: seen from then on too.
+_INTENTS_CONFIRMED = (
+    "UPDATE actions SET settled_at = :now WHERE settled_at IN ('', landed_at)"
+    " AND ((state = 'done' AND landed_at != '' AND landed_at < :began)"
+    " OR (state = 'local' AND action IN ('read', 'unread') AND created_at < :began))"
+    " AND action IN (SELECT value FROM json_each(:actions))"
+    " AND thread_id IN (SELECT value FROM json_each(:threads)) AND NOT EXISTS (SELECT 1 FROM actions AS later"
+    " WHERE later.thread_id = actions.thread_id AND later.id > actions.id"
+    " AND later.action IN (SELECT value FROM json_each(:matter))"
+    " AND later.state IN ('queued', 'sent', 'done') AND later.result != 'superseded')"
 )
-#: The same for one thread, the second parameter: cheap enough to ask for every row of a batch.
-_THREAD_ACTIONS_IN_FLIGHT = _ACTIONS_IN_FLIGHT.replace("WHERE ", "WHERE thread_id = ?2 AND ", 1)
+#: The conversations of the source with the id prefix in ?1 that the site itself put away for Scott: the last move he
+#: made with each was one of the ?2, a JSON list, and that landed and was settled before a read that began at ?3. ?4 is
+#: every kind of move.
+_PUT_AWAY_THERE = (
+    "SELECT thread_id FROM actions WHERE thread_id LIKE ?1 AND action IN (SELECT value FROM json_each(?2))"
+    " AND state = 'done' AND result != 'superseded' AND landed_at != '' AND settled_at != '' AND settled_at < ?3"
+    " AND NOT EXISTS (SELECT 1 FROM actions AS later"
+    " WHERE later.thread_id = actions.thread_id AND later.id > actions.id"
+    " AND later.action IN (SELECT value FROM json_each(?4))"
+    " AND later.state NOT IN ('undone', 'failed') AND later.result != 'superseded')"
+)
 
 #: The threads with an action Undo is still on offer for, at the time in the one parameter.
 _UNDO_OFFERED = (

@@ -829,7 +829,7 @@
     return msg;
   }
 
-  function ingest(accountId, accountName, messages) {
+  function ingest(accountId, accountName, messages, observedAt) {
     if (!messages.length) return;
     try {
       chrome.runtime.sendMessage({
@@ -839,7 +839,12 @@
         account_name: accountName,
         messages: messages,
         labels: [],
-        view: "",          // history, not an inbox view: never reconciles anything away.
+        // view "history": these rows come from the web-API read of past messages, not an inbox view, so it
+        // never reconciles anything away -- the same meaning the empty view carried, now named for the
+        // server's causal check (a2985). observed_at is the START of the walk that read these rows, threaded
+        // in on run.observedAt so every batch and the truth from one walk share the one start time.
+        view: "history",
+        observed_at: observedAt,
         reconcile: false,
         manual: false,
         sweep: true         // backfill rows are not "new foreground mail"; don't trigger a quick sweep.
@@ -1226,7 +1231,7 @@
       var qres = await pageSearch(
         token, queries[qi], seen, metaCache, threads, convos, nameOf, uid, membersOf, run);
       matched += qres.matched;
-      ingest(accountId, accountName, qres.rows);
+      ingest(accountId, accountName, qres.rows, run.observedAt);
     }
 
     // Complete each distinct channel thread (adds the starter + any replies search missed).
@@ -1243,7 +1248,7 @@
           rr = await call("conversations.replies", token, { channel: tcid, ts: roots[ri], limit: 200 });
         } catch (e) { giveUpIfStalled(run); continue; }
         var rmsgs = (rr && rr.messages) || [];
-        ingest(accountId, accountName, await toRows(rmsgs, tmeta, tcid, roots[ri], null, nameOf, uid, run));
+        ingest(accountId, accountName, await toRows(rmsgs, tmeta, tcid, roots[ri], null, nameOf, uid, run), run.observedAt);
       }
     }
 
@@ -1276,7 +1281,7 @@
       // A message that started a thread carries reply_count; pull its replies too (also capped).
       var replyRoots = hmsgs.filter(function (hm) { return hm.ts && hm.reply_count > 0; })
         .map(function (hm) { return hm.ts; });
-      ingest(accountId, accountName, await toRows(hmsgs, dmeta, dcid, "", dmembers, nameOf, uid, run, token));
+      ingest(accountId, accountName, await toRows(hmsgs, dmeta, dcid, "", dmembers, nameOf, uid, run, token), run.observedAt);
       for (var rk = 0; rk < replyRoots.length && threadCount < MAX_THREADS; rk++) {
         threadCount++;
         var dr;
@@ -1285,7 +1290,7 @@
             { channel: dcid, ts: replyRoots[rk], limit: 200 });
         } catch (e) { giveUpIfStalled(run); continue; }
         var drmsgs = (dr && dr.messages) || [];
-        ingest(accountId, accountName, await toRows(drmsgs, dmeta, dcid, replyRoots[rk], dmembers, nameOf, uid, run, token));
+        ingest(accountId, accountName, await toRows(drmsgs, dmeta, dcid, replyRoots[rk], dmembers, nameOf, uid, run, token), run.observedAt);
       }
     }
 
@@ -1325,7 +1330,7 @@
   // out, never resurrecting a thread archived in Bento. A read that was refused or cut short only ADDS:
   // it can't tell "no longer there" from "not read", so it must not take anything out. ``floor`` (epoch
   // seconds) is how far back the search went; nothing older is touched.
-  function postSlackInboxTruth(accountId, ids, complete, floor) {
+  function postSlackInboxTruth(accountId, ids, complete, floor, observedAt) {
     try {
       chrome.runtime.sendMessage({
         type: "BENTO_INBOX_TRUTH",
@@ -1334,7 +1339,11 @@
         ids: ids,
         complete: complete,
         removals: complete,
-        floor: floor
+        floor: floor,
+        // view "inbox": Slack has no external archive, so the match set IS the real inbox (the DMs, mentions
+        // and threads Scott took part in within the window). observed_at is the read walk's start (a2985).
+        view: "inbox",
+        observed_at: observedAt
       }, function () { void chrome.runtime.lastError; });
     } catch (e) { void e; }
   }
@@ -1391,6 +1400,9 @@
   // Group signed-in workspaces by resolved Bento account, then backfill each account once.
   async function runBackfill(spent) {
     var before = timeouts;
+    // The whole backfill is ONE walk, so every row and truth it posts carries this one start time as
+    // observed_at (a2985) -- taken before the first search request below, not at each POST.
+    var observedAt = window.Bento.observedAt(Date.now());
     var teams = allTeams().filter(function (t) { return !!t.token; });
     var accounts = Object.create(null); // id -> { name, tokens:[] }
     for (var i = 0; i < teams.length; i++) {
@@ -1402,11 +1414,12 @@
     var truths = [];
     var ids = Object.keys(accounts);
     for (var a = 0; a < ids.length; a++) {
-      var run = { complete: true, tally: {}, timeouts: before };
+      var run = { complete: true, tally: {}, timeouts: before, observedAt: observedAt };
       var r = await backfillAccount(ids[a], accounts[ids[a]].name, accounts[ids[a]].tokens, run);
       // Post a truth for every processed account, even one with no matches, so messages that
       // have left the window are reconciled out of an account that is now empty.
-      truths.push({ account: r.account, ids: r.seenIds || [], complete: r.complete, floor: r.floor });
+      truths.push({ account: r.account, ids: r.seenIds || [], complete: r.complete, floor: r.floor,
+        observedAt: run.observedAt });
       // One line per account, counts only.
       reportDiag(Object.assign({ slack_backfill: 1, ok: true, accounts: ids.length, matched: r.matched,
         threads: r.threads, complete: r.complete }, spent(), run.tally));
@@ -1415,7 +1428,7 @@
     // inbox truth. A row that ingests after this still gets picked up on the next run -- the backfill
     // is idempotent and re-runs each sweep.
     await wait(INGEST_SETTLE_MS);
-    truths.forEach(function (t) { postSlackInboxTruth(t.account, t.ids, t.complete, t.floor); });
+    truths.forEach(function (t) { postSlackInboxTruth(t.account, t.ids, t.complete, t.floor, t.observedAt); });
   }
 
   // ---- The light read -------------------------------------------------------
@@ -1457,7 +1470,8 @@
       : await call("conversations.history", token, { channel: sent.cid, limit: LIGHT_PAGE });
     var members = inDm ? await kit.membersOf(sent.cid) : null;
     ingest(accountId, accountName,
-      await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run, token));
+      await toRows(answer.messages || [], meta, sent.cid, sent.root || "", members, kit.nameOf, uid, run, token),
+      run.observedAt);
     return true;
   }
 
@@ -1476,7 +1490,8 @@
   async function lightRead(spent) {
     var teams = allTeams().filter(function (t) { return !!t.token; });
     var done = Object.create(null);
-    var run = { light: true, complete: true, tally: {}, timeouts: timeouts };
+    // The light read is one walk too: its rows and truths share this start as observed_at (a2985).
+    var run = { light: true, complete: true, tally: {}, timeouts: timeouts, observedAt: window.Bento.observedAt(Date.now()) };
     var matched = 0;
     var truths = [];
     for (var i = 0; i < teams.length; i++) {
@@ -1505,7 +1520,7 @@
       for (var q = 0; q < queries.length; q++) {
         var lres = await pageSearch(token, queries[q], seen, kit.meta, {}, {}, kit.nameOf, uid, kit.membersOf, run);
         matched += lres.matched;
-        ingest(acct.id, name, lres.rows);
+        ingest(acct.id, name, lres.rows, run.observedAt);
         said = said.concat(lres.rows);
       }
       var fresh = justSaid(said, kit.readTo);
@@ -1515,10 +1530,11 @@
           bump(run, "fresh_read");
         } catch (e) { giveUpIfStalled(run); bump(run, "fresh_failed"); }
       }
-      truths.push({ account: acct.id, ids: Object.keys(seen), floor: Math.ceil(cutoffMs / 1000) });
+      truths.push({ account: acct.id, ids: Object.keys(seen), floor: Math.ceil(cutoffMs / 1000),
+        observedAt: run.observedAt });
     }
     await wait(INGEST_SETTLE_MS);
-    truths.forEach(function (t) { postSlackInboxTruth(t.account, t.ids, false, t.floor); });
+    truths.forEach(function (t) { postSlackInboxTruth(t.account, t.ids, false, t.floor, t.observedAt); });
     reportDiag(Object.assign({ slack_light: 1, ok: true, matched: matched }, spent(), run.tally));
   }
 
@@ -1568,7 +1584,9 @@
     var team = signedInTeams()[0]; // the workspace open in this page
     var acct = team && await accountFor(team);
     if (!acct || acct.guess) return;
-    var run = { light: true, tally: {}, timeouts: timeouts };
+    // Reading the conversation a new message just arrived in is its own small walk; its ingest carries this
+    // start as observed_at (a2985). readArrivals posts no inbox truth, only rows.
+    var run = { light: true, tally: {}, timeouts: timeouts, observedAt: window.Bento.observedAt(Date.now()) };
     var uid = await myUserId(team.token);
     for (var keys; (keys = Object.keys(_arrivals)).length;) {
       var place = _arrivals[keys[0]];

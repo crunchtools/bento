@@ -417,7 +417,8 @@ function draftRequest(req, now) {
   // conversation listed under one tab is counted once, and a stale bucket (older than ``ttlMs``) is dropped
   // for the same gatehouse reason freshInboxFolder enforces. ``whole`` is false -- a union is never a single
   // complete page, and the folder read only ever ADDS (removals stay on the search path), so removal never
-  // reads it. null when nothing fresh was captured. Pure and exported for tests.
+  // reads it. ``at`` is the OLDEST fresh bucket's, as the union is only as fresh as that: a thread archived since
+  // must not come back by it (a2985). null when nothing fresh was captured. Pure and exported for tests.
   function freshInboxFolderUnion(folders, now, ttlMs) {
     var fresh = Object.keys(folders || {})
       .map(function (k) { return folders[k]; })
@@ -426,7 +427,7 @@ function draftRequest(req, now) {
     var byThread = {};
     var at = 0;
     fresh.forEach(function (s) {
-      if (s.at > at) at = s.at;
+      if (!at || s.at < at) at = s.at;
       (s.threads || []).forEach(function (t) {
         if (t && t.thread && !byThread[t.thread]) byThread[t.thread] = t;
       });

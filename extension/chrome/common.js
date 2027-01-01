@@ -81,6 +81,17 @@ function bgTick(ms) {
   });
 }
 
+// The observed_at stamp for a read this content script is about to hand the worker to post (a2985): the
+// ISO-8601 UTC time the read STARTED, taken before the first DOM query or network request whose result goes
+// in the post -- never the time of posting, and for a scrolling list walk the start of the whole walk. The
+// worker forwards it untouched and adds sent_at itself, so the server can age the read by sent_at -
+// observed_at and only then let it overwrite a user action that came earlier. ``ms`` is the start, captured
+// by the caller with Date.now() (read through the caller so a test harness that fakes the clock controls it);
+// it defaults to now only for a read with no earlier start to point to. Module-scope so node:test can cover it.
+function bentoObservedAt(ms) {
+  return new Date(typeof ms === "number" ? ms : Date.now()).toISOString();
+}
+
 // A search drives the site's own page, which may wait to be drawn, and Chrome draws nothing in a tab nobody is looking
 // at. For ``ms``, or until searchMode(0), search-mode.js runs what the page asks to have drawn. It does nothing in a tab
 // that is being looked at (a2979).
@@ -319,6 +330,7 @@ if (typeof module !== "undefined" && module.exports) {
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
     bgTick: bgTick,
+    observedAt: bentoObservedAt,
     searchMode: searchMode,
     markSeen: markSeen,
     photoSrc: photoSrc,
@@ -363,6 +375,7 @@ if (typeof module !== "undefined" && module.exports) {
   var FETCHED_MAX_CHARS = 32 * 1024 * 1024;
   var FETCHED_MAX_ROWS = 5 * MAX_ROWS;
   var OBSERVER_DEBOUNCE_MS = 600;
+  var LINE_AGAIN_MS = 10 * 60 * 1000;
 
   // Phone-refresh long-poll held by the content script (see file header). The extension's
   // version rides along as ?v=, so the container knows which build is installed and when it
@@ -464,6 +477,7 @@ if (typeof module !== "undefined" && module.exports) {
   // new/changed messages only. It mutates the rows in place and must resolve.
   function start(source, scrapeAll, enrich) {
     var seen = Object.create(null);
+    var lineSentAt = Object.create(null); // chat -> when its list line last went
     // The full source already asked of Gmail for rows Bento then didn't store, by signature ("" when it gave none), so
     // that sending them again doesn't ask again: Gmail locks an account that asks too much. Dropped at the next batch
     // Bento stores. While Bento stays down, sources past FETCHED_MAX_CHARS are let go: those rows go without, and
@@ -534,6 +548,10 @@ if (typeof module !== "undefined" && module.exports) {
       // scrapeAll guards each row itself and never returns a silent default, so
       // a catastrophic failure here propagates rather than masquerading as an
       // empty inbox.
+      // observed_at: when this read STARTED, taken right before the DOM scrape whose rows go in the batch
+      // (a2985) -- a single snapshot read, so its start is just before scrapeAll(). Carried on the batch and
+      // forwarded by the worker; the worker adds sent_at at the POST.
+      var observedAt = bentoObservedAt(Date.now());
       var scraped = scrapeAll();
       var fresh = [];
       var bare = []; // the fresh rows nothing has been fetched for yet
@@ -542,7 +560,12 @@ if (typeof module !== "undefined" && module.exports) {
         var sig = rowSignature(source, scraped.messages[i]);
         var key = seenKey(source, scraped.messages[i]);
         var states = drawn[key] || (drawn[key] = Object.create(null));
-        if (forceAll || !(states[sig] || (seen[key] && seen[key][sig]))) {
+        // A chat's list line also goes again after a while, changed or not. Where a click of Bento's was lost there, the
+        // line never changes, and Bento would go on showing what was clicked (a2985).
+        var line = /^L./.test(key) && key === "L" + scraped.messages[i].source_thread_id;
+        var due = line && !(Date.now() - lineSentAt[key] < LINE_AGAIN_MS);
+        if (forceAll || due || !(states[sig] || (seen[key] && seen[key][sig]))) {
+          if (line) lineSentAt[key] = Date.now();
           fresh.push(scraped.messages[i]);
           if (fetched.has(sig)) scraped.messages[i].eml = fetched.get(sig);
           else bare.push(scraped.messages[i]);
@@ -569,6 +592,7 @@ if (typeof module !== "undefined" && module.exports) {
             labels: scraped.labels || [],
             undownloaded: scraped.undownloaded || null,
             view: scraped.view || "",
+            observed_at: observedAt,
             // reconcile:false on a paged inbox page -- the sweep reconciles once at the end
             // over the complete set, so no single page archives the rest.
             reconcile: reconcile,
@@ -582,6 +606,12 @@ if (typeof module !== "undefined" && module.exports) {
             if (reply && reply.ok === true) {
               fetched.clear();
               fetchedChars = 0;
+              // Bento stored these but set their read mark aside, as Scott's own isn't confirmed yet: the next pass
+              // sends them again, changed or not (a2985).
+              var again = Array.isArray(reply.again) ? reply.again : [];
+              fresh.forEach(function (row) {
+                if (again.indexOf(row.source_message_id) !== -1) delete seen[seenKey(source, row)];
+              });
             } else {
               fresh.forEach(function (row) {
                 delete seen[seenKey(source, row)];
@@ -648,6 +678,13 @@ if (typeof module !== "undefined" && module.exports) {
       if (!message || message.type !== "BENTO_SCRAPE_NOW") return;
       syncNow(!!message.manual);
       sendResponse({ ok: true });
+    });
+
+    // Bento hands this tab something to do in a chat: its list line may come to say what it said when last sent, as
+    // when he marked the chat unread and then read, and Bento waits to hear it. So each line goes again on the next
+    // pass, and after that for as long as Bento asks for it (a3009).
+    chrome.runtime.onMessage.addListener(function (message) {
+      if (message && /^BENTO_(APPLY_ACTIONS|LI_RUN)$/.test(message.type)) lineSentAt = Object.create(null);
     });
 
     // The server asked the extension to reload. The worker will call chrome.runtime.reload(), but
@@ -799,6 +836,7 @@ if (typeof module !== "undefined" && module.exports) {
     q: q,
     controlMatching: controlMatching,
     bgTick: bgTick,
+    observedAt: bentoObservedAt,
     searchMode: searchMode,
     markSeen: markSeen,
     photoSrc: photoSrc,

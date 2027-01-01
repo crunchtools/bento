@@ -8,7 +8,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.parser import HeaderParser
 from email.utils import getaddresses
 from typing import TypedDict, cast
@@ -647,6 +647,18 @@ def _batch_view(payload: dict[str, object]) -> str:
         return ""
     base = view.lstrip("#").strip()
     return re.sub(r"/p\d+$", "", base)
+
+
+def _read_began_at(payload: dict[str, object]) -> str | None:
+    """When the read behind this post began, by this server's clock, or None when the post doesn't say (a tab from
+    before the extension reloaded). The browser may be on another computer whose clock runs ahead, so the read
+    (``observed_at``) also counts as no later than it was before the post was sent (``sent_at``)."""
+    try:
+        observed, sent = (datetime.fromisoformat(str(payload.get(key))) for key in ("observed_at", "sent_at"))
+        by_age = datetime.now(UTC) - max(sent - observed, timedelta(0))
+        return min(observed, by_age).astimezone(UTC).isoformat(timespec="microseconds")
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def _raw_source_labels(raw: object) -> list[str]:

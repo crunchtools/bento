@@ -2349,9 +2349,9 @@ def test_inbox_truth_authoritative_brings_back_a_mirrored_archive_moved_to_chats
         (hour_ago, hour_ago, hour_ago),
     )
     store._conn.execute(
-        "INSERT INTO actions (action, thread_id, account, state, created_at, updated_at)"
-        " VALUES ('archive','messenger:ellek','me','done',?,?)",
-        (hour_ago, hour_ago),
+        "INSERT INTO actions (action, thread_id, account, state, landed_at, settled_at, created_at, updated_at)"
+        " VALUES ('archive','messenger:ellek','me','done',?,?,?,?)",
+        (hour_ago, hour_ago, hour_ago, hour_ago),
     )
     store._conn.commit()
     body = json.dumps({"account": "me", "source": "messenger", "authoritative_threads": ["ellek"]}).encode()
@@ -4667,7 +4667,7 @@ def test_inbox_view_ingest_restores_a_thread_the_search_index_hid(app: BentoApp)
         "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
     )
     store._conn.execute(
-        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', landed_at = '2026-01-01T00:00:01+00:00'"
     )
     store._conn.commit()
     assert store._conn.execute("SELECT in_inbox FROM messages WHERE message_id = 'gmail:M1'").fetchone()[0] == 0
@@ -4763,7 +4763,7 @@ def test_folder_view_adds_back_a_thread_the_search_dropped(app: BentoApp) -> Non
         "UPDATE messages SET inbox_changed_at = '2026-01-01T00:00:00+00:00' WHERE inbox_reason LIKE 'user:%'"
     )
     store._conn.execute(
-        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', updated_at = '2026-01-01T00:00:01+00:00'"
+        "UPDATE actions SET created_at = '2026-01-01T00:00:01+00:00', landed_at = '2026-01-01T00:00:01+00:00'"
     )
     store._conn.commit()
     assert _msg_in_inbox(app, "gmail:M1") == 0

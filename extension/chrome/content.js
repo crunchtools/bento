@@ -1830,11 +1830,14 @@ var BENTO_ACTION_LABELS = {
   function readGmailList(folderQuery, cutoffMs, count) {
     var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
     var query = folderQuery + (afterSec ? " after:" + afterSec : "");
+    // observed_at: this read's start, taken before the request to Gmail whose result the worker posts (a2985).
+    // A read folded into a walk (findGone, readGmailMessages) is re-stamped by the walk with the walk's start.
+    var observedAt = Bento.observedAt(Date.now());
     return gm("list", { query: query, count: count || INBOX_LIST_MAX }).then(function (resp) {
       if (resp.status !== 200 || !Array.isArray(resp.threads)) {
         return { ok: false, error: resp.error || "Gmail answered " + resp.status, status: resp.status, unsent: !!resp.unsent };
       }
-      return bentoGmailListResult(resp.threads, resp.whole);
+      return Object.assign(bentoGmailListResult(resp.threads, resp.whole), { observed_at: observedAt });
     });
   }
 
@@ -1848,6 +1851,7 @@ var BENTO_ACTION_LABELS = {
   function readGmailDrafts(cutoffMs) {
     var afterSec = cutoffMs ? Math.floor(cutoffMs / 1000) : 0;
     var query = "in:draft" + (afterSec ? " after:" + afterSec : "");
+    var observedAt = Bento.observedAt(Date.now()); // this read's start, before the request to Gmail (a2985)
     return gm("list", { query: query, count: INBOX_LIST_MAX, parse: "drafts" }).then(function (resp) {
       if (resp.status !== 200 || !Array.isArray(resp.threads)) {
         return { ok: false, error: resp.error || "Gmail answered " + resp.status };
@@ -1869,7 +1873,7 @@ var BENTO_ACTION_LABELS = {
       var folders = {};
       ids.forEach(function (hex) { folders[hex] = []; }); // an unsent draft is in none of the others
       return { ok: true, error: "", rows: rows, ids: ids, folders: folders,
-        complete: resp.whole === true, shapes: resp.shapes || {} };
+        complete: resp.whole === true, shapes: resp.shapes || {}, observed_at: observedAt };
     });
   }
 
@@ -1906,7 +1910,8 @@ var BENTO_ACTION_LABELS = {
             });
           });
       });
-    }, Promise.resolve({ ok: true, gone: [], here: [] }));
+    // observed_at is the start of the WHOLE walk of per-suspect searches, not each sub-read's (a2985).
+    }, Promise.resolve({ ok: true, gone: [], here: [], observed_at: Bento.observedAt(Date.now()) }));
   }
 
   // Look up single messages by id, one search at a time: {ok, folders, reminders}. A message of ``hexes``
@@ -1929,7 +1934,8 @@ var BENTO_ACTION_LABELS = {
           return found;
         });
       });
-    }, Promise.resolve({ ok: true, folders: {}, reminders: [] }));
+    // observed_at is the start of the WHOLE walk of per-message lookups, not each sub-read's (a2985).
+    }, Promise.resolve({ ok: true, folders: {}, reminders: [], observed_at: Bento.observedAt(Date.now()) }));
   }
 
   // --- Keeping a copy of Bento's unsent reply in Gmail's Drafts ---------------------------------
@@ -2597,6 +2603,11 @@ var BENTO_ACTION_LABELS = {
           ? { ok: false, error: resp.error || "no inbox folder read" }
           : bentoGmailListResult(resp.threads, resp.whole);
         r.account = currentAccountAddress();
+        // observed_at is when Gmail's page itself fetched this fd listing (gmail-sync captured it passively,
+        // often minutes ago), not now -- a stale folder read must look its age (a2985). resp.at is that
+        // capture time; for the union of per-tab buckets it is the OLDEST bucket's, so this add-only read
+        // looks as old as its stalest part and can't resurrect a thread archived since (a2862, a2985).
+        if (r.ok && typeof resp.at === "number") r.observed_at = Bento.observedAt(resp.at);
         sendResponse(r);
       }, function (err) {
         sendResponse({ ok: false, error: String(err) }); // always answer, or the worker waits forever

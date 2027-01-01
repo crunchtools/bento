@@ -300,10 +300,9 @@ def test_placement_opt_in_per_source() -> None:
     assert {s for s in KNOWN_SOURCES if SOURCES[s].placement.authoritative_sweep} == {"messenger", "linkedin"}
     assert SOURCES["linkedin"].placement.per_thread_places is True
     assert SOURCES["messenger"].placement.message_requests is True
-    # Gmail alone keeps its archive at the source, vouches from its own inbox view, and re-queues a stale archive.
+    # Gmail alone keeps its archive at the source and vouches from its own inbox view.
     assert SOURCES["gmail"].placement.server_view_membership is True
     assert SOURCES["gmail"].placement.server_view_restore is True
-    assert SOURCES["gmail"].placement.repush_unapplied is True
     assert SOURCES["gmail"].placement.dom_list is False
     # The whole-drawn-list (DOM) sources add un-floored; Gmail/Slack page a windowed search.
     assert {s for s in KNOWN_SOURCES if SOURCES[s].placement.dom_list} == {"messages", "messenger", "linkedin"}

@@ -53,7 +53,8 @@ function loadApi(answers, lookback = 14, o = {}) {
   const window = {
     location: { search: o.onLoad ? "" : "?bentosweep=1", host: "app.slack.com" },
     localStorage: { getItem: () => JSON.stringify({ teams: { T0TEAM01: { name: "Example", domain: o.domain, token: "xoxc-secret" } } }) },
-    Bento: { bgTick: (ms) => new Promise((resolve) => { if (o.noWorker) resolve(); else after(ms, resolve); }) },
+    Bento: { bgTick: (ms) => new Promise((resolve) => { if (o.noWorker) resolve(); else after(ms, resolve); }),
+      observedAt: (ms) => new Date(typeof ms === "number" ? ms : clock.now).toISOString() },
   };
   let storage;
   const chrome = {
@@ -122,9 +123,10 @@ const healthy = {
 test("backfill: a full read is the inbox truth, so it may take conversations out", async () => {
   const slack = loadApi(healthy);
   await slack.api.backfill();
-  const [{ floor, ...truth }, ...others] = slack.truth();
+  const [{ floor, observed_at, ...truth }, ...others] = slack.truth();
   assert.deepEqual(truth, { type: "BENTO_INBOX_TRUTH", source: "slack", account: "T0TEAM01",
-    ids: [DM_MATCH.ts], complete: true, removals: true });
+    ids: [DM_MATCH.ts], complete: true, removals: true, view: "inbox" });
+  assert.match(observed_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/); // the read walk's start (a2985)
   assert.ok(Math.abs(daysAgo(floor) - 14) < 0.01);
   assert.equal(others.length, 0);
 });
@@ -208,6 +210,25 @@ test("backfill: told to slow down, it waits as long as Slack says, asks once mor
   assert.ok(slack.times[first + 1] - slack.times[first] >= 30000);
   for (let i = 1; i < slack.times.length; i++) assert.ok(slack.times[i] - slack.times[i - 1] >= 1300, slack.calls[i]);
   assert.equal(slack.truth()[0].removals, true);
+});
+
+test("backfill: observed_at is the walk's START, not its end, and rows share the truth's (a2985)", async () => {
+  // A 429 makes the walk span >=30s, so its start and end are far apart on the fake clock. The read's
+  // observed_at must be the START -- else a slow read would look newer than a user action taken during it.
+  let told = false;
+  const slack = loadApi(Object.assign({}, healthy, {
+    "search.messages": () => { if (told) return oneMatch(); told = true; return { failed: 429 }; } }));
+  const started = slack.browser.clock.now;
+  await slack.api.backfill();
+  const ended = slack.browser.clock.now;
+  assert.ok(ended - started >= 30000); // the walk really did take time
+  const observed = new Date(started).toISOString();
+  assert.equal(slack.truth()[0].observed_at, observed);
+  // Every ingest batch of this walk carries the same one start time as the truth does.
+  const batches = plain(slack.relayed.filter((m) => m.type === "BENTO_BATCH"));
+  assert.ok(batches.length >= 1);
+  batches.forEach((b) => assert.equal(b.observed_at, observed));
+  assert.notEqual(observed, new Date(ended).toISOString()); // and it is NOT the end
 });
 
 test("backfill: a request during a run joins it instead of doubling the calls to Slack", async () => {

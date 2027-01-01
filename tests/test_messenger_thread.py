@@ -17,6 +17,7 @@ to-line) and the participants are the distinct senders, deduped, never the group
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 
@@ -769,10 +770,11 @@ def test_a_chat_marked_unread_stays_unread_when_the_last_line_is_his(store: Stor
     assert marked is not None
     store.complete_action(marked["id"], ok=True)
     # Messenger now labels the row unread. Neither that read, nor his reply collected again, undoes the mark.
-    store.upsert_messages("", [_row_line("yep", own=True, unread=True), reply])
-    store.upsert_messages("", [reply])
+    now = datetime.now(UTC).isoformat
+    store.upsert_messages("", [_row_line("yep", own=True, unread=True), reply], observed_at=now())
+    store.upsert_messages("", [reply], observed_at=now())
     assert _thread_unread(store, cid) is True
-    store.upsert_messages("", [_row_line("yep", own=True, unread=False)])  # read in Messenger
+    store.upsert_messages("", [_row_line("yep", own=True, unread=False)], observed_at=now())  # read in Messenger
     assert _thread_unread(store, cid) is False
 
 

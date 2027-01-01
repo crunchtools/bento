@@ -41,11 +41,11 @@ test("manifest content_scripts cover every supported source host", () => {
   }
 });
 
-test("manifest no longer asks for the debugger permission: Messages sends in the page now (a2999)", () => {
+test("manifest asks for the debugger permission the Messages Send click needs (a2877)", () => {
   const m = manifest();
   assert.ok(
-    !(m.permissions || []).includes("debugger"),
-    `manifest.permissions must NOT include "debugger": the CTO rule is no debugger anywhere in Bento (have: ${(m.permissions || []).join(", ")})`
+    (m.permissions || []).includes("debugger"),
+    `manifest.permissions must include "debugger" for the trusted Google Messages Send click (have: ${(m.permissions || []).join(", ")})`
   );
 });
 

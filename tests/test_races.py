@@ -306,7 +306,7 @@ def test_stopping_a_second_send_still_leaves_the_warning(store: Store, taken: in
 
 
 def _landed_long_ago(store: Store) -> None:
-    _set(store, "UPDATE actions SET state = 'done', created_at = ?, updated_at = ?", _LONG_AGO, _LONG_AGO)
+    _set(store, "UPDATE actions SET state = 'done', created_at = ?, landed_at = ?", _LONG_AGO, _LONG_AGO)
 
 
 def _labels(store: Store) -> object:
@@ -342,7 +342,7 @@ def test_a_read_from_before_a_label_change_does_not_undo_it(store: Store, read: 
     assert _labels(store) == 0
 
 
-@pytest.mark.parametrize("asks", ["the drawn row's labels", "a Messenger chat shown read"])
+@pytest.mark.parametrize("asks", ["the drawn row's labels", "one chat's read mark"])
 def test_what_is_asked_row_by_row_costs_the_same_however_much_is_on_its_way(store: Store, asks: str) -> None:
     store.upsert_messages(_RH, [_seen("gmail", unread=False)])
     store.upsert_messages("messenger", [_seen("messenger", unread=True)])
@@ -356,7 +356,7 @@ def test_what_is_asked_row_by_row_costs_the_same_however_much_is_on_its_way(stor
             store.sync_message_source_labels("gmail:a1", "gmail", [])
         else:
             with store._tx():
-                store._clear_messenger_thread_read_locked("messenger:c1", False)
+                store._thread_held_locked("messenger:c1", _LONG_AGO, "unread")
         store._conn.set_progress_handler(None, 0)
         return count[0]
 

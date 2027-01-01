@@ -1190,8 +1190,10 @@ body { margin: 0; }
 }
 
 /* ===== Selection, bulk actions, and toasts ========================================= */
-/* A ticked row gets Gmail's selected tint and overrides the read/unread background. */
-.bento-thread.is-selected { background: var(--pf-t--global--background--color--highlight--default, #c2dbff); }
+/* A ticked row gets Gmail's selected tint and overrides the read/unread background, hovered or not.
+   Not PatternFly's highlight token: that is yellow in both themes, and dark-mode text on it is white. */
+.bento-thread.is-selected { background: var(--pf-t--color--blue--20, #b9dafc); }
+.pf-v6-theme-dark .bento-thread.is-selected { background: var(--pf-t--color--blue--70, #003366); }
 .bento-thread__star.is-on { color: #f4b400; }
 
 /* The bulk-action group in the toolbar: hidden until a row is ticked. */
