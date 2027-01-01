@@ -538,14 +538,14 @@
   // one draft per conversation for all his tabs and devices, and sending from any of them clears it, so the box in
   // one tab can't settle it. true, false, or null when Slack's answer doesn't: it is not a documented call, so a
   // refusal, a cut-off list or a draft without a readable destination all count as not knowing (a2904). Only the
-  // destination is read, never the words.
+  // destination is read, never the words. A send waits on it, so it is asked ahead of any read under way (a2955).
   async function hasDraft(cid, root) {
     var teams = allTeams().filter(function (t) { return !!t.token; });
     var known = teams.length > 0;
     for (var i = 0; i < teams.length; i++) {
       var answer;
       try {
-        answer = await call("drafts.list", teams[i].token, { limit: 100 });
+        answer = await quick("drafts.list", teams[i].token, { limit: 100 });
       } catch (err) {
         console.warn("Bento: Slack didn't list its drafts", err);
         known = false;

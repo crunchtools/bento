@@ -825,8 +825,9 @@
     for (let i = 0; i < pictured.missing; i++) {
       bodyWrap.appendChild(mediaTile({ kind: "photo", label: "Photo", detail: "Open in LinkedIn", url: bentoLinkedinThreadUrl(currentThread), thumb: "" }));
     }
-    // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads.
-    if (m.files && m.files.length) {
+    // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads. A message drawn as
+    // tiles has one for each file already.
+    if (m.files && m.files.length && !tiles.length) {
       const files = el("div", "bento-msg__files");
       m.files.forEach(function (f) {
         const site = f.link || bentoLinkedinThreadUrl(currentThread);

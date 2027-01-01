@@ -2113,3 +2113,38 @@ path = "src/bento/store/messages.py"
 pattern = "_date_list_line_locked"
 justification = "_date_list_line_locked (is this list line older than the chat's archive?) and _clear_messenger_thread_read_locked (does Messenger show the chat read?) share only the look-up, guard, look-up shape every such question to the store has. They read other columns, compare other things and answer differently; there is no shared logic to take out."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "retryLostFiles"
+justification = "Named alarm step beside maybeSweepOnAlarm and retryLinkedinFiles."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/common.js"
+pattern = "photoSrc"
+justification = "Named step of capturePhoto, kept apart so its address rule reads on its own."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/common.js"
+pattern = "blobBase64"
+justification = "Named step of capturePhoto: turns fetched bytes into the base64 Bento stores."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messenger_files.py"
+pattern = "_files"
+justification = "Test helper that names what the assertion reads."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "tests/test_messenger_files.py"
+pattern = "_post"
+justification = "Test helper wrapping the client call."
+classification = "by_design"

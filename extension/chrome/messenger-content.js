@@ -1161,13 +1161,16 @@ function bentoMsgrReadCall(art) {
   return { kind: "call", url: "", title: title };
 }
 
-// What a bubble carries besides text, as [{kind, url, title}] or []. Only a link share has a url: the card is
-// the bubble's new-tab link, titled by its "Open attachment, <title>" label or, without one, its own words.
+// What a bubble carries besides text, as [{kind, url, title}] or []. A file is titled by its name. Only a link share has
+// a url: the card is the bubble's new-tab link, titled by its "Open attachment, <title>" label or, without one, its own words.
 function bentoMsgrReadMedia(art, text) {
   var line = /^(?:an?|one|\d+)\s+(.+?)s?\s+attached\b/i.exec(String(text || "").trim());
   var kind = line && MSGR_MEDIA_KINDS[line[1].toLowerCase()];
   if (!kind) return [];
-  if (kind !== "link") return [{ kind: kind, url: "", title: "" }];
+  if (kind !== "link") {
+    var name = kind === "file" && /\sattached, named\s+([\s\S]+)$/i.exec(String(text)); // "One file attached, named plan.txt"
+    return [{ kind: kind, url: "", title: name ? name[1].trim().slice(0, 300) : "" }];
+  }
   var card = art && art.querySelector ? art.querySelector('a[role="link"][target="_blank"][href]') : null;
   var url = card ? bentoMsgrShareUrl(card.getAttribute("href")) : "";
   if (!url) return [bentoMsgrReadCall(art) || { kind: "link", url: "", title: "" }];
@@ -1720,6 +1723,9 @@ function bentoMsgrReactionItem(menu, emoji) {
               return attr(img, "alt") && attr(img, "alt") === p.info.sender;
             })[0], row);
           }
+          // Counted with its pictures, as its contents can come after the bubble was first read.
+          var files = row.media && row.media[0].kind === "file" ? bubbleFiles(p.art) : [];
+          if (files.length) { msgrFileRefs[row.source_message_id] = files; row.pictures = (row.pictures || 0) + files.length; }
           var video = row.media && row.media[0].kind === "video" ? p.art.querySelector("video") : null;
           if (video && Bento.photoSrc(video)) msgrVideoRefs[row.source_message_id] = video;
         }
@@ -1812,6 +1818,12 @@ function bentoMsgrReactionItem(menu, emoji) {
   var MSGR_MAX_VIDEOS_PER_BATCH = 6;
   var MSGR_VIDEO_STILL_PX = 640; // the longer side of a stored still
   var MSGR_VIDEO_WAIT_MS = 3000;
+  var MSGR_MAX_FILE_BYTES = 8 * 1024 * 1024; // the server keeps no larger file
+  var MSGR_MAX_FILES_HELD = 40;
+  var msgrFileRefs = Object.create(null); // the current render's files: source_message_id -> [{name, url}]
+  // Files Bento may ask for, by their page-local address, oldest first. The page can drop its own copy as soon as another
+  // chat is opened, and a history walk opens one after another.
+  var msgrFilesHeld = new Map();
   // The current render's bubble images, keyed by the row's source_message_id, for enrichMessengerPhotos to read
   // bytes from; only valid for the pass that filled it, so scrapeMessenger resets it. Never holds bytes.
   var msgrPhotoRefs = Object.create(null);
@@ -1860,11 +1872,12 @@ function bentoMsgrReactionItem(menu, emoji) {
   // enrich hook (the third arg to Bento.start): the shared, source-neutral capture (common.js) over this pass's
   // stashed bubble images, keyed by our media id into the one media table shared with Google Messages (a2795).
   // Each encrypted video then gets a still. A plain chat's video is on Facebook's servers and is never fetched, so it
-  // has none and the reader shows a play tile instead. Last, each row's profile photo is read, once per page.
+  // has none and the reader shows a play tile instead. Files go first, before the page can move on. Last, each row's profile photo is read, once per page.
   function enrichMessengerPhotos(rows) {
     var videoRefs = msgrVideoRefs; // this pass's own: another scrape may replace it while the photos are read
     var faceRefs = msgrFaceRefs;
-    return Bento.enrichPhotos(rows, {
+    var fileRefs = msgrFileRefs;
+    return enrichMessengerFiles(rows, fileRefs).then(function () { return Bento.enrichPhotos(rows, {
       refs: msgrPhotoRefs,
       mediaId: bentoMsgrMediaId,
       maxPerMsg: MSGR_MAX_PHOTOS_PER_MSG,
@@ -1874,7 +1887,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       cdn: MSGR_CDN,
       diagType: "messenger-photos",
       skipped: msgrPhotosSkipped
-    }).then(function () {
+    }); }).then(function () {
       var videos = rows.filter(function (row) { return videoRefs[row.source_message_id]; });
       return Promise.all(videos.slice(0, MSGR_MAX_VIDEOS_PER_BATCH).map(function (row) {
         return videoStill(videoRefs[row.source_message_id]).then(function (still) {
@@ -1892,6 +1905,45 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
+  // The files an encrypted bubble offers, whose contents Messenger has already decrypted into the page, as [{name, url}].
+  // One with no page-local address is left for Messenger to open (a2936).
+  function bubbleFiles(art) {
+    return Array.prototype.filter.call(art.querySelectorAll('a[download][href^="blob:"]'), function (link) {
+      return attr(link, "download");
+    }).map(function (link) { return { name: attr(link, "download"), url: attr(link, "href") }; });
+  }
+
+  // Name each row's files for Bento, {id, name, mime, size, url}, and hold on to their contents for when it asks.
+  function enrichMessengerFiles(rows, refs) {
+    return Promise.all(rows.map(function (row) {
+      var found = refs[row.source_message_id];
+      if (!found) return undefined;
+      return Promise.all(found.map(function (file, i) {
+        return fetch(file.url).then(function (r) { return r.blob(); }).then(function (blob) {
+          if (blob.size <= MSGR_MAX_FILE_BYTES) {
+            msgrFilesHeld.set(file.url, blob);
+            if (msgrFilesHeld.size > MSGR_MAX_FILES_HELD) msgrFilesHeld.delete(msgrFilesHeld.keys().next().value);
+          }
+          return blob;
+        }).catch(function (err) { // unread: Bento lists it and asks for nothing
+          console.warn("Bento: Messenger file not read", err);
+          return { type: "", size: 0 };
+        }).then(function (blob) {
+          return { id: row.source_message_id + "_" + i, name: file.name, mime: blob.type, size: blob.size, url: file.url };
+        });
+      })).then(function (files) { row.files = files; });
+    }));
+  }
+
+  // The worker asks for the contents of one file Bento wants, and is answered {data} in base64, or {error}.
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_MSGR_FILE") return undefined;
+    var blob = msgrFilesHeld.get((message.file || {}).url);
+    if (!blob) { sendResponse({ error: "the page no longer has this file" }); return undefined; }
+    Bento.blobBase64(blob).then(function (data) { sendResponse(data ? { data: data } : { error: "the file couldn't be read" }); });
+    return true; // async response
+  });
+
   function scrapeMessenger() {
     var messages = [];
     var inboxIds = [];
@@ -1899,6 +1951,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     msgrPhotosSkipped = 0;
     msgrVideoRefs = Object.create(null);
     msgrFaceRefs = Object.create(null);
+    msgrFileRefs = Object.create(null);
     msgrPhotoRefs = Object.create(null); // only the current render's bubble images are valid
     var links = listLinks();
     var fails = scrapeList(messages, inboxIds, listMeta, links);

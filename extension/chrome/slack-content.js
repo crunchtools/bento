@@ -781,20 +781,85 @@ function bentoSlackMediaId(sourceMessageId, index) {
     look();
   }
 
+  // --- Opening a thread in the page as it stands (a2955) ---------------------------------
+  //
+  // Loading Slack again to get to a thread takes it 4 to 9 seconds and cuts off whatever Bento is reading there. So
+  // the thread is opened as Scott would open it: its conversation from the sidebar when another is showing, then the
+  // replies under its first message, or "Reply in thread" on it. Only what Slack has drawn can be clicked; for
+  // anything else the worker loads the thread's own address.
+  var THREAD_OPEN_MS = 2000; // Slack takes about a quarter of a second; after this the page isn't going to
+
+  // The message ``ts`` as the open conversation shows it, not its copy in the thread pane. null when it isn't drawn.
+  function messageInConversation(ts) {
+    var pane = threadPaneEl();
+    return Array.from(document.querySelectorAll('[data-qa="message_container"]')).find(function (box) {
+      return !(pane && pane.contains(box)) && tsStringOf(box) === ts;
+    }) || null;
+  }
+
+  // The view Slack is showing, by the id it gives each one in the browser's history; "" when it has none.
+  function slackViewId() {
+    return (window.history && window.history.state && window.history.state.id) || "";
+  }
+
+  // Opens thread ``root`` of conversation ``conv``, one click each time ``step`` is called with the page ready for it.
+  function threadOpener(conv, root) {
+    var clicks = 0; // each is one view further on in the browser's history
+    var atConversation = false;
+    var hovered = null;
+    var asked = false;
+    function press(el) {
+      clicks++;
+      el.click();
+    }
+    return {
+      // False when there is nothing in the page to open it with, and waiting won't change that.
+      step: function () {
+        if (asked) return true;
+        if (conversationId() !== conv) {
+          if (atConversation) return true; // on its way there
+          var row = q(document, '[data-qa-channel-sidebar-channel-id="' + conv + '"]');
+          if (!row) return false;
+          atConversation = true;
+          press(row);
+          return true;
+        }
+        var first = messageInConversation(root);
+        if (!first) return atConversation; // just opened, so it may yet be drawn
+        var control = q(first, '[data-qa="reply_bar_count"]') || q(first, '[data-qa="start_thread"]');
+        if (control) {
+          asked = true;
+          press(control);
+        } else if (hovered !== first) { // Slack draws a message's buttons once the pointer is over it
+          hovered = first;
+          (q(first, ".c-message_kit__gutter") || first).dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+        }
+        return true;
+      },
+      // Put Slack back where it was, unless it has moved on from ``view`` or Scott is using it there.
+      goBack: function (view) {
+        if (clicks && view && slackViewId() === view && !inUse()) window.history.go(-clicks);
+      }
+    };
+  }
+
   // Send one draft through the page's composer: open -> typed -> pressed -> cleared. Every step is taken
   // when Slack's DOM changes, never on a page timer: Chrome slows timers in a hidden tab, by up to a
   // minute, which could let a send the worker had already reported as failed go out afterwards. The worker
   // holds the clock and calls the send off (BENTO_CANCEL_SLACK); ``deadline`` is the backstop if the
   // worker itself is gone. Once called off, nothing can press Send.
+  // ``inPage``: a thread is to be opened in the page as it stands; if that can't be done the answer is ``unopened``,
+  // nothing typed, and the worker loads its address and asks again. Then Slack opens it, with the same clicks to help
+  // if it hasn't.
   var UNSENT_TEXT = "that Slack conversation has unsent text in it; send or clear it in Slack first";
   var DRAFT_SETTLE_MS = 2000; // how long a box must stay empty first: Slack draws it, and only then puts a draft in
   var DRAFT_ANSWER_MS = 5000; // how long to wait for Slack's own list of drafts
-  function runSlackSend(draft, deadline, respond) {
+  function runSlackSend(draft, deadline, inPage, respond) {
     var want = draft.slack_channel || "";
     var body = draft.body || "";
     var wantsThread = bentoSlackWantsThread(want);
     // Content-free per-stage flags, mirrored into the worker's slack-send diag.
-    var diag = { editorFound: 0, draftsListed: 0, textVerified: 0, sendClicked: 0, composerCleared: 0 };
+    var diag = { openedInPage: 0, editorFound: 0, draftsListed: 0, textVerified: 0, sendClicked: 0, composerCleared: 0 };
     var stage = "open";
     var box = null;
     var place = want; // where it was typed: a draft from before ``want`` was filled in doesn't say
@@ -806,19 +871,24 @@ function bentoSlackMediaId(sourceMessageId, index) {
     var asked = false;
     var hasDraft; // what Slack says of a draft there (null: it didn't), undefined until it has
     var usesBefore = 0; // Scott's own use of the tab, up to when Bento typed
+    var opener = wantsThread && draft.slack_conv_id ? threadOpener(draft.slack_conv_id, want) : null;
+    var mayOpen = inPage;
+    var openedView = ""; // the view with the thread in it
     var done = false;
     var stepping = false;
     var observer = new MutationObserver(function () { step(); });
 
     // ``maybe_sent``: Send may have been pressed, by Bento or by Scott, and nothing showed that it went. ``retry``:
     // nothing was typed, and it is to be tried again later.
-    function finish(ok, error, retry) {
+    // ``unopened``: nor was the thread open.
+    function finish(ok, error, retry, unopened) {
       if (done) return;
       done = true;
       observer.disconnect();
       if (activeSend === job) activeSend = null;
       var reply = { ok: ok, error: error, diag: diag };
       if (retry) reply.retry = true;
+      if (unopened) reply.unopened = true;
       if (stage === "pressed" && !ok) reply.maybe_sent = true;
       if (stage === "typed") {
         // Take Bento's words back out, so they aren't left for Scott to send by accident. Never anything of his: the
@@ -834,6 +904,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
           takeOutLater(place, body);
         }
       }
+      if (opener && inPage) opener.goBack(openedView); // a page loaded for this is put back by the worker
       respond(reply);
     }
 
@@ -877,11 +948,19 @@ function bentoSlackMediaId(sourceMessageId, index) {
       }
       if (wrongWorkspace(draft.account)) { finish(false, "a different Slack workspace is open"); return; }
       // Re-checked on every step, so the page moving between typing and sending stops the send.
-      if (bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId())) return;
+      if (bentoSlackThreadGuard(want, currentThreadRootTs(), conversationId())) {
+        if (stage === "open" && opener && mayOpen) {
+          if (inUse()) { finish(false, "Slack is in use", true); return; }
+          if (!opener.step() && inPage) finish(false, bentoSlackStageError(stage), false, true);
+        }
+        return;
+      }
       if (stage === "open") {
         box = slackComposer(wantsThread);
         if (!box) return;
         diag.editorFound = 1;
+        openedView = slackViewId();
+        if (inPage) diag.openedInPage = 1;
         if (inUse()) { finish(false, "Slack is in use", true); return; }
         // Slack's list may still name the words Bento left there itself.
         if (holdsHisWords(box, left) || (hasDraft && !left)) { finish(false, UNSENT_TEXT); return; }
@@ -930,6 +1009,12 @@ function bentoSlackMediaId(sourceMessageId, index) {
       attributes: true, attributeFilter: ["aria-disabled", "disabled", "data-qa"]
     });
     step();
+    if (opener && !done) window.Bento.bgTick(THREAD_OPEN_MS).then(function () {
+      if (stage !== "open" || box) return;
+      if (inPage) { finish(false, bentoSlackStageError(stage), false, true); return; }
+      mayOpen = true;
+      step();
+    });
   }
 
   // What the worker may have changed in Slack for something done in Bento. Each goes through Slack's own API
@@ -1000,7 +1085,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
       sendResponse({ ok: false, error: "another Slack send is still in progress; nothing was sent" });
       return;
     }
-    runSlackSend(message.draft || {}, message.deadline || Infinity, sendResponse);
+    runSlackSend(message.draft || {}, message.deadline || Infinity, message.inPage === true, sendResponse);
     return true; // async response
   });
 

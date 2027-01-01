@@ -305,7 +305,7 @@ class ThreadsMixin(_Base):
     def _files_json(self, m: StoredMessage) -> list[dict[str, str]]:
         """A message's files by name. ``url`` opens one in Bento, "" when Bento hasn't its contents; a Slack one then
         still has its ``link`` to open it there."""
-        if m.source in ("slack", "linkedin"):
+        if m.source in ("slack", "linkedin", "messenger"):
             held = self._store.files_held([str(f["id"]) for f in m.files])
             named = [(str(f["name"]), f["id"] in held, str(f["link"])) for f in m.files]
         else:
@@ -763,7 +763,7 @@ class ThreadsMixin(_Base):
             "replying_to": {
                 "conversation": detail.chat_name,
                 "from": "" if found is None else "yourself" if mine else found.from_name,
-                "text": "" if found is None else found.body_text.strip() or found.snippet,
+                "text": "" if found is None else found.body_text.strip() or found.subject,
             },
         }
 

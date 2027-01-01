@@ -160,6 +160,8 @@ const SLACK_CANCEL_GRACE_MS = 1500;
 // message: wait this long before returning the tab to where it was. The return itself is capped too.
 const SLACK_SETTLE_MS = 2500;
 const SLACK_RETURN_TIMEOUT_MS = 10000;
+// After a thread was opened in the page, which goes back by itself: until then its address is not where it will be.
+const SLACK_BACK_MS = 1000;
 // A change asked of Slack directly: a read mark, an archive or a reaction.
 const SLACK_ACT_TIMEOUT_MS = 15000;
 // A Slack send that had to wait is tried again this soon, not at the next alarm. Under the 30s after which Chrome
@@ -178,13 +180,14 @@ const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
 // and reported here. A per-address lookupByEmail is unavailable to this token type, so the harvest
 // is the only source.
 const EMAIL_AVATARS_REPORT_PATH = "/api/avatars/email-report";
-// The contents of a file on a Slack or LinkedIn message, which an ingest answer asked for.
+// The contents of a file on a Slack, LinkedIn or Messenger message, which an ingest answer asked for.
 const SLACK_FILES_PATH = "/api/slack-files";
 const SLACK_FILE_TIMEOUT_MS = 30000;
 const FILE_TRIES = 3; // for one file, for as long as the worker lives
-const LOST_FILES_KEY = "bentoLinkedinFilesLost"; // in storage.session, as the worker may be stopped between tries
+const LOST_FILES_KEY = "bentoFilesLost"; // LinkedIn's and Messenger's, in storage.session, as the worker may be stopped between tries
 const SLACK_FILE_MAX_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
-const LINKEDIN_FILE_TIMEOUT_MS = 40000; // the tab gives up at 30 s
+const TAB_FILE_TIMEOUT_MS = 40000; // the LinkedIn tab gives up at 30 s
+const TAB_FILE_ASK = { linkedin: "BENTO_LI_FILE", messenger: "BENTO_MSGR_FILE" };
 // After a 429 or an empty run (fetches attempted, nothing came back), pause the backfill this long
 // so we never hammer Gmail under pushback. storage.session survives worker suspension.
 const BODIES_BACKOFF_MS = 30 * 60 * 1000;
@@ -1711,15 +1714,17 @@ function messageTab(tabId, message, timeoutMs) {
 // Ask a Slack tab's content script to send the draft, injecting the scripts first if the tab has none.
 // The draft is handed over a second time ONLY when nothing was there to receive the first: a tab that
 // took the draft and then went quiet may have sent it, and asking again could post it twice.
-async function slackSendViaTab(tabId, draft, deadline) {
-  const message = { type: "BENTO_SEND_SLACK", draft: draft, deadline: deadline };
+// ``inPage``: open its thread without loading the page again; ``unopened`` in the answer says that couldn't be done.
+async function slackSendViaTab(tabId, draft, deadline, inPage) {
+  const message = { type: "BENTO_SEND_SLACK", draft: draft, deadline: deadline, inPage: inPage };
   const timeoutMs = SLACK_SEND_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS; // the caller calls it off before this
   let answer = await messageTab(tabId, message, timeoutMs);
   if (answer.absent && (await injectSlackScripts(tabId))) answer = await messageTab(tabId, message, timeoutMs);
   if (answer.absent) return { ok: false, error: "Slack tab unreachable; nothing was sent" };
   const resp = answer.resp;
   if (!resp) return { ok: false, maybe_sent: true, error: "no answer from the Slack tab; check Slack before retrying" };
-  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), diag: resp.diag };
+  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), unopened: !!resp.unopened,
+    diag: resp.diag };
 }
 
 // Send one Slack draft (best-effort, verifies, fails safe). Bento opens the draft's conversation in the
@@ -1772,7 +1777,7 @@ async function sendOnSlackTab(draft, visit) {
   // thread id or any message text): where a send stalls shows up in /api/diag without leaking anything.
   const diag = {
     draft: draft.id, tabFound: 0, teamFound: 0, deepLink: slackDeepLinkShape(draft),
-    navIssued: 0, urlAfterNavOk: 0, editorFound: 0, draftsListed: 0, textVerified: 0,
+    openedInPage: 0, navIssued: 0, urlAfterNavOk: 0, editorFound: 0, draftsListed: 0, textVerified: 0,
     sendClicked: 0, composerCleared: 0,
   };
   const finish = (r) => {
@@ -1785,8 +1790,9 @@ async function sendOnSlackTab(draft, visit) {
   };
   const deadline = Date.now() + SLACK_SEND_TIMEOUT_MS; // finding the tab counts too
   const conv = draft.slack_conv_id || "";
-  // Slack drops the thread from the address once it has opened it, so the URL can't say whether a thread
-  // is open: a thread reply always navigates, a conversation only when it isn't the one already open.
+  // A conversation is navigated to when it isn't the one already open. For a thread the address can't say, since
+  // Slack drops it from there once opened, but the page can, and can usually open it: that takes it a moment, where
+  // loading Slack again takes 4 to 9 s, so it is only loaded when the page couldn't (a2955).
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
   const ranked = await rankSlackTabs(draft.account, conv, isThread, draft.slack_channel || conv);
   Object.assign(diag, slackTabCounts(ranked));
@@ -1807,10 +1813,18 @@ async function sendOnSlackTab(draft, visit) {
   diag.teamFound = team ? 1 : 0;
   const target = slackDeepLink(team, draft);
   const openConv = ((priorUrl.match(/\/client\/[^/]+\/([A-Z0-9]+)/i) || [])[1] || "");
-  const navigated = !!target && (isThread || openConv !== conv);
-  if (navigated && look && look.reading) return hold("Slack is being read"); // going elsewhere would cut the read off
+  const inPage = !!target && isThread && !!look;
+  let navigated = !!target && !inPage && (isThread || openConv !== conv);
+  // Going elsewhere would cut the read off. Not for a thread reply: a full read can take minutes, and the page that
+  // loads next takes up again what this one left unread (slack-api.js catchUp).
+  if (navigated && !isThread && look && look.reading) return hold("Slack is being read");
 
   const drive = async () => {
+    if (inPage) {
+      const answer = await slackSendViaTab(tab.id, draft, deadline, true);
+      if (!answer.unopened || Date.now() > deadline) return answer;
+      navigated = true;
+    }
     if (navigated) {
       diag.navIssued = 1;
       if (!(await navigateTab(tab.id, target, SLACK_SEND_TIMEOUT_MS))) {
@@ -1819,7 +1833,7 @@ async function sendOnSlackTab(draft, visit) {
       // Whether the page landed on the conversation (Slack can bounce a path change); a flag only.
       diag.urlAfterNavOk = (await tabUrl(tab.id)).indexOf("/" + conv) !== -1 ? 1 : 0;
     }
-    return slackSendViaTab(tab.id, draft, deadline);
+    return slackSendViaTab(tab.id, draft, deadline, false);
   };
   const sending = drive().catch((e) => (
     { ok: false, error: "Slack send failed: " + (e && e.message ? e.message : String(e)) }));
@@ -1830,6 +1844,7 @@ async function sendOnSlackTab(draft, visit) {
       || { ok: false, maybe_sent: true, error: "Slack send timed out; check Slack before retrying" };
   }
   if (navigated && priorUrl) visit.returning = returnSlackTab(tab.id, conv, priorUrl, r.ok);
+  else if (inPage) visit.returning = sleep(SLACK_BACK_MS);
   return finish(r);
 }
 
@@ -2578,7 +2593,8 @@ function requestScrape(manual) {
 
 // Fetch the contents of the files Bento asked for (``wanted``, their ids) out of a batch it has just stored, and hand
 // them over. Slack's only the worker can: files.slack.com lets no page read it, and takes the signed-in session's cookie.
-// LinkedIn's the tab the batch came from fetches, being on the site they are on. One at a time. The address comes from
+// LinkedIn's the tab the batch came from fetches, being on the site they are on, and Messenger's that tab already holds,
+// decrypted. One at a time. The address comes from
 // the site's own data and no other site is ever asked; the log has counts only.
 let fileLine = Promise.resolve();
 const fileTries = new Map(); // file id -> how often it has failed
@@ -2593,18 +2609,18 @@ function fetchFiles(source, rows, wanted, tabId) {
       try {
         const res = await bentoFetch(SLACK_FILES_PATH, { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ source: source, message: file.message, id: file.id,
-            data: await (source === "linkedin" ? linkedinFileContents(tabId, file) : slackFileContents(file)) }) });
+            data: await (source in TAB_FILE_ASK ? tabFileContents(source, tabId, file) : slackFileContents(file)) }) });
         if (!res.ok || !(await res.json()).stored) throw new Error("Bento didn't keep it");
         stored += 1;
       } catch (err) {
         const tries = Math.max(fileTries.get(file.id) || 0, file.tries || 0) + 1;
         fileTries.set(file.id, tries);
-        if (tries < FILE_TRIES) failed.push({ id: file.id, message: file.message, url: file.url, mime: file.mime, tries: tries });
+        if (tries < FILE_TRIES) failed.push({ id: file.id, message: file.message, url: file.url, mime: file.mime, tries: tries, source: source, tab: tabId });
         console.warn("Bento: a " + source + " file could not be fetched", err);
       }
     }
     workerDiag(source + "-files", { asked: files.length, stored: stored });
-    if (source !== "linkedin") return;
+    if (!(source in TAB_FILE_ASK)) return;
     // The tab sends a message once, so nothing else would ask for these again: they wait for the next alarm (a2926).
     const { [LOST_FILES_KEY]: lost = [] } = await chrome.storage.session.get(LOST_FILES_KEY);
     const waiting = lost.filter((l) => !files.some((f) => f.id === l.id)).concat(failed);
@@ -2613,19 +2629,24 @@ function fetchFiles(source, rows, wanted, tabId) {
   return fileLine;
 }
 
-// Try again for the LinkedIn files that couldn't be fetched. With no LinkedIn tab to ask they wait, and it doesn't count
-// as a try.
-async function retryLinkedinFiles() {
+// Try again for the files that couldn't be fetched. Any LinkedIn tab will do for LinkedIn's: with none to ask they wait,
+// and it doesn't count as a try. Only the tab that named a Messenger file holds it.
+async function retryLostFiles() {
   const { [LOST_FILES_KEY]: lost = [] } = await chrome.storage.session.get(LOST_FILES_KEY);
-  const found = lost.length ? await findLinkedinTab() : null;
-  if (found) await fetchFiles("linkedin", lost.map((f) => ({ source_message_id: f.message, files: [f] })), lost.map((f) => f.id), found.tab.id);
+  const again = (source, files, tabId) =>
+    fetchFiles(source, files.map((f) => ({ source_message_id: f.message, files: [f] })), files.map((f) => f.id), tabId);
+  for (const file of lost.filter((f) => f.source === "messenger")) await again("messenger", [file], file.tab);
+  const linkedin = lost.filter((f) => f.source === "linkedin");
+  const found = linkedin.length ? await findLinkedinTab() : null;
+  if (found) await again("linkedin", linkedin, found.tab.id);
 }
 
-// One LinkedIn file's contents in base64, from the tab. A tab that closed or never answers doesn't hold up the rest.
-function linkedinFileContents(tabId, file) {
+// One LinkedIn or Messenger file's contents in base64, from the tab. A tab that closed or never answers doesn't hold up
+// the rest.
+function tabFileContents(source, tabId, file) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("no answer from the LinkedIn tab")), LINKEDIN_FILE_TIMEOUT_MS);
-    chrome.tabs.sendMessage(tabId, { type: "BENTO_LI_FILE", file: { url: file.url, mime: file.mime } }, (reply) => {
+    const timer = setTimeout(() => reject(new Error("no answer from the " + source + " tab")), TAB_FILE_TIMEOUT_MS);
+    chrome.tabs.sendMessage(tabId, { type: TAB_FILE_ASK[source], file: { url: file.url, mime: file.mime } }, (reply) => {
       clearTimeout(timer);
       const lost = chrome.runtime.lastError;
       if (reply && reply.data) resolve(reply.data);
@@ -3226,7 +3247,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     drainPeople();
     drainGmailDrafts();
     drainBodies();              // fill real source for messages we only hold a shell for
-    retryLinkedinFiles().catch((err) => console.warn("Bento: retrying the LinkedIn files failed", err));
+    retryLostFiles().catch((err) => console.warn("Bento: retrying the files failed", err));
   }
 });
 

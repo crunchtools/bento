@@ -244,6 +244,7 @@ function slackPage(opts) {
   };
   const location = { pathname: "/client/E0GRID01/" + o.conv, host: "app.slack.com" };
   const window = {
+    history: o.history,
     innerWidth: o.unshown ? 0 : 1280, innerHeight: o.unshown ? 0 : 800,
     localStorage: { getItem: () => JSON.stringify({ lastActiveTeamId: "T0TEAM01", teams: { T0TEAM01: { name: "Example", domain: "example" } } }) },
     Bento: {
@@ -287,9 +288,9 @@ function slackPage(opts) {
     mutate: (fn) => { fn(); [...observers].forEach((ob) => ob.fn()); },
     tell: (message) => { let reply; listeners.forEach((fn) => fn(message, {}, (r) => { reply = r; })); return reply; },
     listen: (message, respond) => listeners.forEach((fn) => fn(message, {}, respond)),
-    send: (draft, deadline) => {
+    send: (draft, deadline, inPage) => {
       const got = { reply: null };
-      listeners.forEach((fn) => fn({ type: "BENTO_SEND_SLACK", deadline,
+      listeners.forEach((fn) => fn({ type: "BENTO_SEND_SLACK", deadline, inPage,
         draft: Object.assign({ id: 1, account: o.account, body: "hello there" }, draft) }, {}, (r) => { got.reply = r; }));
       return got;
     },
@@ -682,6 +683,98 @@ test("send: a second draft is refused while one is in progress", () => {
   page.send({ slack_channel: ROOT });
   const second = page.send({ id: 2, slack_channel: ROOT });
   assert.match(second.reply.error, /still in progress/);
+});
+
+// --- opening a thread in the page as it stands (a2955) -------------------------------------------------
+
+// A page that opens conversations and threads when clicked, as Slack does: each click is one more view in ``views``,
+// and history.go goes back through them. ``first`` is the message that starts ROOT's thread, with ``replies`` or not.
+function clickablePage(opts) {
+  const o = Object.assign({ conv: "C0OTHER99", replies: true, drawn: true }, opts);
+  const views = ["before"];
+  const waits = [];
+  const history = { get state() { return { id: views.at(-1) }; }, go: (n) => { views.splice(n); } };
+  const page = slackPage(Object.assign({ waits, history }, o));
+  const button = (qa) => {
+    const el = new Node({ tag: "button", "data-qa": qa });
+    el.click = () => page.mutate(() => { views.push("thread"); page.openThread(ROOT); });
+    return el;
+  };
+  const gutter = new Node({ class: "c-message_kit__gutter" });
+  const first = new Node({ "data-qa": "message_container", "data-ts": ROOT }, [gutter]);
+  if (o.replies) first.append(button("reply_bar_count"));
+  gutter.dispatchEvent = (e) => { if (e.type === "mouseover") page.mutate(() => first.append(button("start_thread"))); };
+  if (o.conv === CHAN && o.drawn) page.root.append(first);
+  if (o.row) {
+    const row = page.root.append(new Node({ "data-qa-channel-sidebar-channel-id": CHAN }));
+    row.click = () => page.mutate(() => {
+      views.push("conversation");
+      page.location.pathname = "/client/E0GRID01/" + CHAN;
+      if (o.drawn) page.root.append(first);
+    });
+  }
+  const got = page.send({ slack_channel: ROOT, slack_conv_id: CHAN }, undefined, o.inPage !== false);
+  const settle = () => { for (let n = 0; n < 3; n++) page.mutate(() => {}); }; // a browser tells of a click's changes after it
+  settle();
+  const after = (ms) => { waits.filter((w) => w.ms === ms && !w.over).forEach((w) => { w.over = true; w.fn(); }); settle(); };
+  return { page, got, views, after };
+}
+const inThread = [{ composer: "thread", text: "hello there" }];
+
+test("send: opens the thread from its first message, sends there, and puts Slack back (a2955)", () => {
+  for (const o of [{ conv: CHAN }, { conv: CHAN, replies: false }, { row: true }, { row: true, replies: false }]) {
+    const { page, got, views, after } = clickablePage(o);
+    assert.equal(views.at(-1), "thread");
+    after(2000); // the box has had its time to show a draft of Scott's
+    assert.deepEqual([page.sent, got.reply.ok, got.reply.diag.openedInPage], [inThread, true, 1]);
+    assert.deepEqual(views, ["before"]);
+  }
+});
+
+test("send: a thread already open is used as it is, and left open (a2955)", () => {
+  const { page, got, views, after } = clickablePage({ conv: CHAN, threadRoot: ROOT });
+  after(2000);
+  assert.deepEqual([page.sent, got.reply.ok, views], [inThread, true, ["before"]]);
+});
+
+test("send: a thread with nothing in the page to open it is given back at once, untouched (a2955)", () => {
+  for (const o of [{}, { conv: CHAN, drawn: false }]) {
+    const { page, got } = clickablePage(o);
+    assert.deepEqual([got.reply.ok, got.reply.unopened, got.reply.maybe_sent], [false, true, undefined]);
+    assert.deepEqual([page.sent, page.observers.size], [[], 0]);
+  }
+});
+
+test("send: a thread that doesn't open when clicked is given back soon, and not sent to later (a2955)", () => {
+  const { page, got, after } = clickablePage({ row: true, drawn: false });
+  assert.equal(got.reply, null); // its first message may yet be drawn
+  after(2000);
+  assert.deepEqual([got.reply.unopened, page.observers.size], [true, 0]);
+  page.mutate(() => page.openThread(ROOT));
+  after(2000);
+  assert.deepEqual(page.sent, []);
+});
+
+test("send: with the thread's own address loaded, Slack gets time to open it before Bento clicks (a2955)", () => {
+  const { page, got, views, after } = clickablePage({ conv: CHAN, inPage: false });
+  assert.deepEqual([views, got.reply], [["before"], null]);
+  after(2000);
+  assert.equal(views.at(-1), "thread");
+  after(2000);
+  assert.deepEqual([page.sent, got.reply.ok], [inThread, true]);
+  assert.equal(views.at(-1), "thread"); // the worker puts this tab back
+});
+
+test("send: nothing is clicked while Scott is using the tab, and Slack stays where he went (a2955)", () => {
+  const page = slackPage({ conv: CHAN, focused: true, sidebar: new Node({ "data-qa-channel-sidebar-channel-id": CHAN }) });
+  page.use({ isTrusted: true });
+  const got = page.send({ slack_channel: ROOT, slack_conv_id: CHAN }, undefined, true);
+  assert.deepEqual([got.reply.retry, got.reply.unopened, got.reply.error], [true, undefined, "Slack is in use"]);
+  const moved = clickablePage({ row: true });
+  moved.page.main.button.click = () => {};
+  moved.page.pane.button.click = () => { moved.page.sent.push("pressed"); moved.views.push("his"); moved.page.pane.editor.ownText = ""; };
+  moved.after(2000);
+  assert.deepEqual([moved.got.reply.ok, moved.views], [true, ["before", "conversation", "thread", "his"]]);
 });
 
 // --- the sidebar scrape ------------------------------------------------------------------------------

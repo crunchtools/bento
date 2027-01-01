@@ -93,6 +93,20 @@ function photoSrc(img, cdn) {
   return /^(blob|data):/.test(src) || (cdn && cdn.test(src)) ? src : "";
 }
 
+// A blob's bytes as base64 (no data: prefix), or null when they can't be read; never rejects.
+function blobBase64(blob) {
+  return new Promise(function (resolve) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var out = String(reader.result || "");
+      var comma = out.indexOf(",");
+      resolve(comma >= 0 ? out.slice(comma + 1) : null);
+    };
+    reader.onerror = function () { resolve(null); };
+    reader.readAsDataURL(blob);
+  });
+}
+
 // Read one rendered image's bytes as base64 (no data: prefix) with its mime, capped at ``maxBytes``. Best-effort:
 // resolves null on anything not safely capturable (not an image, over-cap, fetch failed); never rejects, and
 // never logs a byte or a URL. No cookie, login or referrer is sent with it, unless ``credentials`` is "same-origin":
@@ -106,14 +120,7 @@ function capturePhoto(img, maxBytes, cdn, credentials) {
           resolve(null);
           return;
         }
-        var reader = new FileReader();
-        reader.onload = function () {
-          var out = String(reader.result || "");
-          var comma = out.indexOf(",");
-          resolve(comma >= 0 ? { mime: blob.type, data: out.slice(comma + 1) } : null);
-        };
-        reader.onerror = function () { resolve(null); };
-        reader.readAsDataURL(blob);
+        blobBase64(blob).then(function (data) { resolve(data === null ? null : { mime: blob.type, data: data }); });
       })
       .catch(function (err) { void err; resolve(null); });
   });
@@ -300,6 +307,7 @@ if (typeof module !== "undefined" && module.exports) {
     bgTick: bgTick,
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
+    blobBase64: blobBase64,
     enrichPhotos: enrichPhotos,
     syncFetch: syncFetch,
     workerFetch: workerFetch,
@@ -777,6 +785,7 @@ if (typeof module !== "undefined" && module.exports) {
     bgTick: bgTick,
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
+    blobBase64: blobBase64,
     enrichPhotos: enrichPhotos,
     alive: function () { return !orphaned && !isContextGone(); },
     start: start

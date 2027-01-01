@@ -668,6 +668,16 @@ test("hasDraft: finds Scott's unsent draft by its conversation, or by its thread
   assert.deepEqual(found, [true, true, false, false, false]);
 });
 
+test("hasDraft: a send's question goes ahead of a read under way, and doesn't wait for its pace (a2955)", async () => {
+  const slack = loadApi(healthy);
+  const read = slack.api.backfill();
+  await slack.pass(2000); // in the thick of it
+  const before = slack.browser.clock.now;
+  await slack.api.hasDraft("D0ABC123", "1735241234.001200");
+  assert.equal(slack.times[slack.calls.indexOf("drafts.list")], before);
+  await read;
+});
+
 test("hasDraft: an answer it can't be sure of is never taken for no draft (a2904)", async () => {
   const other = { destinations: [{ channel_id: "D0OTHER1" }] };
   for (const answer of [

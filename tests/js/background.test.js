@@ -1492,9 +1492,12 @@ test("sendSlackDraft: waits while Scott is using Slack, or while going there wou
   assert.deepEqual(await send({ busy: true }, SLACK_DM), inUse);
   assert.deepEqual(await send({ busy: true, open: true }, SLACK_DM, "D0ABC123"), inUse);
   assert.deepEqual(await send({ reading: true }, SLACK_DM), beingRead);
-  assert.deepEqual(await send({ reading: true, open: true }, SLACK_THREAD, "C0CHAN99"), beingRead);
   // Already there: nothing has to move, so a read isn't cut off.
-  assert.deepEqual(await send({ reading: true, open: true }, SLACK_DM, "D0ABC123"), [true, false, "", 1, 0, undefined, 0]);
+  const through = [true, false, "", 1, 0, undefined, 0];
+  assert.deepEqual(await send({ reading: true, open: true }, SLACK_DM, "D0ABC123"), through);
+  // Nor does a thread reply wait for one: the page opens the thread as it stands (a2955).
+  assert.deepEqual(await send({ reading: true, open: true }, SLACK_THREAD, "C0CHAN99"), through);
+  assert.deepEqual(await send({ reading: true }, SLACK_THREAD), through);
 });
 
 test("sendSlackDraft: what the page says of a send is passed on, whether it waits or may have gone out (a2829)", async () => {
@@ -2608,7 +2611,66 @@ test("every alarm asks Slack for the light read, and for the full one when it is
   assert.equal(slackSent.length, 3);
 });
 
-test("sendSlackDraft: a DM already open is not reloaded, but a thread always is", async () => {
+// A page that can't open a thread as it stands, and sends once its address has been loaded. ``asks`` notes each request.
+const needsLoading = (look, asks) => (m, reply) => {
+  if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, ...look });
+  if (m.type !== "BENTO_SEND_SLACK") return;
+  asks.push(m.inPage);
+  reply(m.inPage ? { ok: false, unopened: true, error: "nothing was sent" } : { ok: true });
+};
+
+test("sendSlackDraft: a thread reply doesn't load Slack again when the page can open the thread (a2955)", async () => {
+  const asks = [];
+  const { worker, log } = slackSendWorker({ answer: (m, reply) => {
+    if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
+    if (m.type === "BENTO_SEND_SLACK") { asks.push(m.inPage); reply({ ok: true, diag: { openedInPage: 1 } }); }
+  } });
+  assert.equal((await worker.sendSlackDraft(SLACK_THREAD)).ok, true);
+  await settle();
+  assert.deepEqual([asks, log.navs], [[true], []]);
+  assert.deepEqual([log.diags[0].openedInPage, log.diags[0].navIssued], [1, 0]);
+});
+
+test("sendSlackDraft: the next send waits for the page to go back from a thread it opened (a2955)", async () => {
+  // Opening the thread moved the tab to its channel, and the page takes a moment to leave it again.
+  const tabs = [{ id: 7, url: "https://app.slack.com/client/E0GRID01/C0ELSEWHERE" }];
+  const { worker, log } = slackSendWorker({ tabs, answer: (m, reply, w) => {
+    if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
+    if (m.type === "BENTO_SLACK_LIGHT") reply({ ok: true }); // the read between the two takes no time
+    if (m.type !== "BENTO_SEND_SLACK") return;
+    if (m.inPage) {
+      tabs[0].url = "https://app.slack.com/client/E0GRID01/C0CHAN99";
+      w.setTimeout(() => { tabs[0].url = "https://app.slack.com/client/E0GRID01/C0ELSEWHERE"; }, 100);
+    }
+    reply({ ok: true });
+  } });
+  await worker.sendSlackDraft(SLACK_THREAD);
+  await worker.sendSlackDraft({ id: 6, account: "E0GRID01", thread_id: "slack:C0CHAN99", slack_conv_id: "C0CHAN99", slack_channel: "C0CHAN99" });
+  assert.equal(log.navs[0], "https://app.slack.com/client/E0GRID01/C0CHAN99");
+});
+
+test("sendSlackDraft: a thread the page can't open is loaded, even during a read, sent once, and the tab put back (a2955)", async () => {
+  const asks = [];
+  const { worker, log } = slackSendWorker({ answer: needsLoading({ reading: true }, asks) });
+  const sent = await worker.sendSlackDraft(SLACK_THREAD);
+  await settle();
+  assert.deepEqual([sent.ok, sent.retry, asks], [true, false, [true, false]]);
+  assert.deepEqual(log.navs.map((u) => u.replace(/.*E0GRID01\//, "")), ["C0CHAN99/thread/C0CHAN99-1735241234.001200", "C0ELSEWHERE"]);
+});
+
+test("sendSlackDraft: a page that failed to send in a thread for any other reason is not asked again (a2955)", async () => {
+  for (const said of [{ ok: false, error: "unsent text" }, { ok: false, maybe_sent: true, error: "check Slack" }, { ok: false, retry: true, error: "Slack is in use" }]) {
+    const { worker, log } = slackSendWorker({ answer: (m, reply) => {
+      if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
+      if (m.type === "BENTO_SEND_SLACK") reply(said);
+    } });
+    worker.drainSends = () => undefined;
+    assert.equal((await worker.sendSlackDraft(SLACK_THREAD)).error, said.error);
+    assert.deepEqual([log.sent.length, log.navs], [1, []]);
+  }
+});
+
+test("sendSlackDraft: a DM already open is not reloaded; a thread is, by a tab that doesn't say what it shows", async () => {
   const at = (conv) => [{ id: 7, url: "https://app.slack.com/client/E0GRID01/" + conv }];
   const dm = slackSendWorker({ answer: sendOk, tabs: at("D0ABC123") });
   await dm.worker.sendSlackDraft(SLACK_DM);
@@ -2982,6 +3044,29 @@ test("LinkedIn files: one that couldn't be fetched is asked for again by itself 
   assert.deepEqual([never.asked.length, never.stored], [3, []]); // it is given up on as before
   const closed = await lostLinkedinFile([lost], 2, [{ id: 1, on: "gmail" }]);
   assert.equal(closed.asked.length, 1); // no LinkedIn tab to ask: it waits
+});
+
+test("Messenger files: only the tab that holds one is asked, and asked again when Bento didn't get it (a2936)", async () => {
+  const { worker, alarm } = tabWorker([{ id: 4, on: "messenger" }, { id: 7, on: "messenger" }]);
+  const asked = [], stored = [];
+  const tell = worker.chrome.tabs.sendMessage;
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type !== "BENTO_MSGR_FILE") return tell(id, message, cb);
+    asked.push([id, plain(message.file)]);
+    return cb({ data: "aGk=" });
+  };
+  const fetchNow = worker.bentoFetch;
+  worker.bentoFetch = async (path, opts) => {
+    if (path !== "/api/slack-files") return fetchNow(path, opts);
+    if (asked.length === 1) throw new Error("Bento is restarting");
+    stored.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({ stored: true }) };
+  };
+  const files = [{ id: "M42_a_0", name: "plan.txt", url: "blob:a", mime: "text/plain" }];
+  await worker.fetchFiles("messenger", [{ source_message_id: "M42_a", files }], ["M42_a_0"], 7);
+  for (let n = 0; n < 3; n++) { alarm(); await settle(); }
+  assert.deepEqual(asked, Array(2).fill([7, { url: "blob:a", mime: "text/plain" }]));
+  assert.deepEqual(stored, [{ source: "messenger", message: "M42_a", id: "M42_a_0", data: "aGk=" }]);
 });
 
 test("a search of a service whose one tab is asleep says so, and never that it isn't open (a2943)", async () => {

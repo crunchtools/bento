@@ -381,20 +381,27 @@ function bentoFailedSends(drafts, threadId, known) {
 
 // The tiles for what a Messenger message carries besides text (a video, voice clip, file, call or shared link), as
 // [{kind, label, detail, url, thumb}]. ``threadUrl`` is the conversation on messenger.com, where everything but
-// a shared link opens. A message stored before its media was kept is read from its "One video attached" line.
-// Pure (a2795 media).
+// a shared link opens, and a file Bento has its own copy of (a2936). A message stored before its media was kept is read
+// from its "One video attached" line. Pure (a2795 media).
 function bentoMediaTiles(m, threadUrl) {
   if (!m || m.source !== "messenger") return [];
   let media = m.media || [];
   if (!media.length) {
-    const found = /^(?:an?|one|\d+)\s+(video|audio file|voice message|file|rich content attachment)s?\s+attached$/i
+    const found = /^(?:an?|one|\d+)\s+(video|audio file|voice message|file|rich content attachment)s?\s+attached(?:, named\s[\s\S]+)?$/i
       .exec(String(m.body_text || "").trim());
     const kinds = { video: "video", "audio file": "audio", "voice message": "audio", file: "file" };
     if (found) media = [{ kind: kinds[found[1].toLowerCase()] || "link" }];
   }
   const labels = { video: "Video", audio: "Voice message", file: "File", link: "Shared content", call: "Call" };
   const photo = (m.photos || [])[0];
-  return media.filter(function (x) { return x && labels[x.kind]; }).map(function (x) {
+  const name = /\sattached, named\s+([\s\S]+)$/i.exec(String(m.body_text || "").trim());
+  const files = (m.files || []).map(function (f) {
+    return { kind: "file", label: f.name, detail: !f.url ? "Open in Messenger" : /\.pdf$/i.test(f.name) ? "Open" : "Download",
+      url: f.url || threadUrl || "", thumb: "" };
+  });
+  return files.concat(media.filter(function (x) {
+    return x && labels[x.kind] && !(x.kind === "file" && files.length);
+  }).map(function (x) {
     let host = "";
     try {
       const u = new URL(x.url || "");
@@ -402,12 +409,13 @@ function bentoMediaTiles(m, threadUrl) {
     } catch (e) { void e; }
     return {
       kind: x.kind,
-      label: ((x.kind === "call" || (x.kind === "link" && host)) && x.title) || labels[x.kind],
+      label: ((x.kind === "call" || x.kind === "file" || (x.kind === "link" && host)) && x.title)
+        || (x.kind === "file" && name && name[1]) || labels[x.kind],
       detail: host || "Open in Messenger",
       url: host ? x.url : threadUrl || "",
       thumb: (x.kind === "video" || x.kind === "link") && photo && photo.url ? photo.url : "",
     };
-  });
+  }));
 }
 
 // A LinkedIn message without the "[Photo]" lines that stand for its pictures, which are drawn instead, nor the
@@ -426,7 +434,7 @@ function bentoPhotoLines(m) {
 
 // Whether a message's text is only the line Messenger writes for an attachment, which its tile replaces.
 function bentoIsAttachmentLine(text) {
-  return /^(an?|one|\d+)\s+[a-z ]+\s+attached$/i.test(String(text || "").trim());
+  return /^(an?|one|\d+)\s+[a-z ]+\s+attached(, named\s[\s\S]+)?$/i.test(String(text || "").trim());
 }
 
 // The aggregate count on a reaction entry, defaulting to 1 for a missing or malformed value. Mirrors the

@@ -29,7 +29,7 @@ MESSENGER = SourceDescriptor(
         "new_message": "native",  # exactly one exact name match
         "reply": "native",
         "react": "native",
-        "open_attachments": "native",  # pictures
+        "open_attachments": "native",  # pictures go to /api/media; files open from Bento's own copy (a2936)
         "spam": "native",  # e2ee chats only; the server refuses a non-e2ee thread
         "delete": "native",  # Delete chat, behind the explicit confirm
         "mute": "native",

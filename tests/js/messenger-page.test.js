@@ -387,6 +387,10 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined, setInterval: () => 0,
     // Only Messenger's image servers answer; the server's long poll never does.
     fetch: (url, how) => {
+      if (url.startsWith("blob:")) {
+        if (!page.blobs || !(url in page.blobs)) return Promise.reject(new TypeError("Failed to fetch"));
+        return Promise.resolve({ ok: true, blob: () => Promise.resolve({ type: "application/octet-stream", size: page.blobs[url], url }) });
+      }
       if (!/fbcdn/.test(url)) return new Promise(() => undefined);
       page.fetched.push([url, how && how.credentials, how && how.referrerPolicy]);
       const size = /huge/.test(url) ? 3e6 : 30;
@@ -1423,6 +1427,41 @@ test("pictures: what Messenger shows is read without a login; faces, emoji and q
   assert.deepEqual([rows[41], rows[43]], ["bytes of chat41.jpg", undefined]);
   assert.ok(page.fetched.every(([url, credentials, referrer]) => url.startsWith(cdn) && credentials === "omit" && referrer === "no-referrer"));
   assert.ok(!page.fetched.some(([url]) => /quoted|seen|emoji|member/.test(url)));
+});
+
+// A file as the live page draws it: a download link named for it, at a page-local address once Messenger has decrypted it.
+const fileLink = (name, url) => new Node("a", { role: "link", target: "_blank", download: name, href: url }, [name]);
+
+test("files: one Messenger has decrypted is named to Bento, and handed over even after the page lets it go (a2936)", async () => {
+  const waiting = fileLink("late.txt", "#");
+  const page = openPage({ open: { cid: "42", name: "Pat Lee", bubbles: [
+    { id: "mid.1", from: "Pat Lee", text: "One file attached, named plan, v2.txt", parts: [fileLink("plan, v2.txt", "blob:https://www.messenger.com/a")] },
+    { id: "mid.2", from: "Pat Lee", text: "One file attached, named film.mkv", parts: [fileLink("film.mkv", "blob:https://www.messenger.com/b")] },
+    { id: "mid.3", from: "Pat Lee", text: "One file attached, named late.txt", parts: [waiting] },
+    { id: "mid.4", from: "Pat Lee", text: "One file attached, named gone.txt", parts: [fileLink("gone.txt", "blob:https://www.messenger.com/gone")] },
+  ] } });
+  page.blobs = { "blob:https://www.messenger.com/a": 53, "blob:https://www.messenger.com/b": 9 * 1024 * 1024, "blob:https://www.messenger.com/c": 4 };
+  await page.run(5000);
+  const read = () => JSON.parse(JSON.stringify(page.batched.filter((m) => m.source_message_id.startsWith("M"))));
+  const [plan, film, late, gone] = read();
+  const url = "blob:https://www.messenger.com/a";
+  assert.deepEqual(plan.files, [{ id: plan.source_message_id + "_0", name: "plan, v2.txt", mime: "application/octet-stream", size: 53, url }]);
+  assert.deepEqual(plan.media, [{ kind: "file", url: "", title: "plan, v2.txt" }]);
+  assert.equal(film.files[0].size, 9 * 1024 * 1024); // named, and too big for Bento to ask for
+  assert.equal(late.files, undefined);
+  assert.deepEqual([gone.files[0].name, gone.files[0].size], ["gone.txt", 0]);
+
+  const ask = (address) => new Promise((resolve) => page.listeners.forEach((fn) => fn({ type: "BENTO_MSGR_FILE", file: { url: address } }, null, resolve)));
+  page.blobs = { "blob:https://www.messenger.com/c": 4 }; // another chat was opened, and the page dropped its copies
+  assert.deepEqual({ ...(await ask(url)) }, { data: "bytes of a" });
+  assert.match((await ask("blob:https://www.messenger.com/b")).error, /no longer/);
+  assert.match((await ask("https://www.messenger.com/elsewhere")).error, /no longer/);
+
+  page.batched.length = 0;
+  waiting.attrs.href = "blob:https://www.messenger.com/c"; // decrypted since: that bubble alone goes again
+  page.listeners.forEach((fn) => fn({ type: "BENTO_SCRAPE_NOW" }, null, () => undefined));
+  await page.run(2000);
+  assert.deepEqual(read().map((m) => m.files.map((f) => f.name)), [["late.txt"]]);
 });
 
 test("a reaction added while the chat is open is sent, and so is its removal, but a redraw is not", async () => {

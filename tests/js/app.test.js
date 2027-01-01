@@ -273,6 +273,24 @@ test("mediaTiles: each kind says what it is and where it opens (a2795 media)", (
   assert.deepEqual(mediaTiles({ source: "gmail", body_text: "One file attached" }, home), []);
 });
 
+test("mediaTiles: a Messenger file is titled by its name and opens from Bento once it has a copy (a2936)", () => {
+  const home = "https://www.messenger.com/t/42/";
+  const line = "One file attached, named plan, v2.txt";
+  const media = [{ kind: "file", url: "", title: "plan, v2.txt" }];
+  const tiles = (over) => mediaTiles({ source: "messenger", body_text: line, media, ...over }, home);
+  const kept = "/api/attachment?id=messenger%3AM42_a&n=0";
+  assert.deepEqual(tiles({ files: [{ name: "plan, v2.txt", url: kept, link: "" }] }),
+    [{ kind: "file", label: "plan, v2.txt", detail: "Download", url: kept, thumb: "" }]);
+  assert.equal(tiles({ files: [{ name: "Plan.PDF", url: kept }] })[0].detail, "Open");
+  const there = [{ kind: "file", label: "plan, v2.txt", detail: "Open in Messenger", url: home, thumb: "" }];
+  assert.deepEqual(tiles({ files: [{ name: "plan, v2.txt", url: "" }] }), there); // no copy: too big, or not yet
+  assert.deepEqual(tiles({}), there);
+  assert.deepEqual(tiles({ media: [{ kind: "file", url: "", title: "" }] }), there); // stored before its name was kept
+  assert.deepEqual(tiles({ media: [] }), there);
+  assert.equal(isAttachmentLine(line), true); // the tile says it, so the line goes
+  assert.equal(isAttachmentLine("the file attached, named by me"), false);
+});
+
 test("accountKindLabel: each known kind has its own label, unknown falls back to Gmail", () => {
   assert.equal(accountKindLabel("slack"), "Slack");
   assert.equal(accountKindLabel("messages"), "Messages");
@@ -945,6 +963,16 @@ test("thread card (Slack): a file Bento has opens here, and one it hasn't opens 
   (function walk(n) { (n.childNodes || n.children || []).forEach((c) => { if (c.className === "bento-msg__file") shown.push(c); walk(c); }); })(card);
   assert.deepEqual(shown.map((n) => [n.textContent, n.href]), [["notes.txt", files[0].url],
     ["big.zip (opens in Slack)", link], ["gone.bin (too big for Bento; open in Slack)", ""]]);
+});
+
+test("thread card (Messenger): a file is one tile named for it, opening here, in place of its line (a2936)", () => {
+  const files = [{ name: "plan.txt", url: "/api/attachment?id=messenger%3AM42_a&n=0", link: "" }];
+  const card = renderMessageCard({ source: "messenger", from_name: "Pat", body_text: "One file attached, named plan.txt",
+    media: [{ kind: "file", url: "", title: "plan.txt" }], files }, true, false);
+  const tiles = nodesWithClass(card, "bento-msg__media--file");
+  assert.deepEqual(tiles.map((n) => n.href), [files[0].url]);
+  assert.deepEqual(nodesWithClass(card, "bento-msg__media-label").map((n) => n.textContent), ["plan.txt"]);
+  assert.deepEqual([nodesWithClass(card, "bento-msg__file").length, nodesWithClass(card, "bento-message__body").length], [0, 0]);
 });
 
 test("thread card (LinkedIn): a file is listed once, opening here or in LinkedIn, in place of its line (a2924)", () => {

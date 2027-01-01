@@ -23,8 +23,8 @@ else:
 
 
 def file_media_id(file_id: str) -> str:
-    """Where the contents of a message's file are kept in the media table. A LinkedIn file's id starts as its message's
-    does, with "M", and no Slack one."""
+    """Where the contents of a message's file are kept in the media table. A LinkedIn or Messenger file's id starts as
+    its message's does, with "M" ("M2-" on LinkedIn, which no Messenger chat's does), and no Slack one."""
     return ("linkedin-" if file_id.startswith("M") else "slack-") + file_id
 
 
@@ -111,7 +111,7 @@ class MediaMixin(_Base):
         held = self._conn.execute("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM media").fetchone()[0]
         return int(held) >= self._MEDIA_TOTAL_MAX_BYTES
 
-    # --- Files on Slack and LinkedIn messages --------------------------------------------
+    # --- Files on Slack, LinkedIn and Messenger messages ---------------------------------
     #
     # A read names a message's files; the extension then fetches the contents of those Bento asks for, with Scott's own
     # session, and posts them here. Kept in the media table under file_media_id.
@@ -162,8 +162,8 @@ class MediaMixin(_Base):
         return True
 
     def stored_file(self, message_id: str, index: int) -> tuple[str, str, bytes] | None:
-        """The ``index``-th file on a Slack or LinkedIn message as ``(name, content type, contents)``, or None
-        when there is no such file or Bento hasn't its contents."""
+        """The ``index``-th file on a Slack, LinkedIn or Messenger message as ``(name, content type, contents)``, or
+        None when there is no such file or Bento hasn't its contents."""
         with self._lock:
             row = self._conn.execute("SELECT files FROM messages WHERE message_id = ?", (message_id,)).fetchone()
         files = _file_items(str(row["files"])) if row is not None else ()
