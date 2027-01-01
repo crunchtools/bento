@@ -2713,7 +2713,7 @@ async function slackFilesWorker(files, wanted, answer) {
   Object.assign(worker, { AbortSignal, btoa, workerDiag: (type, fields) => log.diags.push({ type, ...plain(fields) }),
     fetch: async (url, opts) => { log.asked.push([url, opts.credentials]); return answer(url); },
     bentoFetch: async (path, opts) => { log.posts.push([path, JSON.parse(opts.body)]); return { ok: true, json: async () => ({ stored: true }) }; } });
-  log.again = () => worker.fetchSlackFiles([{ source_message_id: "1.2", files }, { source_message_id: "1.3" }], wanted);
+  log.again = () => worker.fetchFiles("slack", [{ source_message_id: "1.2", files }, { source_message_id: "1.3" }], wanted, 7);
   await log.again();
   return log;
 }
@@ -2725,7 +2725,7 @@ test("Slack files: only what Bento asked for is fetched, as him, and handed over
   const files = [{ id: "F0A", url: FILE_URL, mime: "text/plain" }, { id: "F0B", url: FILE_URL }, { id: "F0C", url: "" }];
   const log = await slackFilesWorker(files, ["F0A", "F0C"], () => slackFile([104, 105, 255], "text/plain"));
   assert.deepEqual(log.asked, [[FILE_URL, "include"]]);
-  assert.deepEqual(log.posts, [["/api/slack-files", { message: "1.2", id: "F0A", data: Buffer.from([104, 105, 255]).toString("base64") }]]);
+  assert.deepEqual(log.posts, [["/api/slack-files", { source: "slack", message: "1.2", id: "F0A", data: Buffer.from([104, 105, 255]).toString("base64") }]]);
   assert.deepEqual(log.diags, [{ type: "slack-files", asked: 1, stored: 1 }]);
 });
 
@@ -2739,4 +2739,20 @@ test("Slack files: a sign-in page, another site or a refusal is never stored, an
   }
   const elsewhere = await slackFilesWorker([{ ...file, url: "https://files.slack.com.example.net/x" }], ["F0A"], () => slackFile([1], "text/plain"));
   assert.deepEqual([elsewhere.asked, elsewhere.posts], [[], []]);
+});
+
+test("LinkedIn files: the tab the batch came from fetches them, and one it can't is not stored (a2924)", async () => {
+  const worker = loadWorker([], {});
+  const asked = [], posts = [], diags = [];
+  const answers = { "/a": { data: "aGk=" }, "/b": { error: "LinkedIn answered with a page" }, "/c": undefined };
+  Object.assign(worker, { workerDiag: (type, fields) => diags.push({ type, ...plain(fields) }),
+    fetch: () => assert.fail("the worker itself asks LinkedIn for nothing"),
+    bentoFetch: async (path, opts) => { posts.push([path, JSON.parse(opts.body)]); return { ok: true, json: async () => ({ stored: true }) }; } });
+  worker.chrome.tabs.sendMessage = (tabId, message, reply) => { asked.push([tabId, plain(message)]); reply(answers[message.file.url]); };
+  const files = ["a", "b", "c", "d"].map((x) => ({ id: "M2-x_" + x, url: "/" + x, mime: "application/pdf" }));
+  await worker.fetchFiles("linkedin", [{ source_message_id: "M2-x", files }], ["M2-x_a", "M2-x_b", "M2-x_c"], 7);
+  assert.deepEqual(asked[0], [7, { type: "BENTO_LI_FILE", file: { url: "/a", mime: "application/pdf" } }]);
+  assert.equal(asked.length, 3);
+  assert.deepEqual(posts, [["/api/slack-files", { source: "linkedin", message: "M2-x", id: "M2-x_a", data: "aGk=" }]]);
+  assert.deepEqual(diags, [{ type: "linkedin-files", asked: 3, stored: 1 }]);
 });

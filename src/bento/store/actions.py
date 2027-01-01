@@ -10,7 +10,13 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from bento.emoji import apply_own_reaction, is_single_emoji, own_reactions_replaced
-from bento.models import LINKEDIN_REACTIONS, MESSAGES_REACTIONS, MESSENGER_REACTIONS, SLACK_REACTIONS
+from bento.models import (
+    GMAIL_REACTION_SENT,
+    LINKEDIN_REACTIONS,
+    MESSAGES_REACTIONS,
+    MESSENGER_REACTIONS,
+    SLACK_REACTIONS,
+)
 from bento.sources import KNOWN_SOURCES, SOURCES
 
 from ._constants import (
@@ -685,13 +691,15 @@ class ActionsMixin(_Base):
             # message to react to until the conversation is opened, so refuse it (a2820).
             if source == "linkedin" and source_message_id.startswith("L"):
                 return None
-            # Gmail reactions are add-only: there is no native remove/change of a sent reaction.
-            if source == "gmail" and remove:
-                return {"refused": "Gmail can't remove a sent reaction"}
             # Gmail (offered is None) takes any single emoji; the fixed-set sources gate on membership.
             emoji_ok = is_single_emoji(emoji) if offered is None else emoji in offered
             if not emoji_ok or not source_message_id or place is None:
                 return None
+            # Gmail reactions are add-only: a sent one can't be removed, nor changed, as Gmail would keep both (a2924).
+            if source == "gmail" and (
+                remove or f"gmail:{source_message_id}" in self._gmail_reactions_sent_locked(thread_id)
+            ):
+                return {"refused": GMAIL_REACTION_SENT}
             full_mid = f"{source}:{source_message_id}"
             account = str(rows[0]["account"])
             mirrored = messenger_mirror and self._messenger_thread_id(thread_id) is not None
@@ -743,6 +751,24 @@ class ActionsMixin(_Base):
             "state": state,
             "due": due,
         }
+
+    def gmail_reactions_sent(self, thread_id: str) -> set[str]:
+        """The messages of a Gmail conversation whose reaction from Scott has gone out, which Gmail can't change. Empty
+        for any other source."""
+        if not thread_id.startswith("gmail:"):
+            return set()
+        with self._lock:
+            return self._gmail_reactions_sent_locked(thread_id)
+
+    def _gmail_reactions_sent_locked(self, thread_id: str) -> set[str]:
+        """One handed to the Gmail tab counts at once: it may be in Gmail already. One that didn't land is waiting
+        again, or taken back, and doesn't. The caller holds the lock."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT json_extract(undo, '$.react.source_message_id') AS mid FROM actions WHERE thread_id = ?"
+            " AND action = 'react' AND state IN ('sent', 'done') AND result != 'superseded'",
+            (thread_id,),
+        ).fetchall()
+        return {f"gmail:{row['mid']}" for row in rows}
 
     def _replace_reacts_locked(
         self, thread_id: str, react: dict[str, Any], replaces: list[str], prior: str, now: str

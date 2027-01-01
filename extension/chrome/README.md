@@ -11,7 +11,8 @@ API are fetched same-origin from the logged-in tab. Slack's session token is
 read from the web client's local storage for those calls and stays in the tab's
 memory. No cookie or token is ever sent to Bento, stored or logged; Bento gets
 only message fields (sender, subject, snippet, date, body text, and ids) and the
-files on a Slack message, which the extension fetches from files.slack.com. What
+files on a Slack or LinkedIn message, which the extension fetches from
+files.slack.com or, in the LinkedIn tab, from LinkedIn. What
 it changes through Slack's API is limited in code to closing or reopening a DM,
 marking one read or unread, and adding or removing your own reaction.
 

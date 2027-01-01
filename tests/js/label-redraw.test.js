@@ -236,3 +236,33 @@ test("a refused reaction on another conversation leaves the open one alone (a290
   assert.equal(asked.length, 1);
   assert.equal(p.drawn.bodies, 0);
 });
+
+test("an open Gmail conversation is told once its reaction has gone out, and redrawn only for that (a2924)", async () => {
+  const p = page();
+  const mine = [{ emoji: "\u{1F389}", count: 1, mine: true }];
+  const [one] = p.sandbox.currentThread.messages;
+  one.reactions = mine;
+  let refusal = "";
+  p.server = () => ({ messages: [{ message_id: "m1", reactions: mine, react_refusal: refusal }] });
+  await p.run('showServerReactions(["gmail:T1"])');
+  assert.equal(p.drawn.bodies, 0);
+  refusal = "Gmail can't remove a sent reaction";
+  await p.run('showServerReactions(["gmail:T1"])');
+  assert.deepEqual([p.drawn.bodies, one.react_refusal], [1, refusal]);
+});
+
+for (const [source, rereads] of [["gmail", 1], ["slack", 0]]) {
+  test(`after a reaction the watch rereads the conversation only where a sent one is final: ${source} (a2924)`, async () => {
+    const p = page();
+    let tick;
+    const asked = [];
+    Object.assign(p.sandbox, { setInterval: (fn) => { tick = fn; return 1; }, clearInterval: () => undefined,
+      bentoReactionSet: (s) => (s === "gmail" ? "any" : "") });
+    p.sandbox.currentThread.source = source;
+    p.server = (url) => { asked.push(url); return { messages: [] }; };
+    p.run("watchReaction()");
+    tick();
+    await settle();
+    assert.equal(asked.filter((u) => u.startsWith("/api/threads/")).length, rereads);
+  });
+}

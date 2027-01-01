@@ -1004,6 +1004,9 @@ test.describe("held archive", () => {
       await feed([id], []);
       expect(await listed(page, id)).toBe(true);
       await expect.poll(() => onServer(page, id)).toBe(true);
+      // The server has the Undo before the page has its answer, which starts the wait anew: landing after the clock
+      // moves on, it would leave the row waiting for one more feed (a2924).
+      await expect.poll(() => page.evaluate(() => actionWrites.length)).toBe(0);
       await feed([], []); // too soon to tell
       expect(await listed(page, id)).toBe(true);
       await page.clock.fastForward(6_000);

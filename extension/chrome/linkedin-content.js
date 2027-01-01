@@ -491,6 +491,21 @@ function bentoLiPictureUrls(renderContent) {
   return urls;
 }
 
+// Where a file on a message may be fetched from: LinkedIn itself, or its file servers.
+function bentoLiFileUrl(url) {
+  return typeof url === "string" && (url.indexOf("https://www.linkedin.com/") === 0 || LINKEDIN_CDN.test(url)) ? url : "";
+}
+
+// The files on a message, for Bento to list by name: {name, mime, size, url}. ``url`` is "" when it isn't LinkedIn's
+// own; the file then opens in LinkedIn instead (a2924).
+function bentoLiFilesOf(renderContent) {
+  return (Array.isArray(renderContent) ? renderContent : []).map(function (part) { return part && part.file; })
+    .filter(function (file) { return file && typeof file === "object"; })
+    .map(function (file) {
+      return { name: bentoLiTextOf(file.name), mime: String(file.mediaType || ""), size: Number(file.byteSize) || 0, url: bentoLiFileUrl(file.url) };
+    });
+}
+
 // The public address of a post named anywhere in ``s`` by its urn, "" when none is.
 function bentoLiPostUrl(s) {
   var urn = /urn(?::|%3A)li(?::|%3A)(activity|ugcPost|share)(?::|%3A)(\d+)/i.exec(String(s || ""));
@@ -589,6 +604,7 @@ function bentoLiMessageRecord(node, selfId, nameMap) {
     system: format === "SYSTEM",
     post: bentoLiPostOf(node.renderContent),
     pictures: bentoLiPictureUrls(node.renderContent),
+    files: bentoLiFilesOf(node.renderContent),
     subject: bentoLiTextOf(node.subject),
     replyTo: bentoLiQuotedText(node.renderContent),
     reactions: bentoLiReactionsOf(node)
@@ -901,7 +917,7 @@ function bentoLiMessageRow(msg, counterparts, group, chip) {
   var settled = !!(msg.urn && msg.urn.indexOf("msg_message") >= 0);
   if (msg.outgoing && !settled && !msg.delivered) return null;
   var cps = Array.isArray(counterparts) ? counterparts : [];
-  return bentoLiRow({
+  var row = bentoLiRow({
     cid: msg.cid,
     prefix: "M",
     idSeed: bentoLiIdSeed(msg) + (msg.twin ? "\x1f" + msg.ms : ""),
@@ -918,6 +934,11 @@ function bentoLiMessageRow(msg, counterparts, group, chip) {
     ts: msg.ts,
     date: bentoLiDateFromTs(msg.ts)
   });
+  // A file's address changes each time LinkedIn is asked, so a file goes by the message it is on.
+  if (msg.files && msg.files.length) {
+    row.files = msg.files.map(function (file, i) { return Object.assign({ id: row.source_message_id + "_" + i }, file); });
+  }
+  return row;
 }
 
 // A phrase platform search (S19) is capped so a common phrase can't pull a huge slice of the account, mirroring
@@ -1099,6 +1120,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var LINKEDIN_MAX_PHOTOS_PER_MSG = 6;
   var LINKEDIN_MAX_PHOTOS_PER_BATCH = 24;
   var LINKEDIN_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+  var LINKEDIN_MAX_FILE_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
+  var LINKEDIN_FILE_TIMEOUT_MS = 30 * 1000;
   var liPhotoRefsByUrn = {}; // this pass's attachment imgs, keyed by event urn (remapped to source_message_id below)
   var liPhotoRefs = {}; // source_message_id -> [img], the shape Bento.enrichPhotos reads
   var liPhotosSkipped = 0; // images in a bubble whose origin isn't capturable, for the counts-only diag
@@ -1153,6 +1176,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       if (had && had.body !== record.body && had.body.indexOf(record.body + "\n[") === 0 && bentoLiWithoutLabels(had.body) === record.body) {
         record.body = had.body;
         record.pictures = had.pictures;
+        record.files = had.files;
       }
       messages.delete(key);
       messages.set(key, record);
@@ -1501,6 +1525,31 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       skipped: liPhotosSkipped,
     });
   }
+
+  // ---- Files (a2924) -----------------------------------------------------------------------------------------
+  // The worker asks for the contents of one file Bento wants, and is answered {data} in base64, or {error}. Fetched here
+  // because the address is this page's own site, so LinkedIn sees the tab it already knows; its file servers, like any
+  // other site, get no cookie. Signed out, LinkedIn answers with a page instead of the file.
+  chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    if (!message || message.type !== "BENTO_LI_FILE") return undefined;
+    var file = message.file || {};
+    var asked = bentoLiFileUrl(file.url)
+      ? fetch(file.url, { credentials: "same-origin", signal: AbortSignal.timeout(LINKEDIN_FILE_TIMEOUT_MS) })
+      : Promise.reject(new Error("not a LinkedIn file"));
+    asked.then(function (res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var page = /^text\/html/i.test(res.headers.get("content-type") || "") && !/^text\/html/i.test(file.mime || "");
+      if (page || !bentoLiFileUrl(res.url)) throw new Error("LinkedIn answered with a page");
+      return res.arrayBuffer();
+    }).then(function (buffer) {
+      var bytes = new Uint8Array(buffer);
+      if (bytes.length > LINKEDIN_MAX_FILE_BYTES) throw new Error("too big");
+      var text = "";
+      for (var i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      sendResponse({ data: btoa(text) });
+    }).catch(function (err) { sendResponse({ error: String((err && err.message) || err) }); });
+    return true; // async response
+  });
 
   // ---- Platform phrase search (S19) --------------------------------------------------------------------------
   // Bento can reach LinkedIn messaging's OWN history -- messages older than this tab has already observed -- by

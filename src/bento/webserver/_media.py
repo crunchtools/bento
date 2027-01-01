@@ -86,14 +86,14 @@ class MediaMixin(_Base):
 
     def _attachment(self, query: dict[str, list[str]]) -> Response:
         """Open one file attached to a stored message: ``?id=<message id>&n=<position>``. The bytes come
-        out of the email source, or the Slack files, Bento already holds; nothing is fetched. A PDF or a passive raster
-        image opens in the browser. Every other type is somebody else's file on Bento's own origin, so
+        out of the email source, or the Slack or LinkedIn files, Bento already holds; nothing is fetched. A PDF or a
+        passive raster image opens in the browser. Every other type is somebody else's file on Bento's own origin, so
         it is only ever offered as a download, never rendered."""
         position = _str_param(query, "n", "")
         message_id = _str_param(query, "id", "")
         index = int(position) if position.isdecimal() else -1
-        if message_id.startswith("slack:"):
-            file = self._store.slack_file(message_id, index)
+        if message_id.startswith(("slack:", "linkedin:")):
+            file = self._store.stored_file(message_id, index)
         else:
             attached = attachment_bytes(self._store.message_eml(message_id), index)
             file = (attached[0].name, attached[0].content_type, attached[1]) if attached else None
@@ -116,19 +116,22 @@ class MediaMixin(_Base):
         )
 
     def _slack_file(self, origin: str | None, body: bytes) -> Response:
-        """The extension posts the contents of one file an ingest answer asked for: ``{message, id, data}``, the
-        message's Slack ts, the file's id and its bytes in base64."""
+        """The extension posts the contents of one file an ingest answer asked for: ``{source, message, id, data}``,
+        the message's id at its source ("slack" when not said), the file's id and its bytes in base64."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
         message, file_id, encoded = (parsed.get(key) for key in ("message", "id", "data"))
         if not (isinstance(message, str) and isinstance(file_id, str) and isinstance(encoded, str)):
             return _json(400, {"error": "message, id and data are required"}, origin)
+        source = parsed.get("source", "slack")
+        if source not in ("slack", "linkedin"):
+            return _json(400, {"error": "source must be slack or linkedin"}, origin)
         try:
             contents = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             return _json(400, {"error": "data must be base64"}, origin)
-        return _json(200, {"stored": self._store.store_slack_file("slack:" + message, file_id, contents)}, origin)
+        return _json(200, {"stored": self._store.store_file(f"{source}:{message}", file_id, contents)}, origin)
 
     def _email_avatars_pending(self) -> Response:
         """A batch of Gmail sender emails not yet resolved to a Slack photo, for the lookupByEmail

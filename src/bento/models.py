@@ -102,6 +102,9 @@ SLACK_REACTIONS: tuple[str, ...] = ("👍", "❤️", "😂", "🎉", "👀", "�
 # keyboard. Kept in step with app-thread.js. Like Slack, one person may add several different reactions.
 LINKEDIN_REACTIONS: tuple[str, ...] = ("👍", "❤", "👏", "😂", "😮", "😊")
 
+# Why Scott can't take back or change a reaction Gmail has had.
+GMAIL_REACTION_SENT = "Gmail can't remove a sent reaction"
+
 # The one fixed LinkedIn account. Modelled on MESSENGER_ACCOUNT: a LinkedIn chat is private data,
 # personal BY DESIGN (always OpenRouter, never Vertex) and routes to the personal summary provider,
 # failing closed to NO AI when OpenRouter is unconfigured. The scraper (linkedin-content.js)

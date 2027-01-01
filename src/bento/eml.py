@@ -120,8 +120,9 @@ class IngestMessage:
     #: What a Messenger bubble carries besides text: ``({"kind", "url", "title"}, ...)`` with kind one of
     #: ``MEDIA_KINDS``; only a shared link has a url. ``()`` when none.
     media: tuple[dict[str, str], ...] = ()
-    #: The files Slack says are on a message: ``({"id", "name", "mime", "size", "link"}, ...)``, ``link`` being where
-    #: Slack shows the file. Their contents come later, by id (see store.media). ``()`` when none.
+    #: The files Slack or LinkedIn says are on a message: ``({"id", "name", "mime", "size", "link"}, ...)``, ``link``
+    #: being where Slack shows the file ("" on LinkedIn). Their contents come later, by id (see store.media). ``()``
+    #: when none.
     files: tuple[dict[str, str | int], ...] = ()
     #: The ``source_message_id`` this same bubble carried while Messenger was still sending it; the store
     #: drops a row kept under it. Not stored; a transient ingest hint. "" when there was none.
@@ -197,7 +198,7 @@ class IngestMessage:
             e2ee=bool(raw.get("e2ee")),
             reply_to=text("reply_to"),
             media=media_from_json(raw.get("media")),
-            files=files_from_json(raw.get("files")) if source == "slack" else (),
+            files=files_from_json(raw.get("files")) if source in ("slack", "linkedin") else (),
             supersedes=text("supersedes"),
             sms=bool(raw.get("sms")),
             reactions_read=bool(raw.get("reactions_read")),
@@ -246,13 +247,16 @@ def media_from_json(value: object) -> tuple[dict[str, str], ...]:
     return tuple(out)
 
 
+_FILE_ID_RE = re.compile(r"F[A-Z0-9]{2,30}|M[A-Za-z0-9_=-]{2,300}")
+
+
 def files_from_json(value: object) -> tuple[dict[str, str | int], ...]:
-    """A Slack message's ``files`` from an ingest batch or the stored column, coerced to clean ``{id, name, mime,
-    size, link}`` entries. Drops one without a Slack file id, blanks a link that isn't Slack's own, and never
-    raises."""
+    """A Slack or LinkedIn message's ``files`` from an ingest batch or the stored column, coerced to clean ``{id, name,
+    mime, size, link}`` entries. Drops one without a file id (Slack's own, or on LinkedIn the message's id and the
+    file's place on it), blanks a link that isn't Slack's own, and never raises."""
     out: list[dict[str, str | int]] = []
     for item in value[:MEDIA_MAX_PER_MESSAGE] if isinstance(value, list) else []:
-        if not isinstance(item, dict) or not re.fullmatch(r"F[A-Z0-9]{2,30}", str(item.get("id"))):
+        if not isinstance(item, dict) or not _FILE_ID_RE.fullmatch(str(item.get("id"))):
             continue
         name, mime, size, link = (item.get(key) for key in ("name", "mime", "size", "link"))
         out.append(

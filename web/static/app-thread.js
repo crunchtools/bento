@@ -378,7 +378,7 @@
         console.warn("Bento: react failed", err);
         m.reactions = prev;
         renderDetailBody();
-        showToast(remove ? "Couldn't remove that reaction." : "Couldn't add that reaction.", "danger");
+        showToast(err.reason || (remove ? "Couldn't remove that reaction." : "Couldn't add that reaction."), "danger");
       });
   }
 
@@ -760,7 +760,7 @@
     // "any"). A source that declares react native but offers neither stays hidden. A bubble Bento can't yet
     // react to (a list preview) is greyed with its reason (bentoControlReason, runtime).
     if (bentoCapability(m.source, "react").tier !== "n/a" && bentoReactsHere(m.source)) {
-      const noReact = bentoControlReason(m.source, "react", m.message_id);
+      const noReact = m.react_refusal || bentoControlReason(m.source, "react", m.message_id);
       if (noReact) right.appendChild(greyedIcon("react", "React", noReact));
       else {
         picker = reactionPicker(m);
@@ -828,9 +828,10 @@
     if (m.files && m.files.length) {
       const files = el("div", "bento-msg__files");
       m.files.forEach(function (f) {
-        if (!f.url && f.link) { // Bento hasn't this Slack file's contents (yet, or it is too big or kept elsewhere)
-          const there = el("a", "bento-msg__file", f.name + " (opens in Slack)");
-          there.href = f.link;
+        const site = f.link || bentoLinkedinThreadUrl(currentThread);
+        if (!f.url && site) { // Bento hasn't this chat file's contents (yet, or it is too big or kept elsewhere)
+          const there = el("a", "bento-msg__file", f.name + " (opens in " + (f.link ? "Slack" : "LinkedIn") + ")");
+          there.href = site;
           there.target = "_blank";
           there.rel = "noopener noreferrer";
           files.appendChild(there);

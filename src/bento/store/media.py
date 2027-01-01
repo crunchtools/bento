@@ -22,6 +22,12 @@ else:
     _Base = object
 
 
+def file_media_id(file_id: str) -> str:
+    """Where the contents of a message's file are kept in the media table. A LinkedIn file's id starts as its message's
+    does, with "M", and no Slack one."""
+    return ("linkedin-" if file_id.startswith("M") else "slack-") + file_id
+
+
 class MediaMixin(_Base):
     """Stored photos and the avatar cache, with its backfill and purges."""
 
@@ -105,10 +111,10 @@ class MediaMixin(_Base):
         held = self._conn.execute("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM media").fetchone()[0]
         return int(held) >= self._MEDIA_TOTAL_MAX_BYTES
 
-    # --- Files on Slack messages ---------------------------------------------------------
+    # --- Files on Slack and LinkedIn messages --------------------------------------------
     #
-    # A read of Slack names a message's files; the extension then fetches the contents of those Bento asks for, with
-    # Scott's own session, and posts them here. Kept in the media table under "slack-<file id>".
+    # A read names a message's files; the extension then fetches the contents of those Bento asks for, with Scott's own
+    # session, and posts them here. Kept in the media table under file_media_id.
 
     def files_wanted(self, messages: list[IngestMessage]) -> dict[str, list[str]]:
         """``{"files_wanted": [id]}``, the files on ``messages`` whose contents Bento would keep and doesn't have; {}
@@ -123,17 +129,18 @@ class MediaMixin(_Base):
             return {} if self._media_full_locked() else {"files_wanted": missing}
 
     def files_held(self, file_ids: list[str]) -> set[str]:
-        """Which of these Slack files Bento has the contents of."""
+        """Which of these files Bento has the contents of."""
         if not file_ids:
             return set()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT media_id FROM media WHERE media_id IN (SELECT 'slack-' || value FROM json_each(?))",
-                (json.dumps(file_ids),),
+                "SELECT media_id FROM media WHERE media_id IN (SELECT value FROM json_each(?))",
+                (json.dumps([file_media_id(i) for i in file_ids]),),
             ).fetchall()
-        return {str(row["media_id"]).removeprefix("slack-") for row in rows}
+        held = {str(row["media_id"]) for row in rows}
+        return {i for i in file_ids if file_media_id(i) in held}
 
-    def store_slack_file(self, message_id: str, file_id: str, contents: bytes) -> bool:
+    def store_file(self, message_id: str, file_id: str, contents: bytes) -> bool:
         """Keep the contents of a file that is on a stored message, and have open clients read its conversation
         again. False when the message has no such file, or it is empty or over the size cap. Never logs the bytes."""
         if not 0 < len(contents) <= self._MEDIA_MAX_BYTES:
@@ -149,20 +156,20 @@ class MediaMixin(_Base):
             self._conn.execute(
                 "INSERT INTO media (media_id, content_type, data, created_at) VALUES (?,?,?,?)"
                 " ON CONFLICT(media_id) DO NOTHING",
-                ("slack-" + file_id, mime, contents, now),
+                (file_media_id(file_id), mime, contents, now),
             )
             self._mark_thread_departed_locked(str(row["thread_id"]), str(row["account"]))
         return True
 
-    def slack_file(self, message_id: str, index: int) -> tuple[str, str, bytes] | None:
-        """The ``index``-th file on a Slack message as ``(name, content type, contents)``, or None when there is no
-        such file or Bento hasn't its contents."""
+    def stored_file(self, message_id: str, index: int) -> tuple[str, str, bytes] | None:
+        """The ``index``-th file on a Slack or LinkedIn message as ``(name, content type, contents)``, or None
+        when there is no such file or Bento hasn't its contents."""
         with self._lock:
             row = self._conn.execute("SELECT files FROM messages WHERE message_id = ?", (message_id,)).fetchone()
         files = _file_items(str(row["files"])) if row is not None else ()
         if not 0 <= index < len(files):
             return None
-        held = self.get_media("slack-" + str(files[index]["id"]))
+        held = self.get_media(file_media_id(str(files[index]["id"])))
         return None if held is None else (str(files[index]["name"]), held[1], held[0])
 
     # --- Messenger profile photos ------------------------------------------------------

@@ -178,11 +178,12 @@ const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
 // and reported here. A per-address lookupByEmail is unavailable to this token type, so the harvest
 // is the only source.
 const EMAIL_AVATARS_REPORT_PATH = "/api/avatars/email-report";
-// The contents of a file on a Slack message, which an ingest answer asked for.
+// The contents of a file on a Slack or LinkedIn message, which an ingest answer asked for.
 const SLACK_FILES_PATH = "/api/slack-files";
 const SLACK_FILE_TIMEOUT_MS = 30000;
-const SLACK_FILE_TRIES = 3; // for one file, for as long as the worker lives
+const FILE_TRIES = 3; // for one file, for as long as the worker lives
 const SLACK_FILE_MAX_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
+const LINKEDIN_FILE_TIMEOUT_MS = 40000; // the tab gives up at 30 s
 // After a 429 or an empty run (fetches attempted, nothing came back), pause the backfill this long
 // so we never hammer Gmail under pushback. storage.session survives worker suspension.
 const BODIES_BACKOFF_MS = 30 * 60 * 1000;
@@ -2527,31 +2528,46 @@ function requestScrape(manual) {
   });
 }
 
-// Fetch the contents of the Slack files Bento asked for (``wanted``, their ids) out of a batch it has just stored, and
-// hand them over. Only the worker can: files.slack.com lets no page read it, and takes the signed-in session's cookie.
-// One at a time. The address comes from Slack's own API and only files.slack.com is ever asked; the log has counts only.
-let slackFileLine = Promise.resolve();
-const slackFileTries = new Map(); // file id -> how often it has failed
-function fetchSlackFiles(rows, wanted) {
+// Fetch the contents of the files Bento asked for (``wanted``, their ids) out of a batch it has just stored, and hand
+// them over. Slack's only the worker can: files.slack.com lets no page read it, and takes the signed-in session's cookie.
+// LinkedIn's the tab the batch came from fetches, being on the site they are on. One at a time. The address comes from
+// the site's own data and no other site is ever asked; the log has counts only.
+let fileLine = Promise.resolve();
+const fileTries = new Map(); // file id -> how often it has failed
+function fetchFiles(source, rows, wanted, tabId) {
   const files = rows.flatMap((row) => (Array.isArray(row.files) ? row.files : []).map((f) => ({ ...f, message: row.source_message_id })))
-    .filter((f) => wanted.includes(f.id) && f.url && (slackFileTries.get(f.id) || 0) < SLACK_FILE_TRIES);
-  if (!files.length) return slackFileLine;
-  slackFileLine = slackFileLine.then(async () => {
+    .filter((f) => wanted.includes(f.id) && f.url && (fileTries.get(f.id) || 0) < FILE_TRIES);
+  if (!files.length) return fileLine;
+  fileLine = fileLine.then(async () => {
     let stored = 0;
     for (const file of files) {
       try {
         const res = await bentoFetch(SLACK_FILES_PATH, { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: file.message, id: file.id, data: await slackFileContents(file) }) });
+          body: JSON.stringify({ source: source, message: file.message, id: file.id,
+            data: await (source === "linkedin" ? linkedinFileContents(tabId, file) : slackFileContents(file)) }) });
         if (!res.ok || !(await res.json()).stored) throw new Error("Bento didn't keep it");
         stored += 1;
       } catch (err) {
-        slackFileTries.set(file.id, (slackFileTries.get(file.id) || 0) + 1);
-        console.warn("Bento: a Slack file could not be fetched", err);
+        fileTries.set(file.id, (fileTries.get(file.id) || 0) + 1);
+        console.warn("Bento: a " + source + " file could not be fetched", err);
       }
     }
-    workerDiag("slack-files", { asked: files.length, stored: stored });
+    workerDiag(source + "-files", { asked: files.length, stored: stored });
   });
-  return slackFileLine;
+  return fileLine;
+}
+
+// One LinkedIn file's contents in base64, from the tab. A tab that closed or never answers doesn't hold up the rest.
+function linkedinFileContents(tabId, file) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("no answer from the LinkedIn tab")), LINKEDIN_FILE_TIMEOUT_MS);
+    chrome.tabs.sendMessage(tabId, { type: "BENTO_LI_FILE", file: { url: file.url, mime: file.mime } }, (reply) => {
+      clearTimeout(timer);
+      const lost = chrome.runtime.lastError;
+      if (reply && reply.data) resolve(reply.data);
+      else reject(new Error((reply && reply.error) || (lost && lost.message) || "the file was empty"));
+    });
+  });
 }
 
 // One Slack file's contents in base64. Signed out, Slack answers with its sign-in page instead of the file.
@@ -2601,7 +2617,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         result && typeof result.new === "number" ? result.new : 0;
       // Quiet feedback for automatic syncs: flash the count on the badge.
       sendResponse({ ok: true, stored: stored });
-      fetchSlackFiles(payload.messages, (result && result.files_wanted) || []);
+      fetchFiles(payload.source, payload.messages, (result && result.files_wanted) || [], sender.tab && sender.tab.id);
       showBadge(String(stored), BADGE_OK_COLOR);
       setTimeout(function () {
         chrome.action.setBadgeText({ text: "" });

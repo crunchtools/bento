@@ -11,6 +11,7 @@ from urllib.parse import quote, unquote
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
 from bento.eml import NO_BODY, SAFE_IMAGE_MIME_TYPES, list_attachments
+from bento.models import GMAIL_REACTION_SENT
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -241,6 +242,7 @@ class ThreadsMixin(_Base):
     def _thread_detail_json(self, detail: ThreadDetail) -> dict[str, object]:
         """One thread's full detail as JSON -- the /api/threads/<id> shape. Shared by that endpoint
         and the GET /api/sync change feed, so the cache stores exactly what an open thread fetches."""
+        reacted = self._store.gmail_reactions_sent(detail.thread_id)
         return {
             "thread_id": detail.thread_id,
             "source": detail.source,
@@ -281,6 +283,8 @@ class ThreadsMixin(_Base):
                     "body_html": m.body_html,
                     "eml": m.eml,
                     "reactions": list(m.reactions),
+                    # Why Scott can't pick a reaction for this message any more, "" while he can (a2924).
+                    "react_refusal": GMAIL_REACTION_SENT if m.message_id in reacted else "",
                     # The quoted message this one replies to (Messenger), for the small quote above the reply.
                     "reply_to": m.reply_to,
                     "media": list(m.media),
@@ -302,7 +306,7 @@ class ThreadsMixin(_Base):
     def _files_json(self, m: StoredMessage) -> list[dict[str, str]]:
         """A message's files by name. ``url`` opens one in Bento, "" when Bento hasn't its contents; a Slack one then
         still has its ``link`` to open it there."""
-        if m.source == "slack":
+        if m.source in ("slack", "linkedin"):
             held = self._store.files_held([str(f["id"]) for f in m.files])
             named = [(str(f["name"]), f["id"] in held, str(f["link"])) for f in m.files]
         else:
@@ -319,7 +323,9 @@ class ThreadsMixin(_Base):
         ``opens``, and the list leaves it out (a2922). It is drawn from the file once Bento has it, and until then from
         what was read off the page, which has a message's pictures in the order of its files."""
         files = self._files_json(m)
-        images = [n for n, f in enumerate(m.files) if str(f["mime"]).startswith("image/")]
+        # A LinkedIn picture is never one of its files. An image that is was sent as a file, and is listed as one.
+        named = m.files if m.source == "slack" else ()
+        images = [n for n, f in enumerate(named) if str(f["mime"]).startswith("image/")]
         drawable = [n for n in images if files[n]["url"] and m.files[n]["mime"] in SAFE_IMAGE_MIME_TYPES]
         pictures = [{"id": f"slack-{m.files[n]['id']}", "mime": str(m.files[n]["mime"])} for n in drawable]
         shown = drawable if drawable else images[: len(m.photos)]

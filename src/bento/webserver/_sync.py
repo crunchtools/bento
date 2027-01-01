@@ -308,7 +308,7 @@ class SyncMixin(_Base):
         # extension triggers its quick freshness sweep only when new > 0, so a foreground tab
         # re-sending rows whose snippet/relative-date mutated no longer fires a sweep every few
         # seconds (the quick-sweep "burst").
-        # ``files_wanted``, when there are any, names the Slack files whose contents the extension now fetches.
+        # ``files_wanted``, when there are any, names the files whose contents the extension now fetches.
         answer = {"stored": stored, "threads": len(threads), "new": new_rows, **self._store.files_wanted(messages)}
         return _json(200, answer, origin)
 

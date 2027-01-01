@@ -1771,10 +1771,21 @@ def test_gmail_react_endpoint_takes_any_emoji_and_refuses_a_remove(app: BentoApp
     store._conn.commit()
     [pending] = store.pending_actions("someone@example.com")
     assert pending["action"] == "react" and pending["emoji"] == "🦄"
+
+    def refusal() -> str:
+        return str(
+            json.loads(app.handle("GET", "/api/threads/gmail:t1", None, b"").body)["messages"][0]["react_refusal"]
+        )
+
+    # With the Gmail tab it may have gone out, so the page offers no change; refused, it does again (a2924).
+    assert refusal() == "Gmail can't remove a sent reaction"
+    change = app.handle("POST", "/api/messenger/react", None, good.replace("🦄", "🎉").encode())
+    assert change.status == 409
     # Refused, it is tried again at once, so the word that it failed doesn't take minutes.
     report = {"results": [{"id": pending["id"], "turn": pending["turn"], "ok": False, "error": "HTTP 400"}]}
     assert app.handle("POST", "/api/actions/report", None, json.dumps(report).encode()).status == 200
     assert len(app._sync._alarms) == 1
+    assert refusal() == ""
     remove = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": "🦄", "remove": True})
     resp = app.handle("POST", "/api/messenger/react", None, remove.encode())
     assert resp.status == 409

@@ -6,7 +6,7 @@ knows, or to someone new found with LinkedIn's own people search (a2869). A type
 (many people share one, and the search offers strangers), so Scott picks the person
 (``picker_people_search``) and the draft carries their profile id. Label is Bento-local (``bento``,
 S12): LinkedIn has no native labels, so a label lives only in Bento. Open-attachments is native:
-S14 captures the images drawn in an open conversation to /api/media.
+S14 captures the images drawn in an open conversation to /api/media, and LinkedIn's data names the files (a2924).
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ LINKEDIN = SourceDescriptor(
         "new_message": "native",  # via the recipient picker: resolves to one known conversation (a2866)
         "reply": "native",
         "react": "native",
-        "open_attachments": "native",  # images in the open conversation, captured to /api/media (S14)
+        "open_attachments": "native",  # pictures go to /api/media (S14); files open from Bento's own copy (a2924)
         "spam": "n/a",
         "delete": "native",  # irreversible, behind the explicit confirm
         "mute": "native",

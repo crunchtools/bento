@@ -577,20 +577,31 @@
     const until = Date.now() + REACTION_WATCH_MS;
     reactionWatch = setInterval(function () {
       if (Date.now() > until) clearInterval(reactionWatch);
-      else pollActionFailures();
+      else {
+        pollActionFailures();
+        // Once sent, a Gmail reaction can't be changed, so its button goes (a2924).
+        const open = currentThread && bentoReactionSet(currentThread.source) === "any" ? [currentThread.thread_id] : [];
+        showServerReactions(open).catch(function (err) { console.warn("Bento: rereading the reactions failed", err); });
+      }
     }, 3000);
   }
 
-  // Reactions the source refused and the server took back: show what the open conversation has now (a2902). Only
-  // the conversation itself draws them, and nothing else rereads it while it stays open.
+  // Reactions the source refused and the server took back, or has sent for good: show what the open conversation has
+  // now (a2902). Only the conversation itself draws them, and nothing else rereads it while it stays open.
   async function showServerReactions(threadIds) {
     const open = currentThread && currentThread.thread_id;
     if (!open || threadIds.indexOf(open) === -1) return;
     const fresh = await getJSON("/api/threads/" + encodeURIComponent(open));
     if (!currentThread || currentThread.thread_id !== open) return;
-    const byId = new Map((fresh.messages || []).map(function (m) { return [m.message_id, m.reactions]; }));
-    (currentThread.messages || []).forEach(function (m) {
-      if (byId.has(m.message_id)) m.reactions = byId.get(m.message_id);
+    const byId = new Map((fresh.messages || []).map(function (m) { return [m.message_id, m]; }));
+    const state = function (m) { return JSON.stringify([m.reactions || [], m.react_refusal || ""]); };
+    const changed = (currentThread.messages || []).filter(function (m) {
+      return byId.has(m.message_id) && state(byId.get(m.message_id)) !== state(m);
+    });
+    if (!changed.length) return; // a redraw would close a menu he has open
+    changed.forEach(function (m) {
+      m.reactions = byId.get(m.message_id).reactions;
+      m.react_refusal = byId.get(m.message_id).react_refusal;
     });
     setViewMode(viewMode);
   }

@@ -397,13 +397,16 @@ function bentoMediaTiles(m, threadUrl) {
   });
 }
 
-// A LinkedIn message without the "[Photo]" lines that stand for its pictures, which are drawn instead, as {message,
-// missing}: ``missing`` is how many of them Bento has no copy of. Any other message comes back as it is. Pure (a2913).
+// A LinkedIn message without the "[Photo]" lines that stand for its pictures, which are drawn instead, nor the
+// "[File: plan.pdf]" ones for the files listed under it, as {message, missing}: ``missing`` is how many of the pictures
+// Bento has no copy of. Any other message comes back as it is. Pure (a2913, a2924).
 function bentoPhotoLines(m) {
   const lines = String((m && m.body_text) || "").split("\n");
-  const words = lines.filter(function (line) { return line.trim() !== "[Photo]"; });
-  const named = lines.length - words.length;
-  if (!m || m.source !== "linkedin" || !named) return { message: m, missing: 0 };
+  const listed = m && m.files && m.files.length;
+  const unfiled = lines.filter(function (line) { return !listed || !/^\[File(: .*)?\]$/.test(line.trim()); });
+  const words = unfiled.filter(function (line) { return line.trim() !== "[Photo]"; });
+  const named = unfiled.length - words.length;
+  if (!m || m.source !== "linkedin" || words.length === lines.length) return { message: m, missing: 0 };
   const text = words.join("\n").trim();
   return { message: Object.assign({}, m, { body_text: text, snippet: text }), missing: Math.max(0, named - (m.photos || []).length) };
 }

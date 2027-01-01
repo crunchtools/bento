@@ -935,6 +935,33 @@ test("thread card (Slack): a file Bento has opens here, and one it hasn't opens 
     ["big.zip (opens in Slack)", link], ["gone.bin (too big for Bento; open in Slack)", ""]]);
 });
 
+test("thread card (LinkedIn): a file is listed once, opening here or in LinkedIn, in place of its line (a2924)", () => {
+  const saved = global.currentThread;
+  global.currentThread = { thread_id: "linkedin:2-abc", source: "linkedin", account: "linkedin", messages: [] };
+  const show = (body_text, files) => {
+    const nodes = walkNodes(renderMessageCard({ source: "linkedin", from_name: "Ann", message_id: "linkedin:M1", body_text, snippet: body_text, files }, true, false));
+    const named = (c) => nodes.filter((n) => String(n.className).split(" ").includes(c));
+    return [named("bento-message__body").length, named("bento-msg__file").map((n) => [n.textContent, n.href])];
+  };
+  const held = { name: "plan.pdf", url: "/api/attachment?id=linkedin%3AM1&n=0", link: "" };
+  const there = "https://www.linkedin.com/messaging/thread/2-abc/";
+  try {
+    assert.deepEqual(show("[File: plan.pdf]", [held]), [0, [["plan.pdf", held.url]]]);
+    assert.deepEqual(show("Look\n[File: plan.pdf]", [{ ...held, url: "" }]), [1, [["plan.pdf (opens in LinkedIn)", there]]]);
+    assert.deepEqual(show("[File: plan.pdf]", []), [1, []]); // stored before Bento kept files: its line is all there is
+  } finally { global.currentThread = saved; }
+  const both = photoLines({ source: "linkedin", body_text: "Look\n[Photo]\n[File: a.pdf]", files: [held], photos: [] });
+  assert.deepEqual([both.message.body_text, both.missing], ["Look", 1]);
+  assert.deepEqual(photoLines(null), { message: null, missing: 0 });
+});
+
+test("thread card (Gmail): React is greyed with the reason once a reaction has been sent (a2924)", () => {
+  const reason = "Gmail can't remove a sent reaction";
+  const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", message_id: "gmail:M1", react_refusal: reason }, true, false);
+  assert.equal(buttonNamed(card, "React — " + reason).disabled, true);
+  assert.equal(buttonNamed(card, "React"), undefined);
+});
+
 test("thread card (Gmail): a file Bento couldn't hold is named, and says where it is instead of opening empty", () => {
   const card = renderMessageCard({ source: "gmail", from_name: "Alice", from_address: "a@example.com", files: [{ name: "film.mov", url: "" }] }, true, false);
   const shown = [];

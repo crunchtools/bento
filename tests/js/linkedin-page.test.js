@@ -359,7 +359,7 @@ async function openPage(quirks = {}) {
   };
   class FakeDate extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } }
   const warned = [];
-  const context = vm.createContext(Object.assign(window, { window, chrome, Date: FakeDate, TextDecoder, URLSearchParams, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
+  const context = vm.createContext(Object.assign(window, { window, chrome, AbortSignal, btoa, Date: FakeDate, TextDecoder, URLSearchParams, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
     MutationObserver: class { observe() {} disconnect() {} }, fetch: (url) => (/MessengerConversations/.test(url) ? answer() : /licdn/.test(url) ? Promise.resolve({ ok: false }) : new Promise(() => undefined)),
     console: { ...console, warn: (...a) => warned.push(a.join(" ")) },
     setTimeout: (fn, ms) => { const t = { at: page.now + (ms || 0), fn }; page.timers.push(t); return t; },
@@ -629,6 +629,51 @@ test("files, posts, links, replies and system lines show as what they are", asyn
   assert.equal(by("Yes!").reply_to, "Hi Ann");
   assert.equal(rows.filter((r) => r.body_text === "Hi Ann").length, 1); // the quoted copy isn't a message
   assert.equal(by("Ann joined the conversation").from_name, "LinkedIn");
+});
+
+const FILE_AT = "https://www.linkedin.com/dms/prv/document/plan?t=1";
+const pdf = { name: "plan.pdf", mediaType: "application/pdf", byteSize: 9, url: FILE_AT };
+
+test("a file goes to Bento by name with its address, under an id that outlives the address (a2924)", async () => {
+  const page = await openPage();
+  const hear = async (...parts) => {
+    page.emit("messages", { data: { elements: [message("2-ann==", "f1", "ann", "Here", page.now, { createdAt: 1, deliveredAt: page.opened, renderContent: parts })] } });
+    await page.pass(1000);
+    return page.rows("2-ann==", "M").find((r) => r.body_text.startsWith("Here"));
+  };
+  page.opened = page.now;
+  const row = await hear({ file: pdf }, { file: { ...pdf, name: "x.exe", url: "https://www.linkedin.com.example.net/x" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(row.files)), [
+    { id: row.source_message_id + "_0", name: "plan.pdf", mime: "application/pdf", size: 9, url: FILE_AT },
+    { id: row.source_message_id + "_1", name: "x.exe", mime: "application/pdf", size: 9, url: "" }]);
+  assert.match(row.files[0].id, /^M[A-Za-z0-9_=-]+$/); // what the server takes
+  // Heard again without them, it still has them, and is not another message.
+  const thinner = await hear();
+  assert.deepEqual([thinner.source_message_id, thinner.files.length], [row.source_message_id, 2]);
+  assert.equal(page.rows("2-ann==", "M").filter((r) => r.body_text.startsWith("Here")).length, 1);
+});
+
+test("the tab fetches a file as LinkedIn's own page does, and hands over only a file (a2924)", async () => {
+  const page = await openPage();
+  const asked = [];
+  const reply = (bytes, type, url = FILE_AT, ok = true) => ({ ok, status: ok ? 200 : 403, url, headers: { get: () => type }, arrayBuffer: async () => new Uint8Array(bytes).buffer });
+  const get = async (answer, file = { url: FILE_AT, mime: "application/pdf" }) => {
+    page.self.fetch = async (url, opts) => { asked.push([url, opts.credentials]); return answer; };
+    const told = page.poke({ type: "BENTO_LI_FILE", file });
+    await page.pass(0);
+    return { ...told() };
+  };
+  assert.deepEqual(await get(reply([104, 105, 255], "application/pdf")), { data: Buffer.from([104, 105, 255]).toString("base64") });
+  assert.deepEqual(asked, [[FILE_AT, "same-origin"]]);
+  assert.match((await get(reply([60], "text/html; charset=utf-8"))).error, /a page/);
+  assert.match((await get(reply([1], "application/pdf", "https://elsewhere.example/x"))).error, /a page/);
+  assert.match((await get(reply([1], "application/pdf", FILE_AT, false))).error, /HTTP 403/);
+  assert.match((await get({ ...reply([], "application/pdf"), arrayBuffer: async () => new ArrayBuffer(8 * 1024 * 1024 + 1) })).error, /too big/);
+  asked.length = 0;
+  for (const url of ["https://elsewhere.example/x", "http://www.linkedin.com/x", "https://www.linkedin.com.example.net/x", undefined]) {
+    assert.match((await get(reply([1], ""), { url })).error, /not a LinkedIn file/);
+  }
+  assert.deepEqual(asked, []);
 });
 
 test("a shared post shows whose it is, what it says and where, in the message it came with", async () => {
