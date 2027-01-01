@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
@@ -26,8 +27,16 @@ log = logging.getLogger("bento.store")
 
 # Fixed PRAGMA statements for the one-shot repairs' version gate (PRAGMA takes no bound parameter, and these
 # are literals so the version is never string-formatted into SQL). One entry per one-shot repair.
-_SET_USER_VERSION = {1: "PRAGMA user_version = 1", 2: "PRAGMA user_version = 2", 3: "PRAGMA user_version = 3"}
+_SET_USER_VERSION = {
+    1: "PRAGMA user_version = 1",
+    2: "PRAGMA user_version = 2",
+    3: "PRAGMA user_version = 3",
+    4: "PRAGMA user_version = 4",
+}
 _GMAIL_REPAIRED = 3
+_SEARCH_COUNTS_DROPPED = 4
+#: The whole text of a Messenger search hit that was filed as a message (a2971).
+_SEARCH_COUNT_RE = re.compile(r"[0-9]+ matched messages?")
 if TYPE_CHECKING:
     from ._protocol import StoreProtocol
 
@@ -108,6 +117,8 @@ class StoreBase(_Base):
         if version < _GMAIL_REPAIRED:
             # Stamped last: a higher version would make the two repairs above skip.
             self._conn.execute(_SET_USER_VERSION[_GMAIL_REPAIRED])
+        # After that stamp, as its own version is higher.
+        self.clean_search_count_rows()
 
     @contextmanager
     def _tx(self) -> Iterator[str]:
@@ -419,13 +430,16 @@ class StoreBase(_Base):
             log.info("store: folded %d split Slack group-DM message(s) into their conversation", len(strays))
         return len(strays)
 
-    def _drop_messenger_rows_oneshot(self, version: int, victim_insert_sql: str, log_msg: str) -> int:
+    def _drop_messenger_rows_oneshot(
+        self, version: int, victim_insert_sql: str, log_msg: str, before_drop: Callable[[], None] | None = None
+    ) -> int:
         """Run a one-shot Messenger-row repair ONCE, gated on PRAGMA user_version. Skips when user_version is
         already >= ``version``; otherwise collects the victim message ids into a temp table via
         ``victim_insert_sql`` (a literal "INSERT INTO _victims (message_id) SELECT ..."), deletes them
         set-based from message_labels, messages_fts and messages (one DELETE per table, no Python loop and no
         per-victim round trips; the temp table freezes the set so delete order against ``messages`` is moot),
-        then stamps user_version so the repair never runs again. Returns rows dropped; takes its own lock."""
+        then stamps user_version so the repair never runs again. ``before_drop`` runs in the same write, while
+        the victims are still there to read. Returns rows dropped; takes its own lock."""
         with self._tx():
             if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= version:
                 return 0
@@ -442,6 +456,8 @@ class StoreBase(_Base):
                     " WHERE message_id IN (SELECT message_id FROM _victims)"
                 ).fetchall()
             ]
+            if before_drop is not None:
+                before_drop()
             self._conn.execute("DELETE FROM message_labels WHERE message_id IN (SELECT message_id FROM _victims)")
             if self._fts:
                 self._conn.execute("DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM _victims)")
@@ -491,6 +507,94 @@ class StoreBase(_Base):
             " AND LOWER(TRIM(from_name)) = 'a participant'",
             "store: dropped %d messenger message(s) with a generic 'a participant' sender",
         )
+
+    def clean_search_count_rows(self) -> int:
+        """One-shot: drop every Messenger message whose whole text is "N matched messages", a hit in Messenger's own
+        search that was filed as a chat's list line (a2971). A thread with nothing else goes with it; any other gets
+        its inbox place and unread mark from its real messages. Gated on PRAGMA user_version (4) so it runs ONCE.
+        Returns rows dropped."""
+        self._conn.create_function("is_search_count", 1, _is_search_count, deterministic=True)
+        threads = {"real": 0, "inbox": 0, "unread": 0}
+
+        def settle() -> None:
+            for row in self._conn.execute(
+                "SELECT m.message_id, m.thread_id, m.received_at, m.in_inbox, m.request FROM messages m"
+                " WHERE m.message_id IN (SELECT message_id FROM _victims) AND EXISTS (SELECT 1 FROM messages r"
+                "  WHERE r.thread_id = m.thread_id AND r.message_id NOT IN (SELECT message_id FROM _victims))"
+            ).fetchall():
+                in_inbox, unread = self._settle_without_search_count_locked(row)
+                threads["real"] += 1
+                threads["inbox"] += in_inbox
+                threads["unread"] += unread
+
+        dropped = self._drop_messenger_rows_oneshot(
+            _SEARCH_COUNTS_DROPPED,
+            "INSERT INTO _victims (message_id)"
+            " SELECT message_id FROM messages WHERE source = 'messenger'"
+            " AND is_search_count(COALESCE(NULLIF(body_text, ''), snippet))",
+            "store: dropped %d messenger search count(s) filed as messages",
+            settle,
+        )
+        if dropped:
+            log.info(
+                "store: %d messenger thread(s) kept without their search count, %d in the inbox, %d unread",
+                *(threads["real"], threads["inbox"], threads["unread"]),
+            )
+        return dropped
+
+    def _settle_without_search_count_locked(self, junk: sqlite3.Row) -> tuple[int, int]:
+        """Give a thread the inbox place its real messages earn, before its search-count row ``junk`` is deleted.
+        Returns whether it is in the inbox and whether it is unread. Unread needs no write: it is the real rows' own.
+
+        The junk took over the chat's one list row, which alone holds the chat's place in the inbox, so a chat that
+        was there keeps it on its newest real message. Unless the junk is what brought the chat back from the
+        archive: then it goes back, as no real message is newer than the archive. The caller holds the write."""
+        thread_id = str(junk["thread_id"])
+        newest = self._conn.execute(
+            "SELECT message_id, COALESCE(NULLIF(ts_utc, ''), received_at) AS at FROM messages WHERE thread_id = ?"
+            " AND message_id NOT IN (SELECT message_id FROM _victims) ORDER BY at DESC, rowid DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        now = datetime.now(UTC).isoformat()
+        archived_at = self._archive_undone_by_locked(junk)
+        if archived_at >= str(newest["at"]):
+            self._conn.execute(
+                "UPDATE messages SET in_inbox = 0, archived_at = ?, inbox_reason = 'search-count',"
+                " inbox_changed_at = ? WHERE thread_id = ?",
+                (archived_at, now, thread_id),
+            )
+        elif int(junk["in_inbox"]):
+            # A message request stays one, or it would turn up in the inbox.
+            self._conn.execute(
+                "UPDATE messages SET in_inbox = 1, inbox_reason = 'search-count', inbox_changed_at = ?,"
+                " request = COALESCE(NULLIF(request, ''), ?) WHERE message_id = ?",
+                (now, str(junk["request"]), str(newest["message_id"])),
+            )
+        state = self._conn.execute(
+            "SELECT MAX(in_inbox), MAX(unread) FROM messages WHERE thread_id = ?"
+            " AND message_id NOT IN (SELECT message_id FROM _victims)",
+            (thread_id,),
+        ).fetchone()
+        return int(state[0]), int(state[1])
+
+    def _archive_undone_by_locked(self, junk: sqlite3.Row) -> str:
+        """When the thread of the search-count row ``junk`` was archived, if an inbox read took it out of the archive
+        once the junk was there and nothing has archived or unarchived it since; else ''. The caller holds the
+        lock."""
+        landed = self._conn.execute(
+            "SELECT MAX(at) FROM message_history WHERE message_id = ? AND field = 'body_text'"
+            " AND is_search_count(new) AND NOT is_search_count(old)",
+            (str(junk["message_id"]),),
+        ).fetchone()[0]
+        last = self._conn.execute(
+            "SELECT at, old, new, cause FROM message_history WHERE thread_id = ? AND field = 'archived_at'"
+            " ORDER BY id DESC LIMIT 1",
+            (str(junk["thread_id"]),),
+        ).fetchone()
+        if last is None or last["new"] or last["cause"] != "inbox read":
+            return ""
+        # To the millisecond, which is as fine as the history's times are.
+        return str(last["old"]) if str(last["at"])[:23] >= str(landed or junk["received_at"])[:23] else ""
 
     def _migrate_fts(self) -> None:
         """Rebuild the FTS index when its columns are out of date (e.g. to_line was added for search).
@@ -545,3 +649,8 @@ class StoreBase(_Base):
         """Close the underlying SQLite connection. The store is unusable afterwards."""
         with self._lock:
             self._conn.close()
+
+
+def _is_search_count(text: object) -> bool:
+    """Whether a message's whole text is the count under a Messenger search hit, "N matched messages"."""
+    return _SEARCH_COUNT_RE.fullmatch(str(text or "").strip()) is not None

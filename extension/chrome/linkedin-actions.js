@@ -1069,7 +1069,8 @@ function bentoLiFailures(tried, now) {
   var BEGAN_SLACK_S = 5; // a conversation is started a moment before or after its first message
 
   // Open the results in LinkedIn's order, each already read, and go up each one to its start. A row has only a
-  // name, so it is clicked only when every result of that name is read: what comes up can then be told by its id.
+  // name, so it is clicked only when every result it can be is read: what comes up can then be told by its id. A group
+  // without a title is drawn as "Ann, Bob, and you", each name the start of a member's.
   // Resolves {whole: the ids read to their start, home: the conversation to go back to, at: the one left open}, ``home``
   // only when something was opened and he hasn't used the tab since.
   page.readResults = function () {
@@ -1100,12 +1101,22 @@ function bentoLiFailures(tried, now) {
       if (Object.keys(opened).length >= RESULTS_MOST || stop()) return undefined;
       var results = page.searchResults(); // as they are now: somebody may have written since the last was opened
       var seen = Object.create(null);
+      var named = []; // what the row can be
       var row = page.listRows(true).filter(function (r) {
         var name = bentoLiLetters(r.name);
         seen[name] = (seen[name] || 0) + 1;
-        var named = results.filter(function (c) { return bentoLiLetters(c.name) === name; });
-        return r.link && !r.unread && seen[name] > (tried[name] || 0) && named.length > 0
-          && named.every(function (c) { return !c.unread && !isUnread(c.id); });
+        return r.link && !r.unread && seen[name] > (tried[name] || 0);
+      }).filter(function (r) {
+        var words = r.name.split(/,\s*(?:and\s+)?|\s+and\s+/).map(bentoLiLetters)
+          .filter(function (w) { return w && w !== "you" && !/^\d+others?$/.test(w); });
+        var fits = results.filter(function (c) {
+          return bentoLiLetters(c.name) === bentoLiLetters(r.name) || (c.people.length > 1 && words.length > 0 && words.every(function (w) {
+            return c.people.some(function (p) { return bentoLiLetters(p).indexOf(w) === 0; });
+          }));
+        });
+        var safe = !named.length && fits.length > 0 && fits.every(function (c) { return !c.unread && !isUnread(c.id); });
+        if (safe) named = fits;
+        return safe;
       })[0];
       if (!row) return undefined;
       var key = bentoLiLetters(row.name);
@@ -1113,7 +1124,7 @@ function bentoLiFailures(tried, now) {
       tried[key] = (tried[key] || 0) + 1;
       row.link.click();
       return until(RESULT_OPEN_MS, function () { // for it to come up, with all its messages known to Bento
-        var conv = results.filter(function (c) { return c.id === page.openConvId() && bentoLiLetters(c.name) === key && !opened[c.id]; })[0];
+        var conv = named.filter(function (c) { return c.id === page.openConvId() && !opened[c.id]; })[0];
         var count = conv && showing(conv.id) && allKnown(conv.id) ? bubblesOf(conv.id).length : 0;
         var steady = count > 0 && count === held;
         held = count;

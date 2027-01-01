@@ -16,7 +16,10 @@ const GONE = "the page loaded again and ended the script";
 
 // A worker with one LinkedIn tab (or none, or ``tabs``), a queue on the server, and a clock that jumps over every wait.
 // A tab's own ``look`` answers BENTO_LI_LOOK, null when it is silent, and its ``walk`` answers BENTO_LI_WALK.
-function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [], people = [], searches = {}, search = null }) {
+// ``platformTabs`` are open tabs for the fixed chat sources OTHER than LinkedIn (messenger, messages), each
+// ``{ match, id, url, searchReply }``: ``match`` is the driver's tab-query pattern, ``searchReply`` is what its
+// tab answers BENTO_SEARCH with -- an object, or null for a tab that never answers (its search times out).
+function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? [tab] : [], busy = () => "", run = () => ({ ok: true }), sends = [], actions = [], people = [], searches = {}, search = null, platformTabs = [] }) {
   const heard = (m, id) => typing.forEach((fn) => fn(m, { tab: { id } }, noop));
   const log = { walks: [], looks: [], visited: [], jobs: [], reports: [], searched: [], fetched: [], diags: [] };
   let now = 1e12;
@@ -32,7 +35,7 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     },
     BENTO_LI_WALK: (m, tab) => { log.walks.push({ tab: tab.id, late: now > m.before, cid: m.cid, at: tab.url }); return tab.walk ? tab.walk(now) : { started: true }; },
     BENTO_WHOAMI: () => ({}),
-    BENTO_SEARCH: (m, tab) => { log.searched.push(tab.id); return search ? search(tab) : null; },
+    BENTO_SEARCH: (m, tab) => { log.searched.push(tab.id); return tab && "searchReply" in tab ? tab.searchReply : (search ? search(tab) : null); },
     BENTO_LI_RUN: (m, tab) => { log.jobs.push({ tab: tab.id, at: tab.url, job: m.job }); return run(m.job, tab, () => typing.forEach((fn) => fn({ type: "BENTO_LI_TYPING", id: m.job.draft.id }, {}, noop))); }
   };
   const chrome = {
@@ -41,13 +44,14 @@ function loadWorker({ tab = { id: 7, url: THREADS + "2-home==/" }, tabs = tab ? 
     storage: { local: { get: noop, set: async () => undefined } },
     tabs: {
       query: (filter, callback) => {
-        const found = filter.url === "https://www.linkedin.com/messaging/*" ? tabs.map((t) => ({ ...t })) : [];
+        const source = filter.url === "https://www.linkedin.com/messaging/*" ? tabs : platformTabs.filter((t) => t.match === filter.url);
+        const found = source.map((t) => ({ ...t }));
         if (callback) callback(found);
         return Promise.resolve(found);
       },
-      get: (id, callback) => callback({ ...tabs.find((t) => t.id === id) }),
-      sendMessage: (id, m, callback) => { 
-        const reply = answers[m.type] && answers[m.type](m, tabs.find((t) => t.id === id));
+      get: (id, callback) => callback({ ...[...tabs, ...platformTabs].find((t) => t.id === id) }),
+      sendMessage: (id, m, callback) => {
+        const reply = answers[m.type] && answers[m.type](m, [...tabs, ...platformTabs].find((t) => t.id === id));
         if (reply === GONE) chrome.runtime.lastError = { message: "The message port closed before a response was received." };
         if (reply !== null) callback(reply === GONE ? undefined : reply);
         chrome.runtime.lastError = undefined;
@@ -448,11 +452,34 @@ test("the tab isn't taken back when it is in use, has moved on, or that would op
   }
 });
 
-test("the other services' searches don't wait for LinkedIn's, and its own take turns", async () => {
-  const worker = loadWorker({ searches: { linkedin: ["harvest", "moon"], messenger: ["harvest"] } }); // its tab never answers
+test("the other services' searches don't wait for LinkedIn's, and its own take turns (a2968, a2973)", async () => {
+  const worker = loadWorker({ searches: { linkedin: ["harvest", "moon"], messenger: ["harvest"] } }); // linkedin's tab never answers
   await worker.drainSearches();
-  assert.deepEqual(worker.log.reports.map((r) => r.account), ["messenger"]);
-  assert.equal(worker.log.searched.length, 1);
   await settle(() => worker.log.reports.length === 3);
-  assert.deepEqual(worker.log.reports.slice(1).map((r) => [r.query, r.reason]), [["harvest", "no_answer"], ["moon", "no_answer"]]);
+  // messenger (no tab) settles without waiting out linkedin's two no-answer timeouts: one report, not stuck behind them.
+  assert.equal(worker.log.reports.filter((r) => r.account === "messenger").length, 1);
+  // LinkedIn's own two queries take turns -- serial within the one account -- so two separate BENTO_SEARCH round trips.
+  assert.equal(worker.log.searched.length, 2);
+  const linkedin = worker.log.reports.filter((r) => r.account === "linkedin");
+  assert.deepEqual(linkedin.map((r) => [r.query, r.reason]), [["harvest", "no_answer"], ["moon", "no_answer"]]);
+});
+
+test("two services search side by side: one answering doesn't wait out another's no-answer (a2973)", async () => {
+  // Two NON-LinkedIn services (neither on a slow turn before this fix): Slack's tab is open but never answers, so
+  // its search runs the full no-answer timeout; Messenger's answers at once. Slack is handed out first (sorted,
+  // "T0SLACK" < "messenger"), so on the old serial drain Messenger's report waited the whole minute behind Slack.
+  // Side by side, Messenger settles first -- each chip settles the moment ITS platform answers.
+  const worker = loadWorker({
+    tab: null, // no LinkedIn in play
+    searches: { T0SLACK: ["harvest"], messenger: ["harvest"] },
+    platformTabs: [
+      { match: "https://app.slack.com/*", id: 31, url: "https://app.slack.com/client/T0SLACK/C1", searchReply: null },
+      { match: "https://www.messenger.com/*", id: 32, url: "https://www.messenger.com/", searchReply: { rows: [], error: "" } },
+    ],
+  });
+  await worker.drainSearches();
+  await settle(() => worker.log.reports.length === 2);
+  assert.deepEqual(worker.log.reports.map((r) => r.account), ["messenger", "T0SLACK"]);
+  assert.equal(worker.log.reports.find((r) => r.account === "messenger").reason, undefined); // answered -> a clean "found"
+  assert.equal(worker.log.reports.find((r) => r.account === "T0SLACK").reason, "no_answer");
 });

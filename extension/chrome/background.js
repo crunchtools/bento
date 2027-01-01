@@ -1343,20 +1343,28 @@ async function drainSearchesOnce() {
     } catch (err) {
       continue;
     }
-    const driver = BENTO_DRIVERS[bentoDriverIdForAccount(account)];
-    for (const query of queries) {
-      if (driver && driver.search && driver.search.timeoutMs) slowSearch(account, query);
-      else await runSearch(account, query);
-    }
+    // Hand each query to its account's own turn and move on: the services search side by side, so a platform
+    // slow to answer -- a tab that takes the full SEARCH_TIMEOUT_MS to reply, as Slack's did -- never holds up
+    // the others, and each chip settles the moment ITS platform answers (a2973). a2968 gave only LinkedIn a
+    // turn of its own, against one shared chain, so the other four still ran one after another and a single
+    // 60 s no-answer delayed every platform behind it. The drain itself doesn't wait on the runs, so a fresh
+    // search is never stuck behind LinkedIn's long walk either; the server pops each handed-out query, so a
+    // later drain never double-runs one still in flight.
+    for (const query of queries) queueSearch(account, query);
   }
 }
 
-// A search that may take minutes has a turn of its own, one at a time: the other services don't wait for it (a2968).
-let slowSearchTurn = Promise.resolve();
-function slowSearch(account, query) {
-  slowSearchTurn = slowSearchTurn.then(() => runSearch(account, query)).catch((err) => {
+// Each account runs its phrase searches on a turn of ITS OWN -- serial within the account (one search per tab
+// at a time), concurrent across accounts, so no service waits on another (a2973, generalising a2968's single
+// slow turn to every account). The chain is dropped once it drains so the map can't grow across many searches.
+const searchTurns = new Map();
+function queueSearch(account, query) {
+  const prior = searchTurns.get(account) || Promise.resolve();
+  const next = prior.then(() => runSearch(account, query)).catch((err) => {
     console.warn("Bento: search failed", err && err.name); // the error, never the phrase
   });
+  searchTurns.set(account, next);
+  next.finally(() => { if (searchTurns.get(account) === next) searchTurns.delete(account); });
 }
 
 // Run one account's phrase search through its driver and ingest what the page found, like any scraped batch

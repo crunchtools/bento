@@ -1561,6 +1561,10 @@ test("requestScrape maps each open tab to its driver and injects that driver's s
   tabs.forEach((tab) => assert.deepEqual(put[tab.id], BENTO_DRIVERS[tab.on].scripts, tab.on));
 });
 
+// drainSearches no longer awaits the per-account search chains (a2973): it hands each query to a turn of its
+// own and returns. So after the drain, pump the async queue until the expected reports have posted.
+const drainedReports = async (reports, n = 1) => { for (let i = 0; i < 300 && reports.length < n; i++) await settle(); };
+
 test("a search a busy tab hasn't run yet is asked for again, never reported as nothing found (a2916)", async () => {
   const worker = loadWorker([{ id: 7 }], { 7: { account: "scott@example.com", session: true } });
   const reports = [];
@@ -1577,6 +1581,7 @@ test("a search a busy tab hasn't run yet is asked for again, never reported as n
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
+  await drainedReports(reports, 1);
   assert.deepEqual([asked, reports], [3, [1]]);
 });
 
@@ -1611,6 +1616,7 @@ test("a tab still busy past the retry limit reports asked:false, while a search 
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
+  await drainedReports(reports, 2);
   const byAccount = Object.fromEntries(reports.map((r) => [r.account, r]));
   assert.ok(busyAsks >= 2, "the busy tab is re-asked before the worker gives up"); // not taken at face value
   assert.equal(byAccount["scott@example.com"].found, 0);
@@ -1638,6 +1644,7 @@ test("drainSearches runs a Gmail account's phrase search in its tab and ingests 
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
+  await drainedReports(reports, 1);
   assert.equal(posted.length, 1);
   assert.deepEqual(
     [posted[0].account, posted[0].source, posted[0].view, posted[0].messages.length],
@@ -1665,6 +1672,7 @@ test("drainSearches runs a Slack workspace's phrase search in its tab and ingest
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
+  await drainedReports(reports, 1);
   assert.equal(posted.length, 1);
   assert.deepEqual(
     [posted[0].account, posted[0].source, posted[0].view, posted[0].messages.length],
@@ -1691,6 +1699,7 @@ async function searchReport(tabs, reply) {
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
+  await drainedReports(reports, 1);
   assert.equal(reports.length, 1);
   return reports[0];
 }
@@ -1723,6 +1732,7 @@ test("drainSearches reports an account with no open tab, touching no tab and ing
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
+  await drainedReports(reports, 1);
   assert.deepEqual([reports[0].account, reports[0].asked, reports[0].reason], ["messenger", false, "no_tab"]);
   assert.equal(messaged, 0);
 });
@@ -3163,6 +3173,7 @@ test("a search of a service whose one tab is asleep says so, and never that it i
       return { ok: true, json: async () => ({}) };
     };
     await worker.drainSearches();
+    await drainedReports(reports, 1);
     assert.deepEqual([reports.length, reports[0].asked, reports[0].found], [1, false, 0]);
     return reports[0].reason;
   };

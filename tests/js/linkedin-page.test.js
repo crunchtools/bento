@@ -228,7 +228,7 @@ async function openPage(quirks = {}) {
     const card = "msg-conversation-card__";
     const cid = conv.entityUrn.split(",")[1].slice(0, -1);
     const open = () => { go(cid); if (page.onOpen) page.onOpen(); answerSearch(); };
-    return el("li.msg-conversation-listitem", {}, [el("div.msg-conversation-listitem__link", {}, [el("h3." + card + "participant-names", {}, [firstName.text + " " + lastName.text]),
+    return el("li.msg-conversation-listitem", {}, [el("div.msg-conversation-listitem__link", {}, [el("h3." + card + "participant-names", {}, [(page.rowText[cid] || {}).name || firstName.text + " " + lastName.text]),
       el("p." + card + "message-snippet", {}, [conv.messages.elements[0].body.text]), el("time." + card + "time-stamp", {}, ["Mar 3, 2019"]),
       ...((page.rowText[cid] || {}).unread ? [el("span." + card + "unread-count", {}, ["1"])] : [])], { click: open })]);
   };
@@ -1829,6 +1829,28 @@ test("two results of one name are both read, but neither is opened when one of t
   const answer = await searched(other);
   assert.deepEqual(other.opened, []);
   assert.deepEqual(leftOut(answer), [["Sam Same", false], ["Sam Same", true]]);
+});
+
+// A group as the list names it: first names, in LinkedIn's words.
+function groupResult(page, cid, row, members, more) {
+  const conv = result(page, cid, members[0], more);
+  members.slice(1).forEach((name, i) => { PEOPLE["g" + i] = name; conv.conversationParticipants.push(person("g" + i, name)); });
+  page.rowText[cid] = { name: row };
+}
+
+test("a group is opened by the first names LinkedIn draws for it, unless another it could be is unread", async () => {
+  for (const row of ["Dot, Eve, and you", "Dot and Eve", "Dot, Eve, and 2 others"]) {
+    const page = await openPage();
+    groupResult(page, "2-grp==", row, ["Dot Dale", "Eve East", "Fay Fox", "Gil Gray"]);
+    const answer = await searched(page);
+    assert.deepEqual([threadsOf(answer.rows), answer.unchecked.length], [["2-grp=="], 0], row);
+  }
+  const page = await openPage();
+  groupResult(page, "2-grp==", "Dot, Eve, and you", ["Dot Dale", "Eve East"]);
+  groupResult(page, "2-grp2==", "Dot, Eve, and you", ["Dot Dunn", "Eve Ewing"], { read: false, unreadCount: 1 });
+  groupResult(page, "2-grp3==", "Dot, Hal, and you", ["Dot Dale", "Eve East"]); // a name nobody in it has
+  const answer = await searched(page);
+  assert.deepEqual([page.opened, answer.unchecked.length], [[], 3]);
 });
 
 test("only ten results are opened, and the rest are counted as not checked", async () => {

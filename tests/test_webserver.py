@@ -4479,6 +4479,30 @@ def test_search_report_names_what_could_not_be_checked(app: BentoApp) -> None:
     assert "unchecked" not in run([eve], asked=False, reason="busy")
 
 
+def test_search_is_never_done_before_it_says_what_was_not_checked(
+    app: BentoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The page stops asking at "done". Polling while the report was being filed, it saw "done" without the unchecked
+    # conversations and said there were no older matches (a2968, seen live).
+    store = app._store
+    store.upsert_account("linkedin", "linkedin")
+    app.handle("POST", "/api/search", None, json.dumps({"account": "linkedin", "query": "plan"}).encode())
+    app.handle("GET", "/api/search/pending?account=linkedin", None, b"")
+    find, seen = store.get_account, []
+
+    def poll_meanwhile(address: str) -> object:
+        seen.append(json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)["done"])
+        return find(address)
+
+    monkeypatch.setattr(store, "get_account", poll_meanwhile)
+    eve = {"name": "Eve East", "url": "https://www.linkedin.com/messaging/thread/2-eve==/", "unread": True}
+    body = {"account": "linkedin", "query": "plan", "found": 0, "done": True, "unchecked": [eve]}
+    app.handle("POST", "/api/search/report", None, json.dumps(body).encode())
+    assert seen and not any(seen)
+    status = json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)
+    assert (status["done"], status["accounts"][0]["unchecked"]) == (True, [eve])
+
+
 def test_search_report_non_boolean_asked_is_ignored_and_settles_to_done(app: BentoApp) -> None:
     # Only the strict boolean False means unasked. A truthy/odd ``asked`` (an older or confused client) is
     # ignored and the report settles to "done" with its count exactly as a report without the key would (a2923).

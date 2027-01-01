@@ -189,12 +189,13 @@ class SearchMixin(_Base):
                     tracked["reason"] = reason
             else:
                 count = found if isinstance(found, int) and not isinstance(found, bool) else 0
-                self._mark_search(query, account, "done", count)
                 known, tracked = self._store.get_account(account), self._search_status.get(query, {}).get(account)
                 descriptor = SOURCES.get(known.kind) if known else None
                 unchecked = _unchecked_of(parsed.get("unchecked"), descriptor.url_pattern) if descriptor else []
                 if tracked and unchecked:
                     tracked["unchecked"] = unchecked
+                # Last: a page polling meanwhile stops at "done", and would say there are no older matches.
+                self._mark_search(query, account, "done", count)
         return _json(200, {"ok": True}, origin)
 
     def _search_status_view(self, query: dict[str, list[str]]) -> Response:

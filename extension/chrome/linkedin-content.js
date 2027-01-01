@@ -1511,7 +1511,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     conversations: conversations,
     listRows: listRows,
     searching: function () { return searching; },
-    // The conversations LinkedIn answered a search with, as its last answer has them: {id, name, unread, began}.
+    // The conversations LinkedIn answered a search with, as its last answer has them: {id, name, people, unread, began}.
     // ``began`` is when it was started, in seconds. Unread is LinkedIn's own word, which opening one would take away.
     searchResults: function () {
       var found = Object.create(null);
@@ -1520,7 +1520,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
         bentoLiWalk(json, function (node) { nodes[bentoLiThreadIdFromUrn(bentoLiOwnUrn(node))] = node; }, "messages");
         bentoLiParseConversations(json, selfId, names).forEach(function (c) {
           var node = nodes[c.id] || {};
-          found[c.id] = { id: c.id, name: c.name, unread: node.read === false || node.unreadCount > 0, began: bentoLiMsToSeconds(node.createdAt) };
+          found[c.id] = { id: c.id, name: c.name, people: c.counterparts, unread: node.read === false || node.unreadCount > 0, began: bentoLiMsToSeconds(node.createdAt) };
         });
       });
       return Object.keys(found).map(function (id) { return found[id]; });
