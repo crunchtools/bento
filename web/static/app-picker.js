@@ -503,7 +503,9 @@
     const targets = pickerTargets.slice();
     const edits = targets.map(function (t) { return reflectLabelsOptimistic(t, [label.id], []); });
     labelUndoName = labelUndoName || label.name || label.path || "";
+    const saved = saveLabelEdits(edits, [label.id], []);
     const move = {
+      saved: saved,
       snap: labelUndoSnapshot,
       added: Array.from(labelUndoAdded),
       name: labelUndoName,
@@ -512,7 +514,7 @@
     pickerDirty = false;      // suppress the generic label-undo toast; the move shows its own combined one
     pickerMoveHandler = null;
     closeOverlay(labelPickerView);
-    saveLabelEdits(edits, [label.id], []).then(function (landed) {
+    saved.then(function (landed) {
       loadLabels();
       loadFolders();
       if (landed) return;
@@ -694,7 +696,10 @@
           (move.name ? " to “" + move.name + "”" : "");
         doThreadAction("archive", ids, null, {
           toastText: toastText,
-          onUndoExtra: function (undoing) { undoLabelChange(move.snap, move.added, undoing); },
+          onUndoExtra: function (undoing) {
+            // After the Move's own label write: overtaken by it, the restore would leave the label on (a2929).
+            move.saved.then(function () { undoLabelChange(move.snap, move.added, undoing); });
+          },
         });
         if (currentThread) exitThread();
       },

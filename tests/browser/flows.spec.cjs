@@ -845,6 +845,16 @@ test.describe("held archive", () => {
   // Whether the server has it in the inbox, whatever the page shows.
   const onServer = (page, id) => page.evaluate(async (x) =>
     (await (await fetch("/api/threads?limit=200")).json()).threads.some((t) => t.thread_id === x), id);
+  // Hold the page's timers, so a busy machine can't use up the Undo offer's 8 seconds before the test presses it.
+  const holdTimers = (page) => page.clock.pauseAt(Date.now() + 300_000);
+  const labelsOf = (page, id) => page.evaluate(async (x) => {
+    const thread = await (await fetch("/api/threads/" + encodeURIComponent(x))).json();
+    return [...new Set(thread.messages.flatMap((m) => m.labels.map((l) => l.id)))].sort((a, b) => a - b);
+  }, id);
+
+  // Mail with no label yet: an earlier flow may have left Acme on some.
+  const unlabelled = (page, n) => page.evaluate((count) =>
+    allThreads.filter((t) => t.source === "gmail" && !t.labels.length).slice(0, count).map((t) => t.thread_id), n);
 
   test("flow 9b: an archived row stays gone through a refresh, and Undo still brings it back", async ({ page }) => {
     await page.clock.install();
@@ -954,26 +964,60 @@ test.describe("held archive", () => {
       const answer = await resp.json();
       await route.fulfill({ response: resp, json: { ...answer, refused: [{ id: late, reason: "sent" }] } });
     });
-    const labelsOf = (id) => page.evaluate(async (x) => {
-      const thread = await (await fetch("/api/threads/" + encodeURIComponent(x))).json();
-      return [...new Set(thread.messages.flatMap((m) => m.labels.map((l) => l.id)))].sort((a, b) => a - b);
-    }, id);
+    await page.clock.install();
     await openList(page);
-    const ids = await page.evaluate(() =>
-      allThreads.filter((t) => t.source === "gmail").slice(0, 2).map((t) => t.thread_id));
-    const before = [await labelsOf(ids[0]), await labelsOf(ids[1])];
+    await holdTimers(page);
+    const ids = await unlabelled(page, 2);
+    expect(ids).toHaveLength(2);
+    const before = [await labelsOf(page, ids[0]), await labelsOf(page, ids[1])];
     await page.evaluate((x) => { doMoveTo(x); }, ids);
     await expect.poll(() => hidden(page, "#label-picker-view")).toBe(false);
     await page.locator(".bento-picker__row--move", { hasText: "Acme" }).click(); // archiving takes a triage label off again
     await expect.poll(() => onServer(page, ids[1])).toBe(false);
-    const moved = await labelsOf(ids[1]);
-    expect(moved).not.toEqual(before[1]);
+    // The label is a write of its own, which the archive doesn't wait for.
+    for (const n of [0, 1]) await expect.poll(() => labelsOf(page, ids[n])).not.toEqual(before[n]);
+    const moved = await labelsOf(page, ids[1]);
     await page.locator("#bento-toast").getByText("Undo").click();
     await expect(page.locator("#bento-toast")).toContainText(/too late to undo for 1 of 2/i);
-    await expect.poll(() => labelsOf(ids[0])).toEqual(before[0]);
+    await expect.poll(() => labelsOf(page, ids[0])).toEqual(before[0]);
     expect(await onServer(page, ids[0])).toBe(true);
-    expect(await labelsOf(ids[1])).toEqual(moved);
+    expect(await labelsOf(page, ids[1])).toEqual(moved);
     expect(await onServer(page, ids[1])).toBe(false);
+  });
+
+  test("flow 9m: Undo of a Move whose label is still on its way takes that label off too", async ({ page }) => {
+    // The label reaches the server only after the Undo has been answered, and after the restore if that doesn't wait.
+    let letGo;
+    const undoAnswered = new Promise((resolve) => { letGo = resolve; });
+    let restored;
+    const restoreAnswered = new Promise((resolve) => { restored = resolve; });
+    const labelWrites = [];
+    await page.route("**/api/threads/*/labels", async (route) => {
+      const body = route.request().postDataJSON();
+      labelWrites.push(body);
+      if (labelWrites.length === 1) {
+        await undoAnswered;
+        await Promise.race([restoreAnswered, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+      }
+      await route.fulfill({ response: await route.fetch() });
+      labelWrites[labelWrites.indexOf(body)] = "answered";
+      if (body.remove.length) restored();
+    });
+    await page.route("**/api/actions/undo", async (route) => {
+      await route.fulfill({ response: await route.fetch() });
+      letGo();
+    });
+    await page.clock.install();
+    await openList(page);
+    await holdTimers(page);
+    const [id] = await unlabelled(page, 1);
+    const before = await labelsOf(page, id);
+    await page.evaluate((x) => { doMoveTo([x]); }, id);
+    await page.locator(".bento-picker__row--move", { hasText: "Acme" }).click();
+    await page.locator("#bento-toast").getByText("Undo").click();
+    await expect.poll(() => labelWrites).toEqual(["answered", "answered"]);
+    expect(await labelsOf(page, id)).toEqual(before);
+    expect(await onServer(page, id)).toBe(true);
   });
 
   test("flow 9g: two quick actions both reach the server, and Undo takes back only the second", async ({ page }) => {
