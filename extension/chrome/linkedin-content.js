@@ -1141,6 +1141,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var selfId = "";
   var selfProven = false; // from the page itself, not the best guess
   var observed = { conversations: 0, messages: 0, mailboxCounts: 0, realtime: 0, created: 0, marked: 0, people: 0 };
+  var searching = false; // Bento's own search has the list's place
+  var searchAnswers = []; // what LinkedIn answered to it
+  var searchLateUntil = 0; // an answer until then is still to Bento's last search
   var peopleFound = null; // {n, keyword, people} of the last people search LinkedIn answered, ``n`` counting them
   var parseFailures = 0;
   var keyDiagSent = false;
@@ -1255,6 +1258,13 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       }
       var more = bentoLiMemberNameMap(json);
       for (var id in more) names[id] = bentoLiBetterName(names[id], more[id]);
+      // The answer to Bento's search lists conversations like any other, but each with the message that MATCHED instead
+      // of its latest. Kept apart: filed with the list, one from years ago would pass for a recent one, and its matching
+      // message for its latest. A search that found nothing is answered too, with an empty list (a2968).
+      if ((searching || Date.now() < searchLateUntil) && Object.keys(json.data || {}).some(function (k) { return /BySearchCriteria$/.test(k); })) {
+        searchAnswers.push(json);
+        return;
+      }
       bentoLiWalk(json, function (node) {
         if (bentoLiOwnUrn(node).indexOf("msg_conversation") < 0) return;
         var cid = bentoLiThreadIdFromUrn(bentoLiOwnUrn(node));
@@ -1278,8 +1288,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     return Bento.text(Bento.q(root, selector)).replace(/\s+/g, " ");
   }
 
-  // The conversation list as drawn. The unread mark's class is a best guess, which bentoLiFollowRows allows for.
+  // Whether the page is on a search, Bento's or Scott's own, whose results have the place of the conversations.
+  function onSearch() {
+    return /[?&]searchTerm=/.test(location.search || "");
+  }
+
+  // The conversation list as drawn. The unread mark's class is a best guess, which bentoLiFollowRows allows for. None
+  // while a search is drawn there: its rows show the message that matched, which would read as a new one.
   function listRows() {
+    if (searching || onSearch()) return [];
     var items = Array.prototype.filter.call(document.querySelectorAll("li.msg-conversation-listitem"), function (li) { return !window.BentoLinkedin.floating(li); });
     return items.map(function (li) {
       return {
@@ -1492,6 +1509,9 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     openConvId: openConvId,
     conversations: conversations,
     listRows: listRows,
+    searching: function () { return searching; },
+    // Whether no other job has this tab; linkedin-actions.js, which runs them, puts its own here.
+    yieldTab: function () { return true; },
     // The shared bgTick-paced poll: resolve what ``look`` finds, asking every ~400ms, or null after ``ms``.
     // linkedin-actions.js drives its mutations through this same helper so the two files keep one poll (a2865).
     until: liUntil,
@@ -1558,13 +1578,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
 
   // ---- Platform phrase search (S19) --------------------------------------------------------------------------
   // Bento can reach LinkedIn messaging's OWN history -- messages older than this tab has already observed -- by
-  // driving the page's own search box, READ-ONLY, exactly as the Gmail source runs Gmail's own list query. Typing
-  // the phrase makes LinkedIn fetch its search query; that response flows back through the same voyager observer as
-  // every other read (linkedin-graphql.js classifies it by the "messengerConversations"/"messengerMessages" in its
-  // URL), so the matching messages land in the store above with no extra request of our own. The handler then scrapes
-  // the matches into ingest rows through the normal row-builder, and clears the search to leave the tab as found.
+  // driving the page's own search box, READ-ONLY, exactly as the Gmail source runs Gmail's own list query. The answer
+  // flows back through the same voyager observer as every other read, with no extra request of our own, but is kept
+  // apart from the conversation list (searchAnswers). The matches are built into ingest rows through the normal
+  // row-builder, and the search is cleared to leave the tab as found.
   var SEARCH_WAIT_MS = 8 * 1000; // how long to wait for the page's own search results to be observed
   var SEARCH_SETTLE_MS = 600; // let a late result page land before scraping
+  var SEARCH_CLEAR_MS = 3 * 1000; // for the page to take its results down again
+  var SEARCH_LATE_MS = 30 * 1000; // how long an answer may still come after Bento stopped waiting for it
+  var SEARCH_YIELD_MS = 20 * 1000; // for another of Bento's jobs in this tab to end
 
   function liWait(ms) {
     return Bento.bgTick(ms);
@@ -1581,9 +1603,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     })();
   }
 
-  // LinkedIn messaging's own search box, drawn in this tab and not in its floating Messaging window. PENDING LIVE QE:
-  // the exact aria-label/class is unconfirmed; the live page shows "Search messages" on the input, matched here on the
-  // aria-label, placeholder, or the msg-search typeahead class, as the other selectors in this source are documented.
+  // LinkedIn messaging's own search box, drawn in this tab and not in its floating Messaging window. Seen live
+  // with only a "Search messages" placeholder; the page draws a new one whenever a search starts or ends.
   function searchBox() {
     var boxes = Array.prototype.filter.call(
       document.querySelectorAll('input[aria-label*="Search messages"], input[placeholder*="Search messages"], input.msg-search-form__typeahead-input'),
@@ -1592,49 +1613,78 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     return boxes.length ? boxes[0] : null;
   }
 
-  // Type the exact phrase into the search box and let the page search. A search box is a plain <input>, so its value
-  // is set and the page's own typeahead is told, then Enter in case it searches on submit. Nothing else is pressed.
+  // Put ``phrase`` in the search box and press Enter, which searches, or with no words takes the results down. The
+  // page acts on the key coming back UP and ignores the press alone (a2968). Nothing else is pressed.
   function typeSearch(box, phrase) {
     box.focus();
-    if ("value" in box) box.value = phrase;
+    box.value = phrase;
     box.dispatchEvent(new Event("input", { bubbles: true }));
-    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+    ["keydown", "keyup"].forEach(function (type) {
+      box.dispatchEvent(new KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+    });
   }
 
-  // Clear the search so the conversation list comes back: the tab is left as it was found. READ-ONLY -- only the
-  // search box is touched, never a conversation, a message, or any send/react/menu control.
-  function clearSearch(box) {
-    if (!box) return;
-    if ("value" in box) box.value = "";
-    box.dispatchEvent(new Event("input", { bubbles: true }));
-    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true }));
-    if (box.blur) box.blur();
+  // Clear the search so the conversation list comes back: the tab is left as it was found. Left uncleared, the page
+  // would also not run the same phrase again. READ-ONLY -- only the search box is touched, never a conversation, a
+  // message, or any send/react/menu control.
+  function clearSearch() {
+    var box = searchBox(); // not the one typed into, which the page has replaced
+    if (box) {
+      typeSearch(box, "");
+      if (box.blur) box.blur();
+    }
+    return liUntil(SEARCH_CLEAR_MS, function () { return !onSearch(); }).then(function () { return liWait(SEARCH_SETTLE_MS); });
   }
 
-  // Drive the page's own search for ``phrase`` and scrape the matches into ingest rows, then restore the view.
-  function liSearch(phrase) {
-    var box = searchBox();
-    if (!box) return Promise.resolve({ rows: [], truncated: false, error: "no search box" });
-    var baseline = observed.messages + observed.conversations;
-    typeSearch(box, phrase);
-    // Wait for the page's own search response to be observed (its messages/conversations land through the observer
-    // above). On a timeout we still scrape -- a genuine no-match looks the same from here, so it is not an error.
-    return liUntil(SEARCH_WAIT_MS, function () {
-      return observed.messages + observed.conversations > baseline;
-    }).then(function () {
-      return liWait(SEARCH_SETTLE_MS);
-    }).then(function () {
-      var records = Array.from(messages.values());
-      records.forEach(function (record) {
-        record.senderName = names[record.senderId] || record.senderName;
-        record.outgoing = !!selfId && record.senderId === selfId;
+  // The matches among what LinkedIn answered and the messages this tab already holds.
+  function searchHits(phrase) {
+    var records = Array.from(messages.values());
+    var convById = Object.create(null);
+    conversations().forEach(function (c) { convById[c.id] = c; });
+    var heard = new Set(messages.keys());
+    searchAnswers.forEach(function (json) {
+      bentoLiParseConversations(json, selfId, names).forEach(function (c) {
+        if (!convById[c.id] && (c.name || c.alone)) convById[c.id] = c;
       });
-      bentoLiMarkTwins(records); // so a search row's id matches the scrape's for the same message
-      var convById = Object.create(null);
-      conversations().forEach(function (c) { convById[c.id] = c; });
-      var hits = bentoLiSearchHits(records, phrase, convById, LINKEDIN_SEARCH_MAX);
-      clearSearch(box); // leave the tab as found
-      return { rows: hits.rows, truncated: hits.truncated, error: "" };
+      bentoLiParseMessages(json, selfId, names).forEach(function (record) {
+        if (!record.cid || heard.has(record.urn)) return;
+        heard.add(record.urn);
+        records.push(record);
+      });
+    });
+    records.forEach(function (record) {
+      record.senderName = names[record.senderId] || record.senderName;
+      record.outgoing = !!selfId && record.senderId === selfId;
+    });
+    bentoLiMarkTwins(records); // so a search row's id matches the scrape's for the same message
+    return bentoLiSearchHits(records, phrase, convById, LINKEDIN_SEARCH_MAX);
+  }
+
+  // Drive the page's own search for ``phrase`` and scrape the matches into ingest rows, then restore the view. Without
+  // an answer from LinkedIn the search never ran, and says so: it must not pass for "no matches" (a2968).
+  function liSearch(phrase) {
+    // Its results take the list's place, so it never runs beside a job that reads the list. The worker asks again.
+    return liUntil(SEARCH_YIELD_MS, function () {
+      return !searching && window.BentoLinkedin.yieldTab();
+    }).then(function (free) {
+      if (!free) return { rows: [], truncated: false, error: "busy" };
+      var box = searchBox();
+      if (!box) return { rows: [], truncated: false, error: "no search box" };
+      searching = true;
+      searchAnswers = [];
+      return Promise.resolve().then(function () {
+        typeSearch(box, phrase);
+        return liUntil(SEARCH_WAIT_MS, function () { return searchAnswers.length > 0; });
+      }).then(function (answered) {
+        if (!answered) return { rows: [], truncated: false, error: "LinkedIn didn't answer the search" };
+        return liWait(SEARCH_SETTLE_MS).then(function () {
+          var hits = searchHits(phrase);
+          return { rows: hits.rows, truncated: hits.truncated, error: "" };
+        });
+      }).finally(function () {
+        searchLateUntil = Date.now() + SEARCH_LATE_MS;
+        return Promise.resolve().then(clearSearch).finally(function () { searching = false; });
+      });
     });
   }
 

@@ -41,25 +41,35 @@ function conversation(last) {
 }
 
 // ``hits`` are the older message nodes the page's search turns up when a non-empty phrase is typed.
-function linkedinPage({ hits = [], hasSearchBox = true } = {}) {
-  const page = { searchValues: [], hits, chromeMsgs: [], selectors: [], posted: false };
+// ``deaf``: LinkedIn sends no query, whatever is pressed.
+function linkedinPage({ hits = [], hasSearchBox = true, deaf = false } = {}) {
+  const page = { searchValues: [], hits, chromeMsgs: [], selectors: [], posted: false, queries: 0, now: 1_700_000_000_000 };
   const start = 1_700_000_000_000;
   const at = (min) => start - min * 60000;
 
-  const searchEl = {
-    value: "", offsetParent: {}, closest: () => null, focus() {}, blur() {},
+  // As on the live page (2027-01-01): only Enter coming back up searches, or with no words ends the search, and the page
+  // then draws a new box and puts the phrase in its address or takes it out. The phrase it already shows isn't asked again.
+  const searchBox = (value) => ({
+    value, offsetParent: {}, closest: () => null, focus() {}, blur() {},
     dispatchEvent(e) {
       page.selectors.push("event:" + e.type);
-      if (e.type === "input") { page.searchValues.push(this.value); if (this.value) runSearch(); }
+      if (e.type === "input") page.searchValues.push(this.value);
+      if (e.type !== "keyup" || e.key !== "Enter" || this !== page.searchEl) return true;
+      const term = this.value ? "?searchTerm=" + encodeURIComponent(this.value) : "";
+      if (deaf || term === context.location.search) return true;
+      context.location.search = term;
+      page.searchEl = searchBox(this.value);
+      if (term) runSearch();
       return true;
     },
-  };
+  });
+  page.searchEl = searchBox("");
   // A decoy send/react control: were the handler ever to look for one, this records it -- it must stay untouched.
   const forbidden = () => { page.posted = true; };
 
   function qsa(selector) {
     page.selectors.push(selector);
-    if (/Search messages|msg-search/.test(selector)) return hasSearchBox ? [searchEl] : [];
+    if (/Search messages|msg-search/.test(selector)) return hasSearchBox ? [page.searchEl] : [];
     // Any query for a mutation control would mean the read-only contract was broken; there are none to find.
     if (/send|react|thread-actions|contenteditable|event-listitem/i.test(selector)) forbidden();
     return [];
@@ -74,11 +84,11 @@ function linkedinPage({ hits = [], hasSearchBox = true } = {}) {
 
   const messageListeners = [];
   const context = vm.createContext({
-    console, Map, Set, WeakSet, Array, Object, JSON, Date, setTimeout, clearTimeout,
+    console, Map, Set, WeakSet, Array, Object, JSON, Date: { now: () => page.now }, setTimeout, clearTimeout,
     Event: class { constructor(type, init) { Object.assign(this, init, { type }); } },
     KeyboardEvent: class { constructor(type, init) { Object.assign(this, init, { type }); } },
     document,
-    location: { href: "https://www.linkedin.com/messaging/thread/" + CID + "/", origin: "https://www.linkedin.com", pathname: "/messaging/thread/" + CID + "/" },
+    location: { href: "https://www.linkedin.com/messaging/thread/" + CID + "/", origin: "https://www.linkedin.com", pathname: "/messaging/thread/" + CID + "/", search: "" },
     addEventListener: (type, fn) => { if (type === "message") messageListeners.push(fn); },
     chrome: { runtime: { lastError: null,
       sendMessage: (m, cb) => { page.chromeMsgs.push(m); if (cb) cb({ ok: true }); },
@@ -92,14 +102,14 @@ function linkedinPage({ hits = [], hasSearchBox = true } = {}) {
   context.postMessage = (data) => messageListeners.slice().forEach((fn) => fn({ source: self, data: JSON.parse(JSON.stringify(data)) }));
   // The page's own search results, bridged to the content script just as the voyager observer would.
   const emit = (kind, json) => context.postMessage({ bento: "bento-li-gql", kind, body: JSON.stringify(json) });
-  let searched = false;
-  function runSearch() { if (searched) return; searched = true; emit("messages", { data: { elements: page.hits } }); }
+  // Each conversation comes with the one message that matched; a search that found nothing is answered too.
+  function runSearch() { page.queries++; emit("conversations", { data: { messengerConversationsBySearchCriteria: { elements: page.hits.map(conversation) } } }); }
 
   context.Bento = {
     MAX_ROWS: 200,
     start() {},
     syncNow() {},
-    bgTick: (ms) => new Promise((res) => setTimeout(res, Math.min(ms || 0, 5))),
+    bgTick: (ms) => { page.now += ms; return new Promise((res) => setImmediate(res)); }, // the clock is the test's
   };
   vm.runInContext(read("linkedin-content.js"), context, { filename: "linkedin-content.js" });
   self = vm.runInContext("window", context);
@@ -108,14 +118,14 @@ function linkedinPage({ hits = [], hasSearchBox = true } = {}) {
   emit("conversations", { data: { elements: [conversation(msg("a2", ME, "Hi Ann", at(299)))] } });
   emit("messages", { data: { elements: [msg("a1", ANN, "Hello there", at(300)), msg("a2", ME, "Hi Ann", at(299))] } });
 
-  page.searchEl = searchEl;
   page.search = async (query) => {
     let answer;
     page.listeners.forEach((fn) => fn({ type: "BENTO_SEARCH", query }, {}, (r) => { answer = r; }));
-    await new Promise((res) => setTimeout(res, 80));
+    for (let i = 0; i < 500 && !answer; i++) await new Promise((res) => setImmediate(res));
     return plain(answer);
   };
   page.at = at;
+  page.address = () => context.location.search;
   return page;
 }
 
@@ -184,7 +194,8 @@ test("a LinkedIn platform search restores the prior view: the search is cleared,
   const page = linkedinPage({});
   page.hits = hitsFor(page);
   await page.search("old thing");
-  assert.equal(page.searchEl.value, ""); // the box is empty again
+  assert.equal(page.searchEl.value, ""); // the box is empty again: the one drawn now, not the one typed into
+  assert.equal(page.address(), ""); // and the page shows its conversations, not the results
   assert.equal(page.searchValues.at(-1), ""); // the last thing typed was the clear
   assert.ok(page.searchValues.includes("old thing")); // and the phrase went in before it
 });
@@ -204,4 +215,26 @@ test("a LinkedIn platform search with no search box answers empty with an error,
   const r = await page.search("secret phrase");
   assert.deepEqual([r.rows.length, r.truncated], [0, false]);
   assert.ok(r.error && r.error.indexOf("secret phrase") < 0);
+});
+
+test("a LinkedIn search really asks LinkedIn, and asks again for the same phrase (a2968)", async () => {
+  const page = linkedinPage({});
+  page.hits = hitsFor(page);
+  assert.equal((await page.search("old thing")).rows.length, 2);
+  assert.equal((await page.search("old thing")).rows.length, 2);
+  assert.equal(page.queries, 2);
+});
+
+test("a LinkedIn search that LinkedIn answers with nothing is a clean no-match (a2968)", async () => {
+  const page = linkedinPage({ hits: [] });
+  assert.deepEqual(await page.search("old thing"), { rows: [], truncated: false, error: "" });
+});
+
+test("a LinkedIn search that never ran is a failure, not zero results, whatever the tab holds (a2968)", async () => {
+  for (const phrase of ["old thing", "hello there"]) { // the second is in a message this tab has already handed over
+    const r = await linkedinPage({ deaf: true }).search(phrase);
+    assert.deepEqual([r.rows, r.truncated], [[], false]);
+    assert.match(r.error, /didn't answer/);
+    assert.ok(!r.error.includes(phrase));
+  }
 });

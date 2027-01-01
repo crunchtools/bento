@@ -357,10 +357,17 @@ function bentoLiFailures(tried, now) {
   // from it a while: he may be sending from his phone.
   function busyWith() {
     if (working) return "another change is still running in the LinkedIn tab";
+    if (page.searching()) return "a search is still running in the LinkedIn tab";
     if (document.hasFocus() && Date.now() - lastTouch < IDLE_MS) return "waiting until you're not using the LinkedIn tab";
     if (page.composers().some(Bento.text)) return BOX_IN_USE;
     return "";
   }
+
+  // For a search: whether no job has the tab. A history walk is asked to stop.
+  page.yieldTab = function () {
+    if (working === "walk") wanted = true;
+    return !working;
+  };
 
   function fail(error) {
     return { ok: false, retry: false, error: error };

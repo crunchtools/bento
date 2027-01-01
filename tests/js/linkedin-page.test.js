@@ -205,6 +205,29 @@ async function openPage(quirks = {}) {
       ...(page.rowMenu === cid ? ["Archive", "Mark as unread", "Mute", "Delete conversation"].map((words) =>
         el("div.msg-thread-actions__dropdown-option", { role: "button" }, [words], { click: () => assert.fail("pressed " + words + " on a row in the list") })) : [])]);
   };
+  // The search of his messages (live, 2027-01-01). Only Enter coming back up runs it, or with no words ends it; the page
+  // then draws a new box, and the phrase is in its address while the results have the list's place. ``page.results`` are
+  // the conversations it finds, each with the message that matched instead of its latest.
+  page.results = [];
+  const drawSearchBox = (words) => {
+    const box = el("input.msg-cross-pillar-search-form__search-field", { placeholder: "Search messages" }, [], { keyup: (e) => {
+      if (e.key !== "Enter" || box !== page.searchBox) return;
+      const term = box.value ? "?searchTerm=" + encodeURIComponent(box.value) : "";
+      if (term === (location.search || "")) return;
+      location.search = term;
+      drawSearchBox(box.value);
+      if (term && !quirks.noSearch) later(quirks.searchTakes || 300, () => emit("conversations", { data: { messengerConversationsBySearchCriteria: { elements: page.results } } }));
+    } });
+    box.value = words;
+    page.searchBox = box;
+  };
+  drawSearchBox("");
+  const hitRow = (conv) => {
+    const { firstName, lastName } = conv.conversationParticipants[1].participantType.member;
+    const card = "msg-conversation-card__";
+    return el("li.msg-conversation-listitem", {}, [el("h3." + card + "participant-names", {}, [firstName.text + " " + lastName.text]),
+      el("p." + card + "message-snippet", {}, [conv.messages.elements[0].body.text]), el("time." + card + "time-stamp", {}, ["Mar 3, 2019"])]);
+  };
   const menu = () => {
     const cid = at_();
     const items = { "Move to Other": null, [page.archived[cid] ? "Unarchive" : "Archive"]: () => {
@@ -246,7 +269,8 @@ async function openPage(quirks = {}) {
   function body() {
     const cid = at_();
     if (page.compose) return el("body", {}, [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), composeForm()]);
-    const kids = [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), el("ul", {}, Object.keys(convs).filter((c) => !page.archived[c] && !page.unlisted[c]).map(row))];
+    const kids = [...(page.floats || []).map((f) => (f.el = f.el || floating(f))), page.searchBox,
+      el("ul", {}, location.search ? page.results.map(hitRow) : Object.keys(convs).filter((c) => !page.archived[c] && !page.unlisted[c]).map(row))];
     const drawn = page.pane || cid; // the pane can still show the conversation before
     const inside = [];
     if (drawn && threads[drawn] && quirks.spinmail) inside.push(el("div.msg-spinmail-thread-presenter", {}, [])); // an InMail: no message list, no urns
@@ -1732,4 +1756,69 @@ test("the New message form is no conversation: nothing is filed under it", async
   const page = await openPage();
   page.location.pathname = "/messaging/thread/new/";
   assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().open, "");
+});
+
+// ---- Searching his old messages (a2968) -----------------------------------------------------------------------
+const YEARS = 3 * 365 * 24 * 60; // minutes
+// Ann, whose latest message Bento knows, and someone it has never heard of, both with an old message that matches.
+function oldMatches(page) {
+  PEOPLE.dot = "Dot Dale";
+  const old = (cid, who, i) => conversation(cid, [who], message(cid, "old" + i, who, "the harvest moon plan " + i, START - (YEARS + i) * 60000));
+  page.results = [old("2-ann==", "ann", 1), old("2-dot==", "dot", 2)];
+}
+const search = (page, query = "harvest moon") => page.poke({ type: "BENTO_SEARCH", query });
+
+test("a search brings back old messages, also from someone Bento has never heard of", async () => {
+  const page = await openPage();
+  oldMatches(page);
+  const answer = search(page);
+  await page.pass(20000);
+  assert.equal(answer().error, "");
+  assert.deepEqual(Array.from(answer().rows, (r) => [r.source_thread_id, r.from_name, r.body_text]).sort(),
+    [["2-ann==", "Ann Archer", "the harvest moon plan 1"], ["2-dot==", "Dot Dale", "the harvest moon plan 2"]]);
+  assert.equal(page.location.search, ""); // the list is back
+  assert.deepEqual(page.opened, []); // and nothing was opened
+});
+
+test("what a search finds never passes for a new message, a recent conversation or one in the inbox", async () => {
+  for (const quirks of [{}, { searchTakes: 15000 }]) { // also when the answer comes after Bento gave up on it
+    const page = await openPage(quirks);
+    oldMatches(page);
+    page.sent.length = page.truths.length = page.places.length = 0;
+    search(page);
+    for (let i = 0; i < 40; i++) { page.poke({ type: "BENTO_SCRAPE_NOW" }); await page.pass(500); }
+    assert.deepEqual(page.sent.filter((r) => /harvest/.test(r.body_text)), []);
+    assert.ok(!JSON.stringify([page.truths, page.places]).includes("2-dot=="));
+  }
+});
+
+test("a search Scott runs himself in the tab doesn't turn its matches into new messages either", async () => {
+  const page = await openPage();
+  oldMatches(page);
+  page.searchBox.value = "harvest moon";
+  page.searchBox.dispatchEvent({ type: "keyup", key: "Enter" });
+  await page.pass(3000);
+  page.poke({ type: "BENTO_SCRAPE_NOW" });
+  await page.pass(3000);
+  assert.equal(page.last("2-ann==", "L").body_text, "Hi Ann");
+});
+
+test("a search waits for a walk to give way, holds off other jobs, and says busy behind one that won't end", async () => {
+  const page = await openPage();
+  oldMatches(page);
+  startWalk(page);
+  await page.pass(1000);
+  const answer = search(page);
+  await page.pass(1000);
+  assert.equal(page.location.search || "", ""); // not beside the walk, which reads the list
+  while (!page.location.search && page.now < START + 60000) await page.pass(400);
+  assert.match(page.poke({ type: "BENTO_LI_LOOK" })().busy, /search is still running/);
+  await page.pass(20000);
+  assert.equal(answer().rows.length, 2);
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().busy, "");
+
+  page.self.BentoLinkedin.yieldTab = () => false;
+  const refused = search(page);
+  await page.pass(30000);
+  assert.equal(refused().error, "busy"); // the worker asks again
 });
