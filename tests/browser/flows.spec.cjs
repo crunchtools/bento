@@ -1289,6 +1289,8 @@ test("flow 14: a Messages thread's photo renders inline in the reader", async ({
   await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
   const photo = page.locator('#detail-view img[src^="/api/media?id="]').first();
   await expect(photo).toBeVisible();
+  // A click opens it at full size (a2913).
+  await expect(photo.locator("xpath=..")).toHaveAttribute("href", (await photo.getAttribute("src")) || "");
 });
 
 // Thread paging (a2772): a long conversation loads its newest page of messages with a "Load older"

@@ -41,6 +41,7 @@ from ._rows import (
     _thread_hex_of,
     _thread_other_parties,
     _ts_utc,
+    adds_attachment,
     derive_message_id,
     forgets_shared_post,
     is_self_addressed,
@@ -784,6 +785,7 @@ class MessagesMixin(_Base):
                         self._delete_message_rows_locked(stale_id)
                 self._collapse_derived_duplicates(message, account, from_address, subject)
                 self._drop_superseded_bubble_locked(message, message_id, thread_id)
+                self._drop_linkedin_thin_copy_locked(message_id)
                 # Only when this thread actually carries a fallback bubble (this batch or already stored) can a
                 # pending/sent twin exist to collapse; skip the candidate lookup for every other bubble.
                 if thread_id in twinnable_threads:
@@ -1639,6 +1641,28 @@ class MessagesMixin(_Base):
         ).fetchone()
         if stray is not None:
             self._delete_message_rows_locked(old_id)
+
+    def _drop_linkedin_thin_copy_locked(self, message_id: str) -> None:
+        """Keep one copy of a LinkedIn message heard once with its words alone and once with what was attached. Its id
+        is made from its words, so the two are stored apart (a2913). The copy that names the attachment stays, with
+        the other's pictures when it has none, whichever of them was just stored. The caller holds the lock."""
+        if not message_id.startswith("linkedin:M"):
+            return
+        copies = self._conn.execute(
+            "SELECT o.message_id, o.body_text, o.photos FROM messages o JOIN messages n ON n.message_id = ?"
+            " WHERE o.thread_id = n.thread_id AND o.ts_utc = n.ts_utc AND n.ts_utc <> ''"
+            " AND o.from_address = n.from_address AND o.message_id LIKE 'linkedin:M%'",
+            (message_id,),
+        ).fetchall()
+        for thin in copies:
+            full = next((c for c in copies if adds_attachment(str(c["body_text"]), str(thin["body_text"]))), None)
+            if full is None:
+                continue
+            self._conn.execute(
+                "UPDATE messages SET photos = ? WHERE message_id = ? AND photos = ''",
+                (str(thin["photos"]), str(full["message_id"])),
+            )
+            self._delete_message_rows_locked(str(thin["message_id"]))
 
     def drop_downloaded_stand_ins(self, threads: set[str], waiting: object) -> int:
         """Take out the stand-ins ("Picture message, not downloaded") of a Google Messages conversation that its page

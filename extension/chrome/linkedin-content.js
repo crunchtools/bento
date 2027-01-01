@@ -465,6 +465,32 @@ function bentoLiPartsText(renderContent) {
   return out.join("\n");
 }
 
+// The labels bentoLiPartsText writes, in a message's words or its snippet.
+var BENTO_LI_LABEL = new RegExp("\\s*\\[(?:" + Array.from(new Set(Object.values(BENTO_LI_PARTS))).join("|") + "|Attachment)(?:: [^\\]]*)?\\]", "g");
+
+function bentoLiWithoutLabels(s) {
+  return String(s || "").replace(BENTO_LI_LABEL, "").trim();
+}
+
+// LinkedIn's image servers: the only place a picture is ever fetched from.
+var LINKEDIN_CDN = /^https:\/\/[a-z0-9.-]+\.licdn\.com\//;
+
+// The addresses of a message's pictures, each at its largest. Its data gives a root and the ending of each size
+// ({rootUrl, artifacts: [{width, height, fileIdentifyingUrlPathSegment}]}), or a root that is whole (a2913).
+function bentoLiPictureUrls(renderContent) {
+  var urls = [];
+  (Array.isArray(renderContent) ? renderContent : []).forEach(function (part) {
+    var image = part && (part.vectorImage || part.image);
+    if (!image || typeof image.rootUrl !== "string") return;
+    var largest = (Array.isArray(image.artifacts) ? image.artifacts : []).reduce(function (best, a) {
+      return a && (!best || a.width * a.height > best.width * best.height) ? a : best;
+    }, null);
+    var url = image.rootUrl + ((largest && largest.fileIdentifyingUrlPathSegment) || "");
+    if (LINKEDIN_CDN.test(url)) urls.push(url);
+  });
+  return urls;
+}
+
 // The public address of a post named anywhere in ``s`` by its urn, "" when none is.
 function bentoLiPostUrl(s) {
   var urn = /urn(?::|%3A)li(?::|%3A)(activity|ugcPost|share)(?::|%3A)(\d+)/i.exec(String(s || ""));
@@ -562,6 +588,7 @@ function bentoLiMessageRecord(node, selfId, nameMap) {
     outgoing: !!(selfId && senderId && senderId === selfId),
     system: format === "SYSTEM",
     post: bentoLiPostOf(node.renderContent),
+    pictures: bentoLiPictureUrls(node.renderContent),
     subject: bentoLiTextOf(node.subject),
     replyTo: bentoLiQuotedText(node.renderContent),
     reactions: bentoLiReactionsOf(node)
@@ -978,6 +1005,10 @@ function bentoLiLabelFits(label, ts, now) {
     || words === clock({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" }));
 }
 
+// How the list may say that a message only had something attached ("Ann sent a photo", "You sent an attachment").
+// Its exact wording hasn't been read off the live page.
+var BENTO_LI_LIST_SAYS = /^(?:.{1,60} )?(?:sent|shared) (?:an? |\d+ )?(?:photo|image|picture|attachment|file|video|gif|voice message|link|post)s?\.?$/i;
+
 /**
  * Bring the conversations up to date from the drawn list, for whatever the page's own data didn't tell: a
  * row's "Sponsored" label, a newer line than the one held, and a row that turned unread or read.
@@ -1016,7 +1047,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
     if (own || sayer) words = words.replace(/^[^:]+:\s+/, "");
     var was = seen[conv.id] || (seen[conv.id] = { row: row.snippet, unread: false });
     var letters = bentoLiLetters(words);
-    var same = !letters || bentoLiLetters(conv.snippet).slice(0, 40) === letters.slice(0, 40);
+    var held = bentoLiLetters(bentoLiWithoutLabels(conv.snippet));
+    // The list leaves out what is attached beside words, and describes what came without any in its own (a2913): any
+    // wording at the time of that message is taken for it, once, as the next one could be a new line.
+    var told = was.told && was.told.ts === conv.ts ? was.told.row : row.snippet;
+    var describes = conv.snippet && !held && (BENTO_LI_LIST_SAYS.test(words)
+      || (told === row.snippet && bentoLiLabelFits(row.time, conv.ts, now)));
+    if (describes) was.told = { ts: conv.ts, row: row.snippet };
+    var same = !letters || describes || bentoLiLetters(conv.snippet).slice(0, 40) === letters.slice(0, 40)
+      || (!!held && held.slice(0, 40) === letters.slice(0, 40));
     if (same) {
       delete was.line;
     } else if (was.row !== row.snippet || (/^\d/.test(row.time) && !bentoLiLabelFits(row.time, conv.ts, now))) {
@@ -1057,7 +1096,6 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var MAX_CONVERSATIONS = 60;
   // Attachment images in the open conversation, captured to /api/media (S14). Only images on LinkedIn's own
   // media CDN are capturable; the gate (Bento.photoSrc) also takes blob:/data:, so nothing else is fetched.
-  var LINKEDIN_CDN = /^https:\/\/[a-z0-9.-]+\.licdn\.com\//;
   var LINKEDIN_MAX_PHOTOS_PER_MSG = 6;
   var LINKEDIN_MAX_PHOTOS_PER_BATCH = 24;
   var LINKEDIN_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
@@ -1110,6 +1148,12 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       var had = messages.get(key);
       if (had && record.reactions === undefined) record.reactions = had.reactions;
       if (had && had.post && record.post) record.post = had.post;
+      if (had) record.picturesDrawn = had.picturesDrawn;
+      // Heard again without what was attached: the same message, so it keeps its words, and its id with them (a2913).
+      if (had && had.body !== record.body && had.body.indexOf(record.body + "\n[") === 0 && bentoLiWithoutLabels(had.body) === record.body) {
+        record.body = had.body;
+        record.pictures = had.pictures;
+      }
       messages.delete(key);
       messages.set(key, record);
       var last = latest[record.cid];
@@ -1295,7 +1339,10 @@ function bentoLiFollowRows(convs, rows, seen, now) {
         if (Bento.photoSrc(img, LINKEDIN_CDN)) imgs.push(img);
         else liPhotosSkipped++;
       });
-      if (imgs.length) liPhotoRefsByUrn[b.urn] = imgs;
+      if (imgs.length) {
+        liPhotoRefsByUrn[b.urn] = imgs;
+        record.picturesDrawn = Math.max(record.picturesDrawn || 0, imgs.length);
+      }
       if (b.own && !record.system && record.senderId) his[record.senderId] = true;
       var news = readPost(record, b);
       var before = record.reactions;
@@ -1381,6 +1428,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       var row = bentoLiMessageRow(record, conv.counterparts, conv.group, bentoLiChip(conv));
       if (!row) return; // a still-sending own bubble is not stored yet (a2874)
       record.smid = row.source_message_id;
+      // The row goes again once its picture is drawn, as the one named by the data may not have come (a2913).
+      if (record.pictures.length || record.picturesDrawn) row.pictures = record.pictures.length + "/" + (record.picturesDrawn || 0);
       rows.push(row);
     });
     var posts = Array.from(messages.values()).filter(function (m) { return m.post; });
@@ -1401,9 +1450,11 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       postAuthoritativeThreads(sweepIds, sweepComplete, removalFloor);
     }
     // Re-key this pass's attachment images from event urn to source_message_id (set on each record in the
-    // loop above), the shape Bento.enrichPhotos reads; a record with no row this pass simply has no smid.
+    // loop above), the shape Bento.enrichPhotos reads; a record with no row this pass simply has no smid. A picture
+    // that isn't drawn, as in a conversation nobody has open, goes by the address in the message's data (a2913).
     messages.forEach(function (record, urn) {
-      if (record.smid && liPhotoRefsByUrn[urn]) liPhotoRefs[record.smid] = liPhotoRefsByUrn[urn];
+      var refs = liPhotoRefsByUrn[urn] || record.pictures.map(function (url) { return { src: url }; });
+      if (record.smid && refs.length) liPhotoRefs[record.smid] = refs;
     });
     return { account: LINKEDIN_ACCOUNT, account_name: LINKEDIN_ACCOUNT_NAME, messages: rows };
   }
@@ -1578,6 +1629,8 @@ if (typeof module !== "undefined" && module.exports) {
     parseConversations: bentoLiParseConversations,
     parseMessages: bentoLiParseMessages,
     partsText: bentoLiPartsText,
+    withoutLabels: bentoLiWithoutLabels,
+    pictureUrls: bentoLiPictureUrls,
     postUrl: bentoLiPostUrl,
     shownText: bentoLiShownText,
     chip: bentoLiChip,

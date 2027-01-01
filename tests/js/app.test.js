@@ -5,7 +5,7 @@
 const { test, mock } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, heldLines, slackThreadUrl, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
+const { isChatSource, controlReason, accountKindLabel, deleteControl, mirrorOn, trashNote, reportSpamControl, messengerThreadUrl, detailOwnMessages, linkedinThreadUrl, pickerTarget, viewTabForPaint, pendingToShow, addReaction, heldLines, slackThreadUrl, removeReaction, reactionIsMine, selfInitial, avatarTextColor, isMediaPlaceholder, sendTrouble, failedSends, mediaTiles, photoLines, isAttachmentLine, capability, reactionSet, reactionReactors, isSingleEmoji, _setSources } = require("../../web/static/app.js");
 
 // The source declarations as GET /api/sources serves them (bento.sources), loaded once so every control
 // reads the capability table instead of a source name (spec 003 §3.7, S10/D1). Only the fields the web
@@ -411,6 +411,8 @@ global.bentoDeleteControl = deleteControl;    // real control under test (toolba
 global.bentoReportSpamControl = reportSpamControl; // real control under test (toolbar Report spam)
 global.bentoMessengerThreadUrl = messengerThreadUrl; // real helper under test (toolbar Open in Messenger)
 global.bentoMediaTiles = mediaTiles; // real
+global.bentoPhotoLines = photoLines; // real
+global.bentoIsMediaPlaceholder = isMediaPlaceholder; // real
 global.bentoIsAttachmentLine = isAttachmentLine; // real
 global.bentoIsMediaPlaceholder = isMediaPlaceholder; // real
 global.selfIdent = { name: "", address: "" };
@@ -456,6 +458,27 @@ test("reader toolbar renders the shared BENTO_ACTIONS set (a2885: one source of 
   const markBtn = allButtons(tb).find((b) =>
     /^Mark (read|unread)$/.test(b.getAttribute("aria-label") || b.title || ""));
   assert.ok(markBtn, "reader toolbar has a Mark read/unread button from the shared set");
+});
+
+test("thread card: a LinkedIn picture is drawn once and opens; one Bento has no copy of opens in LinkedIn (a2913)", () => {
+  const saved = global.currentThread;
+  global.currentThread = { thread_id: "linkedin:2-abc", source: "linkedin", account: "linkedin", messages: [] };
+  const photo = { id: "P1", mime: "image/png", url: "/api/media?id=P1" };
+  const show = (body_text, photos, source) => {
+    const card = renderMessageCard({ source: source || "linkedin", from_name: "Ann", message_id: "linkedin:M1", body_text, snippet: body_text, photos }, true, false);
+    const nodes = walkNodes(card);
+    const named = (c) => nodes.filter((n) => String(n.className).split(" ").includes(c));
+    return { body: named("bento-message__body").length, pictures: named("bento-msg__photo").length,
+      opens: named("bento-msg__photolink").concat(named("bento-msg__media--photo")).map((n) => n.href) };
+  };
+  const there = "https://www.linkedin.com/messaging/thread/2-abc/";
+  assert.deepEqual(show("[Photo]", [photo]), { body: 0, pictures: 1, opens: [photo.url] });
+  assert.deepEqual(show("Look\n[Photo]", [photo]), { body: 1, pictures: 1, opens: [photo.url] });
+  assert.deepEqual(show("[Photo]", []), { body: 0, pictures: 0, opens: [there] });
+  assert.deepEqual(show("[Photo]\n[Photo]", [photo]), { body: 0, pictures: 1, opens: [photo.url, there] });
+  assert.deepEqual(show("[Photo]", [], "slack"), { body: 1, pictures: 0, opens: [] }); // only LinkedIn's rows say it so
+  global.currentThread = saved;
+  assert.equal(photoLines({ source: "linkedin", body_text: "Look\n[Photo]" }).message.body_text, "Look");
 });
 
 test("thread card (Gmail): React opens a free emoji input, not the quick six (a2850/B7)", () => {

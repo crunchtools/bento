@@ -9,6 +9,7 @@ import binascii
 import copy
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -529,6 +530,16 @@ def forgets_shared_post(source: str, body_text: str, stored: str) -> bool:
     LinkedIn's data only points to the post: the rest is read while the conversation is open on LinkedIn."""
     known = "[Shared post by " in stored or "[Shared post: " in stored
     return source == "linkedin" and known and "[Shared post]" in body_text
+
+
+#: A line the LinkedIn collector writes for something attached to a message: "[Photo]", "[File: plan.pdf]".
+_ATTACHED_LINE_RE = re.compile(r"\[[A-Z][a-z ]+(: .*)?\]")
+
+
+def adds_attachment(fuller: str, thinner: str) -> bool:
+    """Whether ``fuller`` is ``thinner`` and, on lines of their own, only the names of what was attached."""
+    added = fuller.removeprefix(thinner + "\n")
+    return bool(thinner) and added != fuller and all(_ATTACHED_LINE_RE.fullmatch(line) for line in added.split("\n"))
 
 
 def _action_retry_backoff(retries: int) -> timedelta:

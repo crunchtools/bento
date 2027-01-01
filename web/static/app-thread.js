@@ -503,7 +503,7 @@
   // Inline photos attached to a message (Google Messages SMS/RCS images). Each entry is
   // { id, mime, url } where url is a same-origin Bento endpoint serving the image bytes. The url is
   // set via img.src (a DOM property, never innerHTML) and the bytes stay private — never logged.
-  // Renders nothing when the message has no photos.
+  // Each opens at its full size in a new tab. Renders nothing when the message has no photos.
   function renderPhotos(m, host) {
     const photos = (m && m.photos) || [];
     if (!photos.length) return;
@@ -515,17 +515,14 @@
       img.src = p.url; // same-origin media endpoint; set as a property, never innerHTML
       img.loading = "lazy";
       img.alt = p.name || "Photo";
-      if (p.opens) { // a Slack picture is also a file, which isn't listed again below: this is how it opens
-        const link = el("a", "bento-msg__photolink");
-        link.href = p.opens;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.title = p.name;
-        link.appendChild(img);
-        gallery.appendChild(link);
-        continue;
-      }
-      gallery.appendChild(img);
+      // A Slack picture is also a file, not listed again below, so it opens as that file; any other opens full size.
+      const open = el("a", "bento-msg__photolink");
+      open.href = p.opens || p.url;
+      open.target = "_blank";
+      open.rel = "noopener noreferrer";
+      open.title = p.name || "Open picture";
+      open.appendChild(img);
+      gallery.appendChild(open);
     }
     if (gallery.childNodes.length) host.appendChild(gallery);
   }
@@ -816,12 +813,17 @@
       bodyWrap.appendChild(quote);
     }
     const tiles = bentoMediaTiles(m, bentoMessengerThreadUrl(currentThread));
-    if (!tiles.length || !bentoIsAttachmentLine(m.body_text)) {
-      if (summaryMode) renderSummaryBody(m, bodyWrap);
-      else renderMessageBody(m, bodyWrap);
+    const pictured = bentoPhotoLines(m);
+    const onlyPictures = pictured.message !== m && !pictured.message.body_text;
+    if (!onlyPictures && (!tiles.length || !bentoIsAttachmentLine(m.body_text))) {
+      if (summaryMode) renderSummaryBody(pictured.message, bodyWrap);
+      else renderMessageBody(pictured.message, bodyWrap);
     }
     if (tiles.length) tiles.forEach(function (tile) { bodyWrap.appendChild(mediaTile(tile)); });
     else renderPhotos(m, bodyWrap);
+    for (let i = 0; i < pictured.missing; i++) {
+      bodyWrap.appendChild(mediaTile({ kind: "photo", label: "Photo", detail: "Open in LinkedIn", url: bentoLinkedinThreadUrl(currentThread), thumb: "" }));
+    }
     // Each attached file by name; a PDF or picture opens in a new tab, anything else downloads.
     if (m.files && m.files.length) {
       const files = el("div", "bento-msg__files");

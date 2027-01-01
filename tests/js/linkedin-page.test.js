@@ -212,7 +212,8 @@ async function openPage(quirks = {}) {
     if (quirks.noDelete) delete items["Delete conversation"]; // a kind (a Sponsored ad) whose menu offers no delete
     if (quirks.noArchive) { delete items.Archive; delete items.Unarchive; } // neither remove-from-inbox control
     if (quirks.deleteDrawsLate && page.now < (page.menuOpenedAt || 0) + 300) delete items["Delete conversation"]; // drawn a poll late
-    if (page.markedUnread === cid) { items["Mark as read"] = null; delete items["Mark as unread"]; }
+    if (page.markedUnread === cid) { items["Mark as read"] = () => { if (!quirks.stuck) page.markedUnread = ""; }; delete items["Mark as unread"]; }
+    if (quirks.noMarks) { delete items["Mark as read"]; delete items["Mark as unread"]; }
     return Object.entries(items).map(([words, press]) => el("div.msg-thread-actions__dropdown-option", { role: "button" }, [" " + words + "\n"],
       { click: () => { page.pressed = words; page.menuOpen = false; if (press) press(); } }));
   };
@@ -359,7 +360,7 @@ async function openPage(quirks = {}) {
   class FakeDate extends Date { constructor(...a) { super(...(a.length ? a : [page.now])); } static now() { return page.now; } }
   const warned = [];
   const context = vm.createContext(Object.assign(window, { window, chrome, Date: FakeDate, TextDecoder, URLSearchParams, KeyboardEvent: FakeEvent, MouseEvent: FakeEvent, TransitionEvent: FakeEvent, Event: FakeEvent,
-    MutationObserver: class { observe() {} disconnect() {} }, fetch: (url) => (/MessengerConversations/.test(url) ? answer() : new Promise(() => undefined)),
+    MutationObserver: class { observe() {} disconnect() {} }, fetch: (url) => (/MessengerConversations/.test(url) ? answer() : /licdn/.test(url) ? Promise.resolve({ ok: false }) : new Promise(() => undefined)),
     console: { ...console, warn: (...a) => warned.push(a.join(" ")) },
     setTimeout: (fn, ms) => { const t = { at: page.now + (ms || 0), fn }; page.timers.push(t); return t; },
     clearTimeout: (t) => { page.timers = page.timers.filter((x) => x !== t); } }));
@@ -519,6 +520,60 @@ test("an image drawn in a LinkedIn bubble is captured to media; the sender avata
   assert.ok(page.enrichOpts.skipped >= 1, "the off-CDN image is counted as skipped");
   assert.deepEqual(row.photos, [{ id: liMediaId(row.source_message_id, 0), mime: "image/png", data: "QUJD" }]);
   assert.ok(!row.photos[0].id.includes(":")); // a media id must be colon-free (/api/media keys split at the first colon)
+});
+
+const ROOT = "https://media.licdn.com/dms/image/v2/abc/messaging-";
+const vectorImage = { rootUrl: ROOT, artifacts: [{ width: 200, height: 100, fileIdentifyingUrlPathSegment: "small" }, { width: 1600, height: 800, fileIdentifyingUrlPathSegment: "large" }] };
+
+test("a picture comes at its largest from the message's data, and again once it is drawn (a2913)", async () => {
+  const page = await openPage();
+  const batches = [];
+  page.self.Bento.enrichPhotos = (rows, opts) => { batches.push(JSON.parse(JSON.stringify(rows.filter((r) => r.source_message_id[0] === "M").map((r) => [r.body_text, (opts.refs[r.source_message_id] || []).map((i) => i.src)])))); return Promise.resolve(); };
+  // In a conversation nobody has open: nothing is drawn.
+  page.emit("messages", { data: { elements: [message("2-bob==", "b9", "bob", "", page.now, { renderContent: [{ vectorImage }] })] } });
+  await page.pass(1000);
+  assert.deepEqual(batches.flat().filter(([body]) => body === "[Photo]"), [["[Photo]", [ROOT + "large"]]]);
+  // Heard before it is drawn, with no address LinkedIn's image servers would answer to.
+  batches.length = 0;
+  const late = message("2-ann==", "a9", "ann", "Look", page.now, { renderContent: [{ vectorImage: { rootUrl: "https://elsewhere.example/x" } }] });
+  page.threads["2-ann=="].push(late);
+  page.emit("messages", { data: { elements: [late] } });
+  await page.pass(1000);
+  late.images = [ROOT + "drawn"];
+  for (let i = 0; i < 3; i++) { page.poke({ type: "BENTO_SCRAPE_NOW" }); await page.pass(1000); }
+  assert.deepEqual(batches.flat().filter(([body]) => body.startsWith("Look")), [["Look\n[Photo]", []], ["Look\n[Photo]", [ROOT + "drawn"]]]);
+});
+
+test("the list's own wording for a picture is not a second message, and a new line after it is (a2913)", async () => {
+  for (const [body, told] of [["Look", "Ann: Look"], ["", "Ann sent a photo"], ["", "Ann: IMG_2041.jpg"]]) {
+    const page = await openPage();
+    page.rowText["2-ann=="] = { snippet: "You: Hi Ann", time: "Dec 29" };
+    await page.pass(1000);
+    const at = page.now;
+    const sent = message("2-ann==", "a9", "ann", body, at, { renderContent: [{ vectorImage }] });
+    page.threads["2-ann=="].push(sent);
+    const time = new Date(at).toLocaleString("en-US", { hour: "numeric", minute: "2-digit" });
+    page.rowText["2-ann=="] = { snippet: told, time };
+    page.emit("messages", { data: { elements: [sent] } });
+    await page.pass(1000);
+    const words = [body, "[Photo]"].filter(Boolean);
+    const row = page.last("2-ann==", "L");
+    assert.deepEqual([row.snippet, row.ts], [words.join(" "), Math.floor(at / 1000)], told); // the server hides it behind the message itself
+    page.rowText["2-ann=="] = { snippet: "Ann: What do you think?", time };
+    page.poke({ type: "BENTO_SCRAPE_NOW", manual: true });
+    await page.pass(1000);
+    assert.equal(page.last("2-ann==", "L").snippet, "What do you think?", told);
+  }
+});
+
+test("a message heard again without its picture keeps its words and its id (a2913)", async () => {
+  const page = await openPage();
+  const sent = message("2-ann==", "a9", "ann", "Look", page.now, { renderContent: [{ vectorImage }] });
+  for (const each of [sent, { ...sent, renderContent: [] }, sent]) {
+    page.emit("messages", { data: { elements: [each] } });
+    await page.pass(1000);
+  }
+  assert.deepEqual(page.rows("2-ann==", "M").filter((r) => r.body_text.startsWith("Look")).map((r) => r.body_text), ["Look\n[Photo]"]);
 });
 
 test("a Sponsored InMail is in the inbox, keeps its chip; InMail and Other too; an archived one isn't put back", async () => {
@@ -813,6 +868,27 @@ test("read is answered only once LinkedIn has had 5 seconds to save it", async (
   const asked = page.now;
   assert.equal((await page.run(act("read"))).ok, true);
   assert.ok(page.answeredAt - asked >= 5000);
+});
+
+test("read presses Mark as read in an open conversation marked unread, and nothing in one already read (a2913)", async () => {
+  const page = await openPage();
+  assert.equal((await page.run(act("read"))).ok, true);
+  assert.equal(page.pressed, undefined);
+  assert.equal((await page.run(act("unread"))).ok, true);
+  assert.equal(page.markedUnread, "2-ann==");
+  assert.deepEqual(await page.run(act("read")), { ok: true, retry: false, error: "" });
+  assert.deepEqual([page.pressed, page.markedUnread], ["Mark as read", ""]);
+});
+
+test("a read LinkedIn doesn't show is reported as failed, and a kind with no such mark is read by opening it (a2913)", async () => {
+  const stuck = await openPage({ stuck: true });
+  stuck.markedUnread = "2-ann==";
+  const answer = await stuck.run(act("read"));
+  assert.deepEqual([answer.ok, stuck.pressed], [false, "Mark as read"]);
+  const plain = await openPage({ noMarks: true });
+  assert.equal((await plain.run(act("read"))).ok, true);
+  plain.emit("conversations", { data: { elements: [{ entityUrn: convUrn("2-ann=="), unreadCount: 1, read: false }] } });
+  assert.equal((await plain.run(act("read"))).ok, false); // LinkedIn says it is still unread
 });
 
 test("nothing is called done in a conversation LinkedIn did not open and does not list", async () => {

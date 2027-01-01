@@ -202,6 +202,7 @@ function rowSignature(source, msg) {
   // A share's card, a quoted message or a picture can draw after its row was first read; the row goes again then
   // (a2795).
   if (source === "messenger") parts.push(JSON.stringify(msg.media || []), msg.reply_to || "", msg.pictures || "");
+  if (source === "linkedin") parts.push(msg.pictures || ""); // its picture can draw later too (a2913)
   // Read or unread is part of a chat list row's state; Gmail's and Slack's reach Bento by their own reads.
   if (source === "messages" || source === "messenger" || source === "linkedin") parts.push(msg.unread ? "unread" : "");
   return parts.join("|");

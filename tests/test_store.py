@@ -15,6 +15,7 @@ import pytest
 
 from bento.eml import IngestMessage, list_attachments
 from bento.store import DEFAULT_SETTINGS, CountScope, SourceLabel, Store, ThreadRow, derive_message_id
+from bento.store._rows import adds_attachment
 
 
 @pytest.fixture
@@ -419,6 +420,42 @@ def test_linkedin_shared_post_keeps_its_author_once_known(store: Store) -> None:
     assert observe(f"Look\n[Shared post]\n{link}") == (known, known.replace("\n", " "))  # heard again without it
     fuller = known.replace("Ten rules", "Ten rules for tidy kitchens")
     assert observe(fuller)[0] == fuller
+
+
+@pytest.mark.parametrize("order", [("Look", "Look\n[Photo]"), ("Look\n[Photo]", "Look")])
+def test_linkedin_message_heard_with_and_without_its_picture_is_kept_once(store: Store, order: tuple[str, str]) -> None:
+    """Its id is made from its words, so the two readings arrive as two messages (a2913)."""
+
+    def hear(body: str, mid: str, photos: tuple[dict[str, str], ...] = ()) -> None:
+        row = IngestMessage(
+            source="linkedin",
+            source_message_id=f"M2-abc_{mid}",
+            source_thread_id="2-abc",
+            from_name="Ned Porter",
+            to="me",
+            subject="Look",
+            snippet=body.replace("\n", " "),
+            body_text=body,
+            ts=1_700_000_000.0,
+            photos=photos,
+        )
+        store.upsert_messages("", [row])
+
+    picture = {"id": "P1", "mime": "image/png", "data": "QUJD"}
+    for body in order:
+        hear(body, "full" if "[" in body else "thin", photos=(picture,) if body == "Look" else ())
+    hear("Look here", "other")
+    detail = store.get_thread("linkedin:2-abc")
+    assert detail is not None
+    assert sorted(m.body_text for m in detail.messages) == ["Look\n[Photo]", "Look here"]
+    [kept] = [m for m in detail.messages if "[Photo]" in m.body_text]
+    assert [p["id"] for p in kept.photos] == ["P1"]  # what only the other copy had
+
+
+def test_adds_attachment_wants_the_same_words_and_only_labels_after_them() -> None:
+    assert adds_attachment("Look\n[Photo]\n[File: plan.pdf]", "Look")
+    for fuller, thinner in [("Look", "Look"), ("Look\nhere", "Look"), ("Looks\n[Photo]", "Look"), ("\n[Photo]", "")]:
+        assert not adds_attachment(fuller, thinner), (fuller, thinner)
 
 
 def test_slack_to_handle_resolves_from_mail_senders(store: Store) -> None:

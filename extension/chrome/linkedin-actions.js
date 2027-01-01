@@ -17,6 +17,7 @@
 var BENTO_LI_MENU = {
   archive: { press: ["archive"], done: ["unarchive", "restore", "move to inbox"] },
   unarchive: { press: ["unarchive", "restore", "move to inbox"], done: ["archive"] },
+  read: { press: ["mark as read"], done: ["mark as unread"] },
   unread: { press: ["mark as unread"], done: ["mark as read"] },
   mute: { press: ["mute"], done: ["unmute"] },
   unmute: { press: ["unmute"], done: ["mute"] },
@@ -697,6 +698,8 @@ function bentoLiFailures(tried, now) {
       // The menu can still offer "Archive" on one that LinkedIn itself says is archived.
       if (choice.done && verb === "unarchive" && archived(cid)) return fail("LinkedIn's menu doesn't offer that on this conversation");
       if (choice.done) return DONE;
+      // A kind whose menu has no such mark: opening it, which was done, is the only way to read it.
+      if (verb === "read" && choice.index < 0 && showing(cid) && !isUnread(cid)) return DONE;
       if (choice.index < 0) return fail("LinkedIn's menu doesn't offer that on this conversation");
       items[choice.index].click();
       return (verb === "delete" ? confirmDelete() : Promise.resolve(true)).then(function (agreed) {
@@ -712,6 +715,17 @@ function bentoLiFailures(tried, now) {
           return yes || wait(5 * STEP_MS).then(happened);
         }).then(function (yes) { return yes && saved(happened); }).then(function (yes) { return yes ? DONE : fail("LinkedIn didn't show that it was done"); });
       });
+    });
+  }
+
+  // Opening a conversation marks it read, but one already open and marked unread since stays so (a2913): once an
+  // opening has had time to be saved, the menu says which it is, and is pressed if it is still unread. The box proves
+  // the conversation was drawn.
+  function markRead(action, cid) {
+    var notOpen = "waiting for the conversation to open in LinkedIn";
+    return until(8 * 1000, function () { return composer(cid); }).then(function (box) {
+      if (!box) return later(notOpen);
+      return wait(SAVE_MS).then(function () { return showing(cid) ? menu(action) : later(notOpen); });
     });
   }
 
@@ -752,10 +766,7 @@ function bentoLiFailures(tried, now) {
     }
     if (job.draft) return send(job.draft);
     if (job.action.action === "react") return react(job.action);
-    // Opening a conversation is how LinkedIn marks it read, and it is open: the box proves it was drawn.
-    if (job.action.action === "read") {
-      return until(8 * 1000, function () { return composer(cid); }).then(function (box) { return box ? wait(SAVE_MS).then(function () { return DONE; }) : later("waiting for the conversation to open in LinkedIn"); });
-    }
+    if (job.action.action === "read") return markRead(job.action, cid);
     if (BENTO_LI_MENU[job.action.action]) return menu(job.action);
     return Promise.resolve(fail("LinkedIn has no such control"));
   }

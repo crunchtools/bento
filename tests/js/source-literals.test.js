@@ -35,6 +35,8 @@ const ALLOWED = {
     // (B) runtime data: the per-source deep-link builders and the Messenger media tiles return source-specific
     // DATA (a URL / attachment list), they do not gate a control.
     'thread.source !== "slack"', 'thread.source !== "messenger"', 'thread.source !== "linkedin"', 'm.source !== "messenger"',
+    // (A) display: a LinkedIn row's "[Photo]" line is its collector's own wording, drawn as the picture (a2913).
+    'm.source !== "linkedin"',
     // (B) runtime: which failed chat-reply drafts to restore (Messenger/LinkedIn reply through the inline composer).
     'd.source === "messenger" || d.source === "linkedin"',
     // (B/C) the Delete control's WORDING/confirm, driven by the mirror's runtime state and irreversibility, not a tier.
