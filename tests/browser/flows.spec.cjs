@@ -2423,3 +2423,49 @@ test.describe("search while the list loads", () => {
     }
   });
 });
+
+// a3041: a reaction redrew the whole conversation without putting the scroll back. In the live runs that threw the
+// reader to the oldest message. The scroll is lost when the browser lays the pane out while it is half empty. This one
+// doesn't by itself, so the flow makes it, by reading the pane's height as each message is taken out.
+for (const source of ["slack", "linkedin"]) {
+  test(`flow 40: reacting partway up a long ${source} conversation leaves it where it was, refused or not (a3041)`, async ({ page }) => {
+    await openList(page);
+    await page.fill("#search-input", `${source}longchat`);
+    await page.press("#search-input", "Enter");
+    await page.locator("li.bento-thread").filter({ hasText: /longchat/i }).first().click();
+    await expect.poll(() => hidden(page, "#detail-view")).toBe(false);
+    const content = page.locator("#detail-content");
+    const card = content.locator(".bento-msg").nth(20);
+    await expect(card).toBeVisible();
+    await content.evaluate((el) => {
+      const remove = Element.prototype.remove;
+      Element.prototype.remove = function () { remove.call(this); void el.scrollHeight; };
+    });
+    await card.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    // Where the message sits on the screen is what he sees move, whatever the scroll offset says.
+    const top = () => card.evaluate((el) => Math.round(el.getBoundingClientRect().top));
+    const before = await top();
+    expect(await content.evaluate((el) => el.scrollTop)).toBeGreaterThan(500);
+    const react = async (emoji) => {
+      const answer = page.waitForResponse((r) => r.url().includes("/api/messenger/react"));
+      await card.locator('.bento-msg__react button[aria-label="React"]').click();
+      await card.locator(`button[aria-label="React ${emoji}"]`).click();
+      return answer;
+    };
+
+    expect((await react("👍")).status()).toBe(200);
+    await expect(card.locator(".bento-reaction.is-mine")).toContainText("👍");
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+    // Nor does the reread that follows a reaction move it.
+    await page.waitForResponse((r) => r.url().includes("/api/actions/failures"));
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+
+    // One the server refuses is taken back off, in place.
+    await page.route("**/api/messenger/react", (route) =>
+      route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "no" }) }));
+    await react("😂");
+    await expect(card.locator(".bento-reaction")).not.toContainText("😂");
+    await expect(card.locator(".bento-reaction.is-mine")).toContainText("👍");
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(2);
+  });
+}

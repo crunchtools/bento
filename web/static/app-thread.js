@@ -371,13 +371,13 @@
     const prev = m.reactions;
     m.reactions = remove ? bentoRemoveReaction(m.reactions, emoji)
       : bentoAddReaction(m.reactions, emoji, BENTO_REACTIONS_KEPT.indexOf(m.source) >= 0 ? BENTO_REACTIONS[m.source] : null);
-    renderDetailBody();
+    setViewMode(viewMode); // keeps the scroll position and the open cards, which renderDetailBody alone loses (a3041)
     postJSON("/api/messenger/react", { thread_id: currentThread.thread_id, source_message_id: smid, emoji: emoji, remove: remove })
       .then(watchReaction)
       .catch(function (err) {
         console.warn("Bento: react failed", err);
         m.reactions = prev;
-        renderDetailBody();
+        setViewMode(viewMode);
         showToast(err.reason || (remove ? "Couldn't remove that reaction." : "Couldn't add that reaction."), "danger");
       });
   }

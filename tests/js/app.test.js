@@ -460,6 +460,10 @@ global.BENTO_ACTIONS = BENTO_ACTIONS;
 global.watchReaction = () => undefined; // app-actions.js
 global.messageBoxToKeep = () => null; // app-composer.js: no message box on this page
 const { renderMessageCard, messageToolbar, gmailThreadUrl, markThreadReadOnOpen } = require("../../web/static/app-thread.js");
+// A reaction redraws through setViewMode (a3041), which reads these from the other page files.
+global.renderedThreadId = "";
+global.toggleSummary = makeNode("button");
+global.toggleOriginal = makeNode("button");
 
 test("reader toolbar renders the shared BENTO_ACTIONS set (a2885: one source of truth with the list bulk toolbar)", () => {
   const saved = global.currentThread;
@@ -556,7 +560,7 @@ test("thread card (Gmail): typing an emoji POSTs an add, a non-emoji is refused 
   const posts = [];
   global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
   global.showToast = () => null;
-  global.detailContent = makeNode("div");
+  global.detailContent = Object.assign(makeNode("div"), { querySelectorAll: () => [] }); // no cards on it
   global.viewMode = "full";
   global.bentoAddReaction = addReaction;
   global.bentoRemoveReaction = removeReaction;
@@ -769,7 +773,7 @@ test("thread card (LinkedIn): picking his own emoji in the React menu POSTs a re
   };
   global.postJSON = (url, body) => { posts.push({ url, body }); return Promise.resolve({}); };
   global.showToast = () => null;
-  // sendReaction redraws the thread before POSTing; with no messages renderDetailBody returns at once.
+  // sendReaction redraws the thread before POSTing; with no messages that returns at once.
   global.detailContent = makeNode("div");
   global.viewMode = "full";
   global.bentoAddReaction = addReaction;

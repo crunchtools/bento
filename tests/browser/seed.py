@@ -44,6 +44,7 @@ _SAMPLE_EMAIL_HTML = (
 
 GMAIL_THREADS = 52  # two pages at PAGE_SIZE 50
 LONG_THREAD_MESSAGES = 55  # one thread over the 50 thread-page size, so "Load older" has a second page
+LONG_CHAT_MESSAGES = 40  # several screens, within one page of the thread view
 DAY_SPREAD = 27  # day-of-month cycle for seeded timestamps
 HOUR_SPREAD = 24  # hour-of-day cycle for seeded timestamps
 
@@ -123,6 +124,34 @@ def _insert_message(st: Store, row: dict[str, Any]) -> None:
         )
 
 
+def _seed_long_chats(st: Store) -> None:
+    """A long Slack DM and a long LinkedIn chat, several screens tall, so a reaction made partway up can be seen to
+    leave the reader where he was (a3041). Dated old and found by their "longchat" tokens via search."""
+    for source, tid, mid in (
+        ("slack", "slack:D0LONG", "slack:1793000000.{:06d}"),
+        ("linkedin", "linkedin:2-longchat", "linkedin:Mlongchat{}"),
+    ):
+        for i in range(LONG_CHAT_MESSAGES):
+            _insert_message(
+                st,
+                {
+                    "message_id": mid.format(i),
+                    "thread_id": tid,
+                    "source": source,
+                    "account": source,
+                    "unread": 0,
+                    "from_name": "Lee Longchat",
+                    "from_address": "",
+                    "subject": f"{source.capitalize()}longchat line {i}",
+                    "chip": "DM",
+                    "to_line": "Lee Longchat",
+                    "permalink": "",
+                    "label_ids": [],
+                    "ts": f"2026-11-01T10:{i:02d}:00+00:00",
+                },
+            )
+
+
 def seed(db_path: str) -> None:
     st = Store(db_path)
     c = st._conn
@@ -155,6 +184,10 @@ def seed(db_path: str) -> None:
     c.execute(
         "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
         "VALUES (4, 'messenger', 'messenger', 'Messenger', ' ', 1)"
+    )
+    c.execute(
+        "INSERT OR REPLACE INTO accounts (id, kind, address, display_name, color, enabled) "
+        "VALUES (5, 'linkedin', 'linkedin', 'LinkedIn', ' ', 1)"
     )
 
     c.commit()  # the store starts its own transactions, so nothing may be left open
@@ -376,6 +409,7 @@ def seed(db_path: str) -> None:
             },
         )
 
+    _seed_long_chats(st)
     c.commit()
 
     # One health report for the Gmail account, so the Accounts list (a2863 folds health into each row)
@@ -399,7 +433,8 @@ def seed(db_path: str) -> None:
     print(
         f"seeded 52 gmail + 1 long gmail thread ({LONG_THREAD_MESSAGES} msgs) + 1 slack DM (2 msgs)"
         f" + 1 messages DM (2 msgs) + 1 messages photo + 1 solo slack DM + 1 solo messages DM"
-        f" + 1 slack channel post (no recipient) + 1 unread messenger DM;"
+        f" + 1 slack channel post (no recipient) + 1 unread messenger DM"
+        f" + 1 long slack DM + 1 long linkedin chat ({LONG_CHAT_MESSAGES} msgs each);"
         f" @Action id {act_id} Acme id {acme}"
     )
 
