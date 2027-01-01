@@ -376,17 +376,26 @@ def _recipients_json(eml: str, to_line: str) -> dict[str, list[dict[str, str]]]:
     }
 
 
+def _own_unread(message: StoredMessage, account: str) -> bool:
+    """Whether this is his own message, listed by Gmail but not read yet, so Bento can't tell who it went to. Every
+    answer he sends is like that for its first seconds."""
+    sent = _recipients_json(message.eml, message.to)
+    return message.from_address.casefold() == account.casefold() and not any(sent.values())
+
+
 def _reply_all_to(messages: list[StoredMessage], account: str) -> StoredMessage:
     """The message a Gmail Reply all answers: the latest, unless that is his own to one person, like a private answer
-    to whoever wrote to the group. Then it is the group's message before it, or Reply all would reach one person."""
-    for message in reversed(messages):
+    to whoever wrote to the group. Then it is the group's message before it, or Reply all would reach one person.
+    His own message that isn't read yet names nobody to answer, so it is passed over (a2963)."""
+    known = [message for message in messages if not _own_unread(message, account)] or messages
+    for message in reversed(known):
         sent = [person["address"] for people in _recipients_json(message.eml, message.to).values() for person in people]
         everyone = {address.casefold() for address in [message.from_address, *sent]} - {account.casefold()}
         if len(everyone) > 1 or not sent:  # with nobody read, the editor says the list may be short
             return message
         if message.from_address.casefold() != account.casefold():
             break
-    return messages[-1]
+    return known[-1]
 
 
 def _reply_recipients(messages: list[StoredMessage], account: str, everyone: bool) -> dict[str, str]:
@@ -394,7 +403,7 @@ def _reply_recipients(messages: list[StoredMessage], account: str, everyone: boo
     asked for), and for Reply all everyone else on the message in Cc. A reply to one's own mail goes on to the
     people it went to. A reply goes to exactly these people, so nobody may be missing. Reply all also names the
     message it answers, since Gmail has no Reply all under one that went to one person, and says when Bento hasn't
-    read who that message went to."""
+    read who that message, or a later one of his own, went to."""
     message = _reply_all_to(messages, account) if everyone else messages[-1]
 
     def addresses(*pairs: list[dict[str, str]]) -> list[str]:
@@ -405,11 +414,14 @@ def _reply_recipients(messages: list[StoredMessage], account: str, everyone: boo
     reply_to = [address for _, address in getaddresses([str(value) for value in asked]) if "@" in address]
     mine = message.from_address.casefold() == account.casefold()
     to = addresses(sent["to"]) if mine else reply_to
-    to = to or [message.from_address]
+    nobody_known = everyone and _own_unread(message, account)
+    to = to or ([] if nobody_known else [message.from_address])
     skip = {address.casefold() for address in [*to, account]}
     rest = addresses(sent["cc"]) if mine else addresses(sent["to"], sent["cc"])
     cc = [address for address in rest if address.casefold() not in skip] if everyone else []
-    unread = {} if any(sent.values()) else {"recipients_unread": "yes"}
+    later = messages[messages.index(message) + 1 :]
+    short = not any(sent.values()) or any(_own_unread(m, account) for m in later)
+    unread = {"recipients_unread": "yes"} if short else {}
     answers = {"reply_to_message_id": message.message_id.removeprefix("gmail:"), **unread} if everyone else {}
     return {"to": ", ".join(to), "cc": ", ".join(cc), **answers}
 

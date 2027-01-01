@@ -3033,6 +3033,49 @@ def test_reply_all_after_his_own_answer_to_one_person_still_goes_to_the_group(
     assert draft["recipients_unread"] is False
 
 
+@pytest.mark.parametrize(
+    ("before", "to", "cc", "answers"),
+    [
+        ([_TO_GROUP], "ann@example.com", "kim@example.com", "a1"),
+        ([_TO_GROUP, _TO_ANN], "ann@example.com", "kim@example.com", "a1"),
+        ([_TO_GROUP, _TO_YOU], "ann@example.com", "", "a2"),
+        ([_TO_YOU], "ann@example.com", "", "a1"),
+        ([], "", "", "a1"),  # nobody is known yet, so nobody is filled in: least of all only himself
+    ],
+)
+def test_reply_all_seconds_after_his_own_answer_never_goes_to_himself_alone(
+    app: BentoApp, before: list[str], to: str, cc: str, answers: str
+) -> None:
+    """Gmail's list names his new answer before Bento has read who it went to (a2963)."""
+    just_sent = len(before) + 1
+    own = {"subject": "Plans", "source_message_id": f"a{just_sent}", "source_thread_id": "a1"}
+    dated = f"Date: Fri, 01 Jan 2027 06:0{just_sent}:00 +0000"
+    read = [
+        webserver.IngestMessage(
+            subject="Plans",
+            source_message_id=f"a{n}",
+            source_thread_id="a1",
+            eml=f"{headers}Date: Fri, 01 Jan 2027 06:0{n}:00 +0000\r\nSubject: Plans\r\n\r\nhi",
+        )
+        for n, headers in enumerate(before, 1)
+    ]
+    listed = webserver.IngestMessage(from_address="you@example.com", date=dated.removeprefix("Date: "), **own)
+    app._store.upsert_messages("you@example.com", [*read, listed])
+    body = json.dumps({"kind": "reply_all", "thread_id": "gmail:a1"}).encode()
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["to"], draft["cc"], draft["reply_to_message_id"]) == (to, cc, answers)
+    assert draft["recipients_unread"] is True  # his answer may have added someone
+    if before != [_TO_GROUP]:
+        return
+    # Sent, and then his answer is read: the next Reply all reaches the same people, with nothing left to check.
+    app._store.delete_draft(draft["id"])
+    stored = webserver.IngestMessage(eml=f"{_TO_ANN}{dated}\r\nSubject: Plans\r\n\r\nhi", **own)
+    app._store.upsert_messages("you@example.com", [stored])
+    draft = json.loads(app.handle("POST", "/api/drafts", None, body).body)
+    assert (draft["to"], draft["cc"], draft["reply_to_message_id"]) == (to, cc, answers)
+    assert draft["recipients_unread"] is False
+
+
 def test_reply_all_past_his_own_answer_says_when_the_group_is_not_read(app: BentoApp) -> None:
     group = webserver.IngestMessage(
         from_address="ann@example.com",
