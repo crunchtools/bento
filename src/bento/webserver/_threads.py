@@ -11,7 +11,6 @@ from urllib.parse import quote, unquote
 # bento.webserver.summarize_message); resolve it off the package at call time.
 from bento import webserver
 from bento.eml import NO_BODY, SAFE_IMAGE_MIME_TYPES, html_to_text, list_attachments
-from bento.models import GMAIL_REACTION_SENT
 from bento.newsletter import (
     NewsletterDigester,
     NewsletterMessage,
@@ -242,7 +241,7 @@ class ThreadsMixin(_Base):
     def _thread_detail_json(self, detail: ThreadDetail) -> dict[str, object]:
         """One thread's full detail as JSON -- the /api/threads/<id> shape. Shared by that endpoint
         and the GET /api/sync change feed, so the cache stores exactly what an open thread fetches."""
-        reacted = self._store.gmail_reactions_sent(detail.thread_id)
+        react_refusals = self._store.gmail_react_refusals(detail.thread_id)
         return {
             "thread_id": detail.thread_id,
             "source": detail.source,
@@ -284,7 +283,7 @@ class ThreadsMixin(_Base):
                     "eml": m.eml,
                     "reactions": list(m.reactions),
                     # Why Scott can't pick a reaction for this message any more, "" while he can (a2924).
-                    "react_refusal": GMAIL_REACTION_SENT if m.message_id in reacted else "",
+                    "react_refusal": react_refusals.get(m.message_id, ""),
                     # The quoted message this one replies to (Messenger), for the small quote above the reply.
                     "reply_to": m.reply_to,
                     "media": list(m.media),

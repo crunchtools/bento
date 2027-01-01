@@ -659,11 +659,23 @@ test("a Gmail react dry-run reads the TARGET message's affordance, not the whole
   assert.deepEqual([no.ok, onSibling.posts.length], [false, 0]);
 });
 
+test("a Gmail reaction whose request got no answer may have landed; one Gmail refused did not (a2926)", async () => {
+  const react = { thread_id: T, source_message_id: M1, emoji: "🎉", gmail_id: "msg-a:r42" };
+  const outcome = async (status) => {
+    const page = gmailPage({ mail: conversation("^i"), find: () => true, status });
+    const r = await page.ask({ type: "BENTO_GMAIL_REACT", react });
+    assert.equal(page.posts.length, 1); // it went out either way
+    return [r.ok, r.retry, r.maybe_sent];
+  };
+  assert.deepEqual(await outcome(0), [false, true, true]);
+  assert.deepEqual(await outcome(400), [false, false, false]);
+});
+
 test("a rejected Gmail react request answers retryable, not silently dropped (a2850 S21)", async () => {
   // gm() rejects only if its executor throws (here postMessage fails). The react handler's rejection path must
   // still answer -- retryably, like a status-0 reply -- rather than leave the sendResponse hanging (#135).
   const page = gmailPage({ mail: conversation("^i"), find: () => true, postThrows: "react" });
   const r = await page.ask({ type: "BENTO_GMAIL_REACT", react: { thread_id: T, source_message_id: M1, emoji: "🦄" } });
-  assert.deepEqual([r.ok, r.retry], [false, true]);
+  assert.deepEqual([r.ok, r.retry, !!r.maybe_sent], [false, true, false]);
   assert.equal(page.posts.length, 0); // nothing reached the network
 });

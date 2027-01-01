@@ -274,7 +274,7 @@ function draftRequest(req, now) {
 
   function post(kind, payload) {
     return waitForSession().then(function () { return new Promise(function (resolve) {
-      if (!session) { resolve({ status: 0, text: "", error: "no Gmail session seen yet" }); return; }
+      if (!session) { resolve({ status: 0, text: "", error: "no Gmail session seen yet", unsent: true }); return; }
       var url = new URL(session.url, location.href);
       url.pathname = url.pathname.replace(/\/i\/(s|bv|fd)$/, "/i/" + kind);
       var base = Number(url.searchParams.get("c") || 0);
@@ -664,7 +664,7 @@ function draftRequest(req, now) {
       var op3 = [3, [thread, [null, null, null, null, null, null, [["^io_re", "^io_fwd"], [], [parent]]]]];
       var payload = [null, [[op2, op3]], [1, now % 100000000, null, null, [null, 0], null, 1], [now, 2, now, 0, 77], 2];
       return post("s", payload).then(function (resp) {
-        return { status: resp.status, error: resp.error || "" };
+        return { status: resp.status, error: resp.error || "", unsent: !!resp.unsent };
       });
     },
 

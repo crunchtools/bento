@@ -644,8 +644,8 @@ def test_gmail_react_that_missed_gives_way_to_a_newer_one(store: Store) -> None:
     _end_undo_window(store)
     [first] = store.pending_actions("someone@example.com")
     assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") == {"refused": "Gmail can't remove a sent reaction"}
-    store.hold_action_not_ready(first["id"], "no response from tab", turn=first["turn"])
-    assert store.gmail_reactions_sent("gmail:19c1") == set()
+    store.hold_action_not_ready(first["id"], "no Gmail session seen yet", turn=first["turn"])
+    assert store.gmail_react_refusals("gmail:19c1") == {}
     second = store.queue_messenger_react("gmail:19c1", "19c2", "🎉")
     assert second is not None
     _end_undo_window(store)
@@ -661,11 +661,11 @@ def test_gmail_react_that_has_gone_out_can_not_be_changed(store: Store) -> None:
     # a2924: Gmail kept both emoji while Bento showed only the new one.
     store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1"), _gmail_bubble("19c3", "19c1")])
     store.queue_messenger_react("gmail:19c1", "19c2", "👍")
-    assert store.gmail_reactions_sent("gmail:19c1") == set()  # still his to change
+    assert store.gmail_react_refusals("gmail:19c1") == {}  # still his to change
     _end_undo_window(store)
     [entry] = store.pending_actions("someone@example.com")
     store.complete_action(entry["id"], ok=True, turn=entry["turn"])
-    assert store.gmail_reactions_sent("gmail:19c1") == {"gmail:19c2"}
+    assert store.gmail_react_refusals("gmail:19c1") == {"gmail:19c2": "Gmail can't remove a sent reaction"}
     assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") == {"refused": "Gmail can't remove a sent reaction"}
     assert _shown(store, "19c1") == ["👍"]
     # The other message in the conversation is not affected, nor is one Gmail refused for good.
@@ -674,7 +674,29 @@ def test_gmail_react_that_has_gone_out_can_not_be_changed(store: Store) -> None:
         _end_undo_window(store)
         [entry] = store.pending_actions("someone@example.com")
         store.complete_action(entry["id"], ok=False, error="HTTP 400", turn=entry["turn"])
-    assert store.gmail_reactions_sent("gmail:19c1") == {"gmail:19c2"}
+    assert store.gmail_react_refusals("gmail:19c1") == {"gmail:19c2": "Gmail can't remove a sent reaction"}
+
+
+def test_gmail_react_nobody_reported_on_can_not_be_changed(store: Store) -> None:
+    # a2926: a worker stopped while the Gmail tab had the reaction says nothing, and it may have landed.
+    store.upsert_messages("someone@example.com", [_gmail_bubble("19c2", "19c1")])
+    store.queue_messenger_react("gmail:19c1", "19c2", "👍")
+    _end_undo_window(store)
+    [first] = store.pending_actions("someone@example.com")
+    store._conn.execute("UPDATE actions SET updated_at = '2020-01-01T00:00:00+00:00'")
+    store._conn.commit()
+    assert store.accounts_with_pending_actions() == ["someone@example.com"]  # to be tried again
+    assert store.queue_messenger_react("gmail:19c1", "19c2", "🎉") == {
+        "refused": "Gmail may already have your reaction, and can't change it"
+    }
+    [again] = store.pending_actions("someone@example.com")
+    assert (again["id"], again["emoji"]) == (first["id"], "👍")
+    # Refused for good after that, the first try may still have landed.
+    for _ in range(ACTION_MAX_ATTEMPTS):
+        store.complete_action(first["id"], ok=False, error="HTTP 400")
+        store.pending_actions("someone@example.com")
+    assert [f["id"] for f in store.failed_actions_since("")] == [first["id"]]
+    assert "refused" in (store.queue_messenger_react("gmail:19c1", "19c2", "🎉") or {})
 
 
 def test_gmail_react_takes_any_single_emoji_and_queues_it(store: Store) -> None:

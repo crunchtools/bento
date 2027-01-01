@@ -2660,7 +2660,9 @@ var BENTO_ACTION_LABELS = {
       // well-formed; the account address is this tab's own.
       gm("react", { thread: reactThread, parent: reactParent, emoji: want.emoji, gmail_id: want.gmail_id,
         from: currentAccountAddress(), name: "" }).then(function (resp) {
-        sendResponse({ ok: resp.status === 200, retry: resp.status === 0, error: resp.error || "" });
+        // No status: it may have reached Gmail all the same, unless it never left the page (a2926).
+        sendResponse({ ok: resp.status === 200, retry: resp.status === 0, error: resp.error || "",
+          maybe_sent: resp.status === 0 && !resp.unsent });
       }, function (err) {
         // A rejected send (network/transport failure, not an HTTP status) is retryable, like a status-0 reply
         // -- never drop it silently (gatehouse #135).

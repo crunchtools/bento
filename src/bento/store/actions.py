@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from bento.emoji import apply_own_reaction, is_single_emoji, own_reactions_replaced
 from bento.models import (
+    GMAIL_REACTION_MAYBE_SENT,
     GMAIL_REACTION_SENT,
     LINKEDIN_REACTIONS,
     MESSAGES_REACTIONS,
@@ -696,10 +697,10 @@ class ActionsMixin(_Base):
             if not emoji_ok or not source_message_id or place is None:
                 return None
             # Gmail reactions are add-only: a sent one can't be removed, nor changed, as Gmail would keep both (a2924).
-            if source == "gmail" and (
-                remove or f"gmail:{source_message_id}" in self._gmail_reactions_sent_locked(thread_id)
-            ):
-                return {"refused": GMAIL_REACTION_SENT}
+            if source == "gmail":
+                refusal = self._gmail_react_refusals_locked(thread_id).get(f"gmail:{source_message_id}")
+                if remove or refusal:
+                    return {"refused": refusal or GMAIL_REACTION_SENT}
             full_mid = f"{source}:{source_message_id}"
             account = str(rows[0]["account"])
             mirrored = messenger_mirror and self._messenger_thread_id(thread_id) is not None
@@ -752,23 +753,41 @@ class ActionsMixin(_Base):
             "due": due,
         }
 
-    def gmail_reactions_sent(self, thread_id: str) -> set[str]:
-        """The messages of a Gmail conversation whose reaction from Scott has gone out, which Gmail can't change. Empty
-        for any other source."""
+    def gmail_react_refusals(self, thread_id: str) -> dict[str, str]:
+        """The messages of a Gmail conversation whose reaction from Scott has gone out, or may have, which Gmail can't
+        change, each with the reason to show. Empty for any other source."""
         if not thread_id.startswith("gmail:"):
-            return set()
+            return {}
         with self._lock:
-            return self._gmail_reactions_sent_locked(thread_id)
+            return self._gmail_react_refusals_locked(thread_id)
 
-    def _gmail_reactions_sent_locked(self, thread_id: str) -> set[str]:
-        """One handed to the Gmail tab counts at once: it may be in Gmail already. One that didn't land is waiting
-        again, or taken back, and doesn't. The caller holds the lock."""
+    def _gmail_react_refusals_locked(self, thread_id: str) -> dict[str, str]:
+        """One handed to the Gmail tab counts at once: it may be in Gmail already. One known not to have landed is
+        waiting again, or taken back, and doesn't; one that only may not have still does, even once given up on
+        (a2926). The caller holds the lock."""
         rows = self._conn.execute(
-            "SELECT DISTINCT json_extract(undo, '$.react.source_message_id') AS mid FROM actions WHERE thread_id = ?"
-            " AND action = 'react' AND state IN ('sent', 'done') AND result != 'superseded'",
+            "SELECT json_extract(undo, '$.react.source_message_id') AS mid,"
+            " state != 'done' AND json_extract(undo, '$.react.maybe_sent') IS NOT NULL AS unsure"
+            " FROM actions WHERE thread_id = ? AND action = 'react' AND result != 'superseded'"
+            " AND (state IN ('sent', 'done') OR json_extract(undo, '$.react.maybe_sent') IS NOT NULL) ORDER BY id ASC",
             (thread_id,),
         ).fetchall()
-        return {f"gmail:{row['mid']}" for row in rows}
+        return {
+            f"gmail:{row['mid']}": GMAIL_REACTION_MAYBE_SENT if row["unsure"] else GMAIL_REACTION_SENT for row in rows
+        }
+
+    def note_react_maybe_sent(self, action_id: int, maybe_sent: object) -> None:
+        """Note, when ``maybe_sent`` is True, that a try of a Gmail reaction may have landed though nothing said so,
+        before the try is put back in the queue (a2926). It stays noted, whichever try it was: one Gmail refuses later
+        says nothing of this one. Any other action is left alone."""
+        if maybe_sent is not True:
+            return
+        with self._tx():
+            self._conn.execute(
+                "UPDATE actions SET undo = json_set(undo, '$.react.maybe_sent', 1)"
+                " WHERE id = ? AND action = 'react' AND thread_id LIKE 'gmail:%'",
+                (action_id,),
+            )
 
     def _replace_reacts_locked(
         self, thread_id: str, react: dict[str, Any], replaces: list[str], prior: str, now: str
@@ -1888,6 +1907,7 @@ class ActionsMixin(_Base):
             if str(row["account"]) == "messages" or str(row["thread_id"]).startswith("slack:"):
                 self.hold_action_not_ready(int(row["id"]), reported=False, turn=int(row["turn"]))
             else:
+                self.note_react_maybe_sent(int(row["id"]), True)
                 self.complete_action(int(row["id"]), ok=False, error=_NO_REPORT, turn=int(row["turn"]))
         now = datetime.now(UTC).isoformat()
         with self._lock:

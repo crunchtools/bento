@@ -431,9 +431,10 @@ class ActionsMixin(_Base):
             raw_id = item["id"]
             error = item.get("error")
             turn = _reported_turn(item)
-            # Riders, no-ops unless the item carried them: the Gmail @-label dry-run strip log (item 6),
-            # and the Gmail label ids a relabel resolved so the next one need not search. Both store
-            # methods tolerate an empty payload, so no truthiness guard is needed here.
+            # Riders, no-ops unless the item carried them: that a Gmail reaction may have landed unheard, the
+            # Gmail @-label dry-run strip log (item 6), and the Gmail label ids a relabel resolved so the next one
+            # need not search. The store methods tolerate an empty payload, so no truthiness guard is needed here.
+            self._store.note_react_maybe_sent(raw_id, item.get("maybe_sent"))
             dry = item.get("dry_run_labels")
             if isinstance(dry, list):
                 self._store.record_label_mirror_dryrun(raw_id, [p for p in dry if isinstance(p, str)])
@@ -450,7 +451,8 @@ class ActionsMixin(_Base):
                 probed = probe if isinstance(probe, dict) else {}
                 summary = self._store.note_messages_mirror_dryrun(raw_id, probed, turn)
             elif bool(item.get("retry")):
-                # A retry report means the tab wasn't ready, so nothing was attempted: whatever the tab said it
+                # A retry report means the tab wasn't ready, so nothing was attempted (or, with ``maybe_sent``, that a
+                # Gmail reaction went out and nothing said whether it landed): whatever the tab said it
                 # is waiting on is a reason worth showing. Keep any non-empty one -- most sources (LinkedIn, and
                 # some Messenger/Messages paths) never used the "waiting: " form a few others do, so filtering on
                 # that prefix dropped every one of theirs and the hold showed an empty reason (a2888).

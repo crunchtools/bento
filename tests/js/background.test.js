@@ -1301,6 +1301,32 @@ test("a Gmail reaction asks the Gmail page, by its own ids, and is held when the
   assert.deepEqual([quiet.ok, quiet.retry], [false, true]);
 });
 
+test("a Gmail reaction nothing was heard of may have landed, unless no page was there to take it (a2926)", async () => {
+  const react = { id: 8, turn: 1, action: "react", source: "gmail", thread_id: "gmail:19c1", source_message_id: "19c2", emoji: "\u{1F389}", gmail_id: "msg-a:r42" };
+  const outcome = async (answer, lastError, action = react) => {
+    const worker = loadWorker([], {});
+    worker.chrome.tabs.sendMessage = (_tab, _message, cb) => {
+      worker.chrome.runtime.lastError = lastError;
+      cb(answer);
+      worker.chrome.runtime.lastError = undefined;
+    };
+    const [r] = plain(await worker.sendReact(5, action));
+    return [r.ok, r.retry, r.maybe_sent === true];
+  };
+  const reloaded = { message: "The message port closed before a response was received." };
+  const nobody = { message: "Could not establish connection. Receiving end does not exist." };
+  assert.deepEqual(await outcome(undefined, reloaded), [false, true, true]);
+  assert.deepEqual(await outcome(undefined, undefined), [false, true, true]);
+  assert.deepEqual(await outcome(undefined, nobody), [false, true, false]);
+  assert.deepEqual(await outcome({ ok: false, retry: true, maybe_sent: true }), [false, true, true]);
+  assert.deepEqual(await outcome({ ok: false, retry: true, maybe_sent: false }), [false, true, false]);
+  assert.deepEqual(await outcome(undefined, reloaded, { ...react, source: "messages" }), [false, true, false]); // that page looks first
+  const slow = loadWorker([], {});
+  slow.chrome.tabs.sendMessage = () => undefined;
+  slow.setTimeout = (fn) => { setImmediate(fn); return 0; };
+  assert.equal((await slow.sendReact(5, react))[0].maybe_sent, true);
+});
+
 // Drive learnLabelIds with a fake server and a fake Gmail tab; returns what was asked and posted.
 async function learnLabels(toLearn, tabAnswer) {
   const worker = loadWorkerRecording([]);
@@ -2796,4 +2822,41 @@ test("LinkedIn files: the tab the batch came from fetches them, and one it can't
   assert.equal(asked.length, 3);
   assert.deepEqual(posts, [["/api/slack-files", { source: "linkedin", message: "M2-x", id: "M2-x_a", data: "aGk=" }]]);
   assert.deepEqual(diags, [{ type: "linkedin-files", asked: 3, stored: 1 }]);
+});
+
+// A LinkedIn tab whose file fetch gives ``answers`` in turn, the last for good. Resolves what was asked and stored after
+// the batch named the file and ``alarms`` five-minute alarms went by.
+async function lostLinkedinFile(answers, alarms, tabs = [{ id: 7, on: "linkedin" }]) {
+  const { worker, alarm } = tabWorker(tabs);
+  const log = { asked: [], stored: [] };
+  const tell = worker.chrome.tabs.sendMessage;
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type !== "BENTO_LI_FILE") return tell(id, message, cb);
+    log.asked.push([id, plain(message.file)]);
+    return cb(answers[Math.min(log.asked.length, answers.length) - 1]);
+  };
+  const fetchNow = worker.bentoFetch;
+  worker.bentoFetch = async (path, opts) => {
+    if (path !== "/api/slack-files") return fetchNow(path, opts);
+    log.stored.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({ stored: true }) };
+  };
+  const files = [{ id: "M2-x_0", name: "plan.pdf", url: "/plan", mime: "application/pdf" }];
+  await worker.fetchFiles("linkedin", [{ source_message_id: "M2-x", files }], ["M2-x_0"], 7);
+  for (let n = 0; n < alarms; n++) {
+    alarm();
+    await settle();
+  }
+  return log;
+}
+
+test("LinkedIn files: one that couldn't be fetched is asked for again by itself until Bento has it (a2926)", async () => {
+  const lost = { error: "Failed to fetch" };
+  const log = await lostLinkedinFile([lost, { data: "aGk=" }], 3);
+  assert.deepEqual(log.asked, Array(2).fill([7, { url: "/plan", mime: "application/pdf" }])); // and then no more
+  assert.deepEqual(log.stored, [{ source: "linkedin", message: "M2-x", id: "M2-x_0", data: "aGk=" }]);
+  const never = await lostLinkedinFile([lost], 5);
+  assert.deepEqual([never.asked.length, never.stored], [3, []]); // it is given up on as before
+  const closed = await lostLinkedinFile([lost], 2, [{ id: 1, on: "gmail" }]);
+  assert.equal(closed.asked.length, 1); // no LinkedIn tab to ask: it waits
 });

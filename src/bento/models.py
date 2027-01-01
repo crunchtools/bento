@@ -104,6 +104,8 @@ LINKEDIN_REACTIONS: tuple[str, ...] = ("👍", "❤", "👏", "😂", "😮", "�
 
 # Why Scott can't take back or change a reaction Gmail has had.
 GMAIL_REACTION_SENT = "Gmail can't remove a sent reaction"
+# The same, when nothing said whether it got there (a2926).
+GMAIL_REACTION_MAYBE_SENT = "Gmail may already have your reaction, and can't change it"
 
 # The one fixed LinkedIn account. Modelled on MESSENGER_ACCOUNT: a LinkedIn chat is private data,
 # personal BY DESIGN (always OpenRouter, never Vertex) and routes to the personal summary provider,

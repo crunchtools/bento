@@ -2099,3 +2099,10 @@ path = "web/static/app-composer.js"
 pattern = "messageBoxToKeep"
 justification = "Not single-use: renderDetailBody() in app-thread.js calls it on every redraw to leave the box in place. The check looks inside one file, and these scripts share one scope."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "retryLinkedinFiles"
+justification = "Named alarm step, like maybeSweepOnAlarm and the others beside it: it asks again for the LinkedIn files an earlier fetch lost, and does nothing when there are none."
+classification = "by_design"

@@ -1792,6 +1792,41 @@ def test_gmail_react_endpoint_takes_any_emoji_and_refuses_a_remove(app: BentoApp
     assert json.loads(resp.body)["error"] == "Gmail can't remove a sent reaction"
 
 
+@pytest.mark.parametrize("maybe_sent", [True, False])
+def test_gmail_react_held_unheard_can_be_changed_only_if_it_never_left(app: BentoApp, maybe_sent: bool) -> None:
+    # a2926: "no response from tab" may hide a reaction that landed, and a changed one would put both in Gmail.
+    store = app._store
+    store.upsert_messages(
+        "someone@example.com",
+        [webserver.IngestMessage(source="gmail", subject="hi", source_message_id="gm1", source_thread_id="t1")],
+    )
+
+    def react(emoji: str) -> int:
+        body = json.dumps({"thread_id": "gmail:t1", "source_message_id": "gm1", "emoji": emoji})
+        return app.handle("POST", "/api/messenger/react", None, body.encode()).status
+
+    def handed_out() -> list[dict[str, object]]:
+        store._conn.execute("UPDATE actions SET retry_after = ''")
+        store._conn.commit()
+        return store.pending_actions("someone@example.com")
+
+    def refusal() -> str:
+        thread = json.loads(app.handle("GET", "/api/threads/gmail:t1", None, b"").body)
+        return str(thread["messages"][0]["react_refusal"])
+
+    assert react("👍") == 200
+    [first] = handed_out()
+    result = {"id": first["id"], "turn": first["turn"], "ok": False, "retry": True, "error": "no response from tab"}
+    report = json.dumps({"results": [{**result, "maybe_sent": True} if maybe_sent else result]})
+    assert app.handle("POST", "/api/actions/report", None, report.encode()).status == 200
+    assert refusal() == ("Gmail may already have your reaction, and can't change it" if maybe_sent else "")
+    assert react("🎉") == (409 if maybe_sent else 200)
+    [again] = handed_out()  # one emoji goes out, never both
+    assert again["emoji"] == ("👍" if maybe_sent else "🎉")
+    store.complete_action(int(str(again["id"])), ok=True)
+    assert refusal() == "Gmail can't remove a sent reaction"
+
+
 def test_spam_report_action_is_accepted_only_for_an_e2ee_messenger_chat(app: BentoApp) -> None:
     store = app._store
     store.update_settings({"messenger_mirror": {"enabled": True, "dry_run": True}})

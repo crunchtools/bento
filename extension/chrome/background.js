@@ -182,6 +182,7 @@ const EMAIL_AVATARS_REPORT_PATH = "/api/avatars/email-report";
 const SLACK_FILES_PATH = "/api/slack-files";
 const SLACK_FILE_TIMEOUT_MS = 30000;
 const FILE_TRIES = 3; // for one file, for as long as the worker lives
+const LOST_FILES_KEY = "bentoLinkedinFilesLost"; // in storage.session, as the worker may be stopped between tries
 const SLACK_FILE_MAX_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
 const LINKEDIN_FILE_TIMEOUT_MS = 40000; // the tab gives up at 30 s
 // After a 429 or an empty run (fetches attempted, nothing came back), pause the backfill this long
@@ -1082,13 +1083,15 @@ function sendReact(tabId, action) {
   // A transport miss is held (retry) for the sources whose tab may just be busy or reloading. Gmail's is too: each
   // try names the same message (gmail_id), so one that landed unheard isn't a second reaction.
   const retry = texts || gmail;
+  // ``maybe_sent`` says a Gmail one may have landed all the same, so the server lets no other emoji go out (a2926).
+  const missed = (error, delivered) => [{ id: action.id, ok: false, retry: retry, error: error, maybe_sent: (gmail && delivered) || undefined }];
   const reactType = gmail ? "BENTO_GMAIL_REACT" : texts ? "BENTO_REACT_MESSAGES" : "BENTO_REACT_MESSENGER";
   return new Promise((resolve) => {
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      resolve([{ id: action.id, ok: false, retry: retry, error: "react timed out" }]);
+      resolve(missed("react timed out", true));
     }, texts ? MESSAGES_ACTION_MS : ACTIONS_APPLY_BASE_MS + ACTIONS_APPLY_PER_ACTION_MS);
     const react = {
       // The Gmail page knows a conversation by its bare id, like the message.
@@ -1103,11 +1106,13 @@ function sendReact(tabId, action) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      if (chrome.runtime.lastError || !resp) {
-        resolve([{ id: action.id, ok: false, retry: retry, error: "no response from tab" }]);
+      const lost = chrome.runtime.lastError;
+      if (lost || !resp) {
+        // Chrome's word that no page was listening is the only proof that the page never had it.
+        resolve(missed(NO_TAB_ANSWER, !(lost && /Receiving end does not exist/.test(lost.message))));
         return;
       }
-      resolve([{ id: action.id, ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "" }]);
+      resolve([{ id: action.id, ok: !!resp.ok, retry: !!resp.retry, error: resp.error || "", maybe_sent: maybeSent(resp) }]);
     });
   });
 }
@@ -2546,6 +2551,7 @@ function fetchFiles(source, rows, wanted, tabId) {
   if (!files.length) return fileLine;
   fileLine = fileLine.then(async () => {
     let stored = 0;
+    const failed = [];
     for (const file of files) {
       try {
         const res = await bentoFetch(SLACK_FILES_PATH, { method: "POST", headers: { "Content-Type": "application/json" },
@@ -2554,13 +2560,28 @@ function fetchFiles(source, rows, wanted, tabId) {
         if (!res.ok || !(await res.json()).stored) throw new Error("Bento didn't keep it");
         stored += 1;
       } catch (err) {
-        fileTries.set(file.id, (fileTries.get(file.id) || 0) + 1);
+        const tries = Math.max(fileTries.get(file.id) || 0, file.tries || 0) + 1;
+        fileTries.set(file.id, tries);
+        if (tries < FILE_TRIES) failed.push({ id: file.id, message: file.message, url: file.url, mime: file.mime, tries: tries });
         console.warn("Bento: a " + source + " file could not be fetched", err);
       }
     }
     workerDiag(source + "-files", { asked: files.length, stored: stored });
-  });
+    if (source !== "linkedin") return;
+    // The tab sends a message once, so nothing else would ask for these again: they wait for the next alarm (a2926).
+    const { [LOST_FILES_KEY]: lost = [] } = await chrome.storage.session.get(LOST_FILES_KEY);
+    const waiting = lost.filter((l) => !files.some((f) => f.id === l.id)).concat(failed);
+    if (lost.length || waiting.length) await chrome.storage.session.set({ [LOST_FILES_KEY]: waiting });
+  }).catch((err) => console.warn("Bento: the files to try again were not kept", err));
   return fileLine;
+}
+
+// Try again for the LinkedIn files that couldn't be fetched. With no LinkedIn tab to ask they wait, and it doesn't count
+// as a try.
+async function retryLinkedinFiles() {
+  const { [LOST_FILES_KEY]: lost = [] } = await chrome.storage.session.get(LOST_FILES_KEY);
+  const found = lost.length ? await findLinkedinTab() : null;
+  if (found) await fetchFiles("linkedin", lost.map((f) => ({ source_message_id: f.message, files: [f] })), lost.map((f) => f.id), found.tab.id);
 }
 
 // One LinkedIn file's contents in base64, from the tab. A tab that closed or never answers doesn't hold up the rest.
@@ -3168,6 +3189,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
     drainPeople();
     drainGmailDrafts();
     drainBodies();              // fill real source for messages we only hold a shell for
+    retryLinkedinFiles().catch((err) => console.warn("Bento: retrying the LinkedIn files failed", err));
   }
 });
 
