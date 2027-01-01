@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """An archived Google Messages or Messenger chat stays archived while its list line is stored again (a2925), and a new
-message still brings it back (a2928).
+message still brings it back (a2928), for good (a2931).
 
 Both sites date a list line only roughly ("1h", "2 hr", "Mon"), and the collector rounds that, so a message from before
 the archive can read as later than it, and one from after it as earlier. What the line says then tells an old message
@@ -177,3 +177,30 @@ def test_archive_holds_when_other_words_are_no_news(
     _archive(store, source)
     _store_line(store, source, *line, own=own, to="Alex" if own else "me")
     assert not _listed(store, source)
+
+
+@pytest.mark.parametrize("has_messages", [True, False])
+@pytest.mark.parametrize(("mid", "later"), [("Lc1_a", "Lc1_a"), ("Lc1_b", "Lc1_c")])
+def test_a_returned_chat_stays_through_later_full_reads(
+    store: Store, source: str, mid: str, later: str, has_messages: bool
+) -> None:
+    # Archived at 10:20; "ok" again at 10:50 brings it back, and at 11:55 reads "1h", 10:00 to the collector (a2931).
+    _store_line(store, source, "ok", "now", -100 * _MINUTE)
+    if has_messages:
+        _store_line(store, source, "ok", "", -100 * _MINUTE, mid="Mc1_m")
+    assert _listed(store, source)
+    _archive(store, source)
+    archived = datetime.now(UTC) - timedelta(minutes=95)
+    store._conn.execute("UPDATE messages SET archived_at = ?", (archived.isoformat(),))
+    store._conn.commit()
+    _store_line(store, source, "ok", "now", -65 * _MINUTE, mid=mid)
+    assert _listed(store, source, mid)
+    _store_line(store, source, "ok", "1h", -115 * _MINUTE, mid=mid)
+    store.set_inbox_truth(source, source, {"Lc2_a"}, floor=_FLOOR, remove=True)  # a full read that misses it
+    _store_line(store, source, "ok", "1h", -115 * _MINUTE, mid=later)
+    for _ in range(2):
+        store.set_inbox_truth(source, source, {later}, floor=_FLOOR, remove=True)
+        assert store.list_threads(source=source, inbox_only=True)
+    _archive(store, source)  # a new archive holds as the first did
+    _store_line(store, source, "ok", "1h", -55 * _MINUTE, mid=later)
+    assert not _listed(store, source, later)

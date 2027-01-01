@@ -703,6 +703,16 @@ class InboxMixin(_Base):
                 " AND thread_id NOT IN (SELECT value FROM json_each(?))",
                 [now, account, source, *([floor] if add_floored else []), json.dumps(sorted(leaving))],
             ).rowcount
+            if place.dom_list:
+                # A chat back in the inbox is archived no more. Left on it, the old stamp would hide the chat for good
+                # once a read missed it, as its list line's rough time can come to read as before the archive (a2931).
+                # Not Slack, which is read message by message: what was archived there stays so beside a new message.
+                self._conn.execute(
+                    "UPDATE messages SET archived_at = '' WHERE account = ?1 AND source = ?2 AND archived_at <> ''"
+                    " AND thread_id IN (SELECT thread_id FROM messages"
+                    " WHERE account = ?1 AND source = ?2 AND in_inbox = 1)",
+                    (account, source),
+                )
             # A thread Scott just moved back to the inbox stays there while that change is on its way,
             # as this read may predate it.
             returning = json.dumps(sorted(self._mid_change_locked("unarchive")))
