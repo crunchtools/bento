@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Guards on the manual-QA docs (docs/manual-qa/).
 
-Manual QA is defined by one framework: ten Basic cases (B1-B10) and twelve Enhanced
-cases (E1-E12) that run identically on every platform. Each platform file holds only
-that platform's click-and-see scripts for exactly those twenty-two cases. The bar and
-the scoring live in FRAMEWORK.md, and the Spec-Kit conventions point at it. These
-tests fail if a platform file drifts out of the shared set, if an id is dropped,
-duplicated or renumbered, or if the framework pointer is lost.
+Manual QA is one script for every platform: ten Basic cases (B1-B10) and twelve
+Enhanced cases (E1-E12) in FRAMEWORK.md, with per-platform text only in its Platform
+facts table. Per-platform copies drifted and narrowed the cases (Scott, 2027-01-01), so
+these tests fail if one comes back, if an id is dropped, duplicated or renumbered, or
+if the framework pointer is lost.
 """
 
 from __future__ import annotations
@@ -26,18 +25,19 @@ BASIC = [f"B{i}" for i in range(1, 11)]
 ENHANCED = [f"E{i}" for i in range(1, 13)]
 EXPECTED = BASIC + ENHANCED
 
-_CASE = re.compile(r"^### ([BE]\d+):", re.MULTILINE)
+_SCRIPT_CASE = re.compile(r"^\*\*([BE]\d+):", re.MULTILINE)
+
+
+def test_the_script_has_exactly_the_cases_once():
+    ids = _SCRIPT_CASE.findall(FRAMEWORK.read_text(encoding="utf-8"))
+    assert ids == EXPECTED, f"FRAMEWORK.md's script must carry exactly B1-B10 then E1-E12 once each; got {ids}"
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_platform_file_has_exactly_the_shared_cases(platform: str):
-    ids = _CASE.findall((QA / f"{platform}.md").read_text(encoding="utf-8"))
-    assert ids == EXPECTED, f"{platform}.md must carry exactly B1-B10 then E1-E12 and no others; got {ids}"
-
-
-def test_every_platform_runs_the_same_cases():
-    sets = {p: _CASE.findall((QA / f"{p}.md").read_text(encoding="utf-8")) for p in PLATFORMS}
-    assert len({tuple(v) for v in sets.values()}) == 1, f"the case sets differ across platforms: {sets}"
+def test_no_per_platform_script_copy(platform: str):
+    assert not (QA / f"{platform}.md").exists(), (
+        f"{platform}.md is a per-platform copy of the script; put the fact in Platform facts"
+    )
 
 
 def test_framework_is_the_single_source():
