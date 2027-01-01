@@ -331,7 +331,7 @@ every run that uses it. Nothing else is excused.
 
 | Platform | Case | Exception | Approved |
 |---|---|---|---|
-| Gmail | B7 | Gmail can't change a sent reaction. Per Google's help, a reaction can only be taken back through the Undo toast within the Undo Send window (5–30 s). B7's "change" passes when it's done within Bento's undo window, before the reaction is sent. | Scott, 2026-12-31 |
+| Gmail | B7 | Gmail can't change or remove a sent reaction, so B7 on Gmail tests adding one only: react to the contact's message in Bento; passes when that emoji shows once on the message in Bento at once and in Gmail within seconds. No change step. | Scott, 2027-01-01 |
 | Gmail | B7 | Gmail greys reactions on group messages, so Bento greys React there with the reason. B7 runs on a one-to-one message. | Scott, 2027-01-01 |
 | Gmail | B3 | Gmail files Trash per message: when new mail arrives in a conversation that was in Trash, the new message goes to the inbox and the older one stays in Gmail's Trash. Passes when the conversation is back in Bento's inbox with the new message. | Scott, 2027-01-01 |
 | Slack | B3 | Archiving a Slack channel changes Bento only; Slack has no per-user archive for a channel. Passes when Bento archives and unarchives it. | Scott, 2027-01-01 |
