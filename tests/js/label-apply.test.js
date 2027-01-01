@@ -6,6 +6,8 @@
 // Move-to left nothing clickable until reload). The fix: reflect the change locally, close the picker at
 // once, and write in the background -- now one request per THREAD (a2887), not one per message. These tests
 // click right after the action with a server that never answers -- the picker must already be closed.
+// The label writes go through postKept (keepalive) so a reload a millisecond after the click can't cancel
+// them (a2923); these tests also check that and that the request is already issued when the click returns.
 // Driven in a stub page, like snooze.test.
 "use strict";
 
@@ -20,10 +22,12 @@ const SOURCE = ["app-actions.js", "app-picker.js"]
   .map((name) => fs.readFileSync(path.join(__dirname, "../../web/static", name), "utf8")).join("\n");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-// app-picker.js loaded in a stub page. `postImpl()` decides how each label POST resolves (default: a
-// promise that NEVER settles -- the worst case, a mirror that never confirms). The label picker view is a
-// plain { hidden } stand-in; closeOverlay just hides it, as the real one does, so `view.hidden === true`
-// means the modal is gone and the page is clickable again.
+// app-picker.js loaded in a stub page. The label writes now go through postKept, which calls `fetch` with
+// keepalive, so the page stubs `fetch` (the honest new path). `postImpl()` decides how each label POST
+// resolves (default: a promise that NEVER settles -- the worst case, a mirror that never confirms); it
+// returns a Response-like { ok, json }, exactly what postKept unwraps. The label picker view is a plain
+// { hidden } stand-in; closeOverlay just hides it, as the real one does, so `view.hidden === true` means the
+// modal is gone and the page is clickable again.
 function pickerPage(postImpl) {
   const LABEL = { id: 7, name: "JPMC", path: "organizations/Customers/JPMC" };
   // One target thread (seeded from its own labels, as the picker opens from a row) and its list row.
@@ -58,8 +62,8 @@ function pickerPage(postImpl) {
     applyCurrentView() { calls.applyCurrentView += 1; },
     console: { warn() {} },
     encodeURIComponent,
-    postJSON(url, body) {
-      calls.posts.push({ url, body });
+    fetch(url, opts) {
+      calls.posts.push({ url, opts });
       // Default: a promise that never settles -- the worst case, a mirror that never confirms. We keep the
       // resolver (and never call it) so the hung write can't accidentally be garbage-collected mid-test.
       return postImpl ? postImpl() : new Promise(function (resolve) { calls.pending.push(resolve); });
@@ -70,6 +74,9 @@ function pickerPage(postImpl) {
   return { sandbox, view, target, calls, LABEL, ctx };
 }
 
+// The body postKept sent, parsed back in this realm (it JSON.stringifies in the vm realm, so read the string).
+const sentBody = (post) => JSON.parse(post.opts.body);
+
 test("applying a label closes the modal at once, even if the server never answers", async () => {
   const p = pickerPage(); // POST never settles -- the mirror that hangs
   vm.runInContext("applyPickerChanges()", p.ctx);
@@ -79,20 +86,23 @@ test("applying a label closes the modal at once, even if the server never answer
   assert.deepEqual([...p.target.labels], [p.LABEL]);
   assert.deepEqual([...p.sandbox.allThreads[0].labels], [p.LABEL]);
   assert.equal(p.calls.applyCurrentView, 1);
-  // The undo toast is offered, and the write was fired (in the background) -- one request, to the THREAD.
+  // The undo toast is offered, and the write was ALREADY fired synchronously inside the click -- one request,
+  // to the THREAD, with keepalive so a reload a millisecond later can't cancel it (a2923).
   assert.equal(p.calls.toasts.length, 1);
   assert.equal(p.calls.posts.length, 1);
   assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
+  assert.equal(p.calls.posts[0].opts.keepalive, true, "the label write must be keepalive");
   // The body is built inside the vm realm, so compare its values, not the object (cross-realm prototypes).
-  assert.equal(p.calls.posts[0].body.add.length, 1);
-  assert.equal(p.calls.posts[0].body.add[0], 7);
+  const body = sentBody(p.calls.posts[0]);
+  assert.equal(body.add.length, 1);
+  assert.equal(body.add[0], 7);
   await settle();
   assert.equal(p.view.hidden, true); // still closed; a pending write never reopens it
 });
 
 test("once the background write lands, the spine and list reconcile from the server", async () => {
   // The server strips the @-labels when a customer label goes on, returning the resulting label_ids.
-  const p = pickerPage(() => Promise.resolve({ label_ids: [7], message_labels: {} }));
+  const p = pickerPage(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ label_ids: [7], message_labels: {} }) }));
   vm.runInContext("applyPickerChanges()", p.ctx);
   assert.equal(p.view.hidden, true);
   await settle();
@@ -103,7 +113,7 @@ test("once the background write lands, the spine and list reconcile from the ser
 });
 
 test("a background write that fails restores honestly and tells Scott", async () => {
-  const p = pickerPage(() => Promise.reject(new Error("server said no")));
+  const p = pickerPage(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: "server said no" }) }));
   vm.runInContext("applyPickerChanges()", p.ctx);
   assert.equal(p.view.hidden, true); // closed regardless -- the failure never freezes the page
   await settle();
@@ -124,8 +134,23 @@ test("Move to picks a label without waiting on the mirror, then hands off to arc
   assert.equal(handed[0].name, "JPMC");
   assert.deepEqual([...handed[0].added], [7]); // copy into the test realm (move.added is built in the vm realm)
   assert.deepEqual([...p.target.labels], [p.LABEL]); // label reflected optimistically
-  assert.equal(p.calls.posts.length, 1); // the write was fired in the background, to the thread endpoint
+  // The write was already fired synchronously, to the thread endpoint, with keepalive (a2923).
+  assert.equal(p.calls.posts.length, 1);
   assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
+  assert.equal(p.calls.posts[0].opts.keepalive, true, "Move to's label write must be keepalive");
   await settle();
   assert.equal(p.view.hidden, true);
+});
+
+test("Undo fires its label write synchronously and with keepalive", async () => {
+  const p = pickerPage(); // POST never settles
+  // Undo of a session that only ADDED label 7: the restore removes it again (one thread, one request).
+  vm.runInContext("undoLabelChange", p.ctx)([{ thread_id: "gmail:T1", account: "a@x", labels: [] }], [7]);
+  // Already issued inside the Undo click -- a reload a millisecond later can't lose it.
+  assert.equal(p.calls.posts.length, 1);
+  assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
+  assert.equal(p.calls.posts[0].opts.keepalive, true, "Undo's label write must be keepalive");
+  const body = sentBody(p.calls.posts[0]);
+  assert.deepEqual(body.remove, [7]); // the added label comes back off
+  assert.deepEqual(body.add, []);
 });

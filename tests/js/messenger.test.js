@@ -46,6 +46,7 @@ const {
   listWalk,
   backfill,
   actionControl,
+  reportTaken,
   reactionItem,
   parseReactions,
   reactionSig,
@@ -1219,6 +1220,14 @@ test("actionControl: mark-unread and mute map to their row-menu labels", () => {
   assert.ok(!muteSteps[2].test("Mute message notifications")); // anchored: the confirm button, not a radio
 });
 
+test("reportTaken: only words that say Messenger has the report count (a2923)", () => {
+  for (const said of ["Thanks for letting us know", "Thank you for your report. Done", "We've received your report", "Report submitted",
+    "Your report was sent", "Submitted to Messenger for review", "You\u2019ve reported Pat", "You reported this chat"]) assert.ok(reportTaken(said), said);
+  for (const said of ["", "Submit", "Report", "Submitting your report", "Select a problem to report", "Spam Submit Cancel", "Something went wrong. Thanks",
+    "Your report couldn\u2019t be sent", "Report not submitted. Try again", "Block Pat?",
+    "This chat will be reported and sent for review"]) assert.ok(!reportTaken(said), said);
+});
+
 test("actionControl: unarchive matches 'Unarchive chat' and never 'Delete chat'", () => {
   const c = actionControl("unarchive");
   assert.ok(c.label.test("Unarchive chat"));
@@ -1244,10 +1253,10 @@ test("actionControl: spam matches 'Report' and carries the Other -> Spam -> Subm
   assert.ok(c.exclude.test("Unreport"));
   assert.equal(c.code, 5);
   assert.equal(c.confirm, undefined); // it uses a multi-step sequence, not a single confirm
-  assert.equal(c.steps.length, 3);
+  assert.equal(c.steps.length, 2);
   assert.ok(c.steps[0].test("Other"));
   assert.ok(c.steps[1].test("Spam"));
-  assert.ok(c.steps[2].test("Submit") && c.steps[2].test("Report")); // the final button reads either
+  assert.ok(c.submit.test("Submit") && c.submit.test("Report")); // the final button reads either, and wants proof (a2923)
 });
 
 test("actionControl: a verb Messenger has no control for (star, trash) is null", () => {

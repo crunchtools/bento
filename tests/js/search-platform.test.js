@@ -236,6 +236,65 @@ test("searchStripRows: an unreported source settles to unreachable once the phra
   assert.equal(searchStripRows(submitted, status, SOURCES, false, false).find((r) => r.kind === "gmail").state, "running");
 });
 
+test("searchStripRows: a source whose account came back unasked folds to unasked, even before the deadline (a2923)", () => {
+  const submitted = [{ address: "me@example.com", kind: "gmail" }];
+  // The worker gave up on a busy tab and reported the account unasked: a settled per-account state, so the
+  // source folds to "unasked" at once -- no need to wait for the deadline, and it is NOT "unreachable".
+  const status = { accounts: [{ account: "me@example.com", state: "unasked", found: 0 }], done: true };
+  assert.deepEqual(searchStripRows(submitted, status, SOURCES, false, false), [
+    { kind: "gmail", label: "Gmail", state: "unasked", found: 0 },
+  ]);
+});
+
+test("searchStripRows: two accounts of one kind -- unasked + done folds to unasked and still sums the hits (a2923)", () => {
+  const submitted = [{ address: "slackA", kind: "slack" }, { address: "slackB", kind: "slack" }];
+  // slackA never ran (busy), slackB ran and found 3: the row settles to "unasked" (some account didn't run,
+  // none is still running) yet the 3 hits slackB folded in are still summed onto it.
+  const status = { accounts: [
+    { account: "slackA", state: "unasked", found: 0 },
+    { account: "slackB", state: "done", found: 3 },
+  ], done: true };
+  assert.deepEqual(searchStripRows(submitted, status, SOURCES, false, false), [
+    { kind: "slack", label: "Slack", state: "unasked", found: 3 },
+  ]);
+});
+
+test("searchStripRows: running still wins over unasked while another account of the kind is running, unsettled (a2923)", () => {
+  const submitted = [{ address: "slackA", kind: "slack" }, { address: "slackB", kind: "slack" }];
+  // slackA came back unasked but slackB is still running and the run isn't settled -> the source is still
+  // running; only once the run is over (or nothing is left running) does the unasked state surface.
+  const status = { accounts: [
+    { account: "slackA", state: "unasked", found: 0 },
+    { account: "slackB", state: "running", found: 0 },
+  ], done: false };
+  assert.equal(searchStripRows(submitted, status, SOURCES, false, false)[0].state, "running");
+  // Past the deadline with slackB still not done: unasked wins over unreachable (the more specific reason).
+  assert.equal(searchStripRows(submitted, status, SOURCES, true, false)[0].state, "unasked");
+});
+
+test("runPlatformSearch waits past the deadline for a search the extension is running, to say how it ended (a2923)", async () => {
+  const at = { t: 0 };
+  const strip = [];
+  const run = (states, opts = {}) => runPlatformSearch({
+    query: "phrase", submitted: [{ address: "slack", kind: "slack" }], sources: SOURCES, seq: 1, currentSeq: () => 1,
+    getStatus: async () => {
+      const state = states(at.t);
+      return { accounts: [{ account: "slack", state, found: 0 }], done: state === "unasked" };
+    },
+    refreshThreads: async () => undefined, renderStrip: (rows) => { strip.push(rows[0].state); },
+    sleep: async (ms) => { at.t += ms; }, now: () => at.t, intervalMs: 1500, deadlineMs: 90000, runningMs: 240000, ...opts,
+  });
+  // Busy for over two minutes, then reported: the last word is that it couldn't be asked.
+  await run((t) => (t < 135000 ? "running" : "unasked"));
+  assert.deepEqual([strip.at(-1), at.t], ["unasked", 135000]);
+  // One the extension never took, or never reports on, still ends.
+  for (const [state, end] of [["queued", 90000], ["running", 240000]]) {
+    at.t = 0;
+    await run(() => state);
+    assert.deepEqual([strip.at(-1), at.t], ["unreachable", end], state);
+  }
+});
+
 // Minimal single-poll driver: one getStatus, instant sleeps, no seq change. `getStatus` is whatever the test
 // hands in, so it can reject or report a half-tracked done; records every renderStrip for the assertions.
 function pollOnce(getStatus, opts) {

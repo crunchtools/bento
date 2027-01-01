@@ -1319,6 +1319,7 @@ async function runSearch(account, query) {
   let tabId;
   if (driver && driver.search) tabId = await searchTabFor(driverId, account);
   let rows = [];
+  let stillBusy = false;
   if (tabId !== undefined) {
     // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
     // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
@@ -1329,9 +1330,14 @@ async function runSearch(account, query) {
     while (resp && resp.error === "busy" && Date.now() < until) ({ resp } = await ask());
     rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
     if (rows.length) await postRows(account, rows, false, false, driverId, "search");
+    // Out of retries and the tab is STILL busy: it never ran the search, so don't let the report read like an
+    // honest "0 found". Only this end carries the extra key; every other report stays byte-for-byte as before (a2923).
+    stillBusy = !!(resp && resp.error === "busy");
   }
   // The query rides back only to name which search; it is Scott's own phrase, over the loopback, never logged.
-  await postBestEffort(SEARCH_REPORT_PATH, { account: account, query: query, found: rows.length, done: true });
+  const report = { account: account, query: query, found: rows.length, done: true };
+  if (stillBusy) report.asked = false;
+  await postBestEffort(SEARCH_REPORT_PATH, report);
 }
 
 // --- Body backfill (fill real source for messages we only hold a shell for) -------------

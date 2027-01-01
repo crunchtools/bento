@@ -65,14 +65,12 @@ function bentoSearchableAccounts(accounts, sources) {
   });
 }
 
-// The per-source "searching…" strip model from a /api/search/status payload. ONE row per SOURCE (its
-// descriptor label), deduped across accounts of the same kind -- two Slack accounts show one "Slack"
-// row -- in the order the submitted set first names each kind. The ``submitted`` set fixes the row set
-// up front, so a source that never reports still has a row to settle. State folds the per-account states:
-// "running" while any account is queued/running (or absent from the payload), "done" once every account of
-// that kind reported done, and "unreachable" once the run is over without that -- ``atDeadline``, OR the
-// server called the whole phrase ``phraseDone`` while this source never reported (gatehouse r5111687205).
-// ``found`` sums the hits each kind reported, so the end state can tell "older matches merged" from none.
+// The per-source "searching…" strip model from a /api/search/status payload: one row per SOURCE, its accounts folded
+// together, in the order ``submitted`` first names each kind -- so one that never reports still has a row to settle.
+// "running" while any account is queued, running or not in the payload; "done" once all are; "unasked" once one's tab
+// was too busy to be asked (a2923); "unreachable" once the run is over without any of those -- ``atDeadline``, or the
+// server called the phrase ``phraseDone`` while this source never reported (gatehouse r5111687205). ``found`` sums
+// what every account reported, an unasked source's other accounts included.
 function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phraseDone) {
   const map = sources || {};
   const byAccount = {};
@@ -88,19 +86,28 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
   });
   return order.map(function (kind) {
     const descriptor = map[kind] || {};
-    let allDone = true;
+    let allDone = true;       // every account of this kind reported "done"
+    let anyUnasked = false;   // some account came back "unasked" (busy tab, never ran)
+    let anyRunning = false;   // some account still queued/running, or not yet in the payload
     let found = 0;
     groups[kind].forEach(function (a) {
       const st = byAccount[a.address];
-      if (st) {
-        found += (typeof st.found === "number" ? st.found : 0);
-        if (st.state !== "done") allDone = false;
-      } else {
-        allDone = false; // not yet reported into the status payload -> still working
-      }
+      if (!st) { allDone = false; anyRunning = true; return; } // not yet reported -> still working
+      found += (typeof st.found === "number" ? st.found : 0);
+      if (st.state === "done") return;
+      allDone = false;
+      if (st.state === "unasked") anyUnasked = true;
+      else anyRunning = true; // "queued" or "running"
     });
     const settled = atDeadline || phraseDone;
-    const state = allDone ? "done" : (settled ? "unreachable" : "running");
+    // Running still wins while any account of the kind is queued/running (or unreported) and the run isn't
+    // over. Otherwise: all done -> done; else an "unasked" account -> unasked, which we PREFER to
+    // "unreachable" as the more specific, actionable reason ("it was busy, try again") over "couldn't reach".
+    let state;
+    if (anyRunning && !settled) state = "running";
+    else if (allDone) state = "done";
+    else if (anyUnasked) state = "unasked";
+    else state = settled ? "unreachable" : "running";
     return { kind: kind, label: descriptor.label || kind, state: state, found: found };
   });
 }
@@ -110,7 +117,8 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
 // /api/threads?q=), repaints the strip, and STOPS on ``status.done``, on the deadline, or the moment a
 // newer search / clearSearch wins -- caught by ``currentSeq() !== seq`` so a stale loop never touches a
 // fresh view. ``opts`` injects: query, submitted, sources, seq, currentSeq, getStatus, refreshThreads,
-// renderStrip, sleep, now, intervalMs, deadlineMs. Returns once the loop settles.
+// renderStrip, sleep, now, intervalMs, deadlineMs, and runningMs: the longer deadline while the extension says it is
+// running one, since a busy tab is asked again for minutes and only then reported (a2923). Returns once the loop settles.
 async function bentoRunPlatformSearch(opts) {
   const start = opts.now();
   // Park a platform search per account and WAIT for the submits to land before the first status poll, so a
@@ -139,7 +147,8 @@ async function bentoRunPlatformSearch(opts) {
     // "couldn't reach" can be told from the status endpoint being down, then poll on (gatehouse r5111441312).
     try { status = await opts.getStatus(opts.query); } catch (e) { console.warn("Bento: search status poll failed", e && e.name); status = null; }
     if (opts.currentSeq() !== opts.seq) return;
-    const atDeadline = (opts.now() - start) >= opts.deadlineMs;
+    const handedOut = ((status && status.accounts) || []).some(function (s) { return s.state === "running"; });
+    const atDeadline = (opts.now() - start) >= ((handedOut && opts.runningMs) || opts.deadlineMs);
     const done = !!(status && status.done);
     // ``done`` settles any source that never reported to "unreachable", so the whole-phrase-done exit below
     // can't leave a strip row spinning forever when the server stops tracking the query (gatehouse r5111687205).

@@ -72,7 +72,8 @@ class SearchMixin(_Base):
         keep the one in-flight run rather than starting a parallel one. Without this, a resubmit resets the
         status to queued and the earlier run's late ``done`` report then marks the new submission done, so
         the UI stops polling before the newer run reports (gatehouse r5112000231). A fresh run for the same
-        phrase+account only starts once the previous one has finished (state ``done`` or never tracked).
+        phrase+account only starts once the previous one has settled (state ``done`` or ``unasked``, or never
+        tracked) -- ``unasked`` in particular must resubmit, since the tab never actually ran it (a2923).
         """
         if (self._search_status.get(query, {}).get(account) or {}).get("state") in ("queued", "running"):
             return _json(200, {"queued": True}, origin)
@@ -91,8 +92,9 @@ class SearchMixin(_Base):
 
     def _note_search(self, query: str, account: str, state: str, found: int = 0) -> None:
         """Record where this account's search of ``query`` stands, for the status view. ``queued`` on
-        submit, ``running`` when handed to the worker, ``done`` on the worker's report. Bounded: the
-        oldest query is evicted once the map is full (it is transient progress, not a store)."""
+        submit, ``running`` when handed to the worker, ``done`` on the worker's report, ``unasked`` when the
+        worker gave up on a busy tab without running it (a2923). Bounded: the oldest query is evicted once
+        the map is full (it is transient progress, not a store)."""
         bucket = self._search_status.setdefault(query, {})
         was_present = account in bucket
         bucket[account] = {"state": state, "found": found}
@@ -129,9 +131,14 @@ class SearchMixin(_Base):
         return _json(200, {"searches": [{"query": q} for q in sorted(queries)]})
 
     def _search_report(self, origin: str | None, body: bytes) -> Response:
-        """POST /api/search/report: ``{account, query, found, done}``. The results are ingested
-        separately via /api/ingest, so nothing is persisted or logged here; a ``done`` report only
-        advances the in-memory status so the web UI can show this source finished and how many it found."""
+        """POST /api/search/report: ``{account, query, found, done}``, optionally ``asked``. The results
+        are ingested separately via /api/ingest, so nothing is persisted or logged here; a ``done`` report
+        only advances the in-memory status so the web UI can show this source finished and how many it found.
+
+        ``asked: False`` (strictly the boolean) means the worker never got to run it -- it gave up on a tab
+        that stayed busy -- so it settles to ``unasked`` with nothing found, and the UI says "couldn't ask"
+        rather than an honest-looking "found nothing" (a2923). A non-boolean ``asked``, or its absence (an
+        older extension never sends it), is ignored and the report settles to ``done`` exactly as before."""
         parsed = _json_object_body(body, origin)
         if isinstance(parsed, Response):
             return parsed
@@ -139,19 +146,23 @@ class SearchMixin(_Base):
         query = parsed.get("query")
         found = parsed.get("found")
         if parsed.get("done") and isinstance(account, str) and isinstance(query, str):
-            count = found if isinstance(found, int) and not isinstance(found, bool) else 0
-            self._mark_search(query, account, "done", count)
+            if parsed.get("asked") is False:
+                self._mark_search(query, account, "unasked", 0)
+            else:
+                count = found if isinstance(found, int) and not isinstance(found, bool) else 0
+                self._mark_search(query, account, "done", count)
         return _json(200, {"ok": True}, origin)
 
     def _search_status_view(self, query: dict[str, list[str]]) -> Response:
         """GET /api/search/status?q=PHRASE: how each account's platform search of this exact phrase stands,
         so the web UI shows a per-source "searching…" state and a clear end. ``done`` is true once every
-        account submitted for the phrase has reported (and trivially when none was, so the UI stops waiting)."""
+        account submitted for the phrase has settled -- reported ``done`` or ``unasked`` (the worker gave up
+        on a busy tab, a2923) -- and trivially when none was, so the UI stops waiting either way."""
         q = _str_param(query, "q", "")
         bucket = self._search_status.get(q, {})
         accounts = [
             {"account": account, "state": status["state"], "found": status["found"]}
             for account, status in sorted(bucket.items())
         ]
-        done = all(status["state"] == "done" for status in bucket.values())
+        done = all(status["state"] in ("done", "unasked") for status in bucket.values())
         return _json(200, {"accounts": accounts, "done": done})

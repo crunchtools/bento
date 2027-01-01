@@ -101,8 +101,9 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
       dialog.kids = [];
       if (!left.length) { dialog.remove(); return; }
       dialog.add(button("Close", () => { page.cancelled++; dialog.remove(); }));
-      left[0].forEach((label) => dialog.add(button(label, () => {
+      left[0].forEach((label) => dialog.add(label.says ? new Node("div", {}, [label.says]) : button(label, () => {
         page.pressed.push(label);
+        if (label === "Submit" && page.ignoresSubmit) return;
         if (label === "Mute" && !page.deaf) page.muted = true;
         if (label === left[0].at(-1)) later(200, () => draw(left.slice(1)));
       })));
@@ -305,6 +306,7 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     if (where.startsWith("/archived")) later(archivedMs, () => {
       if (page.archivedFrom !== undefined) { page.drawArchived(page.archivedFrom); return; }
       archived.forEach((cid) => grid.add(archivedRow(cid)));
+      if (page.archiveLoads) grid.add(new Node("div", { "data-visualcompletion": "loading-state" }));
       if (!archived.length && page.saysEmpty) grid.add(new Node("div", { role: "row" }, ["No archived chats"]));
     });
     body.add(grid);
@@ -696,6 +698,56 @@ test("delete: an archive with nothing in it says so, and that settles a chat in 
     const outcome = await page.apply(remove, 60000);
     assert.deepEqual([outcome.ok, outcome.retry, page.pressed], [saysEmpty, !saysEmpty, []]);
   }
+});
+
+test("delete: an archive that stays empty without a word settles on the third look, saying what was seen (a2923)", async () => {
+  const kept = {}; // each look may be in another Messenger tab: all they share is the extension's storage
+  const look = async () => {
+    const page = openPage({ session: {}, kept, archived: [] });
+    page.drop("42");
+    const outcome = await page.apply(remove, 60000);
+    assert.equal(page.visits.at(-1), "/", "it leaves the list, so the next look is at one opened anew");
+    return [outcome, page.pressed];
+  };
+  for (const again of [1, 2]) {
+    const [outcome] = await look();
+    assert.deepEqual([outcome.ok, outcome.retry], [false, true], "look " + again);
+    assert.match(outcome.error, /^waiting: Messenger's archived list came up empty/);
+  }
+  const [settled, pressed] = await look();
+  assert.deepEqual([settled.ok, settled.retry, settled.not_applied, pressed], [true, false, true, []]);
+  assert.match(settled.error, /^not applied at source: .*came up empty 3 times$/);
+  assert.equal((await openPage({ kept }).apply(remove)).ok, true); // its reply lost: still settled
+});
+
+test("delete: a slow archived list is no empty one, and looks that don't follow each other don't add up (a2923)", async () => {
+  const held = [false, true];
+  const look = async (kept, options = {}, set = () => undefined) => {
+    const page = openPage({ kept, archived: [], ...options });
+    page.drop("42");
+    set(page);
+    const outcome = await page.apply(remove, 60000);
+    return [outcome, page];
+  };
+  // Placeholders for rows still to come: however often, that says nothing.
+  const slow = {};
+  for (let i = 0; i < 4; i++) {
+    const [outcome] = await look(slow, {}, (page) => { page.archiveLoads = true; });
+    assert.deepEqual([outcome.ok, outcome.retry], held);
+    assert.doesNotMatch(outcome.error, /came up empty/);
+  }
+  // Two empty looks, then the rows come: the archived copy is found and deleted, not taken for gone.
+  const late = {};
+  await look(late);
+  await look(late);
+  const [found, page] = await look(late, { archived: ["90", "42"], archivedMs: 9000 });
+  assert.deepEqual([found.ok, found.not_applied, page.pressed], [true, undefined, ["42"]]);
+  // Two empty looks, and the third long after.
+  const apart = {};
+  await look(apart);
+  await look(apart);
+  const [stale] = await look(apart, {}, (p) => { p.now += 2 * 60 * 60 * 1000; });
+  assert.deepEqual([stale.ok, stale.retry], held);
 });
 
 test("archive: done when the row's menu flips to Unarchive, and the row stays in the list (a2884)", async () => {
@@ -1419,7 +1471,7 @@ test("a list row's text keeps its emoji, so one emoji note after another is a ch
 });
 
 const STEPS = {
-  Report: [["Something else", "Other"], ["Scam", "Spam"], ["Submit"]],
+  Report: [["Something else", "Other"], ["Scam", "Spam"], ["Submit"], [{ says: "Thanks for letting us know" }, "Done"]],
   "Mute notifications": [["Next"], ["For 15 minutes", "Until I turn it back on", "Mute"]],
 };
 
@@ -1443,6 +1495,52 @@ test("report spam: a screen without the expected button stops there, closes the 
   assert.match(outcome.error, /confirmation did not appear/);
   assert.deepEqual([page.pressed, page.cancelled], [["Other"], 1]);
   assert.equal(page.body.querySelector('[role="dialog"]'), null);
+});
+
+test("report spam: it is done only once Messenger says it has the report, and never reported twice (a2923)", async () => {
+  const kept = { says: "This chat has been reported and sent for review" }; // on the Submit screen, and on the next one too
+  const report = (...last) => ({ Report: [["Other"], ["Spam"], [...(last[0] || []).filter((part) => part === kept), "Submit"], ...last] });
+  const spam = { action: "spam" };
+  const submits = (page) => page.pressed.filter((label) => label === "Submit").length;
+  // The dialog just goes, or goes on to something that isn't a thank-you: pressed, but no proof, so it isn't pressed again.
+  for (const last of [[], [[kept, "Block"]], [[{ says: "This chat will be reported and sent" }, "Block"]], [[{ says: "Something went wrong. Thanks for your patience." }, "OK"]], [["Block"]]]) {
+    const page = Object.assign(openPage(), { steps: report(...last) });
+    for (let i = 0; i < 2; i++) {
+      const outcome = await page.apply(spam, 60000);
+      assert.deepEqual([outcome.ok, outcome.retry, submits(page)], [false, false, 1], JSON.stringify(last));
+      assert.match(outcome.error, /didn't say it has the report; check the chat in Messenger: spam$/);
+      assert.equal(page.body.querySelector('[role="dialog"]'), null);
+    }
+    // Nor after a reload; a report he asks for anew is another action, and goes out.
+    const reloaded = Object.assign(openPage({ kept: page.kept }), { steps: STEPS });
+    assert.deepEqual([(await reloaded.apply(spam)).ok, reloaded.pressed], [false, []]);
+    assert.equal((await reloaded.apply({ ...spam, id: 485 })).ok, true);
+  }
+  // A press Messenger ignored left its screen as it was: that one failed, and the next try may press it.
+  const deaf = Object.assign(openPage(), { steps: STEPS, ignoresSubmit: true });
+  assert.match((await deaf.apply(spam, 60000)).error, /didn't make the change/);
+  deaf.ignoresSubmit = false;
+  assert.deepEqual([(await deaf.apply(spam, 60000)).ok, submits(deaf)], [true, 2]);
+  // Done, its reply lost: the same action again presses nothing.
+  assert.deepEqual([(await deaf.apply(spam)).ok, submits(deaf)], [true, 2]);
+  // A notice outside the dialog counts too; one that was there before, or a message in the chat, doesn't.
+  for (const [role, early, ok] of [["status", false, true], ["status", true, false], ["article", false, false]]) {
+    const page = Object.assign(openPage(), { steps: report() });
+    const say = () => page.body.add(new Node("div", { role }, ["Thank you, we received your report"]));
+    if (early) say(); else page.later(1500, say);
+    assert.equal((await page.apply(spam, 60000)).ok, ok, role + early);
+  }
+});
+
+test("report spam: with Bento's record out of reach nothing is submitted (a2923)", async () => {
+  for (const what of ["get", "set"]) {
+    const page = Object.assign(openPage(), { steps: STEPS });
+    page.broken[what] = true;
+    const outcome = await page.apply({ action: "spam" });
+    assert.deepEqual([outcome.ok, page.pressed.includes("Submit")], [false, false], what);
+    assert.match(outcome.error, /not pressed/);
+    assert.equal(page.body.querySelector('[role="dialog"]'), null);
+  }
 });
 
 // Two bubbles in the open chat, each with Messenger's own Reply and "React with an emoji" on it. The reaction menu

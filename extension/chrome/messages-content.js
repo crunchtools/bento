@@ -2092,6 +2092,22 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   var LIST_LOADING_SEL = "mws-conversations-list mat-progress-spinner,mws-conversations-list mat-spinner,mws-conversations-list [role='progressbar']";
   var LIST_NOT_SEARCHED = "Bento couldn't look through all of Google Messages' list";
 
+  // How far a hunt that ran out of time had got, so the next one for that conversation goes on from there. Starting
+  // over, a list longer than one hunt can cover was never looked through, however often it was asked for. The list is
+  // newest first, so since then a conversation can only have gone up, by a new text: the next hunt looks at the top,
+  // down to rows that haven't changed, before it goes on from that place (a2923).
+  var HUNT_KEEP_MS = 2 * 60 * 60 * 1000; // longer than the server goes on asking for one action
+  var HUNT_KEEP_MAX = 20;
+  var HUNT_STANDING = 3;    // this many rows unchanged since: what is below them hasn't moved either
+  var HUNT_EDGE = 10;       // the last rows looked at, any one of which shows the next hunt it is back at its place
+  var hunts = new Map();    // cid -> {at, top, edge, seen}: ``seen`` is conversation -> hash of its latest line then
+
+  function keptHunt(cid) {
+    var kept = hunts.get(cid);
+    hunts.delete(cid); // back in only when this one doesn't finish either
+    return kept && Date.now() - kept.at < HUNT_KEEP_MS ? kept : null;
+  }
+
   // Scroll the list from its top to its end until ``cid`` is drawn. Resolves "found", "end" when the whole list was
   // looked through without it, "unsure" when that can't be said (out of time, no rows at all, or Chrome wasn't drawing
   // the tab), or "stopped" as soon as ``stop`` says so. Only "end" may be taken for "it isn't there" (a2916).
@@ -2099,13 +2115,19 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
   // never the row count. Chrome draws nothing in a hidden or covered tab, and then the list doesn't grow, and can look
   // too short to scroll at all: the worker has it drawn meanwhile, and the scrolling element is looked up at each step.
   // It opens nothing. The list stays where the row was found, since the proof needs the row; putListBack undoes that.
+  // One that is "unsure" or "stopped" leaves its place for the next (see hunts).
   function huntRow(cid, stop) {
-    if (rowFor(cid)) return Promise.resolve("found");
+    if (rowFor(cid)) { hunts.delete(cid); return Promise.resolve("found"); }
     var until = Date.now() + HUNT_MAX_MS;
-    var seen = Object.create(null);
+    var kept = keptHunt(cid);
+    var seen = kept ? kept.seen : new Map(); // every conversation looked at, by this hunt and those before it
+    var place = kept ? kept.top : 0;         // how far down that reaches,
+    var edge = kept ? kept.edge : [];        // and the lowest of them
+    var here = new Set();                    // those this hunt has drawn on its way down
+    var above = new Set();                   // those at the top, until all that went up have been looked at
     var stale = 0;
-    function unseen() {
-      return drawnConvs().filter(function (c) { return c.cid && !seen[c.cid]; });
+    function unseen(by) {
+      return drawnConvs().filter(function (c) { return c.cid && !by.has(c.cid); });
     }
     function scrollTo(next) {
       var el = listScrollEl();
@@ -2114,27 +2136,79 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
       el.scrollTop = next(el);
       el.dispatchEvent(new Event("scroll"));
     }
+    function screenful(el) { return Math.max((el.clientHeight || 0) - 40, 120); }
+    function down(el) { return (el.scrollTop || 0) + screenful(el); }
+    function standsAt() { return (listScrollEl() || {}).scrollTop || 0; }
+    function cutShort() {
+      return rowFor(cid) ? "found" : stop && stop() ? "stopped" : Date.now() > until ? "unsure" : "";
+    }
+    // Whether a row still says what it said when it was looked at. A pinned one stays at the top anyway.
+    function unchanged(c) {
+      return seen.has(c.cid) && seen.get(c.cid) === c.latest && !itemPinned(itemForConv(c.cid));
+    }
+    function fromTop() {
+      var cut = cutShort();
+      if (cut) return cut;
+      var rows = drawnConvs();
+      var at = standsAt();
+      rows.forEach(function (c) { if (c.cid) above.add(c.cid); });
+      if (rows.filter(function (c) { return unchanged(c); }).length < HUNT_STANDING && at < place) {
+        scrollTo(down);
+        if (standsAt() > at) {
+          return waitFor(function () { return rowFor(cid) || unseen(above).length; }, HUNT_STEP_MS).then(fromTop);
+        }
+      }
+      scrollTo(function () { return place; });
+      return rejoin();
+    }
+    // Go on only from a row looked at before, or what lies between is never looked at. Rows above have come or gone, so
+    // that place may now be past the last one: back up until one shows. The top's own rows can still be on the page
+    // just after the jump, and say nothing about where it stands.
+    function rejoin() {
+      return waitFor(function () {
+        return cutShort() || drawnConvs().some(function (c) {
+          return (edge.indexOf(c.cid) >= 0 || !above.has(c.cid)) && unchanged(c);
+        });
+      }, HUNT_STEP_MS).then(function (back) {
+        var cut = cutShort();
+        if (cut) return cut;
+        if (back || !standsAt()) return step();
+        scrollTo(function (el) { return (el.scrollTop || 0) - screenful(el); });
+        place = standsAt();
+        return rejoin();
+      });
+    }
     function step() {
       if (rowFor(cid)) return "found";
       if (stop && stop()) return "stopped";
-      var fresh = unseen();
-      fresh.forEach(function (c) { seen[c.cid] = true; });
+      var fresh = unseen(here);
+      fresh.forEach(function (c) {
+        here.add(c.cid);
+        if (!seen.has(c.cid)) seen.set(c.cid, c.latest);
+      });
+      edge = edge.concat(fresh.map(function (c) { return c.cid; })).slice(-HUNT_EDGE);
+      place = standsAt();
       // A list still fetching older ones from his phone hasn't ended, however long that takes.
       stale = fresh.length || q(document, LIST_LOADING_SEL) ? 0 : stale + 1;
-      if (stale >= HUNT_END_STALE) {
-        var el = listScrollEl();
-        var bottom = !el || (el.scrollTop || 0) + (el.clientHeight || 0) >= (el.scrollHeight || 0) - LIST_SCROLL_TOP_SLOP;
-        return drawnConvs().length && bottom ? "end" : "unsure"; // a list gone from the page says nothing
-      }
+      var el = listScrollEl();
+      var bottom = !el || (el.scrollTop || 0) + (el.clientHeight || 0) >= (el.scrollHeight || 0) - LIST_SCROLL_TOP_SLOP;
+      // Short of the bottom, nothing new only means that these rows were on the page already: go on down (a2923).
+      // And a list gone from the page says nothing.
+      if (stale >= HUNT_END_STALE && bottom) return drawnConvs().length ? "end" : "unsure";
       if (Date.now() > until) return "unsure";
-      scrollTo(function (el) { return (el.scrollTop || 0) + Math.max((el.clientHeight || 0) - 40, 120); });
-      return waitFor(function () { return rowFor(cid) || unseen().length; }, HUNT_STEP_MS).then(step);
+      scrollTo(down);
+      return waitFor(function () { return rowFor(cid) || unseen(here).length; }, HUNT_STEP_MS).then(step);
     }
     return whileDrawn(function () {
       scrollTo(function () { return 0; });
-      return wait(MESSAGES_SETTLE_MS).then(step);
+      return wait(MESSAGES_SETTLE_MS).then(kept ? fromTop : step);
     }).then(function (r) {
-      return r.found === "end" && !r.drawn ? "unsure" : r.found;
+      var how = r.found === "end" && !r.drawn ? "unsure" : r.found;
+      if ((how === "unsure" || how === "stopped") && place) {
+        hunts.set(cid, { at: Date.now(), top: place, edge: edge, seen: seen });
+        if (hunts.size > HUNT_KEEP_MAX) hunts.delete(hunts.keys().next().value);
+      }
+      return how;
     });
   }
 

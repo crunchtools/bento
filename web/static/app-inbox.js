@@ -635,6 +635,7 @@
       now: function () { return Date.now(); },
       intervalMs: 1500,
       deadlineMs: 90000,
+      runningMs: 240000, // past the worker's own 2 minutes of asking a busy tab, and the searches ahead of it
     });
   }
 
@@ -685,6 +686,11 @@
       } else if (row.state === "unreachable") {
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label", "Couldn't reach " + row.label));
+      } else if (row.state === "unasked") { // a busy tab the worker gave up on: it never ran (a2923)
+        r.appendChild(el("span", "bento-search-strip__dot"));
+        r.appendChild(el("span", "bento-search-strip__label",
+          "Couldn't ask " + row.label + ": it was busy. Search again in a minute."
+          + (row.found > 0 ? " · " + row.found + " found" : "")));
       } else { // done: a settled marker and, when it found older hits, how many it folded in
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label",
@@ -692,9 +698,12 @@
       }
       strip.appendChild(r);
     });
-    // Clear end state: the platform search settled and added nothing older beyond the stored hits.
+    // Clear end state: the platform search settled and added nothing older beyond the stored hits. Only say
+    // it when EVERY source actually ran and reported done -- with a source unasked or unreachable Bento
+    // can't claim there are no older matches, it simply doesn't know (a2923).
     const totalFound = searchStripRows.reduce(function (n, row) { return n + (row.found || 0); }, 0);
-    if (searchStripMeta.done && totalFound === 0) {
+    const allRan = searchStripRows.every(function (row) { return row.state === "done"; });
+    if (searchStripMeta.done && allRan && totalFound === 0) {
       strip.appendChild(el("div", "bento-search-strip__end", "No older matches."));
     }
     return strip;
@@ -732,6 +741,9 @@
   function applyCurrentView() {
     renderCurrentView();
     syncListHash();
+    // Fresh list data just landed; re-sync an open label picker's ticks against it (a2923). A no-op when the
+    // picker is hidden (the common case), so this costs nothing until one is open over the list.
+    refreshPickerTicks();
   }
 
   function renderCurrentView() {

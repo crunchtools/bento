@@ -51,9 +51,16 @@ function pickerPage(postImpl) {
     loadFolders() {},
     loadThreads() {},
     console: { warn() {}, error() {} },
-    postJSON(url, body) {
+    // The label writes go through postKept now (keepalive, a2923), which calls fetch; stub fetch so the real
+    // postKept runs. It JSON-stringifies the body, so parse it back and record the same { url, body } object
+    // the assertions already read -- nothing weakened, just the honest new transport.
+    fetch(url, opts) {
+      const body = JSON.parse(opts.body);
       posts.push({ url, body });
-      return Promise.resolve(postImpl ? postImpl(url, body) : { label_ids: [], message_labels: {} });
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve(postImpl ? postImpl(url, body) : { label_ids: [], message_labels: {} }),
+      });
     },
   };
   const ctx = vm.createContext(sandbox);

@@ -963,12 +963,24 @@ function bentoMsgrActionControl(action) {
   if (action === "delete") return { label: /^\s*delete chat\s*$/i, exclude: null, code: 4, confirm: /^\s*delete( chat)?\s*$/i };
   // Spam is a REPORT, offered only on an end-to-end-encrypted chat (the server refuses it on any other
   // thread, so this control is only ever handed an e2ee conversation). Its live flow walks three dialogs:
-  // "Other" (reason), then "Spam", then the "Submit"/"Report" confirmation. dry-run stops at the "Report"
-  // menu item, so the chain is never sent to Messenger until Scott runs it live with Prime watching.
+  // "Other" (reason), then "Spam", then the "Submit"/"Report" confirmation, which is ``submit``: only Messenger's own
+  // word after that one is a report (a2923). dry-run stops at the "Report" menu item, so the chain is never sent to
+  // Messenger until Scott runs it live with Prime watching.
   if (action === "spam") {
-    return { label: /^\s*report\b/i, exclude: /unreport/i, code: 5, steps: [/^\s*other\b/i, /^\s*spam\b/i, /^\s*(submit|report)\b/i] };
+    return { label: /^\s*report\b/i, exclude: /unreport/i, code: 5, steps: [/^\s*other\b/i, /^\s*spam\b/i], submit: /^\s*(submit|report)\b/i };
   }
   return null;
+}
+
+// Whether ``words``, from a dialog or a notice that came up once a report was submitted, say Messenger has it. What
+// Messenger shows there has not been seen live, so any of the usual ways to put it counts, and none that also says it
+// went wrong, or is only about to happen (a2923).
+function bentoMsgrReportTaken(words) {
+  var said = String(words || "").replace(/\u2019/g, "'");
+  if (/\b(couldn't|could not|can't|cannot|unable|wasn't|weren't|not (sent|submitted|received)|try again|went wrong|failed|error)\b/i.test(said)
+    || /\b(will|to) be (sent|submitted|received|reported)\b/i.test(said)) return false;
+  return /\b(thanks|thank you)\b/i.test(said) || /\breport(ed)?\b.*\b(sent|submitted|received)\b/i.test(said)
+    || /\b(sent|submitted|received)\b.*\b(report|review)\b/i.test(said) || /\byou('ve| have)? reported\b/i.test(said);
 }
 
 // The six quick reactions Messenger's "Messages reactions" menu offers, in the order they render. Each is
@@ -1977,6 +1989,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   var ARCHIVED_FIND_TICKS = 100;  // look for a row on /archived/ for up to ~20s (x BACKFILL_SETTLE_MS)
   var ARCHIVED_TOP_TICKS = 5;     // the same for ~1s, scrolled up, is its top
   var ARCHIVED_STILL_TICKS = 20;  // a list that draws nothing new for ~4s, scrolled to its last row, has ended
+  var ARCHIVED_EMPTY_TICKS = 50;  // drawn with no rows and nothing loading for the last ~10s of that look: it came up empty
+  var ARCHIVED_EMPTY_LOOKS = 3;   // that many looks in a row, each on a list opened anew, and there is nothing archived
+  var ARCHIVED_EMPTY_KEY = "bentoMsgrArchiveEmpty"; // cid -> {looks, at}: those so far, for a delete
+  var ARCHIVED_EMPTY_MS = 60 * 60 * 1000;           // looks further apart than this don't add up
   var MOVED_GONE_TRIES = 125;     // ~10s (x APPLY_MENU_SETTLE_MS) for an archived or unarchived row to leave its list for good
   var MOVED_SAVED_TRIES = 63;     // Messenger drops the row before saving: leaving the page within ~5s undoes it
   var ARCHIVE_CONFIRM_TRIES = 15; // re-read a row's menu this many times for its "Archive chat" -> "Unarchive chat" flip (a2884)
@@ -2504,14 +2520,17 @@ function bentoMsgrReactionItem(menu, emoji) {
   }
   // Go to /archived/ (if not already there) and scroll ITS list until this conversation's row appears. Resolves
   // {row}, or {missing: true} once the whole list has loaded without it, or {} when that can't be told yet: the
-  // grid is drawn seconds before its rows, so an empty list is still a loading one unless it says it has none.
+  // grid is drawn seconds before its rows, so an empty list is still a loading one unless it says it has none. One
+  // that never says so, yet stays empty to the end with nothing loading, is {empty: true}: see emptyArchive (a2923).
   // Messenger's lists move only when a real row is scrolled into view (a2795 B05). The list may stand anywhere, so it
   // is taken to its top first: only a look from there to the end says a chat is missing (a2916).
   function waitArchivedRow(cid) {
     if (location.pathname.indexOf("/archived") !== 0) navTo("/archived/");
     return new Promise(function (resolve) {
-      var ticks = 0, still = 0, seen = Object.create(null), climbing = true;
+      var ticks = 0, still = 0, empty = 0, seen = Object.create(null), climbing = true;
       (function reach() {
+        empty = location.pathname.indexOf("/archived") === 0 && archivedGrid() && !archivedRows().length
+          && !q(archivedGrid(), '[data-visualcompletion="loading-state"]') ? empty + 1 : 0;
         if (archivedViewReady()) {
           var a = archivedRowAnchor(cid);
           if (a) { resolve({ row: a }); return; }
@@ -2533,10 +2552,38 @@ function bentoMsgrReactionItem(menu, emoji) {
           var next = rows[climbing ? 0 : rows.length - 1];
           if (next && next.scrollIntoView) next.scrollIntoView({ block: climbing ? "start" : "end" });
         }
-        if (++ticks >= ARCHIVED_FIND_TICKS) { resolve({}); return; }
+        if (++ticks >= ARCHIVED_FIND_TICKS) { resolve(empty >= ARCHIVED_EMPTY_TICKS ? { empty: true } : {}); return; }
         bgTick(BACKFILL_SETTLE_MS).then(reach);
       })();
     });
+  }
+  // One more look for ``cid`` found the archived list empty without a word. Whether that settles it: one such list may
+  // only have been slow, so it takes ARCHIVED_EMPTY_LOOKS of them, and the tab leaves the list between two. Held for
+  // good instead, the delete gave up after an hour and the chat came back (a2923).
+  // Counted in the extension's storage, as the deletes are: the next look may be in another Messenger tab.
+  function emptyArchive(cid) {
+    return emptyLooks().then(function (all) {
+      var looks = (all[cid] && Date.now() - all[cid].at < ARCHIVED_EMPTY_MS ? all[cid].looks : 0) + 1;
+      if (looks < ARCHIVED_EMPTY_LOOKS) all[cid] = { looks: looks, at: Date.now() };
+      else delete all[cid];
+      return keepEmptyLooks(all).then(function () { return looks >= ARCHIVED_EMPTY_LOOKS; });
+    }).catch(function (e) { void e; return false; }); // no storage: then it is never settled this way
+  }
+  function forgetEmptyArchive(cid) {
+    return emptyLooks().then(function (all) {
+      if (!(cid in all)) return undefined;
+      delete all[cid];
+      return keepEmptyLooks(all);
+    }).catch(function (e) { void e; });
+  }
+  function emptyLooks() {
+    return Promise.resolve().then(function () { return chrome.storage.local.get(ARCHIVED_EMPTY_KEY); })
+      .then(function (kept) { return kept[ARCHIVED_EMPTY_KEY] || {}; });
+  }
+  function keepEmptyLooks(all) {
+    var kept = {};
+    kept[ARCHIVED_EMPTY_KEY] = all;
+    return chrome.storage.local.set(kept);
   }
   // Resolve true once a conversation's row has left its list and stayed away long enough for Messenger to have
   // saved the move, null if that hasn't happened by the cap. ``listed`` says whether the row is there.
@@ -2881,7 +2928,8 @@ function bentoMsgrReactionItem(menu, emoji) {
   var NEW_CHAT_OPEN_WAIT_MS = 6000;  // for the picked person's chat to be drawn
   var MENU_POLL_TRIES = 25;        // ~2s for a row's menu or its dialog; the live menu takes about 150ms
   var DELETE_VERIFY_TRIES = 100;   // ~8s for a deleted chat to leave the list
-  var DELETE_MARKS_KEY = "bentoMsgrDeletes"; // delete action id -> "clicked" or "gone", across reloads and tabs
+  var REPORT_TAKEN_TRIES = 100;    // ~8s for Messenger to say it has a spam report
+  var DELETE_MARKS_KEY = "bentoMsgrDeletes"; // delete or report action id -> "clicked" or "gone", across reloads and tabs
   var DELETE_MARKS_MAX = 20;
   var DIALOG_STEP_TRIES = 6;       // M21: poll ~6 x APPLY_MENU_SETTLE_MS for a mute step's control to render
 
@@ -2938,7 +2986,14 @@ function bentoMsgrReactionItem(menu, emoji) {
     return found;
   }
 
-  // Click a SEQUENCE of dialog buttons in order (the "Report spam" flow's Other -> Spam -> Submit),
+  // Close a dialog by its own Close/Cancel (synthetic Escape does NOT dismiss the Mute dialog -- a2795 M21), else fall
+  // back to Escape for a plain menu.
+  function dismissDialog(container) {
+    var closeBtn = container ? dialogStepTarget(container, /^\s*(close|cancel)\s*$/i) : null;
+    if (!(closeBtn && realClick(closeBtn))) closeMenu();
+  }
+
+  // Click a SEQUENCE of dialog buttons in order (the "Report spam" flow's Other -> Spam, before submitReport),
   // each in the current [role=dialog] after a settle, resolving 0 once all land or 6 the moment one is
   // missing (the flow changed shape -- stop rather than click a wrong button). Only ever reached with
   // dry_run off, so every click here is a real, Scott-initiated outbound report.
@@ -2959,10 +3014,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       var btn = container ? dialogStepTarget(container, steps[i]) : null;
       if (btn && realClick(btn)) { walkDialogSteps(steps, i + 1, resolve); return; }
       if (++tries >= DIALOG_STEP_TRIES) {
-        // Dismiss the dialog so a failed walk doesn't strand it open: click its own Close/Cancel (synthetic
-        // Escape does NOT dismiss the Mute dialog -- a2795 M21), else fall back to Escape for a plain menu.
-        var closeBtn = container ? dialogStepTarget(container, /^\s*(close|cancel)\s*$/i) : null;
-        if (!(closeBtn && realClick(closeBtn))) closeMenu();
+        dismissDialog(container); // a failed walk doesn't strand it open
         resolve(6);
         return;
       }
@@ -3011,10 +3063,11 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
-  // What became of each delete, by action id: "clicked" once its confirm button was pressed, "gone" once the chat
-  // was seen to have left the list. The reply can be lost to a timeout or a reload after Messenger has acted, and
-  // the same action then comes round again. Kept in the extension's storage: Messenger clears its own page's on
-  // load. Both reject when that storage can't be reached, and then nothing may be pressed.
+  // What became of each delete and spam report, by action id: "clicked" once its last button was pressed, "gone" once
+  // the chat was seen to have left the list, or Messenger said it had the report. The reply can be lost to a timeout or
+  // a reload after Messenger has acted, and the same action then comes round again. Kept in the extension's storage:
+  // Messenger clears its own page's on load. Both reject when that storage can't be reached, and then nothing may be
+  // pressed.
   function deleteMarks() {
     return Promise.resolve().then(function () { return chrome.storage.local.get(DELETE_MARKS_KEY); })
       .then(function (kept) { return kept[DELETE_MARKS_KEY] || {}; });
@@ -3059,8 +3112,7 @@ function bentoMsgrReactionItem(menu, emoji) {
       return dialog && dialogStepTarget(dialog, control.confirm);
     }, MENU_POLL_TRIES).then(function (btn) {
       function leave(code) {
-        var cancel = dialogStepTarget(dialog, /^\s*(cancel|close)\s*$/i);
-        if (!(cancel && realClick(cancel))) closeMenu();
+        dismissDialog(dialog);
         return code;
       }
       if (!btn) return leave(6);
@@ -3072,12 +3124,60 @@ function bentoMsgrReactionItem(menu, emoji) {
     });
   }
 
+  // Press a report's last button and wait for Messenger to say it has the report: 0 only then. The button or its dialog
+  // going away is no proof: without a word it is 17, and the "clicked" mark keeps the next try from reporting twice. A
+  // screen that hasn't changed at all ignored the press: 12, and the next try may press it again (a2923).
+  function submitReport(control, id) {
+    // What the page says now, piece by piece: dialogs and notices only, never the conversation.
+    function notices() {
+      var pieces = [];
+      (function read(nodes) {
+        Array.prototype.forEach.call(nodes, function (node) {
+          if (node.childNodes && node.childNodes.length) read(node.childNodes);
+          else if (node.textContent) pieces.push(node.textContent);
+        });
+      })(document.querySelectorAll('[role="dialog"],[role="alert"],[role="status"]'));
+      return pieces;
+    }
+    function button() {
+      var dialog = q(document, '[role="dialog"]');
+      return dialog && dialogStepTarget(dialog, control.submit);
+    }
+    function leave(code) {
+      var dialog = q(document, '[role="dialog"]');
+      if (dialog) dismissDialog(dialog);
+      return code;
+    }
+    // Nothing came of the press, so the next try may make it. Left marked if that can't be written: then it won't.
+    function notPressed(code) {
+      return markDelete(id, "").catch(function (e) { void e; }).then(function () { return leave(code); });
+    }
+    return bgTick(APPLY_MENU_SETTLE_MS).then(function () { return pollFor(button, DIALOG_STEP_TRIES); }).then(function (found) {
+      if (!found) return leave(6);
+      // Marked first, as a delete is: a press whose outcome is never seen must not be repeated blind.
+      return markDelete(id, "clicked").then(function () {
+        var before = notices();
+        var press = button();
+        if (!press || !realClick(press)) return notPressed(6);
+        return pollFor(function () {
+          // Only what wasn't there before the press: a line the dialog keeps on its next screen is no answer to it.
+          return bentoMsgrReportTaken(notices().filter(function (said) { return before.indexOf(said) < 0; }).join(" "));
+        }, REPORT_TAKEN_TRIES).then(function (taken) {
+          if (taken) return deleteDone(id).then(leave);
+          if (!button() || notices().join("\n") !== before.join("\n")) return leave(17);
+          return notPressed(12);
+        });
+      }, function () { return leave(11); });
+    });
+  }
+
   // A delete whose chat has no Chats-list row: it may be archived, not gone. Settle it on /archived/ -- going there
   // is a page load, so the first call dies and the worker hands the delete back to the fresh script here (the
   // archived-nav marker, carrying this cid, lets the apply listener run it with no Chats list and routes it back).
   // Absent from the loaded archived list too => gone from both => done; still on it => delete it from its archived
   // row's menu ("Unarchive chat"/"Delete chat", realClick), keeping the "clicked"/"gone" mark so a confirm is never
-  // pressed twice. waitArchivedRow {} (can't tell yet, its rows come seconds after its grid) holds (3), never settles.
+  // pressed twice. waitArchivedRow {} (can't tell yet, its rows come seconds after its grid) holds (3), never settles;
+  // {empty} holds too (15), and settles (16, saying what was seen) only once emptyArchive says so.
   function driveArchivedDelete(act, control, mark) {
     var cid = act.messenger_thread_id;
     if (location.pathname.indexOf("/archived") !== 0) {
@@ -3087,6 +3187,13 @@ function bentoMsgrReactionItem(menu, emoji) {
       setArchivedNav(cid);
     }
     return waitArchivedRow(cid).then(function (found) {
+      if (found.empty) {
+        return emptyArchive(cid).then(function (settled) {
+          if (!settled) return 15;
+          return act.dry_run ? 0 : deleteDone(act.id).then(function () { return mark ? 0 : 16; }); // ``mark``: it was deleted
+        });
+      }
+      forgetEmptyArchive(cid);
       if (found.missing) return act.dry_run ? 0 : deleteDone(act.id);
       var row = found.row && found.row.closest ? found.row.closest('[role="row"]') : null;
       if (!row) return 3;
@@ -3186,9 +3293,10 @@ function bentoMsgrReactionItem(menu, emoji) {
   // one of ACTION_ERRORS. Opens the row's menu, label-checks the item, then clicks it (and, for a gated control,
   // its dialog) -- or, on dry_run, finds and verifies it but never clicks. Never opens the chat.
   function driveRowAction(act, control) {
-    if (!control.confirm) return driveRow(act, control, "");
+    if (!control.confirm && !control.submit) return driveRow(act, control, "");
     return deleteMarks().then(function (marks) {
       if (marks[act.id] === "gone") return 0; // its reply was lost, not its work
+      if (control.submit) return marks[act.id] ? 17 : driveRow(act, control, ""); // submitted before: never twice
       // This tab is on /archived/ for THIS chat (the marker): carry on the archived-copy check/delete the fresh
       // script here was handed. A fresh delete (no matching marker) still goes through the Chats list first.
       if (location.pathname.indexOf("/archived") === 0 && archivedNavPending() && archivedNavCid() === act.messenger_thread_id) {
@@ -3217,7 +3325,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         if (!clickControl(menu.item)) { closeMenu(); return 8; }
         if (control.steps) {
           return new Promise(function (resolve) { walkDialogSteps(control.steps, 0, resolve); }).then(function (code) {
-            return code || !control.already ? code : awaitFlipped(cid, control); // a report leaves nothing to read back
+            return code || (control.submit ? submitReport(control, act.id) : awaitFlipped(cid, control));
           });
         }
         if (act.action === "archive") return awaitArchived(cid, wasUnread);
@@ -3239,10 +3347,13 @@ function bentoMsgrReactionItem(menu, emoji) {
     8: "the menu item could not be clicked",
     9: "clicked, but the chat is still in Messenger's list",
     10: "another Messenger dialog is open",
-    11: "not pressed: Bento's record of earlier deletes could not be reached",
+    11: "not pressed: Bento's record of earlier deletes and reports could not be reached",
     12: "clicked, but Messenger didn't make the change",
     14: "not applied at source: the chat is archived or gone there, with no read mark to clear",
     13: "waiting until you're not using the Messenger tab, to check its archived chats",
+    15: "waiting: Messenger's archived list came up empty, and Bento looks again to be sure",
+    16: "not applied at source: the chat is not in Messenger's list, and its archived list came up empty " + ARCHIVED_EMPTY_LOOKS + " times",
+    17: "submitted, but Messenger didn't say it has the report; check the chat in Messenger",
   };
 
   // The worker hands this tab a batch of queued Messenger actions via BENTO_APPLY_ACTIONS; each names a
@@ -3283,15 +3394,17 @@ function bentoMsgrReactionItem(menu, emoji) {
           ? driveUnarchive(act.messenger_thread_id, control, !!act.dry_run)
           : driveRowAction(act, control);
         return drive.then(function (result) {
-          var ok = result === 0 || result === 1 || result === 14; // a dry-run that FOUND the control counts as handled
+          var settled = result === 14 || result === 16; // over, with nothing changed there, and it says so
+          var ok = result === 0 || result === 1 || settled; // a dry-run that FOUND the control counts as handled
           // Hold+retry ONLY for a target that is not there to act on yet (3: the virtualized row, or the archived
-          // list still loading; 10: a dialog of Scott's in the way; 13: he is using the tab). Anything else is a real actuation failure --
+          // list still loading; 10: a dialog of Scott's in the way; 13: he is using the tab; 15: an archived list that
+          // came up empty). Anything else is a real actuation failure --
           // let it take the 3-strike complete path and fail fast with a clear reason, even on a dry-run, rather
           // than holding ~20x behind a false "tab wasn't ready" (a2795, Prime QA).
-          var retry = result === 3 || result === 10 || result === 13;
+          var retry = result === 3 || result === 10 || result === 13 || result === 15;
           var err = result === 3 && act.action === "unarchive" ? "couldn't reach the archived list"
             : (ACTION_ERRORS[result] || "messenger control not actuated") + ": " + act.action;
-          report(result, ok, retry, result === 14 ? ACTION_ERRORS[14] : ok ? "" : err);
+          report(result, ok, retry, settled ? ACTION_ERRORS[result] : ok ? "" : err);
         });
       });
     }, Promise.resolve()); }).then(function () {
@@ -4054,6 +4167,7 @@ if (typeof module !== "undefined" && module.exports) {
     listWalk: bentoMsgrListWalk,
     backfill: bentoMsgrBackfill,
     actionControl: bentoMsgrActionControl,
+    reportTaken: bentoMsgrReportTaken,
     reactionItem: bentoMsgrReactionItem,
     parseReactions: bentoMsgrParseReactions,
     reactionSig: bentoMsgrReactionSig,

@@ -51,20 +51,24 @@ async function openPage(convs, { focused = false, account = "On", stores = () =>
   page.leave = () => { page.at = "new"; page.drawn = page.selected = ""; changed(); };
   // A list that draws three conversations at a time (page.windowed), from where it is scrolled to, and only while Chrome
   // draws the window: covered, scrolling it does nothing until the worker has it drawn.
-  const list = { top: 0, clientHeight: 300, get scrollHeight() { return page.undrawn === undefined ? convs.length * 100 : 300; }, dispatchEvent: () => undefined,
+  const list = { top: 0, clientHeight: 300, get scrollHeight() { return page.undrawn === undefined ? Math.min(convs.length, page.loaded || Infinity) * 100 : 300; }, dispatchEvent: () => undefined,
     get scrollTop() { return list.top; },
     set scrollTop(top) { list.top = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
-      later(60, () => { if (!page.covered || page.helped) page.from = list.top / 100; }); if (page.onScroll) page.onScroll(); } };
+      later(page.slowMs || 60, () => { if (!page.covered || page.helped) page.from = list.top / 100; }); if (page.onScroll) page.onScroll();
+      if (page.loaded && list.top + list.clientHeight >= list.scrollHeight) later(700, () => { page.loaded += 10; }); } };
   page.list = list;
   page.from = 0;
   page.draws = [];
   const inList = () => (page.noList ? [] : convs).filter((c) => !c.unlisted).filter((_, i) => !page.windowed || (i >= Math.floor(page.from) && i < page.from + 3))
     // A tab Chrome has never drawn (page.undrawn): this many rows, too few to scroll, until the worker has it drawn.
-    .slice(0, page.undrawn);
+    .slice(0, page.undrawn)
+    // One that keeps every row it has loaded on the page, and loads ten more at its bottom (page.loaded: how many so far).
+    .slice(0, page.loaded);
   const rows = () => inList().map((c) => {
     const item = node({}, { "[data-e2e-conversation-name]": [node({}, null, c.name)], "mws-conversation-snippet": [node({}, null, c.last)],
-      "mws-group-avatar": c.group ? [node({})] : [] });
-    if (page.windowed) item.parentElement = list;
+      "mws-group-avatar": c.group ? [node({})] : [],
+      "[data-e2e-is-pinned]": c.pinned ? [node({ "data-e2e-is-pinned": "true" })] : [] });
+    if (page.windowed || page.loaded) item.parentElement = list;
     // Read live: the list can give a row it has already drawn to another conversation.
     const link = node({ get "data-e2e-conversation"() { return c.attrId || c.cid; }, get href() { return "/web/conversations/" + c.cid; },
       get "data-e2e-is-unread"() { return String(!!c.unread); } });
@@ -1259,6 +1263,70 @@ test("a list that leaves the page, or is drawn only at the last moment, is never
     const result = await page.apply({ action: "archive", messages_thread_id: "k10" });
     assert.deepEqual([result.ok, result.retry, page.acted], [false, true, undefined]);
   }
+});
+
+// A list too long for one search: each conversation takes a while to be drawn. ``n`` of them.
+const longList = async (n) => {
+  const convs = Array.from({ length: n }, (_, i) => ({ cid: "k" + i, name: "Person " + i, last: "hi b" + i, ids: ["b" + i] }));
+  const page = Object.assign(await openPage(convs), { windowed: true, rowControls: "menu", slowMs: 900 });
+  return { page, convs, archive: (cid) => page.apply({ action: "archive", messages_thread_id: cid }) };
+};
+const NOT_YET = /^waiting: Bento couldn't look through all/;
+
+test("a search of a very long list goes on where the last one ran out of time, and reaches its end (a2923)", async () => {
+  const { page, convs, archive } = await longList(300);
+  const tries = async (cid) => {
+    for (let n = 1; n < 20; n++) {
+      const result = await archive(cid);
+      if (!result.retry) return [n, result];
+      assert.match(result.error, NOT_YET);
+      assert.equal(page.list.top, 0, "the list goes back between two searches");
+    }
+    return [20, {}];
+  };
+  const [far, found] = await tries("k290");
+  assert.deepEqual([far > 1 && far < 12, found.ok, convs[290].unlisted], [true, true, true]);
+  // One that isn't there at all is only said to be gone after the whole list, in as many goes.
+  const [end, gone] = await tries("gone");
+  assert.deepEqual([end > 1 && end < 12, gone.ok, gone.noop], [true, true, true]);
+});
+
+test("a list that keeps all its rows on the page is searched past those, however many are there already (a2923)", async () => {
+  const { page, archive } = await longList(300);
+  Object.assign(page, { windowed: false, loaded: 150 });
+  let result = await archive("k290");
+  for (let n = 0; n < 12 && result.retry; n++) result = await archive("k290");
+  assert.deepEqual([result.ok, !!result.noop, page.acted], [true, false, ["archive k290"]]);
+  result = await archive("gone");
+  for (let n = 0; n < 12 && result.retry; n++) result = await archive("gone");
+  assert.deepEqual([result.ok, result.noop], [true, true]);
+});
+
+test("a conversation a new text brings to the top between two searches is found there (a2923)", async () => {
+  const { page, convs, archive } = await longList(300);
+  assert.match((await archive("k280")).error, NOT_YET);
+  // Ten others get a text after it does, so it stands out of sight of the very top.
+  const up = (i) => { const [c] = convs.splice(convs.findIndex((one) => one.cid === "k" + i), 1); c.last = "new " + i; convs.unshift(c); };
+  [280, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].forEach(up);
+  assert.deepEqual([(await archive("k280")).ok, page.acted], [true, ["archive k280"]]);
+});
+
+test("a pinned conversation at the top is no sign that nothing above it moved (a2923)", async () => {
+  const { page, convs, archive } = await longList(300);
+  [0, 1, 2].forEach((i) => { convs[i].pinned = true; });
+  assert.match((await archive("k280")).error, NOT_YET);
+  const [c] = convs.splice(280, 1);
+  convs.splice(3, 0, Object.assign(c, { last: "new" }));
+  assert.deepEqual([(await archive("k280")).ok, page.acted], [true, ["archive k280"]]);
+});
+
+test("conversations that leave the list between two searches hide none of the rest from the next (a2923)", async () => {
+  const { page, convs, archive } = await longList(300);
+  assert.match((await archive("k160")).error, NOT_YET);
+  convs.splice(5, 60); // the place it had got to is now far past where it stopped looking
+  let result = await archive("k160");
+  for (let n = 0; n < 10 && result.retry; n++) result = await archive("k160");
+  assert.deepEqual([result.ok, !!result.noop, page.acted], [true, false, ["archive k160"]]);
 });
 
 test("a phrase search and an action never share the list (a2916)", async () => {

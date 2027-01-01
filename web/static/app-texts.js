@@ -129,6 +129,7 @@
           if (!currentThread || currentThread.thread_id !== tid) return;
           currentThread = fresh;
           setViewMode(viewMode); // keeps the scroll position and the open cards
+          refreshPickerTicks(); // re-sync an open label picker's ticks to the refreshed conversation (a2923)
           return;
         }
       } catch (err) {

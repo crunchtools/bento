@@ -994,7 +994,8 @@ body { margin: 0; }
 .bento-search-strip__row--done .bento-search-strip__dot {
   background: var(--pf-t--global--color--status--success--default, #3d7317);
 }
-.bento-search-strip__row--unreachable { font-style: italic; }
+.bento-search-strip__row--unreachable,
+.bento-search-strip__row--unasked { font-style: italic; }
 .bento-search-strip__end {
   flex-basis: 100%;
   color: var(--pf-t--global--text--color--subtle, #6a6e73);

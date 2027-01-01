@@ -4115,6 +4115,48 @@ def test_search_status_done_only_when_every_source_has_reported(app: BentoApp) -
     assert json.loads(app.handle("GET", "/api/search/status?q=both", None, b"").body)["done"] is True
 
 
+def test_search_report_unasked_settles_to_unasked_overall_done_and_is_resubmittable(app: BentoApp) -> None:
+    # The worker gave up on a busy tab and reported done with asked:false -- it never ran it. That settles to
+    # a distinct "unasked" state (found 0) so the UI can say "couldn't ask", overall done flips true so the
+    # UI stops polling, and the same phrase can be submitted afresh (the run never actually happened) (a2923).
+    def status() -> dict:
+        return json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)
+
+    app.handle("POST", "/api/search", None, json.dumps({"account": "a@example.com", "query": "plan"}).encode())
+    app.handle("GET", "/api/search/pending?account=a@example.com", None, b"")  # hand out -> running
+    report = {"account": "a@example.com", "query": "plan", "found": 0, "done": True, "asked": False}
+    app.handle("POST", "/api/search/report", None, json.dumps(report).encode())
+    assert status() == {"accounts": [{"account": "a@example.com", "state": "unasked", "found": 0}], "done": True}
+
+    # "unasked" is settled, not in-flight, so a resubmit is a FRESH run: back to queued and re-parked.
+    resubmit = json.dumps({"account": "a@example.com", "query": "plan"}).encode()
+    assert json.loads(app.handle("POST", "/api/search", None, resubmit).body) == {"queued": True}
+    assert status()["accounts"] == [{"account": "a@example.com", "state": "queued", "found": 0}]
+    pending = json.loads(app.handle("GET", "/api/search/pending-accounts", None, b"").body)
+    assert pending == {"accounts": ["a@example.com"]}
+
+
+def test_search_report_non_boolean_asked_is_ignored_and_settles_to_done(app: BentoApp) -> None:
+    # Only the strict boolean False means unasked. A truthy/odd ``asked`` (an older or confused client) is
+    # ignored and the report settles to "done" with its count exactly as a report without the key would (a2923).
+    def status() -> dict:
+        return json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)
+
+    for asked in ("false", 0, 1, None):  # none is boolean False
+        app.handle("POST", "/api/search", None, json.dumps({"account": "a@example.com", "query": "plan"}).encode())
+        app.handle("GET", "/api/search/pending?account=a@example.com", None, b"")
+        report = {"account": "a@example.com", "query": "plan", "found": 2, "done": True, "asked": asked}
+        app.handle("POST", "/api/search/report", None, json.dumps(report).encode())
+        assert status()["accounts"] == [{"account": "a@example.com", "state": "done", "found": 2}], asked
+
+    # ...but the strict boolean False does settle to unasked -- so this can't pass just by ignoring the key.
+    app.handle("POST", "/api/search", None, json.dumps({"account": "a@example.com", "query": "plan"}).encode())
+    app.handle("GET", "/api/search/pending?account=a@example.com", None, b"")
+    strict = {"account": "a@example.com", "query": "plan", "found": 2, "done": True, "asked": False}
+    app.handle("POST", "/api/search/report", None, json.dumps(strict).encode())
+    assert status()["accounts"] == [{"account": "a@example.com", "state": "unasked", "found": 0}]
+
+
 def test_search_submit_bounds_the_pending_park(app: BentoApp) -> None:
     # A worker that never polls must not let the park grow without limit: past the per-account cap a new
     # phrase is refused (queued False) rather than evicting a waiting one, and an over-long query is 400.

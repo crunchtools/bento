@@ -1469,6 +1469,47 @@ test("a search a busy tab hasn't run yet is asked for again, never reported as n
   assert.deepEqual([asked, reports], [3, [1]]);
 });
 
+test("a tab still busy past the retry limit reports asked:false, while a search that ran carries no key (a2923)", async () => {
+  // Two Gmail accounts, one tab each: scott@'s tab never stops being busy (clock crawls past the 2-min limit
+  // so the retry loop gives up), boss@'s tab runs and finds nothing. The give-up report must say asked:false,
+  // not an honest-looking 0; the ordinary "ran, found nothing" report must stay byte-for-byte as before (no key).
+  const worker = loadWorker(
+    [{ id: 7 }, { id: 8 }],
+    { 7: { account: "scott@example.com", session: true }, 8: { account: "boss@example.com", session: true } }
+  );
+  let clock = 0;
+  worker.Date = { now: () => clock }; // drive the worker's wall clock so the busy loop can reach its limit
+  const reports = [];
+  let busyAsks = 0;
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_WHOAMI") {
+      return cb(id === 7 ? { account: "scott@example.com", session: true } : { account: "boss@example.com", session: true });
+    }
+    if (message.type === "BENTO_SEARCH") {
+      if (id === 7) { clock += 61000; busyAsks += 1; return cb({ rows: [], error: "busy" }); } // always busy
+      return cb({ rows: [] }); // boss@: ran, found nothing
+    }
+    return cb && cb();
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) {
+      return { ok: true, json: async () => ({ accounts: ["scott@example.com", "boss@example.com"] }) };
+    }
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "quarterly plan" }] }) };
+    if (path.startsWith("/api/search/report")) reports.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  const byAccount = Object.fromEntries(reports.map((r) => [r.account, r]));
+  assert.ok(busyAsks >= 2, "the busy tab is re-asked before the worker gives up"); // not taken at face value
+  assert.equal(byAccount["scott@example.com"].found, 0);
+  assert.equal(byAccount["scott@example.com"].done, true);
+  assert.equal(byAccount["scott@example.com"].asked, false); // never ran -> say so
+  assert.equal(byAccount["boss@example.com"].found, 0);
+  assert.equal(byAccount["boss@example.com"].done, true);
+  assert.ok(!("asked" in byAccount["boss@example.com"]), "a search that ran carries no new key"); // old servers read this
+});
+
 test("drainSearches runs a Gmail account's phrase search in its tab and ingests the hits (a2848 S19)", async () => {
   const worker = loadWorker([{ id: 7 }], { 7: { account: "scott@example.com", session: true } });
   const posted = [];

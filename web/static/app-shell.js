@@ -209,6 +209,9 @@
         openOverlay(detailView, detailPanel);
         if (pageEl) pageEl.classList.add("is-detail-open");
       }
+      // A fresh copy of the open conversation just painted; re-sync an open label picker's ticks to its
+      // labels (a2923). A no-op when the picker is hidden, which it is on a normal open.
+      refreshPickerTicks();
     }
 
     // The action toolbar (back + actions + N of M) is the top row, above the subject.

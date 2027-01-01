@@ -100,7 +100,8 @@
       const target = edit.target;
       let res;
       try {
-        res = await postJSON("/api/threads/" + encodeURIComponent(target.thread_id) + "/labels",
+        // postKept (keepalive) so a reload a moment after Apply / Move to can't cancel the write (a2923).
+        res = await postKept("/api/threads/" + encodeURIComponent(target.thread_id) + "/labels",
           { add: addIds, remove: removeIds });
       } catch (err) {
         console.warn("Bento: saving a thread's labels failed, putting them back", err);
@@ -167,7 +168,8 @@
           const l = labelLookup(id);
           return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
         });
-        const res = await postJSON("/api/threads/" + encodeURIComponent(s.thread_id) + "/labels",
+        // postKept (keepalive) so a reload right after pressing Undo can't cancel the restore (a2923).
+        const res = await postKept("/api/threads/" + encodeURIComponent(s.thread_id) + "/labels",
           { add: add, remove: remove });
         reflectServerLabels(s.thread_id, res);
         drawThreadLabels([s.thread_id]);
@@ -317,6 +319,94 @@
     pickerFooter.appendChild(pickerFootLink("Manage labels", openManageLabels));
   }
 
+  // The list/search row a target thread shows in now: the searchResults copy in a search (it can be newer
+  // than allThreads there), else the allThreads copy.
+  function pickerRowFor(threadId) {
+    const lists = searchMode ? [searchResults, allThreads] : [allThreads, searchResults];
+    for (let i = 0; i < lists.length; i++) {
+      const row = (lists[i] || []).find(function (r) { return r.thread_id === threadId; });
+      if (row) return row;
+    }
+    return null;
+  }
+
+  // Remember, per target, the labels its row and (when it is the open conversation) its own copy show right
+  // now, so refreshPickerTicks can later tell which source actually CHANGED rather than always trusting one.
+  function rememberPickerRows() {
+    pickerTargets.forEach(function (t) {
+      const row = pickerRowFor(t.thread_id);
+      t._rowKey = row ? labelIdKey(row.labels || []) : null;
+      const isOpen = currentThread && currentThread.thread_id === t.thread_id;
+      t._convKey = isOpen ? labelIdKey(threadLabelObjects(currentThread.messages || [])) : null;
+    });
+  }
+
+  // An open picker snapshots each target thread's labels once (openLabelPicker). If a label is then added or
+  // removed elsewhere -- another device, Gmail, the change feed -- and fresh data lands under it, the ticks and
+  // the Apply diff would still be against the stale snapshot (a2923). Re-sync each target to the labels the page
+  // now holds: a label Scott hasn't touched follows the new state (both initial and desired); one he HAS touched
+  // keeps his choice and moves only its initial, so Apply sends nothing if the server now agrees with him and
+  // sends his change if it doesn't; the undo snapshot tracks what was really there before his change. Does
+  // nothing when the picker is hidden; redraws only on a change, keeping the filter, scroll and focus.
+  function refreshPickerTicks() {
+    if (labelPickerView.hidden) return;
+    pickerTargets.forEach(function (t, i) {
+      // Adopt whichever source actually CHANGED since we last looked -- a plain list reload refreshes the row
+      // but not currentThread, while an unrelated repaint must not let an older row flip the ticks back. The
+      // row never carries system labels (Starred, Sent), so when it is the one that changed, keep the target's
+      // own system labels (the ones labelLookup can't resolve) alongside it. A target whose neither source
+      // moved is left alone.
+      const row = pickerRowFor(t.thread_id);
+      const rowKey = row ? labelIdKey(row.labels || []) : null;
+      const isOpen = !!(currentThread && currentThread.thread_id === t.thread_id);
+      const convObjs = isOpen ? threadLabelObjects(currentThread.messages || []) : null;
+      const convKey = isOpen ? labelIdKey(convObjs) : null;
+      let fresh = null;
+      if (row && rowKey !== t._rowKey) {
+        const sys = (t.labels || []).filter(function (l) { return !labelLookup(l.id); });
+        fresh = (row.labels || []).slice().concat(sys);
+      } else if (isOpen && convKey !== t._convKey) {
+        fresh = convObjs;
+      }
+      t._rowKey = rowKey;
+      t._convKey = convKey;
+      if (!fresh) return;
+      t.labels = fresh;
+      // Undo must restore what was really there before HIS change, not the older open-time state.
+      if (labelUndoSnapshot && labelUndoSnapshot[i]) {
+        labelUndoSnapshot[i].labels = fresh.map(function (l) { return l.id; });
+      }
+    });
+    // "Move to" has no checkboxes, but its targets and undo snapshot still needed the refresh above.
+    if (pickerMoveHandler) return;
+    let changed = false;
+    pickerDesiredState.forEach(function (desired, id) {
+      const was = pickerInitialState.get(id);
+      const now = labelTriState(id);
+      if (now === was) return; // the label he created a moment ago (initial off, not on any target) stays put
+      pickerInitialState.set(id, now);
+      if (desired === was) pickerDesiredState.set(id, now); // untouched -> follow the new state
+      changed = true; // a touched label keeps its desired choice; only its initial (and so the footer) moved
+    });
+    if (changed) redrawPickerKeepingPlace();
+  }
+
+  // Redraw the picker list after a tick refresh without losing Scott's place: the type-ahead filter survives
+  // because renderPicker reads pickerFilter, and the filter field lives outside the list so its own focus is
+  // kept; only the list scroll and a focused row checkbox, which renderPicker rebuilds, are restored here. The
+  // "Create new" form is left alone (renderPicker never touches it).
+  function redrawPickerKeepingPlace() {
+    const scrollTop = pickerListEl.scrollTop;
+    const active = document.activeElement;
+    const focusId = active && active.id && active.id.indexOf("pick-") === 0 ? active.id : null;
+    renderPicker();
+    pickerListEl.scrollTop = scrollTop;
+    if (focusId) {
+      const again = document.getElementById(focusId);
+      if (again && again.focus) again.focus();
+    }
+  }
+
   function showPickerCreate() {
     pickerCreateForm.hidden = false;
     pickerNewName.focus();
@@ -349,10 +439,12 @@
     showPickerStatus("success", "");
     const targets = pickerTargets.slice();
     const edits = targets.map(function (t) { return reflectLabelsOptimistic(t, add, remove); });
-    drawThreadLabels(targets.map(function (t) { return t.thread_id; }));
     showLabelUndoToast(!add.length);
     pickerDirty = false; // we own the reconcile below; don't let closeOverlay run it a second time
+    // Close BEFORE the list redraw (a2923): drawThreadLabels -> applyCurrentView -> refreshPickerTicks would
+    // otherwise re-sync the still-open picker against our own optimistic change and corrupt the undo snapshot.
     closeOverlay(labelPickerView);
+    drawThreadLabels(targets.map(function (t) { return t.thread_id; }));
     saveLabelEdits(edits, add, remove).then(function (landed) {
       if (!landed) showToast("Couldn't update those labels — restored.", "danger");
       loadLabels();
@@ -646,6 +738,9 @@
     });
     labelUndoAdded = new Set();
     labelUndoName = "";
+    // Remember each target's row / open-conversation label keys so refreshPickerTicks can later spot which
+    // source changed under an open picker (a2923).
+    rememberPickerRows();
     // Seed the deferred tri-state for every label; desired starts equal to the initial state so
     // nothing counts as touched until the user clicks a checkbox.
     pickerInitialState = new Map();

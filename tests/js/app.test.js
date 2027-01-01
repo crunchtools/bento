@@ -1569,3 +1569,89 @@ test("mirrorTristate/mirrorSelection: Off/Dry run/On round-trip", () => {
   assert.equal(mirrorSelection({ enabled: true, dry_run: false }), "on");
   assert.equal(mirrorSelection(null), "off");
 });
+
+// --- renderSearchStatusStrip (app-inbox.js) -------------------------------------------------------------
+// The strip's DOM builder has no module export and shares one lexical scope with app-state.js (its
+// `searchStripRows` / `searchStripMeta`) and app-helpers.js (its `el`), so we concatenate those three parts
+// into ONE program under a tiny fake document -- exactly how the browser loads them as classic scripts --
+// and append a thin driver that sets the strip model and returns the rendered node for inspection (a2923).
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+function loadStrip() {
+  const STATIC = path.join(__dirname, "..", "..", "web", "static");
+  const src = ["app-state.js", "app-helpers.js", "app-inbox.js"]
+    .map(function (f) { return fs.readFileSync(path.join(STATIC, f), "utf8"); })
+    .join("\n")
+    + "\nglobalThis.__renderStrip = function (rows, meta) { searchStripRows = rows; searchStripMeta = meta; return renderSearchStatusStrip(); };";
+  const nothing = () => undefined;
+  const mk = function (tag) {
+    return {
+      tagName: tag, className: "", textContent: "", children: [], attrs: {},
+      classList: { add: nothing, remove: nothing, toggle: nothing, contains: function () { return false; } },
+      appendChild: function (c) { this.children.push(c); return c; },
+      setAttribute: function (k, v) { this.attrs[k] = v; },
+      addEventListener: nothing,
+      querySelector: function () { return mk("div"); }, // the module-scope DOM handles chain .querySelector at load
+      querySelectorAll: function () { return []; },
+    };
+  };
+  const matchMedia = function () { return { matches: false, addEventListener: nothing, addListener: nothing }; };
+  const ctx = {
+    console: console,
+    localStorage: { getItem: function () { return null; }, setItem: nothing },
+    matchMedia: matchMedia,
+    document: {
+      createElement: mk,
+      documentElement: { classList: { toggle: nothing } },
+      querySelector: function () { return null; }, // applyTheme's meta lookup: null is fine
+      getElementById: function () { return mk("div"); },
+      body: { appendChild: nothing },
+    },
+  };
+  ctx.window = ctx; // the app reads window.matchMedia / window.* off the global
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx, { filename: "app-strip-bundle.js" });
+  return ctx.__renderStrip;
+}
+
+// Every non-empty textContent in the tree, in order -- the row labels and the end line.
+function stripTexts(node) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.textContent) out.push(n.textContent);
+    (n.children || []).forEach(walk);
+  })(node);
+  return out;
+}
+
+test("renderSearchStatusStrip: an unasked row reads the exact 'couldn't ask … busy' words (a2923)", () => {
+  const render = loadStrip();
+  const strip = render([{ kind: "gmail", label: "Gmail", state: "unasked", found: 0 }], { done: true, atDeadline: false });
+  assert.deepEqual(stripTexts(strip), ["Couldn't ask Gmail: it was busy. Search again in a minute."]);
+});
+
+test("renderSearchStatusStrip: an unasked row that found some through another account appends the count (a2923)", () => {
+  const render = loadStrip();
+  const strip = render([{ kind: "slack", label: "Slack", state: "unasked", found: 3 }], { done: true, atDeadline: false });
+  assert.deepEqual(stripTexts(strip), ["Couldn't ask Slack: it was busy. Search again in a minute. · 3 found"]);
+});
+
+test("renderSearchStatusStrip: 'No older matches.' only when every source actually ran (a2923)", () => {
+  const render = loadStrip();
+  // A source unasked -> Bento doesn't know there are no older matches, so the end line is withheld.
+  const withUnasked = render(
+    [{ kind: "gmail", label: "Gmail", state: "done", found: 0 }, { kind: "slack", label: "Slack", state: "unasked", found: 0 }],
+    { done: true, atDeadline: false }
+  );
+  assert.ok(!stripTexts(withUnasked).includes("No older matches."));
+  // Every source ran and reported done with nothing -> the clear end line shows.
+  const allDone = render(
+    [{ kind: "gmail", label: "Gmail", state: "done", found: 0 }, { kind: "slack", label: "Slack", state: "done", found: 0 }],
+    { done: true, atDeadline: false }
+  );
+  assert.ok(stripTexts(allDone).includes("No older matches."));
+});
