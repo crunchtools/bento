@@ -19,8 +19,18 @@
 // is wrapped so it can never throw into the page.
 (function () {
   "use strict";
-  if (window.__bentoLinkedinGraphql) return;
-  window.__bentoLinkedinGraphql = true;
+  // Re-injectable across an extension update (a2998): the page's window survives the extension reload, so an
+  // orphaned copy of this script is still in the page when the worker injects the new build IN PLACE (no tab
+  // reload, to keep unsent text and the session). Rather than bail on an "already here" guard -- which would
+  // leave the open tab running old page logic until a manual reload -- each injection re-wraps the page's
+  // transport FROM THE PRISTINE ORIGINALS captured once below. So exactly one wrapper layer is ever installed
+  // (this, the latest build's), the previous one is discarded, and nothing stacks on re-injection.
+  var ORIG = window.__bentoLiOrig || (window.__bentoLiOrig = {
+    fetch: window.fetch,
+    xhrOpen: XMLHttpRequest.prototype.open,
+    xhrSend: XMLHttpRequest.prototype.send,
+    EventSource: window.EventSource,
+  });
 
   // Only voyager MESSAGING GraphQL responses are of interest; every other voyager call is ignored.
   var GQL_PATH = "voyagerMessagingGraphQL/graphql";
@@ -69,7 +79,7 @@
   }
 
   // --- fetch: observe the body on a CLONE so the page's own handling is never consumed or altered ----
-  var origFetch = window.fetch;
+  var origFetch = ORIG.fetch;
   if (typeof origFetch === "function") {
     window.fetch = function (input, init) {
       // Call through first and hand the page back the ORIGINAL promise, untouched, always.
@@ -117,8 +127,8 @@
   }
 
   // --- XHR: observe responseText in a load handler; the request itself is never changed ---------------
-  var origOpen = XMLHttpRequest.prototype.open;
-  var origSend = XMLHttpRequest.prototype.send;
+  var origOpen = ORIG.xhrOpen;
+  var origSend = ORIG.xhrSend;
 
   XMLHttpRequest.prototype.open = function (method, url) {
     try {
@@ -165,7 +175,7 @@
   };
 
   // --- EventSource: the third way a page can hold a realtime stream open --------------------------------
-  var OrigEventSource = window.EventSource;
+  var OrigEventSource = ORIG.EventSource;
   if (typeof OrigEventSource === "function") {
     window.EventSource = new Proxy(OrigEventSource, {
       construct: function (target, args) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -56,6 +57,21 @@ Download the Chrome extension</a></p>
 <p><a href="/">Back to the inbox</a></p>
 </body></html>
 """
+
+
+def _build_id_digest(entries: list[tuple[str, bytes]]) -> str:
+    """First 12 hex of sha256 over, for each (path, bytes) sorted by path: utf8(path)+\\x00+bytes+\\x00.
+
+    The pure core of the extension build-id contract, kept at module scope so the exact byte scheme
+    is testable in isolation and mirrors what the extension computes over its own files. The caller
+    supplies the deduplicated (path, bytes) set; this sorts by path and folds them into the digest."""
+    digest = hashlib.sha256()
+    for path, body in sorted(entries, key=lambda entry: entry[0]):
+        digest.update(path.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(body)
+        digest.update(b"\x00")
+    return digest.hexdigest()[:12]
 
 
 class ExtensionMixin(_Base):
@@ -148,6 +164,64 @@ class ExtensionMixin(_Base):
         newest = 0
         for path in self._web_dir.rglob("*"):
             if not path.is_file() or path.name == "sw.js":
+                continue
+            stat = path.stat()
+            count += 1
+            total += stat.st_size
+            newest = max(newest, stat.st_mtime_ns)
+        return (count, total, newest)
+
+    def _ext_build_id(self) -> str:
+        """The build id of the bundled browser extension -- the SAME 12-hex digest the extension
+        computes over its OWN files, so a long-poll can compare the two and keep asking a stale copy
+        to reload until it reports this build. The file set is manifest.json, every content-script
+        ``js`` entry and the background ``service_worker`` it names, plus the literals ``buildid.js``
+        and ``drivers.js`` (worker ``importScripts`` deps not listed in the manifest), deduplicated;
+        _build_id_digest pins the exact byte scheme.
+
+        Cached like _shell_build_id -- a container's files are immutable for the life of the process,
+        so it is computed once and reused, re-derived only if a cheap stat signature of the extension
+        tree changes (never in production). Returns "" if manifest.json cannot be read or parsed or a
+        referenced file is missing, so the handshake simply does not fire rather than crashing."""
+        signature = self._ext_build_signature()
+        if self._ext_build_id_cache is not None and self._ext_build_sig == signature:
+            return self._ext_build_id_cache
+        self._ext_build_sig = signature
+        root = self._extension_dir
+        try:
+            manifest = json.loads((root / "manifest.json").read_bytes())
+        except (OSError, ValueError):
+            self._ext_build_id_cache = ""
+            return ""
+        # manifest.json + every content-script js + the background worker it names + the literals
+        # buildid.js and drivers.js (worker importScripts deps the manifest never lists), deduplicated.
+        paths = {"manifest.json", "buildid.js", "drivers.js"}
+        background = manifest.get("background") if isinstance(manifest, dict) else None
+        if isinstance(background, dict) and isinstance(background.get("service_worker"), str):
+            paths.add(background["service_worker"])
+        content_scripts = manifest.get("content_scripts") if isinstance(manifest, dict) else None
+        if isinstance(content_scripts, list):
+            for script in content_scripts:
+                js = script.get("js") if isinstance(script, dict) else None
+                if isinstance(js, list):
+                    paths.update(entry for entry in js if isinstance(entry, str))
+        try:
+            entries = [(path, (root / path).read_bytes()) for path in paths]
+        except OSError:
+            self._ext_build_id_cache = ""
+            return ""
+        self._ext_build_id_cache = _build_id_digest(entries)
+        return self._ext_build_id_cache
+
+    def _ext_build_signature(self) -> tuple[int, int, int]:
+        """A cheap stat-only fingerprint of the extension tree -- (file count, total bytes, newest
+        mtime in ns) -- used to decide whether the cached build id is still current. Only stats are
+        read, never file bodies, so it is near-free to call on every check-in."""
+        count = 0
+        total = 0
+        newest = 0
+        for path in self._extension_dir.rglob("*"):
+            if not path.is_file():
                 continue
             stat = path.stat()
             count += 1

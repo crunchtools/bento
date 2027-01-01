@@ -15,6 +15,7 @@
 
 importScripts("tabpick.js");
 importScripts("drivers.js");
+importScripts("buildid.js");
 
 "use strict";
 
@@ -2773,6 +2774,27 @@ async function checkServedVersion() {
   }
 }
 
+// This build's id -- a content hash over the files it is made of (see buildid.js). Computed once, lazily,
+// by reading the worker's own packaged files; the content script pulls it (BENTO_BUILD_ID) to tag its
+// long-poll with ?b=, and the server reloads the extension until the id it reports matches the one being
+// served. On a failure (a file momentarily unreadable) the cache is cleared so the next ask retries.
+let bentoBuildIdPromise = null;
+chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (!message || message.type !== "BENTO_BUILD_ID") return;
+  if (!bentoBuildIdPromise) {
+    bentoBuildIdPromise = (async () => {
+      const entries = [];
+      for (const file of bentoBuildFiles(chrome.runtime.getManifest())) {
+        const bytes = new Uint8Array(await (await fetch(chrome.runtime.getURL(file))).arrayBuffer());
+        entries.push({ path: file, bytes: bytes });
+      }
+      return bentoBuildIdFrom(entries);
+    })().catch((err) => { void err; bentoBuildIdPromise = null; return ""; });
+  }
+  bentoBuildIdPromise.then((id) => sendResponse({ build: id }), () => sendResponse({ build: "" }));
+  return true; // async reply: keep the channel open for the digest
+});
+
 // A content script relays Scott's Bento Refresh (the long-poll returned sync:true): run a quick
 // add-only inbox-truth pass so a Refresh reflects new inbox mail at once, not just re-scrapes.
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
@@ -2970,14 +2992,38 @@ let tabsRefreshed = false;
 function refreshOpenTabs() {
   if (tabsRefreshed) return;
   tabsRefreshed = true;
-  const reloadable = Object.values(BENTO_DRIVERS).filter((driver) => driver.reloadOnUpdate).map((driver) => driver.match);
-  chrome.tabs.query({ url: reloadable }, function (tabs) {
-    (tabs || []).forEach(function (tab) {
-      if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab
-      chrome.tabs.reload(tab.id, function () { void chrome.runtime.lastError; });
+  // Replace the orphaned scripts in every open source tab IN PLACE, with no reload (a2998). A reload loses a
+  // half-typed reply, and on Google Messages can evict Scott's phone pairing (#46); re-injecting the scripts
+  // costs neither. The isolated-world content scripts supersede their orphaned copy (common.js skips a live
+  // one), and the MAIN-world page scripts re-wrap the page from the pristine transport they captured, so the
+  // new build's page logic takes over without the tab reloading. Google Messages is left to its own
+  // re-attach pass (findMessagesTab), which already puts its scripts back in place.
+  Object.values(BENTO_DRIVERS).forEach(function (driver) {
+    if (driver.wake.reattachOnly) return; // Google Messages: findMessagesTab re-attaches it in place
+    chrome.tabs.query({ url: driver.match }, function (tabs) {
+      (tabs || []).forEach(function (tab) {
+        if (tab.url && tab.url.indexOf("bentosweep=1") >= 0) return; // don't revive a sweep tab
+        reinjectDriverTab(tab, driver);
+      });
     });
   });
   readSlackOnceLoaded(); // the alarm starts its five minutes over with the extension
+}
+
+// Put one open source tab's scripts back after a new build, without a reload (a2998): the isolated-world
+// content scripts first, then any MAIN-world page scripts (Gmail's sync bridge, LinkedIn's GraphQL observer)
+// in the page world. Both re-injections are idempotent -- a live isolated copy is skipped, and a page script
+// re-wraps from the pristine transport rather than stacking -- so this is safe to run over a tab whose
+// scripts are already current.
+function reinjectDriverTab(tab, driver) {
+  const target = { tabId: tab.id };
+  chrome.scripting.executeScript({ target, files: driver.scripts }, function () { void chrome.runtime.lastError; });
+  if (driver.pageScripts && driver.pageScripts.length) {
+    chrome.scripting.executeScript(
+      { target, world: "MAIN", files: driver.pageScripts, injectImmediately: true },
+      function () { void chrome.runtime.lastError; }
+    );
+  }
 }
 chrome.storage.local.get("bentoPendingTabReload", function (items) {
   if (!items || !items.bentoPendingTabReload) return;

@@ -110,8 +110,17 @@ function draftRequest(req, now) {
       inboxFolderCapture: inboxFolderCapture, freshInboxFolder: freshInboxFolder };
   }
   if (typeof window === "undefined") return;
-  if (window.__bentoGmailSync) return;
-  window.__bentoGmailSync = true;
+  // Re-injectable across an extension update (a2998): the page's window survives the extension reload, so an
+  // orphaned copy of this script is still in the page when the worker injects the new build IN PLACE (no tab
+  // reload, to keep a half-typed reply and the session). Rather than bail on an "already here" guard -- which
+  // would leave an open Gmail tab running old page logic until a manual reload -- each injection re-wraps XHR
+  // FROM THE PRISTINE ORIGINALS captured once below (one layer only, the previous discarded), and the page
+  // listeners are added once (see the end) dispatching to the handler THIS injection installs.
+  var ORIG = window.__bentoGmailSyncOrig || (window.__bentoGmailSyncOrig = {
+    xhrOpen: XMLHttpRequest.prototype.open,
+    xhrSetHeader: XMLHttpRequest.prototype.setRequestHeader,
+    xhrSend: XMLHttpRequest.prototype.send,
+  });
 
   var SYNC_RE = /\/sync\/u\/\d+\/i\/(s|bv|fd)(\?|$)/;
   var session = null; // {url, headers} of Gmail's latest sync request
@@ -132,13 +141,14 @@ function draftRequest(req, now) {
   function reloadIfStale() {
     if (staleView && !document.querySelector('[g_editable="true"]')) location.reload();
   }
-  document.addEventListener("visibilitychange", function () {
+  // This injection's visibility handler; the listener is added once at the end and always calls the latest.
+  window.__bentoGmailOnVisible = function () {
     if (!document.hidden) reloadIfStale();
-  });
+  };
 
-  var origOpen = XMLHttpRequest.prototype.open;
-  var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-  var origSend = XMLHttpRequest.prototype.send;
+  var origOpen = ORIG.xhrOpen;
+  var origSetHeader = ORIG.xhrSetHeader;
+  var origSend = ORIG.xhrSend;
 
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__bentoUrl = String(url || "");
@@ -608,7 +618,8 @@ function draftRequest(req, now) {
     }
   };
 
-  window.addEventListener("message", function (event) {
+  // This injection's gm-req handler; the listener is added once below and always calls the latest build's.
+  window.__bentoGmailOnMessage = function (event) {
     var req = event.data;
     if (event.source !== window || !req || req.bento !== "gm-req" || !HANDLERS[req.kind]) return;
     HANDLERS[req.kind](req).catch(function (err) {
@@ -616,5 +627,18 @@ function draftRequest(req, now) {
     }).then(function (fields) {
       window.postMessage(Object.assign({ bento: "gm-resp", id: req.id }, fields), location.origin);
     });
-  });
+  };
+
+  // Add the page listeners exactly once, however many times this script is (re-)injected: each fires the
+  // current injection's handler via the window slots above, so a fresh build takes over without stacking a
+  // second listener (which would answer every gm-req, and reload-check, twice).
+  if (!window.__bentoGmailSyncListening) {
+    window.__bentoGmailSyncListening = true;
+    document.addEventListener("visibilitychange", function (event) {
+      if (window.__bentoGmailOnVisible) window.__bentoGmailOnVisible(event);
+    });
+    window.addEventListener("message", function (event) {
+      if (window.__bentoGmailOnMessage) window.__bentoGmailOnMessage(event);
+    });
+  }
 })();
