@@ -1454,14 +1454,14 @@ test("files: one Messenger has decrypted is named to Bento, and handed over even
     { id: "mid.3", from: "Pat Lee", text: "One file attached, named late.txt", parts: [waiting] },
     { id: "mid.4", from: "Pat Lee", text: "One file attached, named gone.txt", parts: [fileLink("gone.txt", "blob:https://www.messenger.com/gone")] },
   ] } });
-  page.blobs = { "blob:https://www.messenger.com/a": 53, "blob:https://www.messenger.com/b": 9 * 1024 * 1024, "blob:https://www.messenger.com/c": 4 };
+  page.blobs = { "blob:https://www.messenger.com/a": 53, "blob:https://www.messenger.com/b": 25 * 1024 * 1024 + 1, "blob:https://www.messenger.com/c": 4 };
   await page.run(5000);
   const read = () => JSON.parse(JSON.stringify(page.batched.filter((m) => m.source_message_id.startsWith("M"))));
   const [plan, film, late, gone] = read();
   const url = "blob:https://www.messenger.com/a";
   assert.deepEqual(plan.files, [{ id: plan.source_message_id + "_0", name: "plan, v2.txt", mime: "application/octet-stream", size: 53, url }]);
   assert.deepEqual(plan.media, [{ kind: "file", url: "", title: "plan, v2.txt" }]);
-  assert.equal(film.files[0].size, 9 * 1024 * 1024); // named, and too big for Bento to ask for
+  assert.equal(film.files[0].size, 25 * 1024 * 1024 + 1); // named, and too big for Bento to ask for
   assert.equal(late.files, undefined);
   assert.deepEqual([gone.files[0].name, gone.files[0].size], ["gone.txt", 0]);
 
@@ -1476,6 +1476,19 @@ test("files: one Messenger has decrypted is named to Bento, and handed over even
   page.listeners.forEach((fn) => fn({ type: "BENTO_SCRAPE_NOW" }, null, () => undefined));
   await page.run(2000);
   assert.deepEqual(read().map((m) => m.files.map((f) => f.name)), [["late.txt"]]);
+});
+
+test("files: the page holds a file of the largest size Bento keeps, and not so many that they fill its memory (a3046)", async () => {
+  const at = (n) => "blob:https://www.messenger.com/f" + n;
+  const numbers = Array.from({ length: 14 }, (_, n) => n);
+  const page = openPage({ open: { cid: "42", name: "Pat Lee", bubbles: numbers.map((n) => (
+    { id: "mid." + n, from: "Pat Lee", text: "One file attached, named f" + n, parts: [fileLink("f" + n, at(n))] })) } });
+  page.blobs = Object.fromEntries(numbers.map((n) => [at(n), 25 * 1024 * 1024]));
+  await page.run(5000);
+  const ask = (n) => new Promise((resolve) => page.listeners.forEach((fn) => fn({ type: "BENTO_MSGR_FILE", file: { url: at(n) } }, null, resolve)));
+  const held = [];
+  for (const n of numbers) if ((await ask(n)).data) held.push(n);
+  assert.deepEqual(held, numbers.slice(-12)); // 300 MB of them: the newest
 });
 
 test("a reaction added while the chat is open is sent, and so is its removal, but a redraw is not", async () => {

@@ -1871,7 +1871,7 @@ function bentoMsgrReactionItem(menu, emoji) {
   var MSGR_MAX_PHOTOS_PER_MSG = 6;
   var MSGR_MAX_PHOTOS_PER_BATCH = 24;
   var MSGR_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
-  var MSGR_MAX_BATCH_CHARS = 8 * 1024 * 1024; // of base64 in one batch, which the server takes up to 25 MB of
+  var MSGR_MAX_BATCH_CHARS = 8 * 1024 * 1024; // of base64 in one batch, which the server takes up to 40 MB of
   var MSGR_MAX_FACES_PER_BATCH = 60;
   var MSGR_MAX_FACE_BYTES = 50 * 1024; // they are 2 to 5 KB
   var MSGR_CDN = /^https:\/\/[a-z0-9.-]+\.fbcdn\.net\//; // where Messenger's own page gets its pictures
@@ -1880,8 +1880,9 @@ function bentoMsgrReactionItem(menu, emoji) {
   var MSGR_MAX_VIDEOS_PER_BATCH = 6;
   var MSGR_VIDEO_STILL_PX = 640; // the longer side of a stored still
   var MSGR_VIDEO_WAIT_MS = 3000;
-  var MSGR_MAX_FILE_BYTES = 8 * 1024 * 1024; // the server keeps no larger file
+  var MSGR_MAX_FILE_BYTES = 25 * 1024 * 1024; // the server keeps no larger file
   var MSGR_MAX_FILES_HELD = 40;
+  var MSGR_MAX_HELD_BYTES = 320 * 1024 * 1024; // all of them together, in the tab's memory
   var msgrFileRefs = Object.create(null); // the current render's files: source_message_id -> [{name, url}]
   // Files Bento may ask for, by their page-local address, oldest first. The page can drop its own copy as soon as another
   // chat is opened, and a history walk opens one after another.
@@ -1975,6 +1976,16 @@ function bentoMsgrReactionItem(menu, emoji) {
     }).map(function (link) { return { name: attr(link, "download"), url: attr(link, "href") }; });
   }
 
+  function letGoOfOldFiles() {
+    var bytes = 0;
+    msgrFilesHeld.forEach(function (blob) { bytes += blob.size; });
+    msgrFilesHeld.forEach(function (blob, url) { // oldest first
+      if (msgrFilesHeld.size <= MSGR_MAX_FILES_HELD && bytes <= MSGR_MAX_HELD_BYTES) return;
+      msgrFilesHeld.delete(url);
+      bytes -= blob.size;
+    });
+  }
+
   // Name each row's files for Bento, {id, name, mime, size, url}, and hold on to their contents for when it asks.
   function enrichMessengerFiles(rows, refs) {
     return Promise.all(rows.map(function (row) {
@@ -1984,7 +1995,7 @@ function bentoMsgrReactionItem(menu, emoji) {
         return fetch(file.url).then(function (r) { return r.blob(); }).then(function (blob) {
           if (blob.size <= MSGR_MAX_FILE_BYTES) {
             msgrFilesHeld.set(file.url, blob);
-            if (msgrFilesHeld.size > MSGR_MAX_FILES_HELD) msgrFilesHeld.delete(msgrFilesHeld.keys().next().value);
+            letGoOfOldFiles();
           }
           return blob;
         }).catch(function (err) { // unread: Bento lists it and asks for nothing

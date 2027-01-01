@@ -214,8 +214,8 @@ const BODIES_PENDING_PATH = "/api/bodies/pending";
 const BODIES_REPORT_PATH = "/api/bodies/report";
 const BODIES_WANTED_PATH = "/api/bodies/wanted";
 const BODIES_FETCH_TIMEOUT_MS = 180000;
-// Room for the request's own wrapping and its list of misses under the server's MAX_BODY_BYTES (25 MB).
-const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
+// Room for the request's own wrapping and its list of misses under the server's MAX_BODY_BYTES (40 MB).
+const BODIES_REPORT_MAX_BYTES = 39 * 1024 * 1024;
 
 // Sender photos are harvested from users.info during the Slack backfill (BENTO_EMAIL_AVATARS relay)
 // and reported here. A per-address lookupByEmail is unavailable to this token type, so the harvest
@@ -226,7 +226,7 @@ const SLACK_FILES_PATH = "/api/slack-files";
 const SLACK_FILE_TIMEOUT_MS = 30000;
 const FILE_TRIES = 3; // for one file, for as long as the worker lives
 const LOST_FILES_KEY = "bentoFilesLost"; // all but Slack's, in storage.session, as the worker may be stopped between tries
-const SLACK_FILE_MAX_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
+const FILE_MAX_BYTES = 25 * 1024 * 1024; // the server keeps no larger one
 const TAB_FILE_TIMEOUT_MS = 40000; // the LinkedIn tab gives up at 30 s
 const TAB_FILE_ASK = { linkedin: "BENTO_LI_FILE", messenger: "BENTO_MSGR_FILE" };
 const MESSAGES_FILE_WAIT_MS = 20000; // from pressing Google Messages' own Download button to having the file
@@ -2978,7 +2978,7 @@ async function takeMessagesFile(address, waitMs, maxBytes) {
 async function messagesFileContents(tabId, file) {
   const frames = await within(TAB_FILE_TIMEOUT_MS, null, (done) => {
     chrome.scripting.executeScript({ target: { tabId: tabId }, world: "MAIN", injectImmediately: true, func: takeMessagesFile,
-      args: [file.url, MESSAGES_FILE_WAIT_MS, SLACK_FILE_MAX_BYTES] }, (ran) => done(chrome.runtime.lastError ? null : ran));
+      args: [file.url, MESSAGES_FILE_WAIT_MS, FILE_MAX_BYTES] }, (ran) => done(chrome.runtime.lastError ? null : ran));
   });
   const { data, why, unpressed } = (frames && frames[0] && frames[0].result) || { why: "no answer from the messages tab" };
   if (data) return data;
@@ -3007,7 +3007,7 @@ async function slackFileContents(file) {
   const page = /^text\/html/i.test(res.headers.get("content-type") || "") && !/^text\/html/i.test(file.mime || "");
   if (page || new URL(res.url).origin !== "https://files.slack.com") throw new Error("Slack answered with a page");
   const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes.length > SLACK_FILE_MAX_BYTES) throw new Error("too big");
+  if (bytes.length > FILE_MAX_BYTES) throw new Error("too big");
   let text = "";
   for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(text);

@@ -29,7 +29,7 @@ EVENTS = 5
 TABS = 10
 START_SECONDS = 30
 HELD_SECONDS = 50  # a refused long-poll is held for 60
-MAX_BODY = 25 * 1024 * 1024  # bento.webserver.MAX_BODY_BYTES
+MAX_BODY = 40 * 1024 * 1024  # bento.webserver.MAX_BODY_BYTES
 BURST = 60
 SLOW_SECONDS = 0.9  # a dropped connection is retried after a second
 # Prompt means well inside the gap between two events, or a small part of a hold.

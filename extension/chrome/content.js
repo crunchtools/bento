@@ -849,10 +849,10 @@ var BENTO_ACTION_LABELS = {
     });
   }
 
-  // One source goes to Bento whole up to BODY_MAX_BYTES (its limit is 25 MB a request), and a batch stops at
+  // One source goes to Bento whole up to BODY_MAX_BYTES (its limit is 40 MB a request), and a batch stops at
   // BODY_BATCH_MAX_BYTES, because Chrome drops a message to the worker over 64 MB. A row left out for that
   // is not a miss: it stays on the server's list for a later batch.
-  var BODY_MAX_BYTES = 23 * 1024 * 1024;
+  var BODY_MAX_BYTES = 38 * 1024 * 1024;
   var BODY_BATCH_MAX_BYTES = 48 * 1024 * 1024;
 
   // Backfill real RFC 822 source for messages Bento already holds but only has a composed

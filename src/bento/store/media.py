@@ -38,8 +38,9 @@ class MediaMixin(_Base):
     # never reaches a Google CDN and no credential is used. Content-addressed by the collector's own
     # stable media id. The bytes are Scott's private data: stored and served, never logged.
 
-    #: A served image's bytes are capped so one runaway attachment can't bloat the store or a response.
-    _MEDIA_MAX_BYTES = 8 * 1024 * 1024
+    #: The largest picture or file kept, so one runaway attachment can't bloat the store or a response: Gmail's own
+    #: limit for attachments (a3046). The extension's scripts carry the same number.
+    _MEDIA_MAX_BYTES = 25 * 1024 * 1024
 
     def put_media(self, media_id: str, content_type: str, image_bytes: bytes) -> bool:
         """Store one media blob under its id (idempotent: a re-ingest of the same id is a no-op, since

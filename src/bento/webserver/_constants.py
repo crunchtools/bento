@@ -118,8 +118,10 @@ _AVATAR_MAX_BYTES = 512 * 1024
 _AVATAR_FETCH_TIMEOUT = 8
 
 # Hard cap on an ingest/MCP request body, so a caller can't exhaust memory (K1 bounds
-# every request in size). 25 MiB comfortably holds a page of scraped mail.
-MAX_BODY_BYTES = 25 * 1024 * 1024
+# every request in size). It holds the largest attachment Bento keeps, 25 MiB (_MEDIA_MAX_BYTES), however it is sent:
+# 33.3 MiB in base64, and 35.1 MiB inside a mail's source, whose line ends JSON writes out (a3046). container/httpd.conf
+# and the extension's scripts carry it too.
+MAX_BODY_BYTES = 40 * 1024 * 1024
 
 # The two HTTP statuses gourmand would otherwise read as bare magic numbers.
 STATUS_ACCEPTED = 202

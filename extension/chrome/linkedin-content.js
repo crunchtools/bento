@@ -1121,7 +1121,7 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   var LINKEDIN_MAX_PHOTOS_PER_MSG = 6;
   var LINKEDIN_MAX_PHOTOS_PER_BATCH = 24;
   var LINKEDIN_MAX_PHOTO_BYTES = 2 * 1024 * 1024;
-  var LINKEDIN_MAX_FILE_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
+  var LINKEDIN_MAX_FILE_BYTES = 25 * 1024 * 1024; // the server keeps no larger one
   var LINKEDIN_FILE_TIMEOUT_MS = 30 * 1000;
   var liPhotoRefsByUrn = {}; // this pass's attachment imgs, keyed by event urn (remapped to source_message_id below)
   var liPhotoRefs = {}; // source_message_id -> [img], the shape Bento.enrichPhotos reads

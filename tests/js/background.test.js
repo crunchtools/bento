@@ -2127,7 +2127,7 @@ test("reportBodies: message sources go in requests the server takes, and none is
   const calls = [];
   const worker = loadWorkerRecording(calls);
   const item = (id, mb) => ({ message_id: id, sent_id: "s", eml: "x".repeat(mb * 1024 * 1024) });
-  await worker.reportBodies("me@example.com", [item("a", 10), item("b", 10), item("c", 10), item("d", 23), item("e", 1)], ["m1"]);
+  await worker.reportBodies("me@example.com", [item("a", 18), item("b", 18), item("c", 18), item("d", 38), item("e", 2)], ["m1"]);
   const sent = calls.filter((c) => c.path.endsWith("/api/bodies/report")).map((c) => c.body);
   assert.deepEqual(sent.map((b) => b.bodies.map((m) => m.message_id)), [["a", "b"], ["c"], ["d"], ["e"]]);
   assert.deepEqual(sent.map((b) => b.misses), [["m1"], [], [], []]); // counted once
@@ -3254,6 +3254,14 @@ test("Slack files: a sign-in page, another site or a refusal is never stored, an
   assert.deepEqual([elsewhere.asked, elsewhere.posts], [[], []]);
 });
 
+test("Slack files: one of exactly 25 MB is handed over, and one a byte bigger is not (a3046)", async () => {
+  const file = { id: "F0A", url: FILE_URL, mime: "text/plain" };
+  const sized = async (size) => (await slackFilesWorker([file], ["F0A"], () => ({ ...slackFile([], "text/plain"), arrayBuffer: async () => new ArrayBuffer(size) }))).posts;
+  const [[, post]] = await sized(25 * 1024 * 1024);
+  assert.equal(Buffer.from(post.data, "base64").length, 25 * 1024 * 1024);
+  assert.deepEqual(await sized(25 * 1024 * 1024 + 1), []);
+});
+
 test("LinkedIn files: the tab the batch came from fetches them, and one it can't is not stored (a2924)", async () => {
   const worker = loadWorker([], {});
   const asked = [], posts = [], diags = [];
@@ -3451,6 +3459,7 @@ function textedFilesWorker(answers) {
   worker.chrome.scripting.executeScript = (what, cb) => {
     if (what.func !== worker.takeMessagesFile) return script(what, cb);
     log.asked.push([what.target.tabId, what.world, what.args[0]]);
+    log.most = what.args[2];
     return Promise.resolve(answers[Math.min(log.asked.length, answers.length) - 1]).then((result) => cb([{ result }]));
   };
   const fetchNow = worker.bentoFetch;
@@ -3472,6 +3481,7 @@ test("Google Messages files: one that isn't on screen waits for its conversation
   for (let n = 0; n < 6; n++) { log.alarm(); await settle(); }
   assert.deepEqual(log.asked, Array(5).fill([5, "MAIN", "m-1#0"])); // and no more once Bento has it
   assert.deepEqual(log.stored, TEXTED_STORED);
+  assert.equal(log.most, 25 * 1024 * 1024); // the largest it may take (a3046)
   const never = textedFilesWorker([{ why: "unreadable" }]);
   await never.worker.fetchFiles("messages", TEXTED, ["Ma_1_0"], 5);
   for (let n = 0; n < 5; n++) { never.alarm(); await settle(); }

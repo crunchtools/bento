@@ -742,7 +742,9 @@ test("the tab fetches a file as LinkedIn's own page does, and hands over only a 
   assert.match((await get(reply([60], "text/html; charset=utf-8"))).error, /a page/);
   assert.match((await get(reply([1], "application/pdf", "https://elsewhere.example/x"))).error, /a page/);
   assert.match((await get(reply([1], "application/pdf", FILE_AT, false))).error, /HTTP 403/);
-  assert.match((await get({ ...reply([], "application/pdf"), arrayBuffer: async () => new ArrayBuffer(8 * 1024 * 1024 + 1) })).error, /too big/);
+  const sized = (size) => get({ ...reply([], "application/pdf"), arrayBuffer: async () => new ArrayBuffer(size) });
+  assert.equal(Buffer.from((await sized(25 * 1024 * 1024)).data, "base64").length, 25 * 1024 * 1024); // the most the server keeps
+  assert.match((await sized(25 * 1024 * 1024 + 1)).error, /too big/);
   asked.length = 0;
   for (const url of ["https://elsewhere.example/x", "http://www.linkedin.com/x", "https://www.linkedin.com.example.net/x", undefined]) {
     assert.match((await get(reply([1], ""), { url })).error, /not a LinkedIn file/);
