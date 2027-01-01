@@ -1149,7 +1149,7 @@
     }
     right.appendChild(act("print", "Print", function () { window.print(); }, "bento-mtoolbar__secondary"));
     // Open-in-new: Gmail opens the thread in Gmail itself, Slack opens the conversation in its web client, Messenger opens
-    // the conversation on messenger.com (/e2ee/t/<id> for an encrypted chat, /t/<id> otherwise), LinkedIn
+    // the conversation on messenger.com (see bentoMessengerThreadUrl for which address), LinkedIn
     // opens the conversation on linkedin.com (/messaging/thread/<id>/); Google Messages has no
     // link to give (a second tab can break its pairing), so the extension brings the open one forward.
     const gmailUrl = isGmailThread ? gmailThreadUrl(currentThread) : "";

@@ -164,6 +164,9 @@ class ThreadDetail:
     #: e2ee flag). The open-thread toolbar greys "Report spam" off a non-e2ee chat, so the detail payload
     #: must carry this the way the list row does. False for every non-Messenger thread.
     e2ee: bool = False
+    #: Whether Messenger has this chat in its archive, where an encrypted one has another address (a3048). Not the same
+    #: as out of Bento's inbox: see ``_ARCHIVED_THERE``. False for every non-Messenger thread.
+    archived: bool = False
     #: True when this is Scott's Messenger self-chat (his note-to-self conversation: no other sender, and
     #: the conversation name is his own). Messenger's self-chat row menu offers no Report, so the toolbar
     #: greys Report spam off it with a reason rather than queuing an action that can't be mirrored (a2795 M23b).

@@ -167,6 +167,15 @@ test("messengerThreadUrl: e2ee vs plain messenger.com link; empty for any other 
   assert.equal(messengerThreadUrl({ source: "messenger", thread_id: "messenger:" }), "");
 });
 
+test("messengerThreadUrl: an archived encrypted chat opens in Messenger's archive, the one place it shows (a3048)", () => {
+  const at = (e2ee, archived) => messengerThreadUrl({ source: "messenger", thread_id: "messenger:123", e2ee, archived });
+  assert.equal(at(true, true), "https://www.messenger.com/archived/t/123/");
+  // Everything else keeps the address it had: an encrypted chat in the inbox, and an ordinary chat either way.
+  assert.equal(at(true, false), "https://www.messenger.com/e2ee/t/123/");
+  assert.equal(at(false, true), "https://www.messenger.com/t/123/");
+  assert.equal(at(false, false), "https://www.messenger.com/t/123/");
+});
+
 test("linkedinThreadUrl: rebuilds the linkedin.com thread link; empty for any other source", () => {
   // The cid is the thread_id without the "linkedin:" prefix -- exactly the /messaging/thread/<cid>/ fragment.
   assert.equal(
@@ -1048,6 +1057,22 @@ test("thread toolbar (Gmail): Report spam and Open in Gmail are real actions; Ad
 
   const archive = buttonNamed(toolbar, "Archive");
   assert.ok(archive && !archive.disabled, "Archive stays enabled");
+});
+
+test("thread toolbar (Messenger): Open in Messenger goes to the archive for an archived encrypted chat (a3048)", () => {
+  const was = { open: global.window.open, thread: global.currentThread };
+  const opened = [];
+  global.window.open = (url) => opened.push(url);
+  try {
+    for (const archived of [true, false]) {
+      global.currentThread = { thread_id: "messenger:42", source: "messenger", account: "", e2ee: true, archived, messages: [] };
+      buttonNamed(messageToolbar(), "Open in Messenger").click();
+    }
+  } finally {
+    global.window.open = was.open;
+    global.currentThread = was.thread;
+  }
+  assert.deepEqual(opened, ["https://www.messenger.com/archived/t/42/", "https://www.messenger.com/e2ee/t/42/"]);
 });
 
 test("thread toolbar (Messenger non-e2ee): Report spam is greyed with the encrypted-only reason, both paths", () => {

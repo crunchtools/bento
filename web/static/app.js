@@ -297,15 +297,15 @@ function bentoReportSpamControl(source, e2ee, name) {
 
 // The messenger.com URL for an open Messenger thread, or "" for any other source. The thread_id is
 // "messenger:<cid>"; the link is /e2ee/t/<cid>/ for an encrypted chat (so Messenger opens it in the e2ee
-// surface) and /t/<cid>/ otherwise. Drives the toolbar's "Open in Messenger" (a2795 live-QE #4). Pure.
+// surface) and /t/<cid>/ otherwise. An encrypted chat in Messenger's archive shows only at /archived/t/<cid>/: its
+// /e2ee/ address says "No chats selected" (a3048). Drives the toolbar's "Open in Messenger" (a2795 live-QE #4). Pure.
 function bentoMessengerThreadUrl(thread) {
   if (!thread || thread.source !== "messenger") return "";
   var tid = String(thread.thread_id || "");
   var cid = tid.indexOf("messenger:") === 0 ? tid.slice("messenger:".length) : tid;
   if (!cid) return "";
-  return thread.e2ee
-    ? "https://www.messenger.com/e2ee/t/" + cid + "/"
-    : "https://www.messenger.com/t/" + cid + "/";
+  if (!thread.e2ee) return "https://www.messenger.com/t/" + cid + "/";
+  return "https://www.messenger.com/" + (thread.archived ? "archived" : "e2ee") + "/t/" + cid + "/";
 }
 
 // The messages in a thread detail that genuinely belong to it, dropping any a stale/contaminated cache entry

@@ -216,6 +216,18 @@ _PUT_AWAY_THERE = (
     " AND later.state NOT IN ('undone', 'failed') AND later.result != 'superseded')"
 )
 
+#: Whether the Messenger conversation ?1 is in Messenger's own archive, as far as Bento knows: it is out of the inbox,
+#: because Scott archived it or a walk of Messenger's list found it gone, and the last move he made with it, if any, was
+#: an archive or unarchive that reached Messenger. Until an archive lands, or when it stays in Bento, Messenger still
+#: lists the chat; and a chat merely outside the inbox (one a search found, a message request) was never archived.
+_ARCHIVED_THERE = (
+    "SELECT MAX(in_inbox) = 0 AND MAX(request) = '' AND MAX(archived_at != '' OR inbox_reason = 'gone-at-source')"
+    " AND COALESCE((SELECT action IN ('archive', 'unarchive') AND landed_at != '' FROM actions"
+    " WHERE thread_id = ?1 AND action IN ('archive', 'unarchive', 'delete', 'spam')"
+    " AND state NOT IN ('undone', 'failed') AND result != 'superseded' ORDER BY id DESC LIMIT 1), 1)"
+    " FROM messages WHERE thread_id = ?1 AND source = 'messenger'"
+)
+
 #: The threads with an action Undo is still on offer for, at the time in the one parameter.
 _UNDO_OFFERED = (
     "(SELECT thread_id FROM actions WHERE state IN ('queued', 'local') AND turn = 0 AND prior != ''"

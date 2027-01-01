@@ -17,6 +17,7 @@ from bento.sources._contract import Placement
 
 from ._constants import (
     _ANY_AGE_IN_INBOX,
+    _ARCHIVED_THERE,
     _CHAT_PREVIEW_HIDDEN,
     _CHAT_SELF_ROW,
     _GMAIL_UNSOURCED,
@@ -1847,6 +1848,7 @@ class InboxMixin(_Base):
             thread_e2ee, thread_unread = self._conn.execute(
                 "SELECT MAX(e2ee), MAX(unread) FROM messages WHERE thread_id = ?", (thread_id,)
             ).fetchone()
+            archived = bool(self._conn.execute(_ARCHIVED_THERE, (thread_id,)).fetchone()[0])
             page_rows, older_cursor = self._thread_page_rows(thread_id, limit, before)
         rows = meta_rows  # title/participants/summary/account all read the whole-thread metadata
         # Messenger: a conversation's list-summary row (message_id 'messenger:L…') is the inbox-list
@@ -1935,6 +1937,7 @@ class InboxMixin(_Base):
             # Sticky e2ee for the toolbar's "Report spam" gate: read over EVERY row for the thread (see the
             # thread_e2ee query above), so an /e2ee/t/ chat whose bubbles predate the flag is still e2ee.
             e2ee=bool(thread_e2ee),
+            archived=archived,
             self_chat=self_chat,
             unread=bool(thread_unread),
             chat_name=chat_name,
