@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from bento import qa_scoreboard
+
 QA = Path(__file__).resolve().parent.parent / "docs" / "manual-qa"
 FRAMEWORK = QA / "FRAMEWORK.md"
 README = QA / "README.md"
@@ -55,3 +57,20 @@ def test_conventions_points_at_the_framework():
     text = CONVENTIONS.read_text(encoding="utf-8")
     assert "## Manual QA: Basic and Enhanced" in text
     assert "docs/manual-qa/FRAMEWORK.md" in text
+
+
+def _run(folder, platform, statuses, build="abc1234", label=""):
+    rows = "\n".join(f"| B{n} | {s} | note |" for n, s in enumerate(statuses, 1))
+    name = f"{platform}-2030-01-02{'-' + label if label else ''}.md"
+    (folder / name).write_text(f"- Bento: build {build}\n\n| Case | Result | Note |\n|---|---|---|\n{rows}\n")
+
+
+def test_scoreboard_goal_needs_ten_of_ten_on_all_five_on_one_build(tmp_path):
+    for p in qa_scoreboard.PLATFORMS:
+        _run(tmp_path, p, ["pass"] * 10)
+    assert qa_scoreboard.goal_met(qa_scoreboard.latest(tmp_path))
+    _run(tmp_path, "slack", ["pass"] * 9 + ["blocked"], label="run2")
+    runs = qa_scoreboard.latest(tmp_path)
+    assert runs["slack"].passed == 9 and not qa_scoreboard.goal_met(runs)
+    _run(tmp_path, "slack", ["pass"] * 10, build="def5678", label="run3")
+    assert not qa_scoreboard.goal_met(qa_scoreboard.latest(tmp_path))  # a different build doesn't count

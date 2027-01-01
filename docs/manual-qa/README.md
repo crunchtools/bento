@@ -17,3 +17,7 @@ scripts: five copies drift.
 Runs are recorded under [`runs/`](runs/), one file per platform per run
 (`YYYY-MM-DD-<platform>.md`). The launch bar is Basic 10/10 on all five platforms;
 Enhanced is measured, not required.
+
+## Scoreboard
+
+`uv run python -m bento.qa_scoreboard` shows where each platform stands against the 0.10.0 goal: a recorded 10/10 run of the script on all five platforms, on one build. It reads the newest file per platform in `runs/` and exits 0 only when the goal is met. `--open` lists every case not yet passing, with its note.
