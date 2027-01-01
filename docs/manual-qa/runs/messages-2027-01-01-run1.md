@@ -10,12 +10,22 @@
 | Case | Result | Evidence |
 |---|---|---|
 | B1 | RUNNING | steps 1 and 2 sent from Google Messages: each once in Bento within 20 s; step 2 unread. Step 3 into a conversation in Bento's Trash and archived at Google: back in both inboxes, unread. Bento listed the step 3 text twice for up to about 90 s, then once |
-| B2 | PENDING | |
-| B3 | PENDING | |
-| B4 | PENDING | |
+| B2 | pass | one tab. With the conversation open in Google: unread there about 9 s after the click, read again within about 17 s. Closed: unread reached Google about 50 s after the click, because Bento waits until nobody has touched the Messages tab for a minute and the runner just had; it said so. Read then took about 9 s. Bento changed at once every time |
+| B3 | pass | self-conversation archived and brought back: Google said "Conversation archived" and "Conversation unarchived" within about 10 s each. The group step ran in the self-conversation, since the owner has no group of his own numbers only. An Archived list opened about 15 s after archiving did not show it until reopened; see Findings |
+| B4 | RUNNING | approved exception, labels live in Bento only (Scott, 2027-01-01). From the inbox with the row ticked: added at once, toast "Labeled", survived a reload; removed with the conversation open, toast "Removed label", cleared in both places. Once, after the reload, the row had the label and the open conversation did not. To be repeated with one tab; the search-results half waits for the hold on searches |
 | B5 | PENDING | |
 | B6 | PENDING | |
 | B7 | PENDING | |
-| B8 | PENDING | |
+| B8 | fail | picture: shown once and opened in a tab at its true size, 320x200. Text file: Bento showed only the word "File", with no name and nothing to open or download; Google shows its name, size and a download button |
 | B9 | fail | Bento said "Couldn't search Google Messages: the search didn't work on its page. Search again in a minute." The live Google page has no message search: no element naming search, no search field, nothing in the main or conversation menu. Run with a recent phrase, since no phrase can work without a search box |
 | B10 | PENDING | |
+
+## To file (this seat can't create Desk items: "403: admin only")
+
+1. **B8: a file in Google Messages shows in Bento only as "File".** Its name is missing and it can't be opened.
+   Probe: the bubble holds `mws-file-message-part` with the label "You sent a file: <name>. Sent on ...", then `mws-file-download[data-e2e-file]` with the name, the size and a button labelled "Download file attachment".
+   In messages-content.js, bentoMsgMediaLabel turns the part's tag into "File", and only `img` elements are collected for reading. Bento's stored message has empty `files` and `attachments`.
+2. **Two Messages tabs: Bento can work in the one Google has switched off.** A mark-unread was settled as done in about 9 s while the live page still showed the conversation read. A send failed with "couldn't look through all of Google Messages' list", then went through on a retry once the session had moved back.
+   From the code: findMessagesTab in background.js takes the first tab that answers; nothing there checks for Google's "Use Google Messages for web here?" notice. That Bento used the switched-off tab is inferred, not seen.
+   Also seen with two tabs open: an older text came back as a second copy in the open conversation, one minute later than the real one, with Reply and React greyed, several times over about 10 minutes. A label put on the conversation landed on that copy, so it came and went with it.
+3. **B9:** filed by Josui Prime under a2943. Evidence: messages-2027-01-01-run1-B9-evidence.md
