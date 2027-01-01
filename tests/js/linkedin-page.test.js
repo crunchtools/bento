@@ -964,6 +964,19 @@ test("a reaction pill that exposes no names stores no reactors (a2878)", async (
   assert.deepEqual([pill.emoji.replace("️", ""), pill.reactors], ["😂", undefined]);
 });
 
+test("the tab reports whether it can actually show its open conversation, not just hold its address (a3040)", async () => {
+  const page = await openPage();
+  // 2-ann==: its messages were observed on load, so the tab genuinely shows it.
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().shown, true);
+  // A conversation begun AFTER the tab loaded: drawn at its own address, but the page never fetched its
+  // messages, so Bento has observed nothing of it. The URL names it, yet the tab cannot show it. This is why a
+  // reaction on it was held forever ("waiting for the conversation to open in LinkedIn"): run() needs showing(cid).
+  page.threads["2-new=="] = [message("2-new==", "n1", "ann", "Just started", START - 60000)];
+  page.location.pathname = "/messaging/thread/2-new==/";
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().open, "2-new==");
+  assert.equal(page.poke({ type: "BENTO_LI_LOOK" })().shown, false);
+});
+
 test("a reaction LinkedIn doesn't show, or doesn't offer, is reported as failed", async () => {
   const deaf = await openPage({ noReact: true });
   const on = { source_message_id: deaf.smid("2-ann==", "Hello there"), emoji: "👏" };

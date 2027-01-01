@@ -824,8 +824,16 @@ function bentoLiFailures(tried, now) {
       // script runs on otherwise means signed-in.
       var liPath = location.pathname || "";
       var liLoggedOut = /\/(authwall|login|checkpoint)(\/|$)/.test(liPath) || liPath.indexOf("/uas/login") === 0;
-      sendResponse({ open: page.openConvId(), busy: busyWith(), walking: yields(), front: document.hasFocus(),
-        touched: lastTouch > 0, unread: !!message.about && isUnread(message.about), signedIn: !liLoggedOut });
+      // ``shown``: the tab doesn't just hold the conversation's address, it can actually drive it -- its messages
+      // have been observed, so pane()/showing() recognise it. A conversation begun AFTER the tab loaded can sit at
+      // its own address with nothing of it ever fetched (the page drew it before Bento observed any of it, and the
+      // worker never reloaded a tab already at that address): the URL names it, but the tab can't show it, so a
+      // reaction on it was held forever. The worker reloads when the tab is at the conversation but shown is false,
+      // which makes the page refetch it (a3040).
+      var open = page.openConvId();
+      sendResponse({ open: open, busy: busyWith(), walking: yields(), front: document.hasFocus(),
+        touched: lastTouch > 0, unread: !!message.about && isUnread(message.about),
+        shown: !!open && showing(open), signedIn: !liLoggedOut });
       return undefined;
     }
     if (message.type !== "BENTO_LI_RUN") return undefined;

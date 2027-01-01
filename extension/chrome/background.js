@@ -2560,7 +2560,11 @@ async function driveLinkedinTab(job) {
   if (!form && !/^[\w=+-]+$/.test(cid)) return { ok: false, retry: false, error: "there is no LinkedIn conversation to do that in" };
   if (found.look.busy) return { ok: false, retry: true, error: found.look.busy };
   const tabId = found.tab.id;
-  const moved = !!form || found.look.open !== cid;
+  // Reload when the tab is elsewhere, or when it is AT the conversation's address but the page can't actually show
+  // it (found.look.shown === false): a conversation begun after the tab loaded sits at its address with nothing of
+  // it fetched, so without a reload the page never observes it and the job is held forever (a3040). An older content
+  // script that doesn't report shown leaves it undefined, so only an explicit false forces the extra reload.
+  const moved = !!form || found.look.open !== cid || (!form && found.look.shown === false);
   if (moved) await openLinkedinPage(tabId, form || LINKEDIN_THREADS + cid + "/");
   if (job.draft) typedDrafts.delete(job.draft.id);
   const { resp, lost } = await messageTab(tabId, { type: "BENTO_LI_RUN", job: job }, LINKEDIN_JOB_TIMEOUT_MS);

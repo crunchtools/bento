@@ -102,6 +102,34 @@ test("the conversation already open isn't loaded again, and a message to nobody 
   assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[3, true], [4, false]]);
 });
 
+test("a reaction in a conversation begun after the tab loaded is reloaded so it can be applied (a3040)", async () => {
+  // The tab IS at the conversation's thread URL, but the conversation began after the page loaded and the page
+  // never fetched its messages, so linkedin-content.js can't recognise it: its LOOK reports shown:false. Before the
+  // fix the worker saw open===cid and refused to reload (moved stayed false), so the reaction was held forever
+  // ("waiting for the conversation to open in LinkedIn"). The fix reloads the tab; the page refetches, the
+  // conversation is recognised (shown flips true), and the reaction goes on.
+  let reloaded = false; // the page can show the conversation only once a (re)load has made it fetch it
+  let url = THREADS + "2-new==/";
+  const tab = { id: 7, look: () => ({ shown: reloaded }) };
+  Object.defineProperty(tab, "url", { enumerable: true, get: () => url, set: (v) => { url = v; reloaded = true; } });
+  const worker = loadWorker({
+    tab,
+    run: () => (reloaded ? { ok: true } : { ok: false, retry: true, error: "waiting for the conversation to open in LinkedIn" }),
+    actions: [{ id: 9, action: "react", thread_id: "linkedin:2-new==", emoji: "👍" }],
+  });
+  await worker.drainActions();
+  assert.ok(worker.log.visited.includes(THREADS + "2-new==/"), "the tab is reloaded to make the page fetch the conversation");
+  assert.deepEqual(results(worker.log).map((r) => [r.id, r.ok]), [[9, true]]);
+});
+
+test("a conversation the tab already shows is not reloaded (a3040 guards against a needless reload)", async () => {
+  const tab = { id: 7, url: THREADS + "2-ann==/", look: () => ({ shown: true }) };
+  const worker = loadWorker({ tab, actions: [{ id: 9, action: "react", thread_id: "linkedin:2-ann==", emoji: "👍" }] });
+  await worker.drainActions();
+  assert.deepEqual(worker.log.visited, []);
+  assert.equal(results(worker.log)[0].ok, true);
+});
+
 test("with no LinkedIn tab a send is held and says why, and an action isn't even taken off the queue", async () => {
   const worker = loadWorker({ tab: null, sends: [draft], actions: [{ id: 5, action: "archive", thread_id: "linkedin:2-ann==" }] });
   await worker.drainSends();
