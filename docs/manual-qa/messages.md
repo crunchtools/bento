@@ -15,6 +15,7 @@ done, and scoring live in [FRAMEWORK.md](FRAMEWORK.md); read it and the [README]
 ### B1: A new message arrives
 
 1. Have a new message arrive in a conversation (send yourself one).
+2. Have someone else send you one too, in a conversation that was archived or partly deleted in Bento before. Self-sent mail alone doesn't prove arrival.
 
 **Pass when:** within a minute it appears once in Bento's inbox under the right conversation, unread, with the right sender and time, matching Google Messages.
 
