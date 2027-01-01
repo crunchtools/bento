@@ -216,16 +216,19 @@ def test_new_message_and_picker_declarations() -> None:
     for sid in ("slack", "messages", "messenger", "linkedin"):
         assert SOURCES[sid].requires_picker is True, sid
     assert SOURCES["gmail"].requires_picker is False
-    # S10/D3: Messenger's and LinkedIn's own search can start a brand-new chat; Slack's and Google Messages'
-    # pickers resolve to an existing conversation only.
-    for sid in ("messenger", "linkedin"):
+    # S10/D3: Messenger's, LinkedIn's and Slack's own search can start a brand-new chat; Google Messages' picker
+    # resolves a name to an existing conversation only.
+    for sid in ("messenger", "linkedin", "slack"):
         assert SOURCES[sid].picker_new_from_search is True, sid
-    for sid in ("gmail", "slack", "messages"):
+    for sid in ("gmail", "messages"):
         assert SOURCES[sid].picker_new_from_search is False, sid
     # a2911: on Google Messages a typed phone number starts a conversation; a typed name still doesn't.
     assert [sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_new_from_number] == ["messages"]
-    # a2869: on LinkedIn alone a typed name is not enough, the person has to be picked from who it found.
-    assert [sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_people_search] == ["linkedin"]
+    # a2869, a2941: there a typed name is not enough, the person has to be picked from who the service found. Slack
+    # takes one at a time.
+    assert {sid for sid in KNOWN_SOURCES if SOURCES[sid].picker_people_search} == {"linkedin", "slack"}
+    assert SOURCES["linkedin"].picker_people_group is True
+    assert SOURCES["slack"].picker_people_group is False
 
 
 def test_api_sources_returns_the_five(tmp_path: Path) -> None:

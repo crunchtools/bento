@@ -20,6 +20,7 @@ from bento.newsletter import (
     resolve_article_url,
 )
 from bento.sources import KNOWN_SOURCES, SOURCES
+from bento.sources._contract import new_person_id
 from bento.store import (
     CATEGORY_PATH_TOKENS,
     FOLDER_LABEL_PATHS,
@@ -581,7 +582,10 @@ class ThreadsMixin(_Base):
         Empty dict for a blank compose or an unknown thread."""
         detail = self._store.get_thread(thread_id)
         if detail is None:
-            return {}
+            # Someone picked from Slack's people search has no conversation yet, so the send names the person. Never
+            # blank: an extension too old to open the DM would take that as "whatever Slack has open" (a2941).
+            person = new_person_id(thread_id, "slack")
+            return {"slack_channel": f"new:{person}"} if person else {}
         messages = detail.messages or []
         last = messages[-1] if messages else None
         base_subject = detail.subject or (last.subject if last else "")

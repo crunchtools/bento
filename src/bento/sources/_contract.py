@@ -186,14 +186,15 @@ class SourceDescriptor:
     #: reply would and a wrong recipient stays impossible (spec §4.3).
     requires_picker: bool = False
     #: True when, within that picker, a typed name can START a genuinely new conversation (Messenger's
-    #: own search finds the person), vs. choosing only an existing conversation (Slack, Google Messages,
+    #: own search finds the person), vs. choosing only an existing conversation (Google Messages,
     #: where a typed name is not an identity). The compose picker reads this, never a source name.
     picker_new_from_search: bool = False
-    #: True when that search must be answered with a pick (LinkedIn: many people share a name, and strangers
+    #: True when that search must be answered with a pick (LinkedIn, Slack: many people share a name, and strangers
     #: come first). The compose editor then shows who the service found, and only the person Scott picked can
-    #: be written to: the draft carries their own id (``new_people_ids``), never just a typed name. Several people
-    #: picked make one group conversation.
+    #: be written to: the draft carries their own id (``new_people_ids``), never just a typed name.
     picker_people_search: bool = False
+    #: Whether several people picked there make one group conversation. False takes one person at a time (Slack).
+    picker_people_group: bool = True
     #: True when a typed phone number can start a new conversation (Google Messages' Start chat, a2911). A typed
     #: name still can't: the draft carries the number itself (``new_phone_number``), and the extension sends only
     #: once the service shows that same number back.
@@ -243,6 +244,7 @@ class SourceDescriptor:
             "requires_picker": self.requires_picker,
             "picker_new_from_search": self.picker_new_from_search,
             "picker_people_search": self.picker_people_search,
+            "picker_people_group": self.picker_people_group,
             "picker_new_from_number": self.picker_new_from_number,
             # True where the source has a web history search Bento can drive; the web UI submits a platform
             # phrase search for the account off this flag, never a source name (B9 user-facing, a2871).

@@ -745,7 +745,7 @@ function bentoSendLabel(target, maybeSent) {
     (notes.length ? " (" + notes.join(", ") + ")" : "");
 }
 
-// Who a To line names, where a person counts only once picked from the service's people search (LinkedIn): its names in
+// Who a To line names, where a person counts only once picked from the service's people search (LinkedIn, Slack): its names in
 // order, each {name, person}, ``person`` the pick {name, thread_id} or null. Names are separated by commas, and a picked
 // one may hold commas itself ("Dee Dunn, MBA"). Two picks of one name, with that name there once: nobody can tell which
 // is meant, so neither counts. Pure, DOM-free.
@@ -781,15 +781,15 @@ function bentoNewThreadId(people) {
 // is picked rather than typed (``requires_picker``, spec 003 §4.3, S10/D3). A name resolves when exactly one
 // known conversation carries it: returns that thread_id. Otherwise, a source whose service can start a brand
 // new chat from a typed name (``allowNew`` = descriptor.picker_new_from_search, Messenger) sends an empty
-// thread_id and the extension runs the service's own New-message search; every other picker source (Slack,
-// Google Messages, LinkedIn) is refused with a "why" and the editor stays open, since a name there is not an
+// thread_id and the extension runs the service's own New-message search; every other picker source (Google
+// Messages, or LinkedIn and Slack until a person is picked) is refused with a "why" and the editor stays open, since a name there is not an
 // identity (no match) or is shared across people (a collapsed entry with no thread_id). ``numbers`` names the source
 // when it also takes a typed phone number (picker_new_from_number, a2911). Pure, DOM-free.
 function bentoPickerTarget(name, recipients, allowNew, picked, numbers) {
   const want = String(name || "").trim().toLowerCase();
   // An empty To never enables Send, not even on a search picker: there is nobody to start a chat with yet.
   if (!want) return { error: "Type who you want to message." };
-  // Where the search must be answered with a pick (``allowNew`` "pick", LinkedIn, a2869), ``picked`` is everyone Scott
+  // Where the search must be answered with a pick (``allowNew`` "pick", LinkedIn and Slack, a2869), ``picked`` is everyone Scott
   // chose, each {name, thread_id}. They count only while To names them and nobody else, and then beat a known
   // conversation of the same name, since he pointed at those people. Several make a group (a2937).
   const named = allowNew === "pick" ? bentoPeopleIn(name, picked) : [];

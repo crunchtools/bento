@@ -1017,11 +1017,14 @@ function bentoSlackMediaId(sourceMessageId, index) {
     });
   }
 
-  // What the worker may have changed in Slack for something done in Bento. Each goes through Slack's own API
-  // (slack-api.js) and drives nothing in the page, so it waits for neither the tab nor whatever else is using it.
+  // What the worker may have asked or changed in Slack for something done in Bento. Each goes through Slack's own API
+  // (slack-api.js) and drives nothing in the page, so it waits for neither the tab nor whatever else is using it. What
+  // one resolves to goes back with the answer.
   var SLACK_CHANGES = {
     BENTO_SLACK_REACT: function (api, want) { return api.react(want); },
     BENTO_SLACK_MARK: function (api, want) { return api.mark(want); },
+    BENTO_SLACK_PEOPLE: function (api, want) { return api.findPeople(want); },
+    BENTO_SLACK_DM: function (api, want) { return api.openDm(want); },
     BENTO_SLACK_ARCHIVE: function (api, want) {
       return api.setConversationOpen(want.cid, want.open === true, want.deadline).then(function (r) {
         // A channel is never closed: Bento's own archive stands, so that is a success with nothing done in Slack.
@@ -1051,7 +1054,7 @@ function bentoSlackMediaId(sourceMessageId, index) {
         sendResponse({ ok: false, retry: true, error: "Slack is still loading" });
         return;
       }
-      SLACK_CHANGES[message.type](api, message).then(function () { sendResponse({ ok: true, error: "" }); }, function (err) {
+      SLACK_CHANGES[message.type](api, message).then(function (got) { sendResponse(Object.assign({ ok: true, error: "" }, got)); }, function (err) {
         var final = err.refused === true && err.code !== "ratelimited"; // asking again won't change it
         sendResponse({ ok: false, retry: !final, error: String((err && err.message) || err).replace(/^Bento: /, "") });
       });

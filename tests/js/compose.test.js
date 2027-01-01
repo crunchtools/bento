@@ -39,7 +39,7 @@ function editor(ask) {
   }, pageGlobals));
   vm.runInContext(SOURCE, page);
   vm.runInContext(`const fillForReal = fillEditorFields; const paintForReal = paintEditorMode; fillEditorFields = paintEditorMode = scheduleEditorSave = function () {}; currentDraft = { id: 1, kind: "compose" };
-    accountKindByAddress = { fb: "messenger", li: "linkedin", mail: "gmail" };`, page);
+    accountKindByAddress = { fb: "messenger", li: "linkedin", sl: "slack", mail: "gmail" };`, page);
   return {
     page,
     list,
@@ -162,8 +162,9 @@ test("compose (LinkedIn): the people found are listed with their headline, and p
   assert.equal(page.page.editorSend.disabled, false);
 });
 
-/** A new LinkedIn message whose people search finds ``directory[name]``; ``find(i)`` presses Find and picks the i-th. */
-async function linkedinTo(directory, known = []) {
+/** A new message, LinkedIn's unless ``from`` says, whose people search finds ``directory[name]``; ``find(i)`` presses Find
+ * and picks the i-th. */
+async function linkedinTo(directory, known = [], from = "li") {
   const searched = [];
   const page = editor((url) => Promise.resolve(url.startsWith("/api/people")
     ? { done: true, people: directory[new URL(url, "http://x").searchParams.get("name")] || [], error: "" } : { recipients: known }));
@@ -175,7 +176,7 @@ async function linkedinTo(directory, known = []) {
     postJSON: async (url, body) => { searched.push(body.name); return {}; },
     postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); } });
   Object.assign(page.page.document, { getElementById: (id) => (id === "editor-to-list" ? list : parts[id] || null), createElement: el });
-  await page.pick("li");
+  await page.pick(from);
   const look = () => vm.runInContext("updatePickerSendState()", page.page); // what the autosave does, stubbed here
   return { page: page.page, searched, patched, note: parts["editor-people-note"],
     to: () => page.page.editorTo.value,
@@ -282,7 +283,7 @@ test("compose (Slack): a strict picker keeps Send disabled until the To resolves
     editorTo: Object.assign(field(), { value: "" }), editorCc: field(), editorSubject: field(), editorBody: field(),
     editorStatus: {}, editorSend: send, EDITOR_TITLES: {},
   });
-  page.page.document.getElementById = (id) => (id === "editor-to-list" ? page.list : { textContent: "" });
+  page.page.document.getElementById = (id) => (id === "editor-to-list" ? page.list : { textContent: "", querySelector: () => ({}) });
   vm.runInContext("fillEditorFields = fillForReal; paintEditorMode = paintForReal; editorFrom.value = 'slk'; accountKindByAddress.slk = 'slack';", page.page);
   await page.pick("slk"); // loads the Slack recipients and fills the fields
   vm.runInContext("fillEditorFields(currentDraft);", page.page);
@@ -307,7 +308,7 @@ async function texting(names) {
     editorTo: field(), editorCc: field(), editorSubject: field(), editorBody: field(), editorStatus: {}, editorSend: send,
     postJSON2: (method, url, body) => { patched.push(body.thread_id); return Promise.reject(new Error("far enough")); },
   });
-  page.page.document.getElementById = (id) => ({ "editor-to-list": page.list, "editor-to-why": why }[id] || { textContent: "" });
+  page.page.document.getElementById = (id) => ({ "editor-to-list": page.list, "editor-to-why": why }[id] || { textContent: "", querySelector: () => ({}) });
   vm.runInContext("fillEditorFields = fillForReal; paintEditorMode = paintForReal; accountKindByAddress.txt = 'messages'; accountKindByAddress.slk = 'slack';", page.page);
   await page.pick("txt");
   return { page, send, label, why, patched,
@@ -502,4 +503,24 @@ test("chat bubble: Retry carries his word to send again only when its button war
   const refused = openDraft(MAIL, refuse409);
   await assert.rejects(refused.retry(false), /HTTP 409/);
   assert.equal(sends(refused), 0);
+});
+
+test("compose (Slack): a member he never wrote to is found, picked and written to by their own id (a2941)", async () => {
+  const member = (name, id) => ({ ...found(name, id), thread_id: "slack:new:" + id });
+  const known = [{ name: "Ned Porter", thread_id: "slack:D0NED" }, { name: "Ann Archer, Cat Cole", thread_id: "slack:C0GRP" }];
+  const slack = await linkedinTo({ Dee: [member("Dee Dunn", "U0OTHER"), member("Dee Dunn", "U0DEE")], Bob: [member("Bob Baker", "U0BOB")] }, known, "sl");
+  slack.type("Dee");
+  assert.equal(slack.off(), "Find this person below and pick them."); // a typed name alone never sends
+  await slack.find(1);
+  assert.deepEqual([slack.to(), slack.off()], ["Dee Dunn", ""]);
+  await slack.send();
+  assert.deepEqual(slack.patched, ["slack:new:U0DEE"]);
+  slack.type("Dee Dunn, Bob"); // Slack takes one new person at a time
+  assert.match(slack.off(), /one person at a time/);
+  await slack.find(0);
+  assert.match(slack.off(), /one person at a time/);
+  await slack.send();
+  assert.equal(slack.patched.length, 1);
+  for (const { name } of known) { slack.type(name); await slack.send(); } // what he already has works as before
+  assert.deepEqual(slack.patched.slice(1), ["slack:D0NED", "slack:C0GRP"]);
 });

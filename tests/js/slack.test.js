@@ -999,8 +999,18 @@ test("react: Slack's answer is passed on; only its own no is final", async () =>
   assert.equal((await reactThrough(refuse("timed out"))).retry, true);
 });
 
+test("a new message's people search and its DM answer with what Slack gave, or why not (a2941)", async () => {
+  const people = [{ id: "U0DEE", name: "Dee Dunn", headline: "Baker", connected: true }];
+  const api = { findPeople: async () => ({ people }), openDm: async (want) => ({ cid: want.user === "U0DEE" ? "D0NEW01" : "" }) };
+  assert.deepEqual(await changeThrough(api, { type: "BENTO_SLACK_PEOPLE", name: "Dee" }), { ok: true, error: "", people });
+  assert.deepEqual(await changeThrough(api, { type: "BENTO_SLACK_DM", user: "U0DEE" }), { ok: true, error: "", cid: "D0NEW01" });
+  const no = { openDm: async () => { throw Object.assign(new Error("Bento: Slack conversations.open: user_disabled"), { refused: true }); } };
+  assert.deepEqual(await changeThrough(no, { type: "BENTO_SLACK_DM", user: "U0DEE" }),
+    { ok: false, retry: false, error: "Slack conversations.open: user_disabled" });
+});
+
 test("a change waits for a page whose Slack API hasn't loaded", () => {
-  for (const type of ["BENTO_SLACK_REACT", "BENTO_SLACK_MARK", "BENTO_SLACK_ARCHIVE"]) {
+  for (const type of ["BENTO_SLACK_REACT", "BENTO_SLACK_MARK", "BENTO_SLACK_ARCHIVE", "BENTO_SLACK_PEOPLE", "BENTO_SLACK_DM"]) {
     let reply = null;
     slackPage({}).listen({ type, cid: DM }, (r) => { reply = r; });
     assert.deepEqual(plain(reply), { ok: false, retry: true, error: "Slack is still loading" });

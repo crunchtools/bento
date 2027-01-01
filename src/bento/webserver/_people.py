@@ -2,7 +2,7 @@
 """People search for a new message: the compose editor asks a service who carries a name, the extension
 asks the service's own search in the open tab, and Scott picks the person from what it found.
 
-Only for a source that declares ``picker_people_search`` (LinkedIn): many people share a name there, so a
+Only for a source that declares ``picker_people_search`` (LinkedIn, Slack): many people share a name there, so a
 typed name never sends by itself. What was found lives IN MEMORY only, bounded, and goes with the process.
 
 No name, headline or typed query is ever logged: these are people, and Scott's own words (P1/P2).

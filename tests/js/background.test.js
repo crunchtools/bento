@@ -2564,6 +2564,64 @@ test("sendSlackDraft: opens the thread, sends once, then puts the tab back", asy
   assert.deepEqual([diag.type, diag.navIssued, diag.urlAfterNavOk, diag.composerCleared], ["slack-send", 1, 1, 1]);
 });
 
+// As the server hands over a draft to someone picked from Slack's people search.
+const SLACK_NEW = { id: 9, account: "E0GRID01", thread_id: "slack:new:U0DEE", slack_conv_id: "", slack_channel: "new:U0DEE", to: "Dee Dunn", body: "hi" };
+
+test("sendSlackDraft: to someone he never wrote to, the DM with them is opened first and the message goes into it (a2941)", async () => {
+  const asked = [];
+  const typed = [];
+  const { worker, log } = slackSendWorker({ answer: (m, reply) => {
+    if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
+    if (m.type === "BENTO_SLACK_DM") { asked.push([m.account, m.user]); reply({ ok: true, error: "", cid: "D0NEW01" }); }
+    if (m.type === "BENTO_SEND_SLACK") typed.push([m.draft.id, m.draft.slack_channel, m.draft.body]);
+    sendOk(m, reply);
+  } });
+  assert.equal((await worker.sendSlackDraft(SLACK_NEW)).ok, true);
+  await settle();
+  assert.deepEqual(asked, [["E0GRID01", "U0DEE"]]);
+  assert.deepEqual(typed, [[9, "D0NEW01", "hi"]]);
+  assert.equal(log.navs[0], "https://app.slack.com/client/E0GRID01/D0NEW01");
+  assert.deepEqual(notedSends(log).map(({ cid, root, dm }) => [cid, root, dm]), [["D0NEW01", "", true]]); // so it shows in Bento
+});
+
+test("sendSlackDraft: with no DM to put it in, a message to someone new is never typed anywhere (a2941)", async () => {
+  const outcome = async (said, o = {}) => {
+    const { worker, log } = slackSendWorker({ ...o, answer: (m, reply) => {
+      if (m.type === "BENTO_SLACK_LOOK") reply(o.quiet ? null : LOOK);
+      if (m.type === "BENTO_SLACK_DM") reply(said);
+      sendOk(m, reply);
+    } });
+    const sent = await worker.sendSlackDraft({ ...SLACK_NEW, ...o.draft });
+    await settle();
+    assert.deepEqual([sent.ok, log.sent, log.navs], [false, [], []]);
+    return sent.error;
+  };
+  assert.equal(await outcome({ ok: false, error: "Slack conversations.open: user_disabled" }), "Slack conversations.open: user_disabled; nothing was sent");
+  assert.equal(await outcome({ ok: true, error: "" }), "Slack didn't open the conversation; nothing was sent");
+  assert.equal(await outcome(null), "Slack went quiet; nothing was sent");
+  assert.equal(await outcome(null, { quiet: true }), "no answer from the Slack tab; nothing was sent");
+  assert.equal(await outcome(null, { tabs: [] }), "no open Slack tab; nothing was sent");
+  assert.match(await outcome(null, { draft: { thread_id: "slack:new:U0DEE,U0BOB" } }), /can't tell who this is for/);
+});
+
+test("drainPeople: a name typed for a Slack message is looked up in that workspace, and answered either way (a2941)", async () => {
+  const people = [{ id: "U0DEE", name: "Dee Dunn", headline: "Baker", connected: true }];
+  const look = async (o) => {
+    const asked = [];
+    const reports = [];
+    const { worker } = slackSendWorker({ ...o, answer: (m, reply) => {
+      if (m.type === "BENTO_SLACK_LOOK") reply(LOOK);
+      if (m.type === "BENTO_SLACK_PEOPLE") { asked.push([m.account, m.name]); reply({ ok: true, error: "", people }); }
+    } });
+    worker.bentoFetch = async () => ({ ok: true, json: async () => ({ searches: [{ account: "E0GRID01", name: "Dee" }] }) });
+    worker.postBestEffort = async (_path, body) => { reports.push(plain(body)); };
+    await worker.drainPeople();
+    return [asked, reports];
+  };
+  assert.deepEqual(await look({}), [[["E0GRID01", "Dee"]], [{ account: "E0GRID01", name: "Dee", people, error: "" }]]);
+  assert.deepEqual(await look({ tabs: [] }), [[], [{ account: "E0GRID01", name: "Dee", people: [], error: "no open Slack tab" }]]);
+});
+
 test("a sent Slack message is read back once the tab is back where it was; one that wasn't sent is not (a2805)", async () => {
   const asked = [];
   const { worker, log } = slackSendWorker({ answer: (m, reply) => {

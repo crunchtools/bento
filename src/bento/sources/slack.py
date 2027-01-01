@@ -25,7 +25,7 @@ SLACK = SourceDescriptor(
         "archive": "native",  # DM / group DM close in Slack (conversations.close); a CHANNEL's stays Bento-local
         "unarchive": "native",  # DM / group DM reopen in Slack (conversations.open)
         "label": "bento",
-        "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
+        "new_message": "native",  # via the recipient picker (S3b): a known conversation, or a person picked (a2941)
         "reply": "native",
         "react": "native",
         "open_attachments": "native",  # the API names them, the extension fetches the contents (a2903)
@@ -68,11 +68,15 @@ SLACK = SourceDescriptor(
         dom_list=False,
         client_floor=True,
     ),
-    requires_picker=True,  # a new Slack message picks a known conversation (no typed identity)
-    picker_new_from_search=False,  # existing conversations only; a typed name cannot start one
+    requires_picker=True,  # a name is not an identity: composing picks a conversation or a person
+    picker_new_from_search=True,  # Slack's people search can start a DM with someone new (a2941)
+    picker_people_search=True,  # ... but only with the person Scott picks from it
+    picker_people_group=False,  # ... and only one: a new group DM is still started in Slack
     reaction_reactors=True,  # the Slack reactions API lists who reacted (resolved to names), so hover shows them
     # A Slack send must name its conversation: with none, the extension has nothing to check the
-    # open page against and would post into whatever Slack has open (today's guard, unchanged).
+    # open page against and would post into whatever Slack has open (today's guard, unchanged). A message to
+    # someone new names the person instead ("new:<member id>"), which no open page matches: the extension opens
+    # the DM with them first and sends into that, and one too old to know how sends nothing (a2941).
     send_refusal=lambda row: (
         None
         if str(row["slack_channel"] or "")

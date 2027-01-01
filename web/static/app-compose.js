@@ -204,8 +204,15 @@
   // conversation may start a new one not at all, as typed, or by picking the person.
   function pickerTargetNow(descriptor) {
     const allowNew = descriptor.picker_people_search ? "pick" : !!descriptor.picker_new_from_search;
-    return bentoPickerTarget(editorTo.value, pickerRecipients, allowNew, pickedPeople,
+    const target = bentoPickerTarget(editorTo.value, pickerRecipients, allowNew, pickedPeople,
       descriptor.picker_new_from_number ? descriptor.id : "");
+    // Where the service takes one new person at a time (Slack), several are refused, picked or not. A group he already
+    // has is a conversation, found by its name above (a2941).
+    const startsNew = !!target.error || bentoIsNewChat(target.thread_id);
+    if (allowNew === "pick" && !descriptor.picker_people_group && startsNew && bentoPeopleIn(editorTo.value, pickedPeople).length > 1) {
+      return { error: "Bento can start a " + descriptor.label + " conversation with one person at a time. For a group, pick one you already have." };
+    }
+    return target;
   }
 
   // Who Send would text, {to, isNew}, where a typed number may start the conversation: the button names them (a2911).
@@ -269,7 +276,7 @@
     const chat = bentoIsChatSource(source);
     const chatPickerCompose = !!descriptor.requires_picker && d.kind === "compose";
     editorStatus.textContent = chatPickerCompose
-      ? ("Pick a conversation you already have" + (descriptor.picker_people_search ? ", or type a name and find them on " + descriptor.label + ". For a group, add more names after a comma."
+      ? ("Pick a conversation you already have" + (descriptor.picker_people_search ? ", or type a name and find them on " + descriptor.label + "." + (descriptor.picker_people_group ? " For a group, add more names after a comma." : "")
         : descriptor.picker_new_from_search ? ", or type a name to start a new chat."
           : descriptor.picker_new_from_number ? ", or type a phone number." : "."))
       : chat

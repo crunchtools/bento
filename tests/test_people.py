@@ -20,6 +20,7 @@ def store() -> Store:
     held = Store(":memory:")
     held.upsert_account(address="linkedin", kind="linkedin")
     held.upsert_account(address="a@example.com", kind="gmail")
+    held.upsert_account(address="E0GRID01", kind="slack")
     return held
 
 
@@ -116,6 +117,35 @@ def test_only_a_picked_person_or_a_whole_number_may_be_sent_to_without_a_convers
     sent = store.send_draft(draft["id"], token)
     assert sent is not None
     assert (sent.get("state") == "queued") is queued
+
+
+def _compose_to(app: BentoApp, thread_id: str) -> tuple[int, dict]:
+    """Write a new Slack message to ``thread_id`` the way the editor does, and press Send."""
+    draft = _post(app, "/api/drafts", kind="compose", account="E0GRID01")[1]
+    path = f"/api/drafts/{draft['id']}"
+    app.handle("PATCH", path, None, json.dumps({"thread_id": thread_id, "to": "Dee Dunn"}).encode())
+    body = {"account": "E0GRID01", "source": "slack", "to": "Dee Dunn", "body": "hi"}
+    app.handle("PATCH", path, None, json.dumps(body).encode())
+    return _post(app, f"{path}/send", token=_post(app, f"{path}/arm")[1]["token"])
+
+
+def test_a_slack_message_goes_out_to_a_member_he_never_wrote_to(app: BentoApp, store: Store) -> None:
+    """Picked from Slack's people search, with no conversation in Bento (a2941)."""
+    assert _post(app, "/api/people", account="E0GRID01", name="Dee Dunn")[0] == 200
+    dee = {"id": "U0DEE", "name": "Dee Dunn", "headline": "Baker", "connected": True}
+    _post(app, "/api/people/report", account="E0GRID01", name="Dee Dunn", people=[dee], error="")
+    [person] = _get(app, "/api/people?account=E0GRID01&name=Dee%20Dunn")["people"]
+    assert person["thread_id"] == "slack:new:U0DEE"
+    assert _compose_to(app, person["thread_id"])[0] == 200
+    [send] = store.pending_sends("E0GRID01")
+    # The person, and never a blank place: an older extension takes that as whatever Slack has open.
+    assert (send["thread_id"], send["slack_channel"], send["slack_conv_id"]) == ("slack:new:U0DEE", "new:U0DEE", "")
+
+
+@pytest.mark.parametrize("thread_id", ["slack:new:", "slack:new:U0DEE,U0BOB", "slack:new:a&b", "slack:D0STALE", ""])
+def test_a_slack_message_to_nobody_in_particular_is_refused(app: BentoApp, store: Store, thread_id: str) -> None:
+    assert _compose_to(app, thread_id)[0] != 200
+    assert store.pending_sends("E0GRID01") == []
 
 
 def test_the_number_behind_a_new_text() -> None:

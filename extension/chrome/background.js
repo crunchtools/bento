@@ -1734,7 +1734,9 @@ async function slackSendViaTab(tabId, draft, deadline, inPage) {
 // reported as failed must not go out later, when Scott may already have retried it. ``retry``: Slack was in use or
 // being read, so nothing was typed and the draft waits. ``maybe_sent``: it may have gone out, and nothing showed that
 // it did.
-async function sendSlackDraft(draft) {
+async function sendSlackDraft(queued) {
+  const { draft, error } = await slackDraftWithPlace(queued);
+  if (error) return { ok: false, error: error + "; nothing was sent" };
   const sent = await onSlackTab((visit) => sendOnSlackTab(draft, visit));
   if (sent.retry) sendAgainSoon();
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
@@ -1755,6 +1757,30 @@ async function sendSlackDraft(draft) {
   }
   readSlackLightly(draft.account);
   return sent;
+}
+
+// A draft to someone picked from Slack's people search ("slack:new:<member id>") names no conversation yet: the DM with
+// that person is opened now that Scott has pressed Send, and the draft goes into it like any other. Resolves
+// ``{draft}``, or ``{error}`` when Slack gave no DM with them (a2941).
+async function slackDraftWithPlace(draft) {
+  const threadId = draft.thread_id || "";
+  if (!threadId.startsWith("slack:new:")) return { draft: draft };
+  const [, user] = /^slack:new:([A-Z0-9]+)$/.exec(threadId) || [];
+  if (!user) return { error: "Bento can't tell who this is for" };
+  const opened = await askSlack(draft.account, { type: "BENTO_SLACK_DM", user: user });
+  if (!opened.ok || !opened.cid) return { error: opened.error || "Slack didn't open the conversation" };
+  return { draft: { ...draft, thread_id: "slack:" + opened.cid, slack_conv_id: opened.cid, slack_channel: opened.cid } };
+}
+
+// Ask Slack something through any of the account's tabs that answers; nothing in the page moves (slack-content.js
+// SLACK_CHANGES). Resolves its answer, or ``{ok: false, error}``.
+async function askSlack(account, question) {
+  const [best] = await rankSlackTabs(account, "", false);
+  if (!best) return { ok: false, error: "no open Slack tab" };
+  if (!best.look) return { ok: false, error: "no answer from the Slack tab" };
+  const message = { ...question, account: account, deadline: Date.now() + SLACK_ACT_TIMEOUT_MS };
+  const { resp } = await messageTab(best.tab.id, message, SLACK_ACT_TIMEOUT_MS);
+  return resp || { ok: false, error: "Slack went quiet" };
 }
 
 // Try the sends that had to wait again shortly: one look for all of them.
@@ -2392,7 +2418,7 @@ chrome.runtime.onMessage.addListener(function (message, sender) {
   return undefined;
 });
 
-// Look up the names Scott typed for a new message, and hand Bento who LinkedIn found. He is waiting for the answer, so
+// Look up the names Scott typed for a new message, and hand Bento who LinkedIn or Slack found. He is waiting for the answer, so
 // a search that can't be done now is answered with the reason, never held. Names go only to Bento and are never logged.
 async function drainPeople() {
   return oneAtATime(drainPeopleOnce);
@@ -2407,7 +2433,9 @@ async function drainPeopleOnce() {
     return; // Bento is down; the next poke or alarm asks again
   }
   for (const { account, name } of searches) {
-    const r = account === LINKEDIN_ACCOUNT ? await onLinkedinTab({ people: name }) : { ok: false, error: "this account can't look people up" };
+    // Bento only hands out a search for an account that can do it: LinkedIn's, or a Slack workspace's.
+    const r = account === LINKEDIN_ACCOUNT ? await onLinkedinTab({ people: name })
+      : await askSlack(account, { type: "BENTO_SLACK_PEOPLE", name: name });
     await postBestEffort(PEOPLE_REPORT_PATH, { account: account, name: name, people: r.people || [], error: r.ok ? "" : r.error });
   }
 }

@@ -9,7 +9,8 @@
 //    anything else, so a bug can never post, delete, or touch message content. Two writes are
 //    conversations.close / conversations.open -- hiding or restoring a DM or group DM in your own sidebar,
 //    the mirror of a Bento archive/unarchive. They move no message and leave no trace in a conversation; a
-//    CHANNEL is never closed (that would be /leave), and setConversationOpen refuses one. Two are
+//    CHANNEL is never closed (that would be /leave), and setConversationOpen refuses one. conversations.open also
+//    starts the DM with a person you picked in Bento, once you press Send (openDm). Two are
 //    reactions.add / reactions.remove, your own emoji on one message, made only by react() for a reaction you
 //    picked in Bento. The last is conversations.mark, how far you have read in a conversation, moved only by mark()
 //    for one you marked read or unread in Bento. Sending stays on the explicit composer path in slack-content.js.
@@ -39,6 +40,7 @@
     "users.list": 1,
     "search.messages": 1,
     "search.modules.messages": 1,
+    "search.modules.people": 1,
     "emoji.list": 1,
     "reactions.get": 1,
     "team.info": 1,
@@ -46,8 +48,8 @@
     "usergroups.list": 1,
     "drafts.list": 1
   };
-  // The ONLY writes permitted: close/open a DM or group DM in the sidebar, mirroring a Bento archive, add or
-  // remove your own reaction, and move your own read mark. No message is sent or changed. Kept apart from ALLOWED so
+  // The ONLY writes permitted: close/open a DM or group DM in the sidebar, mirroring a Bento archive or to write to
+  // someone new, add or remove your own reaction, and move your own read mark. No message is sent or changed. Kept apart from ALLOWED so
   // the read-only guarantee above is still exact, and so the probe's "a write is refused" check (chat.postMessage)
   // still holds for everything but these.
   var ALLOWED_WRITES = {
@@ -591,8 +593,10 @@
     }
   }
 
-  // Slack's ways of saying this workspace doesn't have the conversation, when another of the same account may.
-  var NOT_HERE = { channel_not_found: 1, not_in_channel: 1, team_access_not_granted: 1 };
+  // Slack's ways of saying this workspace doesn't have the conversation or the person, or can't look people up, when
+  // another of the same account may.
+  var NOT_HERE = { channel_not_found: 1, not_in_channel: 1, team_access_not_granted: 1, team_is_restricted: 1,
+    user_not_found: 1, users_not_found: 1 };
 
   // Past its ``deadline`` the worker has stopped listening and will ask again, so nothing more is changed in Slack.
   function onTime(deadline) {
@@ -602,7 +606,7 @@
   // Run ``change(token)`` as the signed-in workspace of ``account`` that has the conversation, the open one first. One
   // person can have a user in each of two workspaces that share a channel, and a reaction or a read mark must come from
   // the one the conversation is in. An account filed before its id was known matches none, and then any may be tried.
-  // Rejects when it isn't done, with ``refused`` when Slack said no.
+  // Resolves to what ``change`` does; rejects when it isn't done, with ``refused`` when Slack said no.
   async function inWorkspace(account, deadline, change) {
     onTime(deadline);
     var teams = signedInTeams();
@@ -619,12 +623,39 @@
     for (var j = 0; j < mine.length; j++) {
       try {
         onTime(deadline);
-        await change(mine[j].token);
-        return;
+        return await change(mine[j].token);
       } catch (e) {
         if (!NOT_HERE[e.code] || j === mine.length - 1) throw e;
       }
     }
+  }
+
+  // Who Slack finds for a name Scott typed for a new message: ``{ account, name }`` -> ``{ people: [{ id, name, headline,
+  // connected }] }``, in Slack's order. The list of every member is refused on Grid, so this is the search behind Slack's
+  // own people directory. The headline is what tells two of one name apart: their title, or else their handle.
+  function findPeople(want) {
+    return inWorkspace(want.account, want.deadline, async function (token) {
+      var found = await quick("search.modules.people", token, { module: "people", query: want.name, count: 25, page: 1 });
+      var people = (Array.isArray(found.items) ? found.items : []).map(function (who) {
+        var profile = who.profile || {};
+        return { id: who.id, name: profile.real_name || profile.display_name || who.username || "",
+          headline: profile.title || (who.username ? "@" + who.username : ""), connected: true };
+      });
+      return { people: people };
+    });
+  }
+
+  // Open the DM with one person, by member id, for a message Scott has pressed Send on: ``{ account, user }`` ->
+  // ``{ cid }``. Slack makes it if there is none and otherwise gives the one he has; the other person sees nothing until
+  // a message arrives. Only a DM that Slack says is with that very person will do: the send then goes where ``cid`` is.
+  function openDm(want) {
+    return inWorkspace(want.account, want.deadline, async function (token) {
+      var dm = (await quick("conversations.open", token, { users: want.user, return_im: true })).channel || {};
+      if (dm.is_im === true && dm.user === want.user && /^D[A-Z0-9]+$/.test(dm.id || "")) return { cid: dm.id };
+      var other = new Error("Slack didn't open a conversation with the person you picked");
+      other.refused = true;
+      throw other;
+    });
   }
 
   // Put Scott's reaction on one message, or take it off, and take off those it replaces: ``{ account, cid, ts, name,
@@ -1634,6 +1665,8 @@
     known: function (cid) { return _known[cid] || null; },
     settleType: settleType,
     setConversationOpen: inOrder(setConversationOpen),
+    findPeople: findPeople,
+    openDm: inOrder(openDm),
     hasDraft: hasDraft,
     react: inOrder(setReaction),
     mark: inOrder(setReadMark),

@@ -645,6 +645,34 @@ test("setConversationOpen: a CHANNEL is NEVER closed", async () => {
   assert.ok(!slack.calls.includes("conversations.open"));
 });
 
+// ---- A new message to someone he never wrote to (a2941) ---------------------------------------------
+
+const soon = () => Date.now() + 15000;
+
+test("findPeople: Slack's people search, in its order, with a title or else the handle to tell namesakes apart", async () => {
+  const asked = [];
+  const slack = loadApi({ "search.modules.people": (p) => { asked.push([p.module, p.query]); return { items: [
+    { id: "U0DEE", username: "ddunn", profile: { real_name: "Dee Dunn", title: "Baker", email: "dee@example.com" } },
+    { id: "U0OTHER", username: "dee2", profile: { real_name: "Dee Dunn", title: "" } }] }; } });
+  const got = await slack.api.findPeople({ account: "T0TEAM01", name: "Dee", deadline: soon() });
+  assert.deepEqual(plain(got), { people: [{ id: "U0DEE", name: "Dee Dunn", headline: "Baker", connected: true },
+    { id: "U0OTHER", name: "Dee Dunn", headline: "@dee2", connected: true }] });
+  assert.deepEqual(asked, [["people", "Dee"]]);
+  const refused = loadApi({ "search.modules.people": () => { throw new Error("team_is_restricted"); } });
+  await assert.rejects(refused.api.findPeople({ account: "T0TEAM01", name: "Dee", deadline: soon() }), /team_is_restricted/);
+});
+
+test("openDm: opens the DM with that very person, and takes no other conversation for it", async () => {
+  const asked = [];
+  const open = (channel) => loadApi({ "conversations.open": (p) => { asked.push(p.users); return { channel }; } })
+    .api.openDm({ account: "T0TEAM01", user: "U0DEE", deadline: soon() });
+  assert.deepEqual(plain(await open({ id: "D0NEW01", is_im: true, user: "U0DEE" })), { cid: "D0NEW01" });
+  assert.deepEqual(asked, ["U0DEE"]);
+  for (const other of [{ id: "D0NEW01", is_im: true, user: "U0OTHER" }, { id: "D0NEW01", user: "U0DEE" }, { id: "C0CHAN99", is_im: true, user: "U0DEE" }, undefined]) {
+    await assert.rejects(open(other), /with the person you picked/);
+  }
+});
+
 test("the wrapper still refuses any other write", async () => {
   const slack = loadApi({});
   await assert.rejects(

@@ -274,11 +274,16 @@ class DraftsMixin(_Base):
             # People picked from the service's own people search have no conversation here yet: the extension
             # writes only to the people with those ids, shown under the names Scott picked (a2869, a2937). Nor has
             # a phone number he typed: the extension sends only once the service shows that number back (a2911).
+            people = new_people_ids(tid, descriptor.id) if descriptor is not None else None
             picked = (
                 descriptor is not None
                 and row["kind"] == "compose"
                 and (
-                    (descriptor.picker_people_search and new_people_ids(tid, descriptor.id) is not None)
+                    (
+                        descriptor.picker_people_search
+                        and people is not None
+                        and (descriptor.picker_people_group or len(people) == 1)
+                    )
                     or (descriptor.picker_new_from_number and new_phone_number(tid, descriptor.id) is not None)
                 )
             )
