@@ -675,6 +675,7 @@
   const SEARCH_UNASKED_WORDS = {
     busy: ["ask", "it was busy. Search again in a minute."],
     no_tab: ["search", "it isn't open in a browser tab. Open it and search again."],
+    asleep: ["search", "its tab is asleep in Chrome. Click that tab once and search again."],
     no_answer: ["search", "its tab didn't answer. Click that tab once and search again."],
     failed: ["search", "the search didn't work on its page. Search again in a minute."],
   };

@@ -42,7 +42,7 @@ _MAX_STATUS_QUERIES = 100
 
 #: Why the worker could not search an account, as the web UI words it. Anything else a report says is
 #: dropped, so no free text from a page reaches the status view.
-_UNASKED_REASONS = frozenset({"busy", "no_tab", "no_answer", "failed"})
+_UNASKED_REASONS = frozenset({"busy", "no_tab", "asleep", "no_answer", "failed"})
 
 
 class SearchMixin(_Base):

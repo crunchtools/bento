@@ -4226,7 +4226,7 @@ def test_search_report_reason_reaches_the_status_and_a_new_run_drops_it(app: Ben
         return json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)["accounts"][0]
 
     unasked = {"account": "a@example.com", "state": "unasked", "found": 0}
-    for reason in ("busy", "no_tab", "no_answer", "failed"):
+    for reason in ("busy", "no_tab", "asleep", "no_answer", "failed"):
         assert run(asked=False, reason=reason) == {**unasked, "reason": reason}
     for odd in ("no search box", "", 3, None, ["busy"], {"busy": 1}):
         assert run(asked=False, reason=odd) == unasked, odd

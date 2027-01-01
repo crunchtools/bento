@@ -2953,3 +2953,34 @@ test("LinkedIn files: one that couldn't be fetched is asked for again by itself 
   const closed = await lostLinkedinFile([lost], 2, [{ id: 1, on: "gmail" }]);
   assert.equal(closed.asked.length, 1); // no LinkedIn tab to ask: it waits
 });
+
+test("a search of a service whose one tab is asleep says so, and never that it isn't open (a2943)", async () => {
+  const reasonFor = async (account, tabs, fails) => {
+    const worker = loadWorker([], {});
+    const reports = [];
+    worker.chrome.tabs.query = (_filter, cb) => {
+      worker.chrome.runtime.lastError = fails ? { message: "no" } : undefined;
+      cb(fails ? undefined : tabs);
+      worker.chrome.runtime.lastError = undefined;
+    };
+    worker.chrome.tabs.sendMessage = () => assert.fail("a sleeping tab must not be messaged");
+    worker.chrome.tabs.create = () => assert.fail("no tab may be opened");
+    worker.chrome.tabs.reload = () => assert.fail("no tab may be reloaded");
+    worker.bentoFetch = async (path, opts) => {
+      if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: [account] }) };
+      if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "dinner plans" }] }) };
+      if (path.startsWith("/api/search/report")) reports.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    };
+    await worker.drainSearches();
+    assert.deepEqual([reports.length, reports[0].asked, reports[0].found], [1, false, 0]);
+    return reports[0].reason;
+  };
+  const url = "https://messages.google.com/web/conversations/a";
+  assert.equal(await reasonFor("messages", [{ id: 1, url, discarded: true }]), "asleep");
+  assert.equal(await reasonFor("messages", [{ id: 1, url, status: "unloaded" }]), "asleep"); // restored after a restart
+  assert.equal(await reasonFor("messages", []), "no_tab");
+  assert.equal(await reasonFor("messages", [], true), "failed"); // Chrome didn't say: no claim that there is none
+  // With several accounts the sleeping tab may be another's, so it proves nothing about this one.
+  assert.equal(await reasonFor("scott@example.com", [{ id: 1, url: "https://mail.google.com/mail/u/0/", discarded: true }]), "no_tab");
+});

@@ -1654,12 +1654,19 @@ test("renderSearchStatusStrip: an unsearched row says why and what to do, and no
 
 test("renderSearchStatusStrip: no reason Google Messages wasn't searched tells Scott to reload its tab (a2943)", () => {
   const render = loadStrip();
-  for (const reason of ["busy", "no_tab", "no_answer", "failed", undefined]) {
+  for (const reason of ["busy", "no_tab", "asleep", "no_answer", "failed", undefined]) {
     const [said] = stripTexts(render(
       [{ kind: "messages", label: "Google Messages", state: "unasked", found: 0, reason: reason }], { done: true, atDeadline: false }));
     assert.match(said, /Google Messages: /);
     assert.doesNotMatch(said, /reload|refresh/i);
   }
+});
+
+test("renderSearchStatusStrip: a sleeping tab is to be clicked, never opened again (a2943)", () => {
+  const [said] = stripTexts(loadStrip()(
+    [{ kind: "messages", label: "Google Messages", state: "unasked", found: 0, reason: "asleep" }], { done: true, atDeadline: false }));
+  assert.equal(said, "Couldn't search Google Messages: its tab is asleep in Chrome. Click that tab once and search again.");
+  assert.doesNotMatch(said, /open/i);
 });
 
 test("no text in Bento, its server or its extension says to reload a tab or page (a2943)", () => {

@@ -1280,6 +1280,19 @@ async function searchTabFor(driverId, account) {
   return (await tabsByAccount(BENTO_DRIVERS[driverId])).get(account);
 }
 
+// Why searchTabFor found no tab: "asleep" when the service has one but Chrome has put it to sleep, else "no_tab".
+// The two must not read alike: told to open Google Messages while its tab sleeps, Scott would open a second one
+// and lose the paired session (a2943). Only for a service with one account: with several, the sleeping tab may be
+// another account's. A tab that woke since counts as asleep too: he has one, so he must not open another.
+async function noSearchTabReason(driver) {
+  if (driver.account !== "fixed") return "no_tab";
+  const tabs = await new Promise((resolve) => {
+    chrome.tabs.query({ url: driver.match }, (found) => resolve(chrome.runtime.lastError ? null : found || []));
+  });
+  if (!tabs) return "failed"; // Chrome didn't say, so Bento can't claim there is none
+  return tabs.length ? "asleep" : "no_tab";
+}
+
 async function drainSearches() {
   return oneAtATime(drainSearchesOnce);
 }
@@ -1314,7 +1327,7 @@ async function drainSearchesOnce() {
 // (the "search" view so the hits claim no inbox membership). A search is transient, not held and re-tried like
 // an action -- Scott can simply search again -- so one that couldn't run is reported settled too, but as
 // ``asked: false`` with a ``reason``, never as an honest-looking "0 found" (a2923, a2927): "no_tab" (the account
-// has no open tab), "busy" (the tab stayed on one of Bento's own jobs), "no_answer" (the tab never replied) or
+// has no open tab), "asleep" (it has one, but Chrome put it to sleep), "busy" (the tab stayed on one of Bento's own jobs), "no_answer" (the tab never replied) or
 // "failed" (the page couldn't search: no search box, say). Only a driver that declares `search` reaches the tab
 // lookup, one driver-routed call (searchTabFor); a source with `search` null (none today) never does.
 async function runSearch(account, query) {
@@ -1340,6 +1353,7 @@ async function runSearch(account, query) {
     else if (resp.error) reason = resp.error === "busy" ? "busy" : "failed"; // the page's own words stay in its console
     else reason = "";
   }
+  if (reason === "no_tab") reason = await noSearchTabReason(driver);
   // The query rides back only to name which search; it is Scott's own phrase, over the loopback, never logged.
   const report = { account: account, query: query, found: rows.length, done: true };
   if (reason) Object.assign(report, { asked: false, reason: reason }); // a search that ran carries neither key
