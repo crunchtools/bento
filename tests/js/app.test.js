@@ -1640,6 +1640,16 @@ test("renderSearchStatusStrip: an unasked row that found some through another ac
   assert.deepEqual(stripTexts(strip), ["Couldn't ask Slack: it was busy. Search again in a minute. · 3 found"]);
 });
 
+test("renderSearchStatusStrip: an unsearched row says why and what to do, and no older-matches claim follows (a2927)", () => {
+  const render = loadStrip();
+  const said = (reason, found) => stripTexts(render(
+    [{ kind: "gmail", label: "Gmail", state: "unasked", found: found || 0, reason: reason }], { done: true, atDeadline: false }));
+  assert.deepEqual(said("busy"), ["Couldn't ask Gmail: it was busy. Search again in a minute."]);
+  assert.deepEqual(said("no_tab"), ["Couldn't search Gmail: it isn't open in a browser tab. Open it and search again."]);
+  assert.deepEqual(said("no_answer"), ["Couldn't search Gmail: its tab didn't answer. Reload that tab and search again."]);
+  assert.deepEqual(said("failed", 2), ["Couldn't search Gmail: the search didn't work on its page. Reload that tab and search again. · 2 found"]);
+});
+
 test("renderSearchStatusStrip: 'No older matches.' only when every source actually ran (a2923)", () => {
   const render = loadStrip();
   // A source unasked -> Bento doesn't know there are no older matches, so the end line is withheld.

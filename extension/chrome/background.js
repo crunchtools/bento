@@ -1314,17 +1314,19 @@ async function drainSearchesOnce() {
 }
 
 // Run one account's phrase search through its driver and ingest what the page found, like any scraped batch
-// (the "search" view so the hits claim no inbox membership). A source that cannot search, or an account with
-// no tab to run it in, is reported done with nothing found: a search is transient, not held and re-tried like
-// an action -- Scott can simply search again. Only a driver that declares `search` reaches the tab lookup; a
-// source with `search` null (none today) never does. The tab lookup is one driver-routed call (searchTabFor).
+// (the "search" view so the hits claim no inbox membership). A search is transient, not held and re-tried like
+// an action -- Scott can simply search again -- so one that couldn't run is reported settled too, but as
+// ``asked: false`` with a ``reason``, never as an honest-looking "0 found" (a2923, a2927): "no_tab" (the account
+// has no open tab), "busy" (the tab stayed on one of Bento's own jobs), "no_answer" (the tab never replied) or
+// "failed" (the page couldn't search: no search box, say). Only a driver that declares `search` reaches the tab
+// lookup, one driver-routed call (searchTabFor); a source with `search` null (none today) never does.
 async function runSearch(account, query) {
   const driverId = bentoDriverIdForAccount(account);
   const driver = driverId ? BENTO_DRIVERS[driverId] : null;
   let tabId;
   if (driver && driver.search) tabId = await searchTabFor(driverId, account);
   let rows = [];
-  let stillBusy = false;
+  let reason = driver && driver.search ? "no_tab" : "failed"; // why it wasn't searched; "" once it was
   if (tabId !== undefined) {
     // ``account`` rides along for a driver whose search is per-account (Slack scopes its own search to it); a
     // fixed-account source (Gmail reads the one mailbox, the chat sources their one account) simply ignores it.
@@ -1335,13 +1337,15 @@ async function runSearch(account, query) {
     while (resp && resp.error === "busy" && Date.now() < until) ({ resp } = await ask());
     rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
     if (rows.length) await postRows(account, rows, false, false, driverId, "search");
-    // Out of retries and the tab is STILL busy: it never ran the search, so don't let the report read like an
-    // honest "0 found". Only this end carries the extra key; every other report stays byte-for-byte as before (a2923).
-    stillBusy = !!(resp && resp.error === "busy");
+    // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
+    if (rows.length) reason = "";
+    else if (!resp) reason = "no_answer";
+    else if (resp.error) reason = resp.error === "busy" ? "busy" : "failed"; // the page's own words stay in its console
+    else reason = "";
   }
   // The query rides back only to name which search; it is Scott's own phrase, over the loopback, never logged.
   const report = { account: account, query: query, found: rows.length, done: true };
-  if (stillBusy) report.asked = false;
+  if (reason) Object.assign(report, { asked: false, reason: reason }); // a search that ran carries neither key
   await postBestEffort(SEARCH_REPORT_PATH, report);
 }
 

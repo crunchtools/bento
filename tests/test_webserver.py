@@ -4171,6 +4171,25 @@ def test_search_report_unasked_settles_to_unasked_overall_done_and_is_resubmitta
     assert pending == {"accounts": ["a@example.com"]}
 
 
+def test_search_report_reason_reaches_the_status_and_a_new_run_drops_it(app: BentoApp) -> None:
+    # Why an account couldn't be searched rides to the UI, but only as one of the known words: anything else
+    # (page text, an odd type) is dropped. Searching again starts clean (a2927).
+    def run(**report: object) -> dict:
+        app.handle("POST", "/api/search", None, json.dumps({"account": "a@example.com", "query": "plan"}).encode())
+        app.handle("GET", "/api/search/pending?account=a@example.com", None, b"")
+        body = {"account": "a@example.com", "query": "plan", "found": 0, "done": True, **report}
+        app.handle("POST", "/api/search/report", None, json.dumps(body).encode())
+        return json.loads(app.handle("GET", "/api/search/status?q=plan", None, b"").body)["accounts"][0]
+
+    unasked = {"account": "a@example.com", "state": "unasked", "found": 0}
+    for reason in ("busy", "no_tab", "no_answer", "failed"):
+        assert run(asked=False, reason=reason) == {**unasked, "reason": reason}
+    for odd in ("no search box", "", 3, None, ["busy"], {"busy": 1}):
+        assert run(asked=False, reason=odd) == unasked, odd
+    run(asked=False, reason="no_tab")
+    assert run(reason="no_tab") == {"account": "a@example.com", "state": "done", "found": 0}
+
+
 def test_search_report_non_boolean_asked_is_ignored_and_settles_to_done(app: BentoApp) -> None:
     # Only the strict boolean False means unasked. A truthy/odd ``asked`` (an older or confused client) is
     # ignored and the report settles to "done" with its count exactly as a report without the key would (a2923).

@@ -1530,7 +1530,7 @@ test("a tab still busy past the retry limit reports asked:false, while a search 
   assert.ok(busyAsks >= 2, "the busy tab is re-asked before the worker gives up"); // not taken at face value
   assert.equal(byAccount["scott@example.com"].found, 0);
   assert.equal(byAccount["scott@example.com"].done, true);
-  assert.equal(byAccount["scott@example.com"].asked, false); // never ran -> say so
+  assert.deepEqual([byAccount["scott@example.com"].asked, byAccount["scott@example.com"].reason], [false, "busy"]); // never ran -> say so
   assert.equal(byAccount["boss@example.com"].found, 0);
   assert.equal(byAccount["boss@example.com"].done, true);
   assert.ok(!("asked" in byAccount["boss@example.com"]), "a search that ran carries no new key"); // old servers read this
@@ -1589,7 +1589,43 @@ test("drainSearches runs a Slack workspace's phrase search in its tab and ingest
   assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], [account, 1, true]);
 });
 
-test("drainSearches reports a source that cannot search, touching no tab and ingesting nothing (a2848 S19)", async () => {
+// One phrase search of scott@'s mailbox; ``reply`` is the tab's answer to it (null: it never gives one).
+async function searchReport(tabs, reply) {
+  const worker = loadWorker(tabs, { 7: { account: "scott@example.com", session: true } });
+  const realWithin = worker.within;
+  worker.within = (ms, otherwise, start) => realWithin(Math.min(ms, 50), otherwise, start); // a silent tab, without the minute's wait
+  const reports = [];
+  worker.chrome.tabs.sendMessage = (id, message, cb) => {
+    if (message.type === "BENTO_WHOAMI") return cb({ account: "scott@example.com", session: true });
+    if (message.type === "BENTO_SEARCH" && reply) return cb(reply);
+  };
+  worker.bentoFetch = async (path, opts) => {
+    if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["scott@example.com"] }) };
+    if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "quarterly plan" }] }) };
+    if (path.startsWith("/api/search/report")) reports.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({}) };
+  };
+  await worker.drainSearches();
+  assert.equal(reports.length, 1);
+  return reports[0];
+}
+
+test("a search that never ran says why, never an honest-looking 0 found (a2927)", async () => {
+  const unsearched = { account: "scott@example.com", query: "quarterly plan", found: 0, done: true, asked: false };
+  const open = [{ id: 7 }];
+  assert.deepEqual(await searchReport([], null), { ...unsearched, reason: "no_tab" });
+  assert.deepEqual(await searchReport(open, null), { ...unsearched, reason: "no_answer" });
+  // The page's own words name its parts, not the reason Scott needs: only the fixed word leaves the worker.
+  assert.deepEqual(await searchReport(open, { rows: [], error: "no search box" }), { ...unsearched, reason: "failed" });
+});
+
+test("a search that ran carries no reason: nothing found, or hits alongside an error (a2927)", async () => {
+  const ran = { account: "scott@example.com", query: "quarterly plan", done: true };
+  assert.deepEqual(await searchReport([{ id: 7 }], { rows: [], error: "" }), { ...ran, found: 0 });
+  assert.deepEqual(await searchReport([{ id: 7 }], { rows: [{ source_message_id: "m1" }], error: "stopped short" }), { ...ran, found: 1 });
+});
+
+test("drainSearches reports an account with no open tab, touching no tab and ingesting nothing (a2848 S19)", async () => {
   const worker = loadWorker([], {});
   const reports = [];
   let messaged = 0;
@@ -1597,13 +1633,13 @@ test("drainSearches reports a source that cannot search, touching no tab and ing
   worker.bentoFetch = async (path, opts) => {
     if (path.startsWith("/api/search/pending-accounts")) return { ok: true, json: async () => ({ accounts: ["messenger"] }) };
     if (path.startsWith("/api/search/pending")) return { ok: true, json: async () => ({ searches: [{ query: "dinner plans" }] }) };
-    if (path.startsWith("/api/ingest")) return assert.fail("a source with no search must not ingest");
+    if (path.startsWith("/api/ingest")) return assert.fail("a source that wasn't searched must not ingest");
     if (path.startsWith("/api/search/report")) { reports.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({}) }; }
     return { ok: true, json: async () => ({}) };
   };
   await worker.drainSearches();
-  assert.deepEqual([reports[0].account, reports[0].found, reports[0].done], ["messenger", 0, true]);
-  assert.equal(messaged, 0); // messenger's driver has search:null, so no tab is ever messaged
+  assert.deepEqual([reports[0].account, reports[0].asked, reports[0].reason], ["messenger", false, "no_tab"]);
+  assert.equal(messaged, 0);
 });
 
 test("Slack change: a tab open since before an update gets its script back", async () => {

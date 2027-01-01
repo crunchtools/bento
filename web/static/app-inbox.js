@@ -669,6 +669,15 @@
     return header;
   }
 
+  // Why a source couldn't be searched and what to do about it, by the worker's reason (a2927). An extension from
+  // before reasons only ever reported a busy tab.
+  const SEARCH_UNASKED_WORDS = {
+    busy: ["ask", "it was busy. Search again in a minute."],
+    no_tab: ["search", "it isn't open in a browser tab. Open it and search again."],
+    no_answer: ["search", "its tab didn't answer. Reload that tab and search again."],
+    failed: ["search", "the search didn't work on its page. Reload that tab and search again."],
+  };
+
   // The per-source "searching…" strip, built from the descriptor-driven model (searchStripRows). A row
   // spins while its source is queued/running, settles to a done marker with its hit count once the source
   // reports, and shows a muted "couldn't reach" rather than spinning forever past the deadline. Labels are
@@ -686,10 +695,11 @@
       } else if (row.state === "unreachable") {
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label", "Couldn't reach " + row.label));
-      } else if (row.state === "unasked") { // a busy tab the worker gave up on: it never ran (a2923)
+      } else if (row.state === "unasked") { // never searched, so no count may stand for it (a2923)
+        const words = SEARCH_UNASKED_WORDS[row.reason] || SEARCH_UNASKED_WORDS.busy;
         r.appendChild(el("span", "bento-search-strip__dot"));
         r.appendChild(el("span", "bento-search-strip__label",
-          "Couldn't ask " + row.label + ": it was busy. Search again in a minute."
+          "Couldn't " + words[0] + " " + row.label + ": " + words[1]
           + (row.found > 0 ? " · " + row.found + " found" : "")));
       } else { // done: a settled marker and, when it found older hits, how many it folded in
         r.appendChild(el("span", "bento-search-strip__dot"));

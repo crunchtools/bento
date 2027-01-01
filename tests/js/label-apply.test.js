@@ -154,3 +154,42 @@ test("Undo fires its label write synchronously and with keepalive", async () => 
   assert.deepEqual(body.remove, [7]); // the added label comes back off
   assert.deepEqual(body.add, []);
 });
+
+test("Undo on several conversations sends every restore inside the click (a2927)", () => {
+  const p = pickerPage(); // no POST ever settles, so one that waited for another would never be sent
+  const ids = ["gmail:T1", "gmail:T2", "gmail:T3"];
+  vm.runInContext("undoLabelChange", p.ctx)(ids.map((id) => ({ thread_id: id, account: "a@x", labels: [] })), [7]);
+  assert.deepEqual(p.calls.posts.map((post) => post.url), ids.map((id) => "/api/threads/" + encodeURIComponent(id) + "/labels"));
+  assert.ok(p.calls.posts.every((post) => post.opts.keepalive === true));
+});
+
+test("Undo restores the conversations it can and says how many it couldn't (a2927)", async () => {
+  let answered = 0;
+  const p = pickerPage(() => Promise.resolve(++answered === 1
+    ? { ok: false, status: 500, json: () => Promise.resolve({ error: "server said no" }) }
+    : { ok: true, json: () => Promise.resolve({ label_ids: [], message_labels: {} }) }));
+  p.sandbox.allThreads = ["gmail:T1", "gmail:T2", "gmail:T3"].map((id) => ({ thread_id: id, labels: [p.LABEL] }));
+  const undo = (ids) => vm.runInContext("undoLabelChange", p.ctx)(ids.map((id) => ({ thread_id: id, account: "a@x", labels: [] })), [7]);
+  await undo(["gmail:T1", "gmail:T2", "gmail:T3"]);
+  assert.deepEqual([...p.sandbox.allThreads].map((t) => t.labels.length), [1, 0, 0]);
+  assert.deepEqual(p.calls.toasts, ["Couldn't undo the label change on 1 of 3 conversations."]);
+  answered = 0;
+  await undo(["gmail:T1"]);
+  assert.equal(p.calls.toasts[1], "Couldn't undo the label change.");
+});
+
+test("Undo of a Move to sends the label restores with the archive's undo; what stayed moved gets its label back (a2927)", async () => {
+  const p = pickerPage(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ label_ids: [], message_labels: {} }) }));
+  let undone;
+  const undoing = new Promise((resolve) => { undone = resolve; });
+  const snap = ["gmail:T1", "gmail:T2"].map((id) => ({ thread_id: id, account: "a@x", labels: [] }));
+  const over = vm.runInContext("undoLabelChange", p.ctx)(snap, [7], undoing);
+  const sent = () => p.calls.posts.map((post) => [decodeURIComponent(post.url.split("/")[3]), sentBody(post).add, sentBody(post).remove]);
+  assert.deepEqual(sent(), [["gmail:T1", [], [7]], ["gmail:T2", [], [7]]]); // no answer about the archive yet
+  await settle();
+  assert.equal(p.calls.loadThreads, 0); // the list would still be without them: not read until the archive is undone
+  undone(["gmail:T1"]); // T2's archive had already gone out
+  await over;
+  assert.deepEqual(sent().slice(2), [["gmail:T2", [7], []]]);
+  assert.deepEqual([p.calls.loadThreads, p.calls.toasts.length], [1, 0]);
+});

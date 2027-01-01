@@ -67,10 +67,11 @@ function bentoSearchableAccounts(accounts, sources) {
 
 // The per-source "searching…" strip model from a /api/search/status payload: one row per SOURCE, its accounts folded
 // together, in the order ``submitted`` first names each kind -- so one that never reports still has a row to settle.
-// "running" while any account is queued, running or not in the payload; "done" once all are; "unasked" once one's tab
-// was too busy to be asked (a2923); "unreachable" once the run is over without any of those -- ``atDeadline``, or the
-// server called the phrase ``phraseDone`` while this source never reported (gatehouse r5111687205). ``found`` sums
-// what every account reported, an unasked source's other accounts included.
+// "running" while any account is queued, running or not in the payload; "done" once all are; "unasked" once one
+// couldn't be searched (a2923), with the first such account's ``reason`` when it gave one (a2927); "unreachable" once
+// the run is over without any of those -- ``atDeadline``, or the server called the phrase ``phraseDone`` while this
+// source never reported (gatehouse r5111687205). ``found`` sums what every account reported, an unasked source's
+// other accounts included.
 function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phraseDone) {
   const map = sources || {};
   const byAccount = {};
@@ -87,7 +88,8 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
   return order.map(function (kind) {
     const descriptor = map[kind] || {};
     let allDone = true;       // every account of this kind reported "done"
-    let anyUnasked = false;   // some account came back "unasked" (busy tab, never ran)
+    let anyUnasked = false;   // some account came back "unasked" (never searched)
+    let reason = "";          // why, as the worker reported it
     let anyRunning = false;   // some account still queued/running, or not yet in the payload
     let found = 0;
     groups[kind].forEach(function (a) {
@@ -96,19 +98,21 @@ function bentoSearchStripRows(submitted, statusPayload, sources, atDeadline, phr
       found += (typeof st.found === "number" ? st.found : 0);
       if (st.state === "done") return;
       allDone = false;
-      if (st.state === "unasked") anyUnasked = true;
+      if (st.state === "unasked") { anyUnasked = true; reason = reason || st.reason || ""; }
       else anyRunning = true; // "queued" or "running"
     });
     const settled = atDeadline || phraseDone;
     // Running still wins while any account of the kind is queued/running (or unreported) and the run isn't
     // over. Otherwise: all done -> done; else an "unasked" account -> unasked, which we PREFER to
-    // "unreachable" as the more specific, actionable reason ("it was busy, try again") over "couldn't reach".
+    // "unreachable" as the more specific, actionable reason ("its tab isn't open") over "couldn't reach".
     let state;
     if (anyRunning && !settled) state = "running";
     else if (allDone) state = "done";
     else if (anyUnasked) state = "unasked";
     else state = settled ? "unreachable" : "running";
-    return { kind: kind, label: descriptor.label || kind, state: state, found: found };
+    const row = { kind: kind, label: descriptor.label || kind, state: state, found: found };
+    if (state === "unasked" && reason) row.reason = reason;
+    return row;
   });
 }
 

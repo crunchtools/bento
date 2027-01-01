@@ -1873,3 +1873,73 @@ test("flow 31: what he types after Reply lands in the message, and never archive
   await input.fill("");
   await page.getByRole("button", { name: "Cancel reply" }).click();
 });
+
+// Undo of a label put on several conversations sent its restores in turn, and Move to's only after the archive's own
+// undo was answered, so a reload cancelled them (a2927). Eight conversations: more than the browser's six connections
+// to one server, so some requests are still waiting when the page goes.
+test("flow 32: Undo of a Move to on several conversations survives a reload in the same moment", async ({ page }) => {
+  const NAME = "Undo reload";
+  const COUNT = 8;
+  await page.goto("/static/index.html");
+  const made = await page.evaluate((name) => fetch("/api/labels", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+  }).then((r) => r.status), NAME);
+  expect(made).toBe(200);
+  await openList(page);
+  const t0 = await total(page);
+  const cbs = page.locator(".bento-thread__cb");
+  for (let i = 0; i < COUNT; i += 1) await cbs.nth(i).click();
+  const ids = [];
+  let archived = false;
+  page.on("response", (r) => {
+    if (r.request().method() !== "POST" || r.status() !== 200) return;
+    const at = new URL(r.url()).pathname;
+    const m = /^\/api\/threads\/(.+)\/labels$/.exec(at);
+    if (m) ids.push(m[1]);
+    if (at === "/api/actions") archived = true;
+  });
+  await page.click('.bento-listbar__selactions button[aria-label="Move to"]');
+  await page.locator("#picker-list .bento-picker__row--move", { hasText: NAME }).click();
+  await expect.poll(() => [ids.length, archived]).toEqual([COUNT, true]);
+  const moved = ids.slice();
+  const carrying = async () => {
+    const threads = await Promise.all(moved.map(async (id) => (await page.request.get("/api/threads/" + id)).json()));
+    return threads.filter((t) => t.labels.some((l) => l.path === NAME)).length;
+  };
+  expect(await carrying()).toBe(COUNT);
+
+  // Pressed and reloaded in one go, with no turn of the page's loop between for a late request to start in.
+  const reloaded = page.waitForEvent("load");
+  await page.evaluate(() => {
+    [...document.querySelectorAll("#bento-toast button")].find((b) => b.textContent.trim() === "Undo").click();
+    location.reload();
+  });
+  await reloaded;
+  await expect.poll(carrying).toBe(0);
+  await openList(page);
+  expect(await total(page)).toBe(t0); // and the conversations are back in the inbox
+});
+
+// A source that couldn't be searched used to settle like one that was and had nothing (a2927).
+test("flow 33: search names the sources it could not search, and why", async ({ page }) => {
+  const PHRASE = "Yakphrase"; // in no conversation
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  await openList(page);
+  await page.fill("#search-input", PHRASE);
+  await page.press("#search-input", "Enter");
+  await expect(page.locator(".bento-search-strip__row--running", { hasText: "Searching Slack" })).toHaveCount(1);
+  // Play the extension: Slack has no open tab, every other account was searched and has nothing.
+  await expect.poll(async () => {
+    const status = async () => (await page.request.get("/api/search/status?q=" + PHRASE)).json();
+    for (const a of (await status()).accounts.filter((s) => s.state === "queued")) {
+      await page.request.post("/api/search/report?v=" + v, { data: { account: a.account, query: PHRASE, found: 0, done: true,
+        ...(a.account === "slack" ? { asked: false, reason: "no_tab" } : {}) } });
+    }
+    const s = await status();
+    return s.accounts.length > 0 && s.done;
+  }).toBe(true);
+  await expect(page.locator(".bento-search-strip__row--unasked")).toHaveText(
+    "Couldn't search Slack: it isn't open in a browser tab. Open it and search again.", { timeout: 30_000 });
+  await expect(page.locator(".bento-search-strip__row--running")).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.locator(".bento-search-strip__end")).toHaveCount(0); // no "No older matches."
+});

@@ -156,26 +156,45 @@
   // the server stripped on a customer-label apply) and remove the labels added this session. Customer
   // labels are left out of the add set so re-adding never re-triggers the server's @-label strip; a
   // pre-existing customer label is untouched (it was never removed), so it stays. One request per
-  // thread, like the apply.
-  async function undoLabelChange(snap, addedIds) {
+  // thread, like the apply, and every one of them is sent before this returns to the click: sent in turn, a
+  // reload right after Undo lost all but the first (a2927). One that fails doesn't hold back the others.
+  // ``undoing`` (Move to) promises the threads whose archive was undone: the rest stay moved, so they get the
+  // added labels back.
+  async function undoLabelChange(snap, addedIds, undoing) {
     const CUSTOMER = "organizations/customers/";
-    try {
-      for (let i = 0; i < snap.length; i++) {
-        const s = snap[i];
-        const snapSet = new Set(s.labels);
-        const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
-        const add = s.labels.filter(function (id) {
-          const l = labelLookup(id);
-          return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
-        });
+    const write = async function (threadId, add, remove) {
+      try {
         // postKept (keepalive) so a reload right after pressing Undo can't cancel the restore (a2923).
-        const res = await postKept("/api/threads/" + encodeURIComponent(s.thread_id) + "/labels",
-          { add: add, remove: remove });
-        reflectServerLabels(s.thread_id, res);
-        drawThreadLabels([s.thread_id]);
+        const res = await postKept("/api/threads/" + encodeURIComponent(threadId) + "/labels", { add: add, remove: remove });
+        reflectServerLabels(threadId, res);
+        drawThreadLabels([threadId]);
+        return true;
+      } catch (err) {
+        console.warn("Bento: undoing a thread's label change failed", err);
+        return false;
       }
-    } catch (e) {
-      showToast("Couldn't undo the label change.", "danger");
+    };
+    const landed = await Promise.all(snap.map(function (s) {
+      const snapSet = new Set(s.labels);
+      const remove = addedIds.filter(function (id) { return !snapSet.has(id); });
+      const add = s.labels.filter(function (id) {
+        const l = labelLookup(id);
+        return !(l && String(l.path || "").toLowerCase().indexOf(CUSTOMER) === 0);
+      });
+      return write(s.thread_id, add, remove);
+    }));
+    let failed = landed.filter(function (ok) { return !ok; }).length;
+    if (undoing) {
+      const undone = await undoing;
+      const moved = snap.filter(function (s, i) { return landed[i] && !undone.includes(s.thread_id); });
+      const putBack = await Promise.all(moved.map(function (s) { return write(s.thread_id, addedIds, []); }));
+      if (putBack.includes(false)) showToast("Couldn't put the label back on what stayed moved.", "danger");
+      // One that stayed moved and kept its label is as it should be: undoAction has said why.
+      failed = snap.filter(function (s, i) { return !landed[i] && undone.includes(s.thread_id); }).length;
+    }
+    if (failed) {
+      showToast("Couldn't undo the label change"
+        + (failed < snap.length ? " on " + failed + " of " + snap.length + " conversations" : "") + ".", "danger");
     }
     loadLabels();
     loadFolders(); // restore sidebar label counts (undo re-adds the stripped @-labels)
@@ -675,9 +694,7 @@
           (move.name ? " to “" + move.name + "”" : "");
         doThreadAction("archive", ids, null, {
           toastText: toastText,
-          onUndoExtra: function (undone) {
-            undoLabelChange(move.snap.filter(function (s) { return undone.includes(s.thread_id); }), move.added);
-          },
+          onUndoExtra: function (undoing) { undoLabelChange(move.snap, move.added, undoing); },
         });
         if (currentThread) exitThread();
       },

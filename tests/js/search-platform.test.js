@@ -259,6 +259,18 @@ test("searchStripRows: two accounts of one kind -- unasked + done folds to unask
   ]);
 });
 
+test("searchStripRows: an unsearched source's row carries why, by its first account that says (a2927)", () => {
+  const submitted = [{ address: "slackA", kind: "slack" }, { address: "slackB", kind: "slack" }, { address: "slackC", kind: "slack" }];
+  const status = { accounts: [
+    { account: "slackA", state: "done", found: 3 },
+    { account: "slackB", state: "unasked", found: 0, reason: "no_tab" },
+    { account: "slackC", state: "unasked", found: 0, reason: "no_answer" },
+  ], done: true };
+  assert.deepEqual(searchStripRows(submitted, status, SOURCES, false, false), [
+    { kind: "slack", label: "Slack", state: "unasked", found: 3, reason: "no_tab" },
+  ]);
+});
+
 test("searchStripRows: running still wins over unasked while another account of the kind is running, unsettled (a2923)", () => {
   const submitted = [{ address: "slackA", kind: "slack" }, { address: "slackB", kind: "slack" }];
   // slackA came back unasked but slackB is still running and the run isn't settled -> the source is still

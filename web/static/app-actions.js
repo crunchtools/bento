@@ -237,15 +237,17 @@
     noteUndone(p.threadIds);
     const shown = putListsBack(p.snapshot);
     hideToast();
-    const outcome = await inTurn(p.threadIds, function () { return p.saved.then(sendUndo); });
+    const undoing = inTurn(p.threadIds, function () { return p.saved.then(sendUndo); });
+    // Composite action (Move to): also take off the label that was applied before the archive. Sent along with the
+    // undo, not after its answer, or a reload in between would leave the label on (a2927).
+    if (p.onUndoExtra) p.onUndoExtra(undoing.then(function (o) { return o.undone; }));
+    const outcome = await undoing;
     p.threadIds.forEach(function (id) { justUndone.delete(id); });
     noteUndone(outcome.undone);
     if (!shown || outcome.trouble) reloadLists();
     if (outcome.trouble) showToast(outcome.trouble, "danger");
     // Undoing a star/unstar reverts the Starred counts too; refresh the sidebar to match (a2875).
     if (actionTopic(p.unsettled.verb) === "starred") loadFolders();
-    // Composite action (Move to): also take off the label that was applied before the archive.
-    if (p.onUndoExtra && outcome.undone.length) p.onUndoExtra(outcome.undone);
   }
 
   // Ask the server to take back what saveAction recorded. Resolves to the conversations it did that for and, when
@@ -298,7 +300,7 @@
   }
 
   // ``opts`` lets a composite action (Move to = label + archive) override the toast text and add an
-  // extra undo step (reverting the label) that gets the conversations whose archive was undone.
+  // extra undo step (reverting the label), which gets a promise of the conversations whose archive was undone.
   function doThreadAction(action, threadIds, value, opts) {
     if (!threadIds || !threadIds.length) return;
     opts = opts || {};
