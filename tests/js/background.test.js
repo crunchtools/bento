@@ -3345,9 +3345,12 @@ function textedFilePage() {
   const has = (part) => assert.ok(TEXTED_FILE.includes(part), part);
   const pick = (found) => (sel) => { assert.ok(sel in found, sel); return found[sel]; };
   ["<mws-message-wrapper", '<mws-file-download data-e2e-file=""', "<button", 'download-button"', 'class="filename"'].forEach(has);
-  const button = { click: () => { page.presses += 1; if (page.onPress) page.onPress(); } };
-  const file = { querySelector: pick({ "button.download-button": button, ".filename": { textContent: TEXTED_FILE.match(/class="filename">([^<]*)</)[1] } }) };
-  const bubble = { getAttribute: (n) => (n === "msg-id" ? TEXTED_FILE.match(/msg-id="([^"]*)"/)[1] : null), querySelectorAll: pick({ "mws-file-download[data-e2e-file]": [file] }) };
+  // As in a browser, pressing a button that is greyed out does nothing.
+  page.button = { disabled: false, click: () => { if (page.button.disabled) return; page.presses += 1; if (page.onPress) page.onPress(); } };
+  const named = (name) => ({ querySelector: (sel) => pick({ "button.download-button": page.button, ".filename": { textContent: name } })(sel) });
+  page.files = [named(TEXTED_FILE.match(/class="filename">([^<]*)</)[1])];
+  page.add = (name) => page.files.push(named(name));
+  const bubble = { getAttribute: (n) => (n === "msg-id" ? TEXTED_FILE.match(/msg-id="([^"]*)"/)[1] : null), querySelectorAll: pick({ "mws-file-download[data-e2e-file]": page.files }) };
   Object.assign(worker, { MessagePort, Blob, window: worker, document: { querySelectorAll: pick({ "mws-message-wrapper": [bubble] }) },
     FileReader: class { readAsDataURL(blob) { blob.arrayBuffer().then((b) => { this.result = "data:" + blob.type + ";base64," + Buffer.from(b).toString("base64"); this.onload(); }); } },
     addEventListener: (_type, fn) => page.clicks.push(fn), removeEventListener: (_type, fn) => { page.clicks = page.clicks.filter((f) => f !== fn); },
@@ -3380,13 +3383,60 @@ test("Google Messages files: a download of his own, while Bento waits for its fi
   assert.deepEqual([await taken, page.saved, page.clean()], [{ data: Buffer.from("mine").toString("base64") }, ["holiday.pdf"], true]);
 });
 
-test("Google Messages files: after a press that gave nothing no other is made, and a late file is still kept back (a2993)", async () => {
+// Seen live on 2027-01-01: for 0.4 s after a PDF got its id its button was disabled, and a press then gave nothing.
+test("Google Messages files: a button that is greyed out is waited for, and never pressed (a3022)", async () => {
+  const page = textedFilePage();
+  page.onPress = () => page.port.postMessage(handOver("plan, v2.txt", "pdf", "application/pdf"));
+  page.button.disabled = true;
+  const taken = page.take();
+  for (let n = 0; n < 2; n++) { page.waitOver(); await settle(); }
+  assert.deepEqual([page.presses, page.timers.length], [0, 1]); // still waiting
+  page.button = { ...page.button, disabled: false }; // the page drew it again
+  page.waitOver();
+  assert.deepEqual([await taken, page.presses, page.clean()], [{ data: Buffer.from("pdf").toString("base64") }, 1, true]);
+  page.button.disabled = true;
+  const never = page.take();
+  let waits = 0;
+  for (; page.timers.length; waits += 1) { page.waitOver(); await settle(); }
+  assert.deepEqual([await never, waits * 250], [{ why: "Google Messages wasn't ready to hand it over", unpressed: true }, 5000]);
+  assert.deepEqual([page.presses, page.clean()], [1, true]);
+  page.button.disabled = false;
+  assert.deepEqual(await page.take(), { data: Buffer.from("pdf").toString("base64") }); // and nothing was held against it
+});
+
+test("Google Messages files: one that didn't come holds up no other, and is asked for again after a while (a3022)", async () => {
+  const page = textedFilePage();
+  page.add("holiday.pdf");
+  page.add("plan, v2.txt");
+  const first = page.take();
+  page.waitOver();
+  assert.deepEqual(await first, { why: "the page handed over nothing" });
+  // Another file is taken, and the first one turning up just then is not mistaken for it.
+  const second = page.take("m-1#1");
+  page.port.postMessage(handOver("plan, v2.txt", "late"));
+  page.port.postMessage(handOver("holiday.pdf", "other"));
+  assert.deepEqual([await second, page.saved], [{ data: Buffer.from("other").toString("base64") }, []]);
+  page.port.postMessage(handOver("plan, v2.txt", "his")); // nothing is awaited any more: this is his own download
+  assert.deepEqual([page.saved, page.clicks, page.timers], [["plan, v2.txt"], [], []]);
+  // Missed again: it and its namesake wait, but not for good.
+  const again = page.take();
+  page.waitOver();
+  await again;
+  assert.deepEqual(await page.take(), { why: "it didn't come when last asked for", unpressed: true });
+  assert.deepEqual(await page.take("m-1#2"), { why: "another file of its name didn't come", unpressed: true });
+  assert.equal(page.timers[0].ms, 120000);
+  page.waitOver();
+  page.onPress = () => page.port.postMessage(handOver("plan, v2.txt", "here"));
+  for (const address of ["m-1#0", "m-1#2"]) assert.deepEqual(await page.take(address), { data: Buffer.from("here").toString("base64") });
+});
+
+test("Google Messages files: after a press that gave nothing that file isn't pressed again, and a late one is still kept back (a2993)", async () => {
   for (const himself of [false, true]) {
     const page = textedFilePage();
     const taken = page.take();
     page.waitOver();
     assert.deepEqual(await taken, { why: "the page handed over nothing" });
-    assert.deepEqual([await page.take(), page.presses], [{ why: "an earlier file never came", unpressed: true }, 1]);
+    assert.deepEqual([await page.take(), page.presses], [{ why: "it didn't come when last asked for", unpressed: true }, 1]);
     if (himself) page.pressesHimself();
     page.port.postMessage(handOver("plan, v2.txt", "late"));
     assert.deepEqual([page.saved, page.clean()], [himself ? ["plan, v2.txt"] : [], true]);

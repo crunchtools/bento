@@ -166,6 +166,8 @@ test("listRow: a 'You:' preview is Scott's own, the prefix stripped from the sto
 
   // The id is the conversation id alone, so the same conversation always upserts the one row whether
   // its latest preview is a "You:" line or a plain incoming one.
+  const loading = listRow({ cid: "c1", name: "Alice", snippet: "You:", whenText: "" }, NOW); // its words aren't drawn yet (a3022)
+  assert.deepEqual([loading.from_name, loading.from_address, loading.to, loading.snippet], ["me", "self", "Alice", ""]);
   const stripped = listRow({ cid: "c1", name: "Alice", snippet: "see you soon", whenText: "" }, NOW);
   assert.equal(own.source_message_id, stripped.source_message_id);
 });

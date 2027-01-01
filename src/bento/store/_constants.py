@@ -301,8 +301,12 @@ _REACTION_LINE_SHOWN_ON_BUBBLE = (
 
 # The words of a Google Messages list line (``messages``) are those of a bubble (``mb``). A "_~line_" bubble is an
 # incoming text kept from the list when a newer line took its place (a2946): never his reply, even in the same words.
+# The list calls any file "File", while its bubble names it: "[File: plan.pdf]" (a3022).
 _LINE_REPEATS_BUBBLE = (
     "(REPLACE(mb.snippet, ' ', '') = REPLACE(messages.snippet, ' ', '')"
+    " OR (instr(mb.snippet, '[File: ') > 0 AND (messages.snippet = 'File' OR (messages.chip = 'Group DM'"
+    " AND substr(messages.snippet, instr(messages.snippet, ': ')) = ': File' AND instr(' ' || mb.from_name,"
+    " ' ' || substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) > 0)))"
     " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"
     " AND instr(' ' || mb.from_name, ' ' || substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) > 0"
     " AND REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', '')"

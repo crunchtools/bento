@@ -965,13 +965,15 @@ def test_a_group_preview_naming_its_sender_gives_way_to_that_text_only(store: St
     assert shown("Alex Roe", "ok", "Sam: ok") == 2  # the same words from someone else
 
 
-def _group(store: Store, bubble: str, preview: str, *, sender: str = "Pat Roe", reacted: bool = False):
-    """A group chat both have spoken in: its newest bubble, and its list preview timed 62 minutes later."""
+def _group(
+    store: Store, bubble: str, preview: str, *, sender: str = "Pat Roe", reacted: bool = False, minutes: int = 62
+):
+    """A group chat both have spoken in: its newest bubble, and its list preview timed ``minutes`` later."""
     group = {"chip": "Group DM", "from_address": ""}
     earlier = _text(f"M{_CID}_0", from_name="Lee Roe", subject="hello", ts=_PAST_TS - 60, **group)
     said = _text(f"M{_CID}_a", from_name=sender, ts=_PAST_TS, **group)
     said = replace(said, snippet=bubble, body_text=bubble, reactions='[{"emoji": "👍", "count": 1}]' if reacted else "")
-    listed = _text(f"L{_CID}_x", from_name="Lee Roe, Pat Roe", to="me", ts=_PAST_TS + 62 * 60, **group)
+    listed = _text(f"L{_CID}_x", from_name="Lee Roe, Pat Roe", to="me", ts=_PAST_TS + minutes * 60, **group)
     store.upsert_messages(MESSAGES_ACCOUNT, [earlier, said, replace(listed, snippet=preview, body_text=preview)])
     detail = store.get_thread(f"messages:{_CID}")
     assert detail is not None
@@ -1008,6 +1010,23 @@ def test_which_group_previews_repeat_the_newest_text(
     store: Store, words: str, sender: str, reacted: bool, cards: int
 ) -> None:
     assert len(_group(store, words, f"Pat: {words}", sender=sender, reacted=reacted).messages) == cards + 1
+
+
+@pytest.mark.parametrize(
+    ("words", "preview", "sender", "cards"),
+    [
+        ("[File: plan.pdf]", "File", "Pat Roe", 1),  # the live row (a3022)
+        ("Here it is\n[File: plan.pdf]", "File", "Pat Roe", 1),
+        ("[File: plan.pdf]", "Pat: File", "Pat Roe", 1),
+        ("[File: plan.pdf]", "Pat: File", "Lee Roe", 2),  # someone else's file, not collected yet
+        ("[File: plan.pdf]", "Pat: File it under taxes", "Pat Roe", 2),
+        ("see you at seven", "File", "Pat Roe", 2),  # a file not collected yet
+    ],
+)
+def test_a_file_appears_once_though_the_list_leaves_out_its_name(
+    store: Store, words: str, preview: str, sender: str, cards: int
+) -> None:
+    assert len(_group(store, words, preview, sender=sender, minutes=1).messages) == cards + 1
 
 
 _REACTED = "\u200b❤️\u200b to “ {} ”"  # as Google Messages lists a reaction

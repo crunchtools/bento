@@ -2902,23 +2902,37 @@ async function retryLostFiles() {
 // gets it. The page decrypts the file and posts it, {code, paramNames, values: [Blob, name]}, to a hidden frame that
 // does the saving. That one message is kept back, so nothing is saved and no dialog shows. ``address`` is "<message
 // id>#<the file's place on it>". Resolves {data} in base64, or {why}, ``unpressed`` when nothing was pressed, as when
-// the message isn't on screen. A press that handed over nothing may have saved the file some other way, so after one
-// the page's button is left alone until the page is loaded again.
-function takeMessagesFile(address, waitMs, maxBytes) {
+// the message isn't on screen. Google greys the button out for a moment while a message is arriving, and a press then
+// does nothing, so the button is waited for (a3022). A file that didn't come may still be on its way, so for a while it
+// isn't asked for again, nor is another of its name, which couldn't be told from it. Every other file is.
+async function takeMessagesFile(address, waitMs, maxBytes) {
   const [, id, place] = address.match(/^(.+)#(\d+)$/) || [];
   const idOf = (el) => el.getAttribute("msg-id") || el.getAttribute("data-e2e-message-id");
-  const bubble = [...document.querySelectorAll("mws-message-wrapper")]
-    .find((w) => (idOf(w) || idOf(w.querySelector("[data-e2e-message-id]") || w)) === id);
-  const file = bubble && bubble.querySelectorAll("mws-file-download[data-e2e-file]")[place];
-  const button = file && file.querySelector("button.download-button");
+  const find = () => {
+    const bubble = [...document.querySelectorAll("mws-message-wrapper")]
+      .find((w) => (idOf(w) || idOf(w.querySelector("[data-e2e-message-id]") || w)) === id);
+    const drawn = bubble && bubble.querySelectorAll("mws-file-download[data-e2e-file]")[place];
+    return [drawn, drawn && drawn.querySelector("button.download-button")];
+  };
+  let [file, button] = find();
+  for (let waited = 0; button && button.disabled && waited < waitMs / 4; waited += 250) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    [file, button] = find(); // the page may have drawn it again
+  }
   if (!button) return { why: "not drawn", unpressed: true };
-  if (window.bentoFileMissed) return { why: "an earlier file never came", unpressed: true };
+  if (button.disabled) return { why: "Google Messages wasn't ready to hand it over", unpressed: true };
   const name = file.querySelector(".filename").textContent.replace(/\s+/g, " ").trim();
+  const missed = window.bentoFilesMissed = window.bentoFilesMissed || {}; // address -> the name of a file still awaited
+  if (address in missed) return { why: "it didn't come when last asked for", unpressed: true };
+  if (Object.values(missed).includes(name)) return { why: "another file of its name didn't come", unpressed: true };
   return new Promise((resolve) => {
     const post = MessagePort.prototype.postMessage;
     let pressedHimself = false; // his own download of another file is let through
     let late = false;
+    let over = false; // a later file's hold may still pass messages on to this one
     const letGo = () => {
+      over = true;
+      delete missed[address];
       if (MessagePort.prototype.postMessage === hold) MessagePort.prototype.postMessage = post;
       window.removeEventListener("click", onClick, true);
       clearTimeout(timer);
@@ -2929,12 +2943,13 @@ function takeMessagesFile(address, waitMs, maxBytes) {
       if (late) letGo();
     };
     function hold(message) {
+      if (over) return post.apply(this, arguments);
       const values = (message && Array.isArray(message.values) && message.values) || [];
       const blob = values.find((value) => value instanceof Blob);
       const named = values.some((value) => typeof value === "string" && value.replace(/\s+/g, " ").trim() === name);
-      if (!blob || (pressedHimself && !named)) return post.apply(this, arguments);
+      const others = Object.keys(missed).some((other) => other !== address); // this may be one of them, late
+      if (!blob || ((pressedHimself || others) && !named)) return post.apply(this, arguments);
       letGo();
-      window.bentoFileMissed = false;
       if (blob.size > maxBytes) { resolve({ why: "too big" }); return undefined; }
       const reader = new FileReader();
       reader.onload = () => resolve({ data: String(reader.result).split(",")[1] || "" });
@@ -2944,7 +2959,8 @@ function takeMessagesFile(address, waitMs, maxBytes) {
     }
     // One that comes later still is kept back too, for a while, or until he presses something himself.
     let timer = setTimeout(() => {
-      late = window.bentoFileMissed = true;
+      late = true;
+      missed[address] = name;
       resolve({ why: "the page handed over nothing" });
       timer = setTimeout(letGo, 6 * waitMs);
     }, waitMs);

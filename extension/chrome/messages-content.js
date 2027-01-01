@@ -45,13 +45,14 @@ function bentoMsgToSnippet(body) {
 // Google Messages prefixes a conversation's LIST preview with "You: " when the latest line is one
 // Scott sent. Detect that, and strip the prefix from displayed text. True only for the list preview;
 // the open conversation marks an outgoing bubble structurally (f.outgoing), so this never applies
-// there. The match is "You:" followed by whitespace (the snippet is already collapsed and trimmed).
-var BENTO_MSG_YOU_PREFIX = /^You:\s/;
+// there. The match is "You:" and a space (the snippet is already collapsed and trimmed).
+// While the list is loading it has "You:" alone, which used to be kept as a text from the contact (a3022).
+var BENTO_MSG_YOU_PREFIX = /^You:(\s+|$)/;
 function bentoMsgIsOwnPreview(snippet) {
   return BENTO_MSG_YOU_PREFIX.test(snippet || "");
 }
 function bentoMsgStripYouPrefix(snippet) {
-  return (snippet || "").replace(/^You:\s+/, "");
+  return (snippet || "").replace(BENTO_MSG_YOU_PREFIX, "");
 }
 
 // Whether a conversation is a NOTE-TO-SELF -- Scott texting his own number. Google Messages labels
