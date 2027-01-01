@@ -21,3 +21,5 @@ Enhanced is measured, not required.
 ## Scoreboard
 
 `python3 src/bento/qa_scoreboard.py` (from the repo root; standard library only, no install needed) shows where each platform stands against the 0.10.0 goal: a recorded 10/10 run of the script on all five platforms, on one build. It reads the newest file per platform in `runs/` and exits 0 only when the goal is met. `--open` lists every case not yet passing, with its note.
+
+It also writes [`runs/SCOREBOARD.md`](runs/SCOREBOARD.md): one table of every platform by every case, each cell the result and the build it ran on. Run it after changing a run file, and commit both. A platform whose ten rows aren't all on one build shows `mixed` and doesn't count toward the goal.

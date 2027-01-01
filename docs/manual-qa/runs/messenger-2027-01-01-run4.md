@@ -1,4 +1,22 @@
-# Manual QA run: Messenger, 2027-01-01 (run 4)
+- Build: mixed
+- Extension: 0.9.0
+- Run by: Dolza 1 - Max
+- Date: 2027-01-01
+
+| Case | Result | Build | Evidence |
+|---|---|---|---|
+| B1 | pass | 13fe23b | Copied from run 3, not re-run. Each message arrived once, unread, in the right conversation |
+| B2 | pass | 13fe23b | Copied from run 3, not re-run. Read and unread matched on both sides, conversation open and closed |
+| B3 | pass | 13fe23b, 7a643b8 | Copied from run 3, not re-run. By exception; step 2 on 7a643b8. Archive and back work; Bento warns before a delete, and cancelling left the chat alone |
+| B4 | pass | 13fe23b | Copied from run 3, not re-run. By exception. Label added and removed from the inbox and from search results |
+| B5 | pass | 13fe23b, 7a643b8 | Copied from run 3, not re-run. By exception; step 1 on 7a643b8. Each Compose send arrived once, all to the self-chat |
+| B6 | pass | 13fe23b | Copied from run 3, not re-run. Reply, normal message and forward each landed once; line breaks kept |
+| B7 | pass | 13fe23b | Copied from run 3, not re-run. Only the changed emoji remained on both sides |
+| B8 | pass | 13fe23b | Copied from run 3, not re-run. Picture and file each shown once and opened |
+| B9 | pass | e3f0ad6 | Stand-in for the reply, not yet an approved exception. Exact three-word phrase, not held before; Bento brought the June 2026 message back and opened it with the reply box ready; the reply itself went to the self-chat and landed once |
+| B10 | pass | 13fe23b | Copied from run 3, not re-run. Opened the exact conversation in the right account |
+
+## Run details
 
 - Build: B9 was re-run on e3f0ad6, read from the live checkout. The other nine rows are copied from run 3 and were not re-run: they ran on 13fe23b, except B3 step 2 and B5 step 1, which ran on 7a643b8.
 - Extension: 0.9.0. The version number doesn't show which build Chrome runs, so it was checked in the page: search-mode.js, which is new in this build, was running in a freshly loaded Messenger tab, and the search's log line had its new fields.
@@ -7,19 +25,6 @@
 - One test message was sent, to the owner's self-chat. Nothing was deleted.
 
 **Result: 10 pass (9 copied from run 3, B9 fresh). B9's reply was sent in the self-chat, not in the chat the search found; that stand-in is not yet an approved exception, so Josui Prime or Scott should confirm 10/10.**
-
-| Case | Result | Build | Evidence |
-|---|---|---|---|
-| B1 | pass | 13fe23b (run 3) | Each message arrived once, unread, in the right conversation |
-| B2 | pass | 13fe23b (run 3) | Read and unread matched on both sides, conversation open and closed |
-| B3 | pass (exception) | 13fe23b; step 2 on 7a643b8 (run 3) | Archive and back work; Bento warns before a delete, and cancelling left the chat alone |
-| B4 | pass (exception) | 13fe23b (run 3) | Label added and removed from the inbox and from search results |
-| B5 | pass (exception) | 13fe23b; step 1 on 7a643b8 (run 3) | Each Compose send arrived once, all to the self-chat |
-| B6 | pass | 13fe23b (run 3) | Reply, normal message and forward each landed once; line breaks kept |
-| B7 | pass | 13fe23b (run 3) | Only the changed emoji remained on both sides |
-| B8 | pass | 13fe23b (run 3) | Picture and file each shown once and opened |
-| B9 | pass (stand-in for the reply) | e3f0ad6 (this run) | Exact three-word phrase, not held before; Bento brought the June 2026 message back and opened it with the reply box ready; the reply itself went to the self-chat and landed once |
-| B10 | pass | 13fe23b (run 3) | Opened the exact conversation in the right account |
 
 The step-by-step evidence and stand-ins for the nine copied rows are in run 3. Run 3's table showed B4 as a plain pass; it is marked here because run 3 lists the B4 exception as used.
 

@@ -59,18 +59,78 @@ def test_conventions_points_at_the_framework():
     assert "docs/manual-qa/FRAMEWORK.md" in text
 
 
-def _run(folder, platform, statuses, build="abc1234", label=""):
-    rows = "\n".join(f"| B{n} | {s} | note |" for n, s in enumerate(statuses, 1))
-    name = f"{platform}-2030-01-02{'-' + label if label else ''}.md"
-    (folder / name).write_text(f"- Bento: build {build}\n\n| Case | Result | Note |\n|---|---|---|\n{rows}\n")
+def _run(folder, platform, statuses, *, builds=("abc1234",) * 10, label="run1", header="abc1234"):
+    rows = "\n".join(f"| B{n} | {s} | {b} | note |" for n, (s, b) in enumerate(zip(statuses, builds, strict=True), 1))
+    (folder / f"{platform}-2030-01-02-{label}.md").write_text(
+        f"- Build: {header}\n- Extension: 0.9.0\n- Run by: a seat\n- Date: 2030-01-02\n\n"
+        f"| Case | Result | Build | Evidence |\n|---|---|---|---|\n{rows}\n\n"
+        "## Steps\n\n| Step | Result | What was seen |\n|---|---|---|\n| B1 | fail | a step row, not a result |\n"
+    )
+
+
+def _all_pass(folder):
+    for p in qa_scoreboard.PLATFORMS:
+        _run(folder, p, ["pass"] * 10)
 
 
 def test_scoreboard_goal_needs_ten_of_ten_on_all_five_on_one_build(tmp_path):
-    for p in qa_scoreboard.PLATFORMS:
-        _run(tmp_path, p, ["pass"] * 10)
+    _all_pass(tmp_path)
     assert qa_scoreboard.goal_met(qa_scoreboard.latest(tmp_path))
     _run(tmp_path, "slack", ["pass"] * 9 + ["blocked"], label="run2")
     runs = qa_scoreboard.latest(tmp_path)
     assert runs["slack"].passed == 9 and not qa_scoreboard.goal_met(runs)
-    _run(tmp_path, "slack", ["pass"] * 10, build="def5678", label="run3")
-    assert not qa_scoreboard.goal_met(qa_scoreboard.latest(tmp_path))  # a different build doesn't count
+    _run(tmp_path, "slack", ["pass"] * 10, builds=["def5678"] * 10, header="def5678", label="run10")
+    runs = qa_scoreboard.latest(tmp_path)
+    assert runs["slack"].counts and not qa_scoreboard.goal_met(runs)  # a different build doesn't count
+
+
+@pytest.mark.parametrize(
+    ("builds", "header", "shown"),
+    [
+        (["abc1234"] * 9 + ["def5678"], "abc1234", "mixed"),  # one row on another build
+        (["abc1234"] * 9 + ["abc1234, def5678"], "abc1234", "mixed"),  # one row's steps on two builds
+        (["abc1234"] * 9 + ["unknown"], "abc1234", "mixed"),  # one row that doesn't say
+        (["abc1234"] * 10, "def5678", "mixed"),  # the header names another build
+        (["unknown"] * 10, "unknown", "unknown"),
+    ],
+)
+def test_ten_passes_not_on_one_build_do_not_count(tmp_path, builds, header, shown):
+    _all_pass(tmp_path)
+    _run(tmp_path, "gmail", ["pass"] * 10, builds=builds, header=header, label="run2")
+    runs = qa_scoreboard.latest(tmp_path)
+    assert runs["gmail"].passed == 10 and runs["gmail"].build == shown
+    assert not runs["gmail"].counts and not qa_scoreboard.goal_met(runs)
+
+
+def test_a_file_in_another_shape_scores_nothing(tmp_path):
+    (tmp_path / "gmail-2030-01-02-run1.md").write_text(
+        "| Case | Result | Evidence |\n|---|---|---|\n| B1 | pass | x |\n"
+    )
+    run = qa_scoreboard.latest(tmp_path)["gmail"]
+    assert run.passed == 0 and run.build == "unknown"
+
+
+def test_the_script_writes_the_one_table(tmp_path):
+    _run(tmp_path, "gmail", ["pass"] * 9 + ["pending"], builds=["abc1234"] * 9 + ["unknown"])
+    assert qa_scoreboard.main(["--runs", str(tmp_path)]) == 1
+    text = (tmp_path / "SCOREBOARD.md").read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if line.startswith("| [gmail]"))
+    assert row.count("pass@abc1234") == 9 and "| pending@unknown | 9/10 | no, mixed |" in row
+    assert "| slack | " in text and "no run" in text
+
+
+# The runs recorded on 2027-01-01, converted to the format: every row is read, and its build is the file's own.
+@pytest.mark.parametrize(
+    ("name", "build", "passed"),
+    [
+        ("gmail-2027-01-01-run4", "mixed", 10),
+        ("slack-2027-01-01-run4", "mixed", 10),
+        ("messenger-2027-01-01-run4", "mixed", 10),
+        ("linkedin-2027-01-01-run4", "mixed", 6),
+        ("messages-2027-01-01-run2", "90a28f3", 9),
+    ],
+)
+def test_the_first_runs_in_the_format(name, build, passed):
+    run = qa_scoreboard.parse(QA / "runs" / f"{name}.md", name.split("-")[0])
+    assert list(run.rows) == BASIC and all(r.result in qa_scoreboard.RESULTS for r in run.rows.values())
+    assert (run.build, run.passed, run.counts) == (build, passed, False)
