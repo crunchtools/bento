@@ -175,13 +175,14 @@ UNSTAMPED_READ_AGE = timedelta(minutes=10)
 #: (``settled_at``). One that stayed in Bento does over a read that began before it, and a read mark on a Messages or
 #: Messenger chat until a later read shows the same, so those are all here. A replaced or emptied one never landed
 #: (``landed_at`` is ''). ``seen`` is whether a read has confirmed it: settled any other way, ``settled_at`` is
-#: ``landed_at``.
+#: ``landed_at``. ``overtook`` is whether it landed after the read began.
 _ACTIONS_STANDING = (
     "SELECT id, thread_id, action, undo, state IN ('queued', 'sent')"
     " OR (state = 'done' AND landed_at != '' AND (landed_at >= ?2 OR settled_at = ''))"
     " OR (state = 'local' AND (created_at >= ?2 OR (settled_at = '' AND action IN ('read', 'unread')"
     " AND (thread_id LIKE 'messages:%' OR thread_id LIKE 'messenger:%')))) AS holds,"
-    " settled_at NOT IN ('', landed_at) AS seen"
+    " settled_at NOT IN ('', landed_at) AS seen,"
+    " state = 'done' AND landed_at != '' AND landed_at >= ?2 AS overtook"
     " FROM actions WHERE action IN (SELECT value FROM json_each(?1)) AND state NOT IN ('undone', 'failed')"
     " AND result != 'superseded' AND (state IN ('queued', 'sent')"
     " OR (state = 'done' AND landed_at != '' AND (landed_at >= ?2 OR settled_at = ''))"

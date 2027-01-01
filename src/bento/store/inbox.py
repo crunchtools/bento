@@ -749,6 +749,7 @@ class InboxMixin(_Base):
             # Messenger's and LinkedIn's moves back are told by their own walks (see ``sweep_if_authoritative``).
             lists_inbox = place.dom_list and not place.authoritative_sweep
             moved_back = self._put_away_there_locked(began, source) if lists_inbox else set()
+            leaving |= self._put_away_since_locked(began, source) if lists_inbox else set()
             # A DOM-scraped chat (Messages/Messenger/LinkedIn) posts its WHOLE drawn conversation list as
             # the seen set, so a conversation still listed is in the inbox however old it is -- the age
             # floor must NOT drop it (that left old-but-listed threads out). The floor still gates REMOVAL

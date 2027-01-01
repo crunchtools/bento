@@ -560,6 +560,7 @@ class MessagesMixin(_Base):
                 self._confirm_marks_locked(began, messages)
             marks = self._intents_locked(began, MARKING)
             marked = {tid for tid, mark in marks.items() if mark.holds}
+            put_away_since = self._put_away_since_locked(began, "messages")
             # Messenger's Chats list can keep a group chat's line bold after the chat was read there, so a read holds
             # the line he read for as long as Messenger hasn't shown it read (a2873). Bold after that, he marked the
             # chat unread there (a3009).
@@ -728,6 +729,7 @@ class MessagesMixin(_Base):
                 surfaces = (
                     self_msg
                     and not archive
+                    and thread_id not in put_away_since
                     and (
                         row_kind not in ("M", "S")
                         if existing is None

@@ -10,6 +10,8 @@ things there by hand, and new messages come in. Through all of it:
 3. A read of another view than the inbox, or one that leaves a field out, changes nothing at all.
 4. Once the site has confirmed a change, the next read that says otherwise undoes it, with no new message.
 5. Once it is quiet, Bento shows what the site has.
+6. A Google Messages list read that began before his archive landed never brings the chat back, not even with a text
+   that is newer than the archive.
 """
 
 from __future__ import annotations
@@ -213,6 +215,7 @@ class SyncRule(RuleBasedStateMachine):
         self.looks: list[Look] = []
         self.taken: list[tuple[int, str, int]] = []
         self.newest = ""  # when the latest read that has arrived began
+        self.move: Press | None = None  # his latest archive or move back, whatever has come in since
 
     def teardown(self) -> None:
         """It goes quiet: everything waiting is done, the page catches up, and time passes."""
@@ -253,7 +256,9 @@ class SyncRule(RuleBasedStateMachine):
             return  # the button isn't there
         done = self.store.perform_action(action, self.site.thread)
         assert done is not None
-        self.site.presses[_FIELD[action]] = Press(int(done["id"]), _VALUE[action])
+        press = self.site.presses[_FIELD[action]] = Press(int(done["id"]), _VALUE[action])
+        if _FIELD[action] == "inbox":
+            self.move = press
 
     # --- the browser ---------------------------------------------------------------------------------------------
 
@@ -285,6 +290,9 @@ class SyncRule(RuleBasedStateMachine):
         self.site.truth = Shown(inbox, unread, truth.messages)
 
     def _note_reports(self) -> None:
+        if self.move is not None:  # its press may be gone from ``presses`` by now
+            asked = "SELECT landed_at FROM actions WHERE id = ?"
+            self.move.landed = str(self.store._conn.execute(asked, (self.move.id,)).fetchone()["landed_at"])
         for name, press in list(self.site.presses.items()):
             row = self.store._conn.execute("SELECT state, landed_at FROM actions WHERE id = ?", (press.id,)).fetchone()
             press.landed = str(row["landed_at"])
@@ -348,6 +356,10 @@ class SyncRule(RuleBasedStateMachine):
         self.site.deliver(look)
         after = self.site.compared(self.site.bento())
         shown = self.site.compared(look.shown)
+        move = self.move
+        if self.source == "messages" and move is not None and not move.value and look.began <= move.landed:
+            self.reached["news from before"] += news and look.shown.inbox
+            assert after["inbox"] == before["inbox"], "a list read from before his archive landed moved the chat"
         for name, press in list(self.site.presses.items()):
             if news and shown[name]:
                 del self.site.presses[name]  # a new message puts it back in the inbox, unread
@@ -393,11 +405,31 @@ class SyncRule(RuleBasedStateMachine):
         assert self.site.bento() == before
 
 
+class TextsSyncRule(SyncRule):
+    """Google Messages, with one more race tried often."""
+
+    @rule(late=st.booleans())
+    def a_message_beats_his_archive_to_the_site(self, late: bool) -> None:
+        """He archives, a message comes in, and a read lists it before the site has done the archive. The read arrives
+        after that, and perhaps again once the site has shown the chat gone (a3014)."""
+        self.press("archive")
+        self.a_message_comes_in()
+        self.site.shown = self.site.truth
+        look = Look(_now(), self.site.shown)
+        time.sleep(0.002)  # a read's start is only known to about a millisecond
+        self.click("does it")
+        self._arrives(look)
+        if late:
+            self.the_page_catches_up(heard=True)
+            self._arrives(look)
+
+
 @pytest.mark.parametrize("source", _SOURCES)
 def test_what_scott_did_stands_until_the_site_confirms_it(source: str) -> None:
     """The same runs every time, so a push never fails by chance. Without ``derandomize`` each run tries new ones."""
     reached: Counter[str] = Counter()
-    machine = type(f"SyncRule_{source}", (SyncRule,), {"source": source, "reached": reached})
+    rules = TextsSyncRule if source == "messages" else SyncRule
+    machine = type(f"SyncRule_{source}", (rules,), {"source": source, "reached": reached})
     run_state_machine_as_test(
         machine,
         settings=settings(
@@ -409,7 +441,8 @@ def test_what_scott_did_stands_until_the_site_confirms_it(source: str) -> None:
             suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
         ),
     )
-    assert min(reached[kind] for kind in ("stale", "lagging", "after")) >= 5, f"too few of the races tried: {reached}"
+    races = ("stale", "lagging", "after", *(["news from before"] if source == "messages" else []))
+    assert min(reached[kind] for kind in races) >= 5, f"too few of the races tried: {reached}"
 
 
 # --- What happened live ----------------------------------------------------------------------------------------------
@@ -622,6 +655,44 @@ def test_a_text_chat_moved_back_on_the_phone_is_back_in_the_inbox(store: Store, 
     assert store._conn.execute(stamps).fetchone()[0] == 0
     trashed = "SELECT COUNT(*) FROM message_labels JOIN labels ON labels.id = label_id WHERE path = 'Trash'"
     assert store._conn.execute(trashed).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("to_himself", [False, True])
+@pytest.mark.parametrize("action", ["archive", "trash"])
+def test_a_list_read_from_before_the_archive_landed_does_not_bring_the_chat_back(
+    store: Store, monkeypatch: pytest.MonkeyPatch, action: str, to_himself: bool
+) -> None:
+    """A text came after he pressed archive and before Google Messages did it, so it went away with the chat. The list
+    read in between arrived last, and put the chat back: the text is newer than the archive (a3014)."""
+    site = _known(store, "messages")
+    drawn = site.rows
+    if to_himself:  # his notes to himself come in by another way: the line itself, not the list
+        mine = {"from_name": "You", "from_address": "self", "to": "me"}
+        monkeypatch.setattr(site, "rows", lambda shown, **how: [{**row, **mine} for row in drawn(shown, **how)])
+        site.deliver(Look(_now(), site.shown))
+    done = store.perform_action(action, site.thread)
+    assert done is not None
+    [entry] = store.pending_actions(site.account)
+    site.message(0)
+    between = Look(_now(), site.truth)
+    time.sleep(0.005)  # a read's start is only known to about a millisecond, so leave more than that before it lands
+    store.complete_action(int(done["id"]), ok=True, turn=int(str(entry["turn"])))
+    site.deliver(between)
+    assert site.knows(site.truth.messages[-1]), "the text itself is kept"
+    assert not site.bento().inbox
+    site.deliver(Look(_now(), replace(between.shown, inbox=False)))  # Google Messages shows it gone
+    site.deliver(between)
+    assert not site.bento().inbox
+    site.deliver(Look(_now(), site.truth))  # and a read from after that lists it: it is back there
+    assert site.bento().inbox
+
+
+def test_a_text_that_comes_after_the_archive_landed_brings_the_chat_back(store: Store) -> None:
+    site = _known(store, "messages")
+    _lands(site, "archive")
+    site.message(0)
+    site.deliver(Look(_now(), site.truth))
+    assert site.bento().inbox
 
 
 def test_a_text_chat_archived_in_bento_alone_stays_archived(store: Store) -> None:

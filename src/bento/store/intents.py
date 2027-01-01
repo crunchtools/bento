@@ -55,6 +55,8 @@ class Intent(NamedTuple):
     holds: bool
     #: Whether a read of the site has shown it.
     seen: bool = False
+    #: Whether it landed at the site after that read began, so what the read listed then is no longer so.
+    overtook: bool = False
 
 
 def site_can_confirm(action: str, thread_id: str) -> bool:
@@ -101,7 +103,8 @@ class IntentsMixin(_Base):
         for row in rows:
             tid, action = str(row["thread_id"]), str(row["action"])
             held_by_another = action in LABELLING and tid in latest and latest[tid].holds
-            latest[tid] = Intent(action, bool(row["holds"]) or held_by_another, bool(row["seen"]))
+            holds = bool(row["holds"]) or held_by_another
+            latest[tid] = Intent(action, holds, bool(row["seen"]), bool(row["overtook"]))
         return latest
 
     def _held_locked(self, began: str, *actions: str) -> dict[str, str]:
@@ -138,6 +141,17 @@ class IntentsMixin(_Base):
         which the site lists all along. The caller holds the lock."""
         asked = (f"{source}:%", json.dumps(REMOVING), began, json.dumps(PLACING))
         return {str(row["thread_id"]) for row in self._conn.execute(_PUT_AWAY_THERE, asked)}
+
+    def _put_away_since_locked(self, began: str, source: str) -> set[str]:
+        """The conversations of ``source`` he last archived or deleted, where that landed after a read that began at
+        ``began``. A message that came between his press and the landing went away with the chat. The read still lists
+        it, newer than the archive, and that is no news of the chat (a3014). The caller holds the lock."""
+        moves = self._intents_locked(began, PLACING)
+        return {
+            tid
+            for tid, move in moves.items()
+            if tid.startswith(f"{source}:") and move.action in REMOVING and move.overtook
+        }
 
     def _confirm_ids_locked(self, began: str, action_ids: Iterable[int]) -> None:
         """Settle those of these actions that landed before ``began``. The caller holds the lock."""
