@@ -60,6 +60,9 @@ _CLOCK_OR_AGE_RE = re.compile(r":|\b(now|mins?|minutes?|hrs?|hours?)\b", re.IGNO
 #: A list time that is an age ("5m", "2 hr", "1w"): its unit's first letter, and how many seconds one is.
 _AGE_UNIT_RE = re.compile(r"\d+\s*([mhwy])", re.IGNORECASE)
 _AGE_UNIT_SECONDS = {"m": 60, "h": 3600, "w": 7 * 86400, "y": 366 * 86400}
+#: How many distinct phrases keep their platform search hits (search_hits). The table is transient
+#: UI state -- a re-run re-fills it -- so a handful of recent searches is plenty; older ones are evicted.
+_MAX_SEARCH_HIT_QUERIES = 50
 #: Messenger's own wording for something Scott sent that has no text, which carries no "You: " for the collector to
 #: read. Matched whole, so a contact's "You sent the wrong file" stays the contact's.
 _MESSENGER_OWN_NOTICE_RE = re.compile(
@@ -359,12 +362,18 @@ class MessagesMixin(_Base):
         return {str(row["tid"]) for row in rows}
 
     def upsert_messages(  # noqa: C901, PLR0912, PLR0915 -- one row-merge loop: resolve-identity, preserve-on-empty, membership
-        self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape"
+        self, account: str, messages: list[IngestMessage], reason: str = "inbox-scrape", search_query: str = ""
     ) -> tuple[int, set[str], int]:
         """Store (or replace) each message. Returns ``(count stored, set of thread ids touched,
         count of brand-new messages)``. Idempotent: re-ingesting the same message overwrites it.
         ``reason`` records why in_inbox is at its value for any row whose membership this call
-        changes, so a later reconcile bug can be undone surgically."""
+        changes, so a later reconcile bug can be undone surgically.
+
+        ``search_query`` names the exact phrase a platform's OWN search returned this batch for (B9);
+        when set, every message stored here is recorded as a hit for that phrase (see search_hits),
+        so ``search_threads`` lists it even when Bento holds only its preview and local FTS can't
+        re-match a phrase buried deep in the body. A chunked search posts several batches under the
+        one phrase, so hits ACCUMULATE (no wipe per batch) and a re-run refreshes them."""
         threads: set[str] = set()
         spoke: set[str] = set()  # threads where a message of Scott's own is stored for the first time in this batch
         filed: set[str] = set()  # threads where a stored message turned out to carry files -> re-sent likewise
@@ -484,6 +493,7 @@ class MessagesMixin(_Base):
             summary_reads = self._messenger_summary_reads_to_keep_locked()
             clicked = self._own_reactions_on_their_way_locked()
             stored = 0
+            search_hit_ids: list[str] = []  # message ids to record as platform search hits (when search_query set)
             for message in messages:
                 message_id = derive_message_id(account, message)
                 thread_id = f"{message.source}:{message.source_thread_id}" if message.source_thread_id else message_id
@@ -491,6 +501,8 @@ class MessagesMixin(_Base):
                     continue  # this thread's batch collides with another thread's bubbles -> drop it whole
                 stored += 1
                 threads.add(thread_id)
+                if search_query:
+                    search_hit_ids.append(message_id)
                 projected = _project(message)
                 # A re-scrape can arrive thinner than what we already hold (e.g. the
                 # extension's "show original" fetch failed this time, so eml and the
@@ -874,7 +886,29 @@ class MessagesMixin(_Base):
                 self._fold_split_slack_groups_locked()
             self._wake_snoozes_locked(threads)
             self._untrash_returned_chats_locked()
+            if search_query and search_hit_ids:
+                self._record_search_hits_locked(search_query, search_hit_ids)
         return stored, threads, new_count
+
+    def _record_search_hits_locked(self, query: str, message_ids: list[str]) -> None:
+        """Record each message a platform's own search returned for ``query`` as a hit for that phrase,
+        so ``search_threads`` lists it regardless of what Bento locally holds of its body. Accumulates
+        (a chunked search posts several batches under the one phrase) and refreshes ``found_at`` on a
+        re-run, then evicts all but the most recent ``_MAX_SEARCH_HIT_QUERIES`` phrases. The phrase is
+        Scott's own search text, never logged. Caller holds the lock."""
+        phrase = query.strip()
+        if not phrase:
+            return
+        now = datetime.now(UTC).isoformat()
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO search_hits (query, message_id, found_at) VALUES (?, ?, ?)",
+            [(phrase, mid, now) for mid in message_ids],
+        )
+        self._conn.execute(
+            "DELETE FROM search_hits WHERE query NOT IN ("
+            " SELECT query FROM search_hits GROUP BY query ORDER BY MAX(found_at) DESC LIMIT ?)",
+            (_MAX_SEARCH_HIT_QUERIES,),
+        )
 
     def _keep_replaced_text_locked(self, thread_id: str, newer: tuple[str, str, str, str], now: str) -> None:
         """Keep the incoming text a Google Messages list line stands for, now that the line ``newer`` (its sender,

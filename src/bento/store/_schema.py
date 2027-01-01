@@ -443,6 +443,19 @@ CREATE TABLE IF NOT EXISTS source_health (
     next_open_at   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (driver, url_key)
 );
+
+-- The message ids a platform's OWN search returned for an exact phrase (B9): the platform matched
+-- on the full body, but Bento stores only a preview (snippet) for an old search hit until its body
+-- is backfilled, so its local FTS can't re-match a phrase deep in the body. These rows let a search
+-- list the platform's own hits regardless -- the platform already vouched the phrase is in them.
+-- ``query`` is Scott's exact phrase (trimmed), never logged; kept transient, pruned to the most
+-- recent few queries. A row whose message is later deleted simply resolves to no thread.
+CREATE TABLE IF NOT EXISTS search_hits (
+    query      TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    found_at   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (query, message_id)
+);
 """
 
 _FTS_SCHEMA = """

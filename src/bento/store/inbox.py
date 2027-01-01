@@ -1635,11 +1635,20 @@ class InboxMixin(_Base):
             clauses += " AND m.account IN (" + ",".join("?" for _ in accounts) + ")"
             params.extend(accounts)
         if parsed["fts_match"]:
+            # Local FTS over stored text (subject/from/to/body/snippet) UNION the platform's own search
+            # hits for this exact phrase (search_hits): Bento keeps only a preview for an old search hit
+            # until its body is backfilled, so local FTS alone misses a phrase buried deep in the body --
+            # but the platform already matched the full body, so its vouched hits list regardless (a2966).
             clauses += (
-                " AND m.thread_id IN (SELECT thread_id FROM messages WHERE message_id IN ("
-                "SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?))"
+                " AND m.thread_id IN ("
+                "SELECT thread_id FROM messages WHERE message_id IN ("
+                "SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?)"
+                " UNION "
+                "SELECT thread_id FROM messages WHERE message_id IN ("
+                "SELECT message_id FROM search_hits WHERE query = ?))"
             )
             params.append(parsed["fts_match"])
+            params.append(q.strip())
         scope = parsed["account_scope"]
         if scope in ("slack", "messages", "messenger", "linkedin"):
             # A single-source scope (one chat connector): filter to that source. The scope token is the

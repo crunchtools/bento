@@ -1473,13 +1473,13 @@ test("a Slack tab that is asleep or in use never blocks one that is free", async
   assert.deepEqual(await using(FOUR_TABS.slice(0, 3), send), [3]);
 });
 
-test("sendSlackDraft: waits while Scott is using Slack, or while going there would cut off a read, and looks again soon (a2829)", async () => {
+test("sendSlackDraft: waits while Scott is using Slack, and looks again soon (a2829), but not for a read (a2964)", async () => {
   const at = (conv) => [{ id: 7, url: "https://app.slack.com/client/E0GRID01/" + conv }];
   const send = async (look, draft, conv) => {
     let drains = 0;
     const { worker, log } = slackSendWorker({ tabs: at(conv || "C0ELSEWHERE"), answer: (m, reply) => {
       if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, ...look });
-      if (m.inPage && look.stuck) reply({ ok: false, unopened: true, error: "nothing was sent" });
+      if (m.inPage && look.stuck) reply({ ok: false, unopened: true, error: "nothing was sent" }); // a hidden tab, or nothing to click
       else sendOk(m, reply);
     } });
     worker.drainSends = () => { drains += 1; };
@@ -1489,12 +1489,13 @@ test("sendSlackDraft: waits while Scott is using Slack, or while going there wou
     return [sent.ok, sent.retry, sent.error, log.sent.length, moved, log.diags[0].hold, drains];
   };
   const inUse = [false, true, "Slack is in use", 0, 0, 3, 1];
-  const beingRead = [false, true, "Slack is being read", 1, 0, 9, 1]; // the page was asked, and couldn't open it
   assert.deepEqual(await send({ busy: true }, SLACK_DM), inUse);
   assert.deepEqual(await send({ busy: true, open: true }, SLACK_DM, "D0ABC123"), inUse);
-  assert.deepEqual(await send({ reading: true, stuck: true }, SLACK_DM), beingRead);
-  // The page opens the conversation as it stands, or is already there: a read isn't cut off, so nothing waits (a2964).
-  const through = [true, false, "", 1, 0, undefined, 0];
+  // A full read can take minutes. The page that loads next takes it up again, so a message loads its address at once.
+  const loaded = [true, false, "", 2, 1, undefined, 0];
+  assert.deepEqual(await send({ reading: true, stuck: true }, SLACK_DM), loaded);
+  assert.deepEqual(await send({ reading: true, stuck: true }, SLACK_THREAD), loaded);
+  const through = [true, false, "", 1, 0, undefined, 0]; // the page opens it as it stands, or is already there
   assert.deepEqual(await send({ reading: true }, SLACK_DM), through);
   assert.deepEqual(await send({ reading: true, open: true }, SLACK_DM, "D0ABC123"), through);
   // Nor does a thread reply wait for one: the page opens the thread as it stands (a2955).
@@ -2712,20 +2713,14 @@ test("sendSlackDraft: the next send waits for the page to go back from a thread 
   assert.deepEqual(from, ["C0ELSEWHERE", "C0ELSEWHERE"]);
 });
 
-test("sendSlackDraft: a plain message too is opened by the page, and the tab put back by address only if the page can't (a2964)", async () => {
-  for (const away of [false, true]) {
-    const tabs = [{ id: 7, url: "https://app.slack.com/client/E0GRID01/search" }];
-    const { worker, log } = slackSendWorker({ tabs, answer: (m, reply) => {
-      if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, reading: true });
-      if (m.type !== "BENTO_SEND_SLACK") return;
-      if (away) tabs[0].url = "https://app.slack.com/client/E0GRID01/D0ABC123";
-      reply({ ok: true, away });
-    } });
-    worker.sleep = async () => undefined;
-    assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true);
-    await settle();
-    assert.deepEqual([log.sent.length, log.navs], [1, away ? ["https://app.slack.com/client/E0GRID01/search"] : []]);
-  }
+test("sendSlackDraft: a plain message too is opened by the page where it can be, with nothing loaded (a2964)", async () => {
+  const { worker, log } = slackSendWorker({ answer: (m, reply) => {
+    if (m.type === "BENTO_SLACK_LOOK") reply({ ...LOOK, reading: true });
+    sendOk(m, reply);
+  } });
+  assert.equal((await worker.sendSlackDraft(SLACK_DM)).ok, true);
+  await settle();
+  assert.deepEqual([log.sent.length, log.navs], [1, []]);
 });
 
 test("sendSlackDraft: a thread the page can't open is loaded, even during a read, sent once, and the tab put back (a2955)", async () => {

@@ -273,7 +273,13 @@ class SyncMixin(_Base):
         # A reason for the inbox-membership audit. Note upsert no longer SETS membership from the
         # view (it only keeps existing rows and zeroes new ones); this reason just annotates a row.
         reason = "inbox-scrape" if (view == "inbox" or view.startswith("category/")) else "label-ingest"
-        stored, threads, new_rows = self._store.upsert_messages(account, messages, reason=reason)
+        # A platform phrase-search batch (view "search") carries the exact phrase it ran; record every row
+        # as a hit for it so the phrase lists even when Bento holds only the preview of a deep-body match
+        # (a2966). The phrase is Scott's own search text, kept off the server log like the rest of the query.
+        search_query = _str_field(payload, "search_query") if view == "search" else ""
+        stored, threads, new_rows = self._store.upsert_messages(
+            account, messages, reason=reason, search_query=search_query
+        )
         self._store.drop_downloaded_stand_ins(threads, payload.get("undownloaded"))
         # Drop the folded view label: an older extension appends the current view's label to every
         # row, which a stale render makes wrong. Keep only the per-row chips Gmail actually drew.

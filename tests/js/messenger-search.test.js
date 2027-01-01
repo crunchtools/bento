@@ -1,10 +1,14 @@
 "use strict";
 
-// The real Messenger content script on a simulated page, for the platform phrase-search handler (a2865 S19).
-// BENTO_SEARCH drives Messenger's OWN chat search field, lets the results render, and hands the matches back
-// as ingest rows -- READ-ONLY (only type into search and read results, then clear). The DOM engine mirrors
-// tests/js/messenger-page.test.js (the same Node + selector machinery messenger-content.js is proven against);
-// a dedicated harness here keeps the search UI (field + results region) separate from the row-menu one.
+// The real Messenger content script on a simulated page, for the platform phrase-search handler (a2865 S19, a2965).
+// BENTO_SEARCH drives Messenger's OWN search, READ-ONLY, and hands the matching conversations back as ingest rows.
+//
+// This harness models Messenger's LIVE search, which the first cut guessed wrong (a2965): typing into the field only
+// draws a typeahead (people and recent chats); the older-history matches B9 needs appear only once the phrase is
+// SUBMITTED -- Enter (which the page acts on at keyUP, the LinkedIn twin a2968) or the typeahead's "Search messages
+// for '<phrase>'" entry -- on a results page that does NOT carry an "aria-label=Search results" container. Each hit is
+// one conversation row reading "N matched messages" (a COUNT, not the matched text); a phrase with no match draws a
+// "No results" notice. The DOM engine mirrors tests/js/messenger-page.test.js.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -65,33 +69,57 @@ class Node {
   }
 }
 
-// ``corpus`` is Messenger's own message history as search can reach it: [{cid, name, text, when}]. A phrase
-// search renders a result row for each message whose text contains the phrase (case-insensitive), in the one
-// "Search results" region -- the same row shape scrapeList reads (an anchor to /t/<cid>, a dir="auto" text
-// span, and an <abbr> time). ``fieldMissing`` leaves the search field out (the failure path); ``decoys`` adds
-// a composer and a Send button in the pane that a read-only search must never touch.
-function openSearchPage({ corpus = [], fieldMissing = false, decoys = true } = {}) {
-  const page = { now: 1e12, timers: [], listeners: [], diags: [], typed: [], clickedResults: [], touched: [] };
+// ``corpus`` is Messenger's own message history as search can reach it: [{cid, name, text, when, e2ee}]. A submitted
+// phrase search draws ONE results row per conversation holding a message whose text contains the phrase (case-
+// insensitively), its preview the COUNT "N matched messages" -- never the matched text (that is a2967's whole point).
+// Typing alone draws only a typeahead with a "Search messages for '<phrase>'" entry; the message hits appear only
+// after Enter (keyup) or a click on that entry. ``fieldMissing`` leaves the field out (the failure path). ``neverRuns``
+// makes a submit draw nothing at all -- no rows, no "No results" notice -- the live bug a2965 fixes: a search that never
+// actually ran. ``noSearchEntry`` drops the typeahead entry, so only Enter can submit. ``decoys`` adds a composer and a
+// Send button a read-only search must never touch.
+function openSearchPage({ corpus = [], fieldMissing = false, neverRuns = false, noSearchEntry = false, decoys = true } = {}) {
+  const page = { now: 1e12, timers: [], listeners: [], diags: [], typed: [], clickedResults: [], touched: [], submits: 0 };
   const later = (ms, fn) => page.timers.push({ at: page.now + (ms || 0), fn });
   const body = new Node("body");
   page.body = body;
   // An (empty) Chats list, as the live column holds before a search.
   body.add(new Node("div", { role: "grid", "aria-label": "Chats" }));
 
-  const region = body.add(new Node("div", { "aria-label": "Search results" }));
-  page.region = region;
-  const renderResults = (value) => {
-    region.kids = [];
+  // The typeahead the field draws while typing: recent-chat suggestions, NO message hits. It carries the
+  // "Search messages for '<phrase>'" entry that opens the full message search.
+  const typeahead = body.add(new Node("div", { role: "listbox", "aria-label": "Search suggestions" }));
+  // The results page: drawn only on submit, in a plain grid with NO "Search results" aria-label (the live page draws
+  // none -- reading hits from that guessed container was the a2965 bug).
+  const results = body.add(new Node("div", { role: "grid" }));
+  page.results = results;
+
+  const clearResults = () => { results.kids = []; };
+  const renderTypeahead = (value) => {
+    typeahead.kids = [];
+    if (!value) return;
+    // A couple of people suggestions (conversation links), and the "Search messages for" entry. None is a message hit.
+    typeahead.add(new Node("div", { role: "option" }, [new Node("a", { href: "/t/sugg1", "aria-label": "Suggested Person" }, ["Suggested Person"])]));
+    if (!noSearchEntry) {
+      typeahead.add(new Node("div", { role: "option" }, ["Search messages for \"" + value + "\""], () => submit(value)));
+    }
+  };
+  const submit = (value) => {
+    page.submits++;
     const needle = (value || "").toLowerCase();
-    if (!needle) return;
-    corpus.filter((m) => m.text.toLowerCase().includes(needle)).forEach((m) => {
-      const href = (m.e2ee ? "/e2ee/t/" : "/t/") + m.cid;
-      const link = new Node("a", { href, "aria-label": m.name }, [m.name], () => page.clickedResults.push(m.cid));
-      const textSpan = new Node("span", { dir: "auto" }, [m.text]);
+    clearResults();
+    if (neverRuns || !needle) return; // the live failure a2965 fixes: the search never actually drew anything
+    const counts = new Map();
+    corpus.forEach((m) => { if (m.text.toLowerCase().includes(needle)) counts.set(m.cid, counts.get(m.cid) || m); });
+    if (!counts.size) { results.add(new Node("div", { role: "status" }, ["No results"])); return; }
+    for (const [cid, m] of counts) {
+      const n = corpus.filter((x) => x.cid === cid && x.text.toLowerCase().includes(needle)).length;
+      const href = (m.e2ee ? "/e2ee/t/" : "/t/") + cid;
+      const link = new Node("a", { href, "aria-label": m.name }, [m.name], () => page.clickedResults.push(cid));
+      const count = new Node("span", { dir: "auto" }, [n + " matched message" + (n === 1 ? "" : "s")]);
       const when = new Node("abbr", {}, [m.when || "3:04 PM"]);
-      const cell = new Node("div", { role: "gridcell" }, [link, textSpan, when]);
-      region.add(new Node("div", { role: "row" }, [cell]));
-    });
+      const cell = new Node("div", { role: "gridcell" }, [link, count, when]);
+      results.add(new Node("div", { role: "row" }, [cell]));
+    }
   };
 
   if (!fieldMissing) {
@@ -100,9 +128,10 @@ function openSearchPage({ corpus = [], fieldMissing = false, decoys = true } = {
     field.focus = () => { page.touched.push("field-focus"); };
     field.blur = () => { page.blurred = true; };
     field.dispatchEvent = (e) => {
-      if (e.type !== "input") return;
-      page.typed.push(field.value);
-      renderResults(field.value);
+      field.heard = (field.heard || []).concat(e.type);
+      if (e.type === "input") { page.typed.push(field.value); if (field.value === "") clearResults(); else renderTypeahead(field.value); return; }
+      // Messenger submits on the key coming back UP, ignoring a lone keydown/keypress (a2968's twin).
+      if (e.type === "keyup" && e.key === "Enter" && field.value) submit(field.value);
     };
     body.add(field);
     page.field = field;
@@ -176,7 +205,7 @@ function openSearchPage({ corpus = [], fieldMissing = false, decoys = true } = {
     await page.run(ms);
     return { reply: reply || null, answered };
   };
-  page.resultCids = () => region.querySelectorAll('a[href^="/t/"], a[href*="/e2ee/t/"]')
+  page.resultCids = () => results.querySelectorAll('a[href^="/t/"], a[href*="/e2ee/t/"]')
     .map((a) => a.getAttribute("href").match(/\/t\/([^/?#]+)/)[1]);
   return page;
 }
@@ -195,18 +224,53 @@ test("an empty phrase answers synchronously and never touches Messenger's search
   assert.deepEqual(reply, { rows: [], truncated: false });
   assert.equal(answered, 1);
   assert.deepEqual(page.typed, []); // nothing was entered
+  assert.equal(page.submits, 0);
 });
 
-test("a matching phrase returns the hits as ingest rows, shaped as the scrape produces (a2865 S19)", async () => {
+test("a matching phrase is SUBMITTED and returns the matching conversations as ingest rows (a2865 S19, a2965)", async () => {
   const page = openSearchPage({ corpus: CORPUS });
   const { reply } = await page.search("old plan");
+  assert.ok(page.submits >= 1, "the phrase was submitted, not just typed"); // fails on 7a643b8: only "input" was fired
   // Only the two conversations whose message matched come back, each the content script's own list-row shape.
   assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["100", "300"]);
   assert.ok(reply.rows.every((r) => r.source === "messenger"));
   assert.ok(reply.rows.every((r) => /^L/.test(r.source_message_id))); // the normal list-row id
-  assert.deepEqual(reply.rows.map((r) => r.snippet), ["the old plan we discussed", "still the old plan after all"]);
-  assert.equal(reply.truncated, false); // two hits, well under the cap
   assert.equal(reply.error, "");
+});
+
+test("the search-hit COUNT 'N matched messages' is never stored as a message's text (a2967)", async () => {
+  const page = openSearchPage({ corpus: CORPUS });
+  const { reply } = await page.search("old plan");
+  // The conversations surface so Scott can open and reply, but the "N matched messages" count -- the only text the
+  // results row draws -- is never kept as the message body or snippet.
+  assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["100", "300"]);
+  assert.ok(reply.rows.every((r) => !/matched messages?/i.test(r.snippet || "")), "no count stored as snippet");
+  assert.ok(reply.rows.every((r) => !/matched messages?/i.test(r.body_text || "")), "no count stored as body");
+});
+
+test("a search that never actually runs is reported as a FAILURE, never a clean zero (a2965)", async () => {
+  const page = openSearchPage({ corpus: CORPUS, neverRuns: true });
+  const { reply, answered } = await page.search("old plan");
+  assert.equal(answered, 1); // it always answers
+  assert.equal(reply.rows.length, 0);
+  // The headline bug: reading nothing from a search that never drew its results must NOT look like "searched, 0 found".
+  assert.ok(reply.error && reply.error.length > 0, "an unran search carries an error so the worker reports it unsearched");
+  assert.ok(reply.error.indexOf("old plan") < 0); // never the phrase
+});
+
+test("a search that runs but genuinely matches nothing is a clean zero, not a failure (a2965)", async () => {
+  const page = openSearchPage({ corpus: CORPUS });
+  const { reply } = await page.search("a phrase nobody ever wrote");
+  assert.ok(page.submits >= 1);
+  assert.equal(reply.rows.length, 0);
+  assert.equal(reply.error || "", ""); // the results page drew its "No results" notice: an honest 0
+});
+
+test("Enter alone submits even when the typeahead has no 'Search messages' entry (a2965)", async () => {
+  const page = openSearchPage({ corpus: CORPUS, noSearchEntry: true });
+  const { reply } = await page.search("old plan");
+  assert.ok(page.submits >= 1, "the Enter keyup submitted on its own");
+  assert.deepEqual(reply.rows.map((r) => r.source_thread_id), ["100", "300"]);
 });
 
 test("embedded quotes are stripped before the phrase reaches Messenger's search (a2865 S19)", async () => {

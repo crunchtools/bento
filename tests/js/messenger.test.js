@@ -36,6 +36,7 @@ const {
   cleanName,
   subjectOf,
   toSnippet,
+  isSearchSummary,
   removalFloor,
   removalPass,
   scrapeDiag,
@@ -259,6 +260,32 @@ test("listRow: a non-'You:' preview keeps the contact as sender and is untouched
   assert.equal(youish.from_name, "Bob");
   assert.equal(youish.from_address, "");
   assert.equal(youish.snippet, "You should see this");
+});
+
+test("isSearchSummary: recognises Messenger's 'N matched messages' count, nothing else (a2967)", () => {
+  assert.equal(isSearchSummary("3 matched messages"), true);
+  assert.equal(isSearchSummary("1 matched message"), true); // singular
+  assert.equal(isSearchSummary("  12 matched messages  "), true); // surrounding space
+  assert.equal(isSearchSummary("1,234 matched messages"), true); // comma-grouped
+  assert.equal(isSearchSummary("3 MATCHED MESSAGES"), true); // case-insensitive
+  assert.equal(isSearchSummary("matched messages"), false); // no count
+  assert.equal(isSearchSummary("3 matched messages about the old plan"), false); // a real line, not the bare count
+  assert.equal(isSearchSummary("we matched 3 messages"), false);
+  assert.equal(isSearchSummary(""), false);
+  assert.equal(isSearchSummary(undefined), false);
+});
+
+test("listRow: a search-hit 'N matched messages' count is never stored as the message text (a2967)", () => {
+  // Messenger's search-results row draws this COUNT where a chat row shows its latest message. Filed as a message it
+  // surfaced a conversation whose latest line read "N matched messages" (a2967: 39 such rows stored, 28 in the inbox).
+  const row = listRow({ cid: "c1", name: "Alice", snippet: "3 matched messages", whenText: "" }, NOW);
+  assert.ok(row, "the conversation still builds (so a genuine search hit can surface)");
+  assert.equal(row.snippet, ""); // the count is never kept as text...
+  assert.equal(row.body_text, ""); // ...in any field
+  assert.equal(row.subject, "Alice"); // the title falls back to the conversation name, never the count
+  // A singular count, and a real preview that merely mentions the word, behave as expected.
+  assert.equal(listRow({ cid: "c2", name: "Bob", snippet: "1 matched message", whenText: "" }, NOW).snippet, "");
+  assert.equal(listRow({ cid: "c3", name: "Carol", snippet: "see you soon", whenText: "" }, NOW).snippet, "see you soon");
 });
 
 test("listRow: the to-line carries the conversation name for both directions", () => {

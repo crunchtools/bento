@@ -600,14 +600,14 @@ async function postInboxFolder(account, read) {
 // the truth Bento maps into its own labels; a sent read's rows only add messages. ``drafts`` marks a batch
 // as draft mail so the server files it in Drafts rather than Sent. ``source``/``view`` default to a Gmail
 // inbox read, so every existing caller is unchanged; a search read passes its own source and view "search".
-async function postRows(account, rows, labelTruth, drafts, source, view) {
+async function postRows(account, rows, labelTruth, drafts, source, view, searchQuery) {
   for (let i = 0; i < rows.length; i += INGEST_CHUNK) {
     await bentoFetch(INGEST_PATH, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ account: account, account_name: "", source: source || "gmail",
         messages: rows.slice(i, i + INGEST_CHUNK), labels: [], view: view || "", gmail_label_truth: labelTruth,
-        drafts: drafts === true })
+        drafts: drafts === true, search_query: searchQuery || "" })
     });
   }
 }
@@ -1385,7 +1385,9 @@ async function runSearch(account, query) {
     rows = resp && Array.isArray(resp.rows) ? resp.rows : [];
     unchecked = resp && Array.isArray(resp.unchecked) ? resp.unchecked : [];
     if (resp && resp.home) bringLinkedinHome(tabId, resp.home, resp.at);
-    if (rows.length) await postRows(account, rows, false, false, driverId, "search");
+    // The phrase rides along so the server records these as hits for it: a deep-body match the platform
+    // found but Bento holds only the preview of must still list (a2966). Over the loopback, never logged.
+    if (rows.length) await postRows(account, rows, false, false, driverId, "search", query);
     // Hits are hits, whatever else the tab said. Without any, only an answer free of an error is a real "0 found".
     if (rows.length) reason = "";
     else if (!resp) reason = "no_answer";
@@ -1730,8 +1732,7 @@ function messageTab(tabId, message, timeoutMs) {
 // Ask a Slack tab's content script to send the draft, injecting the scripts first if the tab has none.
 // The draft is handed over a second time ONLY when nothing was there to receive the first: a tab that
 // took the draft and then went quiet may have sent it, and asking again could post it twice.
-// ``inPage``: open its conversation or thread without loading the page again; ``unopened`` in the answer says that
-// couldn't be done, ``away`` that it was and the tab can't get back by itself.
+// ``inPage``: open its conversation or thread without loading the page again; ``unopened`` in the answer says that couldn't be done.
 async function slackSendViaTab(tabId, draft, deadline, inPage) {
   const message = { type: "BENTO_SEND_SLACK", draft: draft, deadline: deadline, inPage: inPage };
   const timeoutMs = SLACK_SEND_TIMEOUT_MS + SLACK_CANCEL_GRACE_MS; // the caller calls it off before this
@@ -1740,7 +1741,7 @@ async function slackSendViaTab(tabId, draft, deadline, inPage) {
   if (answer.absent) return { ok: false, error: "Slack tab unreachable; nothing was sent" };
   const resp = answer.resp;
   if (!resp) return { ok: false, maybe_sent: true, error: "no answer from the Slack tab; check Slack before retrying" };
-  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), unopened: !!resp.unopened, away: !!resp.away,
+  return { ok: !!resp.ok, error: resp.error || "", retry: !!resp.retry, maybe_sent: maybeSent(resp), unopened: !!resp.unopened,
     diag: resp.diag };
 }
 
@@ -1748,9 +1749,8 @@ async function slackSendViaTab(tabId, draft, deadline, inPage) {
 // Slack tab itself -- Scott never pre-opens a thread -- has the content script type and send it, then
 // returns the tab to where it was. A send that does not confirm within SLACK_SEND_TIMEOUT_MS is CALLED
 // OFF in the tab, not merely given up on here, and goes back to a draft with the reason: a message
-// reported as failed must not go out later, when Scott may already have retried it. ``retry``: Slack was in use or
-// being read, so nothing was typed and the draft waits. ``maybe_sent``: it may have gone out, and nothing showed that
-// it did.
+// reported as failed must not go out later, when Scott may already have retried it. ``retry``: Slack was in use, so
+// nothing was typed and the draft waits. ``maybe_sent``: it may have gone out, and nothing showed that it did.
 async function sendSlackDraft(queued) {
   const { draft, error } = await slackDraftWithPlace(queued);
   if (error) return { ok: false, error: error + "; nothing was sent" };
@@ -1833,9 +1833,10 @@ async function sendOnSlackTab(draft, visit) {
   };
   const deadline = Date.now() + SLACK_SEND_TIMEOUT_MS; // finding the tab counts too
   const conv = draft.slack_conv_id || "";
-  // The page knows what it is showing, and can usually open the conversation or thread as it stands: that takes it a
-  // moment, where loading Slack again takes 4 to 9 s and cuts off a read. So the address is only loaded when the page
-  // couldn't, or doesn't answer (a2955, a2964).
+  // The page knows what it is showing, and can often open the conversation or thread as it stands: that takes it a
+  // moment, where loading Slack again takes 4 to 9 s. So the address is only loaded when the page says it couldn't, or
+  // doesn't answer (a2955, a2964). Even during a read: a full one can take minutes, and the page that loads next takes
+  // up again what this one left unread (slack-api.js catchUp).
   const isThread = /^\d+\.\d+$/.test(draft.slack_channel || "");
   const ranked = await rankSlackTabs(draft.account, conv, isThread, draft.slack_channel || conv);
   Object.assign(diag, slackTabCounts(ranked));
@@ -1863,12 +1864,6 @@ async function sendOnSlackTab(draft, visit) {
     if (inPage) {
       const answer = await slackSendViaTab(tab.id, draft, deadline, true);
       if (!answer.unopened || Date.now() > deadline) return answer;
-      // Loading would cut the read off. Not held for a thread reply: a full read can take minutes, and the page that
-      // loads next takes up again what this one left unread (slack-api.js catchUp).
-      if (!isThread && look.reading) {
-        diag.hold = SLACK_HOLDS["Slack is being read"];
-        return { ok: false, retry: true, error: "Slack is being read", diag: answer.diag };
-      }
       navigated = true;
     }
     if (navigated) {
@@ -1889,7 +1884,7 @@ async function sendOnSlackTab(draft, visit) {
     r = await Promise.race([sending, sleep(SLACK_CANCEL_GRACE_MS)])
       || { ok: false, maybe_sent: true, error: "Slack send timed out; check Slack before retrying" };
   }
-  if ((navigated || r.away) && priorUrl) visit.returning = returnSlackTab(tab.id, conv, priorUrl, r.ok);
+  if (navigated && priorUrl) visit.returning = returnSlackTab(tab.id, conv, priorUrl, r.ok);
   else if (inPage) visit.returning = sleep(SLACK_BACK_MS);
   return finish(r);
 }
@@ -1902,7 +1897,7 @@ const slackReactionName = (emoji) => SLACK_REACTION_NAMES[String(emoji).replace(
 
 // Why a try was held, as the number the diagnostic carries.
 const SLACK_HOLDS = { "no open Slack tab": 1, "no answer from the Slack tab": 2, "Slack is in use": 3,
-  "Slack went quiet": 6, "Slack is being read": 9 };
+  "Slack went quiet": 6 };
 
 // What the Slack page is asked for one thing done in Bento, or null for what Bento can't do there.
 function slackChange(action) {
