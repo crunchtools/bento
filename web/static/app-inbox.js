@@ -806,7 +806,7 @@
       if (r.value.account) accounts.add(r.value.account);
     });
     if (!messages.length) { showToast("Couldn't load those conversations' labels.", "danger"); return; }
-    openLabelPicker(messages, function () { applyCurrentView(); },
+    openLabelPicker(messages,
       { account: accounts.size === 1 ? Array.from(accounts)[0] : "" });
   }
 

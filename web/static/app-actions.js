@@ -26,8 +26,8 @@
   }
 
   // One list with an action applied, for the view on screen. Changed rows are copied, never edited in place:
-  // the undo snapshot and the device cache keep the originals.
-  function listAfterAction(verb, ids, list) {
+  // the undo snapshot and the device cache keep the originals. ``labelList`` is what a "labels" change left on them.
+  function listAfterAction(verb, ids, list, labelList) {
     const set = new Set(ids);
     const without = function () { return list.filter(function (t) { return !set.has(t.thread_id); }); };
     const flagged = function (flag, on) {
@@ -46,26 +46,28 @@
     if (verb === "unarchive") return isArchivedView() ? without() : list;
     if (verb === "read" || verb === "unread") return flagged("unread", verb === "unread");
     if (verb === "star" || verb === "unstar") return flagged("starred", verb === "star");
+    if (verb === "labels") return flagged("labels", labelList);
     return list;
   }
 
   // Mirror an applied action in the loaded threads so the list reacts before the server replies.
   // searchResults is a separate array; a search row must change at once too (a2821: a starred search row
   // stayed an outline, so a second click re-sent star instead of unstar).
-  function applyActionLocally(verb, ids) {
-    allThreads = listAfterAction(verb, ids, allThreads);
-    searchResults = listAfterAction(verb, ids, searchResults);
+  function applyActionLocally(verb, ids, labelList) {
+    allThreads = listAfterAction(verb, ids, allThreads, labelList);
+    searchResults = listAfterAction(verb, ids, searchResults, labelList);
   }
 
   // Actions the server's copy of a list may not show yet: still on their way to it, or recorded only after
   // that list was asked for. A list loaded meanwhile must not bring an archived row back (a2795).
-  // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it.
+  // { verb, threadIds, settledAt } -- settledAt is 0 until the server has it. A "labels" one carries its labels too.
   let unsettledActions = [];
   const SETTLED_KEEP_MS = 60000; // longer than any list request takes
 
   function actionTopic(verb) {
     if (verb === "read" || verb === "unread") return "unread";
     if (verb === "star" || verb === "unstar") return "starred";
+    if (verb === "labels") return "labels";
     return "place";
   }
 
@@ -88,7 +90,7 @@
   // A list as the server (or the cache) had it at ``requestedAt``, with every action it can't know about applied.
   function withUnsettledActions(list, requestedAt) {
     return unsettledActions.reduce(function (out, a) {
-      return a.settledAt && a.settledAt < requestedAt ? out : listAfterAction(a.verb, a.threadIds, out);
+      return a.settledAt && a.settledAt < requestedAt ? out : listAfterAction(a.verb, a.threadIds, out, a.labels);
     }, list);
   }
 
@@ -567,7 +569,10 @@
             : "Couldn't apply " + n + " " + (n === 1 ? "action" : "actions") + " — restored.",
           "danger"
         );
-        loadThreads();
+        const relabels = failures.filter(function (f) { return f.action === "relabel" || f.action === "delabel"; });
+        await showServerLabels(relabels.map(function (f) { return f.thread_id; }));
+        // Refused labels are already put right where they show, and loadThreads would leave a search.
+        if (!searchMode || relabels.length < n) loadThreads();
       }
     } catch (err) { console.warn("Bento: action-failure poll failed", err); }
   }

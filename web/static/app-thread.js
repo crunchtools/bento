@@ -1002,15 +1002,13 @@
     function openLabels(e) {
       const anchor = e && (e.currentTarget || (e.target && e.target.closest("button")));
       if (!currentThread) return;
-      // One target: the open conversation, seeded from the labels already on screen. The whole-thread
-      // write updates the row and the detail chips optimistically; onApplied just re-renders here.
+      // One target: the open conversation, seeded from the labels already on screen. The picker
+      // redraws the row and the chips here as soon as a change is applied.
       openLabelPicker([{
         thread_id: currentThread.thread_id,
         account: currentThread.account || "",
         labels: threadLabelObjects(currentThread.messages || []),
-      }], function () {
-        renderDetailLabelsBar(); renderDetailBody();
-      }, { anchor: anchor, account: currentThread.account || "" });
+      }], { anchor: anchor, account: currentThread.account || "" });
     }
     // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to
     // and Labels all apply to Slack and Messages too — Bento applies them locally and (for Gmail)

@@ -15,7 +15,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-picker.js"), "utf8");
+// The picker reflects a label change through the list actions' own bookkeeping, so both files load.
+const SOURCE = ["app-actions.js", "app-picker.js"]
+  .map((name) => fs.readFileSync(path.join(__dirname, "../../web/static", name), "utf8")).join("\n");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 // app-picker.js loaded in a stub page. `postImpl()` decides how each label POST resolves (default: a
@@ -26,14 +28,16 @@ function pickerPage(postImpl) {
   const LABEL = { id: 7, name: "JPMC", path: "organizations/Customers/JPMC" };
   // One target thread (seeded from its own labels, as the picker opens from a row) and its list row.
   const target = { thread_id: "gmail:T1", account: "a@x", labels: [] };
-  const row = { thread_id: "gmail:T1", labels: [] };
+  const row = { thread_id: "gmail:T1", labels: [] }; // the page swaps in a changed copy, never edits it
   const view = { hidden: false };
-  const calls = { posts: [], toasts: [], pending: [], loadFolders: 0, loadThreads: 0, loadLabels: 0, applyCurrentView: 0, onApplied: 0 };
+  const calls = { posts: [], toasts: [], pending: [], loadFolders: 0, loadThreads: 0, loadLabels: 0, applyCurrentView: 0 };
   const sandbox = {
     labelPickerView: view,
     pickerTargets: [target],
     allThreads: [row],
+    searchResults: [],
     currentThread: null,
+    document: { addEventListener() {} },
     labels: [LABEL],
     labelsById: new Map([[7, LABEL]]),
     pickerInitialState: new Map([[7, "off"]]),
@@ -45,7 +49,6 @@ function pickerPage(postImpl) {
     searchMode: false,
     pickerStatus: { textContent: "", appendChild() {} },
     buildAlert: () => ({}),
-    pickerOnApplied: null,
     pickerMoveHandler: null,
     closeOverlay(ov) { ov.hidden = true; },
     showToast(text) { calls.toasts.push(text); },
@@ -64,19 +67,18 @@ function pickerPage(postImpl) {
   };
   const ctx = vm.createContext(sandbox);
   vm.runInContext(SOURCE, ctx);
-  return { sandbox, view, target, row, calls, LABEL, ctx };
+  return { sandbox, view, target, calls, LABEL, ctx };
 }
 
 test("applying a label closes the modal at once, even if the server never answers", async () => {
   const p = pickerPage(); // POST never settles -- the mirror that hangs
-  p.sandbox.pickerOnApplied = function () { p.calls.onApplied += 1; };
   vm.runInContext("applyPickerChanges()", p.ctx);
   // Right after the click: the modal is already gone, so the page is clickable -- no awaiting the mirror.
   assert.equal(p.view.hidden, true, "the label picker must close immediately, before the POST resolves");
-  // The label shows on the thread and its list row at once (optimistic), and the caller refreshes chips.
-  assert.deepEqual(p.target.labels, [p.LABEL]);
-  assert.deepEqual(p.row.labels, [p.LABEL]);
-  assert.equal(p.calls.onApplied, 1);
+  // The label shows on the thread and its list row at once (optimistic), and the list is redrawn.
+  assert.deepEqual([...p.target.labels], [p.LABEL]);
+  assert.deepEqual([...p.sandbox.allThreads[0].labels], [p.LABEL]);
+  assert.equal(p.calls.applyCurrentView, 1);
   // The undo toast is offered, and the write was fired (in the background) -- one request, to the THREAD.
   assert.equal(p.calls.toasts.length, 1);
   assert.equal(p.calls.posts.length, 1);
@@ -95,7 +97,7 @@ test("once the background write lands, the spine and list reconcile from the ser
   assert.equal(p.view.hidden, true);
   await settle();
   await settle();
-  assert.deepEqual(p.target.labels, [p.LABEL]); // reconciled from the server's answer
+  assert.deepEqual([...p.target.labels], [p.LABEL]); // reconciled from the server's answer
   assert.equal(p.calls.loadFolders, 1); // sidebar counts refreshed once the write lands
   assert.equal(p.calls.loadThreads, 1);
 });
@@ -121,7 +123,7 @@ test("Move to picks a label without waiting on the mirror, then hands off to arc
   assert.equal(handed.length, 1);
   assert.equal(handed[0].name, "JPMC");
   assert.deepEqual([...handed[0].added], [7]); // copy into the test realm (move.added is built in the vm realm)
-  assert.deepEqual(p.target.labels, [p.LABEL]); // label reflected optimistically
+  assert.deepEqual([...p.target.labels], [p.LABEL]); // label reflected optimistically
   assert.equal(p.calls.posts.length, 1); // the write was fired in the background, to the thread endpoint
   assert.equal(p.calls.posts[0].url, "/api/threads/gmail%3AT1/labels");
   await settle();

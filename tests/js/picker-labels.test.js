@@ -11,7 +11,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const SOURCE = fs.readFileSync(path.join(__dirname, "../../web/static/app-picker.js"), "utf8");
+// The picker reflects a label change through the list actions' own bookkeeping, so both files load.
+const SOURCE = ["app-actions.js", "app-picker.js"]
+  .map((name) => fs.readFileSync(path.join(__dirname, "../../web/static", name), "utf8")).join("\n");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 /** app-picker.js loaded in a stub page. `postImpl(url, body)` decides how each label POST resolves. */
@@ -24,7 +26,6 @@ function pickerPage(postImpl) {
     pickerDesiredState: new Map(),
     pickerLabels: [],
     pickerDirty: false,
-    pickerOnApplied: null,
     labelUndoAdded: new Set(),
     labelUndoName: "",
     labelUndoSnapshot: null,
@@ -33,7 +34,14 @@ function pickerPage(postImpl) {
     labelsById: new Map(),
     // The views reflectThreadLabels updates optimistically.
     allThreads: [],
+    searchResults: [],
+    searchMode: false,
     currentThread: null,
+    viewMode: "original",
+    document: { addEventListener() {} },
+    applyCurrentView() {},
+    renderDetailLabelsBar() {},
+    setViewMode() {},
     // DOM / app seams the apply path touches, stubbed to no-ops.
     labelPickerView: {},
     pickerStatus: { textContent: "", appendChild() {} },

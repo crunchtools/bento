@@ -260,11 +260,10 @@
   let pageThreads = []; // the slice shown on the current page
   const selectedIds = new Set(); // thread_ids ticked in the list (survives paging)
 
-  // Label picker targets + callback. The picker edits a set of TARGET THREADS, each
+  // Label picker targets. The picker edits a set of TARGET THREADS, each
   // { thread_id, account, labels: [labelObj] } -- the labels the caller already holds, so opening
   // never fetches message bodies and applying is one request per thread (a2887).
   let pickerTargets = [];
-  let pickerOnApplied = null;
   let pickerDirty = false; // whether anything was WRITTEN while the picker was open (drives undo/reload)
   let pickerMoveHandler = null; // set in "Move to" mode: picking ONE label applies it then archives
   let pickerAnchor = null; // the trigger element to anchor the dropdown under (null -> centred)
