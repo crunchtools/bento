@@ -351,7 +351,7 @@
       const row = pickerRowFor(t.thread_id);
       t._rowKey = row ? labelIdKey(row.labels || []) : null;
       const isOpen = currentThread && currentThread.thread_id === t.thread_id;
-      t._convKey = isOpen ? labelIdKey(threadLabelObjects(currentThread.messages || [])) : null;
+      t._convKey = isOpen ? labelIdKey(threadLabelObjects(currentThread)) : null;
     });
   }
 
@@ -373,7 +373,7 @@
       const row = pickerRowFor(t.thread_id);
       const rowKey = row ? labelIdKey(row.labels || []) : null;
       const isOpen = !!(currentThread && currentThread.thread_id === t.thread_id);
-      const convObjs = isOpen ? threadLabelObjects(currentThread.messages || []) : null;
+      const convObjs = isOpen ? threadLabelObjects(currentThread) : null;
       const convKey = isOpen ? labelIdKey(convObjs) : null;
       let fresh = null;
       if (row && rowKey !== t._rowKey) {
@@ -663,7 +663,7 @@
   function pickerTargetsFor(threadIds) {
     return threadIds.map(function (id) {
       if (currentThread && currentThread.thread_id === id) {
-        return { thread_id: id, account: currentThread.account || "", labels: threadLabelObjects(currentThread.messages || []) };
+        return { thread_id: id, account: currentThread.account || "", labels: threadLabelObjects(currentThread) };
       }
       const row = pickerRowFor(id) || {};
       return { thread_id: id, account: row.account || "", labels: (row.labels || []).slice() };

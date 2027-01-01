@@ -2098,6 +2098,39 @@ test("flow 34: the list's Labels labels every ticked conversation, and Undo puts
   for (const id of ids) await api("/api/threads/" + encodeURIComponent(id) + "/labels", { add: [], remove: [acme.id, action.id] });
 });
 
+// A chat's label can sit only on its list line, which the open conversation hides. After a reload the conversation
+// then showed no label, and its picker had nothing to untick (a2991).
+test("flow 37: an open Google Messages conversation shows and removes its label after a reload", async ({ page }) => {
+  const LINE = "Lc-rb42_a2991";
+  const words = "no worries, see you then …"; // the newest text as stored, so this line repeats it and is hidden
+  const threadUrl = "/api/threads/" + encodeURIComponent("messages:c-rb42");
+  const label = (await (await page.request.get("/api/labels")).json()).labels.find((l) => l.path === "organizations/Customers/Acme");
+  const thread = async () => (await page.request.get(threadUrl)).json();
+  const post = async (url, data) => expect((await page.request.post(url, { data })).ok()).toBe(true);
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  await post("/api/ingest?v=" + v, { account: "messages", source: "messages", messages: [{
+    source_message_id: LINE, source_thread_id: "c-rb42", from_name: "Jordan", to: "Jordan", chip: "DM",
+    subject: words, snippet: words, body_text: words, ts: Date.parse("2026-12-21T11:00:00Z") / 1000,
+  }] });
+  await post("/api/messages/" + encodeURIComponent("messages:" + LINE) + "/labels", { add: [label.id], remove: [] });
+  const before = await thread();
+  expect(before.labels.map((l) => l.id)).toEqual([label.id]);
+  expect(before.messages.flatMap((m) => m.labels)).toEqual([]); // on the conversation, on none of its messages
+
+  const chip = page.locator("#detail-labels").getByText("Acme");
+  await openThreadMatching(page, /see you then/);
+  await expect(chip).toBeVisible();
+  await page.click('#detail-view button[aria-label="Labels"]');
+  const tick = page.locator("#pick-" + label.id);
+  await expect(tick).toBeChecked();
+  await tick.click();
+  await page.locator("#label-picker-view").getByRole("button", { name: "Apply" }).click();
+  await expect(chip).toHaveCount(0);
+  await expect.poll(async () => (await thread()).labels).toEqual([]);
+  await openThreadMatching(page, /see you then/); // and it stays off after another reload
+  await expect(chip).toHaveCount(0);
+});
+
 // Google Messages has no labels of its own, so a label lives in Bento only. Labelling one with its row ticked
 // posted to a conversation called "undefined" and put the labels back (a2975).
 test("flow 35: a ticked Google Messages conversation takes a label and gives it back, from the inbox and from search", async ({ page }) => {

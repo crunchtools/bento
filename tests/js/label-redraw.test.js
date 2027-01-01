@@ -73,7 +73,7 @@ function page({ has = [], search = false, open = true } = {}) {
   vm.runInContext(SOURCE, ctx);
   // Tick ``label`` on or off in the picker, as opened on this conversation, and press Apply.
   seen.pick = (label, on) => {
-    const now = open ? vm.runInContext("threadLabelObjects(currentThread.messages)", ctx) : sandbox.allThreads[0].labels;
+    const now = open ? vm.runInContext("threadLabelObjects(currentThread)", ctx) : sandbox.allThreads[0].labels;
     sandbox.pickerTargets = [{ thread_id: TID, account: "a@x", labels: Array.from(now) }];
     sandbox.labelUndoSnapshot = [{ thread_id: TID, account: "a@x", labels: Array.from(now, (l) => l.id) }];
     sandbox.labelUndoAdded = new Set();
@@ -517,4 +517,28 @@ test("a2923: an open conversation target follows whichever of its row or its own
   assert.equal(p.sandbox.pickerInitialState.get(TRAVEL.id), "on");
   assert.ok(names(p.sandbox.pickerTargets[0].labels).includes("Travel"));
   assert.ok(names(p.sandbox.pickerTargets[0].labels).includes("Starred"));
+});
+
+test("a2991: a label only the conversation carries is drawn, ticked in the picker and comes off", async () => {
+  const p = page({ has: [TRAVEL] });
+  // As after a reload: the server lists Travel for the conversation, and on none of the messages it sent.
+  p.sandbox.currentThread.messages.forEach((m) => { m.labels = []; });
+  p.run("renderDetailLabelsBar()");
+  assert.deepEqual(p.drawn.bar, ["Travel"]);
+  assert.deepEqual(names(p.run(`pickerTargetsFor(["${TID}"])`)[0].labels), ["Travel"]);
+  p.pick(TRAVEL, false);
+  assert.deepEqual(p.drawn.bar, []);
+  assert.deepEqual(JSON.parse(p.posts[0].opts.body), { add: [], remove: [TRAVEL.id] });
+  p.posts[0].land(answer());
+  await settle();
+  assert.deepEqual(p.drawn.bar, []);
+});
+
+test("a2991: a refused removal puts back a label only the conversation carries", async () => {
+  const p = page({ has: [TRAVEL] });
+  p.sandbox.currentThread.messages.forEach((m) => { m.labels = []; });
+  p.pick(TRAVEL, false);
+  p.posts[0].refuse();
+  await settle();
+  assert.deepEqual(p.drawn.bar, ["Travel"]);
 });

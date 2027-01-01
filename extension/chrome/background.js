@@ -481,7 +481,7 @@ function messagesScriptState() {
 // that can evict Scott's phone pairing (#46). A script already live there ignores it, and an orphaned one shuts
 // itself down. Resolves like pingTab, or "refused" when Chrome won't let Bento into the tab.
 async function injectMessagesTab(tab) {
-  const entry = chrome.runtime.getManifest().content_scripts.find((cs) => cs.matches.includes(MESSAGES_MATCH));
+  const entry = chrome.runtime.getManifest().content_scripts.find((cs) => cs.matches.includes(MESSAGES_MATCH) && cs.world !== "MAIN");
   const target = { tabId: tab.id };
   let put, answer;
   let tries = 0;

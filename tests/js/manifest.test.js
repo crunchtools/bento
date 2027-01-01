@@ -65,6 +65,12 @@ test("every source the manifest loads scripts into has a driver, and no driver n
     "the driver table and the manifest's page-world content_scripts cover different hosts");
 });
 
+test("search mode is in every source's own page before the page's scripts run (a2979)", () => {
+  const entry = manifest().content_scripts.find((cs) => cs.js.includes("search-mode.js"));
+  assert.deepEqual([entry.world, entry.run_at], ["MAIN", "document_start"]);
+  assert.deepEqual([...entry.matches].sort(), Object.values(BENTO_DRIVERS).map((d) => d.match).sort());
+});
+
 test("manifest may read Slack's file server, which lets no page read it (a2903)", () => {
   assert.ok(manifest().host_permissions.includes("https://files.slack.com/*"));
 });

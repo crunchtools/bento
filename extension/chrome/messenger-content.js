@@ -781,7 +781,8 @@ function bentoMsgrHitRow(f, nowDate) {
   var text = bentoMsgrToSnippet(f.snippet || "");
   var name = bentoMsgrSanitizeNameList(bentoMsgrCleanName(f.name || "", f.whenText));
   var ts = bentoMsgrTs(f.whenText || "", nowDate);
-  if (!f.cid || !text || bentoMsgrIsSearchSummary(text) || ts === null || ts === undefined) return null;
+  // "Message hidden" is what Messenger draws in place of some matches; it is nobody's words.
+  if (!f.cid || !text || bentoMsgrIsSearchSummary(text) || /^message hidden$/i.test(text) || ts === null || ts === undefined) return null;
   var own = bentoMsgrIsOwnPreview(text);
   var shown = own ? bentoMsgrStripYouPrefix(text) : text;
   return bentoMsgrRow({
@@ -4074,13 +4075,15 @@ function bentoMsgrReactionItem(menu, emoji) {
   // last of them "Search messages for <phrase>", about a second later; Enter does nothing, and neither does a click on
   // that suggestion. Only a click on the link INSIDE it searches the message history. The results then replace both the
   // chat list and the search box, and "Back" brings those two back. No conversation is ever opened, as that would mark
-  // it read. A failure answers with a short error, never the phrase.
+  // it read. A failure answers with a short error, never the phrase. Messenger opens the results in an animation frame,
+  // which a tab nobody is looking at never gets, so the page is in search mode meanwhile (Bento.searchMode).
   var MSGR_SEARCH_MAX = 50;              // cap the conversations one phrase returns (mirror GMAIL_SEARCH_MAX)
   var MSGR_SEARCH_POLL_MS = 150;         // poll interval while the page draws something
   var MSGR_SEARCH_FIELD_WAIT_MS = 4000;  // give up on the search box after this long
   var MSGR_SEARCH_ENTRY_WAIT_MS = 8000;  // give up on the "Search messages for" suggestion after this long
   var MSGR_SEARCH_QUIET_MS = 1200;       // read the results once they have stopped changing this long
   var MSGR_SEARCH_RESULTS_WAIT_MS = 8000; // give up waiting for results to settle after this long
+  var MSGR_SEARCH_MODE_MS = 60 * 1000;   // longer than all of the waits together
 
   function searchField() {
     return q(document, 'input[aria-label="Search Messenger"]')
@@ -4208,21 +4211,27 @@ function bentoMsgrReactionItem(menu, emoji) {
   // Drive one phrase search end to end and resolve {rows, unchecked, truncated, error, home}; it NEVER rejects, and
   // always tries to leave the tab on its chat list. Results someone is looking at stay: the worker asks again.
   function searchMessenger(phrase) {
+    var step = 0; // how far it got, for the log: 1 the box, 2 the suggestion, 3 the results page, 4 what it says
     var none = function (error, errName) { return { rows: [], unchecked: [], truncated: false, error: error, errName: errName }; };
     if (searchResultsShown() && userViewing()) return Promise.resolve(none("busy"));
+    Bento.searchMode(MSGR_SEARCH_MODE_MS);
     return (searchResultsShown() ? leaveSearch() : Promise.resolve(true)).then(function () {
       return awaitDrawn(searchField, MSGR_SEARCH_FIELD_WAIT_MS);
     }).then(function (field) {
       if (!field) return none("messenger search field not found");
+      step = 1;
       typeInSearch(field, phrase);
       return awaitDrawn(function () { return searchEntryLink(phrase); }, MSGR_SEARCH_ENTRY_WAIT_MS).then(function (link) {
         if (!link || !realClick(link)) return none("messenger offered no message search");
+        step = 2;
         return awaitDrawn(searchResultsShown, MSGR_SEARCH_RESULTS_WAIT_MS).then(function (shown) {
           if (!shown) return none("messenger didn't answer the search");
+          step = 3;
           return awaitDrawn(function () { return chatRowLinks().length || saysNoResults(); }, MSGR_SEARCH_RESULTS_WAIT_MS)
             .then(function () { return chatRowLinks().length ? settleSearchResults() : false; }).then(function () {
               var found = collectSearchRows();
               if (!found.rows.length && !found.unchecked.length && !saysNoResults()) return none("messenger didn't answer the search");
+              step = 4;
               return { rows: found.rows, unchecked: found.unchecked, truncated: found.truncated, error: "" };
             });
         });
@@ -4230,7 +4239,10 @@ function bentoMsgrReactionItem(menu, emoji) {
     }).catch(function (err) {
       return none("messenger search failed", err && err.name); // the error CLASS only, never its message (r5111895260)
     }).then(function (result) {
-      return leaveSearch().then(function (home) { result.home = home; return result; });
+      return leaveSearch().then(function (home) {
+        Bento.searchMode(0);
+        return Object.assign(result, { home: home, step: step });
+      });
     });
   }
 
@@ -4243,7 +4255,7 @@ function bentoMsgrReactionItem(menu, emoji) {
     if (!phrase) { try { sendResponse({ rows: [], truncated: false }); } catch (e) { void e; } return; } // sync: nothing to search
     runTabJob(function () { return searchMessenger(phrase); }).then(function (r) {
       chrome.runtime.sendMessage(
-        { type: "BENTO_DIAG", diag: { type: "messenger-search", rows: r.rows.length, unchecked: r.unchecked.length, truncated: r.truncated ? 1 : 0, failed: r.error ? 1 : 0, home: r.home ? 1 : 0, err: r.errName, host: location.host } },
+        { type: "BENTO_DIAG", diag: { type: "messenger-search", rows: r.rows.length, unchecked: r.unchecked.length, truncated: r.truncated ? 1 : 0, failed: r.error ? 1 : 0, home: r.home ? 1 : 0, step: r.step, hidden: document.hidden ? 1 : 0, err: r.errName, host: location.host } },
         function () { void chrome.runtime.lastError; }
       );
       try { sendResponse({ rows: r.rows, unchecked: r.unchecked, truncated: r.truncated, error: r.error || "" }); } catch (e) { void e; }

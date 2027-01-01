@@ -1221,6 +1221,30 @@ def test_thread_labels_apply_whole_thread_in_one_request(app: BentoApp) -> None:
     assert detail["labels"] == [] and all(m["labels"] == [] for m in detail["messages"])
 
 
+@pytest.mark.parametrize("source", ["messages", "messenger", "linkedin"])
+def test_a_label_on_a_chats_hidden_list_line_is_the_conversations(app: BentoApp, source: str) -> None:
+    # The open conversation hides the list line that repeats its newest message, so a label on that line alone is
+    # on none of the messages sent: the page can only learn it from the conversation (a2991).
+    _approve_account(app, source, source)
+    app._store.update_settings({"sync_window_days": 0})
+    line = {"source_thread_id": "c1", "from_name": "Alex", "chip": "DM", "subject": "see you then", "ts": 1_700_000_000}
+    line |= {"snippet": "see you then", "body_text": "see you then"}
+    _ingest_as_source(app, source, source, [line | {"source_message_id": mid} for mid in ("Lc1_a", "Mc1_a")])
+    tag = _create_label(app, "Tagged")
+    trash = app._store.label_id_by_path("Trash")
+    add = json.dumps({"add": [tag["id"], trash]}).encode()
+    assert app.handle("POST", f"/api/messages/{source}:Lc1_a/labels", None, add).status == 200
+
+    def detail() -> dict:
+        return json.loads(app.handle("GET", f"/api/threads/{source}:c1", None, b"").body)
+
+    assert [(m["message_id"], m["labels"]) for m in detail()["messages"]] == [(f"{source}:Mc1_a", [])]
+    assert [label["path"] for label in detail()["labels"]] == ["Tagged"]  # never the line's stale Trash
+    remove = json.dumps({"remove": [tag["id"]]}).encode()
+    assert app.handle("POST", f"/api/threads/{source}:c1/labels", None, remove).status == 200
+    assert detail()["labels"] == []
+
+
 def test_thread_labels_missing_thread_is_404(app: BentoApp) -> None:
     _ingest(app, [{"source_message_id": "g1", "subject": "Hi", "source_thread_id": "T1"}])
     r = app.handle("POST", "/api/threads/gmail:nope/labels", None, json.dumps({"add": [1]}).encode())

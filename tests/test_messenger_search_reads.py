@@ -232,11 +232,12 @@ def test_a_search_hit_is_found_and_changes_nothing_else(path: Path, sender: str)
 
 
 @pytest.mark.parametrize("held_first", [True, False])
-def test_a_hit_bento_also_holds_as_the_message_is_shown_once(path: Path, held_first: bool) -> None:
+@pytest.mark.parametrize("drawn", ["the old plan was…", "...old plan was better"])
+def test_a_hit_bento_also_holds_as_the_message_is_shown_once(path: Path, held_first: bool, drawn: str) -> None:
     store = Store(path)
     real, hit = (
         _row("M", "1", "the old plan\nwas better", days=40, sender="Tom"),
-        _row("S", "1", "the old plan was…", days=42),
+        _row("S", "1", drawn, days=42),
     )
     if held_first:
         _read(store, real)
@@ -245,4 +246,12 @@ def test_a_hit_bento_also_holds_as_the_message_is_shown_once(path: Path, held_fi
         _read(store, real)
     assert [str(r[0])[:11] for r in store._conn.execute("SELECT message_id FROM messages")] == ["messenger:M"]
     assert [t.thread_id for t in store.search_threads("old plan")] == ["messenger:1"]
+    store.close()
+
+
+def test_a_whole_short_hit_is_not_taken_for_a_longer_message(path: Path) -> None:
+    store = Store(path)
+    _read(store, _row("M", "1", "then the old plan it is", days=40, sender="Tom"))
+    _search(store, _row("S", "1", "old plan", days=400))
+    assert store._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 2
     store.close()

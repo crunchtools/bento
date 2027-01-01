@@ -54,11 +54,12 @@
     }
   }
 
-  // The union of label objects across every message in the open thread.
-  function threadLabelObjects(messages) {
+  // The union of label objects across the open thread: on its messages, and on the conversation itself when the
+  // label sits on a row the page doesn't show, like a chat's hidden list line (a2991).
+  function threadLabelObjects(thread) {
     const seen = new Map();
-    (messages || []).forEach(function (m) {
-      (m.labels || []).forEach(function (l) {
+    (thread.messages || []).concat(thread).forEach(function (held) {
+      (held.labels || []).forEach(function (l) {
         if (l && l.id != null && !seen.has(l.id)) seen.set(l.id, l);
       });
     });
@@ -70,10 +71,9 @@
   function renderDetailLabelsBar() {
     detailLabels.textContent = "";
     if (!currentThread) return;
-    const messages = currentThread.messages || [];
     // Chips only: the duplicate "Labels" link that used to sit here above the toolbar is dropped;
     // label editing lives in the message toolbar's Labels action (in the ⋮ overflow on narrow).
-    const chips = labelChipRow(threadLabelObjects(messages));
+    const chips = labelChipRow(threadLabelObjects(currentThread));
     detailLabels.appendChild(chips);
   }
 
@@ -1038,7 +1038,7 @@
       openLabelPicker([{
         thread_id: currentThread.thread_id,
         account: currentThread.account || "",
-        labels: threadLabelObjects(currentThread.messages || []),
+        labels: threadLabelObjects(currentThread),
       }], { anchor: anchor, account: currentThread.account || "" });
     }
     // One email-shaped toolbar for every source. Archive, Delete (trash), Mark unread, Snooze, Move to

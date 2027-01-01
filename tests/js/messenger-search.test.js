@@ -71,9 +71,10 @@ class Node {
 // place of the chat list AND the search box: a conversation with one match shows the message and its age, exactly as a
 // chat-list row does; one with more shows "N matched messages" (twice). "Back" brings the list and the box back.
 // ``fieldMissing`` leaves the box out. ``neverRuns`` makes the link do nothing. ``silent`` draws an empty results page
-// with no word on it. ``chats`` are the rows of the chat list. ``decoys`` adds a composer and a Send button.
-function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRuns = false, silent = false, noSearchEntry = false, decoys = true, focused = false } = {}) {
-  const page = { now: 1e12, timers: [], listeners: [], diags: [], typed: [], keys: [], clickedResults: [], touched: [], posts: [], submits: 0 };
+// with no word on it. ``unseen`` is a tab nobody looks at, where Chrome runs no animation frame, and Messenger opens its
+// results in one. ``chats`` are the rows of the chat list. ``decoys`` adds a composer and a Send button.
+function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRuns = false, silent = false, unseen = false, noSearchEntry = false, decoys = true, focused = false } = {}) {
+  const page = { now: 1e12, timers: [], listeners: [], diags: [], typed: [], keys: [], clickedResults: [], touched: [], posts: [], frames: 0, submits: 0 };
   const later = (ms, fn) => page.timers.push({ at: page.now + (ms || 0), fn });
   const body = new Node("body");
   page.body = body;
@@ -110,7 +111,7 @@ function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRu
     page.suggestions.add(new Node("div", { role: "option" }, [new Node("a", { href: "/t/900/" }, ["Suggested Person"], () => page.clickedResults.push("900"))]));
     if (noSearchEntry) return;
     page.suggestions.add(new Node("div", { role: "option" }, [
-      new Node("a", { href: "#", role: "none" }, ["Search messages for " + value], () => { if (!neverRuns) later(170, () => page.showResults(value)); })]));
+      new Node("a", { href: "#", role: "none" }, ["Search messages for " + value], () => { if (!neverRuns) context.requestAnimationFrame(() => later(170, () => page.showResults(value))); })]));
   };
   page.showResults = (value) => {
     page.submits++;
@@ -136,7 +137,7 @@ function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRu
   }
 
   const document = Object.assign(new Node("html", {}, [body]), {
-    body, documentElement: body, visibilityState: "visible", hasFocus: () => focused, addEventListener: () => undefined,
+    body, documentElement: body, visibilityState: unseen ? "hidden" : "visible", hidden: unseen, hasFocus: () => focused, addEventListener: () => undefined,
     getElementById: () => null, dispatchEvent: () => undefined,
     createElement: (tag) => { const el = new Node(tag, {}, []); el.style = {}; return el; },
     createRange: () => ({ selectNodeContents: () => undefined }),
@@ -151,7 +152,7 @@ function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRu
   const storage = (kept) => ({ getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = String(v); }, removeItem: (k) => { delete kept[k]; } });
   const context = vm.createContext({
     console, URL, document, Date: FakeDate, Event: FakeEvent, MouseEvent: FakeEvent, PointerEvent: FakeEvent, KeyboardEvent: FakeEvent,
-    location: { hostname: "www.messenger.com", host: "www.messenger.com", pathname: "/", search: "" },
+    location: { origin: "https://www.messenger.com", hostname: "www.messenger.com", host: "www.messenger.com", pathname: "/", search: "" },
     localStorage: storage({}), sessionStorage: storage({}),
     setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined, setInterval: () => 0,
     fetch: () => new Promise(() => undefined), // the server's long poll never answers
@@ -172,7 +173,14 @@ function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRu
     set: () => Promise.resolve(),
   } };
   context.window = context;
-  ["common.js", "messenger-content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
+  const hearing = [];
+  Object.assign(context, {
+    performance: { now: () => page.now }, IntersectionObserver: class {}, cancelAnimationFrame: () => undefined,
+    requestAnimationFrame: (draw) => { page.frames++; if (!unseen) later(16, draw); return page.frames; },
+    addEventListener: (type, fn) => { if (type === "message") hearing.push(fn); },
+    postMessage: (data) => later(0, () => hearing.forEach((fn) => fn({ source: vm.runInContext("window", context), data }))),
+  });
+  ["search-mode.js", "common.js", "messenger-content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
 
   page.run = async (ms) => {
     const end = page.now + ms;
@@ -196,6 +204,7 @@ function openSearchPage({ corpus = [], chats = [], fieldMissing = false, neverRu
     return { reply: reply || null, answered };
   };
   page.onList = () => !!side.querySelector('[aria-label="Chats"]') && field.isConnected && field.value === "";
+  page.askFrame = () => context.requestAnimationFrame(() => undefined);
   page.sync = () => context.Bento.syncNow({ reconcile: false });
   return page;
 }
@@ -228,6 +237,32 @@ test("the search runs from the link in the late suggestion, and a single match b
   ]);
   const age = (r) => Math.round((page.now / 1000 - r.ts) / 86400);
   assert.ok(age(reply.rows[0]) > 200 && age(reply.rows[1]) > 600, "each at its own old time");
+});
+
+test("a tab nobody looks at is searched too, and is in search mode no longer than that (a2979)", async () => {
+  const page = openSearchPage({ corpus: CORPUS, unseen: true });
+  const { reply } = await page.search("old plan");
+  assert.deepEqual([reply.error, reply.rows.length], ["", 2]); // ad8e2bc clicked, and the results never opened
+  assert.equal(page.frames, 0);
+  assert.ok(page.onList());
+  page.askFrame();
+  assert.equal(page.frames, 1, "the page's frames are Chrome's again");
+});
+
+test("the log says how far a search got (a2979)", async () => {
+  for (const [options, step] of [[{ fieldMissing: true }, 0], [{ noSearchEntry: true }, 1], [{ neverRuns: true }, 2],
+    [{ corpus: [], silent: true }, 3], [{}, 4]]) {
+    const page = openSearchPage({ corpus: CORPUS, unseen: true, ...options });
+    await page.search("old plan", 60000);
+    const said = page.diags.find((d) => d.type === "messenger-search");
+    assert.deepEqual([said.step, said.hidden], [step, 1], JSON.stringify(options));
+  }
+});
+
+test("a match Messenger hides is named as not checked, never stored as words (a2979)", async () => {
+  const page = openSearchPage({ corpus: [{ cid: "600", name: "Eve", text: "Message hidden", when: "28w" }] });
+  const { reply } = await page.search("message hidden");
+  assert.deepEqual([reply.rows.length, reply.unchecked.map((c) => c.name)], [0, ["Eve"]]);
 });
 
 test("a hit is a message of its own, never the chat's list row (a2979)", async () => {

@@ -254,7 +254,13 @@ class ThreadsMixin(_Base):
             "title": detail.title,
             "account": detail.account,
             "summary": detail.summary,
-            "labels": [_chip_json(label) for label in self._store.labels_for_thread(detail.thread_id)],
+            # The conversation's own labels, which can sit on a row its messages don't include: a chat's hidden
+            # list line, or an older page (a2991). A folder label there can be stale, so those stay out.
+            "labels": [
+                _chip_json(label)
+                for label in self._store.labels_for_thread(detail.thread_id)
+                if label.path not in RESERVED_LABEL_PATHS
+            ],
             # Slack: everyone who posted, for the header's participants line.
             "participants": list(detail.participants),
             # Thread paging: the total message count and the "Load older" cursor. ``older_cursor`` is ""

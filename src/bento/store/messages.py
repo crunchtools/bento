@@ -900,22 +900,25 @@ class MessagesMixin(_Base):
 
     def _fold_search_hits_locked(self, threads: set[str]) -> None:
         """Drop each Messenger search hit ("S…") of these threads that Bento also holds as the message itself ("M…"), in
-        favour of that message. A hit carries the words as the results drew them, which may be cut short, and no id of
-        the message's own, so the words and whether Scott said them are what tells (a2979). The caller holds the lock
-        and will commit."""
+        favour of that message. A hit carries the words around the match as the results drew them, cut at either end,
+        and no id of the message's own, so the words and whether Scott said them are what tells (a2979). The caller
+        holds the lock and will commit."""
         for hit in self._conn.execute(
             "SELECT message_id, thread_id, from_address, body_text FROM messages"
             " WHERE message_id >= 'messenger:S' AND message_id < 'messenger:T'"
             " AND thread_id IN (SELECT value FROM json_each(?))",
             (json.dumps(sorted(t for t in threads if t.startswith("messenger:"))),),
         ).fetchall():
-            words = " ".join(str(hit["body_text"]).split()).rstrip("….")
+            drawn = " ".join(str(hit["body_text"]).split())
+            words = drawn.strip("….")
+            cut = drawn.startswith(("…", "..."))  # or a short hit would pass for any message with its words in it
             for real in self._conn.execute(
                 "SELECT message_id, body_text FROM messages WHERE thread_id = ? AND message_id LIKE 'messenger:M%'"
                 " AND (from_address = 'self') = (? = 'self') ORDER BY ts_utc",
                 (hit["thread_id"], hit["from_address"]),
             ).fetchall():
-                if " ".join(str(real["body_text"]).split()).startswith(words):
+                held = " ".join(str(real["body_text"]).split())
+                if words in held if cut else held.startswith(words):
                     self._conn.execute(
                         "INSERT OR REPLACE INTO search_hits (query, message_id, found_at)"
                         " SELECT query, ?, found_at FROM search_hits WHERE message_id = ?",

@@ -81,6 +81,19 @@ function bgTick(ms) {
   });
 }
 
+// A search drives the site's own page, which may wait to be drawn, and Chrome draws nothing in a tab nobody is looking
+// at. For ``ms``, or until searchMode(0), search-mode.js runs what the page asks to have drawn. It does nothing in a tab
+// that is being looked at (a2979).
+function searchMode(ms) {
+  window.postMessage({ bento: "bento-search-mode", ms: ms }, window.location.origin);
+}
+
+// In search mode, have the page take whatever matches ``selector`` as scrolled into view, once. Name only what the
+// search needs: a page may load more by it, or mark things seen.
+function markSeen(selector) {
+  window.postMessage({ bento: "bento-search-mode", seen: selector }, window.location.origin);
+}
+
 // --- Inline media capture (shared by every chat source) --------------------------------------------------
 // One conversation mirror renders an attachment's image in the page (the app already decrypted/drew it); Bento
 // reads those bytes and files them in its own media table so the reader shows them inline offline. The capture
@@ -306,6 +319,8 @@ if (typeof module !== "undefined" && module.exports) {
     isMessagesHost: isMessagesHost,
     RELOAD_SELF_DELAY_MS: RELOAD_SELF_DELAY_MS,
     bgTick: bgTick,
+    searchMode: searchMode,
+    markSeen: markSeen,
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
     blobBase64: blobBase64,
@@ -784,6 +799,8 @@ if (typeof module !== "undefined" && module.exports) {
     q: q,
     controlMatching: controlMatching,
     bgTick: bgTick,
+    searchMode: searchMode,
+    markSeen: markSeen,
     photoSrc: photoSrc,
     capturePhoto: capturePhoto,
     blobBase64: blobBase64,
