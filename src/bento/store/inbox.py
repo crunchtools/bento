@@ -50,6 +50,7 @@ from ._rows import (
     _name_column,
     _row_to_stored_message,
     dedupe_display_names,
+    sender_names,
 )
 from ._search import parse_search_query
 
@@ -1715,9 +1716,7 @@ class InboxMixin(_Base):
             # listed a participant twice in a Group DM title.
             participants = tuple(
                 dedupe_display_names(
-                    "me" if str(r["from_address"]) == "self" else str(r["from_name"])
-                    for r in rows
-                    if str(r["from_address"]) == "self" or str(r["from_name"]).strip()
+                    name for r in rows for name in (["me"] if str(r["from_address"]) == "self" else sender_names(r))
                 )
             )
             to_names = str(latest["to_line"]).split(",")

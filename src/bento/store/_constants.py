@@ -247,22 +247,25 @@ _CHAT_SELF_ROW = (
     "AND from_address = 'self' AND LOWER(TRIM(to_line)) = 'me')"
 )
 
-# A chat's list-preview row ('<source>:L…') copies its latest line, so it is hidden once the thread holds that
-# line as a real message ('<source>:M…'). No bind parameter; inert for other rows.
-# Messages (a2819): only the NEWEST message counts, or a new text not yet collected would be lost. The list rounds
-# to the hour, so a repeat within it is the same line. A group's preview starts with the sender ("Alex: hi") and
-# may be cut short: 40 characters settle it.
+# A chat's list-preview row ('<source>:L…') copies its latest line, so it is hidden (never deleted: it holds the chat's
+# inbox place) once the thread holds that line as a real message ('<source>:M…'). Inert for other rows.
+# Messages (a2819): only the NEWEST message counts, or a new text not yet collected would be lost. A repeat within an
+# hour is the same line; so is any repeat after a reaction, which moves the list's time only, or of 40 characters
+# (a2901). A group's preview starts with the sender ("Alex: hi"), may be cut short, and spaces line breaks differently.
 # LinkedIn (a2820): hidden by a message at or after its time, or the same snippet within an hour of it.
 # Gmail (a2821): a row known only by its id is hidden beside real messages until its source fills it in.
 _CHAT_PREVIEW_HIDDEN = (
     " AND NOT ((message_id LIKE 'messages:L%' OR message_id LIKE 'messenger:L%' OR message_id LIKE 'linkedin:L%')"
     " AND EXISTS (SELECT 1 FROM messages mb WHERE mb.thread_id = messages.thread_id"
-    " AND ((mb.message_id LIKE 'messages:M%' AND (mb.snippet = messages.snippet"
+    " AND ((mb.message_id LIKE 'messages:M%'"
+    " AND (REPLACE(mb.snippet, ' ', '') = REPLACE(messages.snippet, ' ', '')"
     " OR (messages.chip = 'Group DM' AND instr(messages.snippet, ': ') > 1"
-    " AND instr(mb.from_name, substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) = 1"
-    " AND substr(messages.snippet, instr(messages.snippet, ': ') + 2)"
-    " = substr(mb.snippet, 1, MAX(40, length(messages.snippet) - instr(messages.snippet, ': ') - 1))))"
-    " AND COALESCE(julianday(messages.ts_utc) - julianday(mb.ts_utc), 0) <= 1.0 / 24"
+    " AND instr(' ' || mb.from_name, ' ' || substr(messages.snippet, 1, instr(messages.snippet, ': ') - 1)) > 0"
+    " AND REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', '')"
+    " = substr(REPLACE(mb.snippet, ' ', ''), 1, MAX(40,"
+    " length(REPLACE(substr(messages.snippet, instr(messages.snippet, ': ') + 2), ' ', ''))))))"
+    " AND (COALESCE(julianday(messages.ts_utc) - julianday(mb.ts_utc), 0) <= 1.0 / 24"
+    " OR mb.reactions NOT IN ('', '[]') OR length(REPLACE(mb.snippet, ' ', '')) >= 40)"
     " AND NOT EXISTS (SELECT 1 FROM messages nb WHERE nb.thread_id = mb.thread_id"
     " AND nb.message_id LIKE 'messages:M%' AND nb.ts_utc > mb.ts_utc))"
     " OR mb.message_id LIKE 'messenger:M%'"

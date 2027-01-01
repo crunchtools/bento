@@ -951,6 +951,59 @@ def test_a_group_preview_naming_its_sender_gives_way_to_that_text_only(store: St
     assert shown("Alex Roe", "ok", "Sam: ok") == 2  # the same words from someone else
 
 
+def _group(store: Store, bubble: str, preview: str, *, sender: str = "Pat Roe", reacted: bool = False):
+    """A group chat both have spoken in: its newest bubble, and its list preview timed 62 minutes later."""
+    group = {"chip": "Group DM", "from_address": ""}
+    earlier = _text(f"M{_CID}_0", from_name="Lee Roe", subject="hello", ts=_PAST_TS - 60, **group)
+    said = _text(f"M{_CID}_a", from_name=sender, ts=_PAST_TS, **group)
+    said = replace(said, snippet=bubble, body_text=bubble, reactions='[{"emoji": "👍", "count": 1}]' if reacted else "")
+    listed = _text(f"L{_CID}_x", from_name="Lee Roe, Pat Roe", to="me", ts=_PAST_TS + 62 * 60, **group)
+    store.upsert_messages(MESSAGES_ACCOUNT, [earlier, said, replace(listed, snippet=preview, body_text=preview)])
+    detail = store.get_thread(f"messages:{_CID}")
+    assert detail is not None
+    return detail
+
+
+_LONG = "Dinner is at seven on Friday, please bring a folding chair.And a dish to share with everybody there"
+
+
+def test_a_group_text_appears_once_though_its_preview_is_spaced_and_timed_differently(store: Store) -> None:
+    # The live row (a2901): the list shows the line break as a space, and a reaction moved its time an hour on.
+    detail = _group(store, _LONG, "Pat: " + _LONG.replace(".And", ". And")[:90], reacted=True)
+    assert [m.message_id for m in detail.messages] == [f"messages:M{_CID}_0", f"messages:M{_CID}_a"]
+    assert detail.message_count == 2
+    assert detail.title.startswith("Group DM: Lee Roe, Pat Roe — ")
+    row = store.list_threads()[0]
+    assert (row.message_count, row.participants) == (2, ("Lee Roe", "Pat Roe"))
+    # Hidden, not deleted: this row is what the inbox list and the unread mark are read from.
+    assert store._conn.execute("SELECT COUNT(*) FROM messages WHERE message_id LIKE 'messages:L%'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("words", "sender", "reacted", "cards"),
+    [
+        (_LONG, "Pat Roe", False, 1),  # long enough to be the same line at any time
+        ("ok", "Pat Roe", True, 1),  # the reaction explains the later time
+        ("ok", "Pat Roe", False, 2),  # a short text said again an hour later is a new one
+        (_LONG, "Aunt Pat", False, 1),  # the list leaves out the first word of the name
+        (_LONG, "Lee Roe, Pat Roe", False, 1),  # a bubble whose sender Google Messages didn't name
+        (_LONG, "Lee Roe", True, 2),  # someone else's words
+    ],
+)
+def test_which_group_previews_repeat_the_newest_text(
+    store: Store, words: str, sender: str, reacted: bool, cards: int
+) -> None:
+    assert len(_group(store, words, f"Pat: {words}", sender=sender, reacted=reacted).messages) == cards + 1
+
+
+def test_a_group_title_lists_each_person_once_while_a_new_text_shows_from_the_preview(store: Store) -> None:
+    detail = _group(store, "see you there", "Lee: running late")
+    assert len(detail.messages) == 3
+    assert detail.participants == ("Lee Roe", "Pat Roe")
+    assert detail.title.startswith("Group DM: Lee Roe, Pat Roe — ")
+    assert store.list_threads()[0].participants == ("Lee Roe", "Pat Roe")
+
+
 def test_a_new_text_repeating_an_older_one_still_shows(store: Store) -> None:
     def line(mid: str, words: str, ts: float) -> IngestMessage:
         return replace(_text(mid, ts=ts), snippet=words, body_text=words)

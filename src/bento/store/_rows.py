@@ -273,6 +273,16 @@ def _is_chat(row: Any) -> bool:
     return str(row["source"]) in _CHAT_SOURCES
 
 
+def sender_names(row: Any) -> list[str]:
+    """Who a stored message is from, one name each. A Google Messages group whose sender is not known -- its list
+    preview -- is stored under the conversation's name, which is its members joined ("Dan Roe, Mel Roe"): read as
+    one name, that listed everyone again in the title (a2901)."""
+    name = str(row["from_name"] or "")
+    if str(row["source"]) == "messages" and str(row["chip"]) == "Group DM":
+        return name.split(",")
+    return [name]
+
+
 def _name_column(rows: list[Any]) -> tuple[str, ...]:
     """The inbox list's name column for one thread's messages (oldest first), deduped.
 
@@ -324,7 +334,8 @@ def _chat_name_column(rows: list[Any], senders: list[str]) -> tuple[str, ...]:
             bool(row["from_address"]) and row["from_address"] == row["account"]
         )
         if not is_me:
-            add(str(row["from_name"] or ""))
+            for name in sender_names(row):
+                add(name)
         for recipient in str(row["to_line"] or "").split(","):
             add(recipient)
     # A channel only Scott posted in has no recipient to name it, so its chip stands in.
