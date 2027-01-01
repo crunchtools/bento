@@ -6,7 +6,7 @@
 - **Run by:** Dolza 4 - Max, through Claude in Chrome. Each result names the build it was
   seen on, because the run may finish on a later one. An earlier start on 8c48eb9 was dropped when Bento was updated.
 
-**Basic so far: 5 pass, 1 fail, 4 pending.** B9 fails; its cause is known and a fix is being built. B1, B5, B6 and B7 send messages
+**Basic so far: 5 pass, 1 fail, 4 pending.** B9 fails; the fix is built and waiting to be installed. B1, B5, B6 and B7 send messages
 or a reaction and wait for Scott's go-ahead. No messages have been sent.
 
 | Case | Result | Evidence |
@@ -19,7 +19,7 @@ or a reaction and wait for Scott's go-ahead. No messages have been sent.
 | B6 | PENDING | |
 | B7 | PENDING | |
 | B8 | PASS | Pictures show and open; the PDF opens; LinkedIn shows the same (0314a20) |
-| B9 | FAIL | Old messages come back, group chats included, but only from the newest 20 messages of each conversation. 2 of 4 matches were found, and the other 2 weren't reported as not checked. Fix being built (ad8e2bc) |
+| B9 | FAIL | Old messages come back, group chats included, but only from the newest 20 messages of each conversation. 2 of 4 matches were found, and the other 2 weren't reported as not checked. The fix is built and waiting to be installed (ad8e2bc) |
 | B10 | PASS | Opened the exact conversation in a new tab (0314a20) |
 
 ## Steps
