@@ -33,6 +33,7 @@ function editor(ask) {
   const toasts = [];
   const page = vm.createContext(Object.assign({
     showToast: (text) => toasts.push(text),
+    bodiesHere: () => Promise.resolve(), // no message's text is on its way
     console: { warn: () => null }, setTimeout: () => 0, clearTimeout: () => null, getJSON: ask,
     editorFrom: { value: "" },
     document: { getElementById: (id) => (id === "editor-to-list" ? list : null), createElement: () => ({}) },
@@ -366,7 +367,7 @@ test("a failed text to a new number opens in the editor again; one in a conversa
 test("compose From-ladder: offers every source that can originate, greys one that can't with its reason (S10/D3)", async () => {
   const options = [];
   const page = vm.createContext(Object.assign({
-    showToast: () => null, console: { warn: () => null },
+    showToast: () => null, bodiesHere: () => Promise.resolve(), console: { warn: () => null },
     getJSON: () => Promise.resolve({ accounts: [
       { address: "me@example.com", kind: "gmail", enabled: true },
       { address: "slack", kind: "slack", enabled: true },

@@ -9,6 +9,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,9 @@ from ._constants import (
     _ENUM_PENDING_SQL_ACCOUNT,
     _ENUM_PENDING_SQL_ALL,
     _LINE_COLLECTED,
+    _NEEDS_BODY,
     _SLACK_TO_HANDLE_RE,
+    _THREAD_BODILESS_SQL,
     _UNSUMMARISED_SQL,
     GMAIL_FOLDER_CHECK_MAX,
     GMAIL_GHOST_CHECK_MAX,
@@ -51,6 +54,7 @@ from ._rows import (
 )
 from ._schema import _FTS_COLUMNS
 from ._search_index import index_message, is_indexed, unindex_message
+from ._search_reads import is_search_count
 
 log = logging.getLogger("bento.store")
 
@@ -120,6 +124,20 @@ if TYPE_CHECKING:
     _Base = StoreProtocol
 else:
     _Base = object
+
+
+def _body_to_fetch(row: sqlite3.Row) -> dict[str, str]:
+    """One message as the extension needs it to fetch its source. ``message_id`` is the DB key ("gmail:<hex>"),
+    used to report the body back. The om permmsgid needs the BARE legacy hex, so that goes separately: the
+    extension must key the per-message fetch on this id, NOT the thread hex (keying on the thread returns the
+    thread's first message for every row -- the duplicated-body bug)."""
+    thread_id, mid = str(row["thread_id"]), str(row["message_id"])
+    return {
+        "account": str(row["account"]),
+        "message_id": mid,
+        "message_hex": mid.split(":", 1)[1] if ":" in mid else mid,
+        "thread_hex": thread_id.split("gmail:", 1)[1] if "gmail:" in thread_id else thread_id,
+    }
 
 
 class MessagesMixin(_Base):
@@ -250,8 +268,10 @@ class MessagesMixin(_Base):
         ):
             to_line = _keep(projected.to, existing, "to_line")
             own = projected.from_address == "self" or _MESSENGER_OWN_NOTICE_RE.fullmatch(message.snippet)
+            # With no name read, the chat's own stands in, but never the "me" a received line is addressed to (a3005).
+            known = (to_line, str(existing["from_name"]) if existing is not None else "")
             return (
-                "me" if own else projected.from_name or to_line,
+                "me" if own else projected.from_name or next((n for n in known if n not in ("", "me")), ""),
                 "self" if own else projected.from_address,
                 to_line,
                 _keep(projected.date, existing, "date_raw"),
@@ -374,6 +394,26 @@ class MessagesMixin(_Base):
         so ``search_threads`` lists it even when Bento holds only its preview and local FTS can't
         re-match a phrase buried deep in the body. A chunked search posts several batches under the
         one phrase, so hits ACCUMULATE (no wipe per batch) and a re-run refreshes them."""
+        # A Messenger search count is never a title: the line stands in, or nothing, which keeps the stored one (a2980).
+        messages = [
+            replace(m, subject="" if is_search_count(m.snippet) else m.snippet)
+            if m.source == "messenger" and is_search_count(m.subject)
+            else m
+            for m in messages
+        ]
+        # Nor is it a recipient: with none, the stored one stays (a2967).
+        messages = [replace(m, to="") if m.source == "messenger" and is_search_count(m.to) else m for m in messages]
+        # Nor a sender, whom an open chat's message names in both fields (a3005).
+        messages = [
+            replace(
+                m,
+                from_name="" if is_search_count(m.from_name) else m.from_name,
+                from_address="" if is_search_count(m.from_address) else m.from_address,
+            )
+            if m.source == "messenger"
+            else m
+            for m in messages
+        ]
         threads: set[str] = set()
         spoke: set[str] = set()  # threads where a message of Scott's own is stored for the first time in this batch
         filed: set[str] = set()  # threads where a stored message turned out to carry files -> re-sent likewise
@@ -1255,18 +1295,7 @@ class MessagesMixin(_Base):
         "No body" means no text AND no html: an HTML-only message that yielded no extractable text
         still has its real source stored, so it is done and must not churn in the worklist forever. So
         is one that holds only files (``files_only``)."""
-        where = [
-            "source = 'gmail'",
-            "files_only = 0",
-            "TRIM(COALESCE(body_text, '')) = ''",
-            "TRIM(COALESCE(body_html, '')) = ''",
-            # A row that has collided with a sibling's Message-ID this many times is a confirmed
-            # duplicate (one message under two keys); drop it from the worklist so it stops retrying.
-            "COALESCE(body_collisions, 0) < ?",
-            # A row whose fetch has come back with no usable body this many times is one the om view
-            # can never render; drop it so it stops being re-requested every cycle (the empty-body loop).
-            "COALESCE(body_misses, 0) < ?",
-        ]
+        where = [_NEEDS_BODY]
         params: list[object] = [_BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT]
         if account:
             where.append("account = ?")
@@ -1278,7 +1307,7 @@ class MessagesMixin(_Base):
         capped = max(1, min(int(limit), 200))
         with self._tx() as now:
             rows = self._conn.execute(
-                "SELECT message_id, thread_id FROM messages WHERE "  # noqa: S608 — WHERE built from constant fragments; all values are ? params
+                "SELECT message_id, thread_id, account FROM messages WHERE "  # noqa: S608 — WHERE built from constant fragments; all values are ? params
                 + " AND ".join(where)
                 + " ORDER BY backfill_tried_at ASC,"
                 " COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?",
@@ -1289,18 +1318,17 @@ class MessagesMixin(_Base):
                     "UPDATE messages SET backfill_tried_at = ? WHERE message_id = ?",
                     [(now, str(r["message_id"])) for r in rows],
                 )
-        out: list[dict[str, str]] = []
-        for row in rows:
-            thread_id = str(row["thread_id"])
-            thread_hex = thread_id.split("gmail:", 1)[1] if "gmail:" in thread_id else thread_id
-            # ``message_id`` is the DB key ("gmail:<hex>"), used to report the body back. The om
-            # permmsgid needs the BARE legacy hex, so hand that separately: the extension must key
-            # the per-message fetch on this id, NOT the thread hex (keying on the thread returns the
-            # thread's first message for every row -- the duplicated-body bug).
-            mid = str(row["message_id"])
-            message_hex = mid.split(":", 1)[1] if ":" in mid else mid
-            out.append({"message_id": mid, "message_hex": message_hex, "thread_hex": thread_hex})
-        return out
+        return [_body_to_fetch(row) for row in rows]
+
+    def thread_needing_body(self, thread_id: str, limit: int = 20) -> list[dict[str, str]]:
+        """One conversation's messages with no stored body, newest first, as ``messages_needing_body`` hands them
+        out: what to fetch at once when Scott opens it (a2978). Only a read, and nothing is stamped as handed out, so a
+        fetch that fails doesn't send the message to the back of the backfill's line."""
+        with self._lock:
+            rows = self._conn.execute(
+                _THREAD_BODILESS_SQL, (thread_id, _BODY_COLLISION_LIMIT, _BODY_MISS_LIMIT, limit)
+            ).fetchall()
+        return [_body_to_fetch(row) for row in rows]
 
     def _heal_sibling_collision(
         self, message_id: str, thread_id: str, parsed_message_id: str, collisions: int

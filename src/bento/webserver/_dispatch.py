@@ -93,6 +93,9 @@ class AppBase(_Base):
         # above (a restart drops it; the UI falls back to re-polling the stored search). Never logged.
         self._search_status: dict[str, dict[str, dict[str, object]]] = {}
         self._messages_open_requested = ""  # one-shot like the sweep: the conversation to bring forward (a2819)
+        # Messages of a just-opened conversation whose text is being fetched: message id -> what to fetch (a2978).
+        # In memory only; the background backfill has them too.
+        self._bodies_wanted: dict[str, dict[str, object]] = {}
         # One-shot controls for the extension (S9b), keyed by account so the queue stays bounded: at
         # most one pending control per account, each dropped after a TTL if never collected.
         self._pending_controls: dict[str, dict[str, object]] = {}
@@ -251,6 +254,8 @@ class AppBase(_Base):
             "/api/gmail-labels/to-learn": lambda: self._gmail_labels_to_learn(query),
             "/api/bodies/pending": lambda: self._bodies_pending(query),
             "/api/bodies/pending-accounts": self._bodies_pending_accounts,
+            "/api/bodies/want": lambda: self._bodies_waiting(query),
+            "/api/bodies/wanted": self._bodies_wanted_pending,
             "/api/bodies/stats": self._bodies_stats,
             "/api/enumerate/pending": lambda: self._enumerate_pending(query),
             "/api/enumerate/pending-accounts": self._enumerate_pending_accounts,
@@ -304,6 +309,7 @@ class AppBase(_Base):
             "/api/people/report": self._people_report,
             "/api/messenger/react": self._react,
             "/api/actions/report": self._actions_report,
+            "/api/bodies/want": self._bodies_want,
             "/api/bodies/report": self._bodies_report,
             "/api/enumerate/report": self._enumerate_report,
             "/api/avatars/email-report": self._email_avatars_report,

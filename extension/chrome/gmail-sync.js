@@ -267,21 +267,25 @@ function draftRequest(req, now) {
 
   // POST one body to /sync/u/N/i/<kind> with Gmail's own session headers. Resolves {status, text}.
   // A tab that has sent no sync request since this script loaded (a fresh load or a reload) has no
-  // session yet. Gmail's own Refresh makes it send one, so press it and wait up to READY_WAIT_MS.
+  // session yet. Gmail's own Refresh makes it send one, so press it, once it is drawn (a page still loading has none
+  // yet, a2986), and wait up to READY_WAIT_MS.
   function waitForSession() {
     if (session) return Promise.resolve();
-    var button = Array.prototype.find.call(document.querySelectorAll('[act="20"]'), function (el) {
-      return el.getClientRects().length > 0;
-    });
-    if (button) {
-      ["mousedown", "mouseup", "click"].forEach(function (type) {
-        button.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
-      });
-    }
     return new Promise(function (resolve) {
       var started = Date.now();
+      var button = null;
       (function check() {
         if (session || Date.now() - started >= READY_WAIT_MS) { resolve(); return; }
+        if (!button) {
+          button = Array.prototype.find.call(document.querySelectorAll('[act="20"]'), function (el) {
+            return el.getClientRects().length > 0;
+          });
+          if (button) {
+            ["mousedown", "mouseup", "click"].forEach(function (type) {
+              button.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
+            });
+          }
+        }
         setTimeout(check, 250);
       })();
     });
@@ -632,7 +636,7 @@ function draftRequest(req, now) {
         null, null, 1, null, client, null, null, 1, null, null, 0, 1, 0, [[[2, count]]], 0, 0, null, null,
         null, null, null, [now, null, null, 738]], null, [0, 5, null, null, 1, 1, 1]];
       return post("bv", payload).then(function (resp) {
-        if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed" };
+        if (resp.status !== 200) return { status: resp.status, error: resp.error || "list failed", unsent: !!resp.unsent };
         // Draft mode (req.parse === "drafts") uses the draft-tolerant parse and also returns a
         // content-free id-shape tally; every other caller keeps the normal threads parse unchanged.
         var root = JSON.parse(resp.text);

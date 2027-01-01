@@ -16,9 +16,11 @@ const dec = (hex) => BigInt("0x" + hex).toString();
 // matches; Gmail returns every message of a matching thread. ``more`` is the flag it puts on the list.
 // ``drafts`` is Gmail's own [{id, hex, ts}], in the conversation T; ``deaf`` makes Gmail accept a change and
 // do nothing, and ``status`` is how it answers one (0: it can't be reached). Gmail refuses every list request after
-// ``readsUntil``. ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
-function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [], postThrows = "", to = [["me@example.com", "Me"]], cc = [], fdStatus = 200, account = "" }) {
-  const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [] };
+// ``readsUntil``, and answers its first ones with ``listStatuses`` (0: it can't be reached). ``refreshDrawnAt``: the page
+// has sent Gmail nothing yet, and draws the Refresh that makes it do so once it has been looked for that many times.
+// ``catalog`` is its answer to a request for the label list. ``told`` is what the worker heard.
+function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 200, catalog = "[]", readsUntil = Infinity, reactable = [], postThrows = "", to = [["me@example.com", "Me"]], cc = [], fdStatus = 200, account = "", listStatuses = [], refreshDrawnAt = 0 }) {
+  const page = { mail, listeners: [], lists: [], changes: [], posts: [], drafts, touched: 0, told: [], pressed: 0 };
   // Mail Scott wrote has an id of its own kind (``native``), which only a list tells.
   const nativeMessage = (m) => m.native || "msg-f:" + dec(m.hex);
   const nativeThread = (t) => (mail.find((m) => m.thread === t && m.nativeThread) || {}).nativeThread || "thread-f:" + dec(t);
@@ -73,6 +75,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
         const [, count, , query] = payload[0];
         page.lists.push({ query, count });
         if (page.lists.length > readsUntil) this.status = 500;
+        if (page.lists.length <= listStatuses.length) this.status = listStatuses[page.lists.length - 1];
         this.responseText = JSON.stringify([0, null, null, more, query === "in:draft" ? draftNodes() : listOf(query)]);
       } else if (/\/i\/fd/.test(this.url)) {
         // One whole conversation: a row per message, then [id, body] for each (recorded live, a2942).
@@ -98,10 +101,10 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   const look = (none) => (selector) => { if (/Send|button|Message Body|editable/.test(selector)) page.touched += 1; return none; };
   const document = { hidden: true, addEventListener() {}, querySelector: look(null), querySelectorAll: look([]), title: "" };
   const context = vm.createContext({
-    console, URL, document, XMLHttpRequest: XHR, clearTimeout, BigInt, crypto,
+    console, URL, document, XMLHttpRequest: XHR, clearTimeout, BigInt, crypto, MouseEvent: function (type) { this.type = type; },
     // gm()'s 30 s fallback timer is cleared on reply; unref it so a test that rejects gm (and never replies)
     // doesn't keep the runner alive for 30 s on a dangling handle.
-    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; },
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (ms >= 10000) t.unref(); return t; },
     location: { href: "https://mail.google.com/mail/u/0/", origin: "https://mail.google.com", pathname: "/mail/u/0/", hash: "#inbox" },
     addEventListener: (type, fn) => { if (type === "message") heard.push(fn); },
     removeEventListener: (_type, fn) => { const at = heard.indexOf(fn); if (at >= 0) heard.splice(at, 1); },
@@ -123,7 +126,12 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
     querySelectorAll: (selector) => (/div\.at/.test(selector) ? (r.chips || []).map((title) => ({ getAttribute: () => title })) : []),
   });
   page.rows = [];
-  document.querySelectorAll = (selector) => (selector === "tr.zA" ? page.rows.map(rowNode) : look([])(selector));
+  let looks = 0;
+  const refresh = { getClientRects: () => [1], dispatchEvent: (e) => { if (e.type === "click") { page.pressed += 1; gmailAsks(); } } };
+  document.querySelectorAll = (selector) => {
+    if (selector === '[act="20"]' && refreshDrawnAt) return ++looks >= refreshDrawnAt ? [refresh] : [];
+    return selector === "tr.zA" ? page.rows.map(rowNode) : look([])(selector);
+  };
   // A per-message Add-reaction affordance: only the message whose legacy hex is in ``reactable`` carries the
   // button, so the dry-run's target-scoped lookup can be told apart from a whole-document one (gatehouse #135).
   const reactableSet = new Set(reactable);
@@ -134,6 +142,7 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   };
   const accountButton = { getAttribute: (name) => (name === "aria-label" ? "Google Account: Me (" + account + ")" : null) };
   context.Bento = {
+    bgTick: () => new Promise((resolve) => setTimeout(resolve, 1)),
     MAX_ROWS: 200, attr: (el, name) => (el && el.getAttribute && el.getAttribute(name)) || "", text: (el) => (el && el.words) || "",
     q: (root, selector) => (selector === ".y6 span.bog" && root.subject ? { words: root.subject }
       : account && root === document && /Google Account/.test(selector) ? accountButton : null),
@@ -141,10 +150,13 @@ function gmailPage({ mail, find, more = 0, drafts = [], deaf = false, status = 2
   };
   ["gmail-sync.js", "content.js"].forEach((name) => vm.runInContext(read(name), context, { filename: name }));
   // Gmail's own first request, whose session headers Bento's requests reuse.
-  const own = new XHR();
-  own.open("POST", "https://mail.google.com/sync/u/0/i/s?c=1");
-  own.setRequestHeader("X-Framework-Xsrf-Token", "t");
-  own.send("[]");
+  function gmailAsks() {
+    const own = new XHR();
+    own.open("POST", "https://mail.google.com/sync/u/0/i/s?c=1");
+    own.setRequestHeader("X-Framework-Xsrf-Token", "t");
+    own.send("[]");
+  }
+  if (!refreshDrawnAt) gmailAsks();
   page.posts.length = 0; // from here on, only what Bento sends
   // Gmail gets an answer to a request of its own.
   page.gmailHears = (text) => {
@@ -275,6 +287,41 @@ test("a Gmail platform search that Gmail fails answers empty WITH an error, not 
   const r = await page.ask({ type: "BENTO_SEARCH", query: "needle" });
   assert.equal(r.rows.length, 0);
   assert.ok(r.error && r.error.indexOf("needle") < 0);
+});
+
+const needle = { thread: "1a2c700000000005", hex: "1a2c700000000015", labels: [], ts: 80 };
+const searchDiags = (page) => page.told.filter((m) => m.type === "BENTO_DIAG" && "search_tries" in m.diag).map((m) => m.diag);
+
+test("two Gmail searches in a row both find their mail when Gmail doesn't answer the second at first (a2986)", async () => {
+  for (const hiccup of [0, 500, 403]) {
+    const page = gmailPage({ mail: [needle], find: () => true, listStatuses: [200, hiccup] });
+    for (const query of ["first phrase", "second phrase"]) {
+      const r = await page.ask({ type: "BENTO_SEARCH", query });
+      assert.deepEqual([r.rows.map((row) => row.source_message_id), r.error], [[needle.hex], ""], query + " after " + hiccup);
+    }
+    assert.deepEqual(page.lists.map((l) => l.query), ['"first phrase"', '"second phrase"', '"second phrase"']);
+    // Logged as numbers, since the log keeps only the length of a text; the phrase is never in it.
+    assert.deepEqual(searchDiags(page), [{ search_ok: 1, search_tries: 2, last_status: hiccup, no_session: 0, type: "gmail-action" }]);
+  }
+});
+
+test("a Gmail search is tried three times at most, and only once when Gmail says it is asked too often (a2986)", async () => {
+  for (const [status, tries] of [[500, 3], [429, 1]]) {
+    const page = gmailPage({ mail: [needle], find: () => true, listStatuses: [status, status, status, status] });
+    const r = await page.ask({ type: "BENTO_SEARCH", query: "needle" });
+    assert.equal(r.rows.length, 0);
+    assert.ok(r.error);
+    assert.equal(page.lists.length, tries);
+    assert.deepEqual(searchDiags(page), [{ search_ok: 0, search_tries: tries, last_status: status, no_session: 0, type: "gmail-action" }]);
+  }
+});
+
+test("a Gmail search in a page still loading presses Refresh once it is drawn (a2986)", async () => {
+  const page = gmailPage({ mail: [needle], find: () => true, refreshDrawnAt: 3 });
+  const r = await page.ask({ type: "BENTO_SEARCH", query: "needle" });
+  assert.deepEqual(r.rows.map((row) => row.source_message_id), [needle.hex]);
+  assert.equal(page.pressed, 1);
+  assert.deepEqual(searchDiags(page), []); // it worked the first time
 });
 
 test("a suspected reminder is confirmed only by Gmail's reminder label", async () => {

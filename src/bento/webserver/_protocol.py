@@ -55,6 +55,7 @@ class _AppState:
     _search_status: dict[str, dict[str, dict[str, object]]]
     _people_searches: dict[tuple[str, str], dict[str, object]]
     _messages_open_requested: str
+    _bodies_wanted: dict[str, dict[str, object]]
     _pending_controls: dict[str, dict[str, object]]
     _ext_versions_seen: dict[str, str]
     _ext_current_version: str
@@ -300,6 +301,12 @@ class _AppMethods(Protocol):
     def _bodies_pending(self, query: dict[str, list[str]]) -> Response: ...
 
     def _bodies_pending_accounts(self) -> Response: ...
+
+    def _bodies_want(self, origin: str | None, body: bytes) -> Response: ...
+
+    def _bodies_waiting(self, query: dict[str, list[str]]) -> Response: ...
+
+    def _bodies_wanted_pending(self) -> Response: ...
 
     def _bodies_stats(self) -> Response: ...
 

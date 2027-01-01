@@ -793,21 +793,38 @@ function bentoMsgPhoneE164(typed) {
 
 /**
  * Why the open pane can't be proven to be the one-to-one conversation with ``number``, or "" when it is (a2911).
- * Google shows a number only where it has no name for it, so a conversation under a contact's name never passes: the
- * number behind a name can't be read back. A new conversation may not be in the list yet; one that isn't there and
+ * Google shows a number only where it has no name for it, so a conversation under a contact's name never passes HERE:
+ * the number behind a name can't be read back, and this is the speculative check, run on whatever pane happens to be
+ * open, where a name is no evidence of the number. A chat Bento itself opened through Google's own "Send to <number>"
+ * is trusted separately, by its caller (a2990). A new conversation may not be in the list yet; one that isn't there and
  * has texts in it is an older one the list hasn't drawn ("not-listed").
  *
+ * ``trusted`` is set only by openNumber, which reached this pane by clicking Google's own "Send to <number>" choice
+ * for this exact number: the chat IS then that number's, so Google showing it under a contact's NAME -- the owner's own
+ * number, or any saved number -- is accepted and the recipient is verified by that name; only a DIFFERENT bare number
+ * still fails (a2990). Untrusted (the speculative check on an arbitrary open pane), a name is no evidence and the number
+ * must read back exactly.
+ *
  * @param {Object} f  {number, pane, row: {name, group}|null, composer, now}, as for bentoMsgProvenConv
+ * @param {boolean} [trusted]  the chat was opened through Google's "Send to <number>", so a contact name is accepted
  */
-function bentoMsgNumberDoubt(f) {
+function bentoMsgNumberDoubt(f, trusted) {
   if (!f.number || !f.pane || !f.pane.cid) return "nothing-open";
   if (f.now - f.pane.since < MESSAGES_SETTLE_MS) return "settling";
   if (f.pane.ids.some(function (id) { return f.pane.stale.indexOf(id) >= 0; })) return "previous-bubbles";
   if (f.row && f.row.group) return "group";
-  if (f.row && bentoMsgPhoneE164(f.row.name) !== f.number) return "other-name";
+  function badName(shown) {
+    // Untrusted: the number must read back exactly. Trusted (a chat openNumber opened through Google's own "Send to
+    // <number>"): a contact's NAME, with a letter in it, is accepted -- Google shows it in place of the number, which
+    // can't be read back -- and only a DIFFERENT bare number, shown where Google has no contact, still fails.
+    if (!trusted) return bentoMsgPhoneE164(shown) !== f.number;
+    var s = String(shown || "");
+    return !s || /[a-z]/i.test(s) ? false : bentoMsgPhoneE164(s) !== f.number;
+  }
+  if (f.row && badName(f.row.name)) return "other-name";
   var to = String(f.composer || "").match(BENTO_MSG_COMPOSER_RE);
   if (!to) return "no-composer-name";
-  if (bentoMsgPhoneE164(to[1]) !== f.number) return "other-name";
+  if (badName(to[1])) return "other-name";
   return f.row || !f.pane.ids.length ? "" : "not-listed";
 }
 
@@ -2299,28 +2316,16 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
 
-  // Run ``look`` with Chrome drawing the tab, by the worker's help when it isn't. Resolves {found, drawn}: what it
-  // resolved, and whether the tab was being drawn to the end.
+  // Run ``look`` and report {found, drawn}: what it resolved, and whether Chrome was drawing the tab throughout.
+  // Bento never forces the tab to draw (a2999: no debugger attach) -- a covered tab loads no older conversations or
+  // texts, so a "nothing more" result from a look that wasn't drawn the whole way is not to be trusted, and the
+  // caller turns it into "unsure". A tab not drawn at the start wasn't drawn throughout, whatever happened since.
   function whileDrawn(look) {
-    var drawn;
-    return drawing().then(function (now) {
-      drawn = now;
-      return drawn ? false : askWorker({ type: "BENTO_DRAW_MESSAGES", on: true });
-    }).then(function (helped) {
-      // Answered only once Chrome's debugger is off the tab again: pressing Send needs it next. A tab nobody drew at
-      // the start wasn't drawn throughout, even if he has brought it forward since.
-      function off() { return helped ? askWorker({ type: "BENTO_DRAW_MESSAGES", on: false }) : drawn ? drawing() : Promise.resolve(false); }
+    return drawing().then(function (atStart) {
       return look().then(function (found) {
-        return off().then(function (lasted) { return { found: found, drawn: lasted === true }; });
-      }, function (err) {
-        return off().then(function () { throw err; });
+        return drawing().then(function (atEnd) { return { found: found, drawn: atStart === true && atEnd === true }; });
       });
     });
-  }
-
-  // The worker's answer, or undefined when it has gone away.
-  function askWorker(message) {
-    return Promise.resolve(chrome.runtime.sendMessage(message)).catch(function (err) { void err; });
   }
 
   // A list left scrolled down hides the newest conversations from the scrape.
@@ -2337,15 +2342,21 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return err;
   }
 
-  // Why the open conversation isn't proven to be the one with ``number``, or "".
-  function numberDoubt(number) {
+  // The conversations Bento opened by Google's own "Send to <number>" click, cid -> the E.164 it opened under. A name
+  // Google shows over such a chat (the owner's own number, or any saved contact) is then trusted for that number only.
+  var openedByNumber = Object.create(null);
+
+  // Why the open conversation isn't proven to be the one with ``number``, or "". ``trusted`` (set inside openNumber, or
+  // carried by a chat openNumber already proved for this number) accepts a contact name Google shows in the number's
+  // place; untrusted, the number must read back exactly (a2990).
+  function numberDoubt(number, trusted) {
     notePane();
     var link = rowFor(pane.cid);
     var item = link && (link.closest("mws-conversation-list-item") || link);
     return bentoMsgNumberDoubt({
       number: number, pane: pane, composer: attr(composerEl(), "aria-label"), now: Date.now(),
       row: link && { name: itemName(item), group: !!q(item, "mws-group-avatar") }
-    });
+    }, trusted || openedByNumber[pane.cid] === number);
   }
 
   // Start chat's own "Send to <number>" choices for exactly this number. Its contact rows are never pressed. The label
@@ -2374,8 +2385,10 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     var hands = handsOn;
     function contactBox() { return q(document, "[data-e2e-contact-input]"); }
     function prove(until) {
-      var doubt = numberDoubt(number);
-      if (!doubt) return openConvId();
+      // Trusted: Bento just clicked Google's own "Send to <number>" choice for this number, so the chat it opened IS
+      // that number's, whatever name Google shows over it; it records the link so the send that follows trusts it too.
+      var doubt = numberDoubt(number, true);
+      if (!doubt) { openedByNumber[openConvId()] = number; return openConvId(); }
       if (NUMBER_REFUSALS[doubt]) throw refusal(NUMBER_REFUSALS[doubt]);
       if (Date.now() > until) throw refusal("Google Messages didn't show that number's conversation");
       return (doubt === "not-listed" ? huntRow(openConvId()) : Promise.resolve("")).then(function () {
@@ -2561,9 +2574,10 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     if (message && message.type === "BENTO_LOOK_MESSAGES") Bento.syncNow();
   });
 
-  // --- Put a text Scott wrote in Bento into the message box, then let the background press Send ---
-  // Google Messages takes Send only from a trusted pointer (a2819). This content script places the words and
-  // watches what becomes of them; the background does the one trusted click, over chrome.debugger (a2877).
+  // --- Put a text Scott wrote in Bento into the message box, then press Send, all in the page ---
+  // This content script places the words, presses Send in the page itself, and watches what becomes of them. No
+  // debugger attach anywhere (a2999): the enabled Send button is clicked, and Enter is pressed in the box as a
+  // fall-back, the way the other drivers send. If neither takes, the tab is brought forward for Scott's own press.
   var SEND_TAKEN_MS = 3 * 1000;        // how long the page gets to take the words in
   var SEND_CONFIRM_MS = 15 * 1000;     // from the box emptying to the text showing up in the conversation
   var SEND_WAIT_MS = 6 * 60 * 1000;    // how long Bento waits for his press; the server gives up at ten minutes
@@ -2746,16 +2760,27 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return true; // answers once the reaction is confirmed or refused
   });
 
-  // The one enabled, visible Send button's viewport centre, in CSS pixels, for the background's trusted click
-  // (a2877), or null if it isn't there. The same button checks() counts; ready() has just proven there is one.
-  function sendButtonPoint() {
+  // Press Send in the open conversation, in the page's own way (a2999): click the one enabled, visible Send button
+  // (the same one checks() counts and ready() has just proven there is), and if the words are still in the box a
+  // moment later, press Enter in it too (some builds send only on the key). Resolves whether a press was delivered;
+  // awaitPress is what finally says whether it went out. Enter only fires when the click plainly didn't take -- the
+  // words sitting there unchanged -- so it can't send the same text twice.
+  function pressSend(body) {
     var button = Array.prototype.filter.call(document.querySelectorAll("button[data-e2e-send-text-button]"), function (b) {
       return !b.disabled && b.offsetParent !== null;
     })[0];
-    if (!button || typeof button.getBoundingClientRect !== "function") return null;
-    var r = button.getBoundingClientRect();
-    if (!r || !r.width || !r.height) return null;
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    if (!button) return Promise.resolve(false);
+    button.click();
+    return waitFor(function () { return letters(text(composerEl())) !== letters(body); }, SEND_TAKEN_MS).then(function (gone) {
+      if (gone) return true; // the box emptied: the click took
+      var box = composerEl();
+      if (!box || !takeFocus(box)) return true; // pressed the button; leave the rest to awaitPress
+      var enter = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+      box.dispatchEvent(new KeyboardEvent("keydown", enter));
+      box.dispatchEvent(new KeyboardEvent("keypress", enter));
+      box.dispatchEvent(new KeyboardEvent("keyup", enter));
+      return true;
+    });
   }
 
   // Resolves {ok, error}: ok once the words sit in the right conversation's box, with the Send button's point for
@@ -2907,11 +2932,14 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
         : starting ? startWith() : reach();
       return there.then(fill).finally(function () { applying--; });
     }).then(function (reply) {
-      if (reply.ok) {
-        reply.send = sendButtonPoint(); // where the background clicks Send: the box is ready and the button enabled
-        awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
-      }
-      return reply;
+      if (!reply.ok) return reply;
+      // Watch first (awaitPress records what is on screen now), then press Send in the page itself. ``pressed`` rides
+      // back so the worker can bring the tab forward for his own press when the page wouldn't take ours.
+      awaitPress(draft.id, draft.turn, cid, body, placed, quoting);
+      return pressSend(body).then(function (pressed) {
+        reply.pressed = pressed;
+        return reply;
+      });
     }).catch(function (err) {
       return no(err.words || (err.code === "RowNotDrawn" ? "the conversation list keeps moving in Google Messages"
         : "Google Messages didn't respond as expected"));
@@ -2924,8 +2952,8 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     });
   }
 
-  // The words are in the box and the background is about to click Send (a2877; a stuck click falls back to his own
-  // press). Watch, touching nothing, and tell Bento once: sent, when the text shows up in the conversation; otherwise
+  // The words are in the box and Send is about to be pressed in the page (a2999; a press that won't take falls back to
+  // his own). Watch, touching nothing, and tell Bento once: sent, when the text shows up in the conversation; otherwise
   // why not, with Bento's words taken back out of the box. ``maybe_sent`` goes along whenever it may have gone out:
   // only the words still sitting there untouched prove it didn't.
   // ``turn`` is the send's own, kept from the prepare, so the server can tell this late report from a newer try.

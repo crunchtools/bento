@@ -107,7 +107,7 @@ function page(srv = server()) {
     overlays: [], openOverlay(view) { sandbox.overlays.push(view); }, closeOverlay() { sandbox.overlays.pop(); },
     editorView: new Node("div"), editorPanel: new Node("div"), editorFrom: field(), editorTo: field(), editorCc: field(),
     editorSubject: field(), editorBody: field(), editorStatus: field(), editorSend: field(), editorAi: field(),
-    renderSidebar() {}, showToast: (text) => toasts.push(text), showError: (text) => toasts.push(text), openThread: (tid) => sandbox.opened.push(tid),
+    renderSidebar() {}, bodiesHere: () => Promise.resolve(), showToast: (text) => toasts.push(text), showError: (text) => toasts.push(text), openThread: (tid) => sandbox.opened.push(tid),
     opened: [], watchSend() {}, svgIcon: () => new Node("svg"),
     getJSON: async (url) => (url === "/api/accounts" ? { accounts: [{ address: "me", kind: "gmail", enabled: true }] } : srv.ask("GET", url)),
     postJSON: (url, body) => srv.ask("POST", url, body),

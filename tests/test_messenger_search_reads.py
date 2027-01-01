@@ -5,6 +5,7 @@ Messenger's search results changed (a2979, a2980)."""
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def _row(kind: str, cid: str, text: str, *, days: float = 0, sender: str = "", u
         from_address=sender,
         to="Tom",
         chip="DM",
-        subject=text.splitlines()[0],
+        subject=text.split("\n", maxsplit=1)[0],
         snippet=text,
         body_text=text,
         unread=unread,
@@ -205,6 +206,98 @@ def test_a_search_count_left_in_a_title_goes(path: Path) -> None:
     store._conn.commit()
     store = _restart(store, path)
     assert tuple(store._conn.execute("SELECT subject, to_line FROM messages").fetchone()) == ("see you at 8", "Tom")
+    store.close()
+
+
+@pytest.mark.parametrize("count", ["1 matched message", "12 matched messages"])
+def test_a_search_count_is_never_stored_as_a_title(path: Path, count: str) -> None:
+    store = Store(path)
+    _read(store, _row("L", "1", "see you at 8"))
+    # With no line to stand in, a chat keeps its stored title, and a new chat gets none.
+    _read(
+        store,
+        replace(_row("L", "1", ""), subject=count),
+        replace(_row("M", "2", "bye", sender="Tom"), subject=count),
+        replace(_row("L", "3", count), subject=count),
+        replace(_row("L", "4", "hello"), subject=f"{count}, odd"),
+    )
+    rows = store._conn.execute("SELECT thread_id, subject, eml FROM messages").fetchall()
+    assert {str(r["thread_id"]).removeprefix("messenger:"): str(r["subject"]) for r in rows} == {
+        "1": "see you at 8",
+        "2": "bye",
+        "3": "",
+        "4": f"{count}, odd",
+    }
+    assert not [r["thread_id"] for r in rows if f"Subject: {count}\n" in str(r["eml"])]
+    store.close()
+
+
+@pytest.mark.parametrize("count", ["1 matched message", "12 matched messages"])
+def test_a_search_count_is_never_stored_as_a_recipient(path: Path, count: str) -> None:
+    store = Store(path)
+    _read(store, _row("L", "1", "see you at 8"), _row("M", "2", "bye", sender="self"))
+    # A chat keeps its stored recipient; in a new chat a received line is to "me", and Scott's own names nobody yet.
+    _read(
+        store,
+        replace(_row("L", "1", "see you at 9"), to=count),
+        replace(_row("M", "2", "bye", sender="self"), to=count),
+        replace(_row("L", "3", "hello", sender="Tom"), to=count),
+        replace(_row("M", "4", "hi", sender="self"), to=count),
+        replace(_row("M", "5", "hi", sender="self"), to=f"{count}, odd"),
+    )
+    rows = store._conn.execute("SELECT thread_id, to_line, eml FROM messages").fetchall()
+    assert {str(r["thread_id"]).removeprefix("messenger:"): str(r["to_line"]) for r in rows} == {
+        "1": "Tom",
+        "2": "Tom",
+        "3": "me",
+        "4": "",
+        "5": f"{count}, odd",
+    }
+    assert not [r["thread_id"] for r in rows if f"To: {count}\n" in str(r["eml"])]
+    store.close()
+
+
+@pytest.mark.parametrize("count", ["1 matched message", "12 matched messages"])
+def test_a_search_count_is_never_stored_as_a_sender(path: Path, count: str) -> None:
+    store = Store(path)
+    junk = {"from_name": count, "to": count}
+    _read(store, _row("L", "1", "see you at 8"), _row("M", "2", "bye", sender="Tom"))
+    # A chat keeps its stored sender; a new one has none yet, whether its list row or an open chat's message is read.
+    for text in ("see you at 9", "see you at 10"):  # the second read finds the first one's "me" as the recipient
+        _read(
+            store,
+            replace(_row("L", "1", text), **junk),
+            replace(_row("M", "2", "bye", sender=count), **junk),
+            replace(_row("L", "3", text), **junk),
+            replace(_row("M", "4", "hi", sender=count), **junk),
+            replace(_row("L", "5", text, sender="self"), to=count),
+            replace(_row("L", "6", text), from_name=f"{count}, odd"),
+        )
+    rows = store._conn.execute("SELECT thread_id, from_name, from_address, eml FROM messages").fetchall()
+    assert {str(r["thread_id"]).removeprefix("messenger:"): (r["from_name"], r["from_address"]) for r in rows} == {
+        "1": ("Tom", ""),
+        "2": ("Tom", "Tom"),
+        "3": ("", ""),
+        "4": ("", ""),
+        "5": ("me", "self"),
+        "6": (f"{count}, odd", ""),
+    }
+    assert not [r["thread_id"] for r in rows if f"From: {count}\n" in str(r["eml"]) or f"<{count}>" in str(r["eml"])]
+    _read(store, _row("L", "3", "see you at 11"), _row("M", "4", "hi", sender="Tom"))  # a good read names them
+    named = store._conn.execute("SELECT from_name FROM messages WHERE thread_id IN ('messenger:3', 'messenger:4')")
+    assert [r[0] for r in named] == ["Tom", "Tom"]
+    store.close()
+
+
+def test_the_same_names_from_another_source_stay(path: Path) -> None:
+    store = Store(path)
+    count = "2 matched messages"
+    store.upsert_messages(
+        "a@example.com",
+        [IngestMessage(source="gmail", source_message_id="1", subject=count, from_name=count, to=count)],
+    )
+    row = store._conn.execute("SELECT subject, from_name, to_line FROM messages").fetchone()
+    assert tuple(row) == (count, count, count)
     store.close()
 
 

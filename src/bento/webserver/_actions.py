@@ -7,7 +7,7 @@ import json
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 # summarize_message is resolved off the package namespace (the monkeypatch seam).
 from bento import webserver
@@ -18,6 +18,7 @@ from bento.summarize import inbox_brief
 
 from ._constants import (
     _BODY_BATCH,
+    _BODY_WANTED_SECONDS,
     _HISTORY_PRUNE_SECONDS,
     _HISTORY_RETRY_SECONDS,
     _SUMMARY_BATCH,
@@ -490,6 +491,51 @@ class ActionsMixin(_Base):
         when there is work to do. Empty once the backfill has caught up."""
         return _json(200, {"accounts": self._store.accounts_needing_body()})
 
+    def _bodies_want(self, origin: str | None, body: bytes) -> Response:
+        """Scott opened a conversation Bento holds only a preview of: POST /api/bodies/want {"thread_id"} has the
+        extension fetch its missing text now, not at the backfill's turn minutes later (a2978). Answers how many
+        messages are on their way, 0 with no extension to fetch them, so the page never waits for nothing."""
+        parsed = _json_object_body(body, origin)
+        if isinstance(parsed, Response):
+            return parsed
+        thread_id = parsed.get("thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            return _json(400, {"error": "thread_id is required"}, origin)
+        items = self._store.thread_needing_body(thread_id)
+        if not items or not self._ext_connected():
+            return _json(200, {"waiting": 0}, origin)
+        now = time.monotonic()
+        on_their_way = self._bodies_on_their_way()
+        fresh = [item for item in items if item["message_id"] not in on_their_way]
+        self._bodies_wanted = on_their_way | {
+            item["message_id"]: {"thread_id": thread_id, "item": item, "at": now, "handed": False} for item in fresh
+        }
+        if fresh:
+            self._sync.poke_in(0.0)  # not poke(): one that falls between two polls wakes nobody (a2908)
+        return _json(200, {"waiting": len(items)}, origin)
+
+    def _bodies_on_their_way(self) -> dict[str, dict[str, object]]:
+        """The opened messages still being fetched, without those asked for too long ago to be coming."""
+        oldest = time.monotonic() - _BODY_WANTED_SECONDS
+        return {mid: want for mid, want in self._bodies_wanted.copy().items() if cast("float", want["at"]) > oldest}
+
+    def _bodies_waiting(self, query: dict[str, list[str]]) -> Response:
+        """GET /api/bodies/want?thread_id= -> how many of the conversation's messages are still being fetched."""
+        thread_id = _str_param(query, "thread_id", "")
+        waiting = [want for want in self._bodies_on_their_way().values() if want["thread_id"] == thread_id]
+        return _json(200, {"waiting": len(waiting)})
+
+    def _bodies_wanted_pending(self) -> Response:
+        """GET /api/bodies/wanted: the opened messages for the extension to fetch, by account, newest first and each
+        handed out once."""
+        by_account: dict[str, list[dict[str, str]]] = {}
+        for want in self._bodies_on_their_way().values():
+            if not want["handed"]:
+                want["handed"] = True
+                item = cast("dict[str, str]", want["item"])
+                by_account.setdefault(item["account"], []).append(item)
+        return _json(200, {"wanted": [{"account": a, "bodies": items} for a, items in by_account.items()]})
+
     def _bodies_stats(self) -> Response:
         """Coverage for the backfill: total Gmail rows and how many carry a real body."""
         return _json(200, self._store.body_backfill_stats())
@@ -519,6 +565,7 @@ class ActionsMixin(_Base):
             parsed_eml = parse_eml(eml)
             got_mid = parsed_eml.message_id if parsed_eml is not None else ""
             accepted = self._store.set_message_body(message_id, eml)
+            self._bodies_wanted.pop(message_id, None)
             log.info(
                 "bodies/report item: row=%s sent=%s got-Message-ID=%s accepted=%s",
                 message_id,
@@ -540,6 +587,7 @@ class ActionsMixin(_Base):
             for mid in raw_misses:
                 if isinstance(mid, str) and mid:
                     self._store.note_body_miss(mid)
+                    self._bodies_wanted.pop(mid, None)
                     missed += 1
         log.info(
             "bodies/report: received=%d stored=%d rejected=%d missed=%d", len(raw_bodies), stored, rejected, missed

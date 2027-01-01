@@ -88,8 +88,8 @@ function searchMode(ms) {
   window.postMessage({ bento: "bento-search-mode", ms: ms }, window.location.origin);
 }
 
-// In search mode, have the page take whatever matches ``selector`` as scrolled into view, once. Name only what the
-// search needs: a page may load more by it, or mark things seen.
+// In search mode, have the page take whatever matches ``selector`` as scrolled into view, once, whether or not anyone is
+// looking at the tab. Name only what the search needs: a page may load more by it, or mark things seen.
 function markSeen(selector) {
   window.postMessage({ bento: "bento-search-mode", seen: selector }, window.location.origin);
 }

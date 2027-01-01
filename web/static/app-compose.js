@@ -376,7 +376,10 @@
   // in it, a Reply goes in that message's thread.
   function openEditor(kind, threadId, messageId) {
     return openEditorWith(
-      function () { return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "", message_id: messageId || "" }); },
+      async function () {
+        await bodiesHere(threadId);
+        return postJSON("/api/drafts", { kind: kind, thread_id: threadId || "", message_id: messageId || "" });
+      },
       "Couldn't open the editor."
     );
   }

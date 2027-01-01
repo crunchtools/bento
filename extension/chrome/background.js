@@ -175,6 +175,7 @@ const SENDS_REPORT_PATH = "/api/sends/report";
 const BODIES_PENDING_ACCOUNTS_PATH = "/api/bodies/pending-accounts";
 const BODIES_PENDING_PATH = "/api/bodies/pending";
 const BODIES_REPORT_PATH = "/api/bodies/report";
+const BODIES_WANTED_PATH = "/api/bodies/wanted";
 const BODIES_FETCH_TIMEOUT_MS = 180000;
 // Room for the request's own wrapping and its list of misses under the server's MAX_BODY_BYTES (25 MB).
 const BODIES_REPORT_MAX_BYTES = 24 * 1024 * 1024;
@@ -1573,9 +1574,10 @@ async function reportBodies(address, bodies, misses) {
 // Pull one batch of bodyless messages for this account, fetch their source in the open tab, and
 // report what came back. Returns true to keep going, false to ask the caller to back off: a 429, or
 // an empty run (fetches attempted but nothing usable came back) means Gmail is pushing back.
-async function backfillForAccount(tabId, address) {
-  let bodies = [];
-  try {
+// ``opened``: the messages to fetch instead of a batch, for a conversation Scott has just opened.
+async function backfillForAccount(tabId, address, opened) {
+  let bodies = opened || [];
+  if (!opened) try {
     const res = await bentoFetch(
       BODIES_PENDING_PATH + "?account=" + encodeURIComponent(address)
     );
@@ -1610,6 +1612,32 @@ async function drainBodies() {
   if (!underWay.has(drainBodiesOnce)) await oneAtATime(drainBodiesOnce);
 }
 
+// The conversation Scott has just opened, where Bento holds only a preview of it: fetch its text now rather than at
+// the backfill's turn (a2978). The latest message goes first and alone, since it is the one Reply answers. Every open tab
+// relays the same Refresh, and the server hands each message out once, so this needs no turn of its own. It runs
+// through a back-off: it is one message he is waiting for, not a batch.
+async function fetchOpenedBodies() {
+  const res = await bentoFetch(BODIES_WANTED_PATH);
+  if (!res.ok) return;
+  const { wanted } = await res.json();
+  if (!Array.isArray(wanted) || !wanted.length) return;
+  const tabs = await tabsByAccount(BENTO_DRIVERS.gmail);
+  for (const { account, bodies } of wanted) {
+    const tabId = tabs.get(account);
+    if (tabId === undefined) continue;
+    for (const batch of [bodies.slice(0, 1), bodies.slice(1)]) {
+      if (batch.length && !(await backfillForAccount(tabId, account, batch))) {
+        await backOffBodies();
+        return;
+      }
+    }
+  }
+}
+
+function backOffBodies() {
+  return chrome.storage.session.set({ bentoBodyBackoffUntil: Date.now() + BODIES_BACKOFF_MS });
+}
+
 async function drainBodiesOnce() {
   const { bentoBodyBackoffUntil = 0 } = await chrome.storage.session.get("bentoBodyBackoffUntil");
   if (Date.now() < bentoBodyBackoffUntil) return;
@@ -1630,7 +1658,7 @@ async function drainBodiesOnce() {
       if (tabId === undefined) continue;
       const keepGoing = await backfillForAccount(tabId, address);
       if (!keepGoing) {
-        await chrome.storage.session.set({ bentoBodyBackoffUntil: Date.now() + BODIES_BACKOFF_MS });
+        await backOffBodies();
         break;
       }
     }
@@ -2219,123 +2247,18 @@ function bringForward(tabId) {
   });
 }
 
-// The CDP version Bento speaks when it attaches to click Send (a2877).
-const MESSAGES_DEBUGGER_PROTOCOL = "1.3";
-
-// chrome.debugger, promisified: attach rejects on refusal (DevTools already open, policy, another client), detach
-// never rejects (a best-effort cleanup that must run on every path), and a command rejects on a protocol error.
-function attachDebugger(target) {
-  return new Promise((resolve, reject) => {
-    chrome.debugger.attach(target, MESSAGES_DEBUGGER_PROTOCOL, () => {
-      const err = chrome.runtime.lastError;
-      if (err) reject(new Error(err.message || "debugger attach failed")); else resolve();
-    });
-  });
-}
-function detachDebugger(target) {
-  return new Promise((resolve) => {
-    chrome.debugger.detach(target, () => { void chrome.runtime.lastError; resolve(); });
-  });
-}
-function debuggerCommand(target, method, params) {
-  return new Promise((resolve, reject) => {
-    chrome.debugger.sendCommand(target, method, params, (result) => {
-      const err = chrome.runtime.lastError;
-      if (err) reject(new Error(err.message || (method + " failed"))); else resolve(result);
-    });
-  });
-}
-
-// Click the Google Messages Send button with a TRUSTED pointer -- the one thing the page takes only from a real
-// one (a2819/a2877). chrome.debugger attaches to the tab Scott already has open for this click alone, and detaches
-// at once on every path (#46: the tab is never opened, reloaded or focused). Resolves {pressed:true}, or
-// {pressed:false, why} when the click couldn't be delivered -- the tab's own awaitPress still reports what became
-// of the text (sent / maybe_sent), and the caller falls back to Scott's own press.
-async function clickSendInMessages(tabId, point) {
-  if (!point || typeof point.x !== "number" || typeof point.y !== "number") {
-    return { pressed: false, why: "Bento couldn't find the Send button in Google Messages" };
-  }
-  const target = { tabId };
-  try {
-    await attachDebugger(target);
-  } catch (err) {
-    return { pressed: false, why: "Bento couldn't reach Google Messages to press Send (" + err.message + ")" };
-  }
-  try {
-    const at = { x: point.x, y: point.y, button: "left" };
-    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mouseMoved", buttons: 0 }, at));
-    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mousePressed", buttons: 1, clickCount: 1 }, at));
-    await debuggerCommand(target, "Input.dispatchMouseEvent", Object.assign({ type: "mouseReleased", buttons: 0, clickCount: 1 }, at));
-    return { pressed: true };
-  } catch (err) {
-    return { pressed: false, why: "Google Messages didn't take the Send click (" + err.message + ")" };
-  } finally {
-    await detachDebugger(target); // detach at once, whether the click landed or threw
-  }
-}
-
-// Chrome draws nothing in a hidden or covered tab, and Google Messages' list then loads no older conversations. Taking
-// a picture of the page makes Chrome draw it, so one is taken every second, and thrown away, while the tab looks for a
-// conversation (a2911). Nothing is opened, reloaded or brought forward (#46). tabId -> {off, over} for the one running.
-const messagesDrawing = new Map();
-const MESSAGES_DRAW_EVERY_MS = 1000;
-const MESSAGES_DRAW_MAX_MS = 40 * 1000; // past the tab's own hunt: then it has gone quiet, and the debugger comes off
-
-// Resolves whether the tab is being drawn now.
-async function startDrawingMessages(tabId) {
-  if (messagesDrawing.has(tabId)) return true;
-  const target = { tabId };
-  const run = { off: false, over: null };
-  messagesDrawing.set(tabId, run);
-  const picture = () => debuggerCommand(target, "Page.captureScreenshot",
-    { format: "jpeg", quality: 1, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } });
-  try {
-    await attachDebugger(target);
-  } catch (err) {
-    console.warn("Bento: couldn't have the Google Messages tab drawn", err.message);
-    messagesDrawing.delete(tabId);
-    return false;
-  }
-  const until = Date.now() + MESSAGES_DRAW_MAX_MS;
-  run.over = (async () => {
-    try {
-      while (!run.off && Date.now() < until) {
-        await within(MESSAGES_DRAW_EVERY_MS * 3, null, (done) => { picture().then(done, () => { run.off = true; done(); }); });
-        if (!run.off) await new Promise((resolve) => setTimeout(resolve, MESSAGES_DRAW_EVERY_MS));
-      }
-    } finally {
-      await detachDebugger(target);
-      messagesDrawing.delete(tabId);
-    }
-  })();
-  return true;
-}
-
-chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-  if (!message || message.type !== "BENTO_DRAW_MESSAGES" || !sender.tab) return undefined;
-  const { id } = sender.tab;
-  if (message.on) {
-    startDrawingMessages(id).then(sendResponse);
-    return true;
-  }
-  const run = messagesDrawing.get(id);
-  const lasted = !!run && !run.off; // false when it stopped by itself: what the tab didn't find may be there after all
-  if (run) run.off = true;
-  Promise.resolve(run && run.over).then(() => sendResponse(lasted)); // answered once the debugger is off the tab
-  return true;
-});
-
-// Have the open Google Messages tab put a text in the right conversation's box, then press Send ourselves with a
-// trusted debugger click (a2877): no human, no focus stolen, no tab opened or reloaded (#46). Returns null once the
-// words are in and the click is sent -- the tab reports what became of it later (below), via awaitPress. If Bento
-// can't click it (DevTools open, attach refused), the tab is brought forward so Scott can press it himself, and the
-// same awaitPress reports the outcome -- so there is never a double report. A non-null return is a prepare failure,
-// before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab died on the way.
+// Have the open Google Messages tab put a text in the right conversation's box and press Send there, all in the page
+// itself -- no debugger attach anywhere (a2999; the CTO rule for Bento). Returns null once the words are in and the
+// content script has pressed Send -- the tab reports what became of it later (below), via awaitPress. If the content
+// script can't press it itself (no enabled Send button in reach), it says so and the tab is brought forward so Scott
+// can press it, and the same awaitPress reports the outcome -- so there is never a double report. A non-null return is
+// a prepare failure, before awaitPress ever started. Longer than the tab's own worst case, so a timeout means the tab
+// died on the way.
 const MESSAGES_PREPARE_TIMEOUT_MS = 4 * 60 * 1000;
 async function prepareMessagesDraft(draft) {
   const { id: tabId, why } = await findMessagesTab({ wake: true });
   if (why) return { ok: false, error: "Google Messages " + MESSAGES_TAB_TROUBLE[why] + "; not sent" };
-  // The words may be in the box by then, with the Send button's point to click.
+  // The words may be in the box by then, and pressed, or placed with ``pressed`` false when the tab couldn't press.
   const unsure = { ok: false, maybe_sent: true, error: "no answer from Google Messages; check it before trying again" };
   const reply = await within(MESSAGES_PREPARE_TIMEOUT_MS, unsure, (done) => {
     chrome.tabs.sendMessage(tabId, { type: "BENTO_PREPARE_MESSAGES", draft: draft }, (answer) => {
@@ -2343,10 +2266,9 @@ async function prepareMessagesDraft(draft) {
     });
   });
   if (!reply.ok) return reply;
-  const clicked = await clickSendInMessages(tabId, reply.send);
-  if (!clicked.pressed) {
-    console.warn("Bento: couldn't click Send in Google Messages, leaving it for Scott", clicked.why);
-    bringForward(tabId); // can't press it ourselves: show him the tab he has, with the text ready
+  if (!reply.pressed) {
+    console.warn("Bento: Google Messages couldn't press Send itself, leaving it for Scott");
+    bringForward(tabId); // couldn't press it in the page: show him the tab he has, with the text ready
   }
   return null;
 }
@@ -3263,6 +3185,8 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   drainSends();
   drainSearches(); // a search Scott submitted arrives as this same poke-driven refresh
   drainPeople();
+  // and so does a message he opened that Bento has only a preview of
+  fetchOpenedBodies().catch((err) => console.warn("Bento: fetching an opened message failed", err));
   drainGmailDrafts();
   requestQuickSweep(QUICK_SWEEP_FLOOR_MS);
   sendResponse({ ok: true });

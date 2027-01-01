@@ -276,6 +276,10 @@ class ThreadsMixin(_Base):
             "self_chat": detail.self_chat,
             # Whether the thread is unread, so the toolbar offers Mark read or Mark unread, whichever applies.
             "unread": detail.unread,
+            # Some of it is held only as Gmail's preview line, which ``body_text`` below then repeats: the page has the
+            # rest fetched as it opens (a2978).
+            "preview_only": detail.source == "gmail"
+            and bool(self._store.thread_needing_body(detail.thread_id, limit=1)),
             "messages": [
                 {
                     "message_id": m.message_id,
@@ -372,11 +376,14 @@ class ThreadsMixin(_Base):
         generated = 0
         any_body = False
         unavailable = False
+        # A mail held only as its preview has that for a body here. Summarised now, that could land after the real text
+        # did and stand for it, so it waits (a2978).
+        previews = {item["message_id"] for item in self._store.thread_needing_body(thread_id, limit=200)}
         for m in reversed(detail.messages):
             if m.summary:
                 continue
             body = (m.body_text or "").strip()
-            if not body:
+            if not body or m.message_id in previews:
                 continue  # a shell with no body yet: wait for the backfill
             any_body = True
             if generated >= _SUMMARIZE_ON_OPEN_CAP:

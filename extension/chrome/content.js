@@ -1326,6 +1326,12 @@ var BENTO_ACTION_LABELS = {
   var INBOX_LIST_MAX = 249; // the most gmail-sync.js can read and still know whether there is more
   var GMAIL_SEARCH_MAX = 50; // a platform search caps its read well below a full inbox so a common phrase
   // can't trigger an excessive Gmail read (S19, gatehouse #142); the server dedups the hits anyway
+  // A search Gmail didn't answer is asked again, this many times in all, as one missed answer is no reason to tell
+  // Scott it couldn't be searched (a2986). None starts later than this, so the last is over within the worker's
+  // SEARCH_TIMEOUT_MS: a try takes GM_TIMEOUT_MS at most.
+  var SEARCH_TRIES = 3;
+  var SEARCH_RETRY_WAIT_MS = 1500;
+  var SEARCH_LAST_START_MS = 25000;
   var gmSeq = 0;
 
   // Ask gmail-sync.js for one thing; resolves its reply, or {status: 0, error} on timeout.
@@ -1826,7 +1832,7 @@ var BENTO_ACTION_LABELS = {
     var query = folderQuery + (afterSec ? " after:" + afterSec : "");
     return gm("list", { query: query, count: count || INBOX_LIST_MAX }).then(function (resp) {
       if (resp.status !== 200 || !Array.isArray(resp.threads)) {
-        return { ok: false, error: resp.error || "Gmail answered " + resp.status };
+        return { ok: false, error: resp.error || "Gmail answered " + resp.status, status: resp.status, unsent: !!resp.unsent };
       }
       return bentoGmailListResult(resp.threads, resp.whole);
     });
@@ -2626,7 +2632,25 @@ var BENTO_ACTION_LABELS = {
       // error -- never the phrase -- so a failed search is told apart from a genuine no-match.
       var phrase = (message.query || "").replace(/"/g, "").trim();
       if (!phrase) { sendResponse({ rows: [], truncated: false }); return; } // sync reply: nothing to search
-      readGmailList('"' + phrase + '"', 0, GMAIL_SEARCH_MAX).then(function (r) {
+      // Asked again when Gmail doesn't answer: it only reads, so a repeat is safe. Not after a 429, where another
+      // request only deepens Gmail's throttling. A search that failed at all is logged, in numbers, since the log keeps
+      // only the length of a text: the status Gmail last failed with (0: no answer), and whether the page had no
+      // session to ask with.
+      var searchStarted = Date.now();
+      var missed = null;
+      (function attempt(tries) {
+        return readGmailList('"' + phrase + '"', 0, GMAIL_SEARCH_MAX).then(function (r) {
+          if (!r.ok) missed = r;
+          var again = !r.ok && r.status !== 429 && tries < SEARCH_TRIES;
+          if (again && Date.now() - searchStarted + SEARCH_RETRY_WAIT_MS <= SEARCH_LAST_START_MS) {
+            return Bento.bgTick(SEARCH_RETRY_WAIT_MS).then(function () { return attempt(tries + 1); });
+          }
+          if (missed) {
+            actionDiag({ search_ok: r.ok ? 1 : 0, search_tries: tries, last_status: missed.status, no_session: missed.unsent ? 1 : 0 });
+          }
+          return r;
+        });
+      })(1).then(function (r) {
         if (!r.ok) console.warn("Bento: Gmail search did not complete:", r.error);
         var rows = r.ok ? r.rows : [];
         sendResponse({ rows: rows, truncated: rows.length >= GMAIL_SEARCH_MAX, error: r.ok ? "" : (r.error || "search failed") });

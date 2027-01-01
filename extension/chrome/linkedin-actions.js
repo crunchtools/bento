@@ -873,15 +873,24 @@ function bentoLiFailures(tried, now) {
     return bubblesOf(cid).reduce(function (oldest, b) { return Math.min(oldest, page.timeOf(b.urn)); }, Infinity);
   }
 
-  // Scroll to the top of the open conversation, which makes the page load what is above; resolves whether it did.
+  var SCROLLED_MS = 1500; // for a page that is being drawn to start on what is above
+  var TOP = ".msg-s-message-list__top-of-list";
+
+  // Scroll to the top of the open conversation, which makes the page load what is above; resolves whether it did. The
+  // page goes by the top coming into view, which Chrome tells it only while it draws the tab: not in a hidden one, nor in
+  // a window that is covered, which still counts as visible. There a search tells it instead (a2968).
   function loadOlder(cid) {
     var list = Bento.q(pane(cid), LIST);
     if (!list) return Promise.resolve(false);
     var before = oldestDrawn(cid);
     list.scrollTop = -list.scrollHeight; // drawn from the bottom up: 0 is the newest message
     list.dispatchEvent(new Event("scroll")); // a hidden tab is sent none of its own
-    Bento.markSeen(".msg-s-message-list__top-of-list"); // nor is it told this came into view, which is what loads more (a2968)
-    return until(5 * 1000, function () { return showing(cid) && oldestDrawn(cid) < before; });
+    var came = function () { return showing(cid) && oldestDrawn(cid) < before; };
+    return until(document.hidden ? 0 : SCROLLED_MS, came).then(function (did) {
+      if (did) return true;
+      Bento.markSeen(TOP);
+      return until(5 * 1000, came);
+    });
   }
 
   // Whether Bento knows every message drawn. LinkedIn can draw one from what it kept, which Bento never hears of.
@@ -1080,6 +1089,7 @@ function bentoLiFailures(tried, now) {
     var whole = Object.create(null);
     var opened = Object.create(null);
     var tried = Object.create(null); // name -> how many of its rows were clicked
+    var older = 0; // pages loaded, for the log
     var inHand = document.hasFocus() && Date.now() - lastTouch < IDLE_MS;
     wanted = false;
     var stop = function () {
@@ -1097,6 +1107,7 @@ function bentoLiFailures(tried, now) {
       var drawnBefore = bubblesOf(conv.id).length;
       return loadOlder(conv.id).then(function (came) {
         if (!came) return goUp(conv, pages, got, empty + 1);
+        older++;
         return until(HEARD_MS, function () { return !showing(conv.id) || allKnown(conv.id); })
           .then(function () { return goUp(conv, pages + 1, bubblesOf(conv.id).length - drawnBefore, 0); });
       });
@@ -1143,7 +1154,8 @@ function bentoLiFailures(tried, now) {
       console.warn("Bento: LinkedIn search results not all read", err.name); // what was read still counts
     }).then(function () {
       var at = page.openConvId();
-      return { whole: whole, at: at, home: home && at !== home && lastTouch <= startedAt ? home : "" };
+      return { whole: whole, at: at, opened: Object.keys(opened).length, older: older, tops: all(document, TOP).length,
+        home: home && at !== home && lastTouch <= startedAt ? home : "" };
     });
   };
 

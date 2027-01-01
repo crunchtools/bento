@@ -2166,3 +2166,89 @@ test("flow 35: a ticked Google Messages conversation takes a label and gives it 
     }
   }
 });
+
+// A message found by search is held as its preview only. Opening it left it that way, and Reply with no To, until a
+// background job came round minutes later (a2978). The test stands in for the extension.
+test("flow 38: a message Bento has only the preview of fills in as it is opened, and Reply waits for its To", async ({ page }) => {
+  const ME = "test@example.com"; // his own mail names nobody to answer until its source is read
+  const { version: v } = await (await page.request.get("/api/version")).json();
+  const ext = async (path, data) => {
+    const r = await (data ? page.request.post(path + "?v=" + v, { data }) : page.request.get(path + "?v=" + v));
+    expect(r.ok()).toBe(true);
+    return r.json();
+  };
+  const ingest = (id, subject) => ext("/api/ingest", { account: ME, source: "gmail", view: "search", messages: [{
+    source_message_id: id, source_thread_id: id, from_name: "Me", from_address: ME, subject, snippet: "Only the first words", ts: 1_300_000_000 }] });
+  const deliver = async (id, subject) => {
+    let handed = [];
+    await expect.poll(async () => { handed = (await (await page.request.get("/api/bodies/wanted?v=" + v)).json()).wanted || []; return handed.length; }, { timeout: 10_000 }).toBe(1);
+    expect(handed[0].bodies.map((b) => b.message_id)).toEqual(["gmail:" + id]);
+    await ext("/api/bodies/report", { account: ME, misses: [], bodies: [{ message_id: "gmail:" + id, eml:
+      `From: Me <${ME}>\nTo: Ann <ann@example.com>\nSubject: ${subject}\nMessage-ID: <${id}@example.com>\n\nOnly the first words, then the wombat ledger.\n` }] });
+  };
+  const open = async (subject) => {
+    await openList(page);
+    await page.fill("#search-input", subject);
+    await page.press("#search-input", "Enter");
+    await page.locator("li.bento-thread", { hasText: subject }).click();
+    await expect(page.locator("#detail-title")).toHaveText(subject);
+    await page.click("#toggle-original");
+  };
+  await ingest("a2978a", "Quokkanote one");
+  await ingest("a2978b", "Quokkanote two");
+
+  await open("Quokkanote one");
+  await expect(page.locator("#detail-content")).toContainText("Only the first words");
+  await expect(page.locator("#detail-content")).not.toContainText("wombat ledger");
+  await deliver("a2978a", "Quokkanote one");
+  await expect(page.locator("#detail-content")).toContainText("wombat ledger", { timeout: 5_000 }); // without reopening it
+  await expect(page.locator("#toggle-original")).toHaveAttribute("aria-pressed", "true");
+
+  // Reply pressed before the text is in.
+  await open("Quokkanote two");
+  await page.locator("#detail-view").getByRole("button", { name: "Reply", exact: true }).first().click();
+  await expect(page.locator("#bento-toast")).toContainText("Getting the rest of this message first.");
+  await deliver("a2978b", "Quokkanote two");
+  await expect(page.locator("#editor-to")).toHaveValue("ann@example.com");
+});
+
+test.describe("search during a reload", () => {
+  test.use({ serviceWorkers: "block" }); // its own GETs would slip past page.route
+  test("flow 38: a search made while a reloaded page is still loading stays, and leaving it shows the inbox", async ({ page }) => {
+    const hold = async (match) => {
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      await page.route(match, async (route) => { await held; await route.continue(); });
+      return release;
+    };
+    const rows = page.locator("li.bento-thread");
+    const answered = (pathname) => page.waitForResponse((r) => new URL(r.url()).pathname === pathname);
+    const isList = (url) => url.pathname === "/api/threads" && !url.searchParams.has("q");
+    // The search comes before the inbox is asked for, then while its answer is on the way.
+    for (const slow of [(url) => url.pathname === "/api/labels", isList]) {
+      await openList(page);
+      const releaseLoad = await hold(slow);
+      const releaseSearch = await hold((url) => url.pathname === "/api/threads" && url.searchParams.has("q"));
+      const loading = page.waitForRequest((r) => slow(new URL(r.url())));
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await loading;
+      await expect(rows.first()).toBeVisible(); // the last inbox, from the device cache
+      await page.fill("#search-input", "running late");
+      await page.press("#search-input", "Enter");
+      const loaded = answered("/api/folders"); // the last thing a loading page asks for
+      releaseLoad();
+      await loaded;
+      await expect(page.locator(".bento-status")).toHaveText("Searching…");
+      releaseSearch();
+      await expect(rows).toHaveCount(1);
+      await expect(page.locator(".bento-search-header")).toContainText("running late");
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      const list = page.waitForResponse((r) => isList(new URL(r.url())));
+      await page.click('button[aria-label="Clear search"]');
+      await list;
+      await expect.poll(() => total(page)).toBeGreaterThan(1);
+      await expect(page.locator(".bento-listbar__refresh")).not.toHaveClass(/is-spinning/);
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  });
+});

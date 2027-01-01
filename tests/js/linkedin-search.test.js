@@ -84,7 +84,7 @@ function linkedinPage({ hits = [], hasSearchBox = true, deaf = false } = {}) {
 
   const messageListeners = [];
   const context = vm.createContext({
-    console, Map, Set, WeakSet, Array, Object, JSON, Date: { now: () => page.now }, setTimeout, clearTimeout,
+    console, Map, Set, WeakSet, Array, Object, JSON, Date: { now: () => page.now }, setTimeout, clearTimeout, requestAnimationFrame: () => 1,
     Event: class { constructor(type, init) { Object.assign(this, init, { type }); } },
     KeyboardEvent: class { constructor(type, init) { Object.assign(this, init, { type }); } },
     document,

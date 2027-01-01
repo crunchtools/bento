@@ -49,6 +49,7 @@ _GATED_EXT_PATHS: frozenset[str] = frozenset(
         "/api/bodies/pending",
         "/api/bodies/pending-accounts",
         "/api/bodies/report",
+        "/api/bodies/wanted",
         "/api/enumerate/pending",
         "/api/enumerate/pending-accounts",
         "/api/enumerate/report",
@@ -68,6 +69,10 @@ _GATED_EXT_POST_PATHS: frozenset[str] = frozenset({"/api/sources/health"})
 #: cadence this is ~12/min, catching up ~3k rows in ~4.5h; the extension backs off on a 429 or an
 #: empty run so the rate self-limits under pushback.
 _BODY_BATCH = 60
+
+# How long an opened conversation's missing text counts as on its way (a2978). Past it the page has stopped waiting,
+# and opening the conversation again asks again.
+_BODY_WANTED_SECONDS = 30.0
 
 #: Async summariser cadence. One tick summarises up to _SUMMARY_BATCH messages (concurrency 1 -- the
 #: cap), newest first, then sleeps _SUMMARY_TICK_SECONDS. A message whose provider can't summarise it

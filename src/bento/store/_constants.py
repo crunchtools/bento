@@ -613,6 +613,18 @@ _ENUM_PENDING_SQL_ACCOUNT = (
 # A Gmail message still missing its text, whose accounts are asked for on every pass. Same words in both, as below.
 _BODILESS = "source = 'gmail' AND files_only = 0 AND TRIM(COALESCE(body_text, '')) = ''"
 _BODILESS_INDEX = "CREATE INDEX IF NOT EXISTS idx_messages_bodiless ON messages(account) WHERE " + _BODILESS
+# One the body fetch should still try. A row that has collided with a sibling's Message-ID too many times is a
+# confirmed duplicate (one message under two keys), and one whose fetch keeps coming back with no usable body is one
+# the om view can never render: both are dropped so they stop being asked for (the empty-body loop). Takes both limits.
+_NEEDS_BODY = (
+    _BODILESS + " AND TRIM(COALESCE(body_html, '')) = ''"
+    " AND COALESCE(body_collisions, 0) < ? AND COALESCE(body_misses, 0) < ?"
+)
+_THREAD_BODILESS_SQL = (
+    "SELECT message_id, thread_id, account FROM messages WHERE thread_id = ? AND "  # noqa: S608 -- two constants
+    + _NEEDS_BODY
+    + " ORDER BY COALESCE(NULLIF(ts_utc, ''), received_at) DESC, rowid DESC LIMIT ?"
+)
 _BODILESS_ACCOUNTS_SQL = "SELECT DISTINCT account FROM messages WHERE " + _BODILESS + " AND account <> ''"  # noqa: S608
 
 # A message with a body and no summary yet. The index and the query must say it in the same words, or SQLite reads the

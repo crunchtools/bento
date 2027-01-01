@@ -108,6 +108,7 @@
   let searchMode = false;
   let searchResults = [];
   let searchQuery = "";
+  let searchPending = false; // the first read of the results hasn't answered yet
   const SEARCH_PAGE = 25; // results shown at first, and how many more each "Load more" brings (a2988)
   let searchWanted = SEARCH_PAGE; // how many results to show: a page, and one more per "Load more"
   let searchUnloaded = 0; // matches the server holds beyond the ones in searchResults
@@ -127,7 +128,8 @@
   let syncing = false;
   // A nav click (including re-clicking the current view) re-fetches the list; the toolbar ⟳ spins
   // while that fetch is in flight, so a re-click is never silent (a2872). Separate from `syncing`
-  // (the heavier /api/sync pull) so the two never clobber each other's spin state.
+  // (the heavier /api/sync pull) so the two never clobber each other's spin state. Still set when a search
+  // took over before the list was read: clearSearch then reads it (a3000).
   let listReloading = false;
   let toolbarRefreshEl = null;
   let currentThread = null; // open thread detail

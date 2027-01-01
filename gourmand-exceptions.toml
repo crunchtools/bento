@@ -2190,3 +2190,17 @@ path = "tests/test_messages_files.py"
 pattern = "_read"
 justification = "Test helper that ingests one message naming its files."
 classification = "by_design"
+
+[[exceptions]]
+check = "EV001-lint_suppression"
+path = "src/bento/store/_constants.py"
+pattern = "SELECT message_id, thread_id, account FROM messages WHERE thread_id = "
+justification = "_THREAD_BODILESS_SQL: the SQL joins two fixed fragments of this module, and its four values are bound as ? parameters, so there is no injection surface. ruff's S608 cannot see that the fragment is a constant; the noqa documents why (a2978)."
+classification = "by_design"
+
+[[exceptions]]
+check = "EV010-single_use_helpers"
+path = "extension/chrome/background.js"
+pattern = "fetchOpenedBodies"
+justification = "fetchOpenedBodies is one of the drains the BENTO_REFRESH listener starts and does not wait for, next to drainActions, drainSearches and drainPeople. A test awaits it by name for the back-off case, which the listener cannot report; inlining it would bury a fetch loop in the message handler (a2978)."
+classification = "by_design"

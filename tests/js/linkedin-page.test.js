@@ -347,7 +347,7 @@ async function openPage(quirks = {}) {
   // Live: it loads them when the top of the list comes into view, which Chrome never tells a hidden tab (a2968).
   function scrolled(cid, top) {
     page.scrolled?.(top);
-    if (top === -900 && !page.hidden) loadOlder(cid);
+    if (top === -900 && !page.hidden && !page.covered) loadOlder(cid);
   }
   function loadOlder(cid) {
     const held = page.long[cid];
@@ -375,7 +375,8 @@ async function openPage(quirks = {}) {
     }
   };
   class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
-  Object.assign(window, { XMLHttpRequest, document, IntersectionObserver: class { observe() {} }, WeakRef, performance: { now: () => page.now }, navigator: { get onLine() { return page.online; } },
+  Object.assign(window, { XMLHttpRequest, document, IntersectionObserver: class { observe() {} }, WeakRef,
+    requestAnimationFrame: (draw) => { if (!page.hidden && !page.covered) later(16, draw); }, performance: { now: () => page.now }, navigator: { get onLine() { return page.online; } },
     addEventListener: (type, fn) => window.listeners.push(fn),
     postMessage: (data) => { page.posts?.push(data); window.listeners.forEach((fn) => fn({ source: page.self, data: JSON.parse(JSON.stringify(data)) })); },
     getSelection: () => ({ selectAllChildren: () => undefined, collapseToEnd: () => undefined }) });
@@ -1807,9 +1808,9 @@ test("a search opens the conversations LinkedIn lists and brings back the old me
   assert.deepEqual([answer.home, answer.at], ["2-ann==", "2-eve=="]); // for the worker to take the tab back
 });
 
-test("in a hidden tab too, a search goes up long conversations to their start (a2968)", async () => {
-  const page = await openPage();
-  page.hidden = true;
+for (const [where, set, logged] of [["a hidden tab", { hidden: true }, [1, 0]], ["a covered window, which Chrome calls visible", { covered: true }, [0, 0]],
+  ["a tab being looked at", {}, [0, 1]]]) test("a search goes up long conversations to their start in " + where + " (a2968)", async () => {
+  const page = Object.assign(await openPage(), set);
   page.posts = [];
   result(page, "2-dot==", "Dot Dale", { newer: 47 });
   result(page, "2-eve==", "Eve East", { newer: 70 });
@@ -1818,6 +1819,9 @@ test("in a hidden tab too, a search goes up long conversations to their start (a
   assert.equal(page.long["2-eve=="].asked, 3); // one page each time
   const modes = page.posts.filter((m) => m.bento === "bento-search-mode" && "ms" in m).map((m) => m.ms);
   assert.deepEqual(modes, [150000, 0]);
+  assert.equal(page.posts.some((m) => m.seen), !logged[1]); // a page that loads by itself isn't told
+  const said = page.diags.find((d) => d.type === "linkedin-search");
+  assert.deepEqual([said.hidden, said.drawn, said.rows, said.opened, said.older, said.tops], [...logged, 2, 2, 5, 1]);
 });
 
 test("search mode ends when LinkedIn never answers the search, too", async () => {

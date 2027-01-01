@@ -154,6 +154,44 @@
     return Promise.resolve();
   }
 
+  // Mail Bento holds only a preview of: its text is fetched as the conversation is opened, and drawn when it lands
+  // (a2978). By thread id, the fetches under way.
+  const BODY_POLL_MS = 500;
+  const BODY_WAIT_MS = 20000;
+  const BODY_REPLY_WAIT_MS = 8000;
+  const bodyFetches = {};
+  let openPaint = null; // {threadId, show}: draws a fresh copy of the conversation on screen
+
+  function pause(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  function fetchMissingBodies(threadDetail) {
+    const threadId = threadDetail.thread_id;
+    if (!threadDetail.preview_only || bodyFetches[threadId]) return;
+    const until = Date.now() + BODY_WAIT_MS;
+    async function follow() {
+      let waiting = (await postJSON("/api/bodies/want", { thread_id: threadId })).waiting;
+      while (waiting && renderedThreadId === threadId && Date.now() < until) {
+        await pause(BODY_POLL_MS);
+        const left = (await getJSON("/api/bodies/want?thread_id=" + encodeURIComponent(threadId))).waiting;
+        if (left === waiting) continue;
+        waiting = left;
+        const fresh = await getJSON("/api/threads/" + encodeURIComponent(threadId));
+        if (bentoCache) bentoCache.putDetail(threadId, fresh);
+        if (openPaint && openPaint.threadId === threadId) openPaint.show(fresh);
+      }
+    }
+    bodyFetches[threadId] = follow()
+      .catch(function (err) { console.warn("Bento: fetching the rest of a message failed", err); })
+      .then(function () { delete bodyFetches[threadId]; });
+  }
+
+  // Before a reply or forward is made: who a message went to comes with its text, so wait for one on its way.
+  function bodiesHere(threadId) {
+    if (!bodyFetches[threadId]) return Promise.resolve();
+    showToast("Getting the rest of this message first.");
+    return Promise.race([bodyFetches[threadId], pause(BODY_REPLY_WAIT_MS)]);
+  }
+
   async function renderThread(threadId) {
     if (!threadId) return;
     const seq = ++threadLoadSeq;
@@ -214,6 +252,8 @@
       refreshPickerTicks();
     }
 
+    openPaint = { threadId: threadId, show: show };
+
     // The action toolbar (back + actions + N of M) is the top row, above the subject.
     function paintToolbar() {
       detailActionRow.textContent = "";
@@ -244,6 +284,7 @@
       // differs — avoids a redundant re-render and a second summary request.
       if (paintedSig === null || paintSignature(threadDetail) !== paintedSig) show(threadDetail);
       else if (currentThread) { currentThread.unread = threadDetail.unread; paintToolbar(); }
+      fetchMissingBodies(threadDetail);
     } catch (err) {
       // Don't show a stale error over a thread the user has since switched to.
       if (seq !== threadLoadSeq) return;
@@ -744,7 +785,10 @@
     }).catch(function (e) { console.warn("Bento: loading source declarations failed", e); });
     try { appSettings = (await settingsLoad) || {}; } catch (e) { console.warn("Bento: loading settings failed", e); appSettings = {}; }
     await loadLabels();
-    await loadThreads(route.view ? route.page : 0);
+    // He can search from the cached list before this line is reached, and loadThreads would throw that search
+    // away (a3000). The search stays, and the list is read when he leaves it.
+    if (searchMode) listReloading = true;
+    else await loadThreads(route.view ? route.page : 0);
     // The thread the hash names, after the list so the stepper's "N of M" and prev/next have allThreads to work
     // with, and after the account preferences that pick its reading tab. The sidebar comes last: its counts can
     // take many seconds on a busy server, and a reloaded conversation must not wait for them (a2795).

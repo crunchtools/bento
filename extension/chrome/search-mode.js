@@ -12,13 +12,12 @@
 
   var FRAME_MS = 16;
   var until = 0; // search mode ends by itself, should the script that began it be gone
-  function searching() { return document.hidden && Date.now() < until; }
 
   // --- animation frames: a timer stands in for the drawing. Its ids are negative, to tell them from Chrome's.
   var ask = window.requestAnimationFrame;
   var cancel = window.cancelAnimationFrame;
   window.requestAnimationFrame = function (draw) {
-    if (!searching()) return ask.apply(window, arguments);
+    if (!document.hidden || Date.now() >= until) return ask.apply(window, arguments);
     return -setTimeout(function () { draw(performance.now()); }, FRAME_MS);
   };
   window.cancelAnimationFrame = function (id) {
@@ -64,7 +63,8 @@
     var said = e.source === window && e.data && e.data.bento === "bento-search-mode" ? e.data : null;
     if (!said) return;
     if (typeof said.ms === "number") until = Date.now() + said.ms;
-    // Only what Bento names: others may load things, or mark them seen.
-    if (typeof said.seen === "string" && searching()) document.querySelectorAll(said.seen).forEach(see);
+    // Only what Bento names: others may load things, or mark them seen. In a tab Chrome calls visible too: one in a window
+    // that is covered isn't drawn either (a2968).
+    if (typeof said.seen === "string" && Date.now() < until) document.querySelectorAll(said.seen).forEach(see);
   });
 })();

@@ -1691,6 +1691,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
       if (!box) return { rows: [], truncated: false, error: "no search box" };
       searching = true;
       searchAnswers = [];
+      var drawn = 0; // whether Chrome draws this tab, which one that isn't hidden may not be either
+      requestAnimationFrame(function () { drawn = 1; });
       Bento.searchMode(SEARCH_MODE_MS);
       return Promise.resolve().then(function () {
         typeSearch(box, phrase);
@@ -1701,6 +1703,8 @@ function bentoLiFollowRows(convs, rows, seen, now) {
           return window.BentoLinkedin.readResults();
         }).then(function (read) {
           var hits = searchHits(phrase);
+          sendDiag({ type: "linkedin-search", rows: hits.rows.length, opened: read.opened, older: read.older, tops: read.tops,
+            hidden: document.hidden ? 1 : 0, drawn: drawn });
           // What Bento can't answer for: no match to show, and not read back to the start.
           var unchecked = window.BentoLinkedin.searchResults().filter(function (c) {
             return !read.whole[c.id] && !hits.rows.some(function (r) { return r.source_thread_id === c.id; });

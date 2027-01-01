@@ -1512,6 +1512,84 @@ def test_bodies_report_misses_back_off_the_worklist(app: BentoApp) -> None:
     assert "gmail:m1" not in {b["message_id"] for b in pending2["bodies"]}
 
 
+def test_opening_a_preview_has_its_text_fetched_at_once(app: BentoApp) -> None:
+    # A search hit Bento holds only the preview of (a2978): opening it hands it to the extension now, each message
+    # once, and the page is told when it is in, or that it isn't coming.
+    def want(thread_id: str = "gmail:TZ") -> int:
+        posted = app.handle("POST", "/api/bodies/want", None, json.dumps({"thread_id": thread_id}).encode())
+        assert posted.status == 200
+        return int(json.loads(posted.body)["waiting"])
+
+    def waiting() -> int:
+        return int(json.loads(app.handle("GET", "/api/bodies/want?thread_id=gmail:TZ", None, b"").body)["waiting"])
+
+    def wanted() -> list[dict]:
+        return json.loads(app.handle("GET", "/api/bodies/wanted?v=9.9.9", None, b"").body)["wanted"]
+
+    def report(**what: list) -> None:
+        body = json.dumps({"account": "you@example.com", "bodies": [], **what}).encode()
+        assert app.handle("POST", "/api/bodies/report", None, body).status == 200
+
+    _ingest(
+        app,
+        [
+            {"source_message_id": "a1", "source_thread_id": "TZ", "ts": 1_300_000_000},
+            {"source_message_id": "a2", "source_thread_id": "TZ", "ts": 1_300_000_100},
+            {"source_message_id": "b1", "source_thread_id": "TY"},
+        ],
+    )
+    app._sync.poke_in = lambda _seconds: pokes.append(1)
+    pokes: list[int] = []
+    assert app.handle("POST", "/api/bodies/want", None, b"{}").status == 400
+    assert (want(), pokes) == (0, [])  # no extension to fetch it: the page doesn't wait
+    assert wanted() == []  # and this is the extension's first call
+
+    assert (want(), pokes) == (2, [1])
+    assert (want(), pokes) == (2, [1])  # asked again while on its way: not fetched twice
+    (handed,) = wanted()
+    assert handed["account"] == "you@example.com"
+    assert [b["message_id"] for b in handed["bodies"]] == ["gmail:a2", "gmail:a1"]  # the one Reply answers first
+    assert (wanted(), waiting()) == ([], 2)
+
+    eml = "From: you@example.com\nTo: Ann <ann@example.com>\nMessage-ID: <x2@example.com>\n\nThe whole note.\n"
+    report(bodies=[{"message_id": "gmail:a2", "eml": eml}])
+    assert waiting() == 1
+    last = json.loads(app.handle("GET", "/api/threads/gmail:TZ", None, b"").body)["messages"][-1]
+    assert last["body_text"] == "The whole note."
+    assert last["recipients"]["to"] == [{"name": "Ann", "address": "ann@example.com"}]
+    report(misses=["gmail:a1"])
+    assert waiting() == 0
+
+    assert want() == 1  # opened again: the one that failed is tried again
+    app._bodies_wanted["gmail:a1"]["at"] = time.monotonic() - 31
+    assert waiting() == 0  # asked too long ago to be coming
+    assert (want(), len(wanted())) == (1, 1)
+
+
+def test_a_preview_is_marked_and_not_summarised_as_if_it_were_the_message(
+    app: BentoApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Opening asks for the text and for a summary at once. One made from the preview could be saved after the real
+    # text landed, and stand for it from then on (a2978).
+    summarised: list[str] = []
+    monkeypatch.setattr(webserver, "summarize_message", lambda _s, _a, _t, body, _m: summarised.append(body) or "short")
+    _ingest(app, [{"source_message_id": "p1", "source_thread_id": "TP", "snippet": "Only the first words"}])
+
+    def opened() -> dict:
+        return json.loads(app.handle("GET", "/api/threads/gmail:TP", None, b"").body)
+
+    def summaries() -> list[dict]:
+        return json.loads(app.handle("POST", "/api/threads/gmail:TP/summarize", None, b"").body)["messages"]
+
+    assert opened()["preview_only"] is True
+    assert opened()["messages"][0]["body_text"].strip() == "Only the first words"
+    assert (summaries(), summarised) == ([], [])
+    app._store.set_message_body("gmail:p1", "From: a@example.com\n\nOnly the first words, then the rest.\n")
+    assert opened()["preview_only"] is False
+    assert summaries() == [{"message_id": "gmail:p1", "summary": "short"}]
+    assert summarised == ["Only the first words, then the rest."]
+
+
 # ---- account approval and deletion ------------------------------------------
 
 

@@ -626,9 +626,9 @@
     pageIndex = 0;
     cursorIndex = -1;
     selectedIds.clear();
+    searchPending = true;
     renderSidebar(); // drop the nav highlight while searching
-    inboxRoot.textContent = "";
-    inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
+    renderSearchView();
     const seq = ++loadSeq;
     // A fresh search drops any prior strip; the platform search below fills it once it has a submit set.
     searchStripRows = [];
@@ -636,9 +636,11 @@
     try {
       await readSearchResults(q, seq);
       if (seq !== loadSeq) return;
+      searchPending = false;
       applyCurrentView();
     } catch (err) {
       if (seq !== loadSeq) return;
+      searchPending = false;
       searchResults = [];
       searchUnloaded = 0;
       inboxRoot.textContent = "";
@@ -695,7 +697,8 @@
     searchStripRows = [];
     searchStripMeta = { done: false, atDeadline: false };
     renderSidebar(); // restore the nav highlight
-    applyCurrentView();
+    if (listReloading) loadThreads(); // the search came before the list was read
+    else applyCurrentView();
   }
 
   // The "Search results for …" header with a clear (×) button, shown above server-search results.
@@ -798,6 +801,11 @@
 
   // Render server-search results: no client filter, no category tabs, just the header, the list and "Load more".
   function renderSearchView() {
+    if (searchPending) { // whatever redraws the list meanwhile must not say that nothing matches
+      inboxRoot.textContent = "";
+      inboxRoot.appendChild(el("div", "bento-status", "Searching…"));
+      return;
+    }
     filteredThreads = searchResults;
     pageThreads = searchResults; // one growing list: "Load more" adds to it, and there are no pages to turn
     inboxRoot.textContent = "";
@@ -951,7 +959,7 @@
     const refreshHint = "Refresh" + (lastSyncText ? " · " + lastSyncText : "");
     refresh.setAttribute("aria-label", refreshHint);
     refresh.title = refreshHint;
-    if (syncing || listReloading) refresh.classList.add("is-spinning");
+    if (syncing || (listReloading && !searchMode)) refresh.classList.add("is-spinning");
     refresh.appendChild(el("span", "bento-icon", "⟳"));
     refresh.addEventListener("click", function () { refreshBtn.click(); });
     toolbarRefreshEl = refresh; // so setSyncing can spin it and setSyncStatus can retitle it
