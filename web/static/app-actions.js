@@ -26,6 +26,10 @@
     return selection.kind === "folder" && selection.folder === "archived";
   }
 
+  function isTrashView() {
+    return selection.kind === "folder" && selection.folder === "trash";
+  }
+
   // One list with an action applied, for the view on screen. Changed rows are copied, never edited in place:
   // the undo snapshot and the device cache keep the originals. ``labelList`` is what a "labels" change left on them.
   function listAfterAction(verb, ids, list, labelList) {
@@ -38,13 +42,17 @@
     };
     if (verb === "trash") {
       // Trash drops it from every view but Trash.
-      return selection.kind === "folder" && selection.folder === "trash" ? list : without();
+      return isTrashView() ? list : without();
+    }
+    // Archiving a chat takes it out of Trash. Mail stays in Gmail's (a2909).
+    if (verb === "archive" && isTrashView()) {
+      return list.filter(function (t) { return !set.has(t.thread_id) || !bentoIsChatSource(t.source); });
     }
     // Archive (and Messenger's Delete chat / Report spam) drops it from the inbox views; the outbound part
     // of delete/spam is the mirror.
     if (verb === "archive" || verb === "delete" || verb === "spam") return isInboxView() ? without() : list;
-    // "Move to Inbox": the thread leaves the Archived view, symmetric to archive (a2795).
-    if (verb === "unarchive") return isArchivedView() ? without() : list;
+    // "Move to Inbox": the thread leaves the Archived view, symmetric to archive (a2795), and Trash (a2909).
+    if (verb === "unarchive") return isArchivedView() || isTrashView() ? without() : list;
     if (verb === "read" || verb === "unread") return flagged("unread", verb === "unread");
     if (verb === "star" || verb === "unstar") return flagged("starred", verb === "star");
     if (verb === "labels") return flagged("labels", labelList);

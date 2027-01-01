@@ -416,7 +416,8 @@ global.addAvatarPhoto = (av) => av;
 global.labelChipRow = () => global.el("div");
 global.formatDetailDate = () => "";
 global.parseDate = () => null;
-global.isArchivedView = () => false; // the toolbar reads this to decide whether to offer Move to Inbox
+global.isArchivedView = () => false; // the toolbar reads these two to decide whether to offer Move to Inbox
+global.isTrashView = () => false;
 global.allThreads = [];
 global.searchResults = [];
 global.currentThread = { thread_id: "t1", source: "gmail", account: "", messages: [{ source: "gmail" }] };
@@ -911,18 +912,20 @@ test("thread toolbar (Messenger non-e2ee): Report spam is greyed with the encryp
   assert.ok(spams.every((b) => b.disabled), "every greyed Report spam button is disabled");
 });
 
-test("thread toolbar (archived): Move to Inbox shows for Gmail and every chat source, only in the Archived view", () => {
+test("thread toolbar: Move to Inbox shows for Gmail and every chat source, only in the Archived and Trash views", () => {
   const offered = (source) => {
     global.currentThread = { thread_id: source + ":t9", source: source, account: "", messages: [{ source: source }] };
     return !!buttonNamed(messageToolbar(), "Move to Inbox");
   };
   const sources = ["gmail", "slack", "messages", "messenger", "linkedin"];
   assert.deepEqual(sources.map(offered), [false, false, false, false, false]);
-  global.isArchivedView = () => true;
-  try {
-    assert.deepEqual(sources.map(offered), [true, true, true, true, true]);
-  } finally {
-    global.isArchivedView = () => false;
+  for (const view of ["isArchivedView", "isTrashView"]) {
+    global[view] = () => true;
+    try {
+      assert.deepEqual(sources.map(offered), [true, true, true, true, true], view);
+    } finally {
+      global[view] = () => false;
+    }
   }
 });
 

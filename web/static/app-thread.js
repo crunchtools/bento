@@ -1086,9 +1086,9 @@
     // (Messenger, LinkedIn) is greyed with the plugin's own reason rather than offering the picker. The reason
     // is "" for a source that does take labels, so the controls stay live (spec 003 §4.3, S10/D2).
     const orgReason = bentoCapability(threadSource, "label").reason;
-    // "Move to Inbox" (unarchive) shows only in the Archived view, for a source whose unarchive action is not
-    // n/a (every source today), reading the declaration, never a source list (spec 003 §4.3, S10/D2).
-    const canUnarchive = isArchivedView() && bentoCapability(threadSource, "unarchive").tier !== "n/a";
+    // "Move to Inbox" (unarchive) shows only in the Archived and Trash views, for a source whose unarchive action is
+    // not n/a (every source today), reading the declaration, never a source list (spec 003 §4.3, S10/D2).
+    const canUnarchive = (isArchivedView() || isTrashView()) && bentoCapability(threadSource, "unarchive").tier !== "n/a";
     // Secondary actions: inline on wide screens, collapsed into the ⋮ menu on narrow (CSS-driven).
     const secondary = [
       ...(canUnarchive ? [{ icon: "inbox", label: "Move to Inbox", fn: function () {

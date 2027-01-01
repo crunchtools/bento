@@ -413,6 +413,15 @@ test("Move to Inbox puts Gmail's inbox label back on the conversation and checks
   assert.ok(mail[0].labels.includes("^i"));
 });
 
+test("Move to Inbox on a conversation in Trash takes it out of Gmail's Trash as well", async () => {
+  const mail = conversation("^k");
+  const page = gmailPage({ mail, find: () => true });
+  const back = { action: "unarchive", untrash: true, gmail_thread_ids: [T], gmail_messages: { [T]: [M1] } };
+  assert.equal((await page.act(back)).ok, true);
+  assert.ok(mail[0].labels.includes("^i"));
+  assert.ok(mail.every((m) => !m.labels.includes("^k")));
+});
+
 test("a new snooze is set on the last real message, not on an old reminder", async () => {
   const mail = conversation("^i");
   const page = gmailPage({ mail, find: () => true });

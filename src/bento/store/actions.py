@@ -27,7 +27,7 @@ from ._constants import (
     RESERVED_LABEL_PATHS,
     recent_ts,
 )
-from ._rows import _action_retry_backoff, failure_counts, slack_conv_from_permalink
+from ._rows import _CHAT_SOURCES, _action_retry_backoff, failure_counts, slack_conv_from_permalink
 
 #: The error of a try the extension never reported on, and of a Messages mirror probe that clicked nothing.
 _NO_REPORT = "no report from the extension"
@@ -296,7 +296,8 @@ class ActionsMixin(_Base):
         """Apply one action to a thread in Bento at once, log it with an undo snapshot, and
         return a summary for the HTTP layer to queue for the extension. Returns None if the
         action is unknown or the thread has no messages. ``trash`` adds the reserved Trash
-        label and drops the thread from the inbox; it never deletes a message.
+        label and drops the thread from the inbox; it never deletes a message. Archiving or moving a
+        trashed chat to the inbox takes it out of Trash (see ``_refile_trash_locked``).
 
         ``confirm_live`` ARMS one irreversible Messenger mirror -- "Delete chat" or "Report
         spam" -- to run live for this one action even while the global messenger_mirror.dry_run
@@ -400,8 +401,8 @@ class ActionsMixin(_Base):
                     " inbox_changed_at = ? WHERE message_id = ?",
                     [("user:unarchive", now, mid) for mid in message_ids],
                 )
-            if action == "trash":
-                undo["removed_trash"] = self._add_label_to_messages_locked("Trash", message_ids)
+            if action in ("archive", "unarchive", "trash"):
+                self._refile_trash_locked(action, source, message_ids, undo)
             if action == "spam":
                 # Report spam: add the reserved Spam folder label (Gmail ^s) and drop from the inbox,
                 # same shape as trash; the Spam folder then reflects it and the mirror adds ^s in Gmail.
@@ -905,6 +906,41 @@ class ActionsMixin(_Base):
         row = self._conn.execute("SELECT id FROM labels WHERE path = ?", (path,)).fetchone()
         return None if row is None else int(row["id"])
 
+    def _refile_trash_locked(self, action: str, source: str, message_ids: list[str], undo: dict[str, Any]) -> None:
+        """Move a conversation into Trash (``trash``) or out of it (``archive``, ``unarchive``), noting in
+        ``undo["in_trash"]`` which messages were there. In a chat Trash is Bento's own and holds the whole
+        conversation, so both take it out: one message left there kept an archived chat out of Archived (a2909). Gmail
+        has its own Trash, message by message: archiving leaves that alone, and only a conversation with nothing left
+        outside it comes back whole. The caller holds the lock."""
+        if action == "trash":
+            added = set(self._add_label_to_messages_locked("Trash", message_ids))
+            undo["in_trash"] = {mid: int(mid not in added) for mid in message_ids}
+            return
+        label_id = self._label_id_locked("Trash")
+        trashed = {
+            str(row["message_id"])
+            for row in self._conn.execute(
+                "SELECT message_id FROM message_labels WHERE label_id = ?"
+                " AND message_id IN (SELECT value FROM json_each(?))",
+                (label_id, json.dumps(message_ids)),
+            )
+        }
+        whole = action == "unarchive" and len(trashed) == len(message_ids)
+        if trashed and (source in _CHAT_SOURCES or whole):
+            self._remove_label_from_messages_locked("Trash", sorted(trashed))
+            undo["in_trash"] = {mid: int(mid in trashed) for mid in message_ids}
+
+    def _untrash_returned_chats_locked(self) -> None:
+        """Take every chat that is in the inbox out of Trash, so a new message in a chat deleted earlier brings the
+        whole conversation back to one place (a2909). Not Gmail, which files each message itself. The caller holds
+        the lock."""
+        self._conn.execute(
+            "DELETE FROM message_labels WHERE label_id = ? AND EXISTS (SELECT 1 FROM messages m"
+            " JOIN messages shown ON shown.thread_id = m.thread_id AND shown.in_inbox = 1"
+            " WHERE m.message_id = message_labels.message_id AND m.source IN (SELECT value FROM json_each(?)))",
+            (self._label_id_locked("Trash"), json.dumps(sorted(_CHAT_SOURCES))),
+        )
+
     def _add_label_to_messages_locked(self, path: str, message_ids: list[str]) -> list[str]:
         """Add the label at ``path`` to each message that lacks it; return the ids that
         actually gained it (so a rollback removes only those). The caller holds the lock."""
@@ -1003,6 +1039,8 @@ class ActionsMixin(_Base):
                 # Only when the mirror is enabled; the dry_run flag rides along so the extension decides.
                 "remove_labels": sorted((undo.get("removed_action_labels") or {}).keys()) if mirror_enabled else [],
                 "remove_labels_dry_run": mirror_dry_run,
+                # Moved to the inbox from Trash: Gmail has to take it out of its own Trash too (a2909).
+                "untrash": str(r["action"]) == "unarchive" and any((undo.get("in_trash") or {}).values()),
             }
             if entry["action"] == "relabel":
                 add_labels = sorted(undo.get("added_labels") or {})
@@ -1701,7 +1739,15 @@ class ActionsMixin(_Base):
         # Restore the Slack Bento-local archive stamp a rolled-back archive had set.
         for mid, val in (undo.get("archived_at") or {}).items():
             self._conn.execute("UPDATE messages SET archived_at = ? WHERE message_id = ?", (str(val), mid))
-        # Reserved folder labels a trash/spam had added (Trash, Spam) come back off on rollback.
+        trash_id = self._label_id_locked("Trash")
+        for mid, val in (undo.get("in_trash") or {}).items():
+            self._conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)"
+                if val
+                else "DELETE FROM message_labels WHERE message_id = ? AND label_id = ?",
+                (mid, trash_id),
+            )
+        # Reserved folder labels a spam report (or a trash stored before ``in_trash``) had added come back off.
         self._delete_removed_labels_locked(undo, (("Trash", "removed_trash"), ("Spam", "removed_spam")))
         star_id = self._label_id_locked("Starred")
         if star_id is not None:

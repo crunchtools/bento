@@ -145,9 +145,12 @@ Pass when: each change shows in Bento at once and in the platform within seconds
 **B3: Archive/unarchive (write)**
 
 1. Archive a one-to-one conversation and a group conversation in Bento, then bring each back from Archived.
+2. Delete a conversation in Bento, open it under Trash and press Move to Inbox; delete it
+   again and have the test contact send into it.
 
 Pass when: it leaves the inbox for Archived and returns in Bento, and the same
-change shows in the platform.
+change shows in the platform. Both ways back from Trash leave nothing in Trash, and
+the new message arrives unread in the inbox.
 
 **B4: Label/unlabel (write)**
 

@@ -18,6 +18,7 @@ from ._constants import (
     _ANY_AGE_IN_INBOX,
     _CHAT_PREVIEW_HIDDEN,
     _CHAT_SELF_ROW,
+    _GMAIL_UNSOURCED,
     _IN_INBOX,
     _LATEST_ROW,
     _NOT_REQUEST,
@@ -744,6 +745,8 @@ class InboxMixin(_Base):
                 (*strip_paths, account, source, now),
             )
             self._conn.execute("DELETE FROM _inbox_truth")
+            if archive_is_local:
+                self._untrash_returned_chats_locked()
         return (added, removed)
 
     def restore_inbox_from_view(
@@ -1075,7 +1078,7 @@ class InboxMixin(_Base):
         window, which a LinkedIn conversation in the inbox is let off), or ``accounts`` to list
         only threads belonging to one of those accounts (the
         per-account and All-inboxes views). A snoozed thread is left out of the inbox until it is
-        due. ``view`` "archived" lists threads out of the inbox that are not in Trash, Spam or
+        due. ``view`` "archived" lists threads out of the inbox that are not (wholly, for mail) in Trash, Spam or
         Snoozed: what was archived, on any platform. An empty ``accounts`` list yields nothing."""
         if accounts is not None and not accounts:
             return []
@@ -1106,11 +1109,17 @@ class InboxMixin(_Base):
             # Judge Trash/Spam by the thread's REAL messages, never a Messenger 'messenger:L…' summary row: a
             # stale reserved-folder label on the L row (an L row is a list preview, not a message) otherwise
             # hid the whole conversation from Archived AND Trash, stranding it (a2795, Prime live-QE).
+            # Gmail files each message by itself, so mail with a message outside both is archived, whatever became of
+            # the others (a2909); a row still waiting for its source says nothing.
             clauses += (
-                " AND m.thread_id NOT IN (SELECT c.thread_id FROM messages c"
+                " AND (m.thread_id NOT IN (SELECT c.thread_id FROM messages c"  # noqa: S608 -- fixed fragments
                 " JOIN message_labels ml ON ml.message_id = c.message_id"
                 " JOIN labels l ON l.id = ml.label_id"
                 " WHERE l.path IN ('Trash', 'Spam') AND c.message_id NOT LIKE 'messenger:L%')"
+                " OR (m.source = 'gmail' AND EXISTS (SELECT 1 FROM messages c WHERE c.thread_id = m.thread_id"
+                f" AND NOT ({_GMAIL_UNSOURCED.format(p='c.')}) AND NOT EXISTS (SELECT 1 FROM message_labels ml"
+                " JOIN labels l ON l.id = ml.label_id"
+                " WHERE ml.message_id = c.message_id AND l.path IN ('Trash', 'Spam')))))"
             )
         if view == "spam":
             # The Spam folder: anything with the reserved Spam label on a REAL message (never a Messenger

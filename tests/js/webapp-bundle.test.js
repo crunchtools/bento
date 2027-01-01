@@ -163,3 +163,17 @@ test("Delete on a LinkedIn chat from the list asks first and sends LinkedIn's De
   assert.deepEqual([seen.acted.at(-1), seen.asked.length], [["trash", ["gmail:1"], false], 1]);
   assert.match(seen.toasts.at(-1), /one at a time/);
 });
+
+test("Trash: Move to Inbox takes any row out of the list, Archive only a chat's", () => {
+  const source = fs.readFileSync(path.join(STATIC_DIR, "app-actions.js"), "utf8");
+  const code = source.slice(source.indexOf("  function isInboxView"), source.indexOf("  // Mirror an applied action"));
+  const ctx = vm.createContext({
+    selection: { kind: "folder", folder: "trash" }, bentoIsChatSource: (name) => name !== "gmail",
+    rows: [{ thread_id: "gmail:1", source: "gmail" }, { thread_id: "slack:D1", source: "slack" }],
+  });
+  const left = (verb) => vm.runInContext(
+    code + `listAfterAction("${verb}", ["gmail:1", "slack:D1"], rows).map((t) => t.thread_id).join()`, ctx);
+  assert.equal(left("unarchive"), "");
+  assert.equal(left("archive"), "gmail:1"); // Gmail keeps its own Trash
+  assert.equal(left("trash"), "gmail:1,slack:D1");
+});

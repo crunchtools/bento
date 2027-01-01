@@ -581,7 +581,10 @@ class MessagesMixin(_Base):
                 # so it never surfaces the thread, or old notes would flood the inbox (a2819). The list's rough
                 # time can't tell a note repeated word for word from the same one, so that surfaces once.
                 surfaces = self_msg and (
-                    row_kind != "M" if existing is None else row_kind == "L" and snippet != str(existing["snippet"])
+                    row_kind != "M"
+                    if existing is None
+                    else (row_kind == "L" and snippet != str(existing["snippet"]))
+                    or (message.source == "slack" and self._late_self_note_locked(message_id, existing, ts_utc))
                 )
                 # Inbox membership is otherwise NEVER inferred from a scrape's view. Gmail updates the
                 # URL hash before the rendered list catches up, so a system-folder / All-Mail / label
@@ -810,7 +813,27 @@ class MessagesMixin(_Base):
             if any(tid.startswith(("slack:C", "slack:G")) for tid in threads):
                 self._fold_split_slack_groups_locked()
             self._wake_snoozes_locked(threads)
+            self._untrash_returned_chats_locked()
         return stored, threads, new_count
+
+    def _late_self_note_locked(self, message_id: str, existing: sqlite3.Row, ts_utc: str) -> bool:
+        """Whether a stored Slack message, only now known to be Scott's note to himself, is still news. Slack's page
+        can hand a line over before it knows who wrote it or to whom, so it is stored like any sent line: read, and
+        out of the inbox. The read that names him must surface it as a new one (a2909), but only the conversation's
+        newest line, and not one he has read, archived or deleted since. The caller holds the lock."""
+        if int(existing["in_inbox"]) or is_self_addressed(
+            "slack", str(existing["from_address"]), "", str(existing["to_line"])
+        ):
+            return False
+        thread_id = str(existing["thread_id"])
+        settled = self._conn.execute(
+            "SELECT 1 FROM messages WHERE thread_id = ?1 AND message_id <> ?2 AND ts_utc > ?3"
+            " UNION ALL SELECT 1 FROM messages WHERE thread_id = ?1 AND archived_at >= ?3"
+            " UNION ALL SELECT 1 FROM actions WHERE thread_id = ?1 AND created_at >= ?3 AND state <> 'undone'"
+            " AND action IN ('read', 'archive', 'trash') LIMIT 1",
+            (thread_id, message_id, ts_utc),
+        ).fetchone()
+        return bool(ts_utc) and settled is None
 
     def _read_marks_to_keep_locked(self) -> set[str]:
         """The threads whose read mark in Bento outranks what a site shows: those just marked (see

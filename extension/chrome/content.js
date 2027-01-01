@@ -1470,6 +1470,7 @@ var BENTO_ACTION_LABELS = {
   function actionSpec(a) {
     var labelOnly = a.action === "relabel" || a.action === "delabel";
     var base = ACTION_LABELS[a.action] || (labelOnly ? { add: [], remove: [] } : null);
+    if (a.untrash) base = { add: base.add, remove: base.remove.concat("^k") }; // Move to Inbox, from Trash
     var removeLabels = Array.isArray(a.remove_labels) ? a.remove_labels : [];
     var live = a.remove_labels_dry_run === false;
     return {
