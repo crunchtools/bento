@@ -1176,7 +1176,7 @@ test("a file is stored under its name with its size, and its Download button is 
   const [text, file] = JSON.parse(JSON.stringify(page.batches.filter((m) => m.source_message_id[0] === "M")));
   assert.equal(text.files, undefined);
   assert.equal(file.body_text, "[File: plan, v2.txt]");
-  assert.deepEqual(file.files, [{ id: file.source_message_id + "_0", name: "plan, v2.txt", mime: "", size: 53 }]);
+  assert.deepEqual(file.files, [{ id: file.source_message_id + "_0", name: "plan, v2.txt", mime: "", size: 53, url: "file1#0" }]);
   assert.equal(Math.floor(file.ts) - Math.floor(text.ts), 120); // its own time, not that of the text above it
 });
 

@@ -100,6 +100,9 @@ The run stays inside these limits:
   owner can form from his own accounts (and Brian on LinkedIn); if the platform
   can't form one, it runs in the self-conversation. B9's phrase is picked by the
   runner from an old message of the owner's, found in the platform, not in Bento.
+  If the conversation holding it includes anyone but the owner (and Brian on
+  LinkedIn), the search and open use that message and B9's reply goes to the
+  self-conversation instead.
   The only allowed BLOCKED is a tool that can't reach a page; report it to Prime
   at once, and Prime clears it before the run goes on.
 - It works in its own tabs, not ones the owner is using. Google Messages allows

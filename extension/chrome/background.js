@@ -187,10 +187,13 @@ const EMAIL_AVATARS_REPORT_PATH = "/api/avatars/email-report";
 const SLACK_FILES_PATH = "/api/slack-files";
 const SLACK_FILE_TIMEOUT_MS = 30000;
 const FILE_TRIES = 3; // for one file, for as long as the worker lives
-const LOST_FILES_KEY = "bentoFilesLost"; // LinkedIn's and Messenger's, in storage.session, as the worker may be stopped between tries
+const LOST_FILES_KEY = "bentoFilesLost"; // all but Slack's, in storage.session, as the worker may be stopped between tries
 const SLACK_FILE_MAX_BYTES = 8 * 1024 * 1024; // the server keeps no larger one
 const TAB_FILE_TIMEOUT_MS = 40000; // the LinkedIn tab gives up at 30 s
 const TAB_FILE_ASK = { linkedin: "BENTO_LI_FILE", messenger: "BENTO_MSGR_FILE" };
+const MESSAGES_FILE_WAIT_MS = 20000; // from pressing Google Messages' own Download button to having the file
+const MESSAGES_FILE_HOLD_MS = 8000; // how long its tab waits for its files; the history walk gives a batch 10 s
+const LOST_FILES_MAX = 100; // how many wait to be tried again, the newest
 // After a 429 or an empty run (fetches attempted, nothing came back), pause the backfill this long
 // so we never hammer Gmail under pushback. storage.session survives worker suspension.
 const BODIES_BACKOFF_MS = 30 * 60 * 1000;
@@ -2705,8 +2708,8 @@ function requestScrape(manual) {
 // Fetch the contents of the files Bento asked for (``wanted``, their ids) out of a batch it has just stored, and hand
 // them over. Slack's only the worker can: files.slack.com lets no page read it, and takes the signed-in session's cookie.
 // LinkedIn's the tab the batch came from fetches, being on the site they are on, and Messenger's that tab already holds,
-// decrypted. One at a time. The address comes from
-// the site's own data and no other site is ever asked; the log has counts only.
+// decrypted. Google Messages' are taken from the page as its own Download button hands them over (a2993). One at a time.
+// The address comes from the site's own data and no other site is ever asked; the log has counts only.
 let fileLine = Promise.resolve();
 const fileTries = new Map(); // file id -> how often it has failed
 function fetchFiles(source, rows, wanted, tabId) {
@@ -2720,28 +2723,30 @@ function fetchFiles(source, rows, wanted, tabId) {
       try {
         const res = await bentoFetch(SLACK_FILES_PATH, { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ source: source, message: file.message, id: file.id,
-            data: await (source in TAB_FILE_ASK ? tabFileContents(source, tabId, file) : slackFileContents(file)) }) });
+            data: await (source === "messages" ? messagesFileContents(tabId, file)
+              : source in TAB_FILE_ASK ? tabFileContents(source, tabId, file) : slackFileContents(file)) }) });
         if (!res.ok || !(await res.json()).stored) throw new Error("Bento didn't keep it");
         stored += 1;
       } catch (err) {
-        const tries = Math.max(fileTries.get(file.id) || 0, file.tries || 0) + 1;
+        const tries = Math.max(fileTries.get(file.id) || 0, file.tries || 0) + (err.unpressed ? 0 : 1);
         fileTries.set(file.id, tries);
         if (tries < FILE_TRIES) failed.push({ id: file.id, message: file.message, url: file.url, mime: file.mime, tries: tries, source: source, tab: tabId });
         console.warn("Bento: a " + source + " file could not be fetched", err);
       }
     }
     workerDiag(source + "-files", { asked: files.length, stored: stored });
-    if (!(source in TAB_FILE_ASK)) return;
+    if (source === "slack") return;
     // The tab sends a message once, so nothing else would ask for these again: they wait for the next alarm (a2926).
     const { [LOST_FILES_KEY]: lost = [] } = await chrome.storage.session.get(LOST_FILES_KEY);
-    const waiting = lost.filter((l) => !files.some((f) => f.id === l.id)).concat(failed);
+    const waiting = lost.filter((l) => !files.some((f) => f.id === l.id)).concat(failed).slice(-LOST_FILES_MAX);
     if (lost.length || waiting.length) await chrome.storage.session.set({ [LOST_FILES_KEY]: waiting });
   }).catch((err) => console.warn("Bento: the files to try again were not kept", err));
   return fileLine;
 }
 
 // Try again for the files that couldn't be fetched. Any LinkedIn tab will do for LinkedIn's: with none to ask they wait,
-// and it doesn't count as a try. Only the tab that named a Messenger file holds it.
+// and it doesn't count as a try; nor does a Google Messages one whose conversation isn't on screen. Only the tab that
+// named a Messenger file holds it.
 async function retryLostFiles() {
   const { [LOST_FILES_KEY]: lost = [] } = await chrome.storage.session.get(LOST_FILES_KEY);
   const again = (source, files, tabId) =>
@@ -2750,6 +2755,76 @@ async function retryLostFiles() {
   const linkedin = lost.filter((f) => f.source === "linkedin");
   const found = linkedin.length ? await findLinkedinTab() : null;
   if (found) await again("linkedin", linkedin, found.tab.id);
+  const texted = lost.filter((f) => f.source === "messages");
+  const { id } = texted.length ? await findMessagesTab() : {};
+  if (id !== undefined) await again("messages", texted, id);
+}
+
+// Runs in the Google Messages page's own world: press a file's Download button and take the file before the browser
+// gets it. The page decrypts the file and posts it, {code, paramNames, values: [Blob, name]}, to a hidden frame that
+// does the saving. That one message is kept back, so nothing is saved and no dialog shows. ``address`` is "<message
+// id>#<the file's place on it>". Resolves {data} in base64, or {why}, ``unpressed`` when nothing was pressed, as when
+// the message isn't on screen. A press that handed over nothing may have saved the file some other way, so after one
+// the page's button is left alone until the page is loaded again.
+function takeMessagesFile(address, waitMs, maxBytes) {
+  const [, id, place] = address.match(/^(.+)#(\d+)$/) || [];
+  const idOf = (el) => el.getAttribute("msg-id") || el.getAttribute("data-e2e-message-id");
+  const bubble = [...document.querySelectorAll("mws-message-wrapper")]
+    .find((w) => (idOf(w) || idOf(w.querySelector("[data-e2e-message-id]") || w)) === id);
+  const file = bubble && bubble.querySelectorAll("mws-file-download[data-e2e-file]")[place];
+  const button = file && file.querySelector("button.download-button");
+  if (!button) return { why: "not drawn", unpressed: true };
+  if (window.bentoFileMissed) return { why: "an earlier file never came", unpressed: true };
+  const name = file.querySelector(".filename").textContent.replace(/\s+/g, " ").trim();
+  return new Promise((resolve) => {
+    const post = MessagePort.prototype.postMessage;
+    let pressedHimself = false; // his own download of another file is let through
+    let late = false;
+    const letGo = () => {
+      if (MessagePort.prototype.postMessage === hold) MessagePort.prototype.postMessage = post;
+      window.removeEventListener("click", onClick, true);
+      clearTimeout(timer);
+    };
+    const onClick = (e) => {
+      if (!e.isTrusted) return;
+      pressedHimself = true;
+      if (late) letGo();
+    };
+    function hold(message) {
+      const values = (message && Array.isArray(message.values) && message.values) || [];
+      const blob = values.find((value) => value instanceof Blob);
+      const named = values.some((value) => typeof value === "string" && value.replace(/\s+/g, " ").trim() === name);
+      if (!blob || (pressedHimself && !named)) return post.apply(this, arguments);
+      letGo();
+      window.bentoFileMissed = false;
+      if (blob.size > maxBytes) { resolve({ why: "too big" }); return undefined; }
+      const reader = new FileReader();
+      reader.onload = () => resolve({ data: String(reader.result).split(",")[1] || "" });
+      reader.onerror = () => resolve({ why: "unreadable" });
+      reader.readAsDataURL(blob);
+      return undefined;
+    }
+    // One that comes later still is kept back too, for a while, or until he presses something himself.
+    let timer = setTimeout(() => {
+      late = window.bentoFileMissed = true;
+      resolve({ why: "the page handed over nothing" });
+      timer = setTimeout(letGo, 6 * waitMs);
+    }, waitMs);
+    MessagePort.prototype.postMessage = hold;
+    window.addEventListener("click", onClick, true);
+    button.click();
+  });
+}
+
+// One Google Messages file's contents in base64, out of the page in ``tabId``.
+async function messagesFileContents(tabId, file) {
+  const frames = await within(TAB_FILE_TIMEOUT_MS, null, (done) => {
+    chrome.scripting.executeScript({ target: { tabId: tabId }, world: "MAIN", injectImmediately: true, func: takeMessagesFile,
+      args: [file.url, MESSAGES_FILE_WAIT_MS, SLACK_FILE_MAX_BYTES] }, (ran) => done(chrome.runtime.lastError ? null : ran));
+  });
+  const { data, why, unpressed } = (frames && frames[0] && frames[0].result) || { why: "no answer from the messages tab" };
+  if (data) return data;
+  throw Object.assign(new Error(why || "the file was empty"), { unpressed: !!unpressed });
 }
 
 // One LinkedIn or Messenger file's contents in base64, from the tab. A tab that closed or never answers doesn't hold up
@@ -2812,8 +2887,14 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       const newRows =
         result && typeof result.new === "number" ? result.new : 0;
       // Quiet feedback for automatic syncs: flash the count on the badge.
-      sendResponse({ ok: true, stored: stored });
-      fetchFiles(payload.source, payload.messages, (result && result.files_wanted) || [], sender.tab && sender.tab.id);
+      const wanted = (result && result.files_wanted) || [];
+      const fetched = fetchFiles(payload.source, payload.messages, wanted, sender.tab && sender.tab.id);
+      // Google Messages has a file only while its conversation is open, and the history walk moves on at this answer.
+      if (payload.source === "messages" && wanted.length) {
+        within(MESSAGES_FILE_HOLD_MS, undefined, (done) => fetched.then(done)).then(() => sendResponse({ ok: true, stored: stored }));
+      } else {
+        sendResponse({ ok: true, stored: stored });
+      }
       showBadge(String(stored), BADGE_OK_COLOR);
       setTimeout(function () {
         chrome.action.setBadgeText({ text: "" });

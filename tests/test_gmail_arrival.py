@@ -99,15 +99,17 @@ def test_mail_bento_had_not_seen_yet_goes_with_the_rest(store: Store) -> None:
     assert _in_inbox(store) == set()
 
 
-def test_mail_that_came_between_the_press_and_the_change_goes_with_the_rest(store: Store) -> None:
+@pytest.mark.parametrize("action", ["trash", "spam"])
+def test_mail_that_came_between_the_press_and_the_change_goes_with_the_rest(store: Store, action: str) -> None:
+    # Not with an archive, which new mail cancels: tests/test_archive_overtaken.py (a2987).
     old, between = _filed(-3600), _filed(2)
     _arrives(store, old)
     _gmail_lists(store, old)
-    archive = _press(store, "archive")
+    removal = _press(store, action)
     _arrives(store, between)
     _gmail_lists(store, old, between)
-    assert _in_inbox(store) == set()  # the archive is still to go out, and will take it
-    _lands(store, archive, old, between)
+    assert _in_inbox(store) == set()  # the change is still to go out, and will take it
+    _lands(store, removal, old, between)
     _gmail_lists(store, old, between)
     assert _in_inbox(store) == set()
 

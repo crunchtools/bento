@@ -12,8 +12,10 @@ read from the web client's local storage for those calls and stays in the tab's
 memory. No cookie or token is ever sent to Bento, stored or logged; Bento gets
 only message fields (sender, subject, snippet, date, body text, and ids) and the
 files on a Slack or LinkedIn message, which the extension fetches from
-files.slack.com or, in the LinkedIn tab, from LinkedIn. What
-it changes through Slack's API is limited in code to closing or reopening a DM,
+files.slack.com or, in the LinkedIn tab, from LinkedIn. A file on a Google
+Messages text is taken from the page by pressing its own Download button and
+keeping the file back from the browser, so nothing is saved to your computer.
+What it changes through Slack's API is limited in code to closing or reopening a DM,
 marking one read or unread, and adding or removing your own reaction.
 
 ## Sync happens on its own

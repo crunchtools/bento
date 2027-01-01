@@ -892,6 +892,8 @@ class MessagesMixin(_Base):
             if any(tid.startswith(("slack:C", "slack:G")) for tid in threads):
                 self._fold_split_slack_groups_locked()
             self._wake_snoozes_locked(threads)
+            # A note to himself is in the inbox from here on, before any inbox read (see ``surfaces``).
+            self._cancel_overtaken_archives_locked(self._chats_back_before_archive_locked(), received_at)
             self._untrash_returned_chats_locked()
             if search_query and search_hit_ids:
                 self._record_search_hits_locked(search_query, search_hit_ids)

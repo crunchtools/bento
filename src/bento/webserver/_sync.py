@@ -277,9 +277,11 @@ class SyncMixin(_Base):
         # as a hit for it so the phrase lists even when Bento holds only the preview of a deep-body match
         # (a2966). The phrase is Scott's own search text, kept off the server log like the rest of the query.
         search_query = _str_field(payload, "search_query") if view == "search" else ""
+        began = datetime.now(UTC).isoformat()
         stored, threads, new_rows = self._store.upsert_messages(
             account, messages, reason=reason, search_query=search_query
         )
+        self._wake_for_moves_back(began)
         self._store.drop_downloaded_stand_ins(threads, payload.get("undownloaded"))
         # Drop the folded view label: an older extension appends the current view's label to every
         # row, which a stale render makes wrong. Keep only the per-row chips Gmail actually drew.
@@ -421,6 +423,12 @@ class SyncMixin(_Base):
         if back or out:
             log.info("linkedin places %s: %d back in the inbox, %d put away", account, back, out)
 
+    def _wake_for_moves_back(self, began: str) -> None:
+        """Have the extension act at once on a move back to the inbox that a read begun at ``began`` queued: until
+        then the source may hold the new message in its archive, and the next look at the queue is minutes away."""
+        if self._store.moves_back_since(began):
+            self._sync.poke_in(0.0)
+
     def _inbox_truth(self, origin: str | None, body: bytes) -> Response:  # noqa: C901, PLR0911 -- one endpoint fans out to several authoritative shapes (Gmail/Slack id truth, messenger inbox sweep, messenger requests reconcile), each an early return
         """Authoritative inbox membership from a COMPLETE #search/in:inbox page-through. The sweep
         confirms the rendered search really is in:inbox, pages to the window edge, and posts every
@@ -493,9 +501,11 @@ class SyncMixin(_Base):
         # Gmail's own Inbox-FOLDER (fd) listing is the authoritative label index, so a thread it lists is in
         # the inbox however old it is: let a folder-view ADD ignore the age floor (removal stays floored). A
         # rendered #inbox/#category view keeps the floor -- a stale render must not drag old mail in (a2876).
+        began = datetime.now(UTC).isoformat()
         added, removed = self._store.set_inbox_truth(
             account, source, seen, floor=floor, remove=removals, unfloored_adds=folder_view
         )
+        self._wake_for_moves_back(began)
         if removals and placement.repush_unapplied:
             # A complete inbox still listing what Scott archived or trashed means Gmail dropped it.
             repushed, restored = self._store.repush_unapplied(account, seen, floor)

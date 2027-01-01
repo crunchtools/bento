@@ -2117,7 +2117,7 @@ function tabWorker(tabs, { stays, clicked, silent, turnedTo, whoami } = {}) {
   });
   log.updates.length = 0;
   log.reloads.length = 0;
-  return { worker: context, log, alarm: (name = "bento-periodic-sync") => alarm({ name }), update: () => installed({ reason: "update" }),
+  return { worker: context, log, hear: (...told) => heard.forEach((fn) => fn(...told)), alarm: (name = "bento-periodic-sync") => alarm({ name }), update: () => installed({ reason: "update" }),
     ready: (tab) => heard.forEach((fn) => fn({ type: "BENTO_PAGE_READY" }, { tab: { url: TAB_URLS[tab.on], ...tab } }, noop)) };
 }
 
@@ -3185,6 +3185,116 @@ test("Messenger files: only the tab that holds one is asked, and asked again whe
   for (let n = 0; n < 3; n++) { alarm(); await settle(); }
   assert.deepEqual(asked, Array(2).fill([7, { url: "blob:a", mime: "text/plain" }]));
   assert.deepEqual(stored, [{ source: "messenger", message: "M42_a", id: "M42_a_0", data: "aGk=" }]);
+});
+
+// A Google Messages conversation with one file, as the live page had it on 2027-01-01 (a2993), with a made-up name and
+// contents: pressing the file's button has the page post it to the hidden frame that saves it, in this message's shape.
+const TEXTED_FILE = `<mws-message-wrapper msg-id="m-1" is-outgoing="false"><mws-file-message-part><mws-file-download data-e2e-file="">
+<div class="file-info"><div class="filename">plan, v2.txt</div><div class="file-size">9 B</div></div>
+<button mat-icon-button="" class="mdc-icon-button mat-mdc-icon-button download-button" aria-label="Download file attachment"></button>`;
+const handOver = (name, words, type = "application/txt") => ({ code: "(the frame's own)", paramNames: ["blob", "filename"], values: [new Blob([words], { type }), name] });
+function textedFilePage() {
+  const worker = loadWorker([], {});
+  const page = { worker, presses: 0, saved: [], timers: [], clicks: [] };
+  class MessagePort { postMessage(message) { page.saved.push(message.values ? message.values[1] : message); } }
+  page.untouched = MessagePort.prototype.postMessage;
+  page.port = new MessagePort();
+  const has = (part) => assert.ok(TEXTED_FILE.includes(part), part);
+  const pick = (found) => (sel) => { assert.ok(sel in found, sel); return found[sel]; };
+  ["<mws-message-wrapper", '<mws-file-download data-e2e-file=""', "<button", 'download-button"', 'class="filename"'].forEach(has);
+  const button = { click: () => { page.presses += 1; if (page.onPress) page.onPress(); } };
+  const file = { querySelector: pick({ "button.download-button": button, ".filename": { textContent: TEXTED_FILE.match(/class="filename">([^<]*)</)[1] } }) };
+  const bubble = { getAttribute: (n) => (n === "msg-id" ? TEXTED_FILE.match(/msg-id="([^"]*)"/)[1] : null), querySelectorAll: pick({ "mws-file-download[data-e2e-file]": [file] }) };
+  Object.assign(worker, { MessagePort, Blob, window: worker, document: { querySelectorAll: pick({ "mws-message-wrapper": [bubble] }) },
+    FileReader: class { readAsDataURL(blob) { blob.arrayBuffer().then((b) => { this.result = "data:" + blob.type + ";base64," + Buffer.from(b).toString("base64"); this.onload(); }); } },
+    addEventListener: (_type, fn) => page.clicks.push(fn), removeEventListener: (_type, fn) => { page.clicks = page.clicks.filter((f) => f !== fn); },
+    setTimeout: (fn, ms) => { page.timers.push({ fn, ms }); return page.timers.at(-1); }, clearTimeout: (timer) => { page.timers = page.timers.filter((t) => t !== timer); } });
+  page.pressesHimself = () => page.clicks.forEach((fn) => fn({ isTrusted: true }));
+  page.waitOver = () => page.timers.shift().fn();
+  page.take = async (address = "m-1#0", most = 100) => plain(await worker.takeMessagesFile(address, 20000, most));
+  page.clean = () => MessagePort.prototype.postMessage === page.untouched && !page.clicks.length && !page.timers.length;
+  return page;
+}
+
+test("Google Messages files: the file is taken as the page hands it over, and the browser never gets it (a2993)", async () => {
+  const page = textedFilePage();
+  page.onPress = () => { page.port.postMessage("something else"); page.port.postMessage(handOver("plan, v2.txt", "Line one\n")); };
+  assert.deepEqual(await page.take(), { data: Buffer.from("Line one\n").toString("base64") });
+  assert.deepEqual([page.presses, page.saved, page.clean()], [1, ["something else"], true]);
+  page.port.postMessage(handOver("plan, v2.txt", "Line one\n")); // his own press afterwards saves it as ever
+  assert.deepEqual(page.saved, ["something else", "plan, v2.txt"]);
+  assert.deepEqual([await page.take("m-1#0", 3), page.clean()], [{ why: "too big" }, true]);
+  for (const gone of ["m-2#0", "m-1#1", "m-1"]) assert.deepEqual(await page.take(gone), { why: "not drawn", unpressed: true });
+  assert.equal(page.presses, 2);
+});
+
+test("Google Messages files: a download of his own, while Bento waits for its file, goes through (a2993)", async () => {
+  const page = textedFilePage();
+  const taken = page.take();
+  page.pressesHimself();
+  page.port.postMessage(handOver("holiday.pdf", "his"));
+  page.port.postMessage(handOver("plan, v2.txt", "mine"));
+  assert.deepEqual([await taken, page.saved, page.clean()], [{ data: Buffer.from("mine").toString("base64") }, ["holiday.pdf"], true]);
+});
+
+test("Google Messages files: after a press that gave nothing no other is made, and a late file is still kept back (a2993)", async () => {
+  for (const himself of [false, true]) {
+    const page = textedFilePage();
+    const taken = page.take();
+    page.waitOver();
+    assert.deepEqual(await taken, { why: "the page handed over nothing" });
+    assert.deepEqual([await page.take(), page.presses], [{ why: "an earlier file never came", unpressed: true }, 1]);
+    if (himself) page.pressesHimself();
+    page.port.postMessage(handOver("plan, v2.txt", "late"));
+    assert.deepEqual([page.saved, page.clean()], [himself ? ["plan, v2.txt"] : [], true]);
+  }
+});
+
+// A worker with a Google Messages tab whose page answers the taking of a file with ``answers`` in turn, the last for good.
+function textedFilesWorker(answers) {
+  const { worker, alarm, hear } = tabWorker([{ id: 5, on: "messages" }]);
+  const log = { worker, alarm, hear, asked: [], stored: [] };
+  const script = worker.chrome.scripting.executeScript;
+  worker.chrome.scripting.executeScript = (what, cb) => {
+    if (what.func !== worker.takeMessagesFile) return script(what, cb);
+    log.asked.push([what.target.tabId, what.world, what.args[0]]);
+    return Promise.resolve(answers[Math.min(log.asked.length, answers.length) - 1]).then((result) => cb([{ result }]));
+  };
+  const fetchNow = worker.bentoFetch;
+  worker.bentoFetch = async (path, opts) => {
+    if (path === "/api/ingest") return { status: 200, ok: true, json: async () => ({ stored: 1, new: 0, files_wanted: ["Ma_1_0"] }) };
+    if (path !== "/api/slack-files") return fetchNow(path, opts);
+    log.stored.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({ stored: true }) };
+  };
+  return log;
+}
+const TEXTED = [{ source_message_id: "Ma_1", files: [{ id: "Ma_1_0", name: "plan, v2.txt", mime: "", size: 9, url: "m-1#0" }] }];
+const TEXTED_STORED = [{ source: "messages", message: "Ma_1", id: "Ma_1_0", data: "aGk=" }];
+
+test("Google Messages files: one that isn't on screen waits for its conversation, and a failing one is given up on (a2993)", async () => {
+  const away = { why: "not drawn", unpressed: true };
+  const log = textedFilesWorker([away, away, away, away, { data: "aGk=" }]);
+  await log.worker.fetchFiles("messages", TEXTED, ["Ma_1_0"], 5);
+  for (let n = 0; n < 6; n++) { log.alarm(); await settle(); }
+  assert.deepEqual(log.asked, Array(5).fill([5, "MAIN", "m-1#0"])); // and no more once Bento has it
+  assert.deepEqual(log.stored, TEXTED_STORED);
+  const never = textedFilesWorker([{ why: "unreadable" }]);
+  await never.worker.fetchFiles("messages", TEXTED, ["Ma_1_0"], 5);
+  for (let n = 0; n < 5; n++) { never.alarm(); await settle(); }
+  assert.deepEqual([never.asked.length, never.stored], [3, []]);
+});
+
+test("Google Messages files: its tab is answered once its files are in, so the walk stays till then (a2993)", async () => {
+  let give;
+  const log = textedFilesWorker([new Promise((resolve) => { give = resolve; })]);
+  const replies = [];
+  log.hear({ type: "BENTO_BATCH", source: "messages", account: "messages", messages: TEXTED }, { tab: { id: 5 } }, (r) => replies.push([plain(r), log.stored.length]));
+  await settle();
+  assert.deepEqual([log.asked.length, replies], [1, []]);
+  give({ data: "aGk=" });
+  await settle();
+  assert.deepEqual([replies, log.stored], [[[{ ok: true, stored: 1 }, 1]], TEXTED_STORED]);
 });
 
 test("a search of a service whose one tab is asleep says so, and never that it isn't open (a2943)", async () => {

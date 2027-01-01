@@ -1165,7 +1165,8 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
     return said ? said[1].trim() : "";
   }
 
-  // The files a bubble names, as [{name, size}].
+  // The files a bubble names, as [{name, size}]. The worker takes their contents, by the url a row's file is given: the
+  // message's own id and the file's place on it (a2993).
   function bubbleFiles(w) {
     return Array.prototype.map.call(w.querySelectorAll("mws-file-download[data-e2e-file]"), function (file) {
       return { name: text(q(file, ".filename")).replace(/\s+/g, " "), size: bentoMsgFileBytes(text(q(file, ".file-size"))) };
@@ -1281,7 +1282,7 @@ function bentoMsgWalkHistory(env, convs, marks, finished) {
           var replyTo = scrapeReplyTo(w); // a2889: the quoted message this reply answers, "" when not a reply
           if (replyTo) row.reply_to = replyTo;
           row.sms = attr(q(w, "[data-e2e-message-rcs]"), "data-e2e-message-rcs") === "false"; // it can't be quoted
-          if (files.length) row.files = files.map(function (file, n) { return Object.assign({ id: row.source_message_id + "_" + n, mime: "" }, file); });
+          if (files.length) row.files = files.map(function (file, n) { return Object.assign({ id: row.source_message_id + "_" + n, mime: "", url: rawId + "#" + n }, file); });
           row.reactions_read = true; // none drawn means none left, so Bento drops one that was taken back
         }
         // Stash the wrapper's rendered images (the app already decrypted and drew them) against this

@@ -54,6 +54,7 @@ from ._rows import (
     _name_column,
     _row_to_stored_message,
     dedupe_display_names,
+    is_self_addressed,
     sender_names,
 )
 from ._search import parse_search_query
@@ -634,6 +635,28 @@ class InboxMixin(_Base):
                 repushed += 1
         return repushed, restored
 
+    def _mail_since_archive_locked(self, message_ids: set[str]) -> set[str]:
+        """The Gmail threads whose archive hasn't landed and that hold one of ``message_ids``, which Gmail's inbox
+        lists, filed after Scott pressed it. His own reply is no news. The caller holds the lock."""
+        rows = self._conn.execute(
+            "SELECT m.message_id, m.thread_id, m.account, m.from_address, m.to_line, MAX(a.created_at) AS pressed"
+            " FROM actions a JOIN messages m ON m.thread_id = a.thread_id WHERE a.state IN ('queued', 'sent')"
+            " AND a.action = 'archive' AND a.thread_id LIKE 'gmail:%' GROUP BY m.message_id"
+        ).fetchall()
+        back: set[str] = set()
+        for row in rows:
+            sender, account = str(row["from_address"]), str(row["account"])
+            own = sender.casefold() == account.casefold()
+            filed = gmail_filed_at(str(row["message_id"]))
+            if (
+                str(row["message_id"]) in message_ids
+                and filed is not None
+                and filed > datetime.fromisoformat(str(row["pressed"]))
+                and (not own or is_self_addressed("gmail", sender, account, str(row["to_line"])))
+            ):
+                back.add(str(row["thread_id"]))
+        return back
+
     def _mail_since_removal_locked(self, message_ids: set[str], threads: set[str]) -> set[str]:
         """Those of ``message_ids`` that came into one of these Gmail ``threads`` after Scott archived, deleted or
         reported it, so the change never touched them and Gmail's inbox read is right about them (a2938). None while
@@ -646,7 +669,8 @@ class InboxMixin(_Base):
             taken: set[str] = set()
             removals = self._conn.execute(
                 "SELECT id, state, created_at, updated_at FROM actions WHERE thread_id = ?"
-                " AND action IN ('archive', 'trash', 'spam') AND state IN ('queued', 'sent', 'done')",
+                " AND action IN ('archive', 'trash', 'spam') AND state IN ('queued', 'sent', 'done')"
+                " AND result != 'superseded'",
                 (thread_id,),
             ).fetchall()
             if any(str(row["state"]) != "done" for row in removals):
@@ -730,6 +754,8 @@ class InboxMixin(_Base):
                     " AND (inbox_reason IS NULL OR inbox_reason NOT LIKE 'user:%'"
                     " OR inbox_changed_at < strftime('%Y-%m-%dT%H:%M:%S', 'now', '-10 minutes'))"
                 )
+            if not archive_is_local:
+                self._cancel_overtaken_archives_locked(sorted(self._mail_since_archive_locked(seen)), now)
             # Only a non-local archive (Gmail) must be made to stick at the source, so only there does an
             # in-flight archive/trash/spam hold a just-archived row out of a truth re-add.
             leaving = self._mid_change_locked("archive", "trash", "spam") if not archive_is_local else set()
@@ -756,6 +782,8 @@ class InboxMixin(_Base):
                     *(json.dumps(sorted(leaving)), json.dumps(sorted(later))),
                 ],
             ).rowcount
+            if archive_is_local:
+                self._cancel_overtaken_archives_locked(self._chats_back_before_archive_locked(), now)
             if place.dom_list:
                 # A chat back in the inbox is archived no more. Left on it, the old stamp would hide the chat for good
                 # once a read missed it, as its list line's rough time can come to read as before the archive (a2931).

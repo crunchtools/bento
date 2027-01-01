@@ -9,6 +9,7 @@ mixins in isolation; it is imported only under ``TYPE_CHECKING`` and adds nothin
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from datetime import tzinfo
 from typing import Any, Protocol
@@ -93,6 +94,10 @@ class StoreProtocol(Protocol):
     def _wake_snoozes_locked(self, threads: set[str]) -> None: ...
 
     def _untrash_returned_chats_locked(self) -> None: ...
+
+    def _cancel_overtaken_archives_locked(self, threads: Iterable[str], now: str) -> None: ...
+
+    def _chats_back_before_archive_locked(self) -> list[str]: ...
 
     def _drop_gmail_copy_locked(self, draft_id: int) -> None: ...
 

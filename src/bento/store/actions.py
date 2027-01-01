@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -209,6 +210,52 @@ class ActionsMixin(_Base):
                 dropped.append(self._as_it_waits(row))
                 self._supersede_locked(int(row["id"]), now)
         return dropped
+
+    def _cancel_overtaken_archives_locked(self, threads: Iterable[str], now: str) -> None:
+        """Cancel the archive of each of these conversations that hasn't landed, now that a newer message has come
+        in: sent on, it would put that message away at the source while Bento shows it in the inbox (a2987). One
+        still waiting is dropped. One the extension has been handed may yet land, so a move to the inbox goes after
+        it, which changes nothing at the source if the conversation is there already. That move has nothing to go
+        back to: refused, the new message stays in sight. A delete Google Messages gets as an archive counts as one.
+        The caller holds the lock, and has named what the change is for."""
+        for thread_id in threads:
+            verbs = next(
+                (v for prefix, v in self._OPPOSITES if thread_id.startswith(prefix) and "unarchive" in v), ("archive",)
+            )
+            waiting = self._conn.execute(
+                "SELECT id, action, state, account, gmail_thread_ids, undo FROM actions WHERE thread_id = ?"
+                " AND state IN ('queued', 'sent') AND action IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
+                (thread_id, json.dumps(verbs)),
+            ).fetchall()
+            if not waiting or str(waiting[0]["action"]) == "unarchive":
+                continue
+            archives = [row for row in waiting if str(row["action"]) != "unarchive"]
+            for row in archives:
+                undo = json.loads(row["undo"] or "{}")
+                # Only what was in the inbox goes back: what came in since must not be taken out.
+                undo["in_inbox"] = {mid: 1 for mid, was in (undo.get("in_inbox") or {}).items() if was}
+                self._rollback_locked(undo)
+                self._supersede_locked(int(row["id"]), now)
+            if any(str(row["state"]) == "sent" for row in archives):
+                self._conn.execute(
+                    "INSERT INTO actions (actor, action, thread_id, account, gmail_thread_ids,"
+                    " undo, state, created_at, updated_at) VALUES ('new message', 'unarchive', ?, ?, ?, '{}',"
+                    " 'queued', ?, ?)",
+                    (thread_id, archives[0]["account"], archives[0]["gmail_thread_ids"], now, now),
+                )
+
+    def _chats_back_before_archive_locked(self) -> list[str]:
+        """The chats whose archive hasn't landed and that a newer message has put back in the inbox: an archive takes
+        every message of the chat out, so one that is in came since. His own reply is no news, and replying and
+        archiving go together, but a note to himself is. Not Gmail (see ``_mail_since_archive_locked``). The caller
+        holds the lock."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT thread_id FROM actions WHERE state IN ('queued', 'sent')"
+            " AND action IN ('archive', 'trash') AND thread_id NOT LIKE 'gmail:%' AND thread_id IN"
+            " (SELECT thread_id FROM messages WHERE thread_id = actions.thread_id AND in_inbox = 1"
+            " AND (from_address <> 'self' OR LOWER(TRIM(to_line)) = 'me'))"
+        )
+        return [str(row["thread_id"]) for row in rows]
 
     def _drop_read_marks_locked(self, thread_id: str, now: str) -> list[dict[str, Any]]:
         """Drop the chat's read marks still waiting to go out: only the latest does. Returns them (see
@@ -650,6 +697,16 @@ class ActionsMixin(_Base):
                 if row[field] == left[field] and (field != "in_inbox" or row["inbox_reason"] == f"user:{action}")
             }
         return still
+
+    def moves_back_since(self, since: str) -> bool:
+        """Whether a new message has queued a move back to the inbox since this time (see
+        ``_cancel_overtaken_archives_locked``) that is still to go out."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM actions WHERE state = 'queued' AND actor = 'new message' AND created_at >= ? LIMIT 1",
+                (since,),
+            ).fetchone()
+        return row is not None
 
     def dues(self) -> list[str]:
         """When each of the actions never handed out may go out, '' for at once."""

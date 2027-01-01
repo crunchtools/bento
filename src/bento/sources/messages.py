@@ -38,7 +38,7 @@ MESSAGES = SourceDescriptor(
         "new_message": "native",  # via the recipient picker (S3b): resolves to one known conversation
         "reply": "native",  # Bento presses Send itself, with a trusted debugger click (a2877)
         "react": "native",
-        "open_attachments": "native",  # photos; a file is named with its size, and opened in Google Messages (a2982)
+        "open_attachments": "native",  # photos go to /api/media; files open from Bento's own copy (a2993)
         "spam": "n/a",
         "delete": "bento",  # mirrors as an archive in Messages when the mirror is on
         "mute": "n/a",
