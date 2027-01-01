@@ -50,6 +50,10 @@ class El {
   }
   add(k) { k.parent = this; this.kids.push(k); return k; }
   get textContent() { return this.own + this.kids.map((k) => k.textContent).join(" "); }
+  // Words on several lines are drawn a paragraph to a line, an empty one holding a <br>, as Chrome does in LinkedIn's box.
+  get childNodes() {
+    return this.own.split("\n").map((line) => ({ tagName: "P", childNodes: [line ? { textContent: line } : { tagName: "BR" }] })).concat(this.kids);
+  }
   get offsetParent() { return this.attrs.hidden ? null : {}; }
   get disabled() { return !!this.attrs.disabled; }
   getAttribute(n) { return n === "class" ? this.cls : this.attrs[n] ?? null; }
@@ -328,7 +332,7 @@ async function openPage(quirks = {}) {
     getElementById: (id) => body().querySelector("[id='" + id + "']"),
     execCommand: (what, _ui, words) => {
       if (what === "insertText") page.box.own += quirks.garbles ? words.slice(1) : words;
-      if (what === "insertLineBreak") page.box.own += "\n";
+      if (what === "insertParagraph" && !quirks.losesBreaks) page.box.own += "\n"; // "insertLineBreak" is lost (a2933)
       if (what === "delete") page.box.own = "";
     }
   };
@@ -713,8 +717,8 @@ test("nothing it logs holds a name, a word of a message or an id", async () => {
 for (const [how, quirks] of [["Enter to send", {}], ["a Send button", { button: true }], ["Enter unheard, so the form is asked", { enter: "dead" }]]) {
   test("a message is sent once, line breaks and all: " + how, async () => {
     const page = await openPage(quirks);
-    assert.deepEqual(await page.run(send("2-ann==", "First line\nSecond")), { ok: true, retry: false, error: "" });
-    assert.deepEqual(page.posted.map((p) => [p.cid, p.words]), [["2-ann==", "First line\nSecond"]]);
+    assert.deepEqual(await page.run(send("2-ann==", "First line\nSecond\n\nLast")), { ok: true, retry: false, error: "" });
+    assert.deepEqual(page.posted.map((p) => [p.cid, p.words]), [["2-ann==", "First line\nSecond\n\nLast"]]);
     const row = page.rows("2-ann==", "M").find((r) => r.body_text.startsWith("First"));
     assert.deepEqual([row.from_address, row.to], ["self", "Ann Archer"]);
   });
@@ -764,6 +768,13 @@ test("words the box doesn't take whole are cleared and not sent", async () => {
   const page = await openPage({ garbles: true });
   assert.match((await page.run(send("2-ann==", "Hello"))).error, /not sent$/);
   assert.deepEqual([page.posted, page.box.own], [undefined, ""]);
+});
+
+test("a box that loses a line break is cleared and not sent (a2933)", async () => {
+  const page = await openPage({ losesBreaks: true });
+  const answer = await page.run(send("2-ann==", "First line\n\nSecond"));
+  assert.deepEqual([answer.ok, answer.retry, answer.maybe_sent, page.posted, page.box.own], [false, false, undefined, undefined, ""]);
+  assert.match(answer.error, /lost the message's line breaks; not sent$/);
 });
 
 test("the wrong conversation open: nothing is typed", async () => {

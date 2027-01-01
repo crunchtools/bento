@@ -3423,8 +3423,8 @@ function bentoMsgrReactionItem(menu, emoji) {
 
   // --- Reply via the Lexical composer (the sends channel) ------------------------------------------
   // A Bento reply rides the normal sends channel: Scott arms it with Send, so nothing auto-sends -- a
-  // reply is his to try. We open the target conversation, type the body into its Lexical composer with
-  // execCommand insertText (never by setting innerText), press Enter, and confirm the composer CLEARED
+  // reply is his to try. We open the target conversation, type the body into its Lexical composer as
+  // typing would (never by setting innerText), press Enter, and confirm the composer CLEARED
   // (Messenger clears it only on a real send) -- failing safe otherwise, so a reply never lands in the
   // wrong place or reports a false send. Never clicks "Send a like"/voice by position.
   function messengerComposer() {
@@ -3446,6 +3446,31 @@ function bentoMsgrReactionItem(menu, emoji) {
     range.selectNodeContents(box);
     sel.removeAllRanges();
     sel.addRange(range);
+  }
+
+  // Ask Messenger's editor for one change, by the event real typing sends it. It makes the change itself.
+  function askEditor(box, inputType, words) {
+    box.dispatchEvent(new InputEvent("beforeinput", { inputType: inputType, data: words, bubbles: true, cancelable: true }));
+  }
+
+  // Put a message in the box line by line, over whatever is selected there. Given whole, its line breaks are lost (a2933).
+  function typeLines(box, lines) {
+    lines.forEach(function (line, i) {
+      if (i) askEditor(box, "insertLineBreak", null);
+      if (line) askEditor(box, "insertText", line);
+    });
+  }
+
+  // Take ``words``, Bento's own, out of the box. The editor puts back what execCommand deletes, so it is asked first,
+  // and execCommand used only if that changed nothing: the two at once leave half the message there.
+  function clearComposer(box, words) {
+    selectComposerContents(box);
+    askEditor(box, "deleteContentBackward", null);
+    return Promise.resolve().then(function () {
+      if (composerWords(box) !== words) return;
+      selectComposerContents(box);
+      document.execCommand("delete", false);
+    });
   }
 
   // Words for each hard open STAGE (a2879), so a failure names where it stalled: "noopen" the row and its URL never
@@ -3583,8 +3608,12 @@ function bentoMsgrReactionItem(menu, emoji) {
       if (!box) return Promise.resolve({ ok: false, error: "Messenger composer not found" });
       if (hisWords()) return Promise.resolve(held(HIS_WORDS));
       function sameBox() { return onChat() && box.isConnected && messengerComposer() === box; }
+      var lines = Bento.linesOf(body);
+      function asWritten() { return Bento.keepsLines(box, lines, bentoMsgrWords); }
       function insert(how) {
-        if (!sameBox() || composerWords(box)) return; // his, or already in
+        if (!sameBox()) return;
+        var there = composerWords(box);
+        if (there && (there !== words || asWritten())) return; // his, or already in
         selectComposerContents(box);
         how();
       }
@@ -3607,9 +3636,7 @@ function bentoMsgrReactionItem(menu, emoji) {
           if (++looks <= SEND_PROOF_MS / SEND_PROOF_POLL_MS) return bgTick(SEND_PROOF_POLL_MS).then(look);
           // Enter did nothing: every word is still in the box and the chat shows no such message, not even one on its way.
           if (found && !found.settled && !found.sending && sameBox() && composerWords(box) === words) {
-            selectComposerContents(box);
-            document.execCommand("delete", false);
-            return { ok: false, error: "Messenger did not accept the send" };
+            return clearComposer(box, words).then(function () { return { ok: false, error: "Messenger did not accept the send" }; });
           }
           return unsure;
         }
@@ -3620,23 +3647,30 @@ function bentoMsgrReactionItem(menu, emoji) {
       }
       box.focus();
       try {
-        insert(function () { document.execCommand("insertText", false, body); });
+        insert(function () {
+          if (lines.length > 1) typeLines(box, lines);
+          else document.execCommand("insertText", false, body);
+        });
       } catch (e) { void e; return Promise.resolve({ ok: false, error: "could not type into Messenger" }); }
-      var landed = composerWords(box) === words;
-      return bgTick(400).then(function () {
+      var landed = false;
+      return Promise.resolve().then(function () { // the editor draws what it was asked for just after
+        landed = composerWords(box) === words;
+        return bgTick(400);
+      }).then(function () {
         if (composerWords(box)) return undefined;
-        // execCommand didn't land: dispatch a beforeinput insertText intent, which Lexical also honours (a2795 C01).
-        try {
-          insert(function () {
-            box.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: body, bubbles: true, cancelable: true }));
-          });
-        } catch (e) { void e; }
+        // Nothing landed: ask the editor itself, which it also honours (a2795 C01).
+        try { insert(function () { typeLines(box, lines); }); } catch (e) { void e; }
         return bgTick(300);
       }).then(function () {
         // Everything Enter depends on is looked at here, with nothing waited for in between: the same chat, the same
-        // box, and these words alone in it.
+        // box, and these words alone in it, on the lines he put them.
         if (!sameBox()) return held("the conversation to stay open");
         var there = composerWords(box);
+        if (there === words && !asWritten()) {
+          return clearComposer(box, words).then(function () {
+            return { ok: false, error: "Messenger's box lost the message's line breaks, so Bento sent nothing" };
+          });
+        }
         if (there === words) return pressEnter();
         if (!there) return { ok: false, error: "text did not land in the Messenger composer" };
         // His typing. Mixed with Bento's it can't wait for another try: he may send the two together by hand.

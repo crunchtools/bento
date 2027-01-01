@@ -376,6 +376,33 @@ if (typeof module !== "undefined" && module.exports) {
     return t ? t.trim() : "";
   }
 
+  function linesOf(body) { return String(body || "").trim().split(/\r\n?|\n/); }
+
+  // Whether the box draws the message's ``wanted`` lines (linesOf) with every break where he put it. ``plain`` gives a
+  // line's words in the form the platform compares them in. A message of one line has no break to lose.
+  // A drawn line ends at a <br> or at the end of a block. A newline character inside the text is not a break: an editor
+  // can hold it there and still drop it from the message it sends (a2933).
+  function keepsLines(box, wanted, plain) {
+    if (wanted.length < 2) return true;
+    var lines = [];
+    var line = null; // the one being read, null between lines
+    function end() { lines.push(plain(line || "")); line = null; }
+    (function walk(node) {
+      if (node.tagName === "BR") { end(); return; }
+      var block = /^(DIV|P|LI)$/.test(node.tagName || "");
+      if (block && line !== null) end();
+      var kids = node.childNodes || [];
+      if (kids.length) Array.prototype.forEach.call(kids, walk);
+      else {
+        var words = node.tagName === "IMG" ? attr(node, "alt") : node.textContent; // an emoji can be a picture
+        if (words) line = (line || "") + words;
+      }
+      if (block && line !== null) end();
+    })(box);
+    if (line !== null) end();
+    return lines.join("\n").trim() === wanted.map(plain).join("\n");
+  }
+
   function attr(el, name) {
     if (!el) return "";
     var v = el.getAttribute(name);
@@ -741,6 +768,8 @@ if (typeof module !== "undefined" && module.exports) {
   window.Bento = {
     MAX_ROWS: MAX_ROWS,
     text: text,
+    linesOf: linesOf,
+    keepsLines: keepsLines,
     attr: attr,
     q: q,
     controlMatching: controlMatching,

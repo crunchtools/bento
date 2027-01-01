@@ -365,13 +365,15 @@ function bentoLiFailures(tried, now) {
 
   // ---- Typing and sending ----------------------------------------------------------------------------------
   // Typing goes wherever the cursor is, so nothing is typed unless it is in this box. Returns the box's text after it.
+  // Each line is a paragraph of its own, as Enter makes it: "insertLineBreak" can leave a bare newline character in the
+  // text, and breaks made that way were missing from the message LinkedIn sent (a2933).
   function typeInto(box, words) {
     box.focus();
     if (document.activeElement !== box) return Bento.text(box);
     window.getSelection().selectAllChildren(box);
     window.getSelection().collapseToEnd();
-    words.split("\n").forEach(function (line, i) {
-      if (i) document.execCommand("insertLineBreak", false, null);
+    Bento.linesOf(words).forEach(function (line, i) {
+      if (i) document.execCommand("insertParagraph", false, null);
       if (line) document.execCommand("insertText", false, line);
     });
     return Bento.text(box);
@@ -481,10 +483,14 @@ function bentoLiFailures(tried, now) {
           return wait(2 * STEP_MS).then(function () { return press(box, typed); });
         });
         function press(box, typed) {
-          // Looked at again at the last moment: the right conversation, and exactly his words.
+          // Looked at again at the last moment: the right conversation, and exactly his words, on the lines he put them.
           if (!place.shown() || bentoLiLetters(Bento.text(box)) !== letters) {
             return fail(takeBack(box, typed) ? "LinkedIn didn't take the text; not sent"
               : "there were other words in LinkedIn's box, and Bento's may still be there too; not sent");
+          }
+          if (!Bento.keepsLines(box, Bento.linesOf(words), bentoLiLetters)) {
+            return fail(takeBack(box, typed) ? "LinkedIn's box lost the message's line breaks; not sent"
+              : "LinkedIn's box lost the message's line breaks, and Bento's words may still be in it; not sent");
           }
           var known = place.drawn().map(function (b) { return b.urn; });
           var before = page.createdCount();

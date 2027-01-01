@@ -238,8 +238,15 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   page.composer = (to) => {
     const box = new Node("div", { role: "textbox", contenteditable: "true" }, [""]);
     Object.defineProperty(box, "innerText", { get: () => box.words });
+    // As Messenger's editor does (checked against the real Lexical, a2933): text given whole loses its line breaks, one
+    // asked for by its own event is kept and drawn as a <br>, and what execCommand alone deletes comes back.
+    Object.defineProperty(box, "childNodes", { get: () => (box.words || "").split("\n").flatMap((line, i) => [...(i ? [{ tagName: "BR" }] : []), { textContent: line }]) });
+    box.put = (words) => { box.words = (box.picked ? "" : box.words) + words; box.picked = false; };
     box.focus = () => { page.box = box; };
     box.dispatchEvent = (e) => {
+      if (e.type === "beforeinput" && !page.deaf) {
+        box.put(e.inputType === "insertText" ? e.data.replace(/\n/g, "") : e.inputType === "insertLineBreak" && !page.losesBreaks ? "\n" : "");
+      }
       if (e.type !== "keydown" || e.key !== "Enter" || !box.words || !main.kids.includes(box)) return;
       if (page.ignoresEnter) return;
       page.sent.push([to, box.words]);
@@ -363,8 +370,8 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
     body, documentElement: body, visibilityState: "visible", hasFocus: () => focused, addEventListener: () => undefined,
     getElementById: () => null, dispatchEvent: (e) => { if (e.key === "Escape" && page.closeMenu) page.closeMenu(); },
     createElement: (tag) => { const el = new Node(tag, {}, [], () => page.go(el.href)); el.style = {}; return el; },
-    createRange: () => ({ selectNodeContents: () => undefined }),
-    execCommand: (command, ui, words) => { if (!page.deaf) page.box.words = words || ""; },
+    createRange: () => ({ selectNodeContents: (box) => { box.picked = true; } }),
+    execCommand: (command, ui, words) => { if (!page.deaf && command === "insertText") page.box.put(words.replace(/\n/g, "")); },
   });
   body.appendChild = (el) => body.add(el);
   class FakeDate extends Date {
@@ -374,7 +381,7 @@ function openPage({ menuMs = 147, dialogMs = 88, goneMs = 400, realOnly = false,
   class FakeEvent { constructor(type, init) { Object.assign(this, init, { type }); } }
   const storage = (kept) => ({ getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = String(v); }, removeItem: (k) => { delete kept[k]; } });
   const context = vm.createContext({
-    console, URL, document, Date: FakeDate, Event: FakeEvent, MouseEvent: FakeEvent, PointerEvent: FakeEvent, KeyboardEvent: FakeEvent,
+    console, URL, document, Date: FakeDate, Event: FakeEvent, MouseEvent: FakeEvent, PointerEvent: FakeEvent, KeyboardEvent: FakeEvent, InputEvent: FakeEvent,
     location: { hostname: "www.messenger.com", host: "www.messenger.com", pathname: open ? "/t/" + open.cid : "/", search: "" },
     localStorage: storage(page.stored), sessionStorage: storage(session),
     setTimeout: (fn, ms) => later(ms, fn), clearTimeout: () => undefined, setInterval: () => 0,
@@ -1066,6 +1073,36 @@ test("send: an Enter Messenger ignores is a plain failure, and Bento takes its w
   const outcome = await page.send();
   assert.deepEqual([outcome.ok, !!outcome.retry, outcome.maybe_sent, page.box.words], [false, false, undefined, ""]);
   assert.match(outcome.error, /did not accept the send/);
+});
+
+const LINES = "Dear Ann,\nsecond line\n\n- last";
+
+test("send: a message of several lines lands with its line breaks, as a reply, a quoted one and a new chat (a2933)", async () => {
+  const page = openPage();
+  assert.deepEqual(await page.send({ body: LINES }), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", LINES]]);
+  const quoting = openWithBubbles();
+  assert.equal((await quoting.send({ body: LINES.replace(/\n/g, "\r\n"), reply_to_message_id: stored("mid.2") })).ok, true);
+  assert.deepEqual(quoting.sent.map(([, words]) => words), [LINES]);
+  const fresh = openPage();
+  newMessage(fresh, { waves: [[["Sam Rivera", "sam.jpg"]]] });
+  assert.equal((await fresh.send({ ...compose, body: LINES })).ok, true);
+  assert.deepEqual(fresh.sent, [["new chat", LINES]]);
+});
+
+test("send: a box that loses a line break is never sent, and Bento takes its words back out (a2933)", async () => {
+  const page = openPage();
+  page.losesBreaks = true;
+  const outcome = await page.send({ body: LINES });
+  assert.deepEqual([outcome.ok, !!outcome.retry, outcome.maybe_sent, page.sent, page.box.words], [false, false, undefined, [], ""]);
+  assert.match(outcome.error, /lost the message's line breaks/);
+});
+
+test("send: the same words left in the box without their line breaks are typed again with them (a2933)", async () => {
+  const page = openPage();
+  onBox(page, (box) => { box.words = LINES.replace(/\n/g, ""); });
+  assert.deepEqual(await page.send({ body: LINES }), { ok: true, error: "" });
+  assert.deepEqual(page.sent, [["42", LINES]]);
 });
 
 test("send: words he has in the box are left alone, and the send waits (a2830)", async () => {
