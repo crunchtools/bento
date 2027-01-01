@@ -1160,12 +1160,15 @@ function bentoLiFollowRows(convs, rows, seen, now) {
   function hearMessages(json, kind) {
     bentoLiParseMessages(json, selfId, names).forEach(function (record) {
       if (kind === "created") {
-        // The answer to his own send doesn't always repeat who sent it, or where.
-        record.senderId = record.senderId || selfId;
-        // With another chat window on the page it could be from there: then it waits for data that says where.
-        record.cid = record.cid || (composers().length > 1 ? "" : openConvId());
-        created.push({ n: ++createdCount, cid: record.cid, letters: bentoLiLetters(record.body) });
+        // The answer to his own send is proof that it went, and nothing more. Its time runs about a quarter second
+        // behind the one the page's own data gives the same message, and keeps, and a message's id is made from its
+        // time: filed from here too, one send was stored twice whenever a second passed between them (a2934). The page's
+        // stream names the message in the same moment. It doesn't always repeat where it was sent, and with
+        // another chat window on the page it could be from there.
+        var cid = record.cid || (composers().length > 1 ? "" : openConvId());
+        created.push({ n: ++createdCount, cid: cid, letters: bentoLiLetters(record.body) });
         if (created.length > CREATED_KEPT) created.shift();
+        return;
       }
       if (!record.cid) return;
       var key = record.urn || record.cid + record.ts + record.body;

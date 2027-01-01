@@ -123,7 +123,10 @@ async function openPage(quirks = {}) {
     page.posted = (page.posted || []).concat({ cid, words, quoted: page.quoted, ...(to ? { to: to.name } : {}) });
     if (to) later(300, () => { page.compose = null; Object.assign(location, { pathname: "/messaging/thread/" + cid + "/", search: "" }); });
     if (!quirks.undrawn) (threads[cid] = threads[cid] || []).push(made);
-    later(quirks.lateClear || 600, () => { if (quirks.lateClear) page.box.own = quoteBar.own = ""; if (!quirks.silent) emit("created", { value: { ...made, sender: undefined } }); });
+    later(quirks.lateClear || 600, () => { if (quirks.lateClear) page.box.own = quoteBar.own = ""; if (quirks.silent) return;
+      // Live (a2934): the answer gives a time 270 ms or so later than the page's stream, which names the message next.
+      emit("created", { value: { ...made, sender: undefined, deliveredAt: made.deliveredAt + 270 } });
+      if (page.realtime) page.realtime.progress("data: " + JSON.stringify({ result: made }) + "\n"); });
   }
   // Another chat open on the same page, as LinkedIn's floating Messaging window does it: the same parts under the
   // same class names. Anything typed or pressed in it is a message or a change to the wrong person.
@@ -1522,6 +1525,27 @@ test("a still-sending own bubble is skipped until it settles, so a send stores o
   assert.equal((await own([optimistic])).length, 0, "the optimistic still-sending render is not stored");
   assert.equal((await own([optimistic, settled])).length, 1, "once it settles, exactly one copy is stored");
   assert.equal((await own([settled])).length, 1, "a settled send stores normally");
+});
+
+test("a send is one message in Bento though LinkedIn's answer to it gives a later time than its own data (a2934)", async () => {
+  // Live, 2027-01-01: the answer to the send said .969, and the page's stream and every later read said .698. Here the
+  // two fall either side of a second, which is when the id, made from the second, came out different.
+  const at = START - 5000;
+  const real = message("2-ann==", "fwd1", ME, "Forwarded from Bob", at + 900);
+  const answer = { ...real, sender: undefined, deliveredAt: at + 1171 };
+  const sentRows = async (...told) => {
+    const page = await openPage();
+    for (const [kind, json] of told) { page.emit(kind, json); await page.pass(5000); }
+    // Every id Bento was ever handed, since the server keeps each one.
+    return [...new Set(page.sent.filter((r) => r.source_message_id.startsWith("M") && r.body_text === "Forwarded from Bob")
+      .map((r) => r.source_message_id + " " + r.ts))];
+  };
+  const created = ["created", { value: answer }];
+  const data = ["messages", { data: { elements: [real] } }];
+  const alone = await sentRows(data);
+  assert.equal(alone.length, 1);
+  assert.deepEqual(await sentRows(created, data), alone, "the answer heard first");
+  assert.deepEqual(await sentRows(data, created), alone, "the answer heard last");
 });
 
 test("skip is narrow: a delivered own bubble and any incoming bubble are never dropped (a2874)", async () => {
